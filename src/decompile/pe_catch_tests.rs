@@ -674,9 +674,20 @@ fn a_partial_elf_landing_pad_says_so_in_its_own_text() {
     let routine = text.find("landing_pad_140001011(").expect("pad routine");
     assert!(pad < partial && partial < routine, "{text}");
 
-    // Rows left undecoded: the function stays partial with the routine.
+    // A pad traversal that is partial makes the routine partial, which
+    // its own text says.
     let cleanup = graph.exception_cleanup.as_mut().unwrap();
     cleanup.evidence.status = AnalysisStatus::Partial;
+    let now = run(&graph);
+    assert_eq!(now.status, DecompilationStatus::Complete, "{}", now.text());
+    assert!(now.text().contains("\n// partial: "), "{}", now.text());
+
+    // Rows left out: the function stays partial with the routine.
+    graph.warnings.push(format!(
+        "{}{}1024 with a landing pad are not decoded",
+        crate::analysis::LANDING_PAD_WARNING_PREFIX,
+        crate::analysis::ROWS_LEFT_OUT_WARNING
+    ));
     let now = run(&graph);
     assert_eq!(now.status, DecompilationStatus::Partial, "{}", now.text());
     assert!(

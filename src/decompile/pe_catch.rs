@@ -281,8 +281,8 @@ fn elf_cleanup(graph: &FunctionGraph) -> Option<&ExceptionCleanup> {
 ///
 /// A pad's routine is entered with nothing known, as a PE continuation's
 /// is. Its warnings are those of the function with the detached traversal's
-/// own unprefixed, and it is partial when that traversal is. When every
-/// call-site row with a pad was decoded, a partial routine says so in a
+/// own unprefixed, and it is partial when that traversal is. Unless
+/// call-site rows with a pad were left out, a partial routine says so in a
 /// `// partial:` line of its own and the function's status stays that of
 /// its body; otherwise the function is partial with it.
 pub(crate) fn elf_sections(graph: &FunctionGraph) -> Vec<Section> {
@@ -299,8 +299,15 @@ pub(crate) fn elf_sections(graph: &FunctionGraph) -> Vec<Section> {
                 .to_owned()
         })
         .collect();
-    let decoded = cleanup.evidence.status == AnalysisStatus::Complete;
-    let status = if decoded {
+    // Every landing pad the tables state is in the graph unless rows were
+    // left out; a pad traversal that is partial for another reason makes
+    // each routine partial, which its own text says.
+    let decoded = !graph.warnings.iter().any(|warning| {
+        warning
+            .strip_prefix(crate::analysis::LANDING_PAD_WARNING_PREFIX)
+            .is_some_and(|rest| rest.starts_with(crate::analysis::ROWS_LEFT_OUT_WARNING))
+    });
+    let status = if cleanup.evidence.status == AnalysisStatus::Complete {
         graph.status
     } else {
         AnalysisStatus::Partial

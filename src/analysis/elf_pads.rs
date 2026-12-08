@@ -30,6 +30,11 @@ use super::{
 /// pads: the rest is the warning the traversal gave.
 pub(crate) const LANDING_PAD_WARNING_PREFIX: &str = "landing pad: ";
 
+/// The warning, after [`LANDING_PAD_WARNING_PREFIX`], that call-site rows
+/// past the first [`MAX_PAD_ROWS`] were left out: their landing pads are
+/// not in the graph.
+pub(crate) const ROWS_LEFT_OUT_WARNING: &str = "call-site rows past the first ";
+
 /// Call-site rows with a landing pad kept for one function. The pads of
 /// the rows past this bound are not decoded, and the evidence says so.
 pub(crate) const MAX_PAD_ROWS: usize = 1024;
@@ -139,7 +144,7 @@ pub(super) fn append(image: &Image, graph: &mut FunctionGraph, profile: Analysis
                 push_warning(
                     &mut graph.warnings,
                     format!(
-                        "{LANDING_PAD_WARNING_PREFIX}call-site rows past the first {MAX_PAD_ROWS} with a landing pad are not decoded"
+                        "{LANDING_PAD_WARNING_PREFIX}{ROWS_LEFT_OUT_WARNING}{MAX_PAD_ROWS} with a landing pad are not decoded"
                     ),
                 );
                 break 'tables;

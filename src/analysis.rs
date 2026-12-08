@@ -1110,7 +1110,7 @@ mod macho_cleanup;
 mod mips_delay;
 mod pe_seh;
 mod sparc_delay;
-pub(crate) use elf_pads::{LANDING_PAD_WARNING_PREFIX, MAX_PAD_ROWS};
+pub(crate) use elf_pads::{LANDING_PAD_WARNING_PREFIX, MAX_PAD_ROWS, ROWS_LEFT_OUT_WARNING};
 pub(crate) use go_recovery::MAX_INSTRUCTIONS as MAX_GO_RECOVERY_INSTRUCTIONS;
 pub(crate) use macho_cleanup::MAX_CLEANUP_ROWS;
 pub(crate) use macho_cleanup::supported_personality as supported_macho_lsda_personality;
