@@ -25,7 +25,7 @@ use crate::image::Image;
 /// Bytes of one row scanned for jumps. A longer row is scanned up to here.
 const MAX_ROW_BYTES: usize = 64 * 1024;
 /// Bytes of one LSDA read: a longer call-site table is not read.
-const MAX_LSDA_BYTES: usize = crate::image::MAX_MAPPED_BYTE_READ;
+const MAX_LSDA_BYTES: usize = 1 << 20;
 /// Instructions decoded from one landing pad.
 const MAX_PAD_INSTRUCTIONS: usize = 16;
 
@@ -136,16 +136,45 @@ pub(crate) fn call_site_tables(image: &Image) -> BTreeMap<u64, crate::lsda::Call
     let starts: BTreeSet<u64> = facts.lsda.values().map(|&(_, lsda)| lsda).collect();
     let mut tables = BTreeMap::new();
     for (&owner, &(_, lsda)) in &facts.lsda {
-        let Ok(mapped) = image.read_mapped_prefix(lsda, MAX_LSDA_BYTES) else {
+        let next = starts.range(lsda + 1..).next().copied();
+        let Some((bytes, file_offset)) = lsda_bytes(image, lsda, next) else {
             continue;
         };
-        let next = starts.range(lsda + 1..).next().copied();
-        if let Some(mut table) = crate::lsda::parse(&mapped.bytes, lsda, owner, next) {
-            table.file_offset = mapped.file_offset;
+        if let Some(mut table) = crate::lsda::parse(&bytes, lsda, owner, next) {
+            table.file_offset = file_offset;
             tables.insert(owner, table);
         }
     }
     tables
+}
+
+/// The bytes of the LSDA at `lsda` up to `next`, the next table another
+/// row names (which a call-site table never runs past), or up to
+/// [`MAX_LSDA_BYTES`]; read in the pieces the image allows, as long as
+/// they lie in one stretch of the file. With the file offset of the first.
+fn lsda_bytes(image: &Image, lsda: u64, next: Option<u64>) -> Option<(Vec<u8>, u64)> {
+    const PIECE: usize = crate::image::MAX_MAPPED_BYTE_READ;
+    let want = next
+        .and_then(|next| next.checked_sub(lsda))
+        .and_then(|span| usize::try_from(span).ok())
+        .map_or(MAX_LSDA_BYTES, |span| span.min(MAX_LSDA_BYTES))
+        .max(1);
+    let first = image.read_mapped_prefix(lsda, want.min(PIECE)).ok()?;
+    let file_offset = first.file_offset;
+    let mut bytes = first.bytes;
+    while bytes.len() < want {
+        let Ok(more) = image.read_mapped_prefix(
+            lsda.checked_add(bytes.len() as u64)?,
+            (want - bytes.len()).min(PIECE),
+        ) else {
+            break;
+        };
+        if more.bytes.is_empty() || more.file_offset != file_offset + bytes.len() as u64 {
+            break;
+        }
+        bytes.extend(more.bytes);
+    }
+    Some((bytes, file_offset))
 }
 
 /// The parts of `owner` whose owner is known, each with the exclusive end
@@ -223,5 +252,23 @@ mod tests {
             Some(owner(0x1bb4, false))
         );
         assert_eq!(image.elf_x64_cold_part_owner(0x1bb4), None);
+    }
+
+    /// `tests/fixtures/elf_big_lsda/big.so` (see its README): a call-site
+    /// table longer than one mapped read is read whole.
+    #[test]
+    fn a_call_site_table_over_4_kib_is_read_whole() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/elf_big_lsda/big.so");
+        let image = Image::open(&path).unwrap();
+        let tables = call_site_tables(&image);
+        let table = tables
+            .values()
+            .max_by_key(|table| table.rows.len())
+            .unwrap();
+        let pads = table.landing_pads().len();
+        assert!(pads >= 1200, "{pads}");
+        let (offset, length) = *table.row_bytes.last().unwrap();
+        assert!(offset + length > crate::image::MAX_MAPPED_BYTE_READ);
     }
 }

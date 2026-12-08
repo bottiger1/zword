@@ -159,11 +159,12 @@ const PE_UNWIND_IN_CODE_ANALYZER: &str = concat!(
 /// (one-function commands, sweep profile v98): calls to a statically linked
 /// routine that resumes unwinding do not return (v1), and the landing pads
 /// of the function's call-site tables are decoded as detached entries
-/// (`analysis::elf_pads`, v2). Earlier profiles keep
+/// (`analysis::elf_pads`, v2); call-site tables longer than one mapped
+/// read are read (v3). Earlier profiles keep
 /// `EXTENDED_DISPATCH_ANALYZER`.
 const ELF_X64_EH_ANALYZER: &str = concat!(
     env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-elf-x64-eh-v2"
+    "+reachable-disassembly-elf-x64-eh-v3"
 );
 
 /// Whether a graph of an x86-64 ELF function analysed under `profile` has

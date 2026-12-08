@@ -358,6 +358,40 @@ mod tests {
         }
     }
 
+    /// `tests/fixtures/elf_big_lsda/big.so`: a function with more call-site
+    /// rows than are kept has the rest left out, and says so.
+    #[test]
+    fn rows_past_the_bound_are_left_out_and_reported() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/elf_big_lsda/big.so");
+        let image = Image::open(&path).unwrap();
+        let (&owner, _) = image
+            .elf_x64_call_site_tables()
+            .iter()
+            .max_by_key(|(_, table)| table.rows.len())
+            .unwrap();
+        let graph = super::super::analyze_function(
+            &image,
+            owner,
+            Limits {
+                max_instructions: 65536,
+                max_blocks: 16384,
+            },
+        )
+        .unwrap();
+        let cleanup = graph.exception_cleanup.as_deref().unwrap();
+        assert_eq!(cleanup.evidence.call_sites.len(), MAX_PAD_ROWS);
+        assert_eq!(cleanup.evidence.status, AnalysisStatus::Partial);
+        assert!(
+            graph
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("call-site rows past the first")),
+            "{:?}",
+            graph.warnings
+        );
+    }
+
     /// A catch's pad has its action recorded.
     #[test]
     fn a_catch_pad_keeps_its_action() {
