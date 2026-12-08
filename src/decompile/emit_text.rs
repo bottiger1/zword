@@ -6035,10 +6035,23 @@ fn emit_with(
                 .iter()
                 .map(|call| format!("0x{call:x}"))
                 .collect(),
-            role: format!(
-                "every call in the image ({sites} site{}) overwrites the result registers before reading them, and nothing in the image may take the function's address",
-                if sites == 1 { "" } else { "s" }
-            ),
+            role: if unread.via.is_empty() {
+                format!(
+                    "every call in the image ({sites} site{}) overwrites the result registers before reading them, and nothing in the image may take the function's address",
+                    if sites == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "every call in the image ({sites} site{}) overwrites the result registers before reading them or hands them on to the callers of {}, whose results are unread in the same way; nothing in the image may take the function's address",
+                    if sites == 1 { "" } else { "s" },
+                    unread
+                        .via
+                        .iter()
+                        .map(|via| format!("0x{via:x}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            },
         });
     }
     let recorded = record.then(|| Recorded {

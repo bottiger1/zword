@@ -77,7 +77,7 @@ const ARC_CONTRACT_NAMES_VERSION: &str = "callee-names-v11";
 /// graph artifacts and function indexes keep their identifiers. Bump it in
 /// every change that alters what a native profile prints, so results stored
 /// by an earlier build are recomputed instead of served.
-pub const FORK_REVISION: &str = "fork/9";
+pub const FORK_REVISION: &str = "fork/10";
 /// Symbol rows read in all.
 const MAX_SYMBOL_ROWS: usize = 1_000_000;
 /// Name text kept from the symbol tables in all.
@@ -146,7 +146,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
     digests.entry(digest).or_insert_with(|| {
         let mut hasher = Sha256::new();
         hasher.update(digest.as_bytes());
-        hasher.update(b"\0return-types/v1");
+        hasher.update(b"\0return-types/v2");
         Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
     })
 }

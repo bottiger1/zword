@@ -36,6 +36,20 @@
 //! Only a function with at least one call site, no use at any of them and
 //! no other way in is answered: its result is unread.
 //!
+//! A caller that returns with RAX as the function left it hands the result
+//! on to its own callers. Where the image's unwind table says which
+//! function the call and that return belong to (the same one, its
+//! `.pdata` or `.eh_frame` rows with chained and cold parts counted as
+//! their owner's), the call site is no use when that function's result is
+//! unread in turn; so is a direct jump to the entry from another function
+//! (a tail call). The answers depend on each other along these hand-ons,
+//! cycles included: every function reached is checked the same way, and
+//! a function is answered when every function its result reaches is (the
+//! greatest such set, [`MAX_HANDED_ON`] functions at most). A function a
+//! hand-on reaches must also have no direct call or jump from another
+//! function into its body past its entry, and every jump to its entry must
+//! lie in a function the unwind table names.
+//!
 //! Every `void` the layer prints is inferred and listed in the reply's
 //! `library_types` metadata with the call sites it rests on (source
 //! `callers`). A function the image's own name tables give a documented
@@ -71,6 +85,9 @@ pub const MAX_CALL_SITES: usize = 64;
 pub const MAX_JUMPS: usize = 16;
 /// Instructions followed after one call site, on all paths together.
 pub const MAX_STEPS: usize = 512;
+/// Functions one answer may depend on through hand-ons, the function
+/// itself included; more give no answer.
+pub const MAX_HANDED_ON: usize = 1024;
 
 /// Why a function's result is unread: the call sites the image holds, every
 /// one of which overwrites the result registers before reading them, and the
@@ -87,6 +104,11 @@ pub struct UnreadResult {
     /// answered only if it never writes those registers itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub float_handed_on: bool,
+    /// The entries of the other functions the result reaches, ascending:
+    /// a caller of each returns it, or each jumps to the entry; none of
+    /// their own callers reads it (see the module documentation).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub via: Vec<u64>,
 }
 
 /// The direct calls, direct jumps and possible address references of one
@@ -101,6 +123,31 @@ pub struct CallerIndex {
     jumps: Vec<(u64, u64)>,
     /// Addresses some instruction or datum may take, sorted.
     taken: Vec<u64>,
+    /// The unwind table's rows: start, exclusive end and the entry of the
+    /// function the row belongs to (`None` when that is not known), sorted
+    /// by start and disjoint.
+    rows: Vec<(u64, u64, Option<u64>)>,
+    /// The rows of each function, by its entry.
+    rows_of: HashMap<u64, Vec<(u64, u64)>>,
+    /// What the call sites and jumps of each function say on their own
+    /// ([`Local`]), by entry, computed once.
+    locals: std::sync::Mutex<HashMap<u64, Option<std::sync::Arc<Local>>>>,
+}
+
+/// What the call sites and jumps of one function say about its result,
+/// before the functions they hand it on to are checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Local {
+    calls: Vec<u64>,
+    /// Jumps to the entry inside the function's own rows, or in no row.
+    jumps: Vec<u64>,
+    /// Some jump to the entry lies in no row of the unwind table: only the
+    /// function's own decoded instructions can say it is its own.
+    open_jumps: bool,
+    float_handed_on: bool,
+    /// The functions the result is handed on to, the function itself
+    /// included when it calls or jumps to itself.
+    via: std::collections::BTreeSet<u64>,
 }
 
 /// The facts of a PE32+ image the index needs: its base, and the exception
@@ -202,7 +249,50 @@ impl CallerIndex {
         }
         index.taken.sort_unstable();
         index.taken.dedup();
+        if let Some(rows) = image.x64_function_rows() {
+            index.set_rows(rows);
+        }
         Some(index)
+    }
+
+    /// Give the index the unwind table's rows: `(start, exclusive end,
+    /// entry of the function the row belongs to)`. Overlapping rows are
+    /// dropped, both of them.
+    pub fn set_rows(&mut self, mut rows: Vec<(u64, u64, Option<u64>)>) {
+        rows.retain(|(start, end, _)| start < end);
+        rows.sort_unstable();
+        let mut kept: Vec<(u64, u64, Option<u64>)> = Vec::with_capacity(rows.len());
+        let mut overlapped = false;
+        for row in rows {
+            if let Some(last) = kept.last()
+                && row.0 < last.1
+            {
+                if !overlapped {
+                    kept.pop();
+                }
+                overlapped = true;
+                continue;
+            }
+            overlapped = false;
+            kept.push(row);
+        }
+        let mut rows_of: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+        for &(start, end, owner) in &kept {
+            if let Some(owner) = owner {
+                rows_of.entry(owner).or_default().push((start, end));
+            }
+        }
+        self.rows = kept;
+        self.rows_of = rows_of;
+        self.locals = Default::default();
+    }
+
+    /// The function whose row holds `address`: `None` outside every row
+    /// or in a row whose function is not known.
+    fn owner(&self, address: u64) -> Option<u64> {
+        let at = self.rows.partition_point(|&(start, _, _)| start <= address);
+        let &(_, end, owner) = self.rows.get(at.checked_sub(1)?)?;
+        (address < end).then_some(owner).flatten()
     }
 
     /// The index of the given executable and data bytes (see
@@ -338,6 +428,7 @@ impl CallerIndex {
             calls,
             jumps,
             taken,
+            ..Self::default()
         }
     }
 
@@ -345,6 +436,113 @@ impl CallerIndex {
     /// the call sites and the jumps to the entry when it is, `None` when it
     /// may be read or the evidence does not say.
     pub fn unread_result(&self, entry: u64) -> Option<UnreadResult> {
+        let root = self.local(entry)?;
+        if !root.via.is_empty() {
+            self.handed_on_unread(entry)?;
+        }
+        Some(UnreadResult {
+            calls: root.calls.clone(),
+            jumps: root.jumps.clone(),
+            float_handed_on: root.float_handed_on,
+            via: root
+                .via
+                .iter()
+                .copied()
+                .filter(|&via| via != entry)
+                .collect(),
+        })
+    }
+
+    /// Whether the result of every function the entry's result is handed
+    /// on to is unread: the greatest set of the functions reached from the
+    /// entry whose call sites and jumps read nothing but hand-ons to the
+    /// set. `Some(())` when the entry is in it.
+    fn handed_on_unread(&self, entry: u64) -> Option<()> {
+        let mut found: HashMap<u64, Option<std::sync::Arc<Local>>> = HashMap::new();
+        let mut pending = vec![entry];
+        while let Some(function) = pending.pop() {
+            if found.contains_key(&function) {
+                continue;
+            }
+            if found.len() >= MAX_HANDED_ON {
+                return None;
+            }
+            // A function a hand-on reaches must be entered only at its
+            // entry, and (but for the entry itself, whose decoded
+            // instructions are checked later) only from code the unwind
+            // table places.
+            let local = self.local(function).filter(|local| {
+                (function == entry || !local.open_jumps) && self.entered_only_at_entry(function)
+            });
+            if let Some(local) = &local {
+                pending.extend(local.via.iter().copied());
+            }
+            found.insert(function, local);
+        }
+        let mut unread: HashSet<u64> = found
+            .iter()
+            .filter_map(|(&function, local)| local.as_ref().map(|_| function))
+            .collect();
+        loop {
+            let failing: Vec<u64> = unread
+                .iter()
+                .copied()
+                .filter(|function| {
+                    found[function]
+                        .as_ref()
+                        .is_some_and(|local| local.via.iter().any(|via| !unread.contains(via)))
+                })
+                .collect();
+            if failing.is_empty() {
+                break;
+            }
+            for function in failing {
+                unread.remove(&function);
+            }
+        }
+        unread.contains(&entry).then_some(())
+    }
+
+    /// Whether no direct call or jump from outside the function at `entry`
+    /// lands in its rows past the entry: its code then runs only in the
+    /// frame its own callers made.
+    fn entered_only_at_entry(&self, entry: u64) -> bool {
+        let Some(rows) = self.rows_of.get(&entry) else {
+            return false;
+        };
+        // A call is listed by its return address, five bytes past it.
+        rows.iter().all(|&(start, end)| {
+            [(&self.calls, 5), (&self.jumps, 0)]
+                .into_iter()
+                .all(|(list, back)| {
+                    let from = list.partition_point(|&(target, _)| target < start);
+                    let to = list.partition_point(|&(target, _)| target < end);
+                    list[from..to].iter().all(|&(target, site)| {
+                        target == entry || self.owner(site.wrapping_sub(back)) == Some(entry)
+                    })
+                })
+        })
+    }
+
+    /// The entry's [`Local`], computed once.
+    fn local(&self, entry: u64) -> Option<std::sync::Arc<Local>> {
+        if let Some(known) = self
+            .locals
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&entry)
+        {
+            return known.clone();
+        }
+        let found = self.compute_local(entry).map(std::sync::Arc::new);
+        self.locals
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(entry, found.clone());
+        found
+    }
+
+    fn compute_local(&self, entry: u64) -> Option<Local> {
         if self.taken.binary_search(&entry).is_ok() {
             return None;
         }
@@ -356,21 +554,55 @@ impl CallerIndex {
         if jumps.len() > MAX_JUMPS {
             return None;
         }
+        let mut via = std::collections::BTreeSet::new();
         let mut calls = Vec::with_capacity(sites.len());
         let mut float_handed_on = false;
         for &(_, next) in sites {
-            float_handed_on |= self.after_call(next)?.float_handed_on;
-            calls.push(next - 5);
+            let call = next - 5;
+            let outcome = self.after_call(next)?;
+            float_handed_on |= outcome.float_handed_on;
+            if !outcome.returns.is_empty() {
+                // The result reaches the callers of the function the call
+                // is in, when the returns are that function's too.
+                let caller = self.owner(call)?;
+                if outcome
+                    .returns
+                    .iter()
+                    .any(|&ret| self.owner(ret) != Some(caller))
+                {
+                    return None;
+                }
+                via.insert(caller);
+            }
+            calls.push(call);
         }
         calls.sort_unstable();
         calls.dedup();
-        let mut jumps: Vec<u64> = jumps.iter().map(|&(_, jump)| jump).collect();
-        jumps.sort_unstable();
-        jumps.dedup();
-        Some(UnreadResult {
+        let own = self.owner(entry);
+        let mut open_jumps = false;
+        let mut listed = Vec::new();
+        for &(_, jump) in jumps {
+            match self.owner(jump) {
+                None => {
+                    open_jumps = true;
+                    listed.push(jump);
+                }
+                Some(owner) if Some(owner) == own => listed.push(jump),
+                // A tail call from another function: the result reaches
+                // that function's callers.
+                Some(owner) => {
+                    via.insert(owner);
+                }
+            }
+        }
+        listed.sort_unstable();
+        listed.dedup();
+        Some(Local {
             calls,
-            jumps,
+            jumps: listed,
+            open_jumps,
             float_handed_on,
+            via,
         })
     }
 
@@ -486,8 +718,10 @@ impl CallerIndex {
                     FlowControl::Return => {
                         match mode {
                             Mode::Caller => {
+                                // The caller hands the result on: whether
+                                // that is a use is decided at its callers.
                                 if live & RAX != 0 {
-                                    return None;
+                                    outcome.returns.push(address);
                                 }
                                 if live & (XMM0 | ST0) != 0 {
                                     outcome.float_handed_on = true;
@@ -530,7 +764,7 @@ enum Mode {
 }
 
 /// What a walk found, when it found no read.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Outcome {
     /// A path of a callee's body returns with RAX as it found it.
     pub keeps: bool,
@@ -538,6 +772,9 @@ pub struct Outcome {
     /// may still hold what the function left there: a caller returning a
     /// floating-point value would hand the function's on.
     pub float_handed_on: bool,
+    /// The returns of a caller reached with RAX as the function left it:
+    /// the caller hands the result on.
+    pub returns: Vec<u64>,
 }
 
 /// The rows of a sorted `(target, site)` list whose target is `entry`.

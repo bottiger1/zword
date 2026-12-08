@@ -3243,6 +3243,111 @@ impl Image {
             .copied()
     }
 
+    /// The rows of an x86-64 image's unwind table, each with the entry of
+    /// the function it belongs to: `.pdata` rows of a PE32+ image (a
+    /// chained row belongs to the row its chain ends at), `.eh_frame` rows
+    /// of an ELF image (a cold part to its owner when one is known, and to
+    /// no function otherwise). `None` for another image, or a table that
+    /// does not read whole. Observed: the image states it.
+    pub(crate) fn x64_function_rows(&self) -> Option<Vec<(u64, u64, Option<u64>)>> {
+        const MAX_ROWS: usize = 1 << 20;
+        if self.info.architecture != "x86_64" {
+            return None;
+        }
+        match self.info.format.as_str() {
+            "elf" => {
+                let facts = self.unwind_facts();
+                let owners = self.elf_x64_cold_owners();
+                Some(
+                    facts
+                        .ranges
+                        .iter()
+                        .map(|(&start, &end)| {
+                            let part = facts.cold_parts.contains_key(&start)
+                                || facts.fragments.contains_key(&start);
+                            let owner = if part {
+                                owners.get(&start).map(|owner| owner.owner)
+                            } else {
+                                Some(start)
+                            };
+                            (start, end, owner)
+                        })
+                        .collect(),
+                )
+            }
+            "pe" => self.read_pe_x64_function_rows(MAX_ROWS),
+            _ => None,
+        }
+    }
+
+    /// Every row of the exception directory as `(start, end, function)`
+    /// (see [`Self::x64_function_rows`]); `None` past `limit` rows or when
+    /// a read of the directory fails.
+    fn read_pe_x64_function_rows(&self, limit: usize) -> Option<Vec<(u64, u64, Option<u64>)>> {
+        const ROW: usize = 12;
+        let layout = self.pe64_layout()?;
+        let directory = layout.exception_directory?;
+        let base = layout.image_base;
+        let read = |rva: u64, length: u64| {
+            let bytes = self
+                .read_mapped_bytes(base.checked_add(rva)?, usize::try_from(length).ok()?)
+                .ok()?;
+            Some(bytes.bytes)
+        };
+        let rows = usize::try_from(directory.end.saturating_sub(directory.start)).ok()? / ROW;
+        if rows > limit {
+            return None;
+        }
+        let per_read = MAX_MAPPED_BYTE_READ / ROW;
+        let mut found = Vec::with_capacity(rows);
+        let mut row = 0;
+        while row < rows {
+            let count = per_read.min(rows - row);
+            let chunk = self
+                .read_mapped_bytes(directory.start + (row * ROW) as u64, count * ROW)
+                .ok()?;
+            if chunk.bytes.len() != count * ROW {
+                return None;
+            }
+            for bytes in chunk.bytes.as_chunks::<ROW>().0 {
+                let dword = |at: usize| {
+                    u64::from(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
+                };
+                let (begin, end, unwind) = (dword(0), dword(4), dword(8));
+                if begin == 0 || unwind == 0 || end <= begin {
+                    continue;
+                }
+                let (Some(start), Some(stop)) = (base.checked_add(begin), base.checked_add(end))
+                else {
+                    continue;
+                };
+                // A chained row belongs to its chain's root; a chain that
+                // does not read belongs to no function.
+                let chained = if unwind & 1 != 0 {
+                    true
+                } else {
+                    match read(unwind, 1) {
+                        Some(header) if !header.is_empty() => (header[0] >> 3) & 4 != 0,
+                        _ => {
+                            found.push((start, stop, None));
+                            continue;
+                        }
+                    }
+                };
+                let owner = if chained {
+                    pe_x64_chain_root(unwind, read)
+                        .filter(|&root| root != begin)
+                        .and_then(|root| base.checked_add(root))
+                } else {
+                    Some(start)
+                };
+                found.push((start, stop, owner));
+            }
+            row += count;
+        }
+        Some(found)
+    }
+
     /// Every chained row of the exception directory, by start, with the
     /// start of the row its chain ends at; at most `limit` rows are read.
     /// Rows and unwind records are read through the mapped image, one at a

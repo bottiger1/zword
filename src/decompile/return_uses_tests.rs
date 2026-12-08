@@ -225,6 +225,152 @@ fn too_many_call_sites_give_no_answer() {
     );
 }
 
+/// A `jmp rel32` at `from` to `to`, as bytes.
+fn jmp(from: u64, to: u64) -> [u8; 5] {
+    let mut bytes = call(from, to);
+    bytes[0] = 0xe9;
+    bytes
+}
+
+/// An index of `pieces` (offset from 0x1000, bytes) in int3 padding, with
+/// the unwind rows `rows` (offsets from 0x1000), each its own function.
+fn functions(pieces: &[(u64, Vec<u8>)], rows: &[(u64, u64)]) -> CallerIndex {
+    let mut bytes = vec![0xcc_u8; 0x200];
+    for (offset, piece) in pieces {
+        bytes[*offset as usize..*offset as usize + piece.len()].copy_from_slice(piece);
+    }
+    let mut index = CallerIndex::scan(vec![(0x1000, bytes)], &[], None, 0);
+    index.set_rows(
+        rows.iter()
+            .map(|&(start, end)| (0x1000 + start, 0x1000 + end, Some(0x1000 + start)))
+            .collect(),
+    );
+    index
+}
+
+/// `bytes` followed by `tail`.
+fn then(bytes: &[u8], tail: &[u8]) -> Vec<u8> {
+    [bytes, tail].concat()
+}
+
+/// Rows of the wrapper chain: M at 0x00, B at 0x40, C at 0x80, D at 0x100,
+/// J at 0x180.
+const CHAIN_ROWS: &[(u64, u64)] = &[
+    (0x00, 0x40),
+    (0x40, 0x80),
+    (0x80, 0xc0),
+    (0x100, 0x140),
+    (0x180, 0x1a0),
+];
+
+/// M: `call B; <after>`; B: `call C; ret`; C: `call D; ret`; D: `ret`.
+fn chain(after: &[u8], extra: &[(u64, Vec<u8>)]) -> CallerIndex {
+    let mut pieces = vec![
+        (0x00, then(&call(0x1000, 0x1040), after)),
+        (0x40, then(&call(0x1040, 0x1080), &[0xc3])),
+        (0x80, then(&call(0x1080, 0x1100), &[0xc3])),
+        (0x100, vec![0xc3]),
+    ];
+    pieces.extend(extra.iter().cloned());
+    functions(&pieces, CHAIN_ROWS)
+}
+
+#[test]
+fn a_result_handed_on_to_callers_that_ignore_it_is_unread() {
+    // The outermost caller overwrites RAX: D's result passes through C and
+    // B and is never read.
+    let index = chain(&[0x31, 0xc0, 0xc3], &[]);
+    let unread = index.unread_result(0x1100).expect("unread");
+    assert_eq!(unread.calls, [0x1080]);
+    assert_eq!(unread.via, [0x1080]);
+    assert_eq!(index.unread_result(0x1080).expect("unread").via, [0x1040]);
+    assert!(index.unread_result(0x1040).expect("unread").via.is_empty());
+    // The outermost caller reads it: none of the three is answered.
+    let index = chain(&[0x48, 0x89, 0xc3, 0xc3], &[]);
+    for entry in [0x1040, 0x1080, 0x1100] {
+        assert_eq!(index.unread_result(entry), None, "{entry:x}");
+    }
+    // Without unwind rows a hand-on is a read, as before.
+    let bytes = |index: &CallerIndex| index.code.clone();
+    let plain = CallerIndex::scan(bytes(&chain(&[0x31, 0xc0, 0xc3], &[])), &[], None, 0);
+    assert_eq!(plain.unread_result(0x1100), None);
+    assert!(plain.unread_result(0x1040).is_some());
+}
+
+#[test]
+fn a_function_entered_past_its_entry_takes_no_hand_on() {
+    // J jumps to B's `ret`, past B's entry: B's code may run in J's frame.
+    let index = chain(
+        &[0x31, 0xc0, 0xc3],
+        &[(0x180, jmp(0x1180, 0x1045).to_vec())],
+    );
+    assert_eq!(index.unread_result(0x1100), None);
+    assert_eq!(index.unread_result(0x1080), None);
+    // B itself hands nothing on: its answer is unchanged.
+    assert!(index.unread_result(0x1040).is_some());
+    // A return in another function's rows than the call's is a read.
+    let index = functions(
+        &[
+            (0x00, then(&call(0x1000, 0x1040), &[0x31, 0xc0, 0xc3])),
+            (0x40, then(&call(0x1040, 0x1100), &jmp(0x1045, 0x1080))),
+            (0x80, vec![0xc3]),
+            (0x100, vec![0xc3]),
+        ],
+        CHAIN_ROWS,
+    );
+    assert_eq!(index.unread_result(0x1100), None);
+}
+
+#[test]
+fn functions_that_hand_a_result_to_each_other_are_answered_together() {
+    // M: `call B; xor eax, eax; ret`; B: `call C; ret`; C: `call B; ret`.
+    let index = functions(
+        &[
+            (0x00, then(&call(0x1000, 0x1040), &[0x31, 0xc0, 0xc3])),
+            (0x40, then(&call(0x1040, 0x1080), &[0xc3])),
+            (0x80, then(&call(0x1080, 0x1040), &[0xc3])),
+        ],
+        CHAIN_ROWS,
+    );
+    assert_eq!(index.unread_result(0x1080).expect("unread").via, [0x1040]);
+    assert_eq!(index.unread_result(0x1040).expect("unread").via, [0x1080]);
+    // A function that returns its own recursive call's result.
+    let index = functions(
+        &[
+            (0x00, then(&call(0x1000, 0x1040), &[0x31, 0xc0, 0xc3])),
+            (0x40, then(&call(0x1040, 0x1040), &[0xc3])),
+        ],
+        CHAIN_ROWS,
+    );
+    let unread = index.unread_result(0x1040).expect("unread");
+    assert_eq!(unread.calls, [0x1000, 0x1040]);
+    assert!(unread.via.is_empty());
+}
+
+#[test]
+fn a_tail_call_hands_the_result_to_the_jumping_function() {
+    // M: `call B; xor eax, eax; call D; xor eax, eax; ret`; B: `jmp D`.
+    let mut m = then(&call(0x1000, 0x1040), &[0x31, 0xc0]);
+    m.extend(call(0x1007, 0x1100));
+    m.extend([0x31, 0xc0, 0xc3]);
+    let pieces = |m: Vec<u8>| {
+        vec![
+            (0x00, m),
+            (0x40, jmp(0x1040, 0x1100).to_vec()),
+            (0x100, vec![0xc3]),
+        ]
+    };
+    let index = functions(&pieces(m.clone()), CHAIN_ROWS);
+    let unread = index.unread_result(0x1100).expect("unread");
+    assert_eq!(unread.calls, [0x1007]);
+    assert!(unread.jumps.is_empty());
+    assert_eq!(unread.via, [0x1040]);
+    // B's caller reads the result.
+    m[5..7].copy_from_slice(&[0x50, 0x90]);
+    let index = functions(&pieces(m), CHAIN_ROWS);
+    assert_eq!(index.unread_result(0x1100), None);
+}
+
 #[test]
 fn floating_point_result_registers_are_recognised() {
     let writes = |bytes: &[u8]| bytes_write_float(0x1000, bytes);
@@ -313,6 +459,7 @@ fn unread(calls: &[u64], jumps: &[u64]) -> Option<UnreadResult> {
         calls: calls.to_vec(),
         jumps: jumps.to_vec(),
         float_handed_on: false,
+        via: Vec::new(),
     })
 }
 

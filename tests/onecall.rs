@@ -813,6 +813,60 @@ fn elf_cold_parts_print_as_their_owner_s_part() {
     }
 }
 
+/// `tests/fixtures/void_returns` (see its README): a result each caller
+/// hands on to callers that overwrite it is no result, on ELF and on PE,
+/// through returns and through a tail jump; a result that is read stays.
+#[test]
+fn a_result_handed_on_to_callers_that_ignore_it_is_void() {
+    for (file, functions) in [
+        (
+            "void.so",
+            [
+                ("0x1480", true),
+                ("0x1490", true),
+                ("0x14b0", true),
+                ("0x14d0", true),
+                ("0x14e0", false),
+            ],
+        ),
+        (
+            "void.dll",
+            [
+                ("0x180001010", true),
+                ("0x180001020", true),
+                ("0x180001050", true),
+                ("0x180001070", true),
+                ("0x180001080", false),
+            ],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/void_returns")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-void-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", false);
+        let row = |address: &str| {
+            rows.iter()
+                .find(|row| row.0 == address)
+                .unwrap_or_else(|| panic!("{file}: no row {address}"))
+        };
+        for (address, void) in functions {
+            let (_, status, text, _) = row(address);
+            assert_eq!(status, "complete", "{file} {address}: {text}");
+            let name = format!("sub_{}(", address.trim_start_matches("0x"));
+            let header = text
+                .lines()
+                .find(|line| line.contains(&name))
+                .unwrap_or_else(|| panic!("{file} {address}: {text}"));
+            let expected = if void { "void " } else { "uint64_t " };
+            assert!(header.starts_with(expected), "{file} {address}: {text}");
+        }
+    }
+}
+
 #[test]
 fn decompile_prints_the_quiet_view_unless_asked_for_the_verbose_text() {
     let bytes =
