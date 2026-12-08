@@ -1062,7 +1062,12 @@ fn hide_saves(
                 CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 | CallConvention::Ppc32Sysv
             );
             let mips = crate::mips64_ir::convention_variant(convention);
-            let width: u16 = if convention == CallConvention::Ppc32Sysv
+            // Microsoft x64 keeps the low 128 bits of XMM6-XMM15 across a
+            // call; a save stores all of them (`movaps`/`movdqa`).
+            let vector = convention == CallConvention::MicrosoftX64 && root.starts_with("xmm");
+            let width: u16 = if vector {
+                128
+            } else if convention == CallConvention::Ppc32Sysv
                 || matches!(convention, CallConvention::I386(_))
             {
                 32
@@ -1088,6 +1093,7 @@ fn hide_saves(
                 || function.value(v).bits != width
                 || !(convention.preserves_register(root) || link)
                 || frame.escapes(offset)
+                || (vector && frame.escapes(offset.saturating_add(8)))
                 || read
                     .iter()
                     .any(|&(start, bytes)| start < end && offset < start.saturating_add(bytes))

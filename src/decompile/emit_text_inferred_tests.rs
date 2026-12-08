@@ -352,6 +352,35 @@ fn a_system_v_function_has_no_home_space() {
     assert!(!after.contains("home_"), "{after}");
 }
 
+#[test]
+fn a_saved_and_restored_xmm6_is_a_hidden_save() {
+    // movaps [rsp-0x18], xmm6; xorps xmm6, xmm6; movaps xmm6, [rsp-0x18];
+    // ret: XMM6 is preserved by the Microsoft x64 convention.
+    let graph = block(&[
+        &[0x0f, 0x29, 0x74, 0x24, 0xe8],
+        &[0x0f, 0x57, 0xf6],
+        &[0x0f, 0x28, 0x74, 0x24, 0xe8],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(!after.contains("= xmm6"), "{after}");
+    assert!(!after.contains("rsp - 0x18"), "{after}");
+    assert!(after.contains("saves of xmm6 not shown"), "{after}");
+}
+
+#[test]
+fn an_xmm6_save_read_back_into_another_register_stays() {
+    // movaps [rsp-0x18], xmm6; mov rax, [rsp-0x18]; ret: the slot is read.
+    let graph = block(&[
+        &[0x0f, 0x29, 0x74, 0x24, 0xe8],
+        &[0x48, 0x8b, 0x44, 0x24, 0xe8],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(after.contains("xmm6"), "{after}");
+    assert!(!after.contains("saves of xmm6"), "{after}");
+}
+
 // The struct-types layer (`PassSet::STRUCT_TYPES`).
 
 /// The text under the dispatcher before the struct-types layer and under
