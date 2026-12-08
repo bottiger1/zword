@@ -183,8 +183,11 @@ fn sweep_staging(directory: &Path) {
     }
 }
 
-/// Stage `body` with its digest and rename it over `target`.
-fn publish(directory: &Path, target: &Path, body: &[u8]) -> Result<()> {
+/// Stage `body` with its digest and rename it over `target`. With `sync`
+/// the file and its directory entry are flushed to disk first; without it
+/// a crash can leave the file torn or absent, which its digest and the
+/// readers treat as no file.
+fn publish(directory: &Path, target: &Path, body: &[u8], sync: bool) -> Result<()> {
     let staged = staging_path(directory);
     let write = || -> Result<()> {
         #[cfg(windows)]
@@ -199,7 +202,9 @@ fn publish(directory: &Path, target: &Path, body: &[u8]) -> Result<()> {
         file.write_all(b"\n")?;
         file.write_all(format!("{:x}", Sha256::digest(body)).as_bytes())?;
         file.write_all(b"\n")?;
-        file.sync_all()?;
+        if sync {
+            file.sync_all()?;
+        }
         Ok(())
     };
     if let Err(error) = write() {
@@ -215,7 +220,7 @@ fn publish(directory: &Path, target: &Path, body: &[u8]) -> Result<()> {
         }
         return Err(error).with_context(|| format!("publishing {}", target.display()));
     }
-    if let Some(parent) = target.parent() {
+    if sync && let Some(parent) = target.parent() {
         store::sync_directory(parent)?;
     }
     Ok(())
@@ -639,6 +644,7 @@ pub fn save_model(
         &directory,
         &directory.join(format!("model-{key}.json")),
         &body,
+        true,
     )
 }
 
@@ -760,10 +766,14 @@ pub fn save_calls(root: &Path, binary_id: &str, key: &str, record: &CallsRecord)
         return Ok(());
     }
     let directory = directory(root, binary_id, true)?.context("no class model directory")?;
+    // A record is a cache of what its key computes: a lost or torn one is
+    // computed again, so it is not flushed (a first export writes one per
+    // function with indirect calls).
     publish(
         &directory,
         &directory.join("calls").join(format!("{key}.json")),
         &body,
+        false,
     )
 }
 
@@ -1029,11 +1039,17 @@ mod tests {
         let mut stored = to_stored(&id, "index", false, &model());
         stored.vtables[0].class = Some(99);
         let body = serde_json::to_vec(&stored).unwrap();
-        publish(&directory, &path, &body).unwrap();
+        publish(&directory, &path, &body, true).unwrap();
         assert!(load_model(&root, &id, "index", false).unwrap().is_none());
         let mut stored = to_stored(&id, "index", false, &model());
         stored.vtables[0].end = "elsewhere".into();
-        publish(&directory, &path, &serde_json::to_vec(&stored).unwrap()).unwrap();
+        publish(
+            &directory,
+            &path,
+            &serde_json::to_vec(&stored).unwrap(),
+            true,
+        )
+        .unwrap();
         assert!(load_model(&root, &id, "index", false).unwrap().is_none());
         // Truncated files.
         for length in [0, 10, 65, 66, 67] {
