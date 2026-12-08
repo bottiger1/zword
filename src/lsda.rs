@@ -48,6 +48,13 @@ pub(crate) struct CallSite {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CallSiteTable {
     pub rows: Vec<CallSite>,
+    /// Where each row's bytes are, as (offset from the table's start,
+    /// length), in the order of `rows`.
+    pub row_bytes: Vec<(usize, usize)>,
+    /// The table's virtual address and file offset, when the caller
+    /// records them.
+    pub address: u64,
+    pub file_offset: u64,
 }
 
 impl CallSiteTable {
@@ -171,6 +178,7 @@ pub(crate) fn parse(
         if table.rows.len() >= MAX_ROWS {
             return None;
         }
+        let row_start = cursor.at;
         let start = cursor.value(site_encoding)?;
         let size = cursor.value(site_encoding)?;
         let pad = cursor.value(site_encoding)?;
@@ -185,7 +193,9 @@ pub(crate) fn parse(
             landing_pad: (pad != 0).then(|| lp_start.wrapping_add(pad)),
             action,
         });
+        table.row_bytes.push((row_start, cursor.at - row_start));
     }
+    table.address = address;
     Some(table)
 }
 

@@ -1103,12 +1103,14 @@ pub struct FunctionGraph {
     pub warnings: Vec<String>,
 }
 
+mod elf_pads;
 mod go_recovery;
 mod hybrid_scope;
 mod macho_cleanup;
 mod mips_delay;
 mod pe_seh;
 mod sparc_delay;
+pub(crate) use elf_pads::{LANDING_PAD_WARNING_PREFIX, MAX_PAD_ROWS};
 pub(crate) use go_recovery::MAX_INSTRUCTIONS as MAX_GO_RECOVERY_INSTRUCTIONS;
 pub(crate) use macho_cleanup::MAX_CLEANUP_ROWS;
 pub(crate) use macho_cleanup::supported_personality as supported_macho_lsda_personality;
@@ -1703,7 +1705,7 @@ pub(crate) fn analyze_function_with_profile(
     let unwind_in_code = matches!(profile, AnalysisProfile::Current);
     // x86-64 ELF graphs of the profiles that name the analyzer with these
     // rules (`store::elf_x64_exception_entries`) end at calls to the routine
-    // that resumes unwinding.
+    // that resumes unwinding and decode their landing pads (`elf_pads`).
     let elf_eh = crate::store::elf_x64_exception_entries(profile)
         && image.info.format == "elf"
         && image.info.architecture == "x86_64";
@@ -2152,6 +2154,9 @@ fn analyze_function_as(
             verified_local_handlers,
             matches!(analysis_profile, AnalysisProfile::Current),
         );
+    }
+    if elf_eh && isa == InstructionSet::X86 && graph.format == "elf" {
+        elf_pads::append(image, &mut graph, decode_profile);
     }
     if recover_go_panic
         && isa == InstructionSet::Aarch64

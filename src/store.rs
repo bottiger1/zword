@@ -157,11 +157,13 @@ const PE_UNWIND_IN_CODE_ANALYZER: &str = concat!(
 
 /// x86-64 ELF under `AnalysisProfile::Current` and `PreXbeKernelImports`
 /// (one-function commands, sweep profile v98): calls to a statically linked
-/// routine that resumes unwinding do not return. Earlier profiles keep
+/// routine that resumes unwinding do not return (v1), and the landing pads
+/// of the function's call-site tables are decoded as detached entries
+/// (`analysis::elf_pads`, v2). Earlier profiles keep
 /// `EXTENDED_DISPATCH_ANALYZER`.
 const ELF_X64_EH_ANALYZER: &str = concat!(
     env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-elf-x64-eh-v1"
+    "+reachable-disassembly-elf-x64-eh-v2"
 );
 
 /// Whether a graph of an x86-64 ELF function analysed under `profile` has
@@ -2749,15 +2751,24 @@ fn validate_manifest(manifest: &Manifest, payload_bytes: Option<u64>) -> Result<
     if manifest.block_count != manifest.block_index.len() {
         bail!("stored block index is inconsistent");
     }
+    // The landing pads of an x86-64 ELF function (`analysis::elf_pads`):
+    // their rows may cover the function's cold parts, which lie outside its
+    // own range, and carry the actions of catches.
+    let elf_pads = manifest.analyzer_version == ELF_X64_EH_ANALYZER
+        && manifest.format == "elf"
+        && manifest.architecture == "x86_64";
     if let Some(cleanup) = &manifest.exception_cleanup
         && (cleanup.ordinary_block_count > manifest.block_count
             || cleanup.call_sites.len()
                 > if cleanup.macho_lsda_type_table.is_some() {
                     crate::macho_unwind::MAX_OWNER_ROWS
+                } else if elf_pads {
+                    crate::analysis::MAX_PAD_ROWS
                 } else {
                     crate::analysis::MAX_CLEANUP_ROWS
                 }
-            || !valid_macho_lsda_evidence(manifest, cleanup)
+            || !(elf_pads && cleanup.macho_lsda_type_table.is_none()
+                || valid_macho_lsda_evidence(manifest, cleanup))
             || cleanup.call_targets.len() > MAX_CALL_TARGETS
             || cleanup.descriptor_bytes.len()
                 != if cleanup.go_recovery.is_some() {
@@ -2813,16 +2824,23 @@ fn validate_manifest(manifest: &Manifest, payload_bytes: Option<u64>) -> Result<
                 cleanup.lsda_address.is_none() || cleanup.lsda_file_offset.is_none()
             }
             || cleanup.code_end <= manifest.entry
-            || cleanup.call_sites.iter().any(|row| {
-                row.protected_start < manifest.entry
-                    || row.protected_end > cleanup.code_end
-                    || row.protected_end < row.protected_start
-                    || (row.protected_end == row.protected_start && row.landing_pad.is_some())
-                    || row.bytes.len() > 80
-                    || row
-                        .landing_pad
-                        .is_some_and(|pad| !(manifest.entry..cleanup.code_end).contains(&pad))
-            }))
+            || (elf_pads
+                && cleanup.call_sites.iter().any(|row| {
+                    row.protected_end < row.protected_start
+                        || row.landing_pad.is_none()
+                        || row.bytes.len() > 80
+                }))
+            || !elf_pads
+                && cleanup.call_sites.iter().any(|row| {
+                    row.protected_start < manifest.entry
+                        || row.protected_end > cleanup.code_end
+                        || row.protected_end < row.protected_start
+                        || (row.protected_end == row.protected_start && row.landing_pad.is_some())
+                        || row.bytes.len() > 80
+                        || row
+                            .landing_pad
+                            .is_some_and(|pad| !(manifest.entry..cleanup.code_end).contains(&pad))
+                }))
     {
         bail!("invalid exception cleanup metadata");
     }

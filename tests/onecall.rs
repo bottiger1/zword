@@ -775,9 +775,10 @@ fn chained_unwind_parts_print_as_their_owner_s_part() {
 }
 
 /// `tests/fixtures/elf_cold/cold.so` (see its README): a cold part its
-/// function jumps into prints as one line naming the function; a part
-/// entered only from the function's landing pads keeps its text under a
-/// line that names the function.
+/// function jumps into prints as one line naming the function. So does a
+/// part entered only from the function's landing pads: the function's text
+/// shows each landing pad as a routine of its own after its body, and the
+/// routine of a pad that jumps into the part shows the part's code.
 #[test]
 fn elf_cold_parts_print_as_their_owner_s_part() {
     let bytes =
@@ -795,32 +796,20 @@ fn elf_cold_parts_print_as_their_owner_s_part() {
     );
     let owner = text("0x1bb4");
     assert!(owner.contains("return 0xffffffff;"), "{owner}");
-    for (part, owner) in [
-        ("0x1a8b", "cleaned"),
-        ("0x1ac3", "guarded"),
-        ("0x1b58", "unlikely_path"),
+    for (part, owner, address) in [
+        ("0x1a8b", "cleaned", "0x1a50"),
+        ("0x1ac3", "guarded", "0x1aa0"),
+        ("0x1b58", "unlikely_path", "0x1b00"),
     ] {
-        let shown = text(part);
-        let mut lines = shown.lines();
         assert_eq!(
-            lines.next(),
-            Some(
-                format!(
-                    "// part of {owner}: cold part entered from its landing pads (observed); \
-                     not reached by its graph"
-                )
-                .as_str()
-            ),
-            "{shown}"
+            text(part),
+            format!("// part of {owner}: cold part entered from its landing pads (observed)\n"),
         );
-        assert!(
-            lines.any(|line| line.contains("_Unwind_Resume(")),
-            "{shown}"
-        );
-    }
-    // The functions themselves are not parts.
-    for function in ["0x1a50", "0x1aa0", "0x1b00"] {
-        assert!(!text(function).contains("// part of"), "{function}");
+        let shown = text(address);
+        // The functions themselves are not parts.
+        assert!(!shown.contains("// part of"), "{shown}");
+        assert!(shown.contains("\n// landing pad 0x"), "{shown}");
+        assert!(shown.contains("_Unwind_Resume("), "{shown}");
     }
 }
 

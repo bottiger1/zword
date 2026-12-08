@@ -53,6 +53,10 @@ use super::SourceLine;
 
 /// Continuations rendered for one function. One with more is partial.
 const MAX_SECTIONS: usize = 64;
+/// Landing pads rendered for one x86-64 ELF function. One with more is
+/// partial. A pad is usually a few calls long; the instruction bound below
+/// still applies.
+const MAX_ELF_PADS: usize = 256;
 /// Instructions of all routines together, as a multiple of the function's
 /// own instruction count, and the least such bound. The routines repeat the
 /// ordinary blocks they reach.
@@ -144,8 +148,10 @@ pub(super) fn warnings(graph: &FunctionGraph) -> Vec<String> {
 
 /// One continuation: the comment lines that say what names it, and the
 /// graph of the routine that starts there or the reason there is none.
-pub(super) struct Section {
+pub(crate) struct Section {
     pub address: u64,
+    /// The name the routine's text shows.
+    pub name: String,
     pub notes: Vec<String>,
     pub graph: Result<FunctionGraph, String>,
     /// What the handler data leaves open about this continuation although
@@ -225,7 +231,7 @@ pub(super) fn sections(graph: &FunctionGraph) -> Vec<Section> {
                     "the function has more than {MAX_SECTIONS} exception continuations"
                 ))
             } else {
-                routine(graph, cleanup, address, &warnings).and_then(|routine| {
+                routine(graph, cleanup, address, &warnings, graph.status).and_then(|routine| {
                     spent = spent.saturating_add(routine.instruction_count);
                     if spent > budget {
                         Err(format!(
@@ -241,12 +247,124 @@ pub(super) fn sections(graph: &FunctionGraph) -> Vec<Section> {
             notes.extend(open.iter().map(|reason| format!("// not analyzed: {reason}")));
             Section {
                 address,
+                name: routine_names(address).1,
                 notes,
                 graph,
                 open,
             }
         })
         .collect()
+}
+
+/// The landing-pad evidence of an x86-64 ELF graph (`analysis::elf_pads`).
+fn elf_cleanup(graph: &FunctionGraph) -> Option<&ExceptionCleanup> {
+    if graph.format != "elf" || graph.architecture != "x86_64" {
+        return None;
+    }
+    let cleanup = graph.exception_cleanup.as_deref()?;
+    let evidence = &cleanup.evidence;
+    (evidence.lsda_address.is_some()
+        && evidence.pe_scope_table.is_none()
+        && evidence.go_recovery.is_none()
+        && evidence.macho_lsda_type_table.is_none())
+    .then_some(cleanup)
+}
+
+/// The landing pads of an x86-64 ELF graph (`analysis::elf_pads`), in
+/// address order, each as a routine of its own. Empty for any other graph.
+///
+/// A pad's routine is entered with nothing known, as a PE continuation's
+/// is. Its warnings are those of the function with the detached traversal's
+/// own unprefixed, and it is partial when that traversal is.
+pub(crate) fn elf_sections(graph: &FunctionGraph) -> Vec<Section> {
+    let Some(cleanup) = elf_cleanup(graph) else {
+        return Vec::new();
+    };
+    let warnings: Vec<String> = graph
+        .warnings
+        .iter()
+        .map(|warning| {
+            warning
+                .strip_prefix(crate::analysis::LANDING_PAD_WARNING_PREFIX)
+                .unwrap_or(warning)
+                .to_owned()
+        })
+        .collect();
+    let status = if cleanup.evidence.status == AnalysisStatus::Complete {
+        graph.status
+    } else {
+        AnalysisStatus::Partial
+    };
+    let budget = graph
+        .instruction_count
+        .saturating_mul(SECTION_INSTRUCTION_FACTOR)
+        .max(MIN_SECTION_INSTRUCTIONS);
+    let mut spent = 0usize;
+    let pads: BTreeSet<u64> = cleanup
+        .evidence
+        .call_sites
+        .iter()
+        .filter_map(|row| row.landing_pad)
+        .collect();
+    pads.into_iter()
+        .enumerate()
+        .map(|(index, address)| {
+            let graph = if index >= MAX_ELF_PADS {
+                Err(format!(
+                    "the function has more than {MAX_ELF_PADS} landing pads"
+                ))
+            } else {
+                routine(graph, cleanup, address, &warnings, status).and_then(|routine| {
+                    spent = spent.saturating_add(routine.instruction_count);
+                    if spent > budget {
+                        Err(format!(
+                            "the landing pads together repeat more than {budget} instructions"
+                        ))
+                    } else {
+                        Ok(routine)
+                    }
+                })
+            };
+            Section {
+                address,
+                name: format!("landing_pad_{address:x}"),
+                notes: elf_notes(cleanup, address),
+                graph,
+                open: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// The comment lines in front of a landing pad's routine.
+fn elf_notes(cleanup: &ExceptionCleanup, address: u64) -> Vec<String> {
+    let evidence = &cleanup.evidence;
+    let rows: Vec<_> = evidence
+        .call_sites
+        .iter()
+        .filter(|row| row.landing_pad == Some(address))
+        .collect();
+    let kind = if rows.iter().all(|row| row.action.is_none()) {
+        "cleanup"
+    } else if rows.iter().all(|row| row.action.is_some()) {
+        "catch or filter"
+    } else {
+        "cleanup, catch or filter"
+    };
+    vec![
+        format!(
+            "// landing pad 0x{address:x} ({kind}): code of this function that only an exception reaches, shown as a routine of its own"
+        ),
+        format!(
+            "// observed: the call-site table at 0x{:x} sends exceptions raised in {} here",
+            evidence.lsda_address.unwrap_or_default(),
+            listed(&rows, |row| format!(
+                "0x{:x}..0x{:x}",
+                row.protected_start, row.protected_end
+            ))
+        ),
+        "// inferred: the unwinder enters it in this function's frame with the exception object in rax and its type selector in rdx; any other register it reads before writing is what the call left, shown by its name; frame slots are read through the registers that address the frame".to_owned(),
+    ]
 }
 
 /// The routine that starts at `address`: the block there, or the rest of
@@ -258,6 +376,7 @@ fn routine(
     cleanup: &ExceptionCleanup,
     address: u64,
     warnings: &[String],
+    status: AnalysisStatus,
 ) -> Result<FunctionGraph, String> {
     // Every decoded instruction of the function: its block and position.
     let mut by_instruction = BTreeMap::new();
@@ -348,7 +467,7 @@ fn routine(
         arm_mode: None,
         entry: address,
         limits: graph.limits,
-        status: graph.status,
+        status,
         boundary_confidence: graph.boundary_confidence,
         instruction_count,
         blocks,

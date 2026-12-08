@@ -108,7 +108,7 @@ pub struct GraphSideInfo {
 /// is a tail call, or an unrecovered continuation where the decompiler
 /// cannot show it as one. Each is reported, or assumed and counted, where
 /// it occurs, so none of them makes the whole function partial.
-const ACCOUNTED_GRAPH_WARNINGS: [&str; 11] = [
+const ACCOUNTED_GRAPH_WARNINGS: [&str; 12] = [
     "unresolved indirect call at ",
     "unresolved indirect branch at ",
     "interrupt or exception at ",
@@ -122,6 +122,10 @@ const ACCOUNTED_GRAPH_WARNINGS: [&str; 11] = [
     crate::x86_32_abi::CALLEE_STACK_WARNING_PREFIX,
     // Evidence about the function's language handler, not a gap.
     crate::analysis::HANDLER_PROVENANCE_PREFIX,
+    // The detached traversal of an x86-64 ELF function's landing pads: each
+    // is reported in the pad's routine, or the pad is reported as not
+    // rendered.
+    crate::analysis::LANDING_PAD_WARNING_PREFIX,
 ];
 
 fn has_unaccounted_gaps(graph: &FunctionGraph) -> bool {
@@ -698,6 +702,10 @@ fn exception_continuations(
 ) -> Vec<pe_catch::Section> {
     if profile.renders_pe_catch_continuations() {
         pe_catch::sections(graph)
+    } else if !profile.is_legacy() {
+        // The landing pads of an x86-64 ELF function, under any current
+        // profile: the graph has them only from `ELF_X64_EH_ANALYZER` on.
+        pe_catch::elf_sections(graph)
     } else {
         Vec::new()
     }
@@ -794,7 +802,7 @@ fn with_exception_continuations(
             .decompilation
             .lines
             .extend(section.notes.into_iter().map(pe_catch::comment));
-        let (from, to) = pe_catch::routine_names(address);
+        let (from, to) = (pe_catch::routine_names(address).0, section.name);
         output
             .decompilation
             .lines

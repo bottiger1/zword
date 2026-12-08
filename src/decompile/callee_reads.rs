@@ -803,8 +803,13 @@ fn owner_limits(image: &Image, owner: u64) -> Limits {
 }
 
 /// The starts of the parts of `owner` whose first instruction the
-/// owner's own graph holds, ascending. `None` when the owner cannot be
-/// traversed.
+/// owner's text shows, ascending: its ordinary graph holds it, or the
+/// routine of one of its landing pads that the owner's text renders
+/// (`pe_catch::elf_sections`). An x86-64 ELF part that starts with `nop`
+/// padding before such an instruction (a compiler keeps a landing pad off
+/// its part's first byte, whose offset 0 would mean "no pad") is covered
+/// too. A part that holds a landing pad whose routine is not rendered is
+/// not covered. `None` when the owner cannot be traversed.
 fn covered_parts(image: &Image, owner: u64) -> Option<Vec<u64>> {
     let graph = crate::analysis::analyze_function_with_profile(
         image,
@@ -814,11 +819,21 @@ fn covered_parts(image: &Image, owner: u64) -> Option<Vec<u64>> {
         None,
     )
     .ok()?;
-    let mut parts: Vec<u64> = graph
+    let pads = super::pe_catch::elf_sections(&graph);
+    let shown: std::collections::BTreeSet<u64> = graph
         .blocks
         .iter()
+        .chain(
+            pads.iter()
+                .filter_map(|section| section.graph.as_ref().ok())
+                .flat_map(|routine| &routine.blocks),
+        )
         .flat_map(|block| &block.instructions)
         .map(|record| record.address)
+        .collect();
+    let mut parts: Vec<u64> = shown
+        .iter()
+        .copied()
         .filter(|&address| {
             image.pe_x64_chained_owner(address) == Some(owner)
                 || image
@@ -826,9 +841,44 @@ fn covered_parts(image: &Image, owner: u64) -> Option<Vec<u64>> {
                     .is_some_and(|cold| cold.owner == owner)
         })
         .collect();
+    for (start, _) in crate::elf_cold_parts::parts_of(image, owner) {
+        if after_padding(image, start).is_some_and(|first| shown.contains(&first)) {
+            parts.push(start);
+        }
+    }
+    // A part that holds a landing pad the owner's text does not render is
+    // not shown whole.
+    let unrendered: Vec<u64> = pads
+        .iter()
+        .filter(|section| section.graph.is_err())
+        .map(|section| section.address)
+        .collect();
+    let ranges = &image.unwind_facts().ranges;
+    parts.retain(|start| {
+        let end = ranges.get(start).copied().unwrap_or(*start);
+        !unrendered.iter().any(|pad| (*start..end).contains(pad))
+    });
     parts.sort_unstable();
     parts.dedup();
     Some(parts)
+}
+
+/// The first instruction at or after `start` that is not a `nop`, within
+/// the first 16 bytes.
+fn after_padding(image: &Image, start: u64) -> Option<u64> {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+    let bytes = image.read_code(start, 32).ok()?;
+    let mut decoder = Decoder::with_ip(64, &bytes, start, DecoderOptions::NONE);
+    while decoder.can_decode() && decoder.ip() < start + 16 {
+        let instruction = decoder.decode();
+        if instruction.is_invalid() {
+            return None;
+        }
+        if instruction.mnemonic() != Mnemonic::Nop {
+            return Some(instruction.ip());
+        }
+    }
+    None
 }
 
 /// The argument registers the function at `entry` reads, following what

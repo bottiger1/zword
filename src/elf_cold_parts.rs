@@ -140,11 +140,24 @@ pub(crate) fn call_site_tables(image: &Image) -> BTreeMap<u64, crate::lsda::Call
             continue;
         };
         let next = starts.range(lsda + 1..).next().copied();
-        if let Some(table) = crate::lsda::parse(&mapped.bytes, lsda, owner, next) {
+        if let Some(mut table) = crate::lsda::parse(&mapped.bytes, lsda, owner, next) {
+            table.file_offset = mapped.file_offset;
             tables.insert(owner, table);
         }
     }
     tables
+}
+
+/// The parts of `owner` whose owner is known, each with the exclusive end
+/// of its unwind row, ascending.
+pub(crate) fn parts_of(image: &Image, owner: u64) -> Vec<(u64, u64)> {
+    let facts = image.unwind_facts();
+    image
+        .elf_x64_cold_owners()
+        .iter()
+        .filter(|(_, cold)| cold.owner == owner)
+        .filter_map(|(&start, _)| Some((start, *facts.ranges.get(&start)?)))
+        .collect()
 }
 
 /// The targets of the direct jumps among the first instructions of the

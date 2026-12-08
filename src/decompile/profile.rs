@@ -1321,7 +1321,7 @@ pub(crate) fn with_objc_messages_for_graph(
 }
 
 pub(crate) fn graph_has_terminal_call(graph: &crate::analysis::FunctionGraph) -> bool {
-    graph.blocks.iter().any(|block| {
+    let terminal = |block: &crate::analysis::Block| {
         block.successors.is_empty()
             && block.instructions.last().is_some_and(|instruction| {
                 // MIPS call effects may be lifted alongside the delay
@@ -1331,7 +1331,20 @@ pub(crate) fn graph_has_terminal_call(graph: &crate::analysis::FunctionGraph) ->
                     "call" | "indirect_call" | crate::analysis::MIPS_SLOT_END
                 )
             })
-    })
+    };
+    // The landing pads of an x86-64 ELF function are rendered under the
+    // function's profile (`pe_catch::elf_sections`).
+    let pads = graph
+        .exception_cleanup
+        .iter()
+        .filter(|cleanup| {
+            graph.format == "elf"
+                && graph.architecture == "x86_64"
+                && cleanup.evidence.lsda_address.is_some()
+                && cleanup.evidence.pe_scope_table.is_none()
+        })
+        .flat_map(|cleanup| &cleanup.blocks);
+    graph.blocks.iter().chain(pads).any(terminal)
 }
 
 fn without_precise_noreturn(base: &'static SemanticProfile) -> &'static SemanticProfile {
