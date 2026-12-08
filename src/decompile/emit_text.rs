@@ -993,6 +993,28 @@ impl Printer<'_> {
     /// The lane of a floating-point value: `id` itself when it is the
     /// lane or the lane is not known, its low bits otherwise.
     fn float_operand(&mut self, line: &mut Line, id: ValueId, lane: FloatLane, min: u8) {
+        // A sign idiom or a packed conversion on a register: the bits of
+        // `-x`, `fabsf(x)` or `(float)(int32_t)x`.
+        if self.floats
+            && lane != FloatLane::Register
+            && self.tree.var(id).is_none()
+            && (crate::decompile::calls::sign_idiom(self.function, id)
+                .is_some_and(|(_, _, idiom)| idiom == lane)
+                || crate::decompile::calls::packed_conversion(self.function, id)
+                    .is_some_and(|(_, _, bits)| bits == lane.bits()))
+        {
+            let value = self.function.value(id);
+            let name = if lane == FloatLane::Float {
+                "__float_bits"
+            } else {
+                "__double_bits"
+            };
+            self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+            line.text.push('(');
+            self.low_lane(line, id, lane.bits(), TOP);
+            line.text.push(')');
+            return;
+        }
         // A lane inserted into the register's other bits is the lane.
         if lane != FloatLane::Register
             && self.tree.var(id).is_none()
@@ -5000,6 +5022,9 @@ impl Printer<'_> {
                 "default MXCSR (round to nearest, exceptions masked); NaN payloads unspecified"
                     .to_owned(),
             );
+            if float::prints_fast_math_equality(self.function, self.tree) {
+                parts.push("compares assume no NaN operands (fast floating-point)".to_owned());
+            }
         }
         if self.inferred() && self.decls.layout_sized {
             parts.push(

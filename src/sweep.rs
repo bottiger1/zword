@@ -6944,7 +6944,7 @@ mod tests {
         // `callees::FORK_REVISION`.
         assert_eq!(
             legacy,
-            "f8d4b733cb63de3ffa24ee8336dddc3461f568ddee84f713d261234f590064ab"
+            "fa94fea7fdc53e543937b9feccb6a600d4c472cc9da20b35b450d96fb8c8d817"
         );
         assert_eq!(offline()?.sweep_id, legacy);
         let updated = seal(XBE_SWEEP_PROFILE)?;
@@ -8634,7 +8634,7 @@ mod tests {
         // change of 2026-12-06 moved it (docs/prototype-sources.md).
         assert_eq!(
             legacy,
-            "b78d0e028221ab6ce24790eb099d366ccf9e9a6103be809ee051380c94f0548b"
+            "039feede708b62f0a5a777f9396c408400f84b9578a576eaabc492a3d0d68b2e"
         );
         assert_ne!(legacy, current.sweep_id);
         plan.sweep_id = legacy.clone();
@@ -9452,7 +9452,7 @@ mod tests {
         // docs/prototype-sources.md).
         assert_eq!(
             profile_id_for(DiscoveryLimits::default(), &v67).unwrap(),
-            "6f6ccd84364f3be32c3ac5f5df4ba768836681c29ec24f4b3eb0e69845059f0b",
+            "14b4d091e0b9c0ab652afabad0c2f79ca1c1f94f25023628e7bed4442c240e59",
         );
         assert_ne!(
             profile_id_for(DiscoveryLimits::default(), &v67).unwrap(),

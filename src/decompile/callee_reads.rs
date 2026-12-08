@@ -668,6 +668,14 @@ impl StoredReads {
         found
     }
 
+    /// Whether the image compares floating-point values for equality
+    /// without testing for unordered operands
+    /// (`CallerIndex::fast_math_compares`).
+    pub fn fast_math_compares(&self) -> bool {
+        self.caller_index()
+            .is_some_and(|index| index.fast_math_compares())
+    }
+
     /// Whether every caller in the image ignores the result of the function
     /// at `entry` (the return-types layer, see `return_uses`), read once per
     /// process from the image's caller index, itself built once.

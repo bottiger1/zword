@@ -3930,6 +3930,8 @@ impl<'a> Builder<'a> {
                 fragment_exits: Vec::new(),
                 sysv_float_returns: false,
                 sysv_float_shared: false,
+                read_only: Default::default(),
+                fast_math: false,
             },
             block_phis: vec![Vec::new(); blocks],
             phi_inputs: HashMap::new(),

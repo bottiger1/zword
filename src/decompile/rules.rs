@@ -147,9 +147,16 @@ pub const X86_FLOAT_VALUE: RuleId = 103;
 /// Two branches on relations of one floating-point compare joined into one
 /// (`float_branches`).
 pub const FLOAT_BRANCH_JOIN: RuleId = 104;
+/// The low lane of a packed conversion read alone, as the scalar
+/// conversion of the source's low lane (`x86_packed_lane`).
+pub const X86_PACKED_LANE: RuleId = 105;
+/// A packed conversion of a register whose bits above the converted lane
+/// are zero, as the scalar conversion zero-extended
+/// (`x86_packed_zero_upper`).
+pub const X86_PACKED_ZERO_UPPER: RuleId = 106;
 
 /// One past the largest rule identifier.
-pub const RULE_ID_LIMIT: usize = 105;
+pub const RULE_ID_LIMIT: usize = 107;
 
 macro_rules! rule {
     ($id:ident, $kind:ident, $apply:ident) => {
@@ -248,6 +255,13 @@ pub static RULES: &[Rule] = &[
     ),
     rule!(BIT_TEST_UPDATE, Result, bit_test_update),
     rule!(X86_FLOAT_VALUE, Result, x86_float_value, condition),
+    rule!(X86_PACKED_LANE, Extract, x86_packed_lane, condition),
+    rule!(
+        X86_PACKED_ZERO_UPPER,
+        Result,
+        x86_packed_zero_upper,
+        condition
+    ),
 ];
 
 /// The name of a rule, including the three the driver applies itself.
@@ -1760,6 +1774,176 @@ fn x86_float_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
         lo: 0,
         into: whole,
         v: lane_value,
+    }))
+}
+
+/// The low lane of a packed conversion that a reader takes alone: the
+/// scalar conversion of the source register's low lane, which is the same
+/// number under the same MXCSR. `cvtdq2ps` is `(float)(int32_t)x` of the
+/// low doubleword, `cvtdq2pd` `(double)(int32_t)x`, `cvtps2pd` `(double)f`
+/// of the low single and `cvtpd2ps` `(float)d` of the low double: MSVC
+/// converts scalars so (`movd xmm0, eax; cvtdq2ps xmm0, xmm0`). The packed
+/// operation stays for readers of its other lanes. Only for a register
+/// source and the MXCSR the function received; a memory source keeps the
+/// packed load, whose width and alignment the scalar one would not have.
+fn x86_packed_lane(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let Op::Extract { lo: 0, v: whole } = cx.op(v) else {
+        return None;
+    };
+    let Op::Result { of, index: 0 } = cx.op(whole) else {
+        return None;
+    };
+    let (effect, reads, writes, args) = effect_of(cx, of)?;
+    let Effect::X86Float {
+        op,
+        bits,
+        integer_bits: _,
+        register,
+        source,
+    } = effect
+    else {
+        return None;
+    };
+    let scalar = match op {
+        X86FloatOp::PackedFromSigned => X86FloatOp::FromSigned,
+        X86FloatOp::PackedWiden => X86FloatOp::Widen,
+        X86FloatOp::PackedNarrow => X86FloatOp::Narrow,
+        _ => return None,
+    };
+    if writes.len() != 1 || cx.bits(v) != bits || cx.bits(whole) != 128 {
+        return None;
+    }
+    let written = cx.variable(&Variable::Register {
+        root: register.root.as_str().into(),
+    })?;
+    (writes[0] == written).then_some(())?;
+    let mxcsr = cx.variable(&Variable::Register {
+        root: "mxcsr".into(),
+    })?;
+    let control = read_arg(&reads, &args, mxcsr)?;
+    if !matches!(cx.op(control), Op::LiveIn(var) if var == mxcsr) {
+        return None;
+    }
+    let IrValue::Read { location } = &source else {
+        return None;
+    };
+    let Location::Register { slice } = location.as_ref() else {
+        return None;
+    };
+    if slice.low_bit != 0 {
+        return None;
+    }
+    let integer_bits = (scalar == X86FloatOp::FromSigned).then_some(32);
+    let from = scalar.source_bits(bits, integer_bits)?;
+    (from <= u16::from(slice.bits)).then_some(())?;
+    let lane = register_slice(cx, &reads, &args, &slice.root, 0, from)?;
+    let name = cx.value_intrinsic(ValueOp::X86Float {
+        op: scalar,
+        bits,
+        integer_bits,
+    })?;
+    cx.consume(of);
+    Some(Action::Rewrite(Op::Intrinsic {
+        name,
+        args: Box::new([lane]),
+    }))
+}
+
+/// A packed conversion whose source register holds zeroes above the lane
+/// the scalar idiom converts (`movd xmm0, eax; cvtdq2ps xmm0, xmm0`, or a
+/// scalar load before `cvtps2pd`): every other lane converts zero, which
+/// is +0.0, whose bits are zero. The register it writes is the scalar
+/// conversion of the low lane, zero-extended, under the MXCSR the function
+/// received.
+fn x86_packed_zero_upper(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let Op::Result { of, index: 0 } = cx.op(v) else {
+        return None;
+    };
+    let (effect, reads, writes, args) = effect_of(cx, of)?;
+    let Effect::X86Float {
+        op,
+        bits,
+        integer_bits,
+        register,
+        source,
+    } = effect
+    else {
+        return None;
+    };
+    let scalar = match op {
+        X86FloatOp::PackedFromSigned if integer_bits == Some(32) => X86FloatOp::FromSigned,
+        X86FloatOp::PackedWiden => X86FloatOp::Widen,
+        X86FloatOp::PackedNarrow => X86FloatOp::Narrow,
+        _ => return None,
+    };
+    if writes.len() != 1 || cx.bits(v) != 128 {
+        return None;
+    }
+    let written = cx.variable(&Variable::Register {
+        root: register.root.as_str().into(),
+    })?;
+    (writes[0] == written).then_some(())?;
+    let mxcsr = cx.variable(&Variable::Register {
+        root: "mxcsr".into(),
+    })?;
+    let control = read_arg(&reads, &args, mxcsr)?;
+    if !matches!(cx.op(control), Op::LiveIn(var) if var == mxcsr) {
+        return None;
+    }
+    let IrValue::Read { location } = &source else {
+        return None;
+    };
+    let Location::Register { slice } = location.as_ref() else {
+        return None;
+    };
+    if slice.low_bit != 0 {
+        return None;
+    }
+    let integer_bits = (scalar == X86FloatOp::FromSigned).then_some(32);
+    let from = scalar.source_bits(bits, integer_bits)?;
+    let var = cx.variable(&Variable::Register {
+        root: slice.root.as_str().into(),
+    })?;
+    let whole = read_arg(&reads, &args, var)?;
+    if cx.bits(whole) != 128 {
+        return None;
+    }
+    let Op::Ext {
+        signed: false,
+        v: low,
+    } = cx.op(whole)
+    else {
+        return None;
+    };
+    let lane = match cx.bits(low) {
+        width if width == from => low,
+        width if width < from => cx.make(
+            Op::Ext {
+                signed: false,
+                v: low,
+            },
+            from,
+            Class::Int,
+        )?,
+        _ => return None,
+    };
+    let name = cx.value_intrinsic(ValueOp::X86Float {
+        op: scalar,
+        bits,
+        integer_bits,
+    })?;
+    let converted = cx.make(
+        Op::Intrinsic {
+            name,
+            args: Box::new([lane]),
+        },
+        bits,
+        Class::Int,
+    )?;
+    cx.consume(of);
+    Some(Action::Rewrite(Op::Ext {
+        signed: false,
+        v: converted,
     }))
 }
 

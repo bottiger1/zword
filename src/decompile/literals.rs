@@ -75,6 +75,57 @@ pub trait LiteralSource {
     /// `address`: its start and name. An interior address is answered only
     /// inside an object whose symbol gives its size.
     fn data_symbol(&self, address: u64) -> Option<(u64, String)>;
+    /// Exactly `len` bytes at `address` of a section that is neither
+    /// writable nor executable (observed); `None` elsewhere.
+    fn read_only_bytes(&self, _address: u64, _len: usize) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+/// Loads of a constant address read per function by [`read_only_loads`].
+pub const MAX_READ_ONLY_LOADS: usize = 256;
+
+/// Record in `function.read_only` what each load of 4, 8 or 16 bytes at a
+/// constant address of a read-only section reads (at most
+/// [`MAX_READ_ONLY_LOADS`] loads, in block order).
+pub(crate) fn read_only_loads(function: &mut Function, callees: &dyn CalleeSource) {
+    let Some(source) = callees.constant_literals() else {
+        return;
+    };
+    let mut found = std::collections::BTreeMap::new();
+    let mut asked = 0;
+    'blocks: for block in &function.blocks {
+        for &id in &block.body {
+            let value = function.value(id);
+            let Op::Load { addr, .. } = value.op else {
+                continue;
+            };
+            if value.class != Class::Int || !matches!(value.bits, 32 | 64 | 128) {
+                continue;
+            }
+            let Some(address) = candidate(function, addr) else {
+                continue;
+            };
+            if function.value(addr).bits != 64 {
+                continue;
+            }
+            if asked >= MAX_READ_ONLY_LOADS {
+                break 'blocks;
+            }
+            asked += 1;
+            let len = usize::from(value.bits / 8);
+            let Some(bytes) = source.read_only_bytes(address, len) else {
+                continue;
+            };
+            if bytes.len() != len {
+                continue;
+            }
+            let mut word = [0_u8; 16];
+            word[..len].copy_from_slice(&bytes);
+            found.insert(id, u128::from_le_bytes(word));
+        }
+    }
+    function.read_only = found;
 }
 
 /// What a rendered constant is printed as.

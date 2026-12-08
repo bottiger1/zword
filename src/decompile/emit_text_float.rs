@@ -106,6 +106,24 @@ pub(super) fn float_vars(function: &Function, tree: &Tree) -> Vec<Option<u16>> {
     vars.into_iter().map(Option::flatten).collect()
 }
 
+/// Whether the function prints an equality of an x86 compare as `==` or
+/// `!=` under the image's no-NaN assumption (`Function::fast_math`).
+pub(super) fn prints_fast_math_equality(function: &Function, tree: &Tree) -> bool {
+    function.fast_math
+        && (0..function.values.len() as ValueId).any(|id| {
+            matches!(
+                function.value(id).op,
+                Op::FloatCmp {
+                    pred: FloatPred::Ueq | FloatPred::One,
+                    compare,
+                } if x86_float_op(function, compare).is_some()
+            ) && tree
+                .kind
+                .get(id as usize)
+                .is_some_and(|kind| *kind != Kind::Skip)
+        })
+}
+
 /// Whether the function prints an x86 SSE scalar operation as C.
 pub(super) fn prints_float_operations(function: &Function, tree: &Tree) -> bool {
     (0..function.values.len() as ValueId).any(|id| {
@@ -132,6 +150,39 @@ fn float_literal(value: u128, bits: u16) -> Option<String> {
         let float = f64::from_bits(value as u64);
         (float.is_finite() && (float == 0.0 || float.is_normal())).then(|| format!("{float:?}"))
     }
+}
+
+/// [`float_literal`], and a subnormal number as the hexadecimal literal of
+/// its exact value (`0x1p-149f`); `None` for a NaN or an infinity.
+pub(super) fn exact_float_literal(value: u128, bits: u16) -> Option<String> {
+    if let Some(text) = float_literal(value, bits) {
+        return Some(text);
+    }
+    let (sign, mantissa, exponent, suffix) = if bits == 32 {
+        let raw = value as u32;
+        (
+            raw >> 31 == 1,
+            u64::from(raw & 0x7f_ffff),
+            (raw >> 23) & 0xff,
+            "f",
+        )
+    } else {
+        let raw = value as u64;
+        (
+            raw >> 63 == 1,
+            raw & ((1 << 52) - 1),
+            ((raw >> 52) & 0x7ff) as u32,
+            "",
+        )
+    };
+    // A subnormal number is its mantissa times the least power of two.
+    let least = if bits == 32 { 149 } else { 1074 };
+    (exponent == 0 && mantissa != 0).then(|| {
+        format!(
+            "{}{mantissa:#x}p-{least}{suffix}",
+            if sign { "-" } else { "" }
+        )
+    })
 }
 
 impl Printer<'_> {
@@ -220,6 +271,20 @@ impl Printer<'_> {
             self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
             return;
         }
+        // A load of a read-only constant: its value, with its address.
+        if self.tree.var(id).is_none()
+            && value.bits == bits
+            && let Op::Load { addr, .. } = value.op
+            && let Some(constant) = function.read_only.get(&id).copied()
+            && let Some(text) = exact_float_literal(constant, bits)
+        {
+            self.cite(line, addr);
+            self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
+            if let Some(address) = self.constant(addr) {
+                line.text.push_str(&format!(" /* {address:#x} */"));
+            }
+            return;
+        }
         if self.tree.var(id).is_none() && value.bits == bits {
             match value.op {
                 // A load of the lane: through a pointer to its type.
@@ -231,15 +296,8 @@ impl Printer<'_> {
                 }
                 // The low lane of an XMM register.
                 Op::Extract { lo: 0, v } if self.bits(v) == 128 => {
-                    let name = if bits == 32 {
-                        "_mm_cvtss_f32"
-                    } else {
-                        "_mm_cvtsd_f64"
-                    };
-                    self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
-                    line.text.push('(');
-                    self.operand(line, v, TOP);
-                    line.text.push(')');
+                    self.cite(line, id);
+                    self.low_lane(line, v, bits, min);
                     return;
                 }
                 _ => {}
@@ -254,6 +312,183 @@ impl Printer<'_> {
         line.text.push('(');
         self.operand(line, id, TOP);
         line.text.push(')');
+    }
+
+    /// The low lane of `bits` of the XMM register value `id`: `-x` and
+    /// `fabsf(x)` for the sign idioms (`calls::sign_idiom`), the lane an
+    /// instruction wrote, else `_mm_cvtss_f32(id)` / `_mm_cvtsd_f64(id)`.
+    pub(super) fn low_lane(&mut self, line: &mut Line, id: ValueId, bits: u16, min: u8) {
+        let function = self.function;
+        let value = function.value(id);
+        if self.floats && self.tree.var(id).is_none() {
+            if let Some((sign, operand, lane)) = crate::decompile::calls::sign_idiom(function, id)
+                && lane.bits() == bits
+            {
+                if let Op::Bin(_, a, b) = value.op {
+                    self.cite(line, if a == operand { b } else { a });
+                }
+                match sign {
+                    crate::decompile::calls::SignOp::Negate => {
+                        let parens = UNARY < min;
+                        if parens {
+                            line.text.push('(');
+                        }
+                        self.token(line, "-", TokenKind::Operator, value.origin, value.basis);
+                        // `- -x` must not read as a decrement.
+                        let inner = if self.leads_with_minus(operand, bits) {
+                            PRIMARY
+                        } else {
+                            UNARY
+                        };
+                        self.low_lane(line, operand, bits, inner);
+                        if parens {
+                            line.text.push(')');
+                        }
+                    }
+                    crate::decompile::calls::SignOp::Absolute => {
+                        let name = if bits == 32 { "fabsf" } else { "fabs" };
+                        self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+                        line.text.push('(');
+                        self.low_lane(line, operand, bits, TOP);
+                        line.text.push(')');
+                    }
+                }
+                return;
+            }
+            if let Op::Insert { lo: 0, v, .. } | Op::Ext { signed: false, v } = value.op
+                && self.bits(v) == bits
+            {
+                self.cite(line, id);
+                self.lane_operand(line, v, bits, min);
+                return;
+            }
+        }
+        if self.floats && self.tree.var(id).is_none() {
+            // The low lane of a packed conversion: the scalar conversion of
+            // the source's low lane.
+            if let Some((op, source, to)) = crate::decompile::calls::packed_conversion(function, id)
+                && to == bits
+            {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.cite(line, id);
+                let cast = if bits == 32 { "(float)" } else { "(double)" };
+                self.token(line, cast, TokenKind::Type, value.origin, value.basis);
+                match op {
+                    X86FloatOp::FromSigned => {
+                        self.token(
+                            line,
+                            "(int32_t)",
+                            TokenKind::Type,
+                            value.origin,
+                            value.basis,
+                        );
+                        match function.value(source).op {
+                            Op::Ext { signed: false, v } | Op::Insert { lo: 0, v, .. }
+                                if self.tree.var(source).is_none() && self.bits(v) == 32 =>
+                            {
+                                self.cite(line, source);
+                                self.operand(line, v, UNARY);
+                            }
+                            _ => self.operand(line, source, UNARY),
+                        }
+                    }
+                    _ => {
+                        let from = if op == X86FloatOp::Widen { 32 } else { 64 };
+                        self.low_lane(line, source, from, UNARY);
+                    }
+                }
+                if parens {
+                    line.text.push(')');
+                }
+                return;
+            }
+        }
+        let name = if bits == 32 {
+            "_mm_cvtss_f32"
+        } else {
+            "_mm_cvtsd_f64"
+        };
+        self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+        line.text.push('(');
+        self.operand(line, id, TOP);
+        line.text.push(')');
+    }
+
+    /// Whether every reader of the 32-bit value `id` reads its bits the same
+    /// whether it is printed signed or unsigned: a variable it is assigned
+    /// to (declared with its width), a store of it, a narrower part of it,
+    /// an equality or a signed relation. A widening, a call argument, a
+    /// return or an unsigned relation would read a signed C value
+    /// differently.
+    fn read_as_own_bits(&self, id: ValueId) -> bool {
+        if self.tree.var(id).is_some() {
+            return true;
+        }
+        let function = self.function;
+        let mut any = false;
+        for block in &function.blocks {
+            for &user in block.phis.iter().chain(&block.body) {
+                // A value nothing printed reads is no reader.
+                if self.tree.kind.get(user as usize) == Some(&Kind::Skip) {
+                    continue;
+                }
+                let op = &function.value(user).op;
+                let mut reads = false;
+                op.for_each_operand(|operand| reads |= operand == id);
+                if !reads {
+                    continue;
+                }
+                any = true;
+                let same = match op {
+                    Op::Store { addr, .. } => *addr != id,
+                    Op::Extract { .. } => true,
+                    Op::Cmp { pred, .. } => matches!(
+                        pred,
+                        Pred::Eq | Pred::Ne | Pred::Slt | Pred::Sle | Pred::Sgt | Pred::Sge
+                    ),
+                    _ => false,
+                };
+                if !same {
+                    return false;
+                }
+            }
+            let mut reads = false;
+            block
+                .term
+                .for_each_operand(|operand| reads |= operand == id);
+            if reads {
+                return false;
+            }
+        }
+        any
+    }
+
+    /// Whether the low lane of `id` may print with a leading `-`: a
+    /// negation idiom, a constant or a negation.
+    fn leads_with_minus(&self, id: ValueId, bits: u16) -> bool {
+        let function = self.function;
+        if self.tree.var(id).is_some() {
+            return false;
+        }
+        if let Some((crate::decompile::calls::SignOp::Negate, ..)) =
+            crate::decompile::calls::sign_idiom(function, id)
+        {
+            return true;
+        }
+        match function.value(id).op {
+            Op::Insert { lo: 0, v, .. } | Op::Ext { signed: false, v } if self.bits(v) == bits => {
+                self.tree.var(v).is_none()
+                    && matches!(
+                        function.value(v).op,
+                        Op::Const(_) | Op::Neg(_) | Op::Load { .. }
+                    )
+            }
+            Op::Const(_) | Op::Neg(_) => true,
+            _ => false,
+        }
     }
 
     /// An x86 SSE scalar operation as C, or `false` where the text keeps
@@ -371,7 +606,11 @@ impl Printer<'_> {
                 if parens {
                     line.text.push('(');
                 }
-                self.cast(line, id, &format!("uint{width}_t"));
+                // `int x = (int)f`: where nothing reads more than the
+                // integer's own bits, the signed integer is those bits.
+                if !(width == 32 && self.bits(id) == 32 && self.read_as_own_bits(id)) {
+                    self.cast(line, id, &format!("uint{width}_t"));
+                }
                 self.cast(line, id, &format!("int{width}_t"));
                 self.lane_operand(line, a, bits, UNARY);
                 if parens {
@@ -439,6 +678,11 @@ impl Printer<'_> {
             FloatPred::Ugt => (true, "<=", RELATION),
             FloatPred::Ule => (true, ">", RELATION),
             FloatPred::Ult => (true, ">=", RELATION),
+            // An image compiled to assume no NaNs (`Function::fast_math`)
+            // compares for equality without the parity test: the
+            // relation is `==` or `!=` under that assumption.
+            FloatPred::Ueq if self.function.fast_math => (false, "==", EQUAL),
+            FloatPred::One if self.function.fast_math => (false, "!=", EQUAL),
             FloatPred::Uno | FloatPred::Ord | FloatPred::One | FloatPred::Ueq => {
                 let negate = matches!(pred, FloatPred::Ord | FloatPred::Ueq);
                 let name = if matches!(pred, FloatPred::Uno | FloatPred::Ord) {
@@ -489,5 +733,40 @@ impl Printer<'_> {
             line.text.push(')');
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exact_float_literal;
+
+    #[test]
+    fn literals_read_back_to_the_same_bits() {
+        assert_eq!(
+            exact_float_literal(0x3dcc_cccd, 32).as_deref(),
+            Some("0.1f")
+        );
+        assert_eq!(
+            exact_float_literal(0x437f_0000, 32).as_deref(),
+            Some("255.0f")
+        );
+        assert_eq!(
+            exact_float_literal(0x8000_0000, 32).as_deref(),
+            Some("-0.0f")
+        );
+        assert_eq!(
+            exact_float_literal(0x3fb9_9999_9999_999a, 64).as_deref(),
+            Some("0.1")
+        );
+        // Subnormal numbers: the mantissa times the least power of two.
+        assert_eq!(exact_float_literal(1, 32).as_deref(), Some("0x1p-149f"));
+        assert_eq!(
+            exact_float_literal(0x8040_0000, 32).as_deref(),
+            Some("-0x400000p-149f")
+        );
+        assert_eq!(exact_float_literal(1, 64).as_deref(), Some("0x1p-1074"));
+        // NaNs and infinities have no literal.
+        assert_eq!(exact_float_literal(0x7fc0_0000, 32), None);
+        assert_eq!(exact_float_literal(0x7ff0_0000_0000_0000, 64), None);
     }
 }

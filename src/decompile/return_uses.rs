@@ -135,6 +135,10 @@ pub struct CallerIndex {
     /// What the call sites and jumps of each function say on their own
     /// ([`Local`]), by entry, computed once.
     locals: std::sync::Mutex<HashMap<u64, Option<std::sync::Arc<Local>>>>,
+    /// Whether the image compares floating-point values for equality
+    /// without testing for unordered operands
+    /// ([`fast_math_compares`](Self::fast_math_compares)), computed once.
+    fast_math: std::sync::OnceLock<bool>,
 }
 
 /// What the call sites and jumps of one function say about its result,
@@ -540,6 +544,31 @@ impl CallerIndex {
             taken,
             ..Self::default()
         }
+    }
+
+    /// Whether the image's code was compiled to assume no NaN operands in
+    /// floating-point compares (MSVC `/fp:fast`, GCC and Clang
+    /// `-ffinite-math-only`): it has a `COMISS`/`UCOMISS` (or the `sd` and
+    /// VEX forms) followed by an equality test of its flags (`je`, `jne`,
+    /// `sete`, `setne`, `cmove`, `cmovne`) and none followed by a test of
+    /// the parity flag, which a compiler that keeps NaNs in mind emits with
+    /// every equality. The code is decoded linearly from the start of each
+    /// executable segment; the instructions after a compare are followed
+    /// until the flags are written again, control leaves, or six
+    /// instructions. A parity test anywhere answers no; bytes that only
+    /// decode as such a test (data in code) err toward no.
+    pub fn fast_math_compares(&self) -> bool {
+        *self.fast_math.get_or_init(|| {
+            let mut equality = false;
+            for (start, bytes) in &self.code {
+                match fast_math_scan(*start, bytes) {
+                    Scan::Parity => return false,
+                    Scan::Equality => equality = true,
+                    Scan::Nothing => {}
+                }
+            }
+            equality
+        })
     }
 
     /// Whether the entry's result is unread (see the module documentation):
@@ -995,6 +1024,75 @@ fn step(factory: &mut InstructionInfoFactory, instruction: &Instruction, live: u
         }
     }
     Some(after)
+}
+
+/// What the compares of one stretch of code test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scan {
+    Nothing,
+    /// An equality test after a floating-point compare, and no parity test.
+    Equality,
+    /// A parity test after a floating-point compare.
+    Parity,
+}
+
+/// [`CallerIndex::fast_math_compares`] over `bytes` at `start`.
+fn fast_math_scan(start: u64, bytes: &[u8]) -> Scan {
+    let mut decoder = Decoder::with_ip(64, bytes, start, DecoderOptions::NONE);
+    let mut found = Scan::Nothing;
+    let mut after: Option<u8> = None;
+    let mut instruction = Instruction::default();
+    while decoder.can_decode() {
+        let position = decoder.position();
+        decoder.decode_out(&mut instruction);
+        if instruction.is_invalid() {
+            // Resynchronise one byte on.
+            after = None;
+            let _ = decoder.set_position(position + 1);
+            decoder.set_ip(start + position as u64 + 1);
+            continue;
+        }
+        match instruction.mnemonic() {
+            Mnemonic::Comiss
+            | Mnemonic::Ucomiss
+            | Mnemonic::Comisd
+            | Mnemonic::Ucomisd
+            | Mnemonic::Vcomiss
+            | Mnemonic::Vucomiss
+            | Mnemonic::Vcomisd
+            | Mnemonic::Vucomisd => {
+                after = Some(0);
+                continue;
+            }
+            _ => {}
+        }
+        let Some(count) = after else {
+            continue;
+        };
+        match instruction.mnemonic() {
+            Mnemonic::Jp
+            | Mnemonic::Jnp
+            | Mnemonic::Setp
+            | Mnemonic::Setnp
+            | Mnemonic::Cmovp
+            | Mnemonic::Cmovnp => return Scan::Parity,
+            Mnemonic::Je
+            | Mnemonic::Jne
+            | Mnemonic::Sete
+            | Mnemonic::Setne
+            | Mnemonic::Cmove
+            | Mnemonic::Cmovne => found = Scan::Equality,
+            _ => {}
+        }
+        after = (count < 5
+            && instruction.rflags_modified() == 0
+            && matches!(
+                instruction.flow_control(),
+                FlowControl::Next | FlowControl::ConditionalBranch
+            ))
+        .then_some(count + 1);
+    }
+    found
 }
 
 /// The layer's change to a built function, before it is summarised:

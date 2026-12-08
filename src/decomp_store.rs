@@ -4002,6 +4002,12 @@ mod callee_log {
             self.inner.constant_literals()
         }
 
+        /// Not recorded, for the same reason: the answer decides only how
+        /// an equality compare prints.
+        fn fast_math_compares(&self) -> bool {
+            self.inner.fast_math_compares()
+        }
+
         /// Not recorded either: it decides only the text of a constant's
         /// one token, as `constant_literals` does.
         fn function_start(&self, address: u64) -> Option<(String, bool)> {
@@ -6653,127 +6659,127 @@ mod tests {
     const PROFILE_36_PINS: &[(&str, &str)] = &[
         (
             "straight_line_read_uses_last_definition",
-            "13cc2ca344d52c78f1299d72a255aa43a5f8df72801c4d6559d7cb1fb75de444",
+            "d010ee5ff15468ee02ede589552b99a45de5da81da559c1600eb09c880f928f4",
         ),
         (
             "arm32_return_restores_r0_in_the_same_instruction",
-            "f36c4e1e23dd60393207b63f53f51d21fcf657e5e81af4ebd58d041c9a21a630",
+            "7401fbf2931c356636db038605df8d371ecc29b0a384463fc8cd7d08d563c05a",
         ),
         (
             "xmm_writes_read_the_prior_root_only_when_preserving_lanes",
-            "92372820999d77b41ce4ff2caf1ca7a57ac29a866db661ac24b65f297768af5b",
+            "56dce5dfa16e3b90763762df340f37703740d37d70576e06ad51b444d3e4a5c4",
         ),
         (
             "instruction_effects_read_pre_instruction_state",
-            "f3f2b3a4cf19e3236d23df8877563ca170978566950effce9cbbe11cde53e580",
+            "5a2537384e0c16e1413d24131ab3d1f07a852eb5dc194ef33d4bae911c5ec46c",
         ),
         (
             "x86_bit_and_multiply_effects",
-            "d21c67436e1b25a92a37b44717d22125cd58044f754350a94e932808d81c8712",
+            "4cd01693cc94d7eebdb6c6fbb92f566ce9df0ff521121e41f69aee7be137b3eb",
         ),
         (
             "diamond_uses_predecessor_specific_phi_inputs",
-            "ebb2f0c5f88e09f6cfa5b91c4ae0f7c8e769bbfb471ae8652f2328109f31593c",
+            "d120f866cff43fd43b1aa284dcf1b5f6d80e7fbe7e153a16ecda2d19ccca3f7c",
         ),
         (
             "opaque_barrier_clobbers_registers_and_memory",
-            "23c7ca8f5a0da8861a4b9dad48a3d83e02a94861cc0256a5c813793b1a73ec7a",
+            "cba0ab11ff429c752362f7bd2cce5de3fb21760c9ea3dc57f0968556652a046a",
         ),
         (
             "x86_call_clobbers_microsoft_x64_rdi",
-            "b6d906de396e2b4d720fd9629c80277dcf506b5dcbf0af02ff32b7b902e574c1",
+            "93ec5dbb9f14da16f565ec926481efa2454f1e6b18bdbdc2a4a015765a18e617",
         ),
         (
             "x86_call_clobbers_sysv_amd64_rdi",
-            "0f6a8fc8632fddd7f39d08ef2b81e302c8424f0e6959d13c44caff9a1b8913a9",
+            "f895be6e94f272e57fb312d9569ee49227038373ba757987a451b886db46dbe3",
         ),
         (
             "x86_call_clobbers_microsoft_x64_xmm6",
-            "a52b58685b2e3c9d5c856111016cf99302704f668e443b8df043cbba42da7299",
+            "3f29098cc648c00118c631d4f2b96df726924a7015911429ed44c7891f3fe02a",
         ),
         (
             "x86_call_clobbers_sysv_amd64_xmm6",
-            "0e000d6fdc051d496916eddeeb68e480c3f1a9fc89d0ef0b39bb731658d79e55",
+            "744b2775af5a786bcf6cbea49f493eb63499a70bce946da3a47a29a863e90979",
         ),
         (
             "x86_call_clobbers_microsoft_x64_xmm5",
-            "d285fbaf349c611419e4579d0f7c72be788f51c46971da46dbc1d5a12c68bde1",
+            "9242fa064c1ad2df285b492e72a76d3b5ca30701ea575669b33e13b4849f146f",
         ),
         (
             "aapcs64_call_and_vector_v7",
-            "48ba2e6fb8514f097d3a0fc8636de80543f5864d5d825307ffd5edba0b149264",
+            "750c65da4b2b783f478f9b63d3a1dcb98dd77786e22e4c26b94952d0711c0bea",
         ),
         (
             "aapcs64_call_and_vector_v8",
-            "0db9602fadbedb20eba76193302661fa6bca1eca3656d044254fe261e2f029bc",
+            "8b2e9803db1eaae7ea9658f666ad99916786616ec2e907a92b7449e8743c8f31",
         ),
         (
             "aapcs64_call_and_vector_v15",
-            "af629ea40012c995ae003765cb3d39c5aeee159fd70b7dcace0dd2d10c330900",
+            "f08e4bdf930e48e41b53102a490bb14e90f8dfbe0d2b49ff088807d6b2a07946",
         ),
         (
             "aapcs64_call_and_vector_v16",
-            "c3d65136c4eb0bede64c2d2d73b199ea2c16fa52c3777bc913d2a6c620ee4467",
+            "582f810fdd7b10e077cd56b7f9f2dc2d84ae489db70187106ed6c7ad85f67614",
         ),
         (
             "go_call_0_go_internal_amd64",
-            "aaa2236905b4ca57f487b4a6c084195c29072b4ee647945244da51d44516e8e8",
+            "ac8ab0b8bb964bc2c3700444c45308df89637a9f47d61db6fe26a647b659f671",
         ),
         (
             "go_call_1_go_internal_arm64",
-            "36e46d282040800a9464c2f6a2a8ceda3a8ef4744073a3c7d0ffa62e6b5a28d8",
+            "ed1bce6c8d7e6190d07652eb09a37d3052045421a59f4b0729cdb5b66418b17a",
         ),
         (
             "go_call_2_go_unresolved",
-            "85b497108069c041d60f061f353fa01bc4d10750dd8cf8783585b01c05f5df6a",
+            "df90b5524dc64b12d879a48078842c375ce16d0cd7cba10e6e42dfffd4635bf2",
         ),
         (
             "go_call_3_go_unresolved",
-            "2038f834af62ed076a1a9445f6e2a321de6ad3cecc6e3cbe7f560f5965eb7194",
+            "ba8552ba65513701d6829752975e8465d1f1f30d87825d7c27af2f58273ae2f8",
         ),
         (
             "entry_loop_phi_includes_external_state_and_backedge",
-            "c4b927777d9556e31cc5120831ce5b6cbeb24bbc5561b59ff01f660789e24205",
+            "86807fd842f204db7ec7c87c0357cfb6100dd982424363873fddbf9511d1a7e3",
         ),
         (
             "bounded_opaque_clobbers_only_its_listed_state",
-            "999ecde593e853d1dde724d22ac1af772af17615d1052b7841e8d85fadd79c5a",
+            "4c7ed7ca4baeff5270ec9090bb1c3f46d584dc6e090a79956f2997d07e1c4c72",
         ),
         (
             "bounded_opaque_with_an_unbounded_effect",
-            "329a48718c25976a2f4eada95c9fa7e508eb76e0ddf64b751cf2ab54a631ac12",
+            "2a116e901c9c55ca4c78d5fe7b06ce8260a30fa3257c33bedff75018cf4c24b1",
         ),
         (
             "bounded_instruction_keeps_its_modeled_writes",
-            "6dde28f5ea75d8dc0f708b515577204c8ae9335e76d276259428cd08a632eced",
+            "0de67c3831e021b072ee9cf8df3cf371b518e31fcd72b85af011afc0e9de448e",
         ),
         (
             "x86_core_effects_bind_reads_and_ordered_outputs",
-            "bcc0aa69f558911f7f692641e298665c17947c1728b91838deffb23abd646a41",
+            "cc2efcac3d48bcdabdb78fefa15c1e0fa8c17dc325c40ab6acbc1d817c876ab1",
         ),
         (
             "counted_loop_with_store",
-            "2574444855df5c7b2ac3b4f2e39881718a892a882551dc51a133460826c68ca7",
+            "918d7d38d634dd5ffcc57b10cb5a7e52336c612842956fbbd717fcc005e11e16",
         ),
         (
             "diamond_with_dead_variable_and_call",
-            "dc70ff091f3eaede0e45877cdb7433dad53065f040a2030608166c9afc6588df",
+            "b55377ea3c2427189b987609ffa51d53c48b5efd9e834c202680464c74f26c1d",
         ),
         (
             "nested_loops_and_leaving_edge",
-            "5de3a0494e7f63f43dd6daf1c748793ed14b554d3c13503741d36133a915e1e6",
+            "f2a74b25cc3244d31b4ed587e4bafa9fbab10f66b307c828213bb618e19cfdbd",
         ),
         (
             "emit_diamond",
-            "57deee19b7ca24d942c583fd5f1e295d600c1749da96f96a5982a41e1749b6dc",
+            "2d23a332cab4c5aedb766998d98242c8c61a094f05e2e40d2cdec0a34035a8d2",
         ),
         (
             "emit_while",
-            "32109d96aa6b97ff5ea3406900be3718dc4be9de2818eff8a93d1a7cbd42de43",
+            "36fd886afc8c4bb18015f60a6fd988389f16872fda73c07d598fe42cf45e9730",
         ),
         (
             "emit_do_while",
-            "bd321e379ae3888cc703550280503af6b0c7868f7d8db11e6b53397d7a1c61b8",
+            "edf80055bfcfaa639c6452e3f40664d9550f93f80c8307f3b0535f00199f3243",
         ),
     ];
 

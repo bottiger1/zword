@@ -55,6 +55,8 @@ impl Sketch {
                 fragment_exits: Vec::new(),
                 sysv_float_returns: false,
                 sysv_float_shared: false,
+                read_only: Default::default(),
+                fast_math: false,
             },
             block: 0,
             current: 0,
@@ -1728,6 +1730,8 @@ fn every_rule_keeps_the_value_on_all_8_bit_inputs() {
                 | COND_COMPARE_EXCHANGE
                 | BIT_TEST_UPDATE
                 | X86_FLOAT_VALUE
+                | X86_PACKED_LANE
+                | X86_PACKED_ZERO_UPPER
         ) {
             continue;
         }
@@ -1826,6 +1830,8 @@ fn every_rule_keeps_the_value_on_100_000_random_inputs_per_width() {
                 | COND_COMPARE_EXCHANGE
                 | BIT_TEST_UPDATE
                 | X86_FLOAT_VALUE
+                | X86_PACKED_LANE
+                | X86_PACKED_ZERO_UPPER
         ) {
             continue;
         }

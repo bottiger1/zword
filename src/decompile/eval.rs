@@ -2112,6 +2112,29 @@ impl Machine {
                     self.stage_register(staged, index, register, value, false)?;
                 }
             }
+            // A packed conversion: each lane as the scalar one.
+            Effect::X86Float {
+                op,
+                bits,
+                integer_bits,
+                register,
+                source,
+            } if matches!(
+                op,
+                X86FloatOp::PackedFromSigned | X86FloatOp::PackedWiden | X86FloatOp::PackedNarrow
+            ) =>
+            {
+                let value = match self.value(source)? {
+                    Some(source) => Some(
+                        x86_packed_conversion(*op, *bits, *integer_bits, source)
+                            .ok_or_else(|| Unmodeled("malformed x86 float effect".into()))?,
+                    ),
+                    None => None,
+                };
+                staged.mark(Key::Register("mxcsr_status".to_owned()), index);
+                staged.registers.push(("mxcsr_status".to_owned(), None));
+                self.stage_register(staged, index, register, value, false)?;
+            }
             other => return unmodeled(effect_name(other)),
         }
         Ok(())
@@ -2650,6 +2673,39 @@ pub(crate) fn x86_scalar_float(
         | X86FloatOp::PackedToSigned
         | X86FloatOp::PackedToSignedTruncate => return None,
     })
+}
+
+/// CVTDQ2PS, CVTDQ2PD, CVTPS2PD and CVTPD2PS of `source` under the default
+/// MXCSR: each lane converted as the scalar conversion converts it, the
+/// lanes above the results zero. `None` for another operation.
+pub(crate) fn x86_packed_conversion(
+    op: X86FloatOp,
+    bits: u16,
+    integer_bits: Option<u16>,
+    source: u128,
+) -> Option<u128> {
+    let (scalar, from, lanes) = match (op, bits, integer_bits) {
+        (X86FloatOp::PackedFromSigned, 32, Some(32)) => (X86FloatOp::FromSigned, 32, 4),
+        (X86FloatOp::PackedFromSigned, 64, Some(32)) => (X86FloatOp::FromSigned, 32, 2),
+        (X86FloatOp::PackedWiden, 64, None) => (X86FloatOp::Widen, 32, 2),
+        (X86FloatOp::PackedNarrow, 32, None) => (X86FloatOp::Narrow, 64, 2),
+        _ => return None,
+    };
+    let to = if scalar == X86FloatOp::Narrow {
+        32
+    } else {
+        bits
+    };
+    let mut result = 0u128;
+    for lane in 0..lanes {
+        let input = (source >> (lane * from)) & mask(from);
+        let ScalarFloat::Lane(output) = x86_scalar_float(scalar, to, integer_bits, 0, input)?
+        else {
+            return None;
+        };
+        result |= (output & mask(to)) << (lane * to);
+    }
+    Some(result)
 }
 
 /// A HIR value intrinsic on operands given with their widths.

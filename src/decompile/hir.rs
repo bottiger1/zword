@@ -1088,6 +1088,18 @@ pub struct Function {
     /// a call or jump (`xmm_results::Sites::shared`): no result is certain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sysv_float_shared: bool,
+    /// What loads of 4, 8 or 16 bytes at a constant address in a section
+    /// that is neither writable nor executable read, by load: the bytes
+    /// cannot change at run time (`literals::read_only_loads`). Filled
+    /// before the text is made; not stored.
+    #[serde(skip)]
+    pub read_only: std::collections::BTreeMap<ValueId, u128>,
+    /// The image's floating-point equality compares never test for
+    /// unordered operands (`CalleeSource::fast_math_compares`): a relation
+    /// that is true for unordered operands or false for them prints as
+    /// `==` or `!=` under the assumption that there are none. Not stored.
+    #[serde(skip)]
+    pub fast_math: bool,
 }
 
 fn is_zero(value: &usize) -> bool {

@@ -458,7 +458,8 @@ fn pe_x64_packed_conversion_lifts_in_fresh_sweep_and_selected_paths() {
     )
     .unwrap();
     assert_eq!(page.schema_version, 48);
-    // The pseudocode names the conversion; nothing is left unknown.
+    // The low lane is the scalar conversion of the source's; nothing is
+    // left unknown.
     let text = zword::decomp_store::read_decompilation_page(store, &id, 0x1_4000_1000, pin, 0, 64)
         .unwrap()
         .lines
@@ -466,7 +467,10 @@ fn pe_x64_packed_conversion_lifts_in_fresh_sweep_and_selected_paths() {
         .map(|line| line.text.clone())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("packed_from_signed"), "{text}");
+    assert!(
+        text.contains("__double_bits((double)(int32_t)(uint32_t)xmm0)"),
+        "{text}"
+    );
     assert!(!text.contains("unknown"), "{text}");
 }
 

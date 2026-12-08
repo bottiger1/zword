@@ -1368,6 +1368,22 @@ pub(crate) fn native(
                     discharge_terminal_noreturn_abi(&mut function, side);
                 }
                 calls::keep_checked_results(&mut function);
+                // What loads of read-only constants read (floating-point
+                // literals and sign masks).
+                super::literals::read_only_loads(&mut function, callees);
+                // Whether an equality compare that does not test for NaNs
+                // is `==` (asked only of a function that has one).
+                if function.values.iter().any(|value| {
+                    matches!(
+                        value.op,
+                        Op::FloatCmp {
+                            pred: super::hir::FloatPred::Ueq | super::hir::FloatPred::One,
+                            ..
+                        }
+                    )
+                }) {
+                    function.fast_math = callees.fast_math_compares();
+                }
                 // The arena still has the room construction and rewriting
                 // needed; most of those values are gone, and nothing from
                 // here on adds one.

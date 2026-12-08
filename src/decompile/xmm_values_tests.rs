@@ -855,6 +855,25 @@ fn scalar_float_operations_and_compares_keep_the_ir_values() {
             RET,
         ]),
     ));
+    // MSVC's scalar conversions through packed ones: movd xmm0, ecx;
+    // cvtdq2ps xmm0, xmm0; movss xmm1, [rdx]; cvtps2pd xmm1, xmm1;
+    // movsd xmm2, [rdx+8]; cvtpd2ps xmm2, xmm2; addss xmm0, xmm2;
+    // movss [rdx], xmm0; movsd [rdx+8], xmm1; ret
+    cases.push((
+        "packed".to_owned(),
+        block(&[
+            &[0x66, 0x0f, 0x6e, 0xc1],
+            &[0x0f, 0x5b, 0xc0],
+            &[0xf3, 0x0f, 0x10, 0x0a],
+            &[0x0f, 0x5a, 0xc9],
+            &[0xf2, 0x0f, 0x10, 0x52, 0x08],
+            &[0x66, 0x0f, 0x5a, 0xd2],
+            &[0xf3, 0x0f, 0x58, 0xc2],
+            &[0xf3, 0x0f, 0x11, 0x02],
+            &[0xf2, 0x0f, 0x11, 0x4a, 0x08],
+            RET,
+        ]),
+    ));
     for (name, graph) in &cases {
         let run = run(graph);
         let text = run.text();

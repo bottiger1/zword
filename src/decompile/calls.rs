@@ -325,6 +325,13 @@ pub trait CalleeSource {
         None
     }
 
+    /// Whether the image's floating-point equality compares never test
+    /// for unordered operands (`CallerIndex::fast_math_compares`): it was
+    /// compiled to assume no NaNs. A function of the image alone.
+    fn fast_math_compares(&self) -> bool {
+        false
+    }
+
     /// The NUL-terminated string a read-only string section of the image
     /// holds starting at `address` (observed bytes), and whether it is
     /// UTF-16. A call argument equal to the address is printed as the
@@ -1106,6 +1113,53 @@ impl FloatLane {
     }
 }
 
+/// What a sign idiom does to the low lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SignOp {
+    /// XOR with the lane's sign bit: C's `-x`.
+    Negate,
+    /// AND with every bit of the lane but its sign: `fabsf(x)`/`fabs(x)`.
+    Absolute,
+}
+
+/// The sign idioms compilers emit for `-x` and `fabsf(x)` on a value in an
+/// XMM register: XORPS/PXOR with a mask whose low lane is the sign bit
+/// alone (`0x80000000` for a float, `0x8000000000000000` for a double), and
+/// ANDPS with one whose low lane is every other bit (`0x7fffffff`,
+/// `0x7fffffffffffffff`). The mask is a constant or a load of a read-only
+/// section (`Function::read_only`); its other lanes do not matter to the
+/// low lane. Gives the operation, the operand and the lane.
+pub(crate) fn sign_idiom(function: &Function, id: ValueId) -> Option<(SignOp, ValueId, FloatLane)> {
+    let value = function.value(id);
+    if value.class != Class::Int || value.bits != 128 {
+        return None;
+    }
+    let Op::Bin(op @ (BinaryOp::Xor | BinaryOp::And), a, b) = value.op else {
+        return None;
+    };
+    let mask_of = |operand: ValueId| match function.value(operand).op {
+        Op::Const(constant) => Some(constant.get()),
+        Op::Load { .. } => function.read_only.get(&operand).copied(),
+        _ => None,
+    };
+    let (operand, mask) = match mask_of(b) {
+        Some(mask) => (a, mask),
+        None => (b, mask_of(a)?),
+    };
+    let (double, single) = (mask as u64, mask as u32);
+    match op {
+        BinaryOp::Xor if double == 1 << 63 => Some((SignOp::Negate, operand, FloatLane::Double)),
+        BinaryOp::Xor if single == 1 << 31 => Some((SignOp::Negate, operand, FloatLane::Float)),
+        BinaryOp::And if double == u64::MAX >> 1 => {
+            Some((SignOp::Absolute, operand, FloatLane::Double))
+        }
+        BinaryOp::And if single == u32::MAX >> 1 => {
+            Some((SignOp::Absolute, operand, FloatLane::Float))
+        }
+        _ => None,
+    }
+}
+
 /// What the XMM register value `value` holds for the convention: the
 /// scalar lane an instruction wrote into its low end, or the register as a
 /// whole where the function only hands on what it received (an entry
@@ -1127,6 +1181,9 @@ impl FloatLane {
 /// when the other paths hand the register on whole; two different scalar
 /// lanes leave the join a register.
 fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatLane> {
+    if let Some((_, _, lane)) = sign_idiom(function, value) {
+        return Some(lane);
+    }
     match &function.value(value).op {
         Op::Ext { signed: false, v } | Op::Insert { lo: 0, v, .. } => {
             FloatLane::of_bits(function.value(*v).bits)
@@ -1202,6 +1259,75 @@ fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatL
         }
         _ => None,
     }
+}
+
+/// The scalar conversion the low lane of `value` is when `value` is the
+/// register a packed conversion wrote from a register's low lanes under the
+/// MXCSR the function received (MSVC's `cvtdq2ps xmm0, xmm0` for
+/// `(float)i`): the scalar operation, the whole source register and the
+/// width of the result's lane. The other lanes are not described.
+pub(crate) fn packed_conversion(
+    function: &Function,
+    value: ValueId,
+) -> Option<(crate::ir::X86FloatOp, ValueId, u16)> {
+    use crate::ir::X86FloatOp;
+    let Op::Result { of, index } = function.value(value).op else {
+        return None;
+    };
+    let Op::Intrinsic { name, args } = &function.value(of).op else {
+        return None;
+    };
+    let super::hir::IntrinsicDef::Effect {
+        effect,
+        reads,
+        writes,
+        ..
+    } = function.intrinsics.get(*name as usize)?
+    else {
+        return None;
+    };
+    let Effect::X86Float {
+        op,
+        bits,
+        integer_bits,
+        register,
+        source,
+    } = effect.as_ref()
+    else {
+        return None;
+    };
+    let scalar = match op {
+        X86FloatOp::PackedFromSigned if *integer_bits == Some(32) => X86FloatOp::FromSigned,
+        X86FloatOp::PackedWiden => X86FloatOp::Widen,
+        X86FloatOp::PackedNarrow => X86FloatOp::Narrow,
+        _ => return None,
+    };
+    let written = writes.get(usize::from(index))?;
+    if function.var_name(*written) != register.root || function.value(value).bits != 128 {
+        return None;
+    }
+    let crate::ir::Value::Read { location } = source else {
+        return None;
+    };
+    let crate::ir::Location::Register { slice } = location.as_ref() else {
+        return None;
+    };
+    if slice.low_bit != 0 {
+        return None;
+    }
+    let read = |root: &str| {
+        reads
+            .iter()
+            .zip(args.iter())
+            .find(|&(&var, _)| function.var_name(var) == root)
+            .map(|(&var, &arg)| (var, arg))
+    };
+    let (mxcsr, control) = read("mxcsr")?;
+    if !matches!(function.value(control).op, Op::LiveIn(same) if same == mxcsr) {
+        return None;
+    }
+    let (_, whole) = read(slice.root.as_str())?;
+    (function.value(whole).bits == 128).then_some((scalar, whole, *bits))
 }
 
 /// The value shown for the XMM register value `value` as a floating-point

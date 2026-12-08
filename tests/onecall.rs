@@ -991,6 +991,14 @@ fn scalar_float_code_prints_as_c_operators() {
                 row.0,
                 row.2
             );
+            // The compiler tests parity after its compares: no fast
+            // floating-point assumption.
+            assert!(
+                !row.2.contains("fast floating-point"),
+                "{file} {}: {}",
+                row.0,
+                row.2
+            );
         }
         let text = |address: &str| {
             let row = rows
@@ -1095,6 +1103,80 @@ fn system_v_functions_show_a_float_result_and_are_void_only_without_one() {
     );
     for row in &rows {
         assert!(!row.2.contains("void "), "{}: {}", row.0, row.2);
+    }
+}
+
+/// `tests/fixtures/float_idioms` (see its README): packed conversions of
+/// a scalar, sign masks and constants from read-only data, equality
+/// compares in an image without parity tests, and a truncated conversion
+/// stored as 32 bits.
+#[test]
+fn float_idioms_print_as_the_c_they_compile_from() {
+    for (file, expected) in [
+        (
+            "idioms.so",
+            vec![
+                (
+                    "0x20b0",
+                    "return /*float*/ __float_bits(-_mm_cvtss_f32(xmm0));",
+                ),
+                (
+                    "0x20c0",
+                    "return /*double*/ __double_bits(fabs(_mm_cvtsd_f64(xmm0)));",
+                ),
+                ("0x20d0", "_mm_cvtss_f32(xmm0) * 0.1f /* 0x1020 */"),
+                ("0x20e0", "(_mm_cvtss_f32(xmm0) == _mm_cvtss_f32(xmm1))"),
+                ("0x20f0", "*(uint32_t*)rdi = (int32_t)_mm_cvtss_f32(xmm0);"),
+            ],
+        ),
+        (
+            "idioms.dll",
+            vec![
+                (
+                    "0x180001000",
+                    "return /*float*/ __float_bits((float)(int32_t)rcx);",
+                ),
+                ("0x180001010", "__double_bits((double)*(float*)rcx)"),
+                ("0x180001020", "__float_bits((float)*(double*)rcx)"),
+                (
+                    "0x180001030",
+                    "return /*float*/ __float_bits(-_mm_cvtss_f32(xmm0));",
+                ),
+                (
+                    "0x180001040",
+                    "return /*double*/ __double_bits(fabs(_mm_cvtsd_f64(xmm0)));",
+                ),
+                (
+                    "0x180001050",
+                    "_mm_cvtss_f32(xmm0) * 0.1f /* 0x180002020 */",
+                ),
+                (
+                    "0x180001060",
+                    "(_mm_cvtss_f32(xmm0) == _mm_cvtss_f32(xmm1))",
+                ),
+                ("0x180001070", "*rdx = (int32_t)_mm_cvtss_f32(xmm0);"),
+            ],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/float_idioms")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-idioms-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for (address, line) in expected {
+            let text = complete_row(&rows, file, address);
+            assert!(text.contains(line), "{file} {address}: {text}");
+            assert!(!text.contains("__x86_float_"), "{file} {address}: {text}");
+            if text.contains(" == ") {
+                assert!(
+                    text.contains("compares assume no NaN operands (fast floating-point)"),
+                    "{file} {address}: {text}"
+                );
+            }
+        }
     }
 }
 
