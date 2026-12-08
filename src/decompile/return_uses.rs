@@ -20,8 +20,11 @@
 //!   64-bit immediate (`movabs`), a 32-bit immediate when the image's code
 //!   lies below 4 GiB at a fixed address, any 64-bit value of the image's
 //!   data segments, a PE relative virtual address in its data (exports,
-//!   unwind handlers, exception tables) other than the exception directory's
-//!   own function rows, the Control Flow Guard function table, an ELF
+//!   unwind handlers, catch handlers and unwind actions of exception tables)
+//!   other than the words that only say which code a record covers (the
+//!   exception directory's rows, unwind records and the chained rows in
+//!   them, C scope ranges, the instruction column of C++ instruction-to-state
+//!   maps: [`pe_range_words`]), the Control Flow Guard function table, an ELF
 //!   relative relocation's addend, and the image's entry point. A function
 //!   whose address may be taken has callers the image does not show (a
 //!   callback, a virtual method, an export), so it gets no answer.
@@ -156,6 +159,111 @@ struct Local {
 pub struct PeLayout {
     pub image_base: u64,
     pub exception_directory: Option<Range<u64>>,
+}
+
+/// Unwind records one index reads past the exception directory's rows.
+const MAX_UNWIND_ROWS: usize = 1 << 21;
+/// Instruction-to-state rows of C++ exception tables one index reads.
+const MAX_STATE_ROWS: usize = 1 << 22;
+const UNW_FLAG_HANDLERS: u8 = 3;
+const UNW_FLAG_CHAININFO: u8 = 4;
+
+/// The addresses of the PE data words outside the exception directory that
+/// hold a relative virtual address only to say which code a record covers,
+/// never to call it: every word of an `UNWIND_INFO` header and its unwind
+/// codes, a chained `RUNTIME_FUNCTION` after them, the begin and end of each
+/// row of a C scope table (`__C_specific_handler`) whose rows lie in the
+/// function the record describes, and the instruction column of the
+/// instruction-to-state map of a C++ `FuncInfo` (magic `0x19930520` to
+/// `0x19930522`). The handler's own address, catch handlers and unwind
+/// actions stay references: the runtime calls them.
+fn pe_range_words(data: &[(u64, Vec<u8>)], pe: &PeLayout) -> HashSet<u64> {
+    let mut words = HashSet::new();
+    let Some(directory) = pe.exception_directory.clone() else {
+        return words;
+    };
+    let read = |address: u64| -> Option<u32> {
+        data.iter().find_map(|(start, bytes)| {
+            let offset = usize::try_from(address.checked_sub(*start)?).ok()?;
+            Some(u32::from_le_bytes(
+                bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?,
+            ))
+        })
+    };
+    let rva = |value: u32| pe.image_base.wrapping_add(u64::from(value));
+    let mut state_rows = 0usize;
+    let mut row = directory.start;
+    let mut rows = 0usize;
+    while row.saturating_add(12) <= directory.end && rows < MAX_UNWIND_ROWS {
+        rows += 1;
+        let (Some(begin), Some(end), Some(unwind)) = (read(row), read(row + 4), read(row + 8))
+        else {
+            break;
+        };
+        row += 12;
+        let info = rva(unwind);
+        let Some(header) = read(info) else {
+            continue;
+        };
+        let [first, _, codes, _] = header.to_le_bytes();
+        if !matches!(first & 7, 1 | 2) {
+            continue;
+        }
+        let flags = first >> 3;
+        let length = 4 + 2 * ((u64::from(codes) + 1) & !1);
+        for offset in (0..length).step_by(4) {
+            words.insert(info + offset);
+        }
+        let after = info + length;
+        if flags & UNW_FLAG_CHAININFO != 0 {
+            words.extend([after, after + 4, after + 8]);
+            continue;
+        }
+        if flags & UNW_FLAG_HANDLERS == 0 {
+            continue;
+        }
+        let handler_data = after + 4;
+        let Some(first_word) = read(handler_data) else {
+            continue;
+        };
+        // A C scope table: a row count, then begin, end, handler and
+        // target of each row.
+        let scope_rows = (1..=256).contains(&first_word).then(|| {
+            (0..u64::from(first_word))
+                .map(|index| {
+                    let at = handler_data + 4 + 16 * index;
+                    Some((at, read(at)?, read(at + 4)?))
+                })
+                .collect::<Option<Vec<_>>>()
+        });
+        if let Some(Some(scope_rows)) = scope_rows
+            && scope_rows
+                .iter()
+                .all(|&(_, from, to)| begin <= from && from < end && from < to)
+        {
+            for (at, _, _) in scope_rows {
+                words.extend([at, at + 4]);
+            }
+            continue;
+        }
+        let function_info = rva(first_word);
+        if !read(function_info).is_some_and(|magic| (0x1993_0520..=0x1993_0522).contains(&magic)) {
+            continue;
+        }
+        let (Some(count), Some(map)) = (read(function_info + 20), read(function_info + 24)) else {
+            continue;
+        };
+        let count = count as usize;
+        if count > MAX_STATE_ROWS - state_rows {
+            break;
+        }
+        state_rows += count;
+        let map = rva(map);
+        for index in 0..count as u64 {
+            words.insert(map + 8 * index);
+        }
+    }
+    words
 }
 
 impl CallerIndex {
@@ -392,6 +500,7 @@ impl CallerIndex {
                 }
             }
         }
+        let ranges_only = pe.map(|pe| pe_range_words(data, pe)).unwrap_or_default();
         for (start, bytes) in data {
             let mut offset = 0usize;
             while offset + 4 <= bytes.len() {
@@ -407,6 +516,7 @@ impl CallerIndex {
                         .exception_directory
                         .as_ref()
                         .is_some_and(|directory| directory.contains(&address))
+                    && !ranges_only.contains(&address)
                 {
                     let rva = u32::from_le_bytes(
                         bytes[offset..offset + 4].try_into().expect("four bytes"),

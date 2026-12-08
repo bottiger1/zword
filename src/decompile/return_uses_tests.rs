@@ -188,6 +188,88 @@ fn a_pe_relative_address_takes_it_outside_the_exception_directory() {
 }
 
 #[test]
+fn pe_unwind_records_and_exception_ranges_take_no_address() {
+    let base = 0x1_4000_0000_u64;
+    let entry = base + 0x1000 + CALLEE;
+    let code = || code(base + 0x1000, &[0x31, 0xc0, 0xc3], &[]);
+    let words = |words: &[(u64, u32)]| {
+        let mut bytes = vec![0_u8; 0x500];
+        for &(offset, word) in words {
+            bytes[offset as usize..offset as usize + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        vec![(base + 0x3000, bytes)]
+    };
+    let layout = PeLayout {
+        image_base: base,
+        exception_directory: Some(base + 0x3000..base + 0x3018),
+    };
+    let f = 0x1100_u32;
+    let handler = 0x1150_u32;
+    // Two rows: the function, with a C++ handler, and a part chained to it.
+    let rows: &[(u64, u32)] = &[
+        (0x0, f),
+        (0x4, f + 1),
+        (0x8, 0x3100),
+        (0xc, 0x1180),
+        (0x10, 0x1190),
+        (0x14, 0x3200),
+        // UNWIND_INFO version 1, UNW_FLAG_EHANDLER, no codes; handler,
+        // then the FuncInfo's address.
+        (0x100, 1 | 1 << 3),
+        (0x104, handler),
+        (0x108, 0x3300),
+        // UNWIND_INFO version 1, UNW_FLAG_CHAININFO: the first row again.
+        (0x200, 1 | 4 << 3),
+        (0x204, f),
+        (0x208, f + 1),
+        (0x20c, 0x3100),
+        // FuncInfo: one instruction-to-state row naming the entry.
+        (0x310, 0),
+        (0x314, 1),
+        (0x318, 0x3400),
+        (0x400, f),
+        (0x404, u32::MAX),
+    ];
+    let mut magic = rows.to_vec();
+    magic.push((0x300, 0x1993_0522));
+    let index = CallerIndex::scan(code(), &words(&magic), Some(&layout), base);
+    assert!(!index.may_be_taken(entry));
+    assert!(index.may_be_taken(base + u64::from(handler)));
+    assert_eq!(
+        index.unread_result(entry).map(|unread| unread.calls),
+        Some(vec![base + 0x1000])
+    );
+    // Without the FuncInfo magic the row is a word like any other.
+    let index = CallerIndex::scan(code(), &words(rows), Some(&layout), base);
+    assert!(index.may_be_taken(entry));
+
+    // A C scope table: begin and end name the function's code; the filter
+    // and the target stay references.
+    let scope: &[(u64, u32)] = &[
+        (0x0, f),
+        (0x4, f + 1),
+        (0x8, 0x3100),
+        (0x100, 1 | 1 << 3),
+        (0x104, 0x1170),
+        (0x108, 1),
+        (0x10c, f),
+        (0x110, f + 1),
+        (0x114, handler),
+        (0x118, 0x1160),
+    ];
+    let index = CallerIndex::scan(code(), &words(scope), Some(&layout), base);
+    assert!(!index.may_be_taken(entry));
+    assert!(index.may_be_taken(base + u64::from(handler)));
+    assert!(index.may_be_taken(base + 0x1160));
+    // A row beginning outside the function is not its scope table.
+    let mut outside = scope.to_vec();
+    outside[6] = (0x10c, 0x1050);
+    outside[7] = (0x110, f);
+    let index = CallerIndex::scan(code(), &words(&outside), Some(&layout), base);
+    assert!(index.may_be_taken(entry));
+}
+
+#[test]
 fn jumps_to_the_entry_are_listed() {
     // jmp f at 0x1040 (rel32) and jmp short f at 0x10f0.
     let jump = {
