@@ -466,8 +466,9 @@ fn a_float_a_caller_may_hand_on_keeps_the_result() {
 #[test]
 fn the_return_types_layer_is_bit_36_over_array_types() {
     let before = profile::before_return_types();
-    let now = profile::current();
+    let now = profile::before_reloaded_selector();
     assert_eq!(now, profile::with_return_types(before));
+    assert_eq!(profile::current(), profile::with_reloaded_selector(now));
     assert_eq!(now.id, before.id | (1 << 36));
     assert!(now.has_return_types() && !before.has_return_types());
     assert!(now.has_array_types() && now.has_callee_types());

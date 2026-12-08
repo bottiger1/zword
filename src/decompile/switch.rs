@@ -15,6 +15,14 @@
 //!   records for that entry, and that destination starts one of the
 //!   jump's inferred successors.
 //!
+//! With the reloaded-selector rule (`PassSet::RELOADED_SELECTOR`), a load
+//! in the target expression counts as the selector when the guard compared
+//! a load of the same width from an address with the same expression, read
+//! in the same memory state: no store, call or other memory effect lies
+//! between the two, so they read the same bytes. Compilers emit this for
+//! `switch (p->field)`: `cmp dword [rdi + 0xe8], 6; ja ...; mov eax, dword
+//! [rdi + 0xe8]`.
+//!
 //! The case labels are then exactly the values the guard admits, so the
 //! switch needs no default: no other value reaches it. What the switch
 //! takes for granted is what the jump table evidence does: memory at the
@@ -35,6 +43,8 @@ pub const MAX_CASES: u64 = 1024;
 const MAX_EXPRESSION_NODES: usize = 64;
 /// Most bytes one load of a table entry reads.
 const MAX_LOAD_BYTES: u64 = 16;
+/// Most operations of an address expression compared with another.
+const MAX_SAME_NODES: usize = 32;
 
 /// A dispatch recovered as a switch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +189,8 @@ fn insert_bytes(
 struct Evaluate<'a> {
     function: &'a Function,
     sel: ValueId,
+    /// A load that reads the same bytes as the selector also is it.
+    reloaded: bool,
     value: u128,
     table: &'a HashMap<u64, u8>,
     /// The table bytes read so far, by address.
@@ -189,7 +201,7 @@ struct Evaluate<'a> {
 
 impl Evaluate<'_> {
     fn eval(&mut self, id: ValueId) -> Option<u128> {
-        if id == self.sel {
+        if id == self.sel || (self.reloaded && same_load(self.function, id, self.sel)) {
             return Some(self.value & mask(self.function.value(id).bits));
         }
         if let Some(&known) = self.memo.get(&id) {
@@ -267,11 +279,82 @@ impl Evaluate<'_> {
     }
 }
 
+/// Whether `a` and `b` are loads of one width, in one memory state, from
+/// addresses with the same expression.
+fn same_load(function: &Function, a: ValueId, b: ValueId) -> bool {
+    let (Some(left), Some(right)) = (
+        function.values.get(a as usize),
+        function.values.get(b as usize),
+    ) else {
+        return false;
+    };
+    match (&left.op, &right.op) {
+        (
+            Op::Load {
+                mem: left_mem,
+                addr: left_addr,
+            },
+            Op::Load {
+                mem: right_mem,
+                addr: right_addr,
+            },
+        ) => {
+            left.bits == right.bits
+                && left_mem == right_mem
+                && same_expression(function, *left_addr, *right_addr, &mut 0)
+        }
+        _ => false,
+    }
+}
+
+/// Whether two values compute the same thing from the same inputs: equal
+/// constants, one entry value, or one operation on operands that are.
+fn same_expression(function: &Function, a: ValueId, b: ValueId, nodes: &mut usize) -> bool {
+    if a == b {
+        return true;
+    }
+    *nodes += 1;
+    if *nodes > MAX_SAME_NODES {
+        return false;
+    }
+    let (Some(left), Some(right)) = (
+        function.values.get(a as usize),
+        function.values.get(b as usize),
+    ) else {
+        return false;
+    };
+    if left.bits != right.bits {
+        return false;
+    }
+    match (&left.op, &right.op) {
+        (Op::Const(x), Op::Const(y)) => x == y,
+        (Op::LiveIn(x), Op::LiveIn(y)) => x == y,
+        (Op::Bin(op, x1, y1), Op::Bin(other, x2, y2)) => {
+            op == other
+                && same_expression(function, *x1, *x2, nodes)
+                && same_expression(function, *y1, *y2, nodes)
+        }
+        (
+            Op::Ext { signed, v: x },
+            Op::Ext {
+                signed: other,
+                v: y,
+            },
+        ) => signed == other && same_expression(function, *x, *y, nodes),
+        (Op::Extract { lo, v: x }, Op::Extract { lo: other, v: y }) => {
+            lo == other && same_expression(function, *x, *y, nodes)
+        }
+        (Op::SlotAddr(x), Op::SlotAddr(y)) => x == y,
+        _ => false,
+    }
+}
+
 /// The switch of one dispatch block, if it is shown as described above.
 fn recover_one(
     function: &Function,
     dispatch: BlockId,
     evidence: &JumpTableEvidence,
+    reloaded: bool,
 ) -> Option<Switch> {
     // The HIR rule below proves a condition on an incoming branch.
     evidence.default_address?;
@@ -327,6 +410,7 @@ fn recover_one(
         let mut evaluate = Evaluate {
             function,
             sel,
+            reloaded,
             value: u128::from(value),
             table: &table,
             read: std::mem::take(&mut read),
@@ -354,7 +438,12 @@ fn recover_one(
 }
 
 /// The switches of a function from the jump tables of its graph.
-pub fn recover(function: &Function, jump_tables: &[(u64, JumpTableEvidence)]) -> Switches {
+/// `reloaded` admits a selector the dispatch loads again (see above).
+pub fn recover(
+    function: &Function,
+    jump_tables: &[(u64, JumpTableEvidence)],
+    reloaded: bool,
+) -> Switches {
     let mut switches = Switches::new();
     if jump_tables.is_empty() {
         return switches;
@@ -372,7 +461,7 @@ pub fn recover(function: &Function, jump_tables: &[(u64, JumpTableEvidence)]) ->
         let Some((_, evidence)) = jump_tables.iter().find(|(jump, _)| *jump == address) else {
             continue;
         };
-        if let Some(switch) = recover_one(function, index as BlockId, evidence) {
+        if let Some(switch) = recover_one(function, index as BlockId, evidence, reloaded) {
             switches.insert(index as BlockId, switch);
         }
     }
