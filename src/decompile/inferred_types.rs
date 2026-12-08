@@ -1403,14 +1403,20 @@ pub enum Place {
 }
 
 impl Named {
-    /// `local_<hex>` (the bytes below the entry stack pointer) or
-    /// `g_<hex>` (the address).
+    /// `local_<hex>` (the bytes below the entry stack pointer),
+    /// `home_<hex>` (the Microsoft x64 home space above the return
+    /// address) or `g_<hex>` (the address).
     pub fn name(&self) -> String {
         match self.place {
             Place::Frame(offset) if self.split => {
-                format!("local_{:x}_{}", offset.unsigned_abs(), self.bits)
+                format!(
+                    "{}_{:x}_{}",
+                    frame_prefix(offset),
+                    offset.unsigned_abs(),
+                    self.bits
+                )
             }
-            Place::Frame(offset) => format!("local_{:x}", offset.unsigned_abs()),
+            Place::Frame(offset) => format!("{}_{:x}", frame_prefix(offset), offset.unsigned_abs()),
             Place::Global(address) => format!("g_{address:x}"),
         }
     }
@@ -1429,6 +1435,12 @@ impl Named {
     }
 }
 
+/// The prefix of a frame slot's name: `home` above the return address,
+/// `local` below the entry stack pointer.
+fn frame_prefix(offset: i64) -> &'static str {
+    if offset > 0 { "home" } else { "local" }
+}
+
 /// What the frame analysis needs from the library-types layer.
 pub struct FrameInputs<'a> {
     /// Whether a frame address lies inside a declared stack buffer.
@@ -1437,6 +1449,11 @@ pub struct FrameInputs<'a> {
     pub buffers: Vec<(i64, u64)>,
     /// The width a typed pointer argument gives a stack slot.
     pub typed_slot: &'a dyn Fn(i64) -> Option<u16>,
+    /// The bytes above the return address the function owns as scratch:
+    /// the 32-byte Microsoft x64 home space, from 8 to 0x28 bytes above the
+    /// entry stack pointer, which the caller allocates for the callee to use
+    /// for any purpose; 0 elsewhere.
+    pub home: i64,
 }
 
 /// A sort key of a place.
@@ -1462,7 +1479,8 @@ impl Pass<'_> {
     /// type's width). Any other use (arithmetic, a store of the address, a
     /// comparison, an argument the prototype does not size) leaves the whole
     /// frame as memory: a callee could reach any slot through it. A slot is
-    /// named when it lies below the entry stack pointer, every access to
+    /// named when it lies below the entry stack pointer or in the Microsoft
+    /// x64 home space (`home_8` .. `home_20`), every access to
     /// it has one offset and width, no other access or buffer overlaps it,
     /// and (unless its address is taken) every path to a load of it stores
     /// it first: C leaves an automatic variable read before any assignment
@@ -1580,7 +1598,8 @@ impl Pass<'_> {
         // the address of one object. Where a prototype gives the pointer a
         // sized type, the object is that type's bytes. Otherwise it may be an
         // aggregate the callee fills: it reaches up to the next frame address
-        // the function lets go of, or to the entry stack pointer, and every
+        // the function lets go of, or to the entry stack pointer (the end of
+        // the home space for an address in it), and every
         // byte of it stays memory, unless it is exactly the slot at the
         // address (one width, the next object starting right after it):
         // that slot is the object, `&local_N`. A callee is taken to write only the object
@@ -1598,6 +1617,16 @@ impl Pass<'_> {
                     Place::Global(_) => None,
                 })
                 .collect();
+            // The top of the object an address in the frame points into:
+            // the entry stack pointer, or the end of the home space.
+            let home = frame.map_or(0, |frame| frame.home);
+            let top = |offset: i64| {
+                if home > 0 && (8..8 + home).contains(&offset) {
+                    8 + home
+                } else {
+                    0
+                }
+            };
             for &(offset, address) in &escapes {
                 let typed = frame
                     .and_then(|frame| (frame.typed_slot)(offset))
@@ -1608,8 +1637,8 @@ impl Pass<'_> {
                         .iter()
                         .copied()
                         .find(|&other| other > offset)
-                        .unwrap_or(0)
-                        .min(0),
+                        .unwrap_or(top(offset))
+                        .min(top(offset)),
                 };
                 let mut widths: Vec<u16> = Vec::new();
                 let mut elsewhere = false;
@@ -1624,6 +1653,13 @@ impl Pass<'_> {
                 widths.sort_unstable();
                 widths.dedup();
                 match widths[..] {
+                    // An address in the home space whose object reaches
+                    // the end of it may be a variadic function's
+                    // `va_start`: the callee reads on into the incoming
+                    // stack arguments.
+                    _ if typed.is_none() && home > 0 && offset > 0 && end == top(offset) => {
+                        refused.push((i128::from(offset), i128::from(end.max(offset + 1))));
+                    }
                     // The slot is the whole object: C passes the address
                     // of an object of exactly the bytes the callee may use.
                     [bits] if !elsewhere && offset + i64::from(bits / 8) == end => {
@@ -1714,10 +1750,13 @@ impl Pass<'_> {
         let overlaps = |a: (i128, i128), b: (i128, i128)| a.0 < b.1 && b.0 < a.1;
         let frame_part = |named: &Named| matches!(named.place, Place::Frame(_));
         let all = named.clone();
+        let home = i128::from(frame.map_or(0, |frame| frame.home));
         named.retain(|candidate| {
             let bytes = candidate.bytes();
             let below = match candidate.place {
-                Place::Frame(_) => bytes.1 <= 0,
+                Place::Frame(_) => {
+                    bytes.1 <= 0 || (home > 0 && bytes.0 >= 8 && bytes.1 <= 8 + home)
+                }
                 Place::Global(_) => true,
             };
             below

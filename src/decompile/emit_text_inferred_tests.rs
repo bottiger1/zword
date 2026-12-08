@@ -269,6 +269,89 @@ fn a_load_of_another_width_than_the_last_store_stays_memory() {
     assert!(!after.contains("local_8"), "{after}");
 }
 
+// The Microsoft x64 home space: entry RSP + 8 .. + 0x28.
+
+const CALL: &[u8] = &[0xe8, 0x00, 0x10, 0x00, 0x00];
+
+#[test]
+fn a_parameter_spilled_to_its_home_slot_reads_as_the_parameter() {
+    // mov [rsp+8], rcx; mov rax, [rsp+8]; ret: the slot holds RCX's entry
+    // value wherever it is read.
+    let graph = block(&[
+        &[0x48, 0x89, 0x4c, 0x24, 0x08],
+        &[0x48, 0x8b, 0x44, 0x24, 0x08],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(!after.contains("rsp + 8"), "{after}");
+    assert!(!after.contains("home_8"), "{after}");
+    has(&after, "return rcx;");
+    assert!(
+        after.contains("spills of rcx to the home space not shown"),
+        "{after}"
+    );
+}
+
+#[test]
+fn a_home_slot_holding_another_value_is_a_local() {
+    // mov [rsp+0x10], rcx; mov rax, [rsp+0x10]; ret: RCX in RDX's slot.
+    let graph = block(&[
+        &[0x48, 0x89, 0x4c, 0x24, 0x10],
+        &[0x48, 0x8b, 0x44, 0x24, 0x10],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(!after.contains("rsp + 0x10"), "{after}");
+    has(&after, "uint64_t home_10;");
+    has(&after, "home_10 = rcx;");
+    has(&after, "return home_10;");
+}
+
+#[test]
+fn a_home_slot_whose_address_is_passed_keeps_its_store() {
+    // mov [rsp+0x10], rcx; lea rcx, [rsp+0x10]; lea rdx, [rsp+0x18]; call;
+    // mov rax, [rsp+0x10]; ret: the callee may change the slot, so it is no
+    // parameter. The object at 0x18 reaches the end of the home space and
+    // may go on into the stack arguments (`va_start`): it stays memory.
+    let graph = block(&[
+        &[0x48, 0x89, 0x4c, 0x24, 0x10],
+        &[0x48, 0x8d, 0x4c, 0x24, 0x10],
+        &[0x48, 0x8d, 0x54, 0x24, 0x18],
+        CALL,
+        &[0x48, 0x8b, 0x44, 0x24, 0x10],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(!after.contains("rsp + 0x10"), "{after}");
+    has(&after, "home_10 = rcx;");
+    assert!(after.contains("(&home_10, rsp + 0x18"), "{after}");
+    has(&after, "return home_10;");
+    assert!(!after.contains("spills of"), "{after}");
+}
+
+#[test]
+fn a_home_slot_read_before_any_store_stays_memory() {
+    // mov rax, [rsp+0x18]; ret: the slot holds what the caller left.
+    let graph = block(&[&[0x48, 0x8b, 0x44, 0x24, 0x18], RET]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(after.contains("*(uint64_t*)(rsp + 0x18)"), "{after}");
+}
+
+#[test]
+fn a_system_v_function_has_no_home_space() {
+    // The same bytes as a System V function: entry RSP + 0x10 is the
+    // caller's.
+    let mut graph = block(&[
+        &[0x48, 0x89, 0x4c, 0x24, 0x10],
+        &[0x48, 0x8b, 0x44, 0x24, 0x10],
+        RET,
+    ]);
+    graph.format = "elf".to_owned();
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(after.contains("*(uint64_t*)(rsp + 0x10) = rcx;"), "{after}");
+    assert!(!after.contains("home_"), "{after}");
+}
+
 // The struct-types layer (`PassSet::STRUCT_TYPES`).
 
 /// The text under the dispatcher before the struct-types layer and under

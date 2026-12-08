@@ -51,6 +51,7 @@ mod emit_text_inferred_tests;
 pub mod eval;
 pub mod go_recovery;
 pub mod hir;
+pub mod home_space;
 pub mod inferred_types;
 pub mod library_types;
 pub mod limits;

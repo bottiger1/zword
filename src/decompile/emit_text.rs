@@ -1675,6 +1675,15 @@ impl Printer<'_> {
         let function = self.function;
         let value = function.value(id);
         let bits = value.bits;
+        // A load of a parameter's home slot reads its entry value.
+        if let Some(&entry) = self.tree.homes.loads.get(&id)
+            && let Op::Load { addr, .. } = value.op
+        {
+            self.cite(line, id);
+            self.cite(line, addr);
+            self.operand(line, entry, min);
+            return;
+        }
         if self.inferred() && self.pointer_step(line, id, min) {
             return;
         }
@@ -4952,6 +4961,12 @@ impl Printer<'_> {
                 self.tree.hidden_saves.join(", ")
             ));
         }
+        if !self.tree.homes.registers.is_empty() {
+            parts.push(format!(
+                "spills of {} to the home space not shown",
+                self.tree.homes.registers.join(", ")
+            ));
+        }
         if !parts.is_empty() {
             let mut line = Line::new(0);
             let text = format!("// assumes: {}", parts.join("; "));
@@ -5746,6 +5761,11 @@ fn emit_with(
                     .map(|rendered| rendered.buffer_extents())
                     .unwrap_or_default(),
                 typed_slot: &typed_slot,
+                home: if summary.convention == Some(crate::ir::CallConvention::MicrosoftX64) {
+                    0x20
+                } else {
+                    0
+                },
             }),
             profile.has_exact_casts(),
             // The struct-types layer names its structures after the entry.

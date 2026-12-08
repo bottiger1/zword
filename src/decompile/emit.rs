@@ -286,6 +286,9 @@ pub struct Tree {
     /// Preserved registers whose saves to the frame are not printed, in
     /// the order of their saves.
     pub hidden_saves: Vec<String>,
+    /// Microsoft x64 parameter spills to their home slots, which are not
+    /// printed, and the loads of those slots, printed as the parameter.
+    pub homes: super::home_space::Homes,
     pub stats: TreeStats,
     /// Jump table bytes the switches of the tree take as the image's
     /// read-only memory, by address.
@@ -950,6 +953,7 @@ struct Plan {
     /// Results of each effect statement, in definition order.
     binds: HashMap<ValueId, Vec<ValueId>>,
     hidden_saves: Vec<String>,
+    homes: super::home_space::Homes,
 }
 
 /// The operand of a byte swap of a whole value (`Value::ByteSwap` with one
@@ -1297,6 +1301,21 @@ fn plan(
         budget,
     )?;
     let hidden_saves = hide_saves(function, convention, &marked, &mut kind);
+    // Under the readable-declarations layer: Microsoft x64 parameter
+    // spills to their home slots are left out and the slots read as the
+    // parameters (`home_space`).
+    let homes = match convention {
+        Some(CallConvention::MicrosoftX64) if aliasing.is_some() => function
+            .vars
+            .iter()
+            .position(|var| matches!(&var.variable, Variable::Register { root } if root == "rsp"))
+            .map(|sp| super::home_space::parameter_homes(function, sp as VarId))
+            .unwrap_or_default(),
+        _ => super::home_space::Homes::default(),
+    };
+    for &store in &homes.stores {
+        kind[store as usize] = Kind::HiddenSave;
+    }
     super::condense_loads::rematerialize(
         function,
         calls,
@@ -1313,6 +1332,7 @@ fn plan(
         vars,
         binds,
         hidden_saves,
+        homes,
     })
 }
 
@@ -4688,6 +4708,7 @@ fn build_inner(
         vars: builder.plan.vars,
         label_used,
         hidden_saves: builder.plan.hidden_saves,
+        homes: builder.plan.homes,
         stats,
     })
 }

@@ -285,7 +285,7 @@ fn struct_fields<'l>(lines: impl Iterator<Item = &'l str>) -> HashMap<String, Op
 }
 
 /// The bytes of each frame slot and global the inferred-types layer names
-/// (`local_<hex>`, `local_<hex>_<bits>`, `g_<hex>`), read from their
+/// (`local_<hex>`, `local_<hex>_<bits>`, `home_<hex>`, `g_<hex>`), read from their
 /// declarations: `uint32_t local_24, local_c;`, `extern uint64_t g_6b4f0;`,
 /// or a pointer on a line of its own (`const char *local_30;`). A name two
 /// declarations give two widths has none.
@@ -296,7 +296,10 @@ fn named_widths<'l>(
     let named = |name: &str| {
         let hex =
             |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_hexdigit());
-        match name.strip_prefix("local_") {
+        match name
+            .strip_prefix("local_")
+            .or_else(|| name.strip_prefix("home_"))
+        {
             Some(rest) => match rest.split_once('_') {
                 Some((offset, bits)) => {
                     hex(offset) && !bits.is_empty() && bits.bytes().all(|b| b.is_ascii_digit())
@@ -855,9 +858,13 @@ impl Context<'_> {
         let size = *self.named_widths.get(name)?;
         let (text, kind) = match kind {
             TokenKind::Local => {
-                let hex = name.strip_prefix("local_")?;
+                let (hex, above) = match name.strip_prefix("home_") {
+                    Some(hex) => (hex, true),
+                    None => (name.strip_prefix("local_")?, false),
+                };
                 let hex = hex.split_once('_').map_or(hex, |(hex, _)| hex);
-                let offset = i64::from_str_radix(hex, 16).ok()?.checked_neg()?;
+                let offset = i64::from_str_radix(hex, 16).ok()?;
+                let offset = if above { offset } else { offset.checked_neg()? };
                 let var = self.slots.get(&offset)?.clone();
                 if self.size_of(&var.ty) != Some(size) {
                     return None;
