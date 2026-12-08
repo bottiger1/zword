@@ -679,3 +679,28 @@ fn a_home_object_reaching_into_spilled_parameters_stays_memory() {
     assert!(after.contains("rsp + 0x18"), "{after}");
     assert!(!after.contains("home_18"), "{after}");
 }
+
+#[test]
+fn a_stack_argument_stored_before_a_tail_call_stays_memory() {
+    // mov rax, [rsp+0x30]; mov [rsp+0x28], rax; jmp: the store may be the
+    // fifth argument of the function jumped to, which reads the same slot.
+    let mut graph = block(&[
+        &[0x48, 0x8b, 0x44, 0x24, 0x30],
+        &[0x48, 0x89, 0x44, 0x24, 0x28],
+        &[0xe9, 0x00, 0x10, 0x00, 0x00],
+    ]);
+    let jump = ENTRY + 10;
+    let record = graph.blocks[0].instructions.last_mut().unwrap();
+    record.flow = "jump".to_owned();
+    graph.warnings.push(format!(
+        "{}jump at 0x{jump:x} to 0x{:x}, test",
+        crate::analysis::TAIL_JUMP_WARNING_PREFIX,
+        jump + 5 + 0x1000
+    ));
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(after.contains("tail call"), "{after}");
+    assert!(
+        after.contains("*(uint64_t*)(rsp + 0x28) = stack_30;"),
+        "{after}"
+    );
+}

@@ -214,8 +214,11 @@ impl StackParams {
 /// low bits of what the variable holds; the bytes above the widest access
 /// are never read), no frame address from the return address up to the
 /// slot's end is used as a value (a callee given one could reach the
-/// slot; a `va_start` in the home space is such a use), and the function
-/// has no instruction whose effects on memory are not modeled. Like the
+/// slot; a `va_start` in the home space is such a use), the function has
+/// no instruction whose effects on memory are not modeled, and, if the
+/// slot is stored, no tail call (whose callee takes its stack arguments
+/// from the same slots, so the store may be the callee's argument rather
+/// than an assignment to the parameter). Like the
 /// names of locals, it rests on no access through another pointer
 /// reaching the slot.
 pub fn stack_parameters(function: &Function, sp: VarId, declared: &[(i64, String)]) -> StackParams {
@@ -231,6 +234,10 @@ pub fn stack_parameters(function: &Function, sp: VarId, declared: &[(i64, String
         return found;
     }
     let (accesses, let_go) = frame_uses(function, sp);
+    let tail_calls = function
+        .blocks
+        .iter()
+        .any(|block| matches!(block.term, super::hir::Terminator::TailCall { .. }));
     for (offset, name) in declared {
         let (start, end) = (*offset, *offset + 8);
         if let_go.iter().any(|&other| (0..end).contains(&other)) {
@@ -253,6 +260,8 @@ pub fn stack_parameters(function: &Function, sp: VarId, declared: &[(i64, String
             .map(|access| access.1);
         let widest = touching.iter().map(|access| access.1).max().unwrap_or(8);
         let bytes = match stores.next() {
+            // A store before a tail call may be the callee's argument.
+            Some(_) if tail_calls => continue,
             Some(first) if stores.all(|other| other == first) && first == widest => first,
             Some(_) => continue,
             None => widest,
