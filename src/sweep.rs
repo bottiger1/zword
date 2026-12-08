@@ -73,7 +73,7 @@ pub use complete::{
     SweepStopReason, default_sweep_workers, run_sweep_to_completion,
     run_sweep_to_completion_with_snapshot,
 };
-pub use export::{StagedPseudocodeExport, export_pseudocode};
+pub use export::{ExportText, StagedPseudocodeExport, export_pseudocode, export_pseudocode_as};
 
 pub const MAX_SWEEP_SLICE_CANDIDATES: usize = sweep_results::MAX_BATCH_ROWS;
 /// Maximum number of result batches that can share a pack and directory barrier.
@@ -4875,8 +4875,11 @@ fn analyze_candidate(
                             check_published,
                         )?;
                         if let Some(fresh) = fresh_text.filter(|_| !reused && staged.is_some()) {
-                            *fresh =
-                                export::FreshText::capture(&saved, &output.decompilation.lines);
+                            *fresh = export::FreshText::capture(
+                                &saved,
+                                &output.decompilation.lines,
+                                &output.decompilation.unknowns,
+                            );
                             #[cfg(test)]
                             if matches!(fault, Some(Fault::OversizedExportText))
                                 && let Some(text) = fresh

@@ -38,19 +38,10 @@ fn stored(text: &str, tokens: &[(&str, TokenKind)]) -> SourceLine {
 
 /// The text the quiet view prints for a line, `None` when left out.
 fn shown(source: &SourceLine) -> Option<String> {
-    match line(source) {
-        QuietLine::Header(header) => header,
-        QuietLine::Cut(cuts) => {
-            let mut out = String::new();
-            let mut last = 0;
-            for cut in cuts {
-                out.push_str(&source.text[last..cut.start]);
-                last = cut.end;
-            }
-            out.push_str(&source.text[last..]);
-            Some(out)
-        }
-    }
+    let text = super::quiet::stored(source).map(|text| text.into_owned());
+    // Shown as stored, the projection of the stored text is the same.
+    assert_eq!(text, project(source, &source.text));
+    text
 }
 
 #[test]

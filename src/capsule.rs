@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::batch_pack::{ContainerIndex, Kind, Located};
-use crate::sweep::{CapsulePlan, RetainedExport, SweepResult};
+use crate::sweep::{CapsulePlan, ExportText, RetainedExport, SweepResult};
 
 #[cfg(target_os = "linux")]
 pub mod bootstrap;
@@ -517,6 +517,16 @@ fn encode_native_members(
 }
 
 fn verify<'a>(bytes: &'a [u8], expected: &str, retain_members: bool) -> Result<Verified<'a>> {
+    verify_as(bytes, expected, retain_members, ExportText::Stored)
+}
+
+/// [`verify`], with an archive whose rows hold `text`.
+fn verify_as<'a>(
+    bytes: &'a [u8],
+    expected: &str,
+    retain_members: bool,
+    text: ExportText,
+) -> Result<Verified<'a>> {
     ensure!(
         valid_id(expected) && digest(bytes) == expected,
         "capsule content SHA-256 mismatch"
@@ -632,7 +642,13 @@ fn verify<'a>(bytes: &'a [u8], expected: &str, retain_members: bool) -> Result<V
             .as_ref()
             .map(|pin| take_pack(&mut packs, row.address, Kind::Semantic, pin))
             .transpose()?;
-        crate::sweep::write_capsule_row(&mut writer, &index.binary_id, &row, semantic.as_ref())?;
+        crate::sweep::write_capsule_row(
+            &mut writer,
+            &index.binary_id,
+            &row,
+            semantic.as_ref(),
+            text,
+        )?;
         match row.status {
             crate::sweep::SweepResultStatus::Complete => complete += 1,
             crate::sweep::SweepResultStatus::Partial => partial += 1,
@@ -2472,14 +2488,17 @@ pub fn supports_cold_capsule_source(source: &Path) -> bool {
 
 /// Publish a capsule as the sole authority in a fresh store root.
 pub fn cold_capsule_store(source: &str, store: &Path, output: &Path) -> Result<ColdReceipt> {
-    cold_capsule_store_with_progress(source, store, output, 1, &mut |_| {})
+    cold_capsule_store_with_progress(source, store, output, 1, ExportText::Stored, &mut |_| {})
 }
 
+/// `text` is what the rows of the archive published at `output` hold; the
+/// archive the capsule's receipt digests holds the stored text.
 pub fn cold_capsule_store_with_progress(
     source: &str,
     store: &Path,
     output: &Path,
     workers: usize,
+    text: ExportText,
     on_durable: &mut dyn FnMut(&crate::sweep::SweepRunUpdate),
 ) -> Result<ColdReceipt> {
     cold_capsule_store_as(
@@ -2487,6 +2506,7 @@ pub fn cold_capsule_store_with_progress(
         store,
         output,
         BootstrapWorkers::Explicit(workers),
+        text,
         on_durable,
         false,
     )
@@ -2506,19 +2526,22 @@ pub fn cold_bootstrap_store_with_progress(
         store,
         output,
         BootstrapWorkers::Explicit(workers),
+        ExportText::Stored,
         on_durable,
     )
 }
 
 /// Run the automatic CLI's compact writer with its typed worker selection.
+/// `text` is as for [`cold_capsule_store_with_progress`].
 pub fn cold_bootstrap_store_with_workers(
     source: &str,
     store: &Path,
     output: &Path,
     workers: BootstrapWorkers,
+    text: ExportText,
     on_durable: &mut dyn FnMut(&crate::sweep::SweepRunUpdate),
 ) -> Result<ColdReceipt> {
-    cold_capsule_store_as(source, store, output, workers, on_durable, true)
+    cold_capsule_store_as(source, store, output, workers, text, on_durable, true)
 }
 
 fn cold_capsule_store_as(
@@ -2526,6 +2549,7 @@ fn cold_capsule_store_as(
     store: &Path,
     output: &Path,
     workers: BootstrapWorkers,
+    text: ExportText,
     on_durable: &mut dyn FnMut(&crate::sweep::SweepRunUpdate),
     bootstrap_mode: bool,
 ) -> Result<ColdReceipt> {
@@ -2560,7 +2584,7 @@ fn cold_capsule_store_as(
         std::env::var_os("ZWORD_BENCH_UNNAMED_CAPSULE_STORE").is_some_and(|value| value == "1");
     if !bootstrap_mode && anonymous {
         let draft = prepare_cold(source, &store, MAX_CANDIDATES, started, workers)?;
-        return finish_capsule_store(draft, &output, on_durable, |seal, bytes, origin| {
+        return finish_capsule_store(draft, &output, text, on_durable, |seal, bytes, origin| {
             unnamed::publish(&store, seal, bytes, origin)
         });
     }
@@ -2568,7 +2592,7 @@ fn cold_capsule_store_as(
         && std::env::var_os("ZWORD_BENCH_FLAT_CAPSULE_STORE").is_some_and(|value| value == "1")
     {
         let draft = prepare_cold(source, &store, MAX_CANDIDATES, started, workers)?;
-        return finish_capsule_store(draft, &output, on_durable, |seal, bytes, origin| {
+        return finish_capsule_store(draft, &output, text, on_durable, |seal, bytes, origin| {
             flat::publish(&store, seal, bytes, origin)
         });
     }
@@ -2593,32 +2617,38 @@ fn cold_capsule_store_as(
                 };
                 let draft =
                     prepare_cold_as(source, &store, MAX_CANDIDATES, started, workers, policy)?;
-                finish_capsule_store(draft, &output, on_durable, |capsule, bytes, origin| {
-                    let write_started = Instant::now();
-                    #[cfg(target_os = "linux")]
-                    let payload = if bootstrap_mode {
-                        bootstrap::write_authority(&mut staged.writer, bytes, capsule)
-                    } else {
-                        staged.write_payload(capsule, bytes)
-                    };
-                    #[cfg(not(target_os = "linux"))]
-                    let payload = staged.write_payload(capsule, bytes);
-                    payload?;
-                    let version = staged.writer.metadata()?;
-                    let write = Interval::since(origin, write_started);
-                    let sync_started = Instant::now();
-                    let file = staged.writer.sync_all();
-                    let directory = match presync.take() {
-                        Some(worker) => worker.join().map_err(|_| {
-                            anyhow::anyhow!("private directory sync worker panicked")
-                        })?,
-                        None => staged.scratch.directory.sync_all(),
-                    };
-                    file?;
-                    directory?;
-                    let file_sync = Interval::since(origin, sync_started);
-                    staged.install(&store, &version, write, file_sync, origin, bootstrap_mode)
-                })
+                finish_capsule_store(
+                    draft,
+                    &output,
+                    text,
+                    on_durable,
+                    |capsule, bytes, origin| {
+                        let write_started = Instant::now();
+                        #[cfg(target_os = "linux")]
+                        let payload = if bootstrap_mode {
+                            bootstrap::write_authority(&mut staged.writer, bytes, capsule)
+                        } else {
+                            staged.write_payload(capsule, bytes)
+                        };
+                        #[cfg(not(target_os = "linux"))]
+                        let payload = staged.write_payload(capsule, bytes);
+                        payload?;
+                        let version = staged.writer.metadata()?;
+                        let write = Interval::since(origin, write_started);
+                        let sync_started = Instant::now();
+                        let file = staged.writer.sync_all();
+                        let directory = match presync.take() {
+                            Some(worker) => worker.join().map_err(|_| {
+                                anyhow::anyhow!("private directory sync worker panicked")
+                            })?,
+                            None => staged.scratch.directory.sync_all(),
+                        };
+                        file?;
+                        directory?;
+                        let file_sync = Interval::since(origin, sync_started);
+                        staged.install(&store, &version, write, file_sync, origin, bootstrap_mode)
+                    },
+                )
             })();
             // A prepare, encode or write error can skip the normal join.
             // Wait before dropping the writer or deleting its hidden parent.
@@ -2638,14 +2668,19 @@ fn cold_capsule_store_as(
         });
     }
     let draft = prepare_cold(source, &store, MAX_CANDIDATES, started, workers)?;
-    finish_capsule_store(draft, &output, on_durable, |capsule, bytes, origin| {
-        publish_capsule_store(&store, capsule, bytes, origin)
-    })
+    finish_capsule_store(
+        draft,
+        &output,
+        text,
+        on_durable,
+        |capsule, bytes, origin| publish_capsule_store(&store, capsule, bytes, origin),
+    )
 }
 
 fn finish_capsule_store(
     draft: PreparedCold,
     output: &Destination,
+    text: ExportText,
     on_durable: &mut dyn FnMut(&crate::sweep::SweepRunUpdate),
     commit: impl FnOnce(&str, &[u8], Instant) -> Result<OutputTiming>,
 ) -> Result<ColdReceipt> {
@@ -2668,6 +2703,11 @@ fn finish_capsule_store(
         archive_sha256: digest(&draft.archive),
         provenance: crate::store::trust::Origin::Received.into(),
     };
+    // The quiet archive is replayed from the capsule's own verified members.
+    let quiet = match text {
+        ExportText::Stored => None,
+        ExportText::Quiet => Some(verify_as(&bytes, &artifact.sha256, false, text)?.archive),
+    };
     let assemble_us = draft.assemble_us + assembly.elapsed().as_micros();
     let origin = Instant::now();
     let publication = publish_pair(
@@ -2682,7 +2722,7 @@ fn finish_capsule_store(
             Ok(timing)
         },
         output,
-        &draft.archive,
+        quiet.as_deref().unwrap_or(&draft.archive),
         origin,
     )?;
     let publish_us = origin.elapsed().as_micros();

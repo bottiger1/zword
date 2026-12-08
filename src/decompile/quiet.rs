@@ -12,7 +12,7 @@
 //! and every comment not named here. Comments are found beside the tokens
 //! of a line, never inside a string literal.
 
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 use super::{SourceLine, Unknown, tokens::TokenKind};
 
@@ -42,6 +42,24 @@ pub fn line(line: &SourceLine) -> QuietLine {
         );
     }
     QuietLine::Cut(cuts(line))
+}
+
+/// The quiet view of a stored line printed as stored (a sweep export):
+/// `None` when the line is left out.
+pub fn stored(line: &SourceLine) -> Option<Cow<'_, str>> {
+    let cuts = match self::line(line) {
+        QuietLine::Header(header) => return header.map(Cow::Owned),
+        QuietLine::Cut(cuts) if cuts.is_empty() => return Some(Cow::Borrowed(&line.text)),
+        QuietLine::Cut(cuts) => cuts,
+    };
+    let mut out = String::with_capacity(line.text.len());
+    let mut last = 0;
+    for cut in cuts {
+        out.push_str(&line.text[last..cut.start]);
+        last = cut.end;
+    }
+    out.push_str(&line.text[last..]);
+    Some(Cow::Owned(out))
 }
 
 /// The quiet view of `shown`, the text another layer (annotations, types,

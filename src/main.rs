@@ -72,6 +72,20 @@ struct SweepExportArgs {
     /// Mark a candidate failed after this many milliseconds. Defaults to 120000.
     #[arg(long)]
     candidate_deadline_ms: Option<u64>,
+    /// Export the pseudocode as stored, with every comment. By default the
+    /// rows hold the quiet view `zword decompile` prints.
+    #[arg(long)]
+    verbose: bool,
+}
+
+impl SweepExportArgs {
+    fn text(&self) -> sweep::ExportText {
+        if self.verbose {
+            sweep::ExportText::Stored
+        } else {
+            sweep::ExportText::Quiet
+        }
+    }
 }
 
 #[derive(Args)]
@@ -2499,6 +2513,7 @@ fn export_bootstrap_store(
                         &args.output,
                         &prepared,
                         &options,
+                        args.text(),
                         started,
                     );
                 }
@@ -3783,16 +3798,19 @@ fn run(command: Command) -> Result<()> {
                 sweep::run_sweep_slice(&store_path, &binary_id, &sweep_id, max_candidates)?;
             println!("{}", serde_json::to_string(&result)?);
         }
-        Command::SweepExport(SweepExportArgs {
-            binary_id,
-            output,
-            store,
-            workers,
-            max_candidates,
-            max_instructions,
-            max_scan_bytes,
-            candidate_deadline_ms,
-        }) => {
+        Command::SweepExport(args) => {
+            let text = args.text();
+            let SweepExportArgs {
+                binary_id,
+                output,
+                store,
+                workers,
+                max_candidates,
+                max_instructions,
+                max_scan_bytes,
+                candidate_deadline_ms,
+                verbose: _,
+            } = args;
             let started = std::time::Instant::now();
             validate_sweep_export_output(&output)?;
             let options = whole_sweep_options(workers, None, candidate_deadline_ms)?;
@@ -3804,7 +3822,7 @@ fn run(command: Command) -> Result<()> {
             #[cfg(target_os = "linux")]
             if !std::env::var_os("ZWORD_BENCH_AUTO_CAPSULE_STORE").is_some_and(|value| value == "1")
                 && let Some(receipt) =
-                    try_automatic_bootstrap(&binary_id, &store, &output, limits, &options)?
+                    try_automatic_bootstrap(&binary_id, &store, &output, limits, &options, text)?
             {
                 print_sweep_export(
                     &receipt.prepare,
@@ -3817,7 +3835,7 @@ fn run(command: Command) -> Result<()> {
                 return Ok(());
             }
             if let Some(receipt) =
-                benchmark_cold_capsule(&binary_id, &store, &output, limits, &options)?
+                benchmark_cold_capsule(&binary_id, &store, &output, limits, &options, text)?
             {
                 print_sweep_export(
                     &receipt.prepare,
@@ -3839,16 +3857,20 @@ fn run(command: Command) -> Result<()> {
             };
             let prepare_ms = started.elapsed().as_millis();
             let stage = std::time::Instant::now();
-            let (report, staged) = if prepared.pending > 0
-                && prepared.pending == prepared.candidate_count
-            {
-                runner.run_to_completion_with_export(&options, &mut report_sweep_update, &output)?
-            } else {
-                (
-                    runner.run_to_completion_from_store(&options, &mut report_sweep_update)?,
-                    None,
-                )
-            };
+            let (report, staged) =
+                if prepared.pending > 0 && prepared.pending == prepared.candidate_count {
+                    runner.run_to_completion_with_export_as(
+                        &options,
+                        &mut report_sweep_update,
+                        &output,
+                        text,
+                    )?
+                } else {
+                    (
+                        runner.run_to_completion_from_store(&options, &mut report_sweep_update)?,
+                        None,
+                    )
+                };
             let sweep_ms = stage.elapsed().as_millis();
             let stage = std::time::Instant::now();
             let exported = if report.stop_reason == sweep::SweepStopReason::Finished
@@ -3862,9 +3884,13 @@ fn run(command: Command) -> Result<()> {
                 };
                 Some(match from_fresh {
                     Some(rows) => rows,
-                    None => {
-                        sweep::export_pseudocode(&store, &binary_id, &prepared.sweep_id, &output)?
-                    }
+                    None => sweep::export_pseudocode_as(
+                        &store,
+                        &binary_id,
+                        &prepared.sweep_id,
+                        &output,
+                        text,
+                    )?,
                 })
             } else {
                 None
@@ -4780,6 +4806,7 @@ fn try_automatic_bootstrap(
     output: &Path,
     limits: discovery::DiscoveryLimits,
     options: &sweep::SweepRunOptions,
+    text: sweep::ExportText,
 ) -> Result<Option<capsule::ColdReceipt>> {
     // Preserve explicit worker requests. The ordinary route still receives
     // the original options if the compact draft declines.
@@ -4808,6 +4835,7 @@ fn try_automatic_bootstrap(
         root,
         output,
         workers,
+        text,
         &mut report_sweep_update,
     ) {
         Ok(receipt) => Ok(Some(receipt)),
@@ -4827,6 +4855,7 @@ fn benchmark_cold_capsule(
     output: &Path,
     limits: discovery::DiscoveryLimits,
     options: &sweep::SweepRunOptions,
+    text: sweep::ExportText,
 ) -> Result<Option<capsule::ColdReceipt>> {
     let workers = options.workers.unwrap_or_else(sweep::default_sweep_workers);
     let two_worker = workers == 2
@@ -4853,6 +4882,7 @@ fn benchmark_cold_capsule(
         store,
         output,
         workers,
+        text,
         &mut report_sweep_update,
     ) {
         Ok(receipt) => Ok(Some(receipt)),
@@ -4904,7 +4934,14 @@ fn export_packed_sweep(args: &SweepExportArgs, packed: capsule::PackedStore) -> 
         finalized_sweep(&prepared, lease.receipt().rows),
         "capsule sweep is not a finalized native export"
     );
-    replay_finalized_export(lease.root(), &output, &prepared, &options, started)
+    replay_finalized_export(
+        lease.root(),
+        &output,
+        &prepared,
+        &options,
+        args.text(),
+        started,
+    )
 }
 
 fn finalized_sweep(prepared: &sweep::SweepProgress, rows: usize) -> bool {
@@ -4921,6 +4958,7 @@ fn replay_finalized_export(
     output: &Path,
     prepared: &sweep::SweepProgress,
     options: &sweep::SweepRunOptions,
+    text: sweep::ExportText,
     started: std::time::Instant,
 ) -> Result<()> {
     let prepare_ms = started.elapsed().as_millis();
@@ -4945,7 +4983,8 @@ fn replay_finalized_export(
         elapsed_ms: 0,
     });
     let exporting = std::time::Instant::now();
-    let exported = sweep::export_pseudocode(root, &prepared.binary_id, &prepared.sweep_id, output)?;
+    let exported =
+        sweep::export_pseudocode_as(root, &prepared.binary_id, &prepared.sweep_id, output, text)?;
     print_sweep_export(
         prepared,
         &report,

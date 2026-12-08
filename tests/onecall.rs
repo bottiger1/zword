@@ -798,6 +798,125 @@ fn decompile_prints_the_quiet_view_unless_asked_for_the_verbose_text() {
     assert_eq!(quiet, expected);
 }
 
+/// One row of a `sweep-export` TSV: address, status, decoded text and
+/// details.
+type ExportRow = (String, String, String, Value);
+
+/// Export `cold`'s input from the store `store` to the new file `name`.
+fn sweep_export(cold: &Cold, store: &str, name: &str, verbose: bool) -> Vec<ExportRow> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let output = cold.store(name);
+    let mut args = vec![
+        "sweep-export",
+        cold.path.as_str(),
+        "--output",
+        output.to_str().unwrap(),
+        "--workers",
+        "1",
+    ];
+    if verbose {
+        args.push("--verbose");
+    }
+    let reply = ok(&cold.store(store), &args);
+    assert_eq!(reply["exported"], reply["candidate_count"], "{reply}");
+    fs::read_to_string(&output)
+        .unwrap()
+        .lines()
+        .map(|row| {
+            let fields: Vec<&str> = row.split('\t').collect();
+            assert_eq!(fields.len(), 4, "{row}");
+            let text = String::from_utf8(STANDARD.decode(fields[2]).unwrap()).unwrap();
+            let details = serde_json::from_str(fields[3]).unwrap();
+            (fields[0].to_owned(), fields[1].to_owned(), text, details)
+        })
+        .collect()
+}
+
+/// The quiet export of `bytes` holds the quiet view of the stored text,
+/// whether its rows were written while sweeping or read back from the
+/// store; everything else in a row is the same. Returns how many rows'
+/// texts differ.
+fn check_quiet_sweep_export(name: &str, bytes: &[u8]) -> usize {
+    let cold = Cold::new(name, bytes);
+    // A new store each: rows written as the sweep publishes them.
+    let quiet = sweep_export(&cold, "store-quiet", "quiet.tsv", false);
+    let verbose = sweep_export(&cold, "store-verbose", "verbose.tsv", true);
+    // The same stores again: rows read back from the store.
+    assert_eq!(
+        sweep_export(&cold, "store-verbose", "reread.tsv", false),
+        quiet
+    );
+    assert_eq!(
+        sweep_export(&cold, "store-quiet", "stored.tsv", true),
+        verbose
+    );
+    assert_eq!(quiet.len(), verbose.len());
+    let mut differ = 0;
+    for (quiet, verbose) in quiet.iter().zip(&verbose) {
+        assert_eq!(
+            (&quiet.0, &quiet.1, &quiet.3),
+            (&verbose.0, &verbose.1, &verbose.3)
+        );
+        let (shown, stored) = (&quiet.2, &verbose.2);
+        assert!(!shown.contains(" /* arguments inferred */"), "{shown}");
+        if shown.starts_with("// partial: ") {
+            assert_eq!(verbose.3["status"], "partial", "{shown}");
+        }
+        // Without the header and the partial line, the quiet text is the
+        // stored text less the comment after each inferred argument list
+        // and the address after each string literal.
+        let body = |text: &str, cut: bool| -> Vec<String> {
+            text.lines()
+                .filter(|line| {
+                    !line.starts_with("// assumes: ") && !line.starts_with("// partial: ")
+                })
+                .map(|line| {
+                    if cut {
+                        without_string_addresses(&line.replace(" /* arguments inferred */", ""))
+                    } else {
+                        line.to_owned()
+                    }
+                })
+                .collect()
+        };
+        assert_eq!(body(shown, false), body(stored, true), "{stored}");
+        differ += usize::from(shown != stored);
+    }
+    differ
+}
+
+/// `line` without the ` /* 0x<hex> */` after each closing quote.
+fn without_string_addresses(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(at) = rest.find("\" /* 0x") {
+        out.push_str(&rest[..=at]);
+        rest = &rest[at + 1..];
+        let digits = &rest[" /* 0x".len()..];
+        let hex = digits.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(0);
+        if hex > 0 && digits[hex..].starts_with(" */") {
+            rest = &digits[hex + " */".len()..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[test]
+fn sweep_export_rows_hold_the_quiet_view_unless_asked_for_the_stored_text() {
+    let fixture = |path: &str| fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).unwrap();
+    let pe = check_quiet_sweep_export(
+        "sweep-export-quiet-pe",
+        &fixture("tests/fixtures/pe_chained/split.exe"),
+    );
+    assert!(pe > 0);
+    // A small arm64 Mach-O: a new store takes the compact bootstrap route.
+    check_quiet_sweep_export(
+        "sweep-export-quiet-macho",
+        &fixture("tests/fixtures/macho_catch/lld-arm64-catch"),
+    );
+}
+
 #[test]
 fn win64_stack_arguments_the_callee_loads_are_not_marked() {
     let bytes =

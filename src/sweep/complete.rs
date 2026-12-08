@@ -568,10 +568,26 @@ impl SweepRunner {
         on_progress: &mut dyn FnMut(&SweepRunUpdate),
         output: &Path,
     ) -> Result<(SweepRunReport, Option<StagedPseudocodeExport>)> {
+        self.run_to_completion_with_export_as(
+            options,
+            on_progress,
+            output,
+            super::export::ExportText::Stored,
+        )
+    }
+
+    /// [`Self::run_to_completion_with_export`] with rows holding `text`.
+    pub fn run_to_completion_with_export_as(
+        &self,
+        options: &SweepRunOptions,
+        on_progress: &mut dyn FnMut(&SweepRunUpdate),
+        output: &Path,
+        text: super::export::ExportText,
+    ) -> Result<(SweepRunReport, Option<StagedPseudocodeExport>)> {
         self.run_with_export_target(
             options,
             on_progress,
-            super::export::ExportTarget::File(output),
+            super::export::ExportTarget::File(output, text),
             None,
         )
     }

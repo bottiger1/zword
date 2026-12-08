@@ -102,7 +102,7 @@ def trial(cli, artifact, expected_hash, scratch):
         export = work / "output.tsv"
         proc = subprocess.run(
             ["/usr/bin/time", "-l", cli, "sweep-export", artifact, "--store", work / "store",
-             "--workers", "1", "--output", export],
+             "--workers", "1", "--output", export, "--verbose"],
             capture_output=True, text=True, env=ENV, timeout=120,
         )
         require(proc.returncode == 0, f"timed sweep failed with exit {proc.returncode}\n{proc.stderr}")

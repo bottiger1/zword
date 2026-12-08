@@ -246,13 +246,13 @@ From the constant-literal twin of every native profile (id offset 0x200000, `Pas
 
 ## The quiet view
 
-`zword decompile` and the MCP `decompile` tool print a quiet view of the stored text unless asked for the verbose text (`--verbose`, `verbose: true`). It leaves out three comments that nearly every function of a stripped binary carries and that say the same thing each time:
+`zword decompile`, the MCP `decompile` tool and `zword sweep-export` print a quiet view of the stored text unless asked for the verbose text (`--verbose`, `verbose: true`). It leaves out three comments that nearly every function of a stripped binary carries and that say the same thing each time:
 
 - `/* arguments inferred */` after a call: the argument list was counted from the registers and slots the caller set (see Calls). A `/*?*/` before an argument stays, because it marks that one argument.
 - ` /* 0x<address> */` after a string literal. A truncated literal keeps its comment.
 - The standard clauses of `// assumes:`: the convention of calls with inferred arguments, saves not shown, stores of stack arguments shown as call arguments, stores overwritten before a read, and an intact stack cookie or canary. Any other clause stays on the line; the line is left out when none is left.
 
-A partial decompilation's first page starts with one line that is not stored, `// partial: <reason> (at 0x...); N more`, from the artifact's first diagnostic. Everything this section lists is still in the verbose text, in the tokens and in `decompilation.confidence`; evidence checks read the verbose text.
+A partial decompilation's first page (an export row's text) starts with one line that is not stored, `// partial: <reason> (at 0x...); N more`, from the artifact's first diagnostic. Everything this section lists is still in the verbose text, in the tokens and in `decompilation.confidence`; evidence checks read the verbose text.
 
 ## Calls
 

@@ -1732,17 +1732,27 @@ pub fn read_decompilation_page_with_tokens(
 /// Stream text for a whole export from one verified manifest and one read of
 /// each verified chunk. The caller's graph pin must match before any text is
 /// handed to the export. Paging's JSON size accounting belongs to the
-/// interactive page reader.
+/// interactive page reader. With `quiet`, the lines are those of the quiet
+/// view (`decompile::quiet`), after the `// partial:` line of a partial
+/// decompilation.
 pub(crate) fn visit_pseudocode_lines(
     root: &Path,
     binary_id: &str,
     address: u64,
     artifact_id: &str,
     graph_artifact_id: Option<&str>,
+    quiet: bool,
     visit: impl FnMut(&str) -> Result<()>,
 ) -> Result<SavedDecompilation> {
     let (storage, manifest) = read_manifest(root, binary_id, address, artifact_id)?;
-    visit_verified_lines(storage, &manifest, artifact_id, graph_artifact_id, visit)
+    visit_verified_lines(
+        storage,
+        &manifest,
+        artifact_id,
+        graph_artifact_id,
+        quiet,
+        visit,
+    )
 }
 
 pub(crate) fn visit_capsule_lines(
@@ -1751,11 +1761,19 @@ pub(crate) fn visit_capsule_lines(
     address: u64,
     artifact_id: &str,
     graph_artifact_id: Option<&str>,
+    quiet: bool,
     visit: impl FnMut(&str) -> Result<()>,
 ) -> Result<SavedDecompilation> {
     let (storage, manifest, pin) = open_batch_manifest(located, binary_id, address, false)?;
     ensure!(pin == artifact_id, "capsule semantic pin does not match");
-    visit_verified_lines(storage, &manifest, artifact_id, graph_artifact_id, visit)
+    visit_verified_lines(
+        storage,
+        &manifest,
+        artifact_id,
+        graph_artifact_id,
+        quiet,
+        visit,
+    )
 }
 
 fn visit_verified_lines(
@@ -1763,12 +1781,20 @@ fn visit_verified_lines(
     manifest: &Manifest,
     artifact_id: &str,
     graph_artifact_id: Option<&str>,
+    quiet: bool,
     mut visit: impl FnMut(&str) -> Result<()>,
 ) -> Result<SavedDecompilation> {
     ensure!(
         graph_artifact_id == Some(manifest.graph_artifact_id.as_str()),
         "decompilation graph does not match the sweep result"
     );
+    let summary = manifest.summary(artifact_id);
+    if quiet
+        && let Some(line) =
+            quiet_partial_line(&summary, || read_diagnostics(&mut storage, manifest))?
+    {
+        visit(&line)?;
+    }
     for chunk in &manifest.chunks {
         let decoded = storage.read_line_chunk(&chunk.blob, manifest.line_encoding)?;
         ensure!(
@@ -1776,10 +1802,30 @@ fn visit_verified_lines(
             "pseudocode chunk has an unexpected line count"
         );
         for line in decoded.iter() {
-            visit(&line.source.text)?;
+            if !quiet {
+                visit(&line.source.text)?;
+            } else if let Some(text) = crate::decompile::quiet::stored(&line.source) {
+                visit(&text)?;
+            }
         }
     }
-    Ok(manifest.summary(artifact_id))
+    Ok(summary)
+}
+
+/// The `// partial:` line the quiet view of a whole decompilation starts
+/// with, from its first diagnostic; `None` unless it is partial and has one.
+pub(crate) fn quiet_partial_line(
+    artifact: &SavedDecompilation,
+    diagnostics: impl FnOnce() -> Result<Vec<Unknown>>,
+) -> Result<Option<String>> {
+    if artifact.status != DecompilationStatus::Partial || artifact.unknown_count == 0 {
+        return Ok(None);
+    }
+    let diagnostics = diagnostics()?;
+    Ok(diagnostics.first().map(|first| {
+        let more = (artifact.unknown_count + artifact.omitted_unknowns).saturating_sub(1);
+        crate::decompile::quiet::partial_line(first, more)
+    }))
 }
 
 enum BlobStorage {

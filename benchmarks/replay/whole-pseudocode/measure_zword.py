@@ -99,7 +99,7 @@ def main():
     if args.route == "cli":
         command = [
             "/tool/zword", "sweep-export", f"/corpus/{args.input}", "--store", "/out/store",
-            "--output", "/out/functions.tsv", "--workers", "1",
+            "--output", "/out/functions.tsv", "--workers", "1", "--verbose",
         ]
     else:
         command = [

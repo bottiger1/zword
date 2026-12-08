@@ -19,7 +19,7 @@ use crate::batch_pack::{ExportPackDigest, RetainedPack};
 use crate::capsule::BoundedArchive;
 use crate::decomp_store::SavedDecompilation;
 use crate::decomp_store::visit_pseudocode_lines;
-use crate::decompile::{Coverage, DecompilationStatus, SourceLine};
+use crate::decompile::{Coverage, DecompilationStatus, SourceLine, Unknown};
 use crate::discovery::DiscoveryStatus;
 
 #[cfg(target_os = "macos")]
@@ -255,17 +255,46 @@ impl MacExportParent {
     }
 }
 
+/// What text the rows of an export hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportText {
+    /// The stored text, with every comment.
+    Stored,
+    /// The quiet view of the stored text (`decompile::quiet`), as `zword
+    /// decompile` prints it. Display only: the row's details still pin the
+    /// stored artifact and count its stored lines.
+    Quiet,
+}
+
+impl ExportText {
+    fn quiet(self) -> bool {
+        self == Self::Quiet
+    }
+}
+
 /// Export one row per finalized candidate from an immutable native sweep.
 /// The original input and its captured snapshot are not needed.
 /// Publish the completed archive with no replacement of an existing file.
+/// The rows hold the stored text ([`export_pseudocode_as`] chooses).
 pub fn export_pseudocode(
     root: &Path,
     binary_id: &str,
     sweep_id: &str,
     output: &Path,
 ) -> Result<usize> {
+    export_pseudocode_as(root, binary_id, sweep_id, output, ExportText::Stored)
+}
+
+/// [`export_pseudocode`] with rows holding `text`.
+pub fn export_pseudocode_as(
+    root: &Path,
+    binary_id: &str,
+    sweep_id: &str,
+    output: &Path,
+    text: ExportText,
+) -> Result<usize> {
     let mut archive = ExportFile::open(output)?;
-    let rows = write_sweep(archive.writer(), root, binary_id, sweep_id)?;
+    let rows = write_sweep(archive.writer(), root, binary_id, sweep_id, text)?;
     archive.publish(|| true)?;
     Ok(rows)
 }
@@ -487,34 +516,45 @@ impl Drop for ExportSeal {
 }
 
 pub(super) enum ExportTarget<'a> {
-    File(&'a Path),
+    /// A file whose rows hold the given text.
+    File(&'a Path, ExportText),
+    /// Producer evidence: rows hold the stored text.
     Retained,
 }
 
 enum ExportSink {
-    File(ExportFile),
+    File(ExportFile, ExportText),
     Retained(BoundedArchive),
 }
 
 impl ExportSink {
-    fn write_row(&mut self, result: &SweepResult, text: &FreshText) -> Result<()> {
+    /// The text the rows hold.
+    fn text(&self) -> ExportText {
         match self {
-            Self::File(file) => write_fresh_row(file.writer(), result, text),
-            Self::Retained(archive) => write_fresh_row(archive, result, text),
+            Self::File(_, text) => *text,
+            Self::Retained(_) => ExportText::Stored,
+        }
+    }
+
+    fn write_row(&mut self, result: &SweepResult, text: &FreshText) -> Result<()> {
+        let shown = self.text();
+        match self {
+            Self::File(file, _) => write_fresh_row(file.writer(), result, text, shown),
+            Self::Retained(archive) => write_fresh_row(archive, result, text, shown),
         }
     }
 
     fn write_checked(&mut self, source: Option<(&Path, &str)>, result: &SweepResult) -> Result<()> {
         let (root, binary_id) = source.context("oversized export row is not committed")?;
-        let Self::File(file) = self else {
+        let Self::File(file, text) = self else {
             anyhow::bail!("retained export requires buffered text");
         };
-        write_row(file.writer(), root, binary_id, result)
+        write_row(file.writer(), root, binary_id, result, *text)
     }
 
     fn write_pending(&mut self, encoded: &[u8]) -> std::io::Result<()> {
         match self {
-            Self::File(file) => file.writer().write_all(encoded),
+            Self::File(file, _) => file.writer().write_all(encoded),
             Self::Retained(archive) => archive.write_all(encoded),
         }
     }
@@ -713,7 +753,9 @@ impl StagedPseudocodeExport {
         );
         Ok(Self {
             sink: match target {
-                ExportTarget::File(output) => ExportSink::File(ExportFile::open(output)?),
+                ExportTarget::File(output, text) => {
+                    ExportSink::File(ExportFile::open(output)?, text)
+                }
                 ExportTarget::Retained => ExportSink::Retained(BoundedArchive::default()),
             },
             evidence: ExportEvidence {
@@ -756,7 +798,7 @@ impl StagedPseudocodeExport {
         );
         let buffered = text.is_buffered();
         ensure!(
-            buffered || committed.is_some() && matches!(&self.sink, ExportSink::File(_)),
+            buffered || committed.is_some() && matches!(&self.sink, ExportSink::File(..)),
             "unbuffered row requires a committed file export"
         );
         if index > self.next_index {
@@ -766,7 +808,7 @@ impl StagedPseudocodeExport {
             const MAX_PENDING_ROWS: usize = 256;
             const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
             const MAX_SPOOLED_ROWS: usize = 65_536;
-            let spill = committed.is_some() && matches!(&self.sink, ExportSink::File(_));
+            let spill = committed.is_some() && matches!(&self.sink, ExportSink::File(..));
             let row_limit = if spill {
                 MAX_SPOOLED_ROWS
             } else {
@@ -778,14 +820,14 @@ impl StagedPseudocodeExport {
             );
             let pending = if buffered {
                 let mut encoded = Vec::new();
-                write_fresh_row(&mut encoded, result, &text)?;
+                write_fresh_row(&mut encoded, result, &text, self.sink.text())?;
                 let bytes = self.pending_bytes + encoded.capacity();
                 if self.pending.len() < MAX_PENDING_ROWS && bytes <= MAX_PENDING_BYTES {
                     self.pending_bytes = bytes;
                     PendingRow::Buffered(encoded)
                 } else {
                     ensure!(spill, "fresh export text limit reached");
-                    let ExportSink::File(file) = &self.sink else {
+                    let ExportSink::File(file, _) = &self.sink else {
                         unreachable!("only file exports can spill");
                     };
                     if self.spool.is_none() {
@@ -846,7 +888,7 @@ impl StagedPseudocodeExport {
         fresh: &mut [Option<FreshText>],
     ) -> Option<ExportSeal> {
         let staged = archive.as_mut()?;
-        if !matches!(&staged.sink, ExportSink::File(_))
+        if !matches!(&staged.sink, ExportSink::File(..))
             || !staged.pending.is_empty()
             || rows.len() != fresh.len()
             || staged.next_index.checked_add(rows.len())
@@ -871,7 +913,7 @@ impl StagedPseudocodeExport {
                     None,
                 )?;
             }
-            let ExportSink::File(file) = &mut staged.sink else {
+            let ExportSink::File(file, _) = &mut staged.sink else {
                 unreachable!("early sync requires a private file")
             };
             file.detach_for_sync()
@@ -886,7 +928,7 @@ impl StagedPseudocodeExport {
     }
 
     pub(super) fn finish_early_sync(&mut self, mut seal: ExportSeal) {
-        let ExportSink::File(file) = &mut self.sink else {
+        let ExportSink::File(file, _) = &mut self.sink else {
             unreachable!("early sync requires a private file")
         };
         file.temporary = seal.temporary.take();
@@ -899,7 +941,7 @@ impl StagedPseudocodeExport {
 
     #[cfg(test)]
     pub(super) fn sealed_privately(&self) -> bool {
-        matches!(&self.sink, ExportSink::File(file) if file.sealed)
+        matches!(&self.sink, ExportSink::File(file, _) if file.sealed)
     }
 
     pub(super) fn wants_private_bulk(&self) -> bool {
@@ -948,7 +990,7 @@ impl StagedPseudocodeExport {
     /// Authenticate the sealed plan and the durable files that supply this
     /// archive. A failed check requests the ordinary checked export.
     pub fn publish(self) -> Result<Option<usize>> {
-        let ExportSink::File(file) = self.sink else {
+        let ExportSink::File(file, _) = self.sink else {
             anyhow::bail!("native export requires a private file");
         };
         let published = file.publish(|| self.evidence.verify(self.next_index).is_ok())?;
@@ -1013,11 +1055,18 @@ pub(super) struct FreshText {
     coverage: Coverage,
     line_count: usize,
     body: Option<Vec<u8>>,
+    /// The quiet view of `body` ([`ExportText::Quiet`]), when it is buffered.
+    quiet: Option<Vec<u8>>,
     library_types: Option<crate::decompile::library_types::TypeCounts>,
 }
 
 impl FreshText {
-    pub(super) fn capture(artifact: &SavedDecompilation, lines: &[SourceLine]) -> Option<Self> {
+    /// `unknowns` are the decompilation's diagnostics, stored with it.
+    pub(super) fn capture(
+        artifact: &SavedDecompilation,
+        lines: &[SourceLine],
+        unknowns: &[Unknown],
+    ) -> Option<Self> {
         const MAX_FRESH_TEXT_BYTES: usize = 64 * 1024;
         let bytes = lines
             .iter()
@@ -1038,6 +1087,24 @@ impl FreshText {
             }
             body
         });
+        let quiet = body.as_ref().map(|body| {
+            let mut quiet = Vec::with_capacity(body.len());
+            let partial =
+                crate::decomp_store::quiet_partial_line(artifact, || Ok(unknowns.to_vec()))
+                    .ok()
+                    .flatten();
+            let shown = partial
+                .map(std::borrow::Cow::Owned)
+                .into_iter()
+                .chain(lines.iter().filter_map(crate::decompile::quiet::stored));
+            for (index, line) in shown.enumerate() {
+                if index != 0 {
+                    quiet.push(b'\n');
+                }
+                quiet.extend_from_slice(line.as_bytes());
+            }
+            quiet
+        });
         Some(Self {
             artifact_id: artifact.artifact_id.clone(),
             graph_artifact_id: artifact.graph_artifact_id.clone(),
@@ -1046,6 +1113,7 @@ impl FreshText {
             coverage: artifact.coverage.clone(),
             line_count: artifact.line_count,
             body,
+            quiet,
             library_types: artifact.library_types.as_ref().map(|types| types.counts),
         })
     }
@@ -1057,6 +1125,7 @@ impl FreshText {
     #[cfg(test)]
     pub(super) fn defer_text(&mut self) {
         self.body = None;
+        self.quiet = None;
     }
 }
 
@@ -1065,6 +1134,7 @@ fn write_sweep(
     root: &Path,
     binary_id: &str,
     sweep_id: &str,
+    text: ExportText,
 ) -> Result<usize> {
     let (directory, manifest) = open_sweep_page_manifest(root, binary_id, sweep_id)?;
     ensure!(
@@ -1102,7 +1172,7 @@ fn write_sweep(
             let result = entry
                 .result
                 .with_context(|| format!("sweep result at {address:#x} is still pending"))?;
-            write_row(writer, root, binary_id, &result)
+            write_row(writer, root, binary_id, &result, text)
                 .with_context(|| format!("exporting candidate {address:#x}"))?;
         }
     }
@@ -1134,6 +1204,7 @@ fn write_row(
     root: &Path,
     binary_id: &str,
     result: &SweepResult,
+    text: ExportText,
 ) -> Result<()> {
     write_verified_row(writer, result, |pin, visit| {
         visit_pseudocode_lines(
@@ -1142,6 +1213,7 @@ fn write_row(
             result.address,
             pin,
             result.graph_artifact_id.as_deref(),
+            text.quiet(),
             visit,
         )
     })
@@ -1152,6 +1224,7 @@ pub(crate) fn write_capsule_row(
     binary_id: &str,
     result: &SweepResult,
     located: Option<&crate::batch_pack::Located>,
+    text: ExportText,
 ) -> Result<()> {
     write_verified_row(writer, result, |pin, visit| {
         crate::decomp_store::visit_capsule_lines(
@@ -1160,6 +1233,7 @@ pub(crate) fn write_capsule_row(
             result.address,
             pin,
             result.graph_artifact_id.as_deref(),
+            text.quiet(),
             visit,
         )
     })
@@ -1192,14 +1266,19 @@ fn write_verified_row<'a>(
     })
 }
 
-fn write_fresh_row(writer: &mut impl Write, result: &SweepResult, text: &FreshText) -> Result<()> {
+fn write_fresh_row(
+    writer: &mut impl Write,
+    result: &SweepResult,
+    text: &FreshText,
+    shown: ExportText,
+) -> Result<()> {
     write_row_fields(writer, result, |writer, pin| {
         let mut encoded = EncoderWriter::new(writer, &STANDARD);
-        encoded.write_all(
-            text.body
-                .as_deref()
-                .context("missing buffered export text")?,
-        )?;
+        let body = match shown {
+            ExportText::Stored => &text.body,
+            ExportText::Quiet => &text.quiet,
+        };
+        encoded.write_all(body.as_deref().context("missing buffered export text")?)?;
         encoded.finish()?;
         Ok(TextDetails {
             status: text.status,
@@ -1274,13 +1353,14 @@ mod tests {
             tokens: Vec::new(),
         };
         let mut lines = [make_line("x".repeat(64 * 1024 - 2)), make_line("y".into())];
-        let captured = FreshText::capture(&artifact, &lines).expect("body at the limit");
+        let captured = FreshText::capture(&artifact, &lines, &[]).expect("body at the limit");
         let body = captured.body.expect("body at the limit stays buffered");
         assert_eq!(body.len(), 64 * 1024);
         assert_eq!(&body[body.len() - 2..], b"\ny");
 
         lines[1].text.push('z');
-        let captured = FreshText::capture(&artifact, &lines).expect("oversized row keeps its pin");
+        let captured =
+            FreshText::capture(&artifact, &lines, &[]).expect("oversized row keeps its pin");
         assert!(!captured.is_buffered());
         assert_eq!(captured.address, artifact.address);
         assert_eq!(captured.artifact_id, artifact.artifact_id);
@@ -1297,13 +1377,13 @@ mod tests {
         let path = spool.path.clone();
         let second = spool.append(b"second\n")?;
         let first = spool.append(b"first\n")?;
-        let mut sink = ExportSink::File(ExportFile::open(&output)?);
+        let mut sink = ExportSink::File(ExportFile::open(&output)?, ExportText::Stored);
         spool.replay(&mut sink, &first)?;
         spool.replay(&mut sink, &second)?;
         drop(spool);
         assert!(!path.try_exists()?);
         assert!(!output.try_exists()?);
-        let ExportSink::File(file) = sink else {
+        let ExportSink::File(file, _) = sink else {
             unreachable!()
         };
         assert!(file.publish(|| true)?);
@@ -1335,7 +1415,7 @@ mod tests {
         let file = spool.file.as_mut().unwrap();
         file.seek(SeekFrom::Start(row.offset))?;
         file.write_all(b"new\n")?;
-        let mut sink = ExportSink::File(ExportFile::open(&output)?);
+        let mut sink = ExportSink::File(ExportFile::open(&output)?, ExportText::Stored);
         let error = spool.replay(&mut sink, &row).unwrap_err();
         assert!(error.to_string().contains("failed SHA-256 verification"));
         drop(sink);
