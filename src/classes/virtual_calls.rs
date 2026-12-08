@@ -22,6 +22,13 @@
 //! 5. `applied_type`: a parameter type applied through the annotation layer
 //!    (`type.function_signature` entries, read by their C spelling): a static
 //!    type.
+//! 6. `callers`: the object is a parameter every caller in the image passes
+//!    an object of a known class in ([`propagate`](super::propagate)): a
+//!    static type.
+//! 7. `constructed`: a vtable pointer was stored into the object, or a
+//!    constructor called on it, earlier on every path, with calls between
+//!    (which may not change its vtable pointer, but cannot change its
+//!    class): a static type.
 //!
 //! Everything here is inferred and says so.
 
@@ -31,6 +38,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Result, bail};
 
+use super::propagate::{self, ArgFact, ParamClass};
 use super::{ClassModel, SlotTarget};
 use crate::decompile::{
     callees,
@@ -46,6 +54,8 @@ use crate::ssa::Variable;
 
 /// Virtual call sites read per function.
 pub const MAX_SITES: usize = 4096;
+/// Lines one call is placed on.
+pub const MAX_COPIES: usize = 16;
 /// Overriders listed per call.
 pub const MAX_OVERRIDERS: usize = 16;
 const MAX_GRAPH_INSTRUCTIONS: usize = 65_536;
@@ -57,11 +67,33 @@ const MAX_CACHED: usize = 64;
 /// How the object's class was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Basis {
-    VtableStore { at: u64 },
-    Constructor { call: u64, function: u64 },
+    VtableStore {
+        at: u64,
+    },
+    Constructor {
+        call: u64,
+        function: u64,
+    },
     ThisOfMethod,
-    ParameterType { index: u32, spelled: String },
-    AppliedType { index: u32, spelled: String },
+    ParameterType {
+        index: u32,
+        spelled: String,
+    },
+    AppliedType {
+        index: u32,
+        spelled: String,
+    },
+    /// Every direct call and jump to the function (`sites` of them) passes
+    /// an object of the class in parameter `parameter`.
+    Callers {
+        parameter: u32,
+        sites: usize,
+        /// The subobject offset the parameter points at.
+        offset: i64,
+    },
+    /// A vtable store or constructor call at an earlier point of the
+    /// function reaches the call through other calls.
+    Constructed,
 }
 
 impl VirtualCall {
@@ -83,6 +115,8 @@ impl Basis {
             Basis::ThisOfMethod => "this_of_method",
             Basis::ParameterType { .. } => "parameter_type",
             Basis::AppliedType { .. } => "applied_type",
+            Basis::Callers { .. } => "callers",
+            Basis::Constructed => "constructed",
         }
     }
 
@@ -134,8 +168,9 @@ pub struct PrintedCalls {
     /// SHA-256 of the lines' texts, each followed by a newline.
     pub digest: [u8; 32],
     pub lines: usize,
-    /// `(call instruction, line)`, by instruction.
-    pub calls: BTreeMap<u64, usize>,
+    /// `(call instruction, lines)`, by instruction: a block the text shows
+    /// more than once prints its calls on each copy.
+    pub calls: BTreeMap<u64, Vec<usize>>,
 }
 
 impl PrintedCalls {
@@ -143,7 +178,10 @@ impl PrintedCalls {
         let mut calls = BTreeMap::new();
         for (position, line) in lines.iter().enumerate() {
             for site in line.call_sites.iter().filter(|site| site.indirect) {
-                calls.entry(site.source.address).or_insert(position);
+                let lines: &mut Vec<usize> = calls.entry(site.source.address).or_default();
+                if lines.len() < MAX_COPIES && !lines.contains(&position) {
+                    lines.push(position);
+                }
             }
         }
         Self {
@@ -200,17 +238,24 @@ pub fn resolve(
     {
         return Ok(Ok(hit.clone()));
     }
-    let function = match ssa_of(session, entry, graph)? {
+    let function = match ssa_of(session, entry, Some(graph))? {
         Ok(function) => function,
         Err(reason) => return Ok(Err(reason)),
     };
     let symbol = own_symbol(index, entry, model.format == "macho");
     let (function, convention, callees, text) = function;
-    let mut resolution = Walk::new(&function, convention, model).resolve(
+    let walk = Walk::new(&function, convention, model);
+    let ctors = constructors(model);
+    // What this function passes its callees, for their parameters' classes.
+    propagate::remember(session, index, entry, walk.summary(&ctors));
+    let from_callers = |param: u32| propagate::param_class(session, index, model, entry, param);
+    let mut resolution = walk.resolve(
         entry,
         symbol.as_ref(),
         &applied,
         &*callees,
+        &ctors,
+        &from_callers,
     );
     resolution.text = text;
     let resolution = Arc::new(resolution);
@@ -222,14 +267,49 @@ pub fn resolve(
     Ok(Ok(resolution))
 }
 
-/// The SSA function of the stored graph `graph` of the function at `entry`,
-/// its calling convention's stack pointer and argument registers, and where
-/// its decompilation prints its calls.
+/// The direct calls of the function at `entry` and what it passes in them
+/// ([`propagate::Summary`]), from its stored graph; `None` when it has none
+/// that the decompiler reads into SSA values.
+pub(crate) fn summary_of(
+    session: &Session<'_>,
+    model: &ClassModel,
+    entry: u64,
+) -> Result<Option<propagate::Summary>> {
+    let Ok((function, convention, _, _)) = ssa_of(session, entry, None)? else {
+        return Ok(None);
+    };
+    let walk = Walk::new(&function, convention, model);
+    Ok(Some(walk.summary(&constructors(model))))
+}
+
+/// Each constructor of the model and its class (`None` when it constructs
+/// several).
+fn constructors(model: &ClassModel) -> HashMap<u64, Option<usize>> {
+    let mut ctors = HashMap::new();
+    for (class, entry) in model.classes.iter().enumerate() {
+        for &(function, _) in &entry.constructors {
+            ctors
+                .entry(function)
+                .and_modify(|known| {
+                    if *known != Some(class) {
+                        *known = None;
+                    }
+                })
+                .or_insert(Some(class));
+        }
+    }
+    ctors
+}
+
+/// The SSA function of the stored graph `graph` of the function at `entry`
+/// (the best stored one when `None`), its calling convention's stack
+/// pointer and argument registers, and where its decompilation prints its
+/// calls.
 #[allow(clippy::type_complexity)]
 fn ssa_of(
     session: &Session<'_>,
     entry: u64,
-    graph: &str,
+    graph: Option<&str>,
 ) -> Result<
     std::result::Result<
         (
@@ -245,7 +325,7 @@ fn ssa_of(
         session.root,
         session.binary_id,
         entry,
-        Some(graph),
+        graph,
         MAX_GRAPH_INSTRUCTIONS,
         MAX_GRAPH_BLOCKS,
     ) {
@@ -747,24 +827,13 @@ impl<'a> Walk<'a> {
         symbol: Option<&super::demangle::ItaniumSymbol>,
         applied: &BTreeMap<u32, String>,
         callees: &dyn CalleeSource,
+        ctors: &HashMap<u64, Option<usize>>,
+        from_callers: &dyn Fn(u32) -> Option<ParamClass>,
     ) -> Resolution {
         let mut out = Resolution {
             entry,
             ..Default::default()
         };
-        let mut ctors = HashMap::new();
-        for (class, entry) in self.model.classes.iter().enumerate() {
-            for &(function, _) in &entry.constructors {
-                ctors
-                    .entry(function)
-                    .and_modify(|known| {
-                        if *known != Some(class) {
-                            *known = None;
-                        }
-                    })
-                    .or_insert(Some(class));
-            }
-        }
         let mut sites = Vec::new();
         for (id, value) in self.f.values.iter().enumerate() {
             let id = id as ValueId;
@@ -826,7 +895,7 @@ impl<'a> Walk<'a> {
             // 1 and 2. A store or constructor that wrote the loaded vptr.
             let mut budget = MAX_STORE_WALK;
             if let Some((table, basis)) =
-                self.reaching_table(&load, mem, &ctors, &mut budget, MAX_FOLLOW)
+                self.reaching_table(&load, mem, ctors, &mut budget, MAX_FOLLOW)
             {
                 let entry_table = &self.model.vtables[table];
                 out.calls.push(VirtualCall {
@@ -910,6 +979,35 @@ impl<'a> Walk<'a> {
                     },
                 ));
             }
+            // 6. What every caller passes in the parameter.
+            if found.is_none()
+                && let Some(index) = param
+                && let Some(passed) = from_callers(index)
+            {
+                found = Some((
+                    passed.class,
+                    passed.offset + offset,
+                    Basis::Callers {
+                        parameter: index,
+                        sites: passed.sites,
+                        offset: passed.offset,
+                    },
+                ));
+            }
+            // 7. An earlier vtable store or constructor call, through calls.
+            if found.is_none()
+                && param.is_none()
+                && let Some((class, at)) = self.object_class(
+                    root,
+                    offset,
+                    mem,
+                    ctors,
+                    &mut MAX_STORE_WALK.clone(),
+                    MAX_FOLLOW,
+                )
+            {
+                found = Some((class, at, Basis::Constructed));
+            }
             let Some((class, subobject, basis)) = found else {
                 out.unresolved.push((site, slot));
                 continue;
@@ -941,6 +1039,169 @@ impl<'a> Walk<'a> {
             });
         }
         out
+    }
+
+    /// The direct calls and tail jumps of the function and what it passes
+    /// in their first argument registers.
+    fn summary(&self, ctors: &HashMap<u64, Option<usize>>) -> propagate::Summary {
+        let facts = |site: &hir::CallSite| -> Vec<ArgFact> {
+            self.args
+                .iter()
+                .take(propagate::MAX_ARGUMENTS)
+                .map(|var| {
+                    let Some(var) = var else {
+                        return ArgFact::Unknown;
+                    };
+                    site.args
+                        .iter()
+                        .find(|arg| arg.loc == hir::ArgLoc::Register(*var))
+                        .map_or(ArgFact::Unknown, |arg| {
+                            self.arg_fact(arg.value, site.mem, ctors)
+                        })
+                })
+                .collect()
+        };
+        let mut sites = Vec::new();
+        for (id, value) in self.f.values.iter().enumerate() {
+            if let Op::Call(site) = &value.op
+                && matches!(site.target, Target::Direct { .. })
+                && let Some(at) = self.address(id as ValueId)
+            {
+                sites.push((at, facts(site)));
+            }
+        }
+        for block in &self.f.blocks {
+            if let hir::Terminator::TailCall { site, .. } = &block.term
+                && matches!(site.target, Target::Direct { .. })
+                && let Some(last) = (block.first_insn + block.insn_count).checked_sub(1)
+                && let Some(insn) = self.f.insns.get(last as usize)
+            {
+                sites.push((insn.address, facts(site)));
+            }
+        }
+        sites.sort_by_key(|(at, _)| *at);
+        // One instruction is one site; two values of it are not told apart.
+        let mut kept: Vec<(u64, Vec<ArgFact>)> = Vec::with_capacity(sites.len());
+        for (at, facts) in sites {
+            match kept.last_mut() {
+                Some((last, known)) if *last == at => {
+                    if *known != facts {
+                        known.iter_mut().for_each(|fact| *fact = ArgFact::Unknown);
+                    }
+                }
+                _ => kept.push((at, facts)),
+            }
+        }
+        let mut insns: Vec<(u64, u32)> = self
+            .f
+            .insns
+            .iter()
+            .map(|insn| (insn.address, insn.size))
+            .collect();
+        insns.sort_unstable();
+        insns.dedup();
+        propagate::Summary { sites: kept, insns }
+    }
+
+    /// What a call passes in one argument (see [`propagate`]).
+    fn arg_fact(
+        &self,
+        value: ValueId,
+        mem: hir::MemId,
+        ctors: &HashMap<u64, Option<usize>>,
+    ) -> ArgFact {
+        let (root, offset) = self.object(value);
+        if let Some(index) = self.param_of(root) {
+            return ArgFact::Param { index, offset };
+        }
+        let mut budget = MAX_STORE_WALK;
+        match self.object_class(root, offset, mem, ctors, &mut budget, MAX_FOLLOW) {
+            Some((class, offset)) => ArgFact::Object { class, offset },
+            None => ArgFact::Unknown,
+        }
+    }
+
+    /// The class of the object `root + offset` points into at memory state
+    /// `mem`: from the last vtable pointer stored there, or the last
+    /// constructor called on it, on every path. Calls, which do not change
+    /// an object's class, and stores of anything but a vtable address are
+    /// passed by; so are stores of one elsewhere in the same object or on
+    /// the other side of the frame boundary.
+    fn object_class(
+        &self,
+        root: Root,
+        offset: i64,
+        mut mem: hir::MemId,
+        ctors: &HashMap<u64, Option<usize>>,
+        budget: &mut usize,
+        depth: usize,
+    ) -> Option<(usize, i64)> {
+        loop {
+            *budget = budget.checked_sub(1)?;
+            match self.op(mem)? {
+                Op::Store { mem_in, addr, v } => {
+                    let (at_root, at) = self.object(*addr);
+                    if at_root == root && at == offset {
+                        if self.bits(*v) != 64 {
+                            return None;
+                        }
+                        let table = *self.model.by_address.get(&self.constant(*v, 4)?)?;
+                        let table = &self.model.vtables[table];
+                        return Some((table.class?, table.offset));
+                    }
+                    // Only a vtable address stored where the object's
+                    // vtable pointer may be changes its class: any other
+                    // value there would leave no object.
+                    let width = i64::from(self.bits(*v).div_ceil(8)).max(1);
+                    let apart = at_root == root
+                        && (at.checked_add(width)? <= offset || at >= offset.checked_add(8)?);
+                    let other_side = (at_root == Root::Sp) != (root == Root::Sp);
+                    let table = self
+                        .constant(*v, 4)
+                        .is_some_and(|value| self.model.by_address.contains_key(&value));
+                    if table && !apart && !other_side {
+                        return None;
+                    }
+                    mem = *mem_in;
+                }
+                Op::Phi { inputs, .. } => {
+                    let depth = depth.checked_sub(1)?;
+                    let ((_, first), rest) = inputs.split_first()?;
+                    let found = self.object_class(root, offset, *first, ctors, budget, depth)?;
+                    return rest
+                        .iter()
+                        .all(|(_, input)| {
+                            self.object_class(root, offset, *input, ctors, budget, depth)
+                                == Some(found)
+                        })
+                        .then_some(found);
+                }
+                Op::CallResult {
+                    call,
+                    loc: hir::RetLoc::Memory(_),
+                } => {
+                    let Op::Call(site) = self.op(*call)? else {
+                        return None;
+                    };
+                    if let Target::Direct { address } = site.target
+                        && let Some(&Some(class)) = ctors.get(&address)
+                        && let Some(first) = self.args.first().copied().flatten()
+                        && let Some(arg) = site
+                            .args
+                            .iter()
+                            .find(|arg| arg.loc == hir::ArgLoc::Register(first))
+                    {
+                        let (at_root, at) = self.object(arg.value);
+                        if at_root == root {
+                            let inside = offset.checked_sub(at)?;
+                            return (inside >= 0).then_some((class, inside));
+                        }
+                    }
+                    mem = site.mem;
+                }
+                _ => return None,
+            }
+        }
     }
 
     /// Functions other classes derived from `class` put in the same slot.
@@ -1014,27 +1275,99 @@ impl<'a> Walk<'a> {
         entry: u64,
         symbol: Option<&super::demangle::ItaniumSymbol>,
     ) -> Option<(usize, i64)> {
-        if let Some(symbol) = symbol
-            && symbol.structor.is_none()
-            && let Some(scope) = &symbol.scope
-            && let Some(class) = self.model.class(scope)
-        {
-            return Some((class, 0));
-        }
-        let held = self.model.slot_functions.get(&entry)?;
-        let holders: Vec<(usize, i64)> = held
-            .iter()
-            .filter_map(|&(table, _)| {
-                let table = &self.model.vtables[table];
-                Some((table.class?, table.offset))
-            })
-            .collect();
-        let classes: BTreeSet<usize> = holders.iter().map(|(class, _)| *class).collect();
-        let defining = classes.iter().copied().find(|&candidate| {
-            classes.iter().all(|&other| {
-                other == candidate || self.model.descendants(candidate, 4096).contains(&other)
-            })
-        })?;
-        holders.into_iter().find(|(class, _)| *class == defining)
+        method_class_of(self.model, entry, symbol)
     }
+}
+
+/// The class the first parameter of the function at `entry` points into
+/// as a method, and the subobject offset (see [`Walk::method_class`]).
+pub(crate) fn method_class(
+    model: &ClassModel,
+    index: &FunctionIndex,
+    entry: u64,
+) -> Option<(usize, i64)> {
+    let symbol = own_symbol(index, entry, model.format == "macho");
+    method_class_of(model, entry, symbol.as_ref())
+}
+
+pub(crate) fn method_class_of(
+    model: &ClassModel,
+    entry: u64,
+    symbol: Option<&super::demangle::ItaniumSymbol>,
+) -> Option<(usize, i64)> {
+    if let Some(symbol) = symbol
+        && symbol.structor.is_none()
+        && let Some(scope) = &symbol.scope
+        && let Some(class) = model.class(scope)
+    {
+        return Some((class, 0));
+    }
+    let held = model.slot_functions.get(&entry)?;
+    let holders: Vec<(usize, i64)> = held
+        .iter()
+        .filter_map(|&(table, _)| {
+            let table = &model.vtables[table];
+            Some((table.class?, table.offset))
+        })
+        .collect();
+    let classes: BTreeSet<usize> = holders.iter().map(|(class, _)| *class).collect();
+    let defining = classes.iter().copied().find(|&candidate| {
+        classes
+            .iter()
+            .all(|&other| other == candidate || model.descendants(candidate, 4096).contains(&other))
+    });
+    if let Some(defining) = defining {
+        // Tables of one class at two offsets (a folded body) say nothing.
+        let mut offsets = holders
+            .iter()
+            .filter(|(class, _)| *class == defining)
+            .map(|&(_, offset)| offset);
+        let offset = offsets.next()?;
+        return offsets
+            .all(|other| other == offset)
+            .then_some((defining, offset));
+    }
+    shared_holder_base(model, &holders)
+}
+
+/// The class every vtable holding a function points `this` to when no one
+/// of the tables' classes is the one the others derive from: the most
+/// derived class that each holder places where its table's subobject
+/// starts. `None` past [`MAX_HOLDERS`] holders or when they share none.
+fn shared_holder_base(model: &ClassModel, holders: &[(usize, i64)]) -> Option<(usize, i64)> {
+    if holders.len() > MAX_HOLDERS {
+        return None;
+    }
+    let known: BTreeSet<(usize, i64)> = holders.iter().copied().collect();
+    super::propagate::common_class(model, &known)
+}
+
+/// Holders of one function compared for the class they share.
+const MAX_HOLDERS: usize = 512;
+
+/// Whether `class` is the shared base of the function's holders rather
+/// than the class of one of its tables.
+pub(crate) fn is_shared_base(model: &ClassModel, entry: u64, class: usize) -> Option<usize> {
+    let held = model.slot_functions.get(&entry)?;
+    let classes: BTreeSet<usize> = held
+        .iter()
+        .filter_map(|&(table, _)| model.vtables[table].class)
+        .collect();
+    (!classes.contains(&class)).then_some(classes.len())
+}
+
+/// The classes of the vtables that hold the function at `entry` when no
+/// class places `this` for all of them (the linker folded the methods of
+/// unrelated classes into one function): `None` when one class does or no
+/// table names a class.
+pub(crate) fn holder_classes(model: &ClassModel, entry: u64) -> Option<Vec<usize>> {
+    let held = model.slot_functions.get(&entry)?;
+    let classes: BTreeSet<usize> = held
+        .iter()
+        .filter_map(|&(table, _)| model.vtables[table].class)
+        .collect();
+    if classes.len() < 2 || method_class_of(model, entry, None).is_some() {
+        return None;
+    }
+    Some(classes.into_iter().collect())
 }

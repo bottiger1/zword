@@ -49,7 +49,7 @@ use crate::store;
 pub const MODEL_VERSION: u32 = 1;
 /// Version of a function's virtual-call record: bump when
 /// [`super::virtual_calls`] or the rows `present` renders change.
-pub const CALLS_VERSION: u32 = 3;
+pub const CALLS_VERSION: u32 = 4;
 const MODEL_FORMAT: &str = "zword-classes-model";
 const CALLS_FORMAT: &str = "zword-classes-calls";
 /// A model file larger than this is not written (the model is rebuilt).
@@ -664,6 +664,9 @@ pub struct RecordedCall {
     /// text as the decompilation the calls were resolved in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
+    /// Further stored lines that print the call: copies of its block.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<usize>,
 }
 
 /// The virtual calls of one function.
@@ -678,6 +681,22 @@ pub struct CallsRecord {
     /// `Class::slot_N` names of the slot functions the tables do not name
     /// that the function's pseudocode calls, by address.
     pub slot_names: Vec<(u64, String)>,
+    /// Parameters a virtual call's object is, whose class every caller
+    /// gives (`virtual_calls::Basis::Callers`), by parameter.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parameters: Vec<RecordedParameter>,
+}
+
+/// A parameter whose class every caller gives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedParameter {
+    /// 1-based.
+    pub parameter: u32,
+    pub class: String,
+    /// The subobject offset it points at.
+    pub offset: i64,
+    /// The direct calls and jumps it rests on.
+    pub sites: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -740,6 +759,10 @@ pub fn load_calls(root: &Path, binary_id: &str, key: &str) -> Result<Option<Call
     }
     let record = stored.record;
     if record.calls.len() > super::virtual_calls::MAX_SITES
+        || record
+            .calls
+            .iter()
+            .any(|call| call.copies.len() > super::virtual_calls::MAX_COPIES)
         || record.unresolved.len() > super::virtual_calls::MAX_SITES
         || record.slot_names.len() > MAX_LIST
     {
@@ -1086,10 +1109,17 @@ mod tests {
                 target: Some(0x1010),
                 row: serde_json::json!({"site": "0x1004"}),
                 line: None,
+                copies: Vec::new(),
             }],
             unresolved: vec![(0x1008, 1)],
             truncated: false,
             slot_names: vec![(0x1030, "vtable_2000::slot_1".into())],
+            parameters: vec![RecordedParameter {
+                parameter: 2,
+                class: "Dog".into(),
+                offset: 0,
+                sites: 3,
+            }],
         };
         assert!(load_calls(&root, &id, &first).unwrap().is_none());
         save_calls(&root, &id, &first, &record).unwrap();

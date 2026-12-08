@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 
 use super::{
     ClassModel, SlotTarget, demangle,
-    persist::{self, CallsKey, CallsRecord, RecordedCall},
+    persist::{self, CallsKey, CallsRecord, RecordedCall, RecordedParameter},
     virtual_calls::{self, VirtualCall},
 };
 use crate::{
@@ -208,6 +208,13 @@ fn call_row(model: &ClassModel, index: &FunctionIndex, call: &VirtualCall) -> Va
             row["type"] = json!(spelled);
         }
         virtual_calls::Basis::ThisOfMethod => row["parameter"] = json!(1),
+        virtual_calls::Basis::Callers {
+            parameter, sites, ..
+        } => {
+            row["parameter"] = json!(parameter);
+            row["callers"] = json!(sites);
+        }
+        virtual_calls::Basis::Constructed => {}
     }
     if !call.overriders.is_empty() {
         row["overriders"] = json!(
@@ -1463,6 +1470,7 @@ fn compute_record(
                 },
                 row: call_row(&model, &index, call),
                 line: None,
+                copies: Vec::new(),
             }
         })
         .collect::<Vec<_>>();
@@ -1530,15 +1538,43 @@ fn compute_record(
     let digest: [u8; 32] = sha2::Digest::finalize(stored_text).into();
     if !stored_sites && stored_lines == resolution.text.lines && digest == resolution.text.digest {
         for call in &mut calls {
-            call.line = resolution.text.calls.get(&call.site).copied();
+            if let Some((first, copies)) = resolution
+                .text
+                .calls
+                .get(&call.site)
+                .and_then(|lines| lines.split_first())
+            {
+                call.line = Some(*first);
+                call.copies = copies.to_vec();
+            }
         }
     }
+    let mut parameters: Vec<RecordedParameter> = Vec::new();
+    for call in &resolution.calls {
+        if let virtual_calls::Basis::Callers {
+            parameter,
+            sites,
+            offset,
+        } = call.basis
+            && let Some(class) = call.class
+            && !parameters.iter().any(|known| known.parameter == parameter)
+        {
+            parameters.push(RecordedParameter {
+                parameter,
+                class: model.classes[class].name.clone(),
+                offset,
+                sites,
+            });
+        }
+    }
+    parameters.sort_by_key(|known| known.parameter);
     Some(CallsRecord {
         empty_model: false,
         calls,
         unresolved: resolution.unresolved.clone(),
         truncated: resolution.truncated,
         slot_names: slot_names.into_iter().collect(),
+        parameters,
     })
 }
 
@@ -1614,6 +1650,26 @@ fn decompile(session: &Session<'_>, answer: &Value) -> Option<Addition> {
         }
         value["signature"] = signature;
     }
+    // The classes of the declaration's parameters: `this` of a function a
+    // vtable holds, and parameters every caller passes an object of a
+    // class in. Not where the function's own symbol typed it.
+    if offset == 0
+        && value
+            .as_ref()
+            .is_none_or(|value| value.get("signature").is_none())
+        && let Some(parameters) = declaration_classes(
+            session,
+            answer,
+            entry,
+            artifact,
+            &lines,
+            &mut texts,
+            &mut changed,
+        )
+    {
+        let value = value.get_or_insert_with(|| json!({"applied": true, "substitutions": 0}));
+        value["parameters"] = parameters;
+    }
     let mut addition = Addition {
         pseudocode: None,
         line_texts: Vec::new(),
@@ -1636,6 +1692,214 @@ fn decompile(session: &Session<'_>, answer: &Value) -> Option<Addition> {
         }
     }
     Some(addition)
+}
+
+/// Candidate classes a comment names before `and N more`.
+const MAX_NOTED_CANDIDATES: usize = 3;
+
+/// The comment the declaration shows after each parameter whose class is
+/// known, written into `texts`, and the rows of `classes.parameters`:
+/// `this: Dog (inferred: ...)` for the first parameter of a function a
+/// vtable holds (`this: one of Dog, Cat (...)` when the tables of classes
+/// that share no base where it points hold it), and `points to Dog (inferred: ...)` for a parameter
+/// every caller passes an object of the class in. The declaration's types
+/// are left as they are: the body's expressions are spelled for them.
+fn declaration_classes(
+    session: &Session<'_>,
+    answer: &Value,
+    entry: u64,
+    artifact: &str,
+    lines: &[crate::decompile::SourceLine],
+    texts: &mut [String],
+    changed: &mut BTreeSet<usize>,
+) -> Option<Value> {
+    let (position, ends) = lines
+        .iter()
+        .enumerate()
+        .take(512)
+        .find_map(|(position, line)| Some((position, parameter_ends(line, entry)?)))?;
+    if ends.is_empty() {
+        return None;
+    }
+    let (index, model) = super::tools::prepared(session, false).ok()?.ok()?;
+    if model.is_empty() {
+        return None;
+    }
+    let mut notes: BTreeMap<u32, (String, Value)> = BTreeMap::new();
+    let name = |class: usize, offset: i64| {
+        let name = &model.classes[class].name;
+        if offset == 0 {
+            name.clone()
+        } else if offset > 0 {
+            format!("{name} + 0x{offset:x}")
+        } else {
+            format!("{name} - 0x{:x}", offset.unsigned_abs())
+        }
+    };
+    if let Some((class, offset)) = virtual_calls::method_class(&model, &index, entry) {
+        let by_symbol = model.slot_functions.get(&entry).is_none_or(|held| {
+            !held
+                .iter()
+                .any(|&(table, _)| model.vtables[table].class.is_some())
+        });
+        let shown = name(class, offset);
+        let class_name = &model.classes[class].name;
+        let shared = (!by_symbol)
+            .then(|| virtual_calls::is_shared_base(&model, entry, class))
+            .flatten();
+        let (basis, reason) = if by_symbol {
+            (
+                "symbol_scope",
+                format!("its symbol names it a member of {class_name}"),
+            )
+        } else if let Some(count) = shared {
+            (
+                "vtables_of_derived_classes",
+                format!("the vtables of {count} classes that place one there hold the function"),
+            )
+        } else if offset == 0 {
+            (
+                "vtable",
+                format!("{class_name}'s vtable holds the function"),
+            )
+        } else {
+            (
+                "vtable",
+                format!("{class_name}'s vtable for its base at 0x{offset:x} holds the function"),
+            )
+        };
+        notes.insert(
+            1,
+            (
+                format!("this: {shown} (inferred: {reason})"),
+                json!({
+                    "parameter": 1,
+                    "class": class_name,
+                    "subobject_offset": offset,
+                    "basis": basis,
+                    "inferred": true,
+                }),
+            ),
+        );
+    } else if let Some(classes) = virtual_calls::holder_classes(&model, entry) {
+        let names: Vec<&str> = classes
+            .iter()
+            .map(|&class| model.classes[class].name.as_str())
+            .collect();
+        let mut listed = names[..names.len().min(MAX_NOTED_CANDIDATES)].join(", ");
+        if names.len() > MAX_NOTED_CANDIDATES {
+            listed.push_str(&format!(" and {} more", names.len() - MAX_NOTED_CANDIDATES));
+        }
+        notes.insert(
+            1,
+            (
+                format!("this: one of {listed} (their vtables hold the function; no base is shared there)"),
+                json!({
+                    "parameter": 1,
+                    "candidates": names,
+                    "basis": "vtables_of_unrelated_classes",
+                    "inferred": true,
+                }),
+            ),
+        );
+    }
+    // Parameters whose class the callers give: only where the function's
+    // virtual calls are resolved (the record the virtual layer read).
+    if let Some(graph) = answer["graph"]["artifact_id"].as_str()
+        && lines.iter().any(|line| line.text.contains(")("))
+        && let Some(record) = calls_record(session, entry, Some((artifact, graph)))
+    {
+        for known in &record.parameters {
+            notes.entry(known.parameter).or_insert_with(|| {
+                let shown = if known.offset == 0 {
+                    known.class.clone()
+                } else {
+                    format!("{} + 0x{:x}", known.class, known.offset)
+                };
+                let callers = if known.sites == 1 {
+                    "its caller passes".to_owned()
+                } else {
+                    format!("all {} callers pass", known.sites)
+                };
+                (
+                    format!("points to {shown} (inferred: {callers} one)"),
+                    json!({
+                        "parameter": known.parameter,
+                        "class": known.class,
+                        "subobject_offset": known.offset,
+                        "basis": "callers",
+                        "callers": known.sites,
+                        "inferred": true,
+                    }),
+                )
+            });
+        }
+    }
+    if notes.is_empty() {
+        return None;
+    }
+    let stored = &lines[position].text;
+    let text = texts.get_mut(position)?;
+    let mut rows = Vec::new();
+    let mut edited = text.clone();
+    // From the last parameter, so earlier places keep their offsets.
+    // Parameter N is the Nth integer argument register of the image's
+    // calling convention, which the declaration names.
+    let registers: &[&str] = match (model.architecture.as_str(), model.format.as_str()) {
+        ("x86_64", "pe") => &["rcx", "rdx", "r8", "r9"],
+        ("x86_64", _) => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
+        ("aarch64", _) => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
+        _ => return None,
+    };
+    for (&parameter, (note, row)) in notes.iter().rev() {
+        let Some(register) = registers.get(parameter as usize - 1) else {
+            continue;
+        };
+        let Some(&(_, end)) = ends.iter().find(|(name, _)| name == register) else {
+            continue;
+        };
+        let suffix = stored.get(end..)?;
+        if !edited.ends_with(suffix) {
+            return None;
+        }
+        let at = edited.len() - suffix.len();
+        edited.insert_str(at, &format!(" /* {note} */"));
+        rows.push(row.clone());
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    rows.reverse();
+    *text = edited;
+    changed.insert(position);
+    Some(json!(rows))
+}
+
+/// Each parameter name of the declaration of the function at `entry` and
+/// where it ends, when `line` is that declaration.
+fn parameter_ends(line: &crate::decompile::SourceLine, entry: u64) -> Option<Vec<(&str, usize)>> {
+    let [first, function, params @ ..] = line.tokens.as_slice() else {
+        return None;
+    };
+    if first.kind != TokenKind::Type
+        || first.start != 0
+        || function.kind != TokenKind::Function
+        || function.entity != Some(EntityRef::Address { address: entry })
+        || !line.call_sites.is_empty()
+        || !line.text.ends_with(") {")
+    {
+        return None;
+    }
+    let mut ends = Vec::with_capacity(params.len());
+    for token in params {
+        if token.kind != TokenKind::Param {
+            return None;
+        }
+        let start = usize::try_from(token.start).ok()?;
+        let end = start + usize::from(token.len);
+        ends.push((line.text.get(start..end)?, end));
+    }
+    Some(ends)
 }
 
 /// The virtual calls and slot-function names of the returned lines, written
@@ -1704,7 +1968,7 @@ fn virtual_layer(
     let page_offset = answer["offset"].as_u64().unwrap_or(0) as usize;
     let mut by_line: BTreeMap<usize, Vec<&RecordedCall>> = BTreeMap::new();
     for call in &record.calls {
-        if let Some(line) = call.line {
+        for &line in call.line.iter().chain(&call.copies) {
             by_line.entry(line).or_default().push(call);
         }
     }

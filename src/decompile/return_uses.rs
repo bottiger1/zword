@@ -503,6 +503,32 @@ impl CallerIndex {
         unread.contains(&entry).then_some(())
     }
 
+    /// Whether something in the image may take the address of `address`
+    /// (see the module documentation): it then has callers the image does
+    /// not show.
+    pub fn may_be_taken(&self, address: u64) -> bool {
+        self.taken.binary_search(&address).is_ok()
+    }
+
+    /// The addresses of the `call rel32` instructions to `entry` and of the
+    /// direct jumps to it, each ascending, or `None` past `limit` of either.
+    pub fn sites_of(&self, entry: u64, limit: usize) -> Option<(Vec<u64>, Vec<u64>)> {
+        let calls = targeted(&self.calls, entry);
+        let jumps = targeted(&self.jumps, entry);
+        if calls.len() > limit || jumps.len() > limit {
+            return None;
+        }
+        // A call is listed by its return address, five bytes past it.
+        let mut calls: Vec<u64> = calls
+            .iter()
+            .map(|&(_, next)| next.wrapping_sub(5))
+            .collect();
+        let mut jumps: Vec<u64> = jumps.iter().map(|&(_, site)| site).collect();
+        calls.sort_unstable();
+        jumps.sort_unstable();
+        Some((calls, jumps))
+    }
+
     /// Whether no direct call or jump from outside the function at `entry`
     /// lands in its rows past the entry: its code then runs only in the
     /// frame its own callers made.

@@ -1,0 +1,488 @@
+//! The class of a parameter from what every caller passes in it.
+//!
+//! A function whose address the image never takes is entered only by the
+//! direct calls and jumps the image holds (`return_uses::CallerIndex`).
+//! When each of them passes, in the same argument register, a pointer to
+//! an object whose class is known there, the parameter points to an
+//! object of the most derived class all of those are (a static type: the
+//! object may be of a class derived from it).
+//!
+//! At a call site the argument's class is known when it is:
+//! - the caller's own parameter, whose class is found the same way (or
+//!   from the vtables that hold the caller, for its first parameter), with
+//!   a constant offset added;
+//! - an object whose vtable pointer the caller stored, or on which it
+//!   called a constructor, before the call on every path.
+//!
+//! The functions reached that way are solved together (a least fixed
+//! point: a cycle of functions passing the object round adds nothing), and
+//! any caller that passes something else, or that cannot be read, leaves
+//! the parameter without a class. Everything here is inferred.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use super::ClassModel;
+use crate::decompile::return_uses::CallerIndex;
+use crate::function_index::{Containing, FunctionIndex};
+use crate::onecall::Session;
+
+/// Direct calls (and, apart, jumps) to one function read; more leave its
+/// parameters without a class.
+pub const MAX_SITES: usize = 32;
+/// Functions whose parameters one answer may depend on.
+const MAX_NODES: usize = 32;
+/// Callers one answer may read that this process has not read before.
+const MAX_NEW_SUMMARIES: usize = 24;
+/// Classes a parameter may be found to point to before it has none.
+const MAX_CANDIDATES: usize = 8;
+/// Arguments described per call site.
+pub const MAX_ARGUMENTS: usize = 4;
+const MAX_CACHED_SUMMARIES: usize = 4096;
+const MAX_CACHED_ANSWERS: usize = 65_536;
+
+/// What a call site passes in one argument register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgFact {
+    Unknown,
+    /// The caller's own parameter `index` (1-based) plus `offset`.
+    Param {
+        index: u32,
+        offset: i64,
+    },
+    /// A pointer to the subobject at `offset` of an object of `class`.
+    Object {
+        class: usize,
+        offset: i64,
+    },
+}
+
+/// The direct calls one function makes and what it passes in each.
+#[derive(Debug, Clone, Default)]
+pub struct Summary {
+    /// `(call or jump instruction, arguments 1..)`, by instruction.
+    pub sites: Vec<(u64, Vec<ArgFact>)>,
+    /// `(address, size)` of every decoded instruction, by address.
+    pub insns: Vec<(u64, u32)>,
+}
+
+enum Lookup<'a> {
+    Site(&'a [ArgFact]),
+    /// The bytes only look like a call: they lie inside another
+    /// instruction the function decodes.
+    Inside,
+    Missing,
+}
+
+impl Summary {
+    fn at(&self, site: u64) -> Lookup<'_> {
+        if let Ok(found) = self.sites.binary_search_by_key(&site, |(at, _)| *at) {
+            return Lookup::Site(&self.sites[found].1);
+        }
+        let after = self.insns.partition_point(|&(start, _)| start <= site);
+        match after.checked_sub(1).map(|position| self.insns[position]) {
+            Some((start, size)) if start < site && site < start + u64::from(size) => Lookup::Inside,
+            _ => Lookup::Missing,
+        }
+    }
+}
+
+/// The class a parameter points into, from its callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParamClass {
+    pub class: usize,
+    /// The subobject offset inside `class` the parameter points at.
+    pub offset: i64,
+    /// Direct calls and jumps it rests on.
+    pub sites: usize,
+}
+
+type SummaryKey = (String, String, u64);
+type AnswerKey = (String, String, u64, u32);
+
+fn summaries() -> &'static Mutex<HashMap<SummaryKey, Option<Arc<Summary>>>> {
+    static CACHE: OnceLock<Mutex<HashMap<SummaryKey, Option<Arc<Summary>>>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn answers() -> &'static Mutex<HashMap<AnswerKey, Option<ParamClass>>> {
+    static CACHE: OnceLock<Mutex<HashMap<AnswerKey, Option<ParamClass>>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// The image's caller index, built once per binary and process.
+fn caller_index(session: &Session<'_>) -> Option<Arc<CallerIndex>> {
+    type Built = Vec<(String, Option<Arc<CallerIndex>>)>;
+    static BUILT: OnceLock<Mutex<Built>> = OnceLock::new();
+    let built = BUILT.get_or_init(Default::default);
+    let mut built = built.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((_, index)) = built.iter().find(|(id, _)| id == session.binary_id) {
+        return index.clone();
+    }
+    let image = match session.image() {
+        Ok(Ok((_, image))) => image.clone(),
+        _ => return None,
+    };
+    let index = CallerIndex::build(&image).map(Arc::new);
+    if image.capture_failure().is_some() {
+        return None;
+    }
+    if built.len() >= 4 {
+        built.remove(0);
+    }
+    built.push((session.binary_id.to_owned(), index.clone()));
+    index
+}
+
+/// Keep the summary of a function the caller computed anyway.
+pub(crate) fn remember(session: &Session<'_>, index: &FunctionIndex, entry: u64, summary: Summary) {
+    let key = (
+        session.binary_id.to_owned(),
+        index.index_id().to_owned(),
+        entry,
+    );
+    let mut cache = summaries()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cache.len() >= MAX_CACHED_SUMMARIES {
+        cache.clear();
+    }
+    cache.insert(key, Some(Arc::new(summary)));
+}
+
+/// What one parameter of a function rests on while the answer is solved.
+struct Node {
+    function: u64,
+    param: u32,
+    /// `None`: some caller passes something unknown.
+    known: Option<BTreeSet<(usize, i64)>>,
+    /// The parameter of another node, plus an offset, each caller passes.
+    edges: Vec<(usize, i64)>,
+    sites: usize,
+}
+
+/// The class parameter `param` (1-based) of the function at `entry`
+/// points into, from its callers (see the module documentation).
+pub fn param_class(
+    session: &Session<'_>,
+    index: &FunctionIndex,
+    model: &ClassModel,
+    entry: u64,
+    param: u32,
+) -> Option<ParamClass> {
+    let key = (
+        session.binary_id.to_owned(),
+        index.index_id().to_owned(),
+        entry,
+        param,
+    );
+    if let Some(known) = answers()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&key)
+    {
+        return *known;
+    }
+    let found = solve(session, index, model, entry, param);
+    let mut cache = answers().lock().unwrap_or_else(|error| error.into_inner());
+    if cache.len() >= MAX_CACHED_ANSWERS {
+        cache.clear();
+    }
+    cache.insert(key, found);
+    found
+}
+
+fn solve(
+    session: &Session<'_>,
+    index: &FunctionIndex,
+    model: &ClassModel,
+    entry: u64,
+    param: u32,
+) -> Option<ParamClass> {
+    let callers = caller_index(session)?;
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut by_key: HashMap<(u64, u32), usize> = HashMap::new();
+    by_key.insert((entry, param), 0);
+    nodes.push(Node {
+        function: entry,
+        param,
+        known: Some(BTreeSet::new()),
+        edges: Vec::new(),
+        sites: 0,
+    });
+    let mut budget = MAX_NEW_SUMMARIES;
+    let mut next = 0;
+    while next < nodes.len() {
+        let (function, param) = (nodes[next].function, nodes[next].param);
+        let node = next;
+        next += 1;
+        // The first parameter of a function a vtable holds: the class of
+        // that vtable. A caller of the function itself adds nothing.
+        if param == 1
+            && let Some(found) = super::virtual_calls::method_class(model, index, function)
+        {
+            nodes[node].known = Some(BTreeSet::from([found]));
+            continue;
+        }
+        let Some((calls, jumps)) = (!callers.may_be_taken(function))
+            .then(|| callers.sites_of(function, MAX_SITES))
+            .flatten()
+        else {
+            nodes[node].known = None;
+            continue;
+        };
+        // A jump to the entry from the function's own body is a loop.
+        let own = |site: u64| match index.containing(site) {
+            Containing::Inside(holder) => holder.address == function,
+            _ => false,
+        };
+        let sites: Vec<u64> = calls
+            .into_iter()
+            .chain(jumps.into_iter().filter(|&jump| !own(jump)))
+            .collect();
+        if sites.is_empty() {
+            nodes[node].known = None;
+            continue;
+        }
+        let mut counted = 0usize;
+        let mut unknown = false;
+        for site in sites {
+            let Containing::Inside(holder) = index.containing(site) else {
+                unknown = true;
+                break;
+            };
+            let Some(summary) = summary_of(session, index, model, holder.address, &mut budget)
+            else {
+                unknown = true;
+                break;
+            };
+            let fact = match summary.at(site) {
+                Lookup::Site(facts) => facts
+                    .get(param as usize - 1)
+                    .copied()
+                    .unwrap_or(ArgFact::Unknown),
+                Lookup::Inside => continue,
+                Lookup::Missing => ArgFact::Unknown,
+            };
+            counted += 1;
+            match fact {
+                ArgFact::Unknown => {
+                    unknown = true;
+                    break;
+                }
+                ArgFact::Object { class, offset } => {
+                    if let Some(known) = &mut nodes[node].known {
+                        known.insert((class, offset));
+                    }
+                }
+                ArgFact::Param {
+                    index: from,
+                    offset,
+                } => {
+                    let source = (holder.address, from);
+                    let source = match by_key.get(&source) {
+                        Some(&known) => known,
+                        None if nodes.len() < MAX_NODES => {
+                            by_key.insert(source, nodes.len());
+                            nodes.push(Node {
+                                function: source.0,
+                                param: source.1,
+                                known: Some(BTreeSet::new()),
+                                edges: Vec::new(),
+                                sites: 0,
+                            });
+                            nodes.len() - 1
+                        }
+                        None => {
+                            unknown = true;
+                            break;
+                        }
+                    };
+                    nodes[node].edges.push((source, offset));
+                }
+            }
+        }
+        nodes[node].sites = counted;
+        if unknown || counted == 0 {
+            nodes[node].known = None;
+        }
+    }
+    // The least fixed point over the edges; an unknown source makes its
+    // targets unknown.
+    loop {
+        let mut changed = false;
+        for node in 0..nodes.len() {
+            let Some(mut known) = nodes[node].known.clone() else {
+                continue;
+            };
+            let before = known.len();
+            let mut unknown = false;
+            for &(source, offset) in &nodes[node].edges {
+                match &nodes[source].known {
+                    None => {
+                        unknown = true;
+                        break;
+                    }
+                    Some(classes) => {
+                        known.extend(classes.iter().map(|&(class, at)| (class, at + offset)));
+                    }
+                }
+            }
+            if unknown || known.len() > MAX_CANDIDATES {
+                nodes[node].known = None;
+                changed = true;
+            } else if known.len() != before {
+                nodes[node].known = Some(known);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let root = &nodes[0];
+    let known = root.known.as_ref()?;
+    let (class, offset) = common_class(model, known)?;
+    Some(ParamClass {
+        class,
+        offset,
+        sites: root.sites,
+    })
+}
+
+/// The summary of the function at `entry`, read from this process's cache
+/// or computed from its stored graph (at most `budget` more).
+fn summary_of(
+    session: &Session<'_>,
+    index: &FunctionIndex,
+    model: &ClassModel,
+    entry: u64,
+    budget: &mut usize,
+) -> Option<Arc<Summary>> {
+    let key = (
+        session.binary_id.to_owned(),
+        index.index_id().to_owned(),
+        entry,
+    );
+    if let Some(known) = summaries()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&key)
+    {
+        return known.clone();
+    }
+    *budget = budget.checked_sub(1)?;
+    let found = super::virtual_calls::summary_of(session, model, entry)
+        .ok()
+        .flatten()
+        .map(Arc::new);
+    let mut cache = summaries()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cache.len() >= MAX_CACHED_SUMMARIES {
+        cache.clear();
+    }
+    cache.insert(key, found.clone());
+    found
+}
+
+/// The classes whose subobject starts at offset 0 of `class`: itself and
+/// its non-virtual bases placed there, directly or not.
+fn at_zero(model: &ClassModel, class: usize) -> Vec<usize> {
+    let mut out = vec![class];
+    let mut work = vec![class];
+    while let Some(next) = work.pop() {
+        for base in &model.classes[next].bases {
+            if base.direct
+                && !base.virtual_base
+                && base.offset == 0
+                && let Some(found) = base.class
+                && !out.contains(&found)
+                && out.len() < 256
+            {
+                out.push(found);
+                work.push(found);
+            }
+        }
+    }
+    out
+}
+
+/// The non-virtual bases of `class` at `offset`, directly or not.
+fn bases_at(model: &ClassModel, class: usize, offset: i64) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut work = vec![(class, 0i64)];
+    let mut steps = 0;
+    while let Some((next, at)) = work.pop() {
+        steps += 1;
+        if steps > 1024 {
+            return Vec::new();
+        }
+        for base in &model.classes[next].bases {
+            if !base.direct || base.virtual_base {
+                continue;
+            }
+            let Some(found) = base.class else {
+                continue;
+            };
+            let Some(place) = at.checked_add(base.offset) else {
+                continue;
+            };
+            if place == offset && !out.contains(&found) {
+                out.push(found);
+            }
+            work.push((found, place));
+        }
+    }
+    out
+}
+
+/// The most derived of `candidates`: the one every other one is placed at
+/// offset 0 of.
+fn most_derived(model: &ClassModel, candidates: &[usize]) -> Option<usize> {
+    let mut found = candidates.iter().copied().filter(|&candidate| {
+        let zero = at_zero(model, candidate);
+        candidates.iter().all(|other| zero.contains(other))
+    });
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
+/// One class (and subobject offset) every pointer of `known` points into.
+pub(crate) fn common_class(
+    model: &ClassModel,
+    known: &BTreeSet<(usize, i64)>,
+) -> Option<(usize, i64)> {
+    if known.len() == 1 {
+        return known.iter().next().copied();
+    }
+    // Each pointer as one to the start of the most derived class placed
+    // where it points.
+    let mut starts = Vec::new();
+    for &(class, offset) in known {
+        let start = if offset == 0 {
+            class
+        } else {
+            most_derived(model, &bases_at(model, class, offset))?
+        };
+        if !starts.contains(&start) {
+            starts.push(start);
+        }
+    }
+    let (first, rest) = starts.split_first()?;
+    let shared: Vec<usize> = at_zero(model, *first)
+        .into_iter()
+        .filter(|candidate| {
+            rest.iter()
+                .all(|&other| at_zero(model, other).contains(candidate))
+        })
+        .collect();
+    // The most derived shared class: the one every other shared class is
+    // placed at offset 0 of.
+    let mut found = shared.iter().copied().filter(|&candidate| {
+        let zero = at_zero(model, candidate);
+        shared.iter().all(|other| zero.contains(other))
+    });
+    let class = found.next()?;
+    found.next().is_none().then_some((class, 0))
+}

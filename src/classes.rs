@@ -41,6 +41,7 @@ mod itanium;
 mod msvc;
 pub mod persist;
 pub mod present;
+pub mod propagate;
 #[cfg(test)]
 mod tests;
 pub mod tools;

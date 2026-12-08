@@ -198,3 +198,66 @@ fn derived_and_member_lists_are_linked_without_rescanning() {
     assert_eq!(base.methods[1].0, 0x20_0001);
     assert!(work <= 64 * COUNT as u64, "{work} steps linking members");
 }
+
+/// The class a parameter points to when callers pass several: the most
+/// derived class each of them is at offset 0 of; a pointer into a second
+/// base counts as one to that base; unrelated classes give none.
+#[test]
+fn callers_classes_meet_in_their_most_derived_shared_base() {
+    let mut model = model();
+    // Cat: Animal; Named; Collie: Dog, Named (at 0x10).
+    model.classes.push(class("Cat", &[("Animal", false)]));
+    model.classes.push(class("Named", &[]));
+    let mut collie = class("Collie", &[("Dog", false), ("Named", false)]);
+    collie.bases[1].offset = 0x10;
+    model.classes.push(collie);
+    model.finish();
+    let id = |name: &str| model.class(name).unwrap();
+    let set = |items: &[(&str, i64)]| -> BTreeSet<(usize, i64)> {
+        items.iter().map(|&(name, at)| (id(name), at)).collect()
+    };
+    let common = |items: &[(&str, i64)]| propagate::common_class(&model, &set(items));
+    assert_eq!(common(&[("Dog", 0)]), Some((id("Dog"), 0)));
+    // One pointer into a second base keeps its offset.
+    assert_eq!(common(&[("Collie", 0x10)]), Some((id("Collie"), 0x10)));
+    assert_eq!(common(&[("Dog", 0), ("Puppy", 0)]), Some((id("Dog"), 0)));
+    assert_eq!(common(&[("Puppy", 0), ("Cat", 0)]), Some((id("Animal"), 0)));
+    assert_eq!(common(&[("Collie", 0), ("Puppy", 0)]), Some((id("Dog"), 0)));
+    // Named at 0x10 of a Collie, and a Named.
+    assert_eq!(
+        common(&[("Collie", 0x10), ("Named", 0)]),
+        Some((id("Named"), 0))
+    );
+    assert_eq!(common(&[("Cat", 0), ("Named", 0)]), None);
+    // Nothing is placed at 0x8 of a Collie.
+    assert_eq!(common(&[("Collie", 0x8), ("Dog", 0)]), None);
+
+    // `this` of a method: the class the other holders derive from, else
+    // the base all of them place where the table's subobject starts.
+    let (cat, collie, named) = (id("Cat"), id("Collie"), id("Named"));
+    model.vtables.push(table(0x5000, cat, &[0x1030, 0x1020]));
+    let mut second = table(0x6010, collie, &[0x1040]);
+    second.offset = 0x10;
+    model.vtables.push(second);
+    model.vtables.push(table(0x7000, named, &[0x1040, 0x1050]));
+    model.vtables.push(table(0x7100, cat, &[0x1050]));
+    model.finish();
+    let id = |name: &str| model.class(name).unwrap();
+    let method = |entry| virtual_calls::method_class_of(&model, entry, None);
+    assert_eq!(method(0x1020), Some((id("Animal"), 0)));
+    assert_eq!(method(0x1010), Some((id("Dog"), 0)));
+    // A Puppy's and a Cat's table: both are Animals.
+    assert_eq!(method(0x1030), Some((id("Animal"), 0)));
+    assert_eq!(
+        virtual_calls::is_shared_base(&model, 0x1030, id("Animal")),
+        Some(2)
+    );
+    // Named defines it, and a Collie holds it for its Named at 0x10.
+    assert_eq!(method(0x1040), Some((id("Named"), 0)));
+    // A Named and a Cat share nothing.
+    assert_eq!(method(0x1050), None);
+    assert_eq!(
+        virtual_calls::holder_classes(&model, 0x1050).map(|classes| classes.len()),
+        Some(2)
+    );
+}

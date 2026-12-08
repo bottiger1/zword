@@ -2583,3 +2583,100 @@ fn find_function_marks_a_data_symbol_as_not_code() {
     assert_eq!(inside["data_symbol"]["name"], "_msg", "{inside}");
     assert_eq!(inside["data_symbol"]["kind"], "data");
 }
+
+/// `tests/fixtures/this_classes` (see its README): the class of `this` of
+/// the functions a vtable holds, and of the parameters of functions no
+/// vtable holds, from what every caller passes in them, on ELF and on PE.
+#[test]
+fn parameter_classes_come_from_vtables_and_callers() {
+    for (file, [groom, poke, relay, entry, sound, tag]) in [
+        (
+            "shapes.so",
+            ["0x1b10", "0x1b30", "0x1b60", "0x1b80", "0x1c80", "0x1cb0"],
+        ),
+        (
+            "shapes.dll",
+            [
+                "0x180001070",
+                "0x180001090",
+                "0x1800010c0",
+                "0x1800010e0",
+                "0x1800011e0",
+                "0x180001220",
+            ],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/this_classes")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-this-{file}"), &bytes);
+        let rows = sweep_export_with(&cold, "store", "rows.tsv", &[]);
+        let text = |address: &str| {
+            let (_, status, text, _) = rows
+                .iter()
+                .find(|row| row.0 == address)
+                .unwrap_or_else(|| panic!("{file}: no row {address}"));
+            assert_eq!(status, "complete", "{file} {address}: {text}");
+            text.clone()
+        };
+        // Only Dog::sound calls groom, with its own object.
+        let shown = text(groom);
+        assert!(
+            shown.contains(" /* points to Dog (inferred: its caller passes one) */, "),
+            "{file}: {shown}"
+        );
+        assert!(
+            shown.contains("Dog::slot_3(?) + ")
+                && shown.contains("// virtual, overridden in Puppy"),
+            "{file}: {shown}"
+        );
+        // entry passes a Dog and a Cat, and relay hands on a Puppy: an
+        // Animal, whose slots its classes override.
+        let shown = text(poke);
+        assert!(
+            shown.contains(" /* points to Animal (inferred: all 3 callers pass one) */) {"),
+            "{file}: {shown}"
+        );
+        assert!(
+            shown.contains("Animal::slot_2(?);  // virtual, overridden in Dog, Cat"),
+            "{file}: {shown}"
+        );
+        assert!(
+            shown.contains("// virtual, overridden in Dog, Cat, Puppy"),
+            "{file}: {shown}"
+        );
+        assert!(!shown.contains("(**("), "{file}: {shown}");
+        // No indirect call: its parameter is not looked up.
+        assert!(!text(relay).contains("/* points to"), "{file}");
+        // The Dog entry made, called after other calls.
+        let shown = text(entry);
+        assert!(
+            shown.contains(" = Dog::slot_4(") || shown.contains("Dog::slot_4("),
+            "{file}: {shown}"
+        );
+        assert!(!shown.contains("(**("), "{file}: {shown}");
+        // Methods: `this` from the vtable that holds them, at the base's
+        // offset for the table of the second base.
+        let shown = text(sound);
+        assert!(
+            shown.contains(" /* this: Dog (inferred: Dog's vtable holds the function) */, "),
+            "{file}: {shown}"
+        );
+        let shown = text(tag);
+        assert!(
+            shown.contains(
+                " /* this: Dog + 0x10 (inferred: Dog's vtable for its base at 0x10 holds the function) */) {"
+            ),
+            "{file}: {shown}"
+        );
+        // Without the class layer, none of it.
+        let bare = sweep_export(&cold, "store", "bare.tsv", false);
+        assert!(
+            bare.iter().all(|row| !row.2.contains("inferred: ")),
+            "{file}"
+        );
+    }
+}

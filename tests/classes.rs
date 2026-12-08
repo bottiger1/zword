@@ -486,11 +486,13 @@ fn msvc_constructor_receiver_survives_a_private_stack_spill() {
     // make_and_use_dog in the original compiler output. The constructor
     // takes RCX at 0x1400011cc. The function saves and reloads that pointer
     // from its own frame before calling slot 5, and then loads it again
-    // after the indirect call, which may have changed object memory.
+    // after the indirect call, which may have changed object memory: the
+    // second call is named from the class it was built with, as a static
+    // type.
     let answer = zword(&store, &["decompile", path, "0x1400011a0"]);
     let classes = &answer["classes"];
     let calls = classes["virtual_calls"].as_array().unwrap();
-    assert_eq!(calls.len(), 1, "{classes}");
+    assert_eq!(calls.len(), 2, "{classes}");
     assert_eq!(calls[0]["site"], "0x1400011e7", "{classes}");
     assert_eq!(calls[0]["slot"], 5, "{classes}");
     assert_eq!(calls[0]["class"], "Dog", "{classes}");
@@ -498,11 +500,12 @@ fn msvc_constructor_receiver_survives_a_private_stack_spill() {
     assert_eq!(calls[0]["constructor"], "0x140001690", "{classes}");
     assert_eq!(calls[0]["evidence"], "0x1400011cc", "{classes}");
     assert_eq!(calls[0]["target"], "0x140001a20", "{classes}");
-    assert_eq!(
-        classes["unresolved"],
-        serde_json::json!([{"site": "0x1400011fe", "slot": 4}]),
-        "{classes}"
-    );
+    assert_eq!(calls[1]["site"], "0x1400011fe", "{classes}");
+    assert_eq!(calls[1]["slot"], 4, "{classes}");
+    assert_eq!(calls[1]["class"], "Dog", "{classes}");
+    assert_eq!(calls[1]["basis"], "constructed", "{classes}");
+    assert_eq!(calls[1]["dynamic"], false, "{classes}");
+    assert!(classes["unresolved"].is_null(), "{classes}");
 }
 
 #[test]
