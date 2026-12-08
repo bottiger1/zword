@@ -545,16 +545,19 @@ pub fn run_with(graph: &FunctionGraph, context: &Context, callees: &dyn CalleeSo
         let recovery = recovery_document(graph, profile, expected);
         let cleanup = cleanup_document(graph, profile);
         let continuations = exception_continuations(graph, profile);
-        with_detached_documents(
-            with_exception_continuations(
-                run_lifted(ir, side, profile, callees),
-                continuations,
-                profile,
-                callees,
+        with_part_owner(
+            with_detached_documents(
+                with_exception_continuations(
+                    run_lifted(ir, side, profile, callees),
+                    continuations,
+                    profile,
+                    callees,
+                ),
+                recovery,
+                expected,
+                cleanup,
             ),
-            recovery,
-            expected,
-            cleanup,
+            callees,
         )
     })
 }
@@ -585,18 +588,80 @@ pub fn run_owned_with(
         let cleanup = cleanup_document(&graph, profile);
         let continuations = exception_continuations(&graph, profile);
         drop(graph);
-        with_detached_documents(
-            with_exception_continuations(
-                run_lifted(ir, side, profile, callees),
-                continuations,
-                profile,
-                callees,
+        with_part_owner(
+            with_detached_documents(
+                with_exception_continuations(
+                    run_lifted(ir, side, profile, callees),
+                    continuations,
+                    profile,
+                    callees,
+                ),
+                recovery,
+                expected,
+                cleanup,
             ),
-            recovery,
-            expected,
-            cleanup,
+            callees,
         )
     })
+}
+
+/// A part of another function ([`CalleeSource::part_owner`]: a later row
+/// of a function the PE x64 unwind table describes with several) is code
+/// that runs in its owner's frame. When the owner's graph reaches it, the
+/// owner's text shows that code, and the part prints as one line naming
+/// its owner, complete and resting on no assumption. A part the owner's
+/// graph does not reach keeps its own text under a line that says whose
+/// part it is.
+fn with_part_owner(mut output: Output, callees: &dyn CalleeSource) -> Output {
+    if output.profile.is_legacy() {
+        return output;
+    }
+    let decompilation = &mut output.decompilation;
+    let Some(part) = callees.part_owner(decompilation.entry) else {
+        return output;
+    };
+    let owner = callees.name(part.owner).map_or_else(
+        || format!("sub_{:x}", part.owner),
+        |name| super::callees::c_identifier(&name),
+    );
+    let line = |text: String| super::SourceLine {
+        text,
+        source: None,
+        call_sites: Vec::new(),
+        stack_accesses: Vec::new(),
+        tokens: Vec::new(),
+    };
+    if part.covered {
+        decompilation.lines = vec![line(format!(
+            "// part of {owner}: chained unwind record (observed)"
+        ))];
+        decompilation.status = DecompilationStatus::Complete;
+        decompilation.unknowns.clear();
+        decompilation.omitted_unknowns = 0;
+        // The line prints no type.
+        decompilation.library_types = None;
+        if let Some(confidence) = &mut decompilation.confidence {
+            *confidence = ConfidenceSummary {
+                abi_assumed_calls: 0,
+                prototype_calls: 0,
+                documented_arc_signature_calls: 0,
+                summary_calls: 0,
+                heuristic_arity_calls: 0,
+                alias_assumptions: 0,
+                live_unknown_values: 0,
+                unstructured_edges: 0,
+                min: Confidence::High,
+            };
+        }
+    } else {
+        decompilation.lines.insert(
+            0,
+            line(format!(
+                "// part of {owner}: chained unwind record (observed); not reached by its graph"
+            )),
+        );
+    }
+    output
 }
 
 fn recovery_document(

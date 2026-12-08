@@ -150,6 +150,9 @@ struct ImageTables {
     extents: OnceLock<BTreeMap<u64, Option<u64>>>,
     /// Exact x86-64 PE owner starts eligible for a larger sweep budget.
     pe_x64_unwind_owners: OnceLock<BTreeMap<u64, u64>>,
+    /// Chained AMD64 PE rows by start, with the start of the row each chain
+    /// ends at (see [`Image::pe_x64_chained_owner`]).
+    pe_x64_chained_owners: OnceLock<BTreeMap<u64, u64>>,
     pe_x64_scope_targets: OnceLock<pe_eh::ScopeIndex>,
     pe_x64_verified_scope_targets: OnceLock<pe_eh::ScopeIndex>,
     pe_x64_fh4_scope_targets: OnceLock<pe_eh::ScopeIndex>,
@@ -3159,6 +3162,76 @@ impl Image {
     /// can use the executable mapping without paying to read these tables.
     pub(crate) fn runtime_function_starts(&self, limit: usize) -> Result<Option<RuntimeStarts>> {
         self.runtime_function_rows(limit, RuntimeUnwindRead::Fragments)
+    }
+
+    /// The function the AMD64 PE `.pdata` row starting at `address` is a
+    /// part of: the start of the row its chain of unwind records ends at,
+    /// when the row's unwind information is chained (`UNW_FLAG_CHAININFO`).
+    /// Compilers describe one function with several rows when its prologue
+    /// is split around an early exit or its cold blocks are placed apart;
+    /// every later row names the first. Observed: the image states it.
+    pub(crate) fn pe_x64_chained_owner(&self, address: u64) -> Option<u64> {
+        const MAX_ROWS: usize = 1 << 20;
+        if self.info.format != "pe" || self.info.architecture != "x86_64" {
+            return None;
+        }
+        self.function_evidence
+            .pe_x64_chained_owners
+            .get_or_init(|| self.read_pe_x64_chained_owners(MAX_ROWS))
+            .get(&address)
+            .copied()
+    }
+
+    /// Every chained row of the exception directory, by start, with the
+    /// start of the row its chain ends at; at most `limit` rows are read.
+    /// Rows and unwind records are read through the mapped image, one at a
+    /// time, so a malformed row costs only its own answer.
+    fn read_pe_x64_chained_owners(&self, limit: usize) -> BTreeMap<u64, u64> {
+        const ROW: usize = 12;
+        let mut owners = BTreeMap::new();
+        let Some(layout) = self.pe64_layout() else {
+            return owners;
+        };
+        let Some(directory) = layout.exception_directory else {
+            return owners;
+        };
+        let base = layout.image_base;
+        let read = |rva: u64, length: u64| {
+            let bytes = self
+                .read_mapped_bytes(base.checked_add(rva)?, usize::try_from(length).ok()?)
+                .ok()?;
+            Some(bytes.bytes)
+        };
+        let rows = usize::try_from(directory.end.saturating_sub(directory.start))
+            .unwrap_or(usize::MAX)
+            / ROW;
+        let per_read = MAX_MAPPED_BYTE_READ / ROW;
+        let mut row = 0;
+        while row < rows.min(limit) {
+            let count = per_read.min(rows.min(limit) - row);
+            let Ok(chunk) =
+                self.read_mapped_bytes(directory.start + (row * ROW) as u64, count * ROW)
+            else {
+                break;
+            };
+            for bytes in chunk.bytes.chunks_exact(ROW) {
+                let dword = |at: usize| {
+                    u64::from(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
+                };
+                let (begin, unwind) = (dword(0), dword(8));
+                if begin == 0 || unwind == 0 {
+                    continue;
+                }
+                if let Some(root) = pe_x64_chain_root(unwind, read).filter(|&root| root != begin)
+                    && let (Some(part), Some(owner)) =
+                        (base.checked_add(begin), base.checked_add(root))
+                {
+                    owners.insert(part, owner);
+                }
+            }
+            row += count;
+        }
+        owners
     }
 
     /// The original file-backed range of a unique, unchained AMD64 PE
@@ -7529,6 +7602,7 @@ fn pe_function_starts<'data>(
                     read_unwind(unwind_rva)?[0] & (4 << 3) != 0
                 }
             };
+
             if strict {
                 if begin_rva < previous_end || length == 0 {
                     bail!("overlapping or empty AMD64 PE exception function range");
@@ -7578,6 +7652,46 @@ fn pe_function_starts<'data>(
         });
     }
     Ok(Some(result))
+}
+
+/// The begin RVA of the `.pdata` row an AMD64 chain of unwind records ends
+/// at, starting from a row's unwind RVA: each `UNWIND_INFO` with
+/// `UNW_FLAG_CHAININFO` is followed by the `RUNTIME_FUNCTION` of the row it
+/// continues (after its codes, padded to an even count), and an odd unwind
+/// RVA names such a row directly. The chain ends at a record without the
+/// flag. `None` when the first record is not chained, a read fails, or the
+/// chain is longer than any compiler writes.
+fn pe_x64_chain_root(unwind_rva: u64, read: impl Fn(u64, u64) -> Option<Vec<u8>>) -> Option<u64> {
+    const MAX_CHAIN: usize = 32;
+    let dword = |bytes: &[u8], at: usize| {
+        bytes
+            .get(at..at + 4)
+            .map(|b| u64::from(u32::from_le_bytes(b.try_into().unwrap())))
+    };
+    let mut unwind = unwind_rva;
+    let mut root = None;
+    for _ in 0..MAX_CHAIN {
+        let parent = if unwind & 1 != 0 {
+            unwind & !1
+        } else {
+            let header = read(unwind, 4)?;
+            if header.len() < 4 {
+                return None;
+            }
+            if (header[0] >> 3) & 4 == 0 {
+                return root;
+            }
+            unwind + 4 + 2 * ((u64::from(header[2]) + 1) & !1)
+        };
+        let entry = read(parent, 12)?;
+        let (begin, next) = (dword(&entry, 0)?, dword(&entry, 8)?);
+        if begin == 0 || next == unwind {
+            return None;
+        }
+        root = Some(begin);
+        unwind = next;
+    }
+    None
 }
 
 /// The stricter budget policy deliberately ignores synthetic or aliased raw
@@ -9545,6 +9659,43 @@ mod tests {
             verified_go_arm64_stub_count(0x1000, &code, 0, (0x2000, 2, 3, 8), &indirect),
             None
         );
+    }
+
+    #[test]
+    fn a_chain_of_pe_x64_unwind_records_ends_at_the_row_it_continues() {
+        // Unwind data at RVA 0x2000. A row is (begin, end, unwind).
+        let mut data = vec![0u8; 0x100];
+        let row = |data: &mut Vec<u8>, at: usize, row: [u32; 3]| {
+            for (index, value) in row.into_iter().enumerate() {
+                data[at + 4 * index..at + 4 * index + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        };
+        // 0x2000: the owner's own record, not chained.
+        data[0x00..0x04].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        // 0x2010: chained, with one code (padded to two) before the row it
+        // continues: the owner's.
+        data[0x10..0x18].copy_from_slice(&[0x21, 0x05, 0x01, 0x00, 0x05, 0x32, 0x00, 0x00]);
+        row(&mut data, 0x18, [0x1000, 0x1020, 0x2000]);
+        // 0x2030: chained to the part above, two steps from the owner.
+        data[0x30..0x34].copy_from_slice(&[0x21, 0x00, 0x00, 0x00]);
+        row(&mut data, 0x34, [0x1040, 0x1050, 0x2010]);
+        // 0x2060: a .pdata-style row an odd unwind RVA names.
+        row(&mut data, 0x60, [0x1040, 0x1050, 0x2010]);
+        // 0x2070: a record chained to a row that names the record itself.
+        data[0x70..0x74].copy_from_slice(&[0x21, 0x00, 0x00, 0x00]);
+        row(&mut data, 0x74, [0x1100, 0x1110, 0x2070]);
+        let read = |rva: u64, length: u64| {
+            data.get(usize::try_from(rva.checked_sub(0x2000)?).ok()?..)?
+                .get(..usize::try_from(length).ok()?)
+                .map(<[u8]>::to_vec)
+        };
+        assert_eq!(pe_x64_chain_root(0x2010, read), Some(0x1000));
+        assert_eq!(pe_x64_chain_root(0x2030, read), Some(0x1000));
+        assert_eq!(pe_x64_chain_root(0x2061, read), Some(0x1000));
+        // Not chained, a loop, and a record past the readable data.
+        assert_eq!(pe_x64_chain_root(0x2000, read), None);
+        assert_eq!(pe_x64_chain_root(0x2070, read), None);
+        assert_eq!(pe_x64_chain_root(0x20fc, read), None);
     }
 
     #[test]

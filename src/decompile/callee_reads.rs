@@ -33,7 +33,7 @@ use crate::image::{Image, OwnedSnapshot};
 use crate::ir::{BinaryOp, CallConvention, lift_function_for_schema};
 use crate::ssa::Variable;
 
-use super::calls::argument_registers;
+use super::calls::{PartOwner, argument_registers};
 use super::hir::{ArgLoc, Function, Op, Target, Terminator, ValueId};
 use super::library_types::{BodyReturn, BodySignature};
 use super::profile::ProfileId;
@@ -449,6 +449,9 @@ pub struct StoredReads {
     callers: Mutex<Option<Option<Arc<CallerIndex>>>>,
     /// Unread-result answers (the return-types layer), by entry.
     unread: Mutex<HashMap<u64, Option<Arc<UnreadResult>>>>,
+    /// The chained parts each owner's graph reaches, by owner entry
+    /// ([`Self::part_owner`]); `None` when the owner has no graph.
+    covered_parts: Mutex<HashMap<u64, Option<Arc<Vec<u64>>>>>,
 }
 
 impl fmt::Debug for StoredReads {
@@ -470,6 +473,7 @@ impl StoredReads {
             signatures: Mutex::new(HashMap::new()),
             callers: Mutex::new(None),
             unread: Mutex::new(HashMap::new()),
+            covered_parts: Mutex::new(HashMap::new()),
         }
     }
 
@@ -601,12 +605,94 @@ impl StoredReads {
         built
     }
 
+    /// The function the code at `entry` is a part of, when the image's
+    /// unwind table chains its row to another function's
+    /// (`Image::pe_x64_chained_owner`), and whether that function's graph
+    /// reaches `entry`. Each owner's graph is traversed once per process,
+    /// under the bounds a sweep gives that function ([`owner_limits`]).
+    pub fn part_owner(&self, entry: u64) -> Option<PartOwner> {
+        let image = self.image()?;
+        let owner = image.pe_x64_chained_owner(entry)?;
+        let known = self
+            .covered_parts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&owner)
+            .cloned();
+        let parts = match known {
+            Some(parts) => parts,
+            None => {
+                let found = covered_parts(image, owner).map(Arc::new);
+                if image.capture_failure().is_some() {
+                    return None;
+                }
+                let mut cache = self
+                    .covered_parts
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if cache.len() < MAX_CACHED {
+                    cache.insert(owner, found.clone());
+                }
+                found
+            }
+        };
+        Some(PartOwner {
+            owner,
+            covered: parts.is_some_and(|parts| parts.binary_search(&entry).is_ok()),
+        })
+    }
+
     /// The argument registers of `convention` that the function at `entry`
     /// reads, as a mask over [`argument_registers`]; see
     /// [`resolve_reads`].
     pub fn argument_reads(&self, entry: u64, convention: CallConvention) -> Option<u32> {
         resolve_reads(entry, |address| self.body(address, convention))
     }
+}
+
+/// The bounds a sweep traverses the function at `owner` with: those of
+/// every function, or the larger ones of an AMD64 PE function whose unwind
+/// row is longer than the instruction bound.
+fn owner_limits(image: &Image, owner: u64) -> Limits {
+    const FUNCTION: Limits = Limits {
+        max_instructions: 8192,
+        max_blocks: 2048,
+    };
+    let large = image
+        .pe_x64_unwind_owner_extent(owner)
+        .is_some_and(|extent| extent.end - extent.start > FUNCTION.max_instructions as u64);
+    if large {
+        Limits {
+            max_instructions: 16384,
+            ..FUNCTION
+        }
+    } else {
+        FUNCTION
+    }
+}
+
+/// The starts of the chained parts of `owner` whose first instruction the
+/// owner's own graph holds, ascending. `None` when the owner cannot be
+/// traversed.
+fn covered_parts(image: &Image, owner: u64) -> Option<Vec<u64>> {
+    let graph = crate::analysis::analyze_function_with_profile(
+        image,
+        owner,
+        owner_limits(image, owner),
+        pinned_analysis_profile(image),
+        None,
+    )
+    .ok()?;
+    let mut parts: Vec<u64> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .map(|record| record.address)
+        .filter(|&address| image.pe_x64_chained_owner(address) == Some(owner))
+        .collect();
+    parts.sort_unstable();
+    parts.dedup();
+    Some(parts)
 }
 
 /// The argument registers the function at `entry` reads, following what

@@ -3133,7 +3133,9 @@ mod callee_log {
 
     use anyhow::{Context, Result, bail, ensure};
 
-    use crate::decompile::calls::{Callee, CalleeSource, ObjcArcRegister, Prototype, Start};
+    use crate::decompile::calls::{
+        Callee, CalleeSource, ObjcArcRegister, PartOwner, Prototype, Start,
+    };
     use crate::decompile::library_types::BodySignature;
     use crate::decompile::return_uses::UnreadResult;
     use crate::ir::CallConvention;
@@ -3215,6 +3217,10 @@ mod callee_log {
         /// by function entry, as JSON. Encoded after the callee signatures,
         /// which are then written even when empty, only when there is one.
         unread_results: BTreeMap<u64, String>,
+        /// `CalleeSource::part_owner` answers, by part entry. Encoded after
+        /// the unread results, which are then written even when empty, only
+        /// when there is one.
+        part_owners: BTreeMap<u64, PartOwner>,
     }
 
     impl Extension {
@@ -3229,6 +3235,7 @@ mod callee_log {
                 && self.resource_notes.is_empty()
                 && self.body_signatures.is_empty()
                 && self.unread_results.is_empty()
+                && self.part_owners.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3251,7 +3258,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let later = !self.unread_results.is_empty();
+            let parts = !self.part_owners.is_empty();
+            let later = !self.unread_results.is_empty() || parts;
             if !self.objc_arc_registers.is_empty()
                 || !self.guard_dispatch.is_empty()
                 || !self.resource_notes.is_empty()
@@ -3287,6 +3295,16 @@ mod callee_log {
             }
             if later {
                 push_names(out, &self.unread_results, entry);
+            }
+            if parts {
+                push_varint(out, self.part_owners.len() as u64);
+                let mut previous = entry;
+                for (&part, answer) in &self.part_owners {
+                    push_varint(out, zigzag(part.wrapping_sub(previous) as i64));
+                    push_varint(out, zigzag(answer.owner.wrapping_sub(entry) as i64));
+                    out.push(u8::from(answer.covered));
+                    previous = part;
+                }
             }
         }
 
@@ -3379,9 +3397,28 @@ mod callee_log {
                         .context("callee answer has an invalid unread result")?;
                     Ok(json)
                 })?;
+                // Empty only when part owners follow: one encoding.
+                ensure!(
+                    !answers.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty unread result section"
+                );
+                answers
+            };
+            let part_owners = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    let owner = entry.wrapping_add(unzigzag(input.varint()?) as u64);
+                    let covered = input.byte()?;
+                    ensure!(covered <= 1, "callee answer has an invalid part owner");
+                    Ok(PartOwner {
+                        owner,
+                        covered: covered == 1,
+                    })
+                })?;
                 ensure!(
                     !answers.is_empty(),
-                    "callee answers have an empty unread result section"
+                    "callee answers have an empty part owner section"
                 );
                 answers
             };
@@ -3396,6 +3433,7 @@ mod callee_log {
                 resource_notes,
                 body_signatures,
                 unread_results,
+                part_owners,
             };
             ensure!(
                 !extension.is_empty(),
@@ -3816,6 +3854,10 @@ mod callee_log {
             let json = self.extension.unread_results.get(&address)?;
             serde_json::from_str(json).ok().map(Arc::new)
         }
+
+        fn part_owner(&self, entry: u64) -> Option<PartOwner> {
+            self.extension.part_owners.get(&entry).copied()
+        }
     }
 
     /// A callee source that records the answers of another.
@@ -4096,6 +4138,19 @@ mod callee_log {
             }
             answer
         }
+
+        /// The owner of a part, as this run's image tables gave it.
+        fn part_owner(&self, entry: u64) -> Option<PartOwner> {
+            let answer = self.inner.part_owner(entry);
+            if let Some(answer) = answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .part_owners
+                    .insert(entry, answer);
+            }
+            answer
+        }
     }
 }
 
@@ -4181,7 +4236,9 @@ pub(crate) fn artifact_contents(
 #[cfg(test)]
 mod callee_log_tests {
     use super::*;
-    use crate::decompile::calls::{Callee, CalleeSource, ObjcArcRegister, Prototype, Start};
+    use crate::decompile::calls::{
+        Callee, CalleeSource, ObjcArcRegister, PartOwner, Prototype, Start,
+    };
 
     #[test]
     fn arc_callee_answers_round_trip_with_the_pinned_graph() -> Result<()> {
@@ -4215,6 +4272,40 @@ mod callee_log_tests {
         let mut invalid = bytes;
         *invalid.last_mut().unwrap() = 16;
         assert!(CalleeLog::decode(&invalid, 0x139c).is_err());
+        Ok(())
+    }
+
+    /// Part owners replay from the log, after the sections before them
+    /// written empty; a covered flag other than 0 or 1 is refused.
+    #[test]
+    fn part_owner_answers_round_trip_after_empty_sections() -> Result<()> {
+        struct Parts;
+        impl CalleeSource for Parts {
+            fn part_owner(&self, entry: u64) -> Option<PartOwner> {
+                match entry {
+                    0x1064 => Some(PartOwner {
+                        owner: 0x1030,
+                        covered: true,
+                    }),
+                    0x1087 => Some(PartOwner {
+                        owner: 0x1050,
+                        covered: false,
+                    }),
+                    _ => None,
+                }
+            }
+        }
+        let recording = Recording::new(&Parts);
+        let entries = [0x1064, 0x1087, 0x1000];
+        let answers = entries.map(|entry| recording.part_owner(entry));
+        let log = recording.into_log();
+        let bytes = log.encode(0x1064)?;
+        let replay = CalleeLog::decode(&bytes, 0x1064)?;
+        assert_eq!(replay, log);
+        assert_eq!(entries.map(|entry| replay.part_owner(entry)), answers);
+        let mut invalid = bytes;
+        *invalid.last_mut().unwrap() = 2;
+        assert!(CalleeLog::decode(&invalid, 0x1064).is_err());
         Ok(())
     }
 
@@ -6397,127 +6488,127 @@ mod tests {
     const PROFILE_36_PINS: &[(&str, &str)] = &[
         (
             "straight_line_read_uses_last_definition",
-            "0507626d5f1f9a0e4ef03831bf04883f21ee34078fbabb902c2edd9eefadd356",
+            "10176d89433082397a1dde5a9c70e784c574e4843b3f75bb20b50a7aeb0aaf9c",
         ),
         (
             "arm32_return_restores_r0_in_the_same_instruction",
-            "230e3dd25ab6a7d4fc2169fba84745e64f900ecfbf7bc6af82366c9ebbe65506",
+            "23454837719a7dff9528c7fd778419366b7606a7a4e0408be02deef65f266aa3",
         ),
         (
             "xmm_writes_read_the_prior_root_only_when_preserving_lanes",
-            "3280cd1a584ed11daac05d7544e309922ee80d3726cf80c28cf6ce51ed18c2dc",
+            "33364054ab8267f8f219dbe08f02ffdab705c02e2108f9456e664d64a0885b6f",
         ),
         (
             "instruction_effects_read_pre_instruction_state",
-            "3dd75e6b4ea720fad2e8875b00a7bc687b90134a86271bc2dd81dca9250fb0c6",
+            "73ffac4bbadf87b7ef98eb4808919fc968d5270d300aaa0fca8e9e8747b1e1aa",
         ),
         (
             "x86_bit_and_multiply_effects",
-            "a55179addd9066e022bce5d0850dd73030aad38f3d0bf615b22dbbf6d9b13fd8",
+            "14f2d5f7d206439a1c8db83a680c168761aa028896c9ed34f25e2a2f21e2be41",
         ),
         (
             "diamond_uses_predecessor_specific_phi_inputs",
-            "fad58e571cbf23b4335f28b855ce2f33372c7eeefe4fae9c8d57620de451904b",
+            "25bb83ffdbaf33947164be65f24c833eba0b660f6afe41487aaea7f0ca70ce82",
         ),
         (
             "opaque_barrier_clobbers_registers_and_memory",
-            "e7f642e4ded689472cdeb74ef79b2ddafcfbce5cc618e05e86024071a761ef45",
+            "7d7623f221c4351141dfa89b5b5c47c7122d027b291805163f1de1ba60ced303",
         ),
         (
             "x86_call_clobbers_microsoft_x64_rdi",
-            "20194d9b27776a73e120f06b131107e747454c30804489d60136d2cef8caf274",
+            "0d5c9ba003c507fc17b3b6d1f68d562d6a581a2f7d230bb765e6a88306def738",
         ),
         (
             "x86_call_clobbers_sysv_amd64_rdi",
-            "2233b10734850539d91917a7c1dabbd3d172af7e1ee9a2a8b9c928385352fc19",
+            "4c1fbe13a54efab712b70f43efc755061cc616ef8eeb5202eb6de7b4d7db0616",
         ),
         (
             "x86_call_clobbers_microsoft_x64_xmm6",
-            "82c4cbb4976f523cafa20f0619cb6a5de13d947f5a36519801a512247e0ae215",
+            "4ebbe520a41c9a325c5d83f913b7a9b37e024277b53d88449e55e1c5a78db7ca",
         ),
         (
             "x86_call_clobbers_sysv_amd64_xmm6",
-            "7882b0e16e2cf753eb92107b8b85b4d90f703df38117c655ba23d9035d2a761b",
+            "5216e8a0546bdcf44fc0d587991029eabf3c123835501b91874388aa1f5b0978",
         ),
         (
             "x86_call_clobbers_microsoft_x64_xmm5",
-            "333e09726762943a54ebb8194bef9b627b6d93c2658c380f0fe26a91a6b42307",
+            "fa76f3dc9a52dfec1880bc9fe673bf203e438919336aec1a4d55a8baff22738d",
         ),
         (
             "aapcs64_call_and_vector_v7",
-            "21c419606fa2607e6404d3a4a59c25a658e12fdb943c551e901af6ff43585a42",
+            "8f6ffa4508afafc3beb473abad280b27b9867a83d18f04b85ce97094acfd0fb0",
         ),
         (
             "aapcs64_call_and_vector_v8",
-            "0f2681e6ad0e7a90866dfe673fc1885bad4237053e4b322f925cc054ec4f28c7",
+            "4576e5d8c255cbfe3e6b4ac53bac6f2d17da093fe0d205276490dcce143fa73f",
         ),
         (
             "aapcs64_call_and_vector_v15",
-            "a0a2e987022a7118062014f1494b793809f4b6cd419e6ca9febd0f88b1594300",
+            "33003f8608cdef94be8274b24077ea46ff2a0f0fc692fff1387969de6ff15312",
         ),
         (
             "aapcs64_call_and_vector_v16",
-            "bc76a66a409d1e874fe78a82c153e9f9dcb6e517601d77e3f2dfd537f546a05c",
+            "bc7375b81db8a25809410755bb905237af5a86f4394efa69e7325406e62479e9",
         ),
         (
             "go_call_0_go_internal_amd64",
-            "e09027a42d4d20e03e5de711d4333a126ec7b7de7b86a97768046567f63065d8",
+            "8f5a1579de1c8d427e611b468185d8c413b5bbbcfc5ca06ae8b7ef1550b66067",
         ),
         (
             "go_call_1_go_internal_arm64",
-            "58e804a4e6a9c985216fa240f4a6c41789bf5fa555773344389bd5dec6161ea5",
+            "0b0fc77ba2cf19b468a561628ab6c62e3daf9f6ac4730dc7ed635d04aafae654",
         ),
         (
             "go_call_2_go_unresolved",
-            "7e80353340fbae374273104b70d69beb968a212b57068b46526696f3cb7f4311",
+            "e054fb0d96d5ea20ff01237514993f27d97d7f4e158c12354ea673c263f733ca",
         ),
         (
             "go_call_3_go_unresolved",
-            "a776f5b585200a2765755337a1e4c8d6a258b6ed92c4caacdc47249e7d830786",
+            "ea91f3b3bfd966c0f23708907e70466987d4e50087d037c4c0cc249f7e05567f",
         ),
         (
             "entry_loop_phi_includes_external_state_and_backedge",
-            "42c23590671dbf541d518b19f30c8c6b84fe761e3b58a4eea0809e3899498317",
+            "a4c051ac10c7ee53d00ac175d80a47e1a9061989babe3e548a6f19dd2cda0a24",
         ),
         (
             "bounded_opaque_clobbers_only_its_listed_state",
-            "85b15640a3d287513b7197bf5300bf1234319f0af9adf062988597a1aa0c1a6e",
+            "cabf9f9e5da90736f3fb9920ea52b2c90e9e717a2a5711e7cd6264e089c7dff0",
         ),
         (
             "bounded_opaque_with_an_unbounded_effect",
-            "9d889fbd5ff8a7849f2356adf9409813b6b5e38febc960f6b4b6715163fcc553",
+            "9f538142d5756beafb08dd2eff16450e114fa69dbc25486415e743f7ef090d75",
         ),
         (
             "bounded_instruction_keeps_its_modeled_writes",
-            "e873a6c5ca8fe12ef10665f90e987ac6f7408904f8b859c301c36ee04d48e496",
+            "439322f2de7796ef7fcdc013a1fe8a438394a4c9c44079e48f2ca6eada580aa8",
         ),
         (
             "x86_core_effects_bind_reads_and_ordered_outputs",
-            "096826ee4e0291fb779d216a83df1271f91b21c7245a15111a225855766ccec9",
+            "e727146a2ffeccf6109d3c906f896a593912947c28efc8e41d7649c14da36c1a",
         ),
         (
             "counted_loop_with_store",
-            "0fa2c98922c6a9c09feb2387ba0fd2a59e3c4a750c83680e72af06eac76e6318",
+            "e4e422ef832fb0ccf724e7f19ade480ddef85e26a6e450dc21d5cd3437c0291d",
         ),
         (
             "diamond_with_dead_variable_and_call",
-            "6bb648fba1c3f6d092c962673635b109bd9b8c97baf7d2ddf56b0a0da261fe75",
+            "e34fd80b72920e4007a54eb9a38e095eace5ec299a108b7cce06c8c9614e5d43",
         ),
         (
             "nested_loops_and_leaving_edge",
-            "83d34feadd824903fcb3bf6b88cedb9c8cf57663cc37a7d4c9dd77c7f39c7925",
+            "6ec46501c8c600bf4eb15d4c33cea58d7d1087016a698a43d3366edd2d8ed276",
         ),
         (
             "emit_diamond",
-            "4240093fcd84acc9f1fa2dca3fae1ecc0fbc79d9a9567a16675561fe8d25f02d",
+            "bcf0124455dafd7477ae6af83d38dc15dd58959affa23e04e93346db69a4547e",
         ),
         (
             "emit_while",
-            "e56d0dd5753e3f0f2896501f8fc235328867ddc479c579b3bb0537f2a4779bf8",
+            "de343f3ace54f04473607fad243c82ca4770aceca08949dbc01d8ae1b7946e6c",
         ),
         (
             "emit_do_while",
-            "39c38bda4fa6e4b443b5030040105c45af82f38f0c760ca97bde8b576bf797e0",
+            "610be8255fa5b659b5e425b849fc006c4ff22989645493c5ec568bcda97c2785",
         ),
     ];
 

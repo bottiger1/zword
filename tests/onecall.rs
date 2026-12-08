@@ -734,6 +734,45 @@ fn callers_in_split_blocks_name_the_function_their_unwind_chain_names() {
     assert_eq!(at["function"]["address"], "0x140001000", "{at}");
 }
 
+/// `tests/fixtures/pe_chained/split.exe` (see its README): a part of a
+/// function that the function's own graph reaches prints as one line naming
+/// it, and the function's text holds the part's code. A part the graph does
+/// not reach keeps its text under a line that names its owner.
+#[test]
+fn chained_unwind_parts_print_as_their_owner_s_part() {
+    let bytes =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pe_chained/split.exe"))
+            .unwrap();
+    let cold = Cold::new("onecall-pe-parts", &bytes);
+    let text = |address: &str| {
+        let answer = cold.cold("decompile", &[address]);
+        settled(&answer);
+        answer["pseudocode"].as_str().unwrap().to_owned()
+    };
+    for part in ["0x140001064", "0x140001074"] {
+        assert_eq!(
+            text(part),
+            "// part of sub_140001030: chained unwind record (observed)\n",
+            "{part}"
+        );
+    }
+    // The owner shows the main path and the error path.
+    let owner = text("0x140001030");
+    assert!(owner.contains("sub_140001060(7)"), "{owner}");
+    assert!(owner.contains("return 1;"), "{owner}");
+    // check leaves for check_slow by a tail jump: check_slow is shown.
+    let slow = text("0x140001087");
+    let mut lines = slow.lines();
+    assert_eq!(
+        lines.next(),
+        Some(
+            "// part of sub_140001050: chained unwind record (observed); not reached by its graph"
+        ),
+        "{slow}"
+    );
+    assert!(lines.any(|line| line.contains("sub_140001060(")), "{slow}");
+}
+
 #[test]
 fn six_tasks_answer_in_one_call_from_a_cold_store_on_macho() {
     let cold = Cold::new(

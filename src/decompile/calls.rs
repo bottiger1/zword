@@ -355,6 +355,26 @@ pub trait CalleeSource {
     fn resource_note(&self, _query: u64) -> Option<String> {
         None
     }
+
+    /// The function whose code the function at `entry` is a part of, when
+    /// a table of the image says so (a chained PE x64 unwind row), and
+    /// whether that function's own graph reaches `entry`. A part its owner
+    /// covers is printed as one line naming the owner (`pipeline`). The
+    /// answer must be a function of the image and the address alone.
+    fn part_owner(&self, _entry: u64) -> Option<PartOwner> {
+        None
+    }
+}
+
+/// The function a part of another function belongs to
+/// ([`CalleeSource::part_owner`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartOwner {
+    /// The owner's entry, as the image's tables state it.
+    pub owner: u64,
+    /// Whether the owner's graph reaches the part's first instruction, so
+    /// that the owner's text already shows the part's code.
+    pub covered: bool,
 }
 
 /// What a name table says starts at an address.

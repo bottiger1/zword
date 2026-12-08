@@ -1029,3 +1029,58 @@ fn only_a_bare_assumed_call_leaves_the_function_exact() {
         Some(&side)
     ));
 }
+
+/// Says that the function at any entry is a part of `parse_name`.
+struct Parts {
+    covered: bool,
+}
+
+impl CalleeSource for Parts {
+    fn name(&self, address: u64) -> Option<String> {
+        (address == 0x10001d000).then(|| "parse_name".to_owned())
+    }
+
+    fn part_owner(&self, _entry: u64) -> Option<calls::PartOwner> {
+        Some(calls::PartOwner {
+            owner: 0x10001d000,
+            covered: self.covered,
+        })
+    }
+}
+
+#[test]
+fn a_part_its_owner_covers_prints_as_one_line_naming_the_owner() {
+    let graph = terminal_fail_graph();
+    let context = Context::current();
+    let own = run_with(&graph, &context, &NoCallees);
+    let stub = run_with(&graph, &context, &Parts { covered: true });
+    assert_eq!(
+        stub.decompilation.text(),
+        "// part of parse_name: chained unwind record (observed)"
+    );
+    assert_eq!(stub.decompilation.status, DecompilationStatus::Complete);
+    assert!(stub.decompilation.unknowns.is_empty());
+    let confidence = stub.decompilation.confidence.as_ref().unwrap();
+    assert_eq!(
+        confidence.abi_assumed_calls + confidence.alias_assumptions,
+        0
+    );
+    assert_eq!(confidence.min, Confidence::High);
+    // A part its owner's graph does not reach keeps its own text, under a
+    // line that names the owner.
+    let shown = run_with(&graph, &context, &Parts { covered: false });
+    let lines = &shown.decompilation.lines;
+    assert_eq!(
+        lines[0].text,
+        "// part of parse_name: chained unwind record (observed); not reached by its graph"
+    );
+    assert_eq!(
+        lines[1..]
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        own.decompilation.text()
+    );
+    assert_eq!(shown.decompilation.status, own.decompilation.status);
+}

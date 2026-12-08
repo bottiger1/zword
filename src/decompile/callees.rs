@@ -77,7 +77,7 @@ const ARC_CONTRACT_NAMES_VERSION: &str = "callee-names-v11";
 /// graph artifacts and function indexes keep their identifiers. Bump it in
 /// every change that alters what a native profile prints, so results stored
 /// by an earlier build are recomputed instead of served.
-pub const FORK_REVISION: &str = "fork/1";
+pub const FORK_REVISION: &str = "fork/2";
 /// Symbol rows read in all.
 const MAX_SYMBOL_ROWS: usize = 1_000_000;
 /// Name text kept from the symbol tables in all.
@@ -1531,6 +1531,10 @@ impl CalleeSource for CalleeNames {
         address: u64,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
         self.reads.as_ref()?.unread_result(address)
+    }
+
+    fn part_owner(&self, entry: u64) -> Option<super::calls::PartOwner> {
+        self.reads.as_ref()?.part_owner(entry)
     }
 
     fn string_at(&self, address: u64) -> Option<(String, bool)> {
