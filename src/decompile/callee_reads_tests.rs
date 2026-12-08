@@ -46,6 +46,29 @@ fn jump_reads(ir: &FunctionIr, convention: CallConvention, tail_jumps: &[u64]) -
 }
 
 #[test]
+fn stack_parameters_are_the_slots_loaded_and_never_stored() {
+    // sub rsp, 0x28; the fifth parameter (entry RSP + 0x28) and the
+    // seventh (+ 0x38) are loaded; the sixth (+ 0x30) is loaded but also
+    // written, so it may be a local reusing the slot.
+    let adjust = |by: i64| write("rsp", add(read("rsp"), constant(by as u64)));
+    let ir = program(vec![
+        adjust(-0x28),
+        write("rax", load(based("rsp", 0x50))),
+        write("rcx", load(based("rsp", 0x60))),
+        store(based("rsp", 0x58), constant(0)),
+        write("rdx", load(based("rsp", 0x58))),
+        // The home space (entry RSP + 8 .. 0x28) holds no stack parameter.
+        write("r8", load(based("rsp", 0x30))),
+        adjust(0x28),
+        ret(),
+    ]);
+    assert_eq!(reads(&ir, CallConvention::MicrosoftX64).stack, 0b101);
+    // Under System V the stack parameters start at entry RSP + 8.
+    let ir = program(vec![write("rax", load(based("rsp", 0x10))), ret()]);
+    assert_eq!(reads(&ir, CallConvention::SysvAmd64).stack, 0b10);
+}
+
+#[test]
 fn registers_read_before_written_are_read() {
     // rax = rcx + r8: the first and third Microsoft x64 argument registers.
     let ir = program(vec![write("rax", add(read("rcx"), read("r8"))), ret()]);
@@ -194,7 +217,11 @@ fn registers_in_place_at_a_jump_out_are_forwarded() {
 
 #[test]
 fn forwarding_is_followed_through_chains_without_looping() {
-    let body = |direct: u32, forwarded: Vec<(u64, u32)>| BodyReads { direct, forwarded };
+    let body = |direct: u32, forwarded: Vec<(u64, u32)>| BodyReads {
+        direct,
+        forwarded,
+        stack: 0,
+    };
     // A hands RCX and RDX to B; B reads RDX and hands RCX back to A. Only
     // RDX is read anywhere on the chain.
     let table = |address: u64| match address {
@@ -264,11 +291,13 @@ fn one_answer_looks_at_a_bounded_number_of_bodies() {
                 BodyReads {
                     direct: 0,
                     forwarded: (1..=200).map(|destination| (destination, 1)).collect(),
+                    stack: 0,
                 }
             } else {
                 BodyReads {
                     direct: u32::from(address == reader),
                     forwarded: Vec::new(),
+                    stack: 0,
                 }
             })
         }

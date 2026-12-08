@@ -2151,6 +2151,99 @@ impl CalleeSource for Reads {
     }
 }
 
+/// A source that answers which stack parameters and argument registers the
+/// function at 0x9000 reads.
+struct StackReads {
+    stack: u32,
+    registers: u32,
+}
+
+impl CalleeSource for StackReads {
+    fn argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
+        (address == 0x9000).then_some(self.registers)
+    }
+
+    fn stack_argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
+        (address == 0x9000).then_some(self.stack)
+    }
+}
+
+/// `sub_9000(1, 2, 3, r9 or 4, 5, 6)` under Microsoft x64: the fifth and
+/// sixth arguments stored above the home space.
+fn add6_call(set_r9: bool) -> FunctionIr {
+    let mut effects = vec![
+        adjust("rsp", -0x38),
+        store(based("rsp", 0x20), constant(5)),
+        store(based("rsp", 0x28), constant(6)),
+    ];
+    if set_r9 {
+        effects.push(set("r9", 4));
+    }
+    effects.extend([
+        set("r8", 3),
+        set("rdx", 2),
+        set("rcx", 1),
+        call(CallConvention::MicrosoftX64, None),
+        adjust("rsp", 0x38),
+        ret(),
+    ]);
+    program(effects)
+}
+
+#[test]
+fn stack_arguments_the_callee_loads_are_not_marked() {
+    let shown = |source: &dyn CalleeSource| text(&native_with(add6_call(true), "pe", source));
+    let both = StackReads {
+        stack: 0b11,
+        registers: 0b1111,
+    };
+    let printed = shown(&both);
+    assert!(printed.contains("sub_9000(1, 2, 3, 4, 5, 6)"), "{printed}");
+    // A slot the callee does not load stays marked: an unused parameter
+    // cannot be told from a stray store.
+    let first = StackReads {
+        stack: 0b1,
+        registers: 0b1111,
+    };
+    let printed = shown(&first);
+    assert!(
+        printed.contains("sub_9000(1, 2, 3, 4, 5, /*?*/ 6)"),
+        "{printed}"
+    );
+    let printed = shown(&NoCallees);
+    assert!(
+        printed.contains("sub_9000(1, 2, 3, 4, /*?*/ 5, /*?*/ 6)"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn a_callee_loading_a_stack_parameter_takes_every_register_position() {
+    let shown = |source: &dyn CalleeSource| text(&native_with(add6_call(false), "pe", source));
+    // R9 still holds the caller's entry value: it is the fourth argument.
+    let printed = shown(&StackReads {
+        stack: 0b11,
+        registers: 0b1111,
+    });
+    assert!(printed.contains("sub_9000(1, 2, 3, r9, 5, 6)"), "{printed}");
+    // Marked when the callee does not read R9 itself.
+    let printed = shown(&StackReads {
+        stack: 0b11,
+        registers: 0b0111,
+    });
+    assert!(
+        printed.contains("sub_9000(1, 2, 3, /*?*/ r9, 5, 6)"),
+        "{printed}"
+    );
+    // A callee that loads no stack parameter leaves the list as the
+    // caller's writes give it.
+    let printed = shown(&StackReads {
+        stack: 0,
+        registers: 0b1111,
+    });
+    assert!(printed.contains("sub_9000(1, 2, 3)"), "{printed}");
+}
+
 fn pe_tail_jump_alone() -> FunctionIr {
     use crate::decompile::ssa_build::tests::{block, branch, function};
     // jmp 0x9000, a function start: the wrapper sets nothing.

@@ -77,7 +77,7 @@ const ARC_CONTRACT_NAMES_VERSION: &str = "callee-names-v11";
 /// graph artifacts and function indexes keep their identifiers. Bump it in
 /// every change that alters what a native profile prints, so results stored
 /// by an earlier build are recomputed instead of served.
-pub const FORK_REVISION: &str = "fork/2";
+pub const FORK_REVISION: &str = "fork/3";
 /// Symbol rows read in all.
 const MAX_SYMBOL_ROWS: usize = 1_000_000;
 /// Name text kept from the symbol tables in all.
@@ -1516,6 +1516,16 @@ impl CalleeSource for CalleeNames {
 
     fn argument_reads(&self, address: u64, convention: crate::ir::CallConvention) -> Option<u32> {
         self.reads.as_ref()?.argument_reads(address, convention)
+    }
+
+    fn stack_argument_reads(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<u32> {
+        self.reads
+            .as_ref()?
+            .stack_argument_reads(address, convention)
     }
 
     fn body_signature(

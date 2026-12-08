@@ -799,6 +799,38 @@ fn decompile_prints_the_quiet_view_unless_asked_for_the_verbose_text() {
 }
 
 #[test]
+fn win64_stack_arguments_the_callee_loads_are_not_marked() {
+    let bytes =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/win64_args/args.exe"))
+            .unwrap();
+    let cold = Cold::new("onecall-win64-args", &bytes);
+    let text = |address: &str| {
+        let answer = cold.cold("decompile", &[address]);
+        settled(&answer);
+        answer["pseudocode"].as_str().unwrap().to_owned()
+    };
+    // call6: add6 loads both of its stack parameters.
+    let call6 = text("0x140001040");
+    assert!(
+        call6.contains("sub_140001000(rcx, 1, 2, 3, 4, 5)"),
+        "{call6}"
+    );
+    // wrap6 hands on its own fifth and sixth parameters, the sixth plus 1.
+    let wrap6 = text("0x140001080");
+    assert!(!wrap6.contains("/*?*/"), "{wrap6}");
+    // keep_d sets only RCX: pick5 loads its fifth parameter, so it takes
+    // all four register positions; those it does not read are marked.
+    let keep_d = text("0x1400010b0");
+    assert!(
+        keep_d.contains("sub_140001030(rcx + 1, /*?*/ rdx, /*?*/ r8, /*?*/ r9, 9)"),
+        "{keep_d}"
+    );
+    // A call through a pointer has no callee to ask.
+    let through = text("0x1400010e0");
+    assert!(through.contains("/*?*/ 4"), "{through}");
+}
+
+#[test]
 fn six_tasks_answer_in_one_call_from_a_cold_store_on_macho() {
     let cold = Cold::new(
         "onecall-macho",

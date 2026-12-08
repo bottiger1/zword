@@ -286,6 +286,17 @@ pub trait CalleeSource {
         None
     }
 
+    /// The stack parameters of `convention` that the function of the image
+    /// at `address` loads and never stores, as a mask over the slots above
+    /// the convention's incoming stack base (bit `k` for the slot `k` words
+    /// up: entry RSP + 0x28 + 8k under Microsoft x64), read from the
+    /// callee's own instructions (see `callee_reads`). A lower bound. Asked
+    /// only for a direct Microsoft x64 call without a prototype whose
+    /// caller stored the first stack argument slot.
+    fn stack_argument_reads(&self, _address: u64, _convention: CallConvention) -> Option<u32> {
+        None
+    }
+
     /// The signature the text of the function of the image at `address`
     /// gives itself when it is decompiled on its own under `profile`: the
     /// library types of its parameters and result, and whether it is
@@ -2880,6 +2891,41 @@ fn arguments(
             (set.max(float).max(declared), Source::Heuristic)
         }
     };
+    // Microsoft x64: the stack parameters a direct callee loads, asked
+    // when the caller stored the first stack argument slot and every
+    // register position holds a known value. A callee that loads one
+    // takes all four register positions before it; each position the
+    // caller did not set is shown with what it holds, marked uncertain
+    // (`/*?*/`) unless the callee reads that register too.
+    let mut walked = None;
+    let mut stack_reads = 0u32;
+    let mut register_reads = u32::MAX;
+    let set_count = count;
+    if source == Source::Heuristic
+        && convention == CallConvention::MicrosoftX64
+        && let Target::Direct { address } = site.target
+        && (0..registers.len())
+            .all(|index| state[index].is_some() || floats.get(index).copied().flatten().is_some())
+    {
+        let slots = stack_slots(function, site, frame, convention, MAX_STACK_ARGUMENTS);
+        if slots
+            .as_ref()
+            .is_some_and(|slots| slots.first().copied().flatten().is_some())
+        {
+            stack_reads = callees
+                .stack_argument_reads(address, convention)
+                .unwrap_or(0);
+            if stack_reads != 0 && count < registers.len() {
+                register_reads = callees.argument_reads(address, convention).unwrap_or(0);
+            }
+        }
+        walked = slots;
+    }
+    let count = if stack_reads != 0 {
+        count.max(registers.len())
+    } else {
+        count
+    };
     // Nothing the caller wrote and no declaration shows an argument: the
     // callee's own reads may (a wrapper forwarding its arguments, a tail
     // jump).
@@ -2918,6 +2964,7 @@ fn arguments(
             value: narrow_argument(function, arg.value, calls_at),
             confidence: match source {
                 Source::Prototype => Confidence::High,
+                _ if index >= set_count && register_reads & (1 << index) == 0 => Confidence::Low,
                 _ => Confidence::Medium,
             },
         });
@@ -2955,17 +3002,52 @@ fn arguments(
         Source::Prototype => count - registers.len(),
         _ => MAX_STACK_ARGUMENTS,
     };
-    let (Some(frame), Some(base)) = (frame, outgoing_stack_base(convention)) else {
+    let Some(base) = outgoing_stack_base(convention) else {
         return (args, source);
     };
-    let Some(sp_at_call) = site
-        .args
-        .iter()
-        .find(|arg| arg.loc == ArgLoc::Register(frame.sp))
-        .and_then(|arg| entry_stack_offset(function, arg.value, frame.sp))
+    let Some(slots) = walked.or_else(|| stack_slots(function, site, frame, convention, wanted))
     else {
         return (args, source);
     };
+    let slot_bytes = stack_argument_slot_bytes(convention);
+    for (index, slot) in slots.iter().enumerate() {
+        let Some(value) = slot else {
+            break;
+        };
+        args.push(RecoveredArg {
+            place: ArgPlace::Stack {
+                offset: (base + slot_bytes * index as i64) as u32,
+            },
+            float: None,
+            value: *value,
+            // A slot the callee loads is its parameter.
+            confidence: match source {
+                Source::Prototype => Confidence::Medium,
+                _ if stack_reads & (1 << index) != 0 => Confidence::Medium,
+                _ => Confidence::Low,
+            },
+        });
+    }
+    (args, source)
+}
+
+/// The values the caller stored in the first `wanted` stack argument slots
+/// of a call (at most [`MAX_STACK_ARGUMENTS`]), slot by slot; `None` when
+/// the call's stack pointer is not known relative to the entry.
+fn stack_slots(
+    function: &Function,
+    site: &CallSite,
+    frame: Option<&Frame>,
+    convention: CallConvention,
+    wanted: usize,
+) -> Option<Vec<Option<ValueId>>> {
+    let mips_o32 = convention == CallConvention::MipsO32;
+    let (frame, base) = (frame?, outgoing_stack_base(convention)?);
+    let sp_at_call = site
+        .args
+        .iter()
+        .find(|arg| arg.loc == ArgLoc::Register(frame.sp))
+        .and_then(|arg| entry_stack_offset(function, arg.value, frame.sp))?;
     // Walk the stores that lead to the call's memory state. The walk ends
     // at the previous call, at a join, or at anything else that is not a
     // store: beyond it a slot's content is not known to be for this call.
@@ -3004,23 +3086,7 @@ fn arguments(
         }
         memory = *mem_in;
     }
-    for (index, slot) in slots.iter().enumerate() {
-        let Some(value) = slot else {
-            break;
-        };
-        args.push(RecoveredArg {
-            place: ArgPlace::Stack {
-                offset: (base + slot_bytes * index as i64) as u32,
-            },
-            float: None,
-            value: *value,
-            confidence: match source {
-                Source::Prototype => Confidence::Medium,
-                _ => Confidence::Low,
-            },
-        });
-    }
-    (args, source)
+    Some(slots)
 }
 
 fn describe(

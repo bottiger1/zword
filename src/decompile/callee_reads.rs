@@ -21,6 +21,12 @@
 //! so an argument shown from it is never one the callee ignores. Partial
 //! register writes (`Insert`) carry the old value only when something
 //! reads the merged value.
+//!
+//! The stack parameters a body reads are the slots above the convention's
+//! incoming stack base that it loads and never stores, at addresses
+//! computed from its entry stack pointer by constant steps: the same rule
+//! that names the `stack_<offset>` parameters of its own header. Stack
+//! slots are not followed into forwarded functions.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -33,7 +39,10 @@ use crate::image::{Image, OwnedSnapshot};
 use crate::ir::{BinaryOp, CallConvention, lift_function_for_schema};
 use crate::ssa::Variable;
 
-use super::calls::{PartOwner, argument_registers};
+use super::calls::{
+    MAX_STACK_ARGUMENTS, PartOwner, argument_registers, incoming_stack_base,
+    stack_argument_slot_bytes, stack_pointer,
+};
 use super::hir::{ArgLoc, Function, Op, Target, Terminator, ValueId};
 use super::library_types::{BodyReturn, BodySignature};
 use super::profile::ProfileId;
@@ -68,6 +77,9 @@ pub struct BodyReads {
     /// address: the same register of a direct call under the convention,
     /// or the register still in place at a direct jump out of the body.
     pub forwarded: Vec<(u64, u32)>,
+    /// Stack parameter slots the body loads and never stores: bit `k` for
+    /// the slot `k` words above the convention's incoming stack base.
+    pub stack: u32,
 }
 
 impl BodyReads {
@@ -286,7 +298,101 @@ pub fn body_reads(
     }
     forwarded.sort_unstable();
     result.forwarded = forwarded;
+    result.stack = stack_reads(function, convention);
     result
+}
+
+/// The stack parameter slots of `convention` a built function loads and
+/// never stores (see [`BodyReads::stack`]).
+fn stack_reads(function: &Function, convention: CallConvention) -> u32 {
+    let (Some(base), Some(root)) = (incoming_stack_base(convention), stack_pointer(convention))
+    else {
+        return 0;
+    };
+    let Some(sp) = function
+        .vars
+        .iter()
+        .position(|var| matches!(&var.variable, Variable::Register { root: name } if name == root))
+    else {
+        return 0;
+    };
+    let offsets = entry_offsets(function, sp);
+    let word = stack_argument_slot_bytes(convention);
+    let mut loaded = 0u32;
+    let mut stored = 0u32;
+    for value in &function.values {
+        let (addr, mask) = match &value.op {
+            Op::Load { addr, .. } => (*addr, &mut loaded),
+            Op::Store { addr, .. } => (*addr, &mut stored),
+            _ => continue,
+        };
+        let Some(relative) = offsets
+            .get(addr as usize)
+            .copied()
+            .flatten()
+            .and_then(|offset| offset.checked_sub(base))
+        else {
+            continue;
+        };
+        if relative >= 0 && relative % word == 0 && relative / word < MAX_STACK_ARGUMENTS as i64 {
+            *mask |= 1 << (relative / word);
+        }
+    }
+    loaded & !stored
+}
+
+/// The offset from the entry stack pointer of each value that is one: the
+/// entry value of `sp`, a constant added to or subtracted from one, or a
+/// join of equal ones.
+fn entry_offsets(function: &Function, sp: usize) -> Vec<Option<i64>> {
+    /// Passes over the values; a join waits for its inputs.
+    const MAX_PASSES: usize = 8;
+    let mut offsets: Vec<Option<i64>> = vec![None; function.values.len()];
+    let constant = |id: ValueId| {
+        let value = function.values.get(id as usize)?;
+        let Op::Const(constant) = value.op else {
+            return None;
+        };
+        match value.bits {
+            64 => Some(constant.get() as u64 as i64),
+            32 => Some(i64::from(constant.get() as u32 as i32)),
+            _ => None,
+        }
+    };
+    for _ in 0..MAX_PASSES {
+        let mut changed = false;
+        for (id, value) in function.values.iter().enumerate() {
+            if offsets[id].is_some() {
+                continue;
+            }
+            let at = |id: ValueId| offsets.get(id as usize).copied().flatten();
+            let found = match &value.op {
+                Op::LiveIn(var) if usize::from(*var) == sp => Some(0),
+                Op::Bin(BinaryOp::Add, a, b) => match (at(*a), at(*b)) {
+                    (Some(offset), None) => constant(*b).and_then(|c| offset.checked_add(c)),
+                    (None, Some(offset)) => constant(*a).and_then(|c| offset.checked_add(c)),
+                    _ => None,
+                },
+                Op::Bin(BinaryOp::Subtract, a, b) => {
+                    at(*a).and_then(|offset| offset.checked_sub(constant(*b)?))
+                }
+                Op::Phi { inputs, .. } => {
+                    let mut known = inputs.iter().map(|&(_, input)| at(input));
+                    let first = known.next().flatten();
+                    first.filter(|first| known.all(|other| other == Some(*first)))
+                }
+                _ => None,
+            };
+            if found.is_some() {
+                offsets[id] = found;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    offsets
 }
 
 /// Whether two values are the same bits of one value: the same value, or
@@ -647,6 +753,12 @@ impl StoredReads {
     /// [`resolve_reads`].
     pub fn argument_reads(&self, entry: u64, convention: CallConvention) -> Option<u32> {
         resolve_reads(entry, |address| self.body(address, convention))
+    }
+
+    /// The stack parameter slots of `convention` that the function at
+    /// `entry` itself loads and never stores ([`BodyReads::stack`]).
+    pub fn stack_argument_reads(&self, entry: u64, convention: CallConvention) -> Option<u32> {
+        self.body(entry, convention).map(|body| body.stack)
     }
 }
 
