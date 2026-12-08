@@ -188,7 +188,7 @@ The build script reserves an 8 MiB main-thread stack for `zword.exe` with either
 cargo test --release
 ```
 
-The release profile matters: several tests decompile real-size inputs and are slow in a debug build. The hostile-input harness can be scaled up with `ZWORD_HOSTILE_SCALE=<n>` (see `tests/hostile_inputs.rs`).
+The release profile matters: several tests decompile real-size inputs and are slow in a debug build. While working on zword, `cargo test --profile release-incremental` (and the same option for `cargo build`) runs the same optimized code with incremental compilation, so a rebuild after an edit recompiles only what changed; its output is in `target/release-incremental/`. Run the suite under `--release` before a commit, since incremental builds may generate slightly different code. The hostile-input harness can be scaled up with `ZWORD_HOSTILE_SCALE=<n>` (see `tests/hostile_inputs.rs`).
 
 The Linux benchmark harness tests require GNU time at `/usr/bin/time`. On a minimal Debian or Ubuntu installation, install the `time` package before running the full suite.
 

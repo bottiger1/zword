@@ -107,6 +107,15 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 # Distribution builds: `cargo build --profile dist`. Binaries land in
 # target/dist/. Panics stay `unwind`: sweeps isolate a panicking function and
 # report it as failed instead of losing the whole run.
+# The release profile with incremental compilation, for work on zword:
+# after an edit the rebuild reuses what did not change (on one 20-core
+# Linux host, 14 s instead of 168 s for the binaries; a clean build takes
+# about 6% longer). Its code may differ from a release build's, so tests
+# and timings to be published are run under release or dist.
+[profile.release-incremental]
+inherits = "release"
+incremental = true
+
 [profile.dist]
 inherits = "release"
 lto = "fat"
