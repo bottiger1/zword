@@ -2706,7 +2706,7 @@ fn finish_capsule_store(
     // The quiet archive is replayed from the capsule's own verified members.
     let quiet = match text {
         ExportText::Stored => None,
-        ExportText::Quiet => Some(verify_as(&bytes, &artifact.sha256, false, text)?.archive),
+        text => Some(verify_as(&bytes, &artifact.sha256, false, text.without_layers())?.archive),
     };
     let assemble_us = draft.assemble_us + assembly.elapsed().as_micros();
     let origin = Instant::now();

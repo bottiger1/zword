@@ -72,15 +72,39 @@ struct SweepExportArgs {
     /// Mark a candidate failed after this many milliseconds. Defaults to 120000.
     #[arg(long)]
     candidate_deadline_ms: Option<u64>,
-    /// Export the pseudocode as stored, with every comment. By default the
-    /// rows hold the quiet view `zword decompile` prints.
+    /// Export the pseudocode with every comment. By default the rows hold
+    /// the quiet view `zword decompile` prints.
     #[arg(long)]
     verbose: bool,
+    /// Export without the binary's saved annotations (names and comments
+    /// set with `zword annotate`) and applied library signature names.
+    #[arg(long)]
+    no_annotations: bool,
+    /// Export without the saved types (`zword types-apply`).
+    #[arg(long)]
+    no_types: bool,
+    /// Export without the C++ class facts `zword decompile` adds at read
+    /// time (resolved virtual calls, Class::slot_N names, declarations
+    /// typed from the function's own symbol). With `--verbose
+    /// --no-annotations` the rows hold the stored text byte for byte.
+    #[arg(long)]
+    no_classes: bool,
 }
 
 impl SweepExportArgs {
     fn text(&self) -> sweep::ExportText {
-        if self.verbose {
+        let layers = sweep::ReadLayers {
+            annotations: !self.no_annotations,
+            types: !self.no_types,
+            classes: !self.no_classes,
+            workers: self.workers.unwrap_or_else(sweep::default_sweep_workers),
+        };
+        if layers.any() {
+            sweep::ExportText::Read {
+                quiet: !self.verbose,
+                layers,
+            }
+        } else if self.verbose {
             sweep::ExportText::Stored
         } else {
             sweep::ExportText::Quiet
@@ -3809,7 +3833,7 @@ fn run(command: Command) -> Result<()> {
                 max_instructions,
                 max_scan_bytes,
                 candidate_deadline_ms,
-                verbose: _,
+                ..
             } = args;
             let started = std::time::Instant::now();
             validate_sweep_export_output(&output)?;
@@ -4810,6 +4834,11 @@ fn try_automatic_bootstrap(
 ) -> Result<Option<capsule::ColdReceipt>> {
     // Preserve explicit worker requests. The ordinary route still receives
     // the original options if the compact draft declines.
+    // The compact routes publish the capsule's own archive, which holds no
+    // read-time layer.
+    if text.reads() {
+        return Ok(None);
+    }
     let workers = match options.workers {
         Some(workers @ 1..=2) => capsule::BootstrapWorkers::Explicit(workers),
         Some(_) => return Ok(None),
@@ -4857,6 +4886,9 @@ fn benchmark_cold_capsule(
     options: &sweep::SweepRunOptions,
     text: sweep::ExportText,
 ) -> Result<Option<capsule::ColdReceipt>> {
+    if text.reads() {
+        return Ok(None);
+    }
     let workers = options.workers.unwrap_or_else(sweep::default_sweep_workers);
     let two_worker = workers == 2
         && std::env::var_os("ZWORD_BENCH_TWO_WORKER_CAPSULE").is_some_and(|value| value == "1");

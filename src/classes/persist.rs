@@ -49,7 +49,7 @@ use crate::store;
 pub const MODEL_VERSION: u32 = 1;
 /// Version of a function's virtual-call record: bump when
 /// [`super::virtual_calls`] or the rows `present` renders change.
-pub const CALLS_VERSION: u32 = 2;
+pub const CALLS_VERSION: u32 = 3;
 const MODEL_FORMAT: &str = "zword-classes-model";
 const CALLS_FORMAT: &str = "zword-classes-calls";
 /// A model file larger than this is not written (the model is rebuilt).
@@ -653,6 +653,11 @@ pub struct RecordedCall {
     pub target: Option<u64>,
     /// The row of `classes.virtual_calls` (and `virtual_callees`).
     pub row: Value,
+    /// The stored line that prints the call, when the stored lines carry
+    /// no call-site evidence (a sweep's decompilation) and print the same
+    /// text as the decompilation the calls were resolved in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
 }
 
 /// The virtual calls of one function.
@@ -1064,6 +1069,7 @@ mod tests {
                 name: "Dog::speak".into(),
                 target: Some(0x1010),
                 row: serde_json::json!({"site": "0x1004"}),
+                line: None,
             }],
             unresolved: vec![(0x1008, 1)],
             truncated: false,

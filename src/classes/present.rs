@@ -1455,12 +1455,18 @@ fn compute_record(session: &Session<'_>, entry: u64, decompilation: &str) -> Opt
                     _ => None,
                 },
                 row: call_row(&model, &index, call),
+                line: None,
             }
         })
-        .collect();
+        .collect::<Vec<_>>();
     // Names of the slot functions the tables do not name that the
     // function's pseudocode calls.
     let mut slot_names = BTreeMap::new();
+    // The stored text, to place the calls of lines without call-site
+    // evidence.
+    let mut stored_text = sha2::Sha256::default();
+    let mut stored_lines = 0usize;
+    let mut stored_sites = false;
     let mut offset = 0;
     while offset < MAX_RECORD_LINES {
         let page = crate::decomp_store::read_decompilation_page(
@@ -1473,6 +1479,10 @@ fn compute_record(session: &Session<'_>, entry: u64, decompilation: &str) -> Opt
         )
         .ok()?;
         for line in &page.lines {
+            sha2::Digest::update(&mut stored_text, line.text.as_bytes());
+            sha2::Digest::update(&mut stored_text, b"\n");
+            stored_lines += 1;
+            stored_sites |= !line.call_sites.is_empty();
             for token in line
                 .tokens
                 .iter()
@@ -1504,6 +1514,16 @@ fn compute_record(session: &Session<'_>, entry: u64, decompilation: &str) -> Opt
         match page.next_offset {
             Some(next) if next > offset => offset = next,
             _ => break,
+        }
+    }
+    // Stored lines without call-site evidence (a sweep's decompilation)
+    // that print the text the calls were resolved in hold each call on the
+    // line that text prints it on.
+    let mut calls = calls;
+    let digest: [u8; 32] = sha2::Digest::finalize(stored_text).into();
+    if !stored_sites && stored_lines == resolution.text.lines && digest == resolution.text.digest {
+        for call in &mut calls {
+            call.line = resolution.text.calls.get(&call.site).copied();
         }
     }
     Some(CallsRecord {
@@ -1622,10 +1642,14 @@ fn virtual_layer(
     texts: &mut [String],
     changed: &mut BTreeSet<usize>,
 ) -> Option<Value> {
-    // Cheap exit: no indirect call and no unnamed call on the page.
+    // Cheap exit: no indirect call and no unnamed call on the page. Lines
+    // without call-site evidence (a sweep's decompilation) are searched
+    // for the parenthesis a computed callee ends with.
+    let evidence = lines.iter().any(|line| !line.call_sites.is_empty());
     let indirect = lines
         .iter()
-        .any(|line| line.call_sites.iter().any(|site| site.indirect));
+        .any(|line| line.call_sites.iter().any(|site| site.indirect))
+        || (!evidence && lines.iter().any(|line| line.text.contains(")(")));
     let unnamed = lines.iter().any(|line| {
         line.tokens.iter().any(|token| {
             token.kind == TokenKind::Function
@@ -1670,14 +1694,30 @@ fn virtual_layer(
     };
     let by_site: BTreeMap<u64, &RecordedCall> =
         record.calls.iter().map(|call| (call.site, call)).collect();
+    let page_offset = answer["offset"].as_u64().unwrap_or(0) as usize;
+    let mut by_line: BTreeMap<usize, Vec<&RecordedCall>> = BTreeMap::new();
+    for call in &record.calls {
+        if let Some(line) = call.line {
+            by_line.entry(line).or_default().push(call);
+        }
+    }
     let mut rows = Vec::new();
     let mut shown = BTreeSet::new();
     let mut substitutions = 0usize;
     for (position, line) in lines.iter().enumerate() {
-        for site in line.call_sites.iter().filter(|site| site.indirect) {
-            let Some(call) = by_site.get(&site.source.address) else {
-                continue;
-            };
+        let sites = line
+            .call_sites
+            .iter()
+            .filter(|site| site.indirect)
+            .filter_map(|site| by_site.get(&site.source.address).copied())
+            .chain(
+                by_line
+                    .get(&(page_offset + position))
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            );
+        for call in sites {
             if shown.insert(call.site) && rows.len() < MAX_ROWS {
                 rows.push(call.row.clone());
             }

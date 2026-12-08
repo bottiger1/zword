@@ -802,8 +802,18 @@ fn decompile_prints_the_quiet_view_unless_asked_for_the_verbose_text() {
 /// details.
 type ExportRow = (String, String, String, Value);
 
-/// Export `cold`'s input from the store `store` to the new file `name`.
+/// Export `cold`'s input from the store `store` to the new file `name`,
+/// without the read-time layers.
 fn sweep_export(cold: &Cold, store: &str, name: &str, verbose: bool) -> Vec<ExportRow> {
+    let mut flags = vec!["--no-classes", "--no-annotations"];
+    if verbose {
+        flags.push("--verbose");
+    }
+    sweep_export_with(cold, store, name, &flags)
+}
+
+/// [`sweep_export`] with the command-line flags `flags`.
+fn sweep_export_with(cold: &Cold, store: &str, name: &str, flags: &[&str]) -> Vec<ExportRow> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let output = cold.store(name);
     let mut args = vec![
@@ -814,9 +824,7 @@ fn sweep_export(cold: &Cold, store: &str, name: &str, verbose: bool) -> Vec<Expo
         "--workers",
         "1",
     ];
-    if verbose {
-        args.push("--verbose");
-    }
+    args.extend_from_slice(flags);
     let reply = ok(&cold.store(store), &args);
     assert_eq!(reply["exported"], reply["candidate_count"], "{reply}");
     fs::read_to_string(&output)
@@ -915,6 +923,66 @@ fn sweep_export_rows_hold_the_quiet_view_unless_asked_for_the_stored_text() {
         "sweep-export-quiet-macho",
         &fixture("tests/fixtures/macho_catch/lld-arm64-catch"),
     );
+}
+
+#[test]
+fn sweep_export_rows_show_what_decompile_shows() {
+    let bytes =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/classes/hier-gcc-O2"))
+            .unwrap();
+    let cold = Cold::new("sweep-export-classes", &bytes);
+    // The sweep's rows hold no call-site evidence: the class layer finds
+    // the virtual calls from the function's own resolution.
+    let shown = sweep_export_with(&cold, "store", "shown.tsv", &[]);
+    let verbose = sweep_export_with(&cold, "store", "verbose.tsv", &["--verbose"]);
+    let stored = sweep_export(&cold, "store", "stored.tsv", true);
+    let quiet = sweep_export(&cold, "store", "quiet.tsv", false);
+    let text = |rows: &[ExportRow], address: &str| -> String {
+        let row = rows.iter().find(|row| row.0 == address).unwrap();
+        row.2.clone()
+    };
+    let use_shape = text(&shown, "0x31c0");
+    assert!(
+        use_shape.starts_with("uint32_t use_shape(Shape const* rdi) {\n")
+            && use_shape.contains("uint32_t v1 = Shape::slot_2(?);  // virtual, overridden in"),
+        "{use_shape}"
+    );
+    let raw = text(&stored, "0x31c0");
+    assert!(
+        raw.contains("uint32_t v1 = (**(uint64_t*)(*rdi + 0x10))(?);"),
+        "{raw}"
+    );
+    // Display only: every row pins the same stored artifact and counts its
+    // stored lines.
+    let mut changed = 0;
+    for (((shown, verbose), stored), quiet) in shown.iter().zip(&verbose).zip(&stored).zip(&quiet) {
+        assert_eq!(
+            (&shown.0, &shown.1, &shown.3),
+            (&stored.0, &stored.1, &stored.3)
+        );
+        assert_eq!((&verbose.0, &verbose.3), (&stored.0, &stored.3));
+        changed += usize::from(shown.2 != quiet.2);
+        assert_eq!(shown.2 != quiet.2, verbose.2 != stored.2, "{}", shown.0);
+    }
+    assert!(changed > 10, "{changed}");
+    // A row is the text `decompile` prints for the function in that store,
+    // quiet or verbose.
+    let store = cold.store("store");
+    for address in ["0x31c0", "0x31f0", "0x3210", "0x3640", "0x36f0"] {
+        for (rows, flags) in [(&shown, &[][..]), (&verbose, &["--verbose"][..])] {
+            let mut args = vec!["decompile", cold.binary_id.as_str(), address];
+            args.extend_from_slice(flags);
+            let answer = ok(&store, &args);
+            assert_eq!(
+                answer["pseudocode"]
+                    .as_str()
+                    .unwrap()
+                    .trim_end_matches('\n'),
+                text(rows, address),
+                "{address} {flags:?}"
+            );
+        }
+    }
 }
 
 #[test]

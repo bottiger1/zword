@@ -100,6 +100,7 @@ def main():
         command = [
             "/tool/zword", "sweep-export", f"/corpus/{args.input}", "--store", "/out/store",
             "--output", "/out/functions.tsv", "--workers", "1", "--verbose",
+            "--no-classes", "--no-annotations",
         ]
     else:
         command = [

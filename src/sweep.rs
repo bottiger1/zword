@@ -65,6 +65,7 @@ mod action_pad_tests;
 mod complete;
 mod export;
 mod inventory;
+mod view;
 
 use inventory::InventoryIndex;
 
@@ -73,7 +74,9 @@ pub use complete::{
     SweepStopReason, default_sweep_workers, run_sweep_to_completion,
     run_sweep_to_completion_with_snapshot,
 };
-pub use export::{ExportText, StagedPseudocodeExport, export_pseudocode, export_pseudocode_as};
+pub use export::{
+    ExportText, ReadLayers, StagedPseudocodeExport, export_pseudocode, export_pseudocode_as,
+};
 
 pub const MAX_SWEEP_SLICE_CANDIDATES: usize = sweep_results::MAX_BATCH_ROWS;
 /// Maximum number of result batches that can share a pack and directory barrier.

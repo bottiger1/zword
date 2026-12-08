@@ -1,0 +1,189 @@
+//! The read-time layers of `zword decompile` applied to the rows of a
+//! sweep export ([`super::ExportText::Read`]): saved annotations and the
+//! names of applied library signatures, saved types, and the class layer
+//! (resolved virtual calls, `Class::slot_N` names, declarations typed from
+//! the function's own symbol). Each row's stored lines go through the same
+//! code as a decompile answer of the whole function, so a row shows what a
+//! read shows. Stored text, tokens and artifact IDs are not changed.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use crate::decomp_store::SavedDecompilation;
+use crate::decompile::SourceLine;
+use crate::lookup::{self, OpenedImage};
+use crate::onecall::{self, IndexCache, ReturnedLines, Session, Tool, hex};
+
+/// Which read-time layers the rows of an export show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadLayers {
+    /// Saved annotations and the names of applied library signatures.
+    pub annotations: bool,
+    /// Saved types, when annotations are shown.
+    pub types: bool,
+    /// Resolved virtual calls, slot names and class-typed declarations.
+    pub classes: bool,
+    /// Threads that apply the layers, each with its own opened image.
+    pub workers: usize,
+}
+
+impl ReadLayers {
+    /// Whether any layer is shown.
+    pub fn any(self) -> bool {
+        self.annotations || self.classes
+    }
+}
+
+/// The image opener of a presenter's session.
+pub(super) fn opener<'a>(
+    root: &'a Path,
+    binary_id: &'a str,
+) -> impl Fn() -> anyhow::Result<(PathBuf, OpenedImage)> + 'a {
+    move || {
+        let snapshot = crate::store::open_snapshot(root, binary_id)?;
+        let image = lookup::open_image(&snapshot, |path| {
+            crate::native_view::ImageSource::resolve_in_store(root, path)
+        })?;
+        Ok((snapshot, image))
+    }
+}
+
+/// One thread's session for applying the layers.
+pub(super) struct Presenter<'a> {
+    session: Session<'a>,
+    index: Option<Arc<crate::function_index::FunctionIndex>>,
+    layers: ReadLayers,
+}
+
+impl<'a> Presenter<'a> {
+    pub(super) fn new(
+        root: &'a Path,
+        binary_id: &'a str,
+        open: &'a dyn Fn() -> anyhow::Result<(PathBuf, OpenedImage)>,
+        cache: &'a IndexCache,
+        layers: ReadLayers,
+    ) -> Self {
+        let mut session = Session::new(root, binary_id, open);
+        session.cache = Some(cache);
+        // The function index names each row's function; without it (a
+        // store that cannot hold one) the class layer is left out rather
+        // than trying to build the index again for every row.
+        let index = match session.functions(0, 1) {
+            Ok(Ok(index)) => Some(index),
+            _ => None,
+        };
+        // The class layer names unnamed slot functions from a model this
+        // process built; building it first makes every row see the same
+        // model whatever order the rows are shown in.
+        let classes = layers.classes
+            && index.is_some()
+            && matches!(crate::classes::tools::prepared(&session, false), Ok(Ok(_)));
+        Self {
+            session,
+            index,
+            layers: ReadLayers { classes, ..layers },
+        }
+    }
+
+    /// The text of each stored line of a whole decompilation as `zword
+    /// decompile` shows it, one per line. `None` when no layer changed a
+    /// line or the layers' text does not line up with the stored lines.
+    pub(super) fn shown(
+        &self,
+        saved: &SavedDecompilation,
+        lines: Arc<ReturnedLines>,
+    ) -> Option<Vec<String>> {
+        if lines.lines.is_empty() {
+            return None;
+        }
+        let entry = saved.address;
+        let function = self
+            .index
+            .as_ref()
+            .and_then(|index| {
+                let function = index.at_entry(entry)?;
+                Some(onecall::function_json(index, &function))
+            })
+            .unwrap_or(Value::Null);
+        let mut pseudocode = String::new();
+        for line in &lines.lines {
+            pseudocode.push_str(&line.text);
+            pseudocode.push('\n');
+        }
+        let answer = json!({
+            "status": saved.status,
+            "binary_id": self.session.binary_id,
+            "address": hex(entry),
+            "function": function,
+            "decompilation": {
+                "artifact_id": saved.artifact_id,
+                "graph_artifact_id": saved.graph_artifact_id,
+                "status": saved.status,
+                "coverage": saved.coverage,
+                "line_count": lines.lines.len(),
+                "unknown_count": saved.unknown_count,
+            },
+            "graph": {"artifact_id": saved.graph_artifact_id},
+            "offset": 0,
+            "lines_returned": lines.lines.len(),
+            "next_offset": Value::Null,
+            "complete_text": true,
+            "pseudocode": pseudocode,
+        });
+        self.session.keep_returned(lines.clone());
+        let session = &self.session;
+        let classes = self.layers.classes;
+        let view = crate::annotations::present::View {
+            annotations: self.layers.annotations,
+            types: self.layers.types,
+            quiet: false,
+        };
+        let shown =
+            crate::annotations::present::finish_view(session, answer, None, view, |answer| {
+                crate::classes::present::finish(
+                    session,
+                    Tool::Decompile,
+                    classes,
+                    answer,
+                    |answer| answer,
+                )
+            });
+        let text = shown["pseudocode"].as_str()?;
+        if text == pseudocode {
+            return None;
+        }
+        let texts: Vec<String> = text.split_terminator('\n').map(str::to_owned).collect();
+        (texts.len() == lines.lines.len()).then_some(texts)
+    }
+}
+
+/// The lines of a row: each stored line through the layers' text `shown`,
+/// then the quiet view when `quiet`, after the `// partial:` line.
+pub(super) fn row_lines<'l>(
+    lines: &'l [SourceLine],
+    shown: Option<&'l [String]>,
+    partial: Option<&'l str>,
+    quiet: bool,
+) -> impl Iterator<Item = std::borrow::Cow<'l, str>> + 'l {
+    use std::borrow::Cow;
+    partial
+        .map(Cow::Borrowed)
+        .into_iter()
+        .chain(
+            lines
+                .iter()
+                .enumerate()
+                .filter_map(move |(position, line)| {
+                    let text = shown.map_or(line.text.as_str(), |shown| shown[position].as_str());
+                    if !quiet {
+                        Some(Cow::Borrowed(text))
+                    } else if shown.is_none() {
+                        crate::decompile::quiet::stored(line)
+                    } else {
+                        crate::decompile::quiet::project(line, text).map(Cow::Owned)
+                    }
+                }),
+        )
+}

@@ -577,6 +577,8 @@ impl SweepRunner {
     }
 
     /// [`Self::run_to_completion_with_export`] with rows holding `text`.
+    /// Text through read-time layers is read back from the store after the
+    /// sweep, so no archive is staged for it.
     pub fn run_to_completion_with_export_as(
         &self,
         options: &SweepRunOptions,
@@ -584,6 +586,12 @@ impl SweepRunner {
         output: &Path,
         text: super::export::ExportText,
     ) -> Result<(SweepRunReport, Option<StagedPseudocodeExport>)> {
+        if text.reads() {
+            return Ok((
+                self.run_to_completion_from_store(options, on_progress)?,
+                None,
+            ));
+        }
         self.run_with_export_target(
             options,
             on_progress,

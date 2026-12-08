@@ -22,6 +22,8 @@ use crate::decomp_store::visit_pseudocode_lines;
 use crate::decompile::{Coverage, DecompilationStatus, SourceLine, Unknown};
 use crate::discovery::DiscoveryStatus;
 
+pub use super::view::ReadLayers;
+
 #[cfg(target_os = "macos")]
 struct MacExportParent {
     requested: PathBuf,
@@ -264,11 +266,32 @@ pub enum ExportText {
     /// decompile` prints it. Display only: the row's details still pin the
     /// stored artifact and count its stored lines.
     Quiet,
+    /// What `zword decompile` prints: the stored text through the read-time
+    /// layers of [`ReadLayers`] (saved annotations and types, resolved
+    /// virtual calls and class-typed declarations), then its quiet view
+    /// when `quiet`. Display only, like [`Self::Quiet`]. Rows are read back
+    /// from the store, so a sweep that holds them exports after it ends.
+    Read { quiet: bool, layers: ReadLayers },
 }
 
 impl ExportText {
-    fn quiet(self) -> bool {
-        self == Self::Quiet
+    pub(super) fn quiet(self) -> bool {
+        matches!(self, Self::Quiet | Self::Read { quiet: true, .. })
+    }
+
+    /// Whether the rows go through read-time layers.
+    pub fn reads(self) -> bool {
+        matches!(self, Self::Read { .. })
+    }
+
+    /// The text without the read-time layers: what an export route that
+    /// cannot apply them (a capsule's own archive) writes.
+    pub fn without_layers(self) -> Self {
+        if self.quiet() {
+            Self::Quiet
+        } else {
+            Self::Stored
+        }
     }
 }
 
@@ -1151,32 +1174,189 @@ fn write_sweep(
         .has_batch_results()
         .then(|| sweep_results::scan_for_store(root, &results, count))
         .transpose()?;
-    let mut previous = None;
-    for offset in (0..count).step_by(MAX_SWEEP_PAGE_ENTRIES) {
-        let end = (offset + MAX_SWEEP_PAGE_ENTRIES).min(count);
-        let entries = read_sweep_entries(
-            root,
-            &directory,
-            &manifest,
-            &results,
-            offset..end,
-            index.as_ref(),
-        )?;
-        for entry in entries {
-            let address = entry.candidate.address;
-            ensure!(
-                previous.is_none_or(|prior| prior < address),
-                "sweep addresses are not unique and ordered at {address:#x}"
-            );
-            previous = Some(address);
-            let result = entry
-                .result
-                .with_context(|| format!("sweep result at {address:#x} is still pending"))?;
-            write_row(writer, root, binary_id, &result, text)
-                .with_context(|| format!("exporting candidate {address:#x}"))?;
+    let cache = crate::onecall::IndexCache::default();
+    std::thread::scope(|scope| {
+        let pool = match text {
+            ExportText::Read { quiet, layers } if layers.any() => Some(ReadPool::start(
+                scope, root, binary_id, &cache, layers, quiet,
+            )),
+            _ => None,
+        };
+        let mut previous = None;
+        for offset in (0..count).step_by(MAX_SWEEP_PAGE_ENTRIES) {
+            let end = (offset + MAX_SWEEP_PAGE_ENTRIES).min(count);
+            let entries = read_sweep_entries(
+                root,
+                &directory,
+                &manifest,
+                &results,
+                offset..end,
+                index.as_ref(),
+            )?;
+            let mut page = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let address = entry.candidate.address;
+                ensure!(
+                    previous.is_none_or(|prior| prior < address),
+                    "sweep addresses are not unique and ordered at {address:#x}"
+                );
+                previous = Some(address);
+                page.push(
+                    entry.result.with_context(|| {
+                        format!("sweep result at {address:#x} is still pending")
+                    })?,
+                );
+            }
+            match &pool {
+                Some(pool) => {
+                    for row in pool.render(page)? {
+                        writer.write_all(&row)?;
+                    }
+                }
+                None => {
+                    for result in &page {
+                        write_row(writer, root, binary_id, result, text.without_layers())
+                            .with_context(|| {
+                                format!("exporting candidate {:#x}", result.address)
+                            })?;
+                    }
+                }
+            }
+        }
+        Ok(count)
+    })
+}
+
+/// Threads that write rows through the read-time layers
+/// ([`ExportText::Read`]), each with its own session.
+struct ReadPool {
+    jobs: Option<std::sync::mpsc::Sender<(usize, SweepResult)>>,
+    done: std::sync::mpsc::Receiver<(usize, Result<Vec<u8>>)>,
+}
+
+impl ReadPool {
+    fn start<'scope, 'env: 'scope>(
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        root: &'env Path,
+        binary_id: &'env str,
+        cache: &'env crate::onecall::IndexCache,
+        layers: ReadLayers,
+        quiet: bool,
+    ) -> Self {
+        use std::sync::{Arc, Mutex, mpsc};
+        if layers.classes {
+            // The class model is built once, here, and shared.
+            let open = super::view::opener(root, binary_id);
+            drop(super::view::Presenter::new(
+                root, binary_id, &open, cache, layers,
+            ));
+        }
+        let (jobs, queue) = mpsc::channel::<(usize, SweepResult)>();
+        let queue = Arc::new(Mutex::new(queue));
+        let (finished, done) = mpsc::channel();
+        for _ in 0..layers.workers.clamp(1, super::MAX_SWEEP_WORKERS) {
+            let queue = queue.clone();
+            let finished = finished.clone();
+            scope.spawn(move || {
+                let open = super::view::opener(root, binary_id);
+                let presenter = super::view::Presenter::new(root, binary_id, &open, cache, layers);
+                loop {
+                    let job = queue
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .recv();
+                    let Ok((position, result)) = job else {
+                        break;
+                    };
+                    let row = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut row = Vec::new();
+                        write_read_row(&mut row, root, binary_id, &result, &presenter, quiet)
+                            .map(|()| row)
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("the read-time layers panicked")))
+                    .with_context(|| format!("exporting candidate {:#x}", result.address));
+                    if finished.send((position, row)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Self {
+            jobs: Some(jobs),
+            done,
         }
     }
-    Ok(count)
+
+    /// The rows of `page`, in its order.
+    fn render(&self, page: Vec<SweepResult>) -> Result<Vec<Vec<u8>>> {
+        let jobs = self.jobs.as_ref().context("export threads stopped")?;
+        let count = page.len();
+        for job in page.into_iter().enumerate() {
+            jobs.send(job)
+                .map_err(|_| anyhow::anyhow!("export threads stopped"))?;
+        }
+        let mut rows: Vec<Option<Vec<u8>>> = vec![None; count];
+        for _ in 0..count {
+            let (position, row) = self
+                .done
+                .recv()
+                .map_err(|_| anyhow::anyhow!("export threads stopped"))?;
+            rows[position] = Some(row?);
+        }
+        Ok(rows.into_iter().flatten().collect())
+    }
+}
+
+impl Drop for ReadPool {
+    fn drop(&mut self) {
+        // The threads end when the queue closes.
+        self.jobs.take();
+    }
+}
+
+/// [`write_row`] through the read-time layers of `presenter`.
+fn write_read_row(
+    writer: &mut impl Write,
+    root: &Path,
+    binary_id: &str,
+    result: &SweepResult,
+    presenter: &super::view::Presenter<'_>,
+    quiet: bool,
+) -> Result<()> {
+    write_row_fields(writer, result, |writer, pin| {
+        let (artifact, partial, lines) = crate::decomp_store::read_pseudocode_source_lines(
+            root,
+            binary_id,
+            result.address,
+            pin,
+            result.graph_artifact_id.as_deref(),
+            quiet,
+        )?;
+        let lines = std::sync::Arc::new(crate::onecall::ReturnedLines {
+            entry: result.address,
+            artifact_id: pin.to_owned(),
+            offset: 0,
+            lines,
+        });
+        let shown = presenter.shown(&artifact, lines.clone());
+        let mut encoded = EncoderWriter::new(writer, &STANDARD);
+        let rows =
+            super::view::row_lines(&lines.lines, shown.as_deref(), partial.as_deref(), quiet);
+        for (position, line) in rows.enumerate() {
+            if position != 0 {
+                encoded.write_all(b"\n")?;
+            }
+            encoded.write_all(line.as_bytes())?;
+        }
+        encoded.finish()?;
+        Ok(TextDetails {
+            status: artifact.status,
+            coverage: serde_json::to_value(&artifact.coverage)?,
+            line_count: artifact.line_count,
+            decompilation_artifact_id: pin,
+            library_types: artifact.library_types.as_ref().map(|types| types.counts),
+        })
+    })
 }
 
 #[derive(Serialize)]
@@ -1274,9 +1454,10 @@ fn write_fresh_row(
 ) -> Result<()> {
     write_row_fields(writer, result, |writer, pin| {
         let mut encoded = EncoderWriter::new(writer, &STANDARD);
-        let body = match shown {
-            ExportText::Stored => &text.body,
-            ExportText::Quiet => &text.quiet,
+        let body = if shown.quiet() {
+            &text.quiet
+        } else {
+            &text.body
         };
         encoded.write_all(body.as_deref().context("missing buffered export text")?)?;
         encoded.finish()?;

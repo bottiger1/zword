@@ -122,6 +122,48 @@ pub struct Resolution {
     /// Indirect calls seen.
     pub indirect: usize,
     pub truncated: bool,
+    /// The text the resolution's own decompilation printed, one line per
+    /// entry, and the line of each indirect call instruction in it: a
+    /// stored decompilation without call-site evidence (a sweep's) that
+    /// prints the same text finds its calls' lines here.
+    pub text: PrintedCalls,
+}
+
+/// Lines of a decompilation and where its indirect calls are printed.
+#[derive(Debug, Clone, Default)]
+pub struct PrintedCalls {
+    /// SHA-256 of the lines' texts, each followed by a newline.
+    pub digest: [u8; 32],
+    pub lines: usize,
+    /// `(call instruction, line)`, by instruction.
+    pub calls: BTreeMap<u64, usize>,
+}
+
+impl PrintedCalls {
+    pub fn of(lines: &[crate::decompile::SourceLine]) -> Self {
+        let mut calls = BTreeMap::new();
+        for (position, line) in lines.iter().enumerate() {
+            for site in line.call_sites.iter().filter(|site| site.indirect) {
+                calls.entry(site.source.address).or_insert(position);
+            }
+        }
+        Self {
+            digest: text_digest(lines.iter().map(|line| line.text.as_str())),
+            lines: lines.len(),
+            calls,
+        }
+    }
+}
+
+/// SHA-256 of `lines`, each followed by a newline.
+pub fn text_digest<'l>(lines: impl Iterator<Item = &'l str>) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for line in lines {
+        hasher.update(line.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.finalize().into()
 }
 
 type CacheKey = (String, String, u64, BTreeMap<u32, String>);
@@ -161,13 +203,15 @@ pub fn resolve(
         Err(reason) => return Ok(Err(reason)),
     };
     let symbol = own_symbol(index, entry, model.format == "macho");
-    let (function, convention, callees) = function;
-    let resolution = Arc::new(Walk::new(&function, convention, model).resolve(
+    let (function, convention, callees, text) = function;
+    let mut resolution = Walk::new(&function, convention, model).resolve(
         entry,
         symbol.as_ref(),
         &applied,
         &*callees,
-    ));
+    );
+    resolution.text = text;
+    let resolution = Arc::new(resolution);
     let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
     if cache.len() >= MAX_CACHED {
         cache.remove(0);
@@ -177,7 +221,8 @@ pub fn resolve(
 }
 
 /// The SSA function and its calling convention's stack pointer and
-/// argument registers.
+/// argument registers, and where its decompilation prints its calls.
+#[allow(clippy::type_complexity)]
 fn ssa_of(
     session: &Session<'_>,
     entry: u64,
@@ -187,6 +232,7 @@ fn ssa_of(
             hir::Function,
             Option<crate::ir::CallConvention>,
             Arc<callees::CalleeNames>,
+            PrintedCalls,
         ),
         String,
     >,
@@ -229,8 +275,9 @@ fn ssa_of(
         bail!("the analysis was cancelled before it finished");
     }
     let convention = calls::function_convention(&output.ir, output.side.as_ref());
+    let text = PrintedCalls::of(&output.decompilation.lines);
     match output.ssa {
-        SsaDocument::Pruned(ssa) => Ok(Ok((ssa.function, convention, names))),
+        SsaDocument::Pruned(ssa) => Ok(Ok((ssa.function, convention, names, text))),
         SsaDocument::Legacy(_) => Ok(Err(
             "the decompiler has no SSA value graph for this function".to_owned(),
         )),

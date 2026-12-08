@@ -1036,6 +1036,13 @@ impl<'a> Session<'a> {
             .then(|| known.clone())
     }
 
+    /// Keep `lines` as the stored lines a decompile answer of this session
+    /// returned, for a caller that built the answer itself (a sweep export
+    /// showing its rows through the read-time layers).
+    pub(crate) fn keep_returned(&self, lines: Arc<ReturnedLines>) {
+        *self.returned.borrow_mut() = Some(lines);
+    }
+
     pub fn new(
         root: &'a Path,
         binary_id: &'a str,
@@ -1742,7 +1749,7 @@ const PARTIAL_NOTE: &str = "The index is partial: discovery did not decode every
                             byte or a bound was reached. Rows are valid, but a missing row is \
                             not evidence of absence.";
 
-fn function_json(index: &FunctionIndex, function: &Function) -> Value {
+pub(crate) fn function_json(index: &FunctionIndex, function: &Function) -> Value {
     let name = index.function_name(function);
     let mut row = json!({
         "address": hex(function.address),
