@@ -41,7 +41,6 @@ use crate::decompile::{
 };
 use crate::function_index::FunctionIndex;
 use crate::ir::BinaryOp;
-use crate::lookup::{self, OpenedImage, QuickOutcome};
 use crate::onecall::Session;
 use crate::ssa::Variable;
 
@@ -166,20 +165,22 @@ pub fn text_digest<'l>(lines: impl Iterator<Item = &'l str>) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-type CacheKey = (String, String, u64, BTreeMap<u32, String>);
+type CacheKey = (String, String, u64, String, BTreeMap<u32, String>);
 
 fn cache() -> &'static Mutex<Vec<(CacheKey, Arc<Resolution>)>> {
     static CACHE: OnceLock<Mutex<Vec<(CacheKey, Arc<Resolution>)>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
-/// Resolve the virtual calls of the function at `entry`. `Ok(Err(reason))`
-/// when the function cannot be analysed.
+/// Resolve the virtual calls of the function at `entry` in its stored
+/// graph `graph` (an artifact ID). `Ok(Err(reason))` when the function
+/// cannot be analysed.
 pub fn resolve(
     session: &Session<'_>,
     index: &FunctionIndex,
     model: &ClassModel,
     entry: u64,
+    graph: &str,
 ) -> Result<std::result::Result<Arc<Resolution>, String>> {
     // Types applied to the parameters are an input: a later apply_type
     // gives another resolution.
@@ -188,6 +189,7 @@ pub fn resolve(
         session.binary_id.to_owned(),
         index.index_id().to_owned(),
         entry,
+        graph.to_owned(),
         applied.clone(),
     );
     if let Some((_, hit)) = cache()
@@ -198,7 +200,7 @@ pub fn resolve(
     {
         return Ok(Ok(hit.clone()));
     }
-    let function = match ssa_of(session, entry)? {
+    let function = match ssa_of(session, entry, graph)? {
         Ok(function) => function,
         Err(reason) => return Ok(Err(reason)),
     };
@@ -220,12 +222,14 @@ pub fn resolve(
     Ok(Ok(resolution))
 }
 
-/// The SSA function and its calling convention's stack pointer and
-/// argument registers, and where its decompilation prints its calls.
+/// The SSA function of the stored graph `graph` of the function at `entry`,
+/// its calling convention's stack pointer and argument registers, and where
+/// its decompilation prints its calls.
 #[allow(clippy::type_complexity)]
 fn ssa_of(
     session: &Session<'_>,
     entry: u64,
+    graph: &str,
 ) -> Result<
     std::result::Result<
         (
@@ -237,27 +241,11 @@ fn ssa_of(
         String,
     >,
 > {
-    let outcome = lookup::decompile_at(session.root, session.binary_id, entry, 1, || match session
-        .image(
-    )? {
-        Ok((snapshot, _)) => {
-            let snapshot = snapshot.clone();
-            lookup::open_image(&snapshot, |path| {
-                crate::native_view::ImageSource::resolve_in_store(session.root, path)
-            })
-        }
-        Err(message) => Ok(OpenedImage::Unsupported(message.clone())),
-    });
-    let quick = match outcome {
-        Ok(QuickOutcome::Decompiled(quick)) => *quick,
-        Ok(QuickOutcome::Unsupported { message, .. }) => return Ok(Err(message)),
-        Err(error) => return Ok(Err(format!("{error:#}"))),
-    };
     let graph = match crate::store::load_function_graph(
         session.root,
         session.binary_id,
-        quick.address,
-        Some(&quick.graph.artifact_id),
+        entry,
+        Some(graph),
         MAX_GRAPH_INSTRUCTIONS,
         MAX_GRAPH_BLOCKS,
     ) {

@@ -1392,7 +1392,7 @@ fn calls_record(
     let record = match persist::load_calls(session.root, session.binary_id, &key) {
         Ok(Some(record)) => Arc::new(record),
         _ => {
-            let record = Arc::new(compute_record(session, entry, &decompilation)?);
+            let record = Arc::new(compute_record(session, entry, &decompilation, &graph)?);
             // A store that cannot be written still gets its answer.
             let _ = persist::save_calls(session.root, session.binary_id, &key, &record);
             record
@@ -1430,7 +1430,14 @@ fn stored_decompilation(
     }
 }
 
-fn compute_record(session: &Session<'_>, entry: u64, decompilation: &str) -> Option<CallsRecord> {
+/// The record of the function at `entry` from its stored decompilation and
+/// graph (artifact IDs), the ones its key names.
+fn compute_record(
+    session: &Session<'_>,
+    entry: u64,
+    decompilation: &str,
+    graph: &str,
+) -> Option<CallsRecord> {
     let (index, model) = super::tools::prepared(session, false).ok()?.ok()?;
     if model.is_empty() {
         return Some(CallsRecord {
@@ -1438,7 +1445,7 @@ fn compute_record(session: &Session<'_>, entry: u64, decompilation: &str) -> Opt
             ..CallsRecord::default()
         });
     }
-    let resolution = virtual_calls::resolve(session, &index, &model, entry)
+    let resolution = virtual_calls::resolve(session, &index, &model, entry, graph)
         .ok()?
         .ok()?;
     let calls = resolution
