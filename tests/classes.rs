@@ -199,6 +199,12 @@ fn virtual_calls_are_named_in_decompile_callees_and_callers() {
     );
     assert!(text.contains("Animal::describe("), "{text}");
     assert!(text.contains("Animal::speak("), "{text}");
+    // The object's class is only the parameter's static type and Dog
+    // overrides both slots: the lines say the calls dispatch.
+    for name in ["Animal::describe(", "Animal::speak("] {
+        let line = text.lines().find(|line| line.contains(name)).unwrap();
+        assert!(line.contains("// virtual, overridden in Dog"), "{line}");
+    }
     let calls = answer["classes"]["virtual_calls"].as_array().unwrap();
     assert_eq!(calls.len(), 2, "{answer}");
     assert!(calls.iter().all(|call| call["inferred"] == true));

@@ -9,7 +9,9 @@
 //!   classes, `classes.virtual_calls` lists each resolved virtual call; the
 //!   callee expression of a resolved call is printed as the slot function's
 //!   name when the line spells it `(**(T*)(*(T*)X + 0xK))`, otherwise
-//!   `// virtual: Name` is appended to the line; a call to a slot function
+//!   `// virtual: Name` is appended to the line; a call printed with a
+//!   static type's slot function that a derived class overrides gets
+//!   `// virtual, overridden in Class`; a call to a slot function
 //!   that the tables do not name (`sub_...`) shows `Class::slot_N`. Lines
 //!   are never added or removed.
 //! - `decompile`, with or without classes: the declaration shows the
@@ -225,6 +227,37 @@ fn call_row(model: &ClassModel, index: &FunctionIndex, call: &VirtualCall) -> Va
         );
     }
     row
+}
+
+/// Overriding classes listed in a line's comment.
+const MAX_NOTED_OVERRIDERS: usize = 3;
+
+/// The comment for a virtual call printed with its static type's slot
+/// function when the object's class is not known exactly and a derived
+/// class overrides the slot: `virtual, overridden in Dog, Cat`.
+fn overridden_note(row: &Value) -> Option<String> {
+    if row["dynamic"] == true {
+        return None;
+    }
+    let overriders = row["overriders"].as_array()?;
+    let mut classes: Vec<&str> = Vec::new();
+    for class in overriders.iter().filter_map(|over| over["class"].as_str()) {
+        if !classes.contains(&class) {
+            classes.push(class);
+        }
+    }
+    if classes.is_empty() {
+        return None;
+    }
+    let mut note = String::from("virtual, overridden in ");
+    note.push_str(&classes[..classes.len().min(MAX_NOTED_OVERRIDERS)].join(", "));
+    if classes.len() > MAX_NOTED_OVERRIDERS {
+        note.push_str(&format!(
+            " and {} more",
+            classes.len() - MAX_NOTED_OVERRIDERS
+        ));
+    }
+    Some(note)
 }
 
 /// The callee expression of a virtual call at slot offset `k`, spelled
@@ -1600,7 +1633,20 @@ fn virtual_layer(
             };
             let name = &call.name;
             match replace_callee(text, 8 * call.slot as u64, name) {
-                Some(replaced) => *text = replaced,
+                Some(replaced) => {
+                    *text = replaced;
+                    // The name is the static type's slot function: say so
+                    // when a derived class overrides it, so the line does
+                    // not read as a direct call.
+                    if let Some(note) = overridden_note(&call.row) {
+                        text.push_str(if text.contains("  // ") {
+                            ", "
+                        } else {
+                            "  // "
+                        });
+                        text.push_str(&note);
+                    }
+                }
                 None => {
                     if !text.contains("// virtual: ") {
                         text.push_str("  // virtual: ");
