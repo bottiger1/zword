@@ -311,8 +311,8 @@ fn a_home_slot_holding_another_value_is_a_local() {
 fn a_home_slot_whose_address_is_passed_keeps_its_store() {
     // mov [rsp+0x10], rcx; lea rcx, [rsp+0x10]; lea rdx, [rsp+0x18]; call;
     // mov rax, [rsp+0x10]; ret: the callee may change the slot, so it is no
-    // parameter. The object at 0x18 reaches the end of the home space and
-    // may go on into the stack arguments (`va_start`): it stays memory.
+    // parameter. Nothing accesses the object at 0x18, which reaches the end
+    // of the home space: a byte array of that extent.
     let graph = block(&[
         &[0x48, 0x89, 0x4c, 0x24, 0x10],
         &[0x48, 0x8d, 0x4c, 0x24, 0x10],
@@ -324,7 +324,8 @@ fn a_home_slot_whose_address_is_passed_keeps_its_store() {
     let after = run_with(&graph, profile::current()).decompilation.text();
     assert!(!after.contains("rsp + 0x10"), "{after}");
     has(&after, "home_10 = rcx;");
-    assert!(after.contains("(&home_10, rsp + 0x18"), "{after}");
+    assert!(after.contains("(&home_10, home_18)"), "{after}");
+    has(&after, "uint8_t home_18[0x10];");
     has(&after, "return home_10;");
     assert!(!after.contains("spills of"), "{after}");
 }
@@ -386,7 +387,7 @@ fn a_narrow_slot_passed_by_address_is_named_across_its_padding() {
     // lea rcx, [rsp-0x10]; lea rdx, [rsp-8]; call; mov eax, [rsp-0x10];
     // ret: the object at -0x10 reaches the next address passed, -8; the
     // function uses its first four bytes only. The object at -8 reaches
-    // the entry stack pointer untouched and stays memory.
+    // the entry stack pointer untouched: a byte array.
     let graph = block(&[
         &[0x48, 0x8d, 0x4c, 0x24, 0xf0],
         &[0x48, 0x8d, 0x54, 0x24, 0xf8],
@@ -396,7 +397,8 @@ fn a_narrow_slot_passed_by_address_is_named_across_its_padding() {
     ]);
     let after = run_with(&graph, profile::current()).decompilation.text();
     has(&after, "uint32_t local_10;");
-    assert!(after.contains("(&local_10, rsp - 8"), "{after}");
+    assert!(after.contains("(&local_10, local_8)"), "{after}");
+    has(&after, "uint8_t local_8[0x8];");
     has(&after, "return local_10;");
 }
 
@@ -404,7 +406,7 @@ fn a_narrow_slot_passed_by_address_is_named_across_its_padding() {
 fn an_untouched_eight_byte_object_passed_by_address_is_a_local() {
     // lea rcx, [rsp-0x18]; lea rdx, [rsp-0x10]; call; ret: the object at
     // -0x18 is the eight bytes up to the next address passed; the one at
-    // -0x10 reaches the entry stack pointer and stays memory.
+    // -0x10 reaches the entry stack pointer untouched: a byte array.
     let graph = block(&[
         &[0x48, 0x8d, 0x4c, 0x24, 0xe8],
         &[0x48, 0x8d, 0x54, 0x24, 0xf0],
@@ -413,7 +415,8 @@ fn an_untouched_eight_byte_object_passed_by_address_is_a_local() {
     ]);
     let after = run_with(&graph, profile::current()).decompilation.text();
     has(&after, "uint64_t local_18;");
-    assert!(after.contains("(&local_18, rsp - 0x10"), "{after}");
+    assert!(after.contains("(&local_18, local_10)"), "{after}");
+    has(&after, "uint8_t local_10[0x10];");
 }
 
 // The struct-types layer (`PassSet::STRUCT_TYPES`).
@@ -615,4 +618,64 @@ fn a_system_v_stack_parameter_is_the_parameter() {
     let after = run_with(&graph, profile::current()).decompilation.text();
     assert!(after.contains("uint64_t stack_8) {"), "{after}");
     has(&after, "return stack_8;");
+}
+
+// Frame objects whose extent only the frame layout bounds.
+
+#[test]
+fn an_untouched_object_passed_by_address_is_a_byte_array() {
+    // sub rsp, 0x38; lea rcx, [rsp+0x20]; call; add rsp, 0x38; ret: the
+    // object reaches from entry RSP - 0x18 to the return address.
+    let graph = block(&[
+        &[0x48, 0x83, 0xec, 0x38],
+        &[0x48, 0x8d, 0x4c, 0x24, 0x20],
+        CALL,
+        &[0x48, 0x83, 0xc4, 0x38],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    has(&after, "uint8_t local_18[0x18];");
+    assert!(after.contains("(local_18)"), "{after}");
+    assert!(!after.contains("rsp - "), "{after}");
+    assert!(
+        after.contains("the size of an array passed by address is bounded by the frame layout"),
+        "{after}"
+    );
+}
+
+#[test]
+fn a_saved_register_bounds_an_object_passed_by_address() {
+    // push rbx; sub rsp, 0x20; lea rcx, [rsp+0x18]; call;
+    // mov eax, [rsp+0x18]; add rsp, 0x20; pop rbx; ret: the object at
+    // entry RSP - 0x10 ends at RBX's save; its 4 bytes past the slot are
+    // padding.
+    let graph = block(&[
+        &[0x53],
+        &[0x48, 0x83, 0xec, 0x20],
+        &[0x48, 0x8d, 0x4c, 0x24, 0x18],
+        CALL,
+        &[0x8b, 0x44, 0x24, 0x18],
+        &[0x48, 0x83, 0xc4, 0x20],
+        &[0x5b],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    has(&after, "uint32_t local_10;");
+    assert!(after.contains("(&local_10)"), "{after}");
+    assert!(!after.contains("rsp - "), "{after}");
+}
+
+#[test]
+fn a_home_object_reaching_into_spilled_parameters_stays_memory() {
+    // mov [rsp+0x20], r9; lea rcx, [rsp+0x18]; call; ret: a `va_start`
+    // over the spilled R9 may read on into the stack arguments.
+    let graph = block(&[
+        &[0x4c, 0x89, 0x4c, 0x24, 0x20],
+        &[0x48, 0x8d, 0x4c, 0x24, 0x18],
+        CALL,
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(after.contains("rsp + 0x18"), "{after}");
+    assert!(!after.contains("home_18"), "{after}");
 }

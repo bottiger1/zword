@@ -138,6 +138,9 @@ pub struct Inferred {
     /// Whether naming the frame rests on the assumption that a callee
     /// given a frame address touches only the object there.
     pub escapes_assumed: bool,
+    /// Whether a frame object passed by address is declared as a byte
+    /// array whose size only the frame layout bounds.
+    pub layout_sized: bool,
     /// The structures the struct-types layer declares (`struct_types`).
     pub structs: Vec<StructDef>,
     /// The address values of their field accesses: the pointer the field
@@ -1397,6 +1400,10 @@ pub struct Named {
     /// at, every load of which reads the store of its own width; named
     /// with the width (`local_28_32`).
     pub split: bool,
+    /// A frame object passed by address whose extent only the frame
+    /// layout bounds: a `uint8_t` array of this many bytes, passed as
+    /// `local_N`; 0 for a slot.
+    pub array: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1434,6 +1441,9 @@ impl Named {
             Place::Frame(offset) => i128::from(offset),
             Place::Global(address) => i128::from(address),
         };
+        if self.array > 0 {
+            return (start, start + i128::from(self.array));
+        }
         (start, start + i128::from(self.bits / 8))
     }
 }
@@ -1505,7 +1515,9 @@ impl Pass<'_> {
         let function = self.function;
         // (place, width, address value) of each access.
         let mut accesses: Vec<(Place, u16, ValueId)> = Vec::new();
-        let mut taken: Vec<(i64, u16, ValueId)> = Vec::new();
+        // (offset, width, address value, array bytes) of each slot passed
+        // by address.
+        let mut taken: Vec<(i64, u16, ValueId, u32)> = Vec::new();
         // Frame addresses passed to calls: the offset and the value.
         let mut escapes: Vec<(i64, ValueId)> = Vec::new();
         let mut frame_ok = sp.is_some() && frame.is_some();
@@ -1601,13 +1613,16 @@ impl Pass<'_> {
         // the address of one object. Where a prototype gives the pointer a
         // sized type, the object is that type's bytes. Otherwise it may be an
         // aggregate the callee fills: it reaches up to the next frame address
-        // the function lets go of, or to the entry stack pointer (the end of
-        // the home space for an address in it), and every
-        // byte of it stays memory, unless it is exactly the slot at the
-        // address (one width, the next object starting right after it):
-        // that slot is the object, `&local_N`. A callee is taken to write only the object
-        // it is given (`a callee given a frame address touches only the
-        // object there` in the text's assumptions).
+        // the function lets go of, the next slot of a hidden save, or the
+        // entry stack pointer (the end of the home space for an address in
+        // it). Every byte of it stays memory, unless it is exactly the slot
+        // at the address (one width, the next object starting right after
+        // it, or padding up to it): that slot is the object, `&local_N`; or
+        // nothing accesses it, and it is a byte array of its whole extent,
+        // `uint8_t local_N[size]` (the size is bounded only by the frame
+        // layout, which the text's assumptions say). A callee is taken to
+        // write only the object it is given (`a callee given a frame address
+        // touches only the object there` in the text's assumptions).
         let mut refused: Vec<(i128, i128)> = Vec::new();
         if !escapes.is_empty() {
             let mut lets_go: Vec<i64> = escapes.iter().map(|&(offset, _)| offset).collect();
@@ -1630,18 +1645,49 @@ impl Pass<'_> {
                     0
                 }
             };
+            // The slots of hidden saves and spills: no object reaches over
+            // them.
+            let saves: Vec<i64> = function
+                .values
+                .iter()
+                .enumerate()
+                .filter(|&(id, _)| self.tree.kind.get(id) == Some(&emit::Kind::HiddenSave))
+                .filter_map(|(_, value)| match value.op {
+                    Op::Store { addr, .. } => {
+                        sp.and_then(|sp| super::calls::entry_stack_offset(function, addr, sp))
+                    }
+                    _ => None,
+                })
+                .collect();
+            // Every frame offset some load or store accesses, printed or
+            // not.
+            let touched: Vec<i64> = function
+                .values
+                .iter()
+                .filter_map(|value| match value.op {
+                    Op::Load { addr, .. } | Op::Store { addr, .. } => {
+                        sp.and_then(|sp| super::calls::entry_stack_offset(function, addr, sp))
+                    }
+                    _ => None,
+                })
+                .collect();
             for &(offset, address) in &escapes {
                 let typed = frame
                     .and_then(|frame| (frame.typed_slot)(offset))
                     .map(|bits| i64::from(bits / 8));
+                let reach = lets_go
+                    .iter()
+                    .copied()
+                    .find(|&other| other > offset)
+                    .unwrap_or(top(offset))
+                    .min(top(offset));
                 let end = match typed {
                     Some(bytes) => offset + bytes,
-                    None => lets_go
+                    None => saves
                         .iter()
                         .copied()
-                        .find(|&other| other > offset)
-                        .unwrap_or(top(offset))
-                        .min(top(offset)),
+                        .filter(|&save| save > offset)
+                        .fold(reach, i64::min),
                 };
                 let mut widths: Vec<u16> = Vec::new();
                 let mut elsewhere = false;
@@ -1660,7 +1706,14 @@ impl Pass<'_> {
                     // the end of it may be a variadic function's
                     // `va_start`: the callee reads on into the incoming
                     // stack arguments.
-                    _ if typed.is_none() && home > 0 && offset > 0 && end == top(offset) => {
+                    _ if typed.is_none()
+                        && home > 0
+                        && offset > 0
+                        && reach == top(offset)
+                        && touched
+                            .iter()
+                            .any(|&at| (offset..top(offset)).contains(&at)) =>
+                    {
                         refused.push((i128::from(offset), i128::from(end.max(offset + 1))));
                     }
                     // The slot is the whole object: C passes the address
@@ -1675,7 +1728,7 @@ impl Pass<'_> {
                                     && offset + i64::from(bits / 8) < end
                                     && end - offset <= 8)) =>
                     {
-                        taken.push((offset, bits, address));
+                        taken.push((offset, bits, address, 0));
                     }
                     // Nothing accesses the object and it is one 8-byte
                     // slot up to the next address let go of: the slot.
@@ -1685,7 +1738,15 @@ impl Pass<'_> {
                         && end != top(offset)
                         && offset.rem_euclid(8) == 0 =>
                     {
-                        taken.push((offset, 64, address));
+                        taken.push((offset, 64, address, 0));
+                    }
+                    // Nothing accesses the object: its extent is unknown
+                    // but for the frame layout, which bounds it by the next
+                    // address let go of, a save, or the top of the frame
+                    // part it lies in. It is that many bytes, never a
+                    // narrower slot a callee could overrun.
+                    [] if !elsewhere && typed.is_none() && end > offset => {
+                        taken.push((offset, 8, address, (end - offset) as u32));
                     }
                     _ => refused.push((i128::from(offset), i128::from(end.max(offset + 1)))),
                 }
@@ -1696,15 +1757,18 @@ impl Pass<'_> {
         let mut named: Vec<Named> = Vec::new();
         // Further widths of frame places (exact casts).
         let mut multi: Vec<(Place, u16)> = Vec::new();
-        let mut add = |place: Place, bits: u16, is_taken: bool| {
+        let mut add = |place: Place, bits: u16, is_taken: bool, array: u32| {
             let candidate = Named {
                 place,
                 bits,
                 taken: is_taken,
                 split: false,
+                array,
             };
             match named.iter_mut().find(|known| known.place == place) {
-                Some(known) if known.bits == bits => known.taken |= is_taken,
+                Some(known) if known.bits == bits && known.array == array => {
+                    known.taken |= is_taken
+                }
                 Some(known) => {
                     // The exact-casts layer: a frame slot reused at several
                     // integer widths is decided below, by what each load
@@ -1726,10 +1790,10 @@ impl Pass<'_> {
             }
         };
         for &(place, bits, _) in &accesses {
-            add(place, bits, false);
+            add(place, bits, false, 0);
         }
-        for &(offset, bits, ..) in &taken {
-            add(Place::Frame(offset), bits, true);
+        for &(offset, bits, _, array) in &taken {
+            add(Place::Frame(offset), bits, true, array);
         }
         // A place reused at several widths: each width is a slot of its
         // own, provided no access of it is taken and every load reads the
@@ -1760,6 +1824,7 @@ impl Pass<'_> {
                     bits,
                     taken: false,
                     split: true,
+                    array: 0,
                 });
             }
         }
@@ -1808,13 +1873,14 @@ impl Pass<'_> {
                     }
                 }
             }
-            for &(offset, _, address) in &taken {
+            for &(offset, _, address, _) in &taken {
                 if Place::Frame(offset) == candidate.place {
                     inferred.named_at.insert(address, index);
                     inferred.taken.insert(address);
                 }
             }
         }
+        inferred.layout_sized = named.iter().any(|candidate| candidate.array > 0);
         inferred.named = named;
     }
 

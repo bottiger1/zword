@@ -867,6 +867,60 @@ fn a_result_handed_on_to_callers_that_ignore_it_is_void() {
     }
 }
 
+/// `tests/fixtures/stack_objects` (see its README): frame objects of
+/// built code on ELF and on PE.
+#[test]
+fn frame_objects_of_built_code_are_named() {
+    for (file, eight, buffer, params) in [
+        (
+            "stack.so",
+            "0x1900",
+            "0x1930",
+            "uint32_t stack_8, uint32_t stack_10) {",
+        ),
+        (
+            "stack.dll",
+            "0x180001170",
+            "0x1800011b0",
+            "uint32_t stack_28, uint32_t stack_30, uint32_t stack_38, uint32_t stack_40) {",
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/stack_objects")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-stack-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        let text = |address: &str| {
+            let row = rows
+                .iter()
+                .find(|row| row.0 == address)
+                .unwrap_or_else(|| panic!("{file}: no row {address}"));
+            assert_eq!(row.1, "complete", "{file} {address}: {}", row.2);
+            row.2.clone()
+        };
+        // The stack parameters read at 32 bits are the header's.
+        let eight = text(eight);
+        assert!(eight.contains(params), "{file}: {eight}");
+        assert!(!eight.contains("rsp + "), "{file}: {eight}");
+        // A buffer only callees touch: 24 bytes padded to 0x20 below the
+        // saved registers.
+        let buffer = text(buffer);
+        assert!(
+            buffer.contains("uint8_t local_38[0x20];"),
+            "{file}: {buffer}"
+        );
+        assert!(buffer.contains("(local_38, "), "{file}: {buffer}");
+        assert!(
+            buffer
+                .contains("the size of an array passed by address is bounded by the frame layout"),
+            "{file}: {buffer}"
+        );
+    }
+}
+
 #[test]
 fn decompile_prints_the_quiet_view_unless_asked_for_the_verbose_text() {
     let bytes =

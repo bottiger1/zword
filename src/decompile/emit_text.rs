@@ -1691,7 +1691,12 @@ impl Printer<'_> {
         if self.inferred()
             && let Some((index, named)) = self.decls.taken_slot(id)
         {
-            let name = format!("&{}", named.name());
+            // An array is passed as itself.
+            let name = if named.array > 0 {
+                named.name()
+            } else {
+                format!("&{}", named.name())
+            };
             self.token(line, &name, TokenKind::Local, value.origin, value.basis);
             self.named_used[index] = true;
             return;
@@ -4853,6 +4858,11 @@ impl Printer<'_> {
         {
             parts.push("a callee given a frame address touches only the object there".to_owned());
         }
+        if self.inferred() && self.decls.layout_sized {
+            parts.push(
+                "the size of an array passed by address is bounded by the frame layout".to_owned(),
+            );
+        }
         // Callees named from their code by a library rule rather than by a
         // table: each name once, with the address it stands for.
         let mut identified: Vec<String> = Vec::new();
@@ -5260,6 +5270,7 @@ impl Printer<'_> {
                     .filter(|&(index, named)| {
                         self.named_used[index]
                             && named.bits == bits
+                            && named.array == 0
                             && !self.decls.named_types.contains_key(&index)
                             && matches!(named.place, super::inferred_types::Place::Global(_))
                                 == global
@@ -5286,6 +5297,24 @@ impl Printer<'_> {
                 line.text.push(';');
                 lines.push(line);
             }
+        }
+        // Frame objects passed by address that only the frame layout
+        // sizes, one per line (`uint8_t local_30[0x18];`).
+        for (index, named) in self.decls.named.iter().enumerate() {
+            if !self.named_used[index] || named.array == 0 {
+                continue;
+            }
+            let mut line = Line::new(1);
+            line.text.push_str("uint8_t ");
+            self.token(
+                &mut line,
+                &named.name(),
+                TokenKind::Local,
+                EMPTY_ORIGIN,
+                Basis::Assumed,
+            );
+            let _ = write!(line.text, "[{:#x}];", named.array);
+            lines.push(line);
         }
         // The array-types layer: arrays at fixed addresses, one per line
         // (`extern uint64_t g_78bda0[];`).
