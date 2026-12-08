@@ -333,6 +333,9 @@ mod signature {
 
     /// Lines of one function read to check a declaration against its body.
     const MAX_BODY_LINES: usize = 1 << 16;
+    /// Lines searched for the declaration: the inferred structure
+    /// definitions and the assumptions comment come first.
+    const MAX_HEADER_LINE: usize = 512;
     /// Bytes of one spelled parameter type and of the whole declaration.
     const MAX_TYPE_BYTES: usize = 256;
     const MAX_HEADER_BYTES: usize = 2048;
@@ -355,6 +358,11 @@ mod signature {
         pub spelled: String,
         pub passed: Passed,
         pub implicit_this: bool,
+        /// The object parameter of a non-const member function, whose
+        /// symbol does not tell it from a static member or a namespace
+        /// function, placed because its scope is a class of the image and
+        /// the decompiler shows one location more than the symbol lists.
+        pub object_from_class_scope: bool,
     }
 
     /// Classify one parameter type as c++filt spells it, or say why it has
@@ -423,9 +431,23 @@ mod signature {
 
     /// The types of the `shown` parameter locations of the decompiler's
     /// declaration, in order, or why the symbol does not give them.
+    #[cfg(test)]
     pub(super) fn parameter_types(
         symbol: &ItaniumSymbol,
         shown: usize,
+    ) -> Result<Vec<Typed>, &'static str> {
+        parameter_types_in(symbol, shown, |_| false)
+    }
+
+    /// [`parameter_types`], where `is_class` says whether a scope names a
+    /// class of the image (RTTI or vtables). A non-const member function
+    /// mangles as a static member or a namespace-scope function does; when
+    /// its scope is a class and the decompiler shows exactly one location
+    /// more than the symbol lists, the first is the object.
+    pub(super) fn parameter_types_in(
+        symbol: &ItaniumSymbol,
+        shown: usize,
+        is_class: impl Fn(&str) -> bool,
     ) -> Result<Vec<Typed>, &'static str> {
         if symbol.special.is_some() {
             return Err("special_symbol");
@@ -439,14 +461,24 @@ mod signature {
                 spelled: format!("{scope} const*"),
                 passed: Passed::Address,
                 implicit_this: true,
+                object_from_class_scope: false,
             }),
             (Some(scope), false, Some(_)) => typed.push(Typed {
                 spelled: format!("{scope}*"),
                 passed: Passed::Address,
                 implicit_this: true,
+                object_from_class_scope: false,
             }),
             // A namespace-scope function, a static member function and a
             // non-const member function mangle alike.
+            (Some(scope), false, None) if shown == symbol.params.len() + 1 && is_class(scope) => {
+                typed.push(Typed {
+                    spelled: format!("{scope}*"),
+                    passed: Passed::Address,
+                    implicit_this: true,
+                    object_from_class_scope: true,
+                })
+            }
             (Some(_), false, None) => return Err("object_parameter_unknown"),
         }
         for spelled in &symbol.params {
@@ -454,6 +486,7 @@ mod signature {
                 spelled: spelled.trim().to_owned(),
                 passed: classify(spelled)?,
                 implicit_this: false,
+                object_from_class_scope: false,
             });
         }
         if typed
@@ -987,7 +1020,7 @@ mod signature {
         let (position, line, header) = lines
             .iter()
             .enumerate()
-            .take(8)
+            .take(MAX_HEADER_LINE)
             .find_map(|(position, line)| Some((position, line, header(line, entry)?)))?;
         if !matches!(header.return_type, GENERIC | "void") {
             return None;
@@ -1058,6 +1091,9 @@ mod signature {
                 if parameter.implicit_this {
                     row["implicit_object"] = json!(true);
                 }
+                if parameter.object_from_class_scope {
+                    row["object_basis"] = json!("scope_is_a_class_and_one_more_location");
+                }
                 row
             })
             .collect();
@@ -1116,7 +1152,24 @@ mod signature {
         symbol: &ItaniumSymbol,
         header: &Header<'_>,
     ) -> Result<(Vec<Typed>, bool), &'static str> {
-        let typed = parameter_types(symbol, header.names.len())?;
+        let shown = header.names.len();
+        let ambiguous = symbol.scope.is_some()
+            && !symbol.is_const
+            && symbol.structor.is_none()
+            && shown == symbol.params.len() + 1;
+        let model = if ambiguous {
+            super::super::tools::prepared(session, false)
+                .ok()
+                .and_then(Result::ok)
+                .map(|(_, model)| model)
+        } else {
+            None
+        };
+        let typed = parameter_types_in(symbol, shown, |scope| {
+            model
+                .as_ref()
+                .is_some_and(|model| model.class(scope).is_some())
+        })?;
         let body = whole_function(session, answer, entry, artifact, lines)
             .ok_or("function_text_not_read")?;
         // The symbol says integer where the code reads memory through the
@@ -1900,6 +1953,31 @@ mod tests {
         assert_eq!(placed("_ZN2ns1fEi", 1), Err("object_parameter_unknown"));
         assert_eq!(placed("_ZN2ns1fEi", 2), Err("object_parameter_unknown"));
         assert_eq!(placed("_ZTV6Animal", 0), Err("special_symbol"));
+    }
+
+    #[test]
+    fn a_class_scope_and_one_more_location_place_the_object_parameter() {
+        use super::signature::parameter_types_in;
+        let symbol = itanium_symbol("_ZN3Dog4barkEi").unwrap();
+        let dog = |scope: &str| scope == "Dog";
+        let typed = parameter_types_in(&symbol, 2, dog).unwrap();
+        let spelled: Vec<_> = typed.iter().map(|t| t.spelled.as_str()).collect();
+        assert_eq!(spelled, ["Dog*", "int"]);
+        assert!(typed[0].implicit_this && typed[0].object_from_class_scope);
+        assert!(!typed[1].implicit_this && !typed[1].object_from_class_scope);
+        // As many locations as parameters: a static member function.
+        let typed = parameter_types_in(&symbol, 1, dog).unwrap_err();
+        assert_eq!(typed, "object_parameter_unknown");
+        // A scope that is not a class of the image: a namespace, say.
+        let symbol = itanium_symbol("_ZN2ns1fEi").unwrap();
+        assert_eq!(
+            parameter_types_in(&symbol, 2, dog).unwrap_err(),
+            "object_parameter_unknown"
+        );
+        // A const member function does not need the class.
+        let symbol = itanium_symbol("_ZNK6Animal8describeEi").unwrap();
+        let typed = parameter_types_in(&symbol, 2, |_| false).unwrap();
+        assert!(typed[0].implicit_this && !typed[0].object_from_class_scope);
     }
 
     #[test]
