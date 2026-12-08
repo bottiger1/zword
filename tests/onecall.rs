@@ -1106,6 +1106,61 @@ fn system_v_functions_show_a_float_result_and_are_void_only_without_one() {
     }
 }
 
+/// System V floating-point arguments, from `tests/fixtures/float_calls`:
+/// without a prototype a call lists them after its integer arguments, up
+/// to the last register written for it, a parameter handed on below one
+/// included, and a header lists the XMM parameters its body reads.
+#[test]
+fn system_v_calls_list_floating_point_arguments_after_integer_ones() {
+    let bytes =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_calls/calls.so"))
+            .unwrap();
+    let cold = Cold::new("onecall-float-arguments", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    let text = |address: &str| complete_row(&rows, "calls.so", address);
+    let note = "floating-point arguments are listed after integer arguments; their positions are not known";
+    for (address, line) in [
+        // mix(int, double, const char *, float)
+        (
+            "0x1530",
+            "uint64_t sub_1530(uint32_t rdi, uint64_t rsi, uint128_t xmm0, uint128_t xmm1)",
+        ),
+        (
+            "0x1520",
+            "uint32_t sub_1520(uint128_t xmm0, uint128_t xmm1)",
+        ),
+        // use_calls: two constants, then a constant and a conversion.
+        (
+            "0x1560",
+            "sub_1530(rdi, rsi, /*double*/ *(uint64_t*)0x270, /*float*/ *(uint32_t*)0x28c)",
+        ),
+        (
+            "0x1560",
+            "/*float*/ *(uint32_t*)0x288, /*float*/ __float_bits((float)(int32_t)(uint32_t)rdi))",
+        ),
+        // apply and use_hyp hand their parameter on in XMM0 below a
+        // constant in XMM1.
+        (
+            "0x15b0",
+            "return ((*rdi)(/*xmm0*/ xmm0, /*double*/ *(uint64_t*)0x278)",
+        ),
+        (
+            "0x15e0",
+            "sub_15c0(/*xmm0*/ xmm0, /*double*/ *(uint64_t*)0x280)",
+        ),
+        (
+            "0x1600",
+            "return sub_14c0(rdi, /*float*/ *(uint32_t*)0x28c)",
+        ),
+    ] {
+        let found = text(address);
+        assert!(found.contains(line), "{address}: {found}");
+        assert!(found.contains(note), "{address}: {found}");
+    }
+    // A function with no floating-point argument or parameter has no note.
+    assert!(!text("0x14d0").contains(note));
+}
+
 /// `tests/fixtures/float_idioms` (see its README): packed conversions of
 /// a scalar, sign masks and constants from read-only data, equality
 /// compares in an image without parity tests, and a truncated conversion

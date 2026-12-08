@@ -288,6 +288,40 @@ pub fn summarize(
                 }
             }
         }
+        // System V: XMM0 up to the last XMM argument register whose entry
+        // value the body reads, after every other parameter. The convention
+        // assigns the floating-point registers in order, so each one before
+        // it is a parameter too; their interleaving with the integer
+        // parameters is not known.
+        if float_parameters && convention == CallConvention::SysvAmd64 {
+            let floats: Vec<Option<(VarId, bool)>> = super::ssa_build::SYSV_FLOAT_ARGUMENTS
+                .iter()
+                .map(|root| {
+                    let var = register(function, root)?;
+                    Some((var, live_in(var).is_some_and(|value| used[value])))
+                })
+                .collect();
+            let count = floats
+                .iter()
+                .rposition(|entry| entry.is_some_and(|(_, used)| used))
+                .map_or(0, |last| last + 1);
+            for (index, root) in super::ssa_build::SYSV_FLOAT_ARGUMENTS
+                .iter()
+                .enumerate()
+                .take(count)
+            {
+                let (var, confidence) = match floats[index] {
+                    Some((var, true)) => (var, Confidence::Medium),
+                    Some((var, false)) => (var, Confidence::Low),
+                    None => (VarId::MAX, Confidence::Low),
+                };
+                params.push(Param {
+                    place: ParamPlace::Register(var),
+                    name: (*root).to_owned(),
+                    confidence,
+                });
+            }
+        }
     }
 
     let mut return_count = 0u32;

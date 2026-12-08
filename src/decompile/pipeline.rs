@@ -1447,8 +1447,12 @@ pub(crate) fn native(
                     .then(|| super::return_uses::forget_unread_result(&ir, &mut function, callees))
                     .flatten();
                 let convention = calls::function_convention(&ir, side.as_ref());
-                let mut summary =
-                    summary::summarize(&function, &table, convention, renders_xmm_values);
+                let mut summary = summary::summarize(
+                    &function,
+                    &table,
+                    convention,
+                    renders_xmm_values || sysv_float,
+                );
                 if unread.is_some() {
                     // Its tail calls hand on no result either.
                     summary.returns = summary::Returns::Nothing;

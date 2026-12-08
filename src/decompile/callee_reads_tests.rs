@@ -380,3 +380,24 @@ fn a_body_read_while_the_capture_failed_is_not_remembered() {
     assert!(reads.argument_reads(0x1000, convention).is_some());
     assert!(!remembered(&reads));
 }
+
+#[test]
+fn system_v_floating_point_registers_read_at_entry_are_read() {
+    // rax = low half of XMM1 + 1 reads XMM1. Writing XMM0's low half over
+    // its upper lanes and reading the result back reads none of XMM0's
+    // entry value as a number.
+    let ir = program(vec![
+        write("rax", add(read("xmm1"), constant(1))),
+        write("xmm0", load(based("rsp", 8))),
+        write("rcx", read("xmm0")),
+        ret(),
+    ]);
+    let found = reads(&ir, CallConvention::SysvAmd64);
+    assert_eq!(found.direct >> FLOAT_READS_SHIFT, 0b10);
+    assert_eq!(found.direct & ((1 << FLOAT_READS_SHIFT) - 1), 0);
+    // Microsoft x64 bodies answer for their integer registers only.
+    assert_eq!(
+        reads(&ir, CallConvention::MicrosoftX64).direct >> FLOAT_READS_SHIFT,
+        0
+    );
+}

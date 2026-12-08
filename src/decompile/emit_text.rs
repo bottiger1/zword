@@ -5026,6 +5026,26 @@ impl Printer<'_> {
                 parts.push("compares assume no NaN operands (fast floating-point)".to_owned());
             }
         }
+        // System V passes integer and floating-point arguments in two
+        // register sequences: without a prototype the order between them
+        // is not known.
+        if self.summary.convention == Some(crate::ir::CallConvention::SysvAmd64)
+            && (self.summary.params.iter().any(|param| {
+                matches!(param.place, ParamPlace::Register(_))
+                    && super::xmm_results::float_parameter(self.summary.convention, &param.name)
+            }) || self.calls.calls.iter().any(|call| {
+                call.convention == Some(crate::ir::CallConvention::SysvAmd64)
+                    && call
+                        .displayed_arguments()
+                        .iter()
+                        .any(|arg| arg.float.is_some())
+            }))
+        {
+            parts.push(
+                "floating-point arguments are listed after integer arguments; their positions are not known"
+                    .to_owned(),
+            );
+        }
         if self.inferred() && self.decls.layout_sized {
             parts.push(
                 "the size of an object passed by address is bounded by the frame layout".to_owned(),
@@ -5327,9 +5347,8 @@ impl Printer<'_> {
             }
             // A parameter in an XMM register is the whole register, as
             // the text reads it; a library type never replaces that.
-            let float = self.summary.convention == Some(crate::ir::CallConvention::MicrosoftX64)
-                && matches!(param.place, ParamPlace::Register(_))
-                && super::xmm_results::argument_register(&param.name).is_some();
+            let float = matches!(param.place, ParamPlace::Register(_))
+                && super::xmm_results::float_parameter(self.summary.convention, &param.name);
             let (typed, renamed) = match (self.types, param.place) {
                 (Some(types), ParamPlace::Register(var)) if !float => {
                     (types.param_type(var), types.param_name(var))
@@ -6000,8 +6019,7 @@ fn emit_with(
             |register| {
                 let header = summary.params.iter().any(|param| {
                     param.place == ParamPlace::Register(register)
-                        && !(summary.convention == Some(crate::ir::CallConvention::MicrosoftX64)
-                            && super::xmm_results::argument_register(&param.name).is_some())
+                        && !super::xmm_results::float_parameter(summary.convention, &param.name)
                 });
                 !header
                     || rendered.as_ref().is_some_and(|rendered| {

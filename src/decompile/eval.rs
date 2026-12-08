@@ -1731,12 +1731,9 @@ impl Machine {
                         && !convention.input_registers().contains(root)
                 });
                 // The Microsoft x64 convention passes floating-point
-                // arguments in XMM0 to XMM3 (semantic row 73 shows them).
-                let float_arguments: &[&str] = if *convention == CallConvention::MicrosoftX64 {
-                    &super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS
-                } else {
-                    &[]
-                };
+                // arguments in XMM0 to XMM3 (semantic row 73 shows them),
+                // System V in XMM0 to XMM7.
+                let float_arguments = super::ssa_build::float_argument_registers(*convention);
                 let args = if *convention == CallConvention::MipsO32 && !after_slot {
                     Vec::new()
                 } else {

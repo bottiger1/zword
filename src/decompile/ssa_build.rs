@@ -178,6 +178,22 @@ static NO_FLOAT_SITES: FloatSites = FloatSites::NONE;
 /// x64 convention, by argument position.
 pub(crate) const MICROSOFT_X64_FLOAT_ARGUMENTS: [&str; 4] = ["xmm0", "xmm1", "xmm2", "xmm3"];
 
+/// XMM0 to XMM7, the floating-point argument registers of System V AMD64,
+/// in the order the convention assigns them.
+pub(crate) const SYSV_FLOAT_ARGUMENTS: [&str; 8] = [
+    "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+];
+
+/// The XMM registers that pass floating-point arguments under
+/// `convention`, when call recovery follows them.
+pub(crate) fn float_argument_registers(convention: CallConvention) -> &'static [&'static str] {
+    match convention {
+        CallConvention::MicrosoftX64 => &MICROSOFT_X64_FLOAT_ARGUMENTS,
+        CallConvention::SysvAmd64 => &SYSV_FLOAT_ARGUMENTS,
+        _ => &[],
+    }
+}
+
 /// [`build_with_call_contracts`] that also observes the floating-point
 /// values of `float_sites` (semantic row 74, `xmm_results`): the listed
 /// XMM registers are candidate arguments of a Microsoft x64 call there,
@@ -3802,12 +3818,10 @@ impl Sink for Recorder<'_> {
                     self.read(var)?;
                 }
             }
-            if convention == CallConvention::MicrosoftX64 {
-                for (index, root) in MICROSOFT_X64_FLOAT_ARGUMENTS.iter().enumerate() {
-                    if self.float_arguments & (1 << index) != 0 {
-                        let var = self.register(root)?;
-                        self.read(var)?;
-                    }
+            for (index, root) in float_argument_registers(convention).iter().enumerate() {
+                if self.float_arguments & (1 << index) != 0 {
+                    let var = self.register(root)?;
+                    self.read(var)?;
                 }
             }
         }
@@ -4009,7 +4023,7 @@ impl<'a> Builder<'a> {
                     go_call: false,
                     store_effect: None,
                     call_results: self.options.call_results,
-                    float_arguments: self.float_sites.shown(instruction.address),
+                    float_arguments: self.float_sites.candidates(instruction.address),
                 };
                 let mut unknowns = shape;
                 // Go's stack-growth call (`bl runtime.morestack*; b entry`)
@@ -5634,10 +5648,11 @@ impl Sink for Builder<'_> {
                 && !convention.input_registers().contains(root)
         });
         // The XMM registers that hold a floating-point argument nothing
-        // else shows, at a Microsoft x64 call (`FloatSites`).
+        // else shows, at a Microsoft x64 or System V call (`FloatSites`).
+        let float_registers = float_argument_registers(convention);
         let (float_arguments, float_spare) = match self.insns.get(self.current as usize) {
-            Some(insn) if convention == CallConvention::MicrosoftX64 => (
-                self.float_sites.shown(insn.address),
+            Some(insn) if !float_registers.is_empty() => (
+                self.float_sites.candidates(insn.address),
                 self.float_sites
                     .spare
                     .get(&insn.address)
@@ -5646,7 +5661,7 @@ impl Sink for Builder<'_> {
             ),
             _ => (0, 0),
         };
-        let float = MICROSOFT_X64_FLOAT_ARGUMENTS
+        let float = float_registers
             .iter()
             .enumerate()
             .filter(|(index, _)| float_arguments & (1 << index) != 0)
@@ -5681,7 +5696,7 @@ impl Sink for Builder<'_> {
                 }
                 Some(_) => true,
             };
-            let spare = MICROSOFT_X64_FLOAT_ARGUMENTS
+            let spare = float_registers
                 .iter()
                 .position(|name| name == root)
                 .is_some_and(|index| float_spare & (1 << index) != 0);

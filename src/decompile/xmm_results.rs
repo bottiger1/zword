@@ -39,6 +39,11 @@
 //! take, and only inside the argument list the first kind establishes;
 //! otherwise it is shown where the value it fed is.
 //!
+//! Under System V ([`Abi::SystemV`]) the same analysis covers XMM0 to
+//! XMM7, every XMM register is volatile, and call recovery lists the
+//! floating-point arguments after the integer ones
+//! (`calls::sysv_float_arguments`): there is no position to share.
+//!
 //! The rule errs toward reporting. It reports a value the function leaves
 //! in such a register without the convention requiring one there (a dead
 //! temporary). It does not report a value the text shows for another reason
@@ -190,7 +195,7 @@ pub(crate) struct Hidden {
     pub definition: u64,
     /// The call, the jump out of the function or the return.
     pub site: u64,
-    /// The XMM register's number, 0 to 3.
+    /// The XMM register's number, below `Abi::arguments`.
     pub register: u8,
     /// An instruction read the register between the one that left the
     /// value and the place: the value may be a temporary of a computation.
@@ -202,7 +207,8 @@ pub(crate) struct Hidden {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sites {
     /// A call or a jump out of the function, by its address, with the
-    /// XMM registers (bit N for XMM N, N below 4) that hold such a value
+    /// XMM registers (bit N for XMM N, N below `Abi::arguments`) that
+    /// hold such a value
     /// nothing has read since it was written: written for the call.
     pub arguments: BTreeMap<u64, u8>,
     /// The same for a value an instruction has read since: an argument or
@@ -245,6 +251,22 @@ impl Sites {
             | self.spare.get(&address).copied().unwrap_or(0)
     }
 
+    /// The XMM registers a call or jump at `address` may pass: those
+    /// listed ([`Sites::shown`]) and, under System V, every one below the
+    /// highest listed with nothing having read it since it was written.
+    /// The convention assigns the registers in order, so each one below
+    /// such an argument carries an argument too, whatever it holds (the
+    /// function's own parameter, handed on, say).
+    pub fn candidates(&self, address: u64) -> u8 {
+        let shown = self.shown(address);
+        let written = self.arguments.get(&address).copied().unwrap_or(0);
+        if !self.sysv || written == 0 {
+            return shown;
+        }
+        let below = (1u16 << (8 - written.leading_zeros())) - 1;
+        shown | below as u8
+    }
+
     fn insert(&mut self, hidden: &Hidden) {
         match hidden.kind {
             IssueKind::FloatReturnNotRendered => {
@@ -262,8 +284,8 @@ pub(crate) fn sites(ir: &FunctionIr) -> Sites {
     sites_for(ir, Abi::Microsoft)
 }
 
-/// [`sites`] under `abi`. Under System V only the returns are listed so
-/// far, and XMM0 is observed at every return (`Sites::sysv`).
+/// [`sites`] under `abi`. Under System V the masks cover XMM0 to XMM7,
+/// and XMM0 is observed at every return (`Sites::sysv`).
 pub(crate) fn sites_for(ir: &FunctionIr, abi: Abi) -> Sites {
     let mut sites = Sites {
         sysv: abi == Abi::SystemV,
@@ -288,9 +310,6 @@ pub(crate) fn sites_for(ir: &FunctionIr, abi: Abi) -> Sites {
         }) || !written_at_returns(ir).is_subset(&unshown);
     }
     for entry in all {
-        if abi == Abi::SystemV && entry.kind != IssueKind::FloatReturnNotRendered {
-            continue;
-        }
         sites.insert(&entry);
     }
     for (address, read) in &sites.spare {
@@ -352,14 +371,31 @@ fn written_at_returns(ir: &FunctionIr) -> BTreeSet<u64> {
 
 /// The number of XMM0 to XMM3 a register name gives.
 pub(crate) fn argument_register(name: &str) -> Option<u8> {
+    argument_register_of(name, Abi::Microsoft)
+}
+
+/// Whether a parameter of a function of `convention` named `name` is a
+/// floating-point argument register: XMM0 to XMM3 under Microsoft x64,
+/// XMM0 to XMM7 under System V.
+pub(crate) fn float_parameter(convention: Option<crate::ir::CallConvention>, name: &str) -> bool {
+    let abi = match convention {
+        Some(crate::ir::CallConvention::MicrosoftX64) => Abi::Microsoft,
+        Some(crate::ir::CallConvention::SysvAmd64) => Abi::SystemV,
+        _ => return false,
+    };
+    argument_register_of(name, abi).is_some()
+}
+
+/// The number of an argument register of `abi` a register name gives.
+pub(crate) fn argument_register_of(name: &str, abi: Abi) -> Option<u8> {
     let index: u8 = name.strip_prefix("xmm")?.parse().ok()?;
-    (usize::from(index) < ARGUMENTS).then_some(index)
+    (usize::from(index) < abi.arguments()).then_some(index)
 }
 
 /// The places whose value the text of a recovered function shows: an XMM
 /// register among the displayed arguments of a call, and XMM0 as the value
 /// a return statement shows.
-pub(crate) fn rendered(function: &Function, calls: &CallTable) -> Sites {
+pub(crate) fn rendered(function: &Function, calls: &CallTable, abi: Abi) -> Sites {
     let mut sites = Sites::default();
     for call in &calls.calls {
         let Some(insn) = function.insns.get(call.instruction as usize) else {
@@ -368,7 +404,7 @@ pub(crate) fn rendered(function: &Function, calls: &CallTable) -> Sites {
         for arg in call.displayed_arguments() {
             if let ArgPlace::Register(var) = arg.place
                 && arg.float.is_some()
-                && let Some(register) = argument_register(&function.var_name(var))
+                && let Some(register) = argument_register_of(&function.var_name(var), abi)
             {
                 *sites.arguments.entry(insn.address).or_default() |= 1 << register;
             }
@@ -398,7 +434,7 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
     if function.omitted_issues > 0 {
         return;
     }
-    let shown = rendered(function, calls);
+    let shown = rendered(function, calls, abi);
     if shown.is_empty() {
         return;
     }
@@ -458,8 +494,6 @@ pub(crate) fn unrendered(ir: &FunctionIr, abi: Abi) -> Vec<Issue> {
 fn unrendered_with(ir: &FunctionIr, rendered: &Sites, abi: Abi) -> Vec<Issue> {
     let mut issues: Vec<Issue> = hidden(ir, rendered, abi)
         .iter()
-        // System V call arguments are not followed yet.
-        .filter(|entry| abi == Abi::Microsoft || entry.kind == IssueKind::FloatReturnNotRendered)
         .map(|entry| Issue {
             kind: entry.kind,
             address: Some(entry.definition),

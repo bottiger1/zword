@@ -320,12 +320,10 @@ pub fn indirect_tail_calls(function: &mut Function, side: Option<&GraphSideInfo>
         // value nothing else shows (semantic row 74, `xmm_results`), and
         // those of them an instruction read after writing.
         let mut float: Vec<(VarId, bool)> = Vec::new();
-        if convention == CallConvention::MicrosoftX64
-            && let Some(sites) = side.map(|side| &side.float_sites)
-        {
-            let mask = sites.shown(address);
+        if let Some(sites) = side.map(|side| &side.float_sites) {
+            let mask = sites.candidates(address);
             let read = sites.spare.get(&address).copied().unwrap_or(0);
-            for (position, root) in super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS
+            for (position, root) in super::ssa_build::float_argument_registers(convention)
                 .iter()
                 .enumerate()
             {

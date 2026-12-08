@@ -82,6 +82,12 @@ pub struct BodyReads {
     pub stack: u32,
 }
 
+/// System V: the bit of [`BodyReads::direct`] for XMM0. XMM N is bit
+/// `FLOAT_READS_SHIFT + N`, set when the body reads that register's entry
+/// value as a number (`float_reads`). Floating-point registers are not
+/// followed into forwarded functions.
+pub const FLOAT_READS_SHIFT: u32 = 16;
+
 impl BodyReads {
     /// The registers the body reads, with each forwarded register counted
     /// when `reads` says its destination reads it.
@@ -299,7 +305,90 @@ pub fn body_reads(
     forwarded.sort_unstable();
     result.forwarded = forwarded;
     result.stack = stack_reads(function, convention);
+    if convention == CallConvention::SysvAmd64 {
+        result.direct |= u32::from(float_reads(function, &used)) << FLOAT_READS_SHIFT;
+    }
     result
+}
+
+/// The XMM0 to XMM7 whose entry value the body reads as a number
+/// (`read_as_number`), among the values `used` marks.
+fn float_reads(function: &Function, used: &[bool]) -> u8 {
+    let mut mask = 0u8;
+    for index in 0..8u8 {
+        let root = format!("xmm{index}");
+        let Some(var) = function.vars.iter().position(
+            |var| matches!(&var.variable, Variable::Register { root: name } if *name == root),
+        ) else {
+            continue;
+        };
+        let read = function.values.iter().enumerate().any(|(id, value)| {
+            matches!(value.op, Op::LiveIn(same) if usize::from(same) == var)
+                && used.get(id).copied().unwrap_or(false)
+                && read_as_number(function, id as ValueId, &root, used, 0)
+        });
+        if read {
+            mask |= 1 << index;
+        }
+    }
+    mask
+}
+
+/// Whether some use of `entry`, the entry value of `root`, reads it as a
+/// number. Two uses keep only the register's upper lanes and are no such
+/// read: a partial write of its low lane (`movss xmm0, xmm1` merges into
+/// the old value), and the old value of the destination of a one-operand
+/// scalar operation from another source (`cvtsi2ss xmm0, eax`).
+/// A join of it counts when the join is used and read so.
+fn read_as_number(
+    function: &Function,
+    entry: ValueId,
+    root: &str,
+    used: &[bool],
+    depth: usize,
+) -> bool {
+    use crate::ir::{Location, Value, X86FloatOp};
+    function.values.iter().enumerate().any(|(id, value)| {
+        let mut reads = false;
+        value.op.for_each_operand(|operand| reads |= operand == entry);
+        if !reads {
+            return false;
+        }
+        let name = match &value.op {
+            Op::Phi { .. } => {
+                return depth < 4
+                    && used.get(id).copied().unwrap_or(false)
+                    && read_as_number(function, id as ValueId, root, used, depth + 1);
+            }
+            Op::Insert { lo: 0, into, v } => return *into != entry || *v == entry,
+            Op::Intrinsic { name, .. } => name,
+            _ => return true,
+        };
+        let Some(super::hir::IntrinsicDef::Effect { effect, .. }) =
+            function.intrinsics.get(*name as usize)
+        else {
+            return true;
+        };
+        let crate::ir::Effect::X86Float {
+            op,
+            register,
+            source,
+            ..
+        } = effect.as_ref()
+        else {
+            return true;
+        };
+        let unary = matches!(
+            op,
+            X86FloatOp::FromSigned
+                | X86FloatOp::Widen
+                | X86FloatOp::Narrow
+                | X86FloatOp::SquareRoot
+        );
+        let from_itself = matches!(source, Value::Read { location }
+            if matches!(location.as_ref(), Location::Register { slice } if slice.root.as_str() == root));
+        !(unary && register.root.as_str() == root && !from_itself)
+    })
 }
 
 /// The stack parameter slots of `convention` a built function loads and

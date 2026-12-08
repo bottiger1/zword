@@ -2019,19 +2019,36 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
         // The XMM registers that reach the jump with a floating-point
         // value nothing else shows (semantic row 74, `xmm_results`).
         let mut spare: Vec<VarId> = Vec::new();
-        if convention == CallConvention::MicrosoftX64
-            && let Some(sites) = side.map(|side| &side.float_sites)
-        {
-            let mask = sites.shown(address);
+        if let Some(sites) = side.map(|side| &side.float_sites) {
+            let mask = sites.candidates(address);
             let read = sites.spare.get(&address).copied().unwrap_or(0);
-            for (position, root) in super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS
+            for (position, root) in super::ssa_build::float_argument_registers(convention)
                 .iter()
                 .enumerate()
             {
-                if mask & (1 << position) != 0
-                    && let Some(var) = register(function, root)
-                    && !inputs.contains(&var)
-                {
+                if mask & (1 << position) == 0 {
+                    continue;
+                }
+                let var = match register(function, root) {
+                    Some(var) => var,
+                    // A register below an argument (System V) that the
+                    // function never names reaches the jump with its entry
+                    // value, as long as nothing may have changed it.
+                    None if fresh && !unnamed_may_change(function, index) => {
+                        let (var, value) = entry_value(
+                            function,
+                            Variable::Register {
+                                root: (*root).into(),
+                            },
+                            128,
+                            Class::Int,
+                        );
+                        values.push((RetLoc::Live(var), value));
+                        var
+                    }
+                    None => continue,
+                };
+                if !inputs.contains(&var) {
                     inputs.push(var);
                     if read & (1 << position) != 0 {
                         spare.push(var);
@@ -2838,7 +2855,8 @@ fn read_arguments(
     if !reads_are_asked(convention) {
         return None;
     }
-    let mask = callees.argument_reads(address, convention)?;
+    let mask = callees.argument_reads(address, convention)?
+        & ((1 << super::callee_reads::FLOAT_READS_SHIFT) - 1);
     let count = (32 - mask.leading_zeros()) as usize;
     if count == 0 || count > state.len() {
         return None;
@@ -3006,7 +3024,111 @@ fn passed_through<'a>(
 /// `further` is how many argument positions the further results the
 /// function reads after a Go call reach (`further_positions`); `calls_at`
 /// as for `narrow_argument`.
+///
+/// System V passes integer and floating-point arguments in two separate
+/// register sequences, and without a prototype their interleaving is not
+/// known: the floating-point arguments (`sysv_float_arguments`) follow
+/// every other one. A call with a prototype shows none, and keeps its
+/// floating-point issue.
 fn arguments(
+    function: &Function,
+    site: &CallSite,
+    frame: Option<&Frame>,
+    prototype: Option<Prototype>,
+    callees: &dyn CalleeSource,
+    further: usize,
+    calls_at: &BTreeSet<InsnIx>,
+) -> (Vec<RecoveredArg>, Source) {
+    let (mut args, source) =
+        ordered_arguments(function, site, frame, prototype, callees, further, calls_at);
+    if site.convention == Some(CallConvention::SysvAmd64) && source != Source::Prototype {
+        args.extend(sysv_float_arguments(function, site, callees));
+    }
+    (args, source)
+}
+
+/// The System V floating-point arguments of a call without a prototype:
+/// XMM0 up to the last register the function wrote for the call, nothing
+/// having read it since (the row-74 rule, `Arg::spare`), or that a direct
+/// callee reads at entry (`callee_reads::FLOAT_READS_SHIFT`). The
+/// convention assigns the registers in order, so every register before
+/// that one is an argument too, a parameter handed on included (shown as
+/// the whole register); one unknown on some path ends the list, and its
+/// issue stays. A register read since it was written may hold a
+/// temporary: unless the callee reads it, it is shown as an argument the
+/// callee may not take.
+fn sysv_float_arguments(
+    function: &Function,
+    site: &CallSite,
+    callees: &dyn CalleeSource,
+) -> Vec<RecoveredArg> {
+    let entries: Vec<Option<(&Arg, ValueId, FloatLane)>> = super::ssa_build::SYSV_FLOAT_ARGUMENTS
+        .iter()
+        .map(|root| {
+            let var = register(function, root)?;
+            let arg = site
+                .args
+                .iter()
+                .find(|arg| arg.loc == ArgLoc::Register(var))?;
+            match float_held(function, arg) {
+                Held::Unknown => None,
+                Held::Set => {
+                    let (value, lane) = float_lane(function, arg.value)?;
+                    Some((arg, value, lane))
+                }
+                // Its entry value: an argument only below one written for
+                // the call or that the callee reads, and of no known lane.
+                Held::Entry => {
+                    let (value, lane) =
+                        float_lane(function, arg.value).unwrap_or((arg.value, FloatLane::Register));
+                    Some((arg, value, lane))
+                }
+            }
+        })
+        .collect();
+    if entries.iter().all(Option::is_none) {
+        return Vec::new();
+    }
+    let reads = match site.target {
+        Target::Direct { address } => callees
+            .argument_reads(address, CallConvention::SysvAmd64)
+            .map_or(0, |mask| mask >> super::callee_reads::FLOAT_READS_SHIFT),
+        _ => 0,
+    };
+    let count = entries
+        .iter()
+        .enumerate()
+        .filter(|(index, entry)| {
+            entry.is_some_and(|(arg, ..)| !arg.spare && float_held(function, arg) == Held::Set)
+                || reads & (1 << index) != 0
+        })
+        .map(|(index, _)| index + 1)
+        .max()
+        .unwrap_or(0);
+    let mut args = Vec::new();
+    for (index, entry) in entries.iter().take(count).enumerate() {
+        let Some((arg, value, lane)) = *entry else {
+            break;
+        };
+        let ArgLoc::Register(var) = arg.loc;
+        args.push(RecoveredArg {
+            place: ArgPlace::Register(var),
+            value,
+            float: Some(lane),
+            confidence: if arg.spare && reads & (1 << index) == 0 {
+                Confidence::Low
+            } else {
+                Confidence::Medium
+            },
+        });
+    }
+    args
+}
+
+/// [`arguments`] in the order of the convention's integer registers and
+/// stack slots, with the Microsoft x64 floating-point arguments at their
+/// positions.
+fn ordered_arguments(
     function: &Function,
     site: &CallSite,
     frame: Option<&Frame>,
