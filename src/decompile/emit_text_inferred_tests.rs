@@ -704,3 +704,70 @@ fn a_stack_argument_stored_before_a_tail_call_stays_memory() {
         "{after}"
     );
 }
+
+// Arithmetic on a frame address leaves only its object memory.
+
+#[test]
+fn an_array_indexed_by_a_variable_leaves_a_slot_below_it_named() {
+    // sub rsp, 0x48; mov [rsp+0x28], rcx; lea rcx, [rsp+0x30]; call;
+    // and edx, 3; mov eax, [rsp+rdx*4+0x30]; add rax, [rsp+0x28];
+    // add rsp, 0x48; ret: the array at entry RSP - 0x18 is read at a
+    // variable index; the slot at - 0x20 lies below it.
+    let graph = block(&[
+        &[0x48, 0x83, 0xec, 0x48],
+        &[0x48, 0x89, 0x4c, 0x24, 0x28],
+        &[0x48, 0x8d, 0x4c, 0x24, 0x30],
+        CALL,
+        &[0x83, 0xe2, 0x03],
+        &[0x8b, 0x44, 0x94, 0x30],
+        &[0x48, 0x03, 0x44, 0x24, 0x28],
+        &[0x48, 0x83, 0xc4, 0x48],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    has(&after, "uint64_t local_20;");
+    has(&after, "local_20 = rcx;");
+    assert!(!after.contains("rsp - 0x20"), "{after}");
+    // The array stays memory.
+    assert!(after.contains("rsp - 0x48 + "), "{after}");
+    assert!(after.contains("(rsp - 0x18)"), "{after}");
+    assert!(
+        after.contains("a pointer computed from a frame address stays within the object there"),
+        "{after}"
+    );
+}
+
+#[test]
+fn a_masked_frame_address_leaves_the_whole_frame_memory() {
+    // mov [rsp-0x10], rcx; lea rax, [rsp-0x40]; and rax, -32;
+    // mov [rax], rdx; mov rax, [rsp-0x10]; ret: the realigned pointer may
+    // reach any slot.
+    let graph = block(&[
+        &[0x48, 0x89, 0x4c, 0x24, 0xf0],
+        &[0x48, 0x8d, 0x44, 0x24, 0xc0],
+        &[0x48, 0x83, 0xe0, 0xe0],
+        &[0x48, 0x89, 0x10],
+        &[0x48, 0x8b, 0x44, 0x24, 0xf0],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(after.contains("*(uint64_t*)(rsp - 0x10) = rcx;"), "{after}");
+    assert!(!after.contains("local_"), "{after}");
+}
+
+#[test]
+fn an_unmodelled_instruction_without_memory_effects_keeps_the_frame_named() {
+    // mov [rsp-8], rcx; (an instruction whose effects are bounded to no
+    // tracked state); mov rax, [rsp-8]; ret
+    let graph = block(&[
+        &[0x48, 0x89, 0x4c, 0x24, 0xf8],
+        &[0xf3, 0x0f, 0x1e, 0xfb],
+        &[0x48, 0x8b, 0x44, 0x24, 0xf8],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(after.contains("__opaque("), "{after}");
+    assert!(!after.contains(", memory)"), "{after}");
+    has(&after, "uint64_t local_8;");
+    assert!(!after.contains("rsp - 8"), "{after}");
+}

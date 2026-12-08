@@ -871,17 +871,21 @@ fn a_result_handed_on_to_callers_that_ignore_it_is_void() {
 /// built code on ELF and on PE.
 #[test]
 fn frame_objects_of_built_code_are_named() {
-    for (file, eight, buffer, params) in [
+    for (file, [eight, buffer, indexed, dynamic, aligned], params) in [
         (
             "stack.so",
-            "0x1900",
-            "0x1930",
+            ["0x1900", "0x1930", "0x1960", "0x1b10", "0x1b50"],
             "uint32_t stack_8, uint32_t stack_10) {",
         ),
         (
             "stack.dll",
-            "0x180001170",
-            "0x1800011b0",
+            [
+                "0x180001170",
+                "0x1800011b0",
+                "0x1800011e0",
+                "0x1800013d0",
+                "0x180001410",
+            ],
             "uint32_t stack_28, uint32_t stack_30, uint32_t stack_38, uint32_t stack_40) {",
         ),
     ] {
@@ -918,6 +922,17 @@ fn frame_objects_of_built_code_are_named() {
                 .contains("the size of an array passed by address is bounded by the frame layout"),
             "{file}: {buffer}"
         );
+        // The array read at a variable index stays memory; the scalar
+        // passed by address above it is named.
+        let indexed = text(indexed);
+        assert!(indexed.contains("uint32_t local_14;"), "{file}: {indexed}");
+        assert!(indexed.contains("(&local_14, 4)"), "{file}: {indexed}");
+        assert!(indexed.contains("(rsp - 0x38, 0x20)"), "{file}: {indexed}");
+        // alloca and a realigned frame leave every frame address raw.
+        for address in [dynamic, aligned] {
+            let text = text(address);
+            assert!(!text.contains("local_"), "{file}: {text}");
+        }
     }
 }
 

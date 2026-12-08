@@ -141,6 +141,10 @@ pub struct Inferred {
     /// Whether a frame object passed by address is declared as a byte
     /// array whose size only the frame layout bounds.
     pub layout_sized: bool,
+    /// Whether naming the frame rests on the assumption that a pointer
+    /// the function computes from a frame address with a variable stays in
+    /// the object there.
+    pub arithmetic_assumed: bool,
     /// The structures the struct-types layer declares (`struct_types`).
     pub structs: Vec<StructDef>,
     /// The address values of their field accesses: the pointer the field
@@ -1043,6 +1047,75 @@ impl Pass<'_> {
         }
     }
 
+    /// The range of constant offsets, from `frame`, of the pointers the
+    /// function computes from `frame` through `reader`: `reader` adds a
+    /// variable to `frame` (a pointer to an element at a variable index),
+    /// compares it or subtracts it from another value (no pointer); later
+    /// steps add constants or further variables, and the pointers are
+    /// accessed, compared, passed or kept. A variable is taken as never
+    /// negative. None for any other use, which could make a pointer below
+    /// the frame address or one the function does not follow.
+    fn derived(&self, reader: ValueId, frame: ValueId) -> Option<(i64, i64)> {
+        const MAX_STEPS: usize = 64;
+        let function = self.function;
+        let constant = |id: ValueId| match function.value(id).op {
+            Op::Const(constant) => Some(constant.get() as u64 as i64),
+            _ => None,
+        };
+        match function.value(reader).op {
+            Op::Cmp { .. } => return Some((0, 0)),
+            Op::Bin(BinaryOp::Subtract, a, b) if b == frame && a != frame => return Some((0, 0)),
+            Op::Bin(BinaryOp::Add, a, b) if constant(if a == frame { b } else { a }).is_none() => {}
+            _ => return None,
+        }
+        let mut range: Option<(i64, i64)> = None;
+        let mut record = |at: i64| {
+            range = Some(match range {
+                None => (at, at),
+                Some((low, high)) => (low.min(at), high.max(at)),
+            });
+        };
+        let mut seen: Vec<(ValueId, i64)> = Vec::new();
+        let mut work = vec![(reader, 0i64)];
+        while let Some((id, at)) = work.pop() {
+            if seen.contains(&(id, at)) {
+                continue;
+            }
+            if seen.len() >= MAX_STEPS {
+                return None;
+            }
+            seen.push((id, at));
+            for &user in self.printed.get(&id).map_or(&[][..], Vec::as_slice) {
+                let reader = match user {
+                    User::Value(reader) => reader,
+                    User::Argument | User::Whole(_) => {
+                        record(at);
+                        continue;
+                    }
+                };
+                if self.access_width(reader, id).is_some() {
+                    record(at);
+                    continue;
+                }
+                match function.value(reader).op {
+                    Op::Bin(BinaryOp::Add, a, b) => {
+                        let other = if a == id { b } else { a };
+                        let step = constant(other).unwrap_or(0);
+                        work.push((reader, at.checked_add(step)?));
+                    }
+                    Op::Bin(BinaryOp::Subtract, a, b) if a == id && b != id => {
+                        work.push((reader, at.checked_sub(constant(b)?)?));
+                    }
+                    Op::Cmp { .. } | Op::Phi { .. } => record(at),
+                    Op::Store { addr, v, .. } if v == id && addr != id => record(at),
+                    _ if self.passes(reader, id) => record(at),
+                    _ => return None,
+                }
+            }
+        }
+        Some(range.unwrap_or((0, 0)))
+    }
+
     /// Whether `id` is an integer operation the text prints as one: given to
     /// a pointer variable, it is converted by a cast.
     fn integer(&self, id: ValueId) -> bool {
@@ -1489,9 +1562,13 @@ impl Pass<'_> {
     /// further constant step (itself such a value), as an argument inside a
     /// declared stack buffer, or as an argument to a call whose prototype
     /// types the slot it points at (the slot is then `&local_N`, of that
-    /// type's width). Any other use (arithmetic, a store of the address, a
-    /// comparison, an argument the prototype does not size) leaves the whole
-    /// frame as memory: a callee could reach any slot through it. A slot is
+    /// type's width). An address passed, stored or joined is the address of
+    /// one object (below); one a variable is added to, compared, or
+    /// subtracted from another value makes the object the computed pointers
+    /// point into stay memory (`Pass::derived`). Any other use (a mask, a
+    /// variable subtracted from it, an operation the text does not follow),
+    /// or an instruction whose effects on memory are not modeled, leaves the
+    /// whole frame as memory: it could reach any slot. A slot is
     /// named when it lies below the entry stack pointer or in the Microsoft
     /// x64 home space (`home_8` .. `home_20`), every access to
     /// it has one offset and width, no other access or buffer overlaps it,
@@ -1520,6 +1597,9 @@ impl Pass<'_> {
         let mut taken: Vec<(i64, u16, ValueId, u32)> = Vec::new();
         // Frame addresses passed to calls: the offset and the value.
         let mut escapes: Vec<(i64, ValueId)> = Vec::new();
+        // Frame addresses a variable is added to or that are compared: the
+        // lowest and highest offset of the pointers computed from them.
+        let mut arith: Vec<(i64, i64)> = Vec::new();
         let mut frame_ok = sp.is_some() && frame.is_some();
         let mut seen: HashMap<ValueId, ()> = HashMap::new();
         for block in &function.blocks {
@@ -1584,30 +1664,39 @@ impl Pass<'_> {
                                 }
                                 continue;
                             }
-                            frame_ok = false;
+                            // Arithmetic or a comparison: only the object
+                            // the computed pointers point into stays
+                            // memory. Anything else may reach any slot.
+                            match self.derived(reader, id) {
+                                Some((low, high)) => arith.push((offset + low, offset + high)),
+                                None => frame_ok = false,
+                            }
                         }
                         User::Argument => {
                             if !(frame.in_buffer)(id) {
                                 escapes.push((offset, id));
                             }
                         }
-                        User::Whole(_) => frame_ok = false,
+                        User::Whole(_) => arith.push((offset, offset)),
                     }
                 }
             }
             // A slot promoted to a value of its own is no plain memory, and
-            // an instruction whose effects are not modeled may write any.
-            if function
-                .values
-                .iter()
-                .any(|value| matches!(value.op, Op::SlotAddr(_) | Op::OpaqueEffect { .. }))
-            {
+            // an instruction whose effects on memory are not modeled may
+            // write any. One that changes registers only reaches no slot.
+            if function.values.iter().any(|value| {
+                matches!(
+                    value.op,
+                    Op::SlotAddr(_) | Op::OpaqueEffect { memory: true, .. }
+                )
+            }) {
                 frame_ok = false;
             }
         }
         if !frame_ok {
             accesses.retain(|(place, ..)| matches!(place, Place::Global(_)));
             escapes.clear();
+            arith.clear();
         }
         // A frame address passed to a call, stored or kept in a variable is
         // the address of one object. Where a prototype gives the pointer a
@@ -1624,8 +1713,12 @@ impl Pass<'_> {
         // write only the object it is given (`a callee given a frame address
         // touches only the object there` in the text's assumptions).
         let mut refused: Vec<(i128, i128)> = Vec::new();
-        if !escapes.is_empty() {
-            let mut lets_go: Vec<i64> = escapes.iter().map(|&(offset, _)| offset).collect();
+        if !escapes.is_empty() || !arith.is_empty() {
+            let mut lets_go: Vec<i64> = escapes
+                .iter()
+                .map(|&(offset, _)| offset)
+                .chain(arith.iter().map(|&(low, _)| low))
+                .collect();
             lets_go.sort_unstable();
             lets_go.dedup();
             let frame_accesses: Vec<(i64, u16)> = accesses
@@ -1751,7 +1844,22 @@ impl Pass<'_> {
                     _ => refused.push((i128::from(offset), i128::from(end.max(offset + 1)))),
                 }
             }
-            inferred.escapes_assumed = true;
+            // The pointers computed from a frame address with a variable
+            // point into one object, from the lowest of them up to the next
+            // address let go of (or a save, or the top) above the highest:
+            // all of it stays memory.
+            for &(low, high) in &arith {
+                let end = saves
+                    .iter()
+                    .copied()
+                    .chain(lets_go.iter().copied())
+                    .filter(|&other| other > high)
+                    .fold(top(high), i64::min)
+                    .max(high + 16);
+                refused.push((i128::from(low), i128::from(end)));
+            }
+            inferred.escapes_assumed |= !escapes.is_empty();
+            inferred.arithmetic_assumed = !arith.is_empty();
         }
         // The candidate places, each with one width.
         let mut named: Vec<Named> = Vec::new();

@@ -4858,6 +4858,18 @@ impl Printer<'_> {
         {
             parts.push("a callee given a frame address touches only the object there".to_owned());
         }
+        if self.inferred()
+            && self.decls.arithmetic_assumed
+            && self
+                .decls
+                .named
+                .iter()
+                .any(|named| matches!(named.place, super::inferred_types::Place::Frame(_)))
+        {
+            parts.push(
+                "a pointer computed from a frame address stays within the object there".to_owned(),
+            );
+        }
         if self.inferred() && self.decls.layout_sized {
             parts.push(
                 "the size of an array passed by address is bounded by the frame layout".to_owned(),
