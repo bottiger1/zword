@@ -610,3 +610,81 @@ fn a_continuation_without_a_call_keeps_row_73() {
     assert!(!has_continuations(&graph));
     assert!(!profile::graph_has_pe_x64_call(&graph));
 }
+
+/// `function` as an x86-64 ELF graph whose call-site table sends the call's
+/// exceptions to a landing pad at `CONTINUATION`, every row decoded.
+fn elf_function(head: &[u8]) -> FunctionGraph {
+    let mut graph = function(head);
+    graph.format = "elf".to_owned();
+    graph.status = AnalysisStatus::Complete;
+    graph.warnings = Vec::new();
+    let cleanup = graph.exception_cleanup.as_mut().unwrap();
+    cleanup.evidence.pe_scope_table = None;
+    cleanup.evidence.lsda_address = Some(0x4000);
+    cleanup.evidence.lsda_file_offset = Some(0x4000);
+    cleanup.evidence.status = AnalysisStatus::Complete;
+    cleanup.evidence.call_sites = vec![ExceptionCallSite {
+        protected_start: ENTRY + 4,
+        protected_end: ENTRY + 9,
+        landing_pad: Some(CONTINUATION),
+        action: None,
+        file_offset: 0x4000,
+        bytes: "040500".to_owned(),
+    }];
+    graph
+}
+
+#[test]
+fn a_partial_elf_landing_pad_says_so_in_its_own_text() {
+    let complete = run(&elf_function(&MOV_EAX_1));
+    assert_eq!(
+        complete.status,
+        DecompilationStatus::Complete,
+        "{}",
+        complete.text()
+    );
+    assert!(
+        complete.text().contains("landing_pad_140001011("),
+        "{}",
+        complete.text()
+    );
+    assert!(
+        !complete.text().contains("// partial:"),
+        "{}",
+        complete.text()
+    );
+
+    // The pad's jump leaves the decoded blocks: its routine is partial, the
+    // body is not.
+    let mut graph = elf_function(&MOV_EAX_1);
+    let cleanup = graph.exception_cleanup.as_mut().unwrap();
+    cleanup.blocks[0].instructions[1] = record(
+        CONTINUATION + 5,
+        &[0xeb, 0x10],
+        "branch",
+        &[CONTINUATION + 0x17],
+    );
+    cleanup.blocks[0].successors = vec![CONTINUATION + 0x17];
+    let now = run(&graph);
+    let text = now.text();
+    assert_eq!(now.status, DecompilationStatus::Complete, "{text}");
+    assert!(now.unknowns.is_empty(), "{:?}", now.unknowns);
+    let pad = text.find("// landing pad 0x140001011").expect("pad notes");
+    let partial = text.find("\n// partial: ").expect("the pad's partial line");
+    let routine = text.find("landing_pad_140001011(").expect("pad routine");
+    assert!(pad < partial && partial < routine, "{text}");
+
+    // Rows left undecoded: the function stays partial with the routine.
+    let cleanup = graph.exception_cleanup.as_mut().unwrap();
+    cleanup.evidence.status = AnalysisStatus::Partial;
+    let now = run(&graph);
+    assert_eq!(now.status, DecompilationStatus::Partial, "{}", now.text());
+    assert!(
+        reasons(&now)
+            .iter()
+            .any(|reason| reason.starts_with("in an exception continuation: ")),
+        "{:?}",
+        now.unknowns
+    );
+    assert!(!now.text().contains("\n// partial: "), "{}", now.text());
+}

@@ -718,7 +718,10 @@ fn exception_continuations(
 ///
 /// The function is complete only when every routine is: a continuation
 /// that could not be cut out of the graph, a routine that is partial and a
-/// text that does not fit are each a reason of the function.
+/// text that does not fit are each a reason of the function. A section
+/// with `own_status` (an x86-64 ELF landing pad) prints a partial routine's
+/// first reason as a `// partial:` line of its own and leaves the
+/// function's status to its body.
 fn with_exception_continuations(
     mut output: Output,
     sections: Vec<pe_catch::Section>,
@@ -786,13 +789,23 @@ fn with_exception_continuations(
             continue;
         }
         let routine = routine.decompilation;
-        let added: usize = section
-            .notes
+        let mut notes = section.notes;
+        let own_partial = section.own_status && routine.status != DecompilationStatus::Complete;
+        if own_partial {
+            notes.push(match routine.unknowns.first() {
+                Some(first) => super::quiet::partial_line(
+                    first,
+                    routine.unknowns.len() - 1 + routine.omitted_unknowns,
+                ),
+                None => "// partial: the landing pad's routine is partial".to_owned(),
+            });
+        }
+        let added: usize = notes
             .iter()
             .map(|note| note.len() + 1)
             .chain(routine.lines.iter().map(|line| line.text.len() + 1))
             .sum();
-        let lines = output.decompilation.lines.len() + section.notes.len() + routine.lines.len();
+        let lines = output.decompilation.lines.len() + notes.len() + routine.lines.len();
         if lines >= super::MAX_LINES || bytes + added >= super::MAX_TEXT_BYTES {
             not_rendered(&mut output, "the text would exceed the pseudocode limit");
             continue;
@@ -801,7 +814,7 @@ fn with_exception_continuations(
         output
             .decompilation
             .lines
-            .extend(section.notes.into_iter().map(pe_catch::comment));
+            .extend(notes.into_iter().map(pe_catch::comment));
         let (from, to) = (pe_catch::routine_names(address).0, section.name);
         output
             .decompilation
@@ -815,18 +828,23 @@ fn with_exception_continuations(
                 }
                 line
             }));
-        if routine.status != DecompilationStatus::Complete && routine.unknowns.is_empty() {
+        if own_partial {
+            // The routine's own `// partial:` line says it; the function's
+            // status stays that of its body.
+        } else if routine.status != DecompilationStatus::Complete && routine.unknowns.is_empty() {
             output
                 .decompilation
                 .unknown(Some(address), "exception continuation is partial");
         }
-        for unknown in routine.unknowns {
+        for unknown in routine.unknowns.into_iter().filter(|_| !own_partial) {
             output.decompilation.unknown(
                 unknown.address.or(Some(address)),
                 format!("in an exception continuation: {}", unknown.reason),
             );
         }
-        output.decompilation.omitted_unknowns += routine.omitted_unknowns;
+        if !own_partial {
+            output.decompilation.omitted_unknowns += routine.omitted_unknowns;
+        }
         if let (Some(total), Some(part)) =
             (output.decompilation.confidence.as_mut(), routine.confidence)
         {
