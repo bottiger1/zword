@@ -70,6 +70,14 @@ use super::protos::{self, Family};
 /// on observed libobjc ARC and Darwin libSystem imports.
 pub const CALLEE_NAMES_VERSION: &str = "callee-names-v7";
 const ARC_CONTRACT_NAMES_VERSION: &str = "callee-names-v11";
+/// Revision of this fork's changes to decompiled output. It is mixed into
+/// [`source_digest`], and so into every native profile's callee-source
+/// digest: the semantic cache name, the `callee_sources` dependency of each
+/// artifact manifest and every non-legacy sweep key move with it, while
+/// graph artifacts and function indexes keep their identifiers. Bump it in
+/// every change that alters what a native profile prints, so results stored
+/// by an earlier build are recomputed instead of served.
+pub const FORK_REVISION: &str = "fork/1";
 /// Symbol rows read in all.
 const MAX_SYMBOL_ROWS: usize = 1_000_000;
 /// Name text kept from the symbol tables in all.
@@ -90,7 +98,7 @@ const MAX_CACHED_IMAGES: usize = 8;
 const MAX_NAME_BYTES: usize = 160;
 
 /// Digest of everything that decides the answers besides the binary: this
-/// module's version and the prototype database.
+/// module's version, the prototype database and the fork's revision.
 pub fn source_digest() -> &'static str {
     static DIGEST: OnceLock<String> = OnceLock::new();
     DIGEST.get_or_init(|| {
@@ -98,6 +106,8 @@ pub fn source_digest() -> &'static str {
         hasher.update(CALLEE_NAMES_VERSION.as_bytes());
         hasher.update([0]);
         hasher.update(protos::PROTO_DB_DIGEST.as_bytes());
+        hasher.update([0]);
+        hasher.update(FORK_REVISION.as_bytes());
         format!("sha256:{:x}", hasher.finalize())
     })
 }
@@ -109,6 +119,8 @@ fn arc_contract_source_digest() -> &'static str {
         hasher.update(ARC_CONTRACT_NAMES_VERSION.as_bytes());
         hasher.update([0]);
         hasher.update(protos::PROTO_DB_DIGEST.as_bytes());
+        hasher.update([0]);
+        hasher.update(FORK_REVISION.as_bytes());
         format!("sha256:{:x}", hasher.finalize())
     })
 }

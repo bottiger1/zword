@@ -292,6 +292,24 @@ fn observed_libobjc_arc_imports_have_fixed_signatures_only_at_their_binding() {
 }
 
 #[test]
+fn the_fork_revision_salts_every_callee_source_digest() {
+    let digest = |version: &str| {
+        let mut hasher = Sha256::new();
+        hasher.update(version.as_bytes());
+        hasher.update([0]);
+        hasher.update(protos::PROTO_DB_DIGEST.as_bytes());
+        hasher.update([0]);
+        hasher.update(FORK_REVISION.as_bytes());
+        format!("sha256:{:x}", hasher.finalize())
+    };
+    assert_eq!(source_digest(), digest(CALLEE_NAMES_VERSION));
+    assert_eq!(
+        arc_contract_source_digest(),
+        digest(ARC_CONTRACT_NAMES_VERSION)
+    );
+}
+
+#[test]
 fn arc_contract_digest_changes_only_for_opted_in_profiles() {
     use super::super::profile;
     for historical in [36, 54, 57] {

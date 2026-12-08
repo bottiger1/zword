@@ -577,6 +577,19 @@ zword-protogen digest                               # stored and recomputed dige
 zword-protogen bench                                # lookup latency
 ```
 
+### The fork revision
+
+`decompile::callees::FORK_REVISION` is hashed into the same callee-source digest,
+after `PROTO_DB_DIGEST`. This fork changes what native profiles print without
+adding a profile for each change; bumping the revision in such a change moves
+every native artifact's `callee_sources` dependency, its semantic cache name and
+every non-legacy sweep ID, so results stored by an earlier build are computed
+again. Graph artifacts and function indexes do not depend on it and are reused.
+Legacy profiles carry no callee-source digest and are not affected (their output
+does not change with the fork's changes either). A bump moves the identifiers
+pinned by `decomp_store::tests::profile_36_pins_the_artifact_of_every_fixture`
+and three fixed sweep IDs in `sweep.rs` tests, which are re-pinned with it.
+
 ## Benchmark import list and measured coverage
 
 The private development corpus contains a historical import-name manifest derived from installed system binaries. It is excluded from the proposed public source snapshot. Its old coverage percentages and lookup timings do not qualify the current release candidate or establish coverage for another operating-system build. [Corpus policy](../benchmarks/corpus-policy.md) · [Evidence status](../benchmarks/evidence-status.md)

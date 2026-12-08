@@ -6934,9 +6934,11 @@ mod tests {
             })
         };
         let legacy = seal(LEGACY_V71_SWEEP_PROFILE)?;
+        // The callee-source digest, and with it this ID, moves with
+        // `callees::FORK_REVISION`.
         assert_eq!(
             legacy,
-            "8daf23c6af6b7da4b99e4d7596f9976c2d3862f8bd73bf6cc956f0831dc89e02"
+            "966f4f35540bc2c96fecdf759f413c52f36bd59ef890e31cee1359b9141864e4"
         );
         assert_eq!(offline()?.sweep_id, legacy);
         let updated = seal(XBE_SWEEP_PROFILE)?;
@@ -8619,13 +8621,14 @@ mod tests {
         let mut plan: SealedPlan = serde_json::from_slice(sealed_body(&original)?.unwrap())?;
         let legacy_profile = profile(LEGACY_V68_SWEEP_PROFILE);
         let legacy = profile_id_for(plan.discovery.limits, &legacy_profile)?;
-        // The default-limits v68 ID under prototype database 7f567d92. The
+        // The default-limits v68 ID under prototype database 7f567d92 and
+        // fork revision `callees::FORK_REVISION`. The
         // prior release's real iOS v68 plan had 613efcd9 under database
         // c12b3517: the key includes the database digest, so the database
         // change of 2026-12-06 moved it (docs/prototype-sources.md).
         assert_eq!(
             legacy,
-            "98a9531933e17967a1436ebcb2a4b2df739cead4a02dd805e4f61f0c8193d324"
+            "fd963fc3677325dfe59472a72f53e40f7bccec0f658825d2eb12374473b409ae"
         );
         assert_ne!(legacy, current.sweep_id);
         plan.sweep_id = legacy.clone();
@@ -9438,11 +9441,12 @@ mod tests {
             v67.large_pe_x64_function_limits
         );
         // The v67 ID with default limits under prototype database 7f567d92
-        // (the memory release emitted 0d8167ac under database c12b3517; see
+        // and fork revision `callees::FORK_REVISION` (the memory release
+        // emitted 0d8167ac under database c12b3517; see
         // docs/prototype-sources.md).
         assert_eq!(
             profile_id_for(DiscoveryLimits::default(), &v67).unwrap(),
-            "e28ef21bda729ad04db841245c4b9d979449bb4d622fd3ec6e6d8b9c0edfbbb0",
+            "4493c6f4891dada9675e0b8e984fd57ada49df6d669549fa84a7da44fb26ed8b",
         );
         assert_ne!(
             profile_id_for(DiscoveryLimits::default(), &v67).unwrap(),
