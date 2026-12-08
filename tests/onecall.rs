@@ -871,10 +871,10 @@ fn a_result_handed_on_to_callers_that_ignore_it_is_void() {
 /// built code on ELF and on PE.
 #[test]
 fn frame_objects_of_built_code_are_named() {
-    for (file, [eight, buffer, indexed, dynamic, aligned], params) in [
+    for (file, [eight, buffer, indexed, dog, dynamic, aligned], params) in [
         (
             "stack.so",
-            ["0x1900", "0x1930", "0x1960", "0x1b10", "0x1b50"],
+            ["0x1900", "0x1930", "0x1960", "0x19d0", "0x1b10", "0x1b50"],
             "uint32_t stack_8, uint32_t stack_10) {",
         ),
         (
@@ -883,6 +883,7 @@ fn frame_objects_of_built_code_are_named() {
                 "0x180001170",
                 "0x1800011b0",
                 "0x1800011e0",
+                "0x180001250",
                 "0x1800013d0",
                 "0x180001410",
             ],
@@ -919,7 +920,7 @@ fn frame_objects_of_built_code_are_named() {
         assert!(buffer.contains("(local_38, "), "{file}: {buffer}");
         assert!(
             buffer
-                .contains("the size of an array passed by address is bounded by the frame layout"),
+                .contains("the size of an object passed by address is bounded by the frame layout"),
             "{file}: {buffer}"
         );
         // The array read at a variable index stays memory; the scalar
@@ -928,6 +929,21 @@ fn frame_objects_of_built_code_are_named() {
         assert!(indexed.contains("uint32_t local_14;"), "{file}: {indexed}");
         assert!(indexed.contains("(&local_14, 4)"), "{file}: {indexed}");
         assert!(indexed.contains("(rsp - 0x38, 0x20)"), "{file}: {indexed}");
+        // The structure a callee fills, read member by member.
+        let dog = text(dog);
+        for line in [
+            "    uint32_t field_0;",
+            "    uint32_t field_4;",
+            "    uint32_t field_8;",
+            "    uint8_t pad_c[4];",
+        ] {
+            assert!(dog.lines().any(|known| known == line), "{file}: {dog}");
+        }
+        assert!(dog.contains("(&local_18)"), "{file}: {dog}");
+        assert!(
+            dog.contains("local_18.field_4 + local_18.field_0 + local_18.field_8"),
+            "{file}: {dog}"
+        );
         // alloca and a realigned frame leave every frame address raw.
         for address in [dynamic, aligned] {
             let text = text(address);

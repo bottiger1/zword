@@ -3023,6 +3023,13 @@ impl Rendered<'_> {
             .filter(|&bits| bits > 0)
     }
 
+    /// Whether a library prototype types the arguments of the call at
+    /// `instruction`.
+    pub fn prototyped_call(&self, instruction: super::origin::InsnIx) -> bool {
+        self.typing()
+            .is_some_and(|typing| typing.prototyped.contains(&instruction))
+    }
+
     /// The stack buffers the text declares: their offset from the entry
     /// stack pointer and size in bytes.
     pub fn buffer_extents(&self) -> Vec<(i64, u64)> {

@@ -139,8 +139,12 @@ pub struct Inferred {
     /// given a frame address touches only the object there.
     pub escapes_assumed: bool,
     /// Whether a frame object passed by address is declared as a byte
-    /// array whose size only the frame layout bounds.
+    /// array or a structure whose size only the frame layout bounds.
     pub layout_sized: bool,
+    /// The struct-types layer: the accesses of frame objects declared as
+    /// structures, by address value, with the object (`named`) and the
+    /// field's offset in it.
+    pub frame_fields: HashMap<ValueId, (usize, u64)>,
     /// Whether naming the frame rests on the assumption that a pointer
     /// the function computes from a frame address with a variable stays in
     /// the object there.
@@ -425,7 +429,7 @@ pub fn infer(
         let sp = (0..function.vars.len())
             .filter_map(|index| VarId::try_from(index).ok())
             .find(|&var| matches!(function.var_name(var).as_str(), "rsp" | "sp" | "esp"));
-        pass.named_memory(calls, sp, frame.as_ref(), exact, &mut inferred);
+        pass.named_memory(calls, sp, frame.as_ref(), exact, structs, &mut inferred);
     }
     // The propagated-types layer, over what the rules above decided.
     if let Some(inputs) = propagate {
@@ -1475,8 +1479,12 @@ pub struct Named {
     pub split: bool,
     /// A frame object passed by address whose extent only the frame
     /// layout bounds: a `uint8_t` array of this many bytes, passed as
-    /// `local_N`; 0 for a slot.
+    /// `local_N`; 0 for a slot. The size of a structure object.
     pub array: u32,
+    /// A frame object passed by address and accessed at several offsets:
+    /// the structure (`Inferred::structs`) it is declared as, passed as
+    /// `&local_N`, its accesses `local_N.field_8`.
+    pub structure: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1535,6 +1543,10 @@ pub struct FrameInputs<'a> {
     pub buffers: Vec<(i64, u64)>,
     /// The width a typed pointer argument gives a stack slot.
     pub typed_slot: &'a dyn Fn(i64) -> Option<u16>,
+    /// Whether a frame address value is passed to a call a library
+    /// prototype types: the object is that prototype's, not laid out by
+    /// its accesses.
+    pub prototyped: &'a dyn Fn(ValueId) -> bool,
     /// The bytes above the return address the function owns as scratch:
     /// the 32-byte Microsoft x64 home space, from 8 to 0x28 bytes above the
     /// entry stack pointer, which the caller allocates for the callee to use
@@ -1548,6 +1560,52 @@ fn place_key(place: Place) -> (u8, i128) {
         Place::Frame(offset) => (0, i128::from(offset)),
         Place::Global(address) => (1, i128::from(address)),
     }
+}
+
+/// The layout of a frame object from `start` to `end` (bytes from the entry
+/// stack pointer) as a structure, from the accesses of the frame (offset
+/// and width): every access touching the object lies inside it, is an
+/// integer of 8 to 64 bits at an offset from the start that is a multiple
+/// of its width (C's natural alignment, so the layout needs no packing),
+/// one width at each offset, no two overlapping; the object's size is a
+/// multiple of the widest field's. None when nothing is accessed or the
+/// accesses do not lay out so.
+fn frame_structure(accesses: &[(i64, u16)], start: i64, end: i64) -> Option<Vec<StructField>> {
+    let size = end.checked_sub(start)?;
+    if size <= 0 || size > 0x10000 {
+        return None;
+    }
+    let mut fields: Vec<StructField> = Vec::new();
+    for &(at, bits) in accesses {
+        let bytes = i64::from(bits / 8);
+        if at >= end || at + bytes <= start {
+            continue;
+        }
+        if at < start || at + bytes > end || !matches!(bits, 8 | 16 | 32 | 64) {
+            return None;
+        }
+        let offset = at - start;
+        if offset % bytes != 0 {
+            return None;
+        }
+        let field = StructField {
+            offset: offset as u64,
+            bits,
+            pointee: None,
+        };
+        if !fields.contains(&field) {
+            fields.push(field);
+        }
+    }
+    if fields.is_empty() || fields.len() > structs::MAX_FIELDS {
+        return None;
+    }
+    fields.sort_by_key(|field| field.offset);
+    let overlap = fields
+        .windows(2)
+        .any(|pair| pair[0].offset + u64::from(pair[0].bits / 8) > pair[1].offset);
+    let widest = fields.iter().map(|field| i64::from(field.bits / 8)).max()?;
+    (!overlap && size % widest == 0).then_some(fields)
 }
 
 /// Globals are named from this address up: lower constants are no data.
@@ -1587,6 +1645,7 @@ impl Pass<'_> {
         sp: Option<VarId>,
         frame: Option<&FrameInputs<'_>>,
         exact: bool,
+        structs: Option<u64>,
         inferred: &mut Inferred,
     ) {
         let function = self.function;
@@ -1713,6 +1772,10 @@ impl Pass<'_> {
         // write only the object it is given (`a callee given a frame address
         // touches only the object there` in the text's assumptions).
         let mut refused: Vec<(i128, i128)> = Vec::new();
+        // The struct-types layer: frame objects passed by address and
+        // accessed at several offsets, laid out as structures: start, end,
+        // the address values passed and fields.
+        let mut objects: Vec<(i64, i64, Vec<ValueId>, Vec<StructField>)> = Vec::new();
         if !escapes.is_empty() || !arith.is_empty() {
             let mut lets_go: Vec<i64> = escapes
                 .iter()
@@ -1841,7 +1904,20 @@ impl Pass<'_> {
                     [] if !elsewhere && typed.is_none() && end > offset => {
                         taken.push((offset, 8, address, (end - offset) as u32));
                     }
-                    _ => refused.push((i128::from(offset), i128::from(end.max(offset + 1)))),
+                    _ => match structs.and_then(|_| {
+                        frame_structure(&frame_accesses, offset, end).filter(|_| {
+                            typed.is_none()
+                                && !frame.is_some_and(|frame| (frame.prototyped)(address))
+                        })
+                    }) {
+                        Some(fields) => {
+                            match objects.iter_mut().find(|object| object.0 == offset) {
+                                Some(object) => object.2.push(address),
+                                None => objects.push((offset, end, vec![address], fields)),
+                            }
+                        }
+                        None => refused.push((i128::from(offset), i128::from(end.max(offset + 1)))),
+                    },
                 }
             }
             // The pointers computed from a frame address with a variable
@@ -1872,6 +1948,7 @@ impl Pass<'_> {
                 taken: is_taken,
                 split: false,
                 array,
+                structure: None,
             };
             match named.iter_mut().find(|known| known.place == place) {
                 Some(known) if known.bits == bits && known.array == array => {
@@ -1897,8 +1974,16 @@ impl Pass<'_> {
                 None => named.push(candidate),
             }
         };
+        let inside = |place: Place| match place {
+            Place::Frame(at) => objects
+                .iter()
+                .any(|&(start, end, ..)| (start..end).contains(&at)),
+            Place::Global(_) => false,
+        };
         for &(place, bits, _) in &accesses {
-            add(place, bits, false, 0);
+            if !inside(place) {
+                add(place, bits, false, 0);
+            }
         }
         for &(offset, bits, _, array) in &taken {
             add(Place::Frame(offset), bits, true, array);
@@ -1933,10 +2018,23 @@ impl Pass<'_> {
                     taken: false,
                     split: true,
                     array: 0,
+                    structure: None,
                 });
             }
         }
         named.extend(splits);
+        // Structure objects, numbered after the struct-types layer's
+        // structures when they are kept (below).
+        for (index, (start, end, ..)) in objects.iter().enumerate() {
+            named.push(Named {
+                place: Place::Frame(*start),
+                bits: 8,
+                taken: true,
+                split: false,
+                array: (end - start) as u32,
+                structure: Some(index as u16),
+            });
+        }
         if let Some(frame) = frame {
             for &(offset, size) in &frame.buffers {
                 refused.push((i128::from(offset), i128::from(offset) + i128::from(size)));
@@ -1971,7 +2069,48 @@ impl Pass<'_> {
             self.read_before_written(&named, sp)
         };
         named.retain(|candidate| candidate.taken || !uninitialised.contains(&candidate.place));
+        // The structure objects kept: their definitions and field accesses.
+        for (index, candidate) in named.iter_mut().enumerate() {
+            let (Some(object), Some(entry)) = (candidate.structure, structs) else {
+                continue;
+            };
+            let (start, _, addresses, fields) = &objects[usize::from(object)];
+            for &address in addresses {
+                inferred.named_at.insert(address, index);
+                inferred.taken.insert(address);
+            }
+            let number = inferred.structs.len();
+            inferred.structs.push(StructDef {
+                name: format!("s_{entry:x}_{}", number + 1),
+                fields: fields.clone(),
+                accesses: 0,
+                size: Some(u64::from(candidate.array)),
+            });
+            candidate.structure = u16::try_from(number).ok();
+            for &(place, _, address) in &accesses {
+                if let Place::Frame(at) = place
+                    && at >= *start
+                    && at < start + i64::from(candidate.array)
+                {
+                    inferred
+                        .frame_fields
+                        .insert(address, (index, (at - start) as u64));
+                }
+            }
+            if let Some(structure) = inferred.structs.last_mut() {
+                structure.accesses = accesses
+                    .iter()
+                    .filter(|&&(place, ..)| {
+                        matches!(place, Place::Frame(at)
+                            if at >= *start && at < start + i64::from(candidate.array))
+                    })
+                    .count();
+            }
+        }
         for (index, candidate) in named.iter().enumerate() {
+            if candidate.structure.is_some() {
+                continue;
+            }
             for &(place, bits, address) in &accesses {
                 if place == candidate.place && bits == candidate.bits {
                     if candidate.split {

@@ -638,7 +638,7 @@ fn an_untouched_object_passed_by_address_is_a_byte_array() {
     assert!(after.contains("(local_18)"), "{after}");
     assert!(!after.contains("rsp - "), "{after}");
     assert!(
-        after.contains("the size of an array passed by address is bounded by the frame layout"),
+        after.contains("the size of an object passed by address is bounded by the frame layout"),
         "{after}"
     );
 }
@@ -770,4 +770,74 @@ fn an_unmodelled_instruction_without_memory_effects_keeps_the_frame_named() {
     assert!(!after.contains(", memory)"), "{after}");
     has(&after, "uint64_t local_8;");
     assert!(!after.contains("rsp - 8"), "{after}");
+}
+
+// Frame objects accessed at several offsets (the struct-types layer).
+
+#[test]
+fn an_object_passed_by_address_and_read_at_several_offsets_is_a_structure() {
+    // sub rsp, 0x38; lea rcx, [rsp+0x20]; call; mov eax, [rsp+0x24];
+    // add eax, [rsp+0x20]; add rax, [rsp+0x28]; add rsp, 0x38; ret: the
+    // object reaches from entry RSP - 0x18 to the return address.
+    let graph = block(&[
+        &[0x48, 0x83, 0xec, 0x38],
+        &[0x48, 0x8d, 0x4c, 0x24, 0x20],
+        CALL,
+        &[0x8b, 0x44, 0x24, 0x24],
+        &[0x03, 0x44, 0x24, 0x20],
+        &[0x48, 0x03, 0x44, 0x24, 0x28],
+        &[0x48, 0x83, 0xc4, 0x38],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    for line in [
+        "uint32_t field_0;",
+        "uint32_t field_4;",
+        "uint64_t field_8;",
+        "uint8_t pad_10[8];",
+    ] {
+        has(&after, line);
+    }
+    let name = after
+        .lines()
+        .find_map(|line| line.strip_prefix("struct ")?.strip_suffix(" {"))
+        .unwrap_or_else(|| panic!("{after}"));
+    has(&after, &format!("struct {name} local_18;"));
+    assert!(after.contains("(&local_18)"), "{after}");
+    assert!(after.contains("local_18.field_4"), "{after}");
+    assert!(after.contains("local_18.field_8"), "{after}");
+    assert!(!after.contains("rsp - "), "{after}");
+}
+
+#[test]
+fn overlapping_accesses_of_an_object_passed_by_address_stay_memory() {
+    // As above with a 64-bit read at 0 over the 32-bit field at 4.
+    let graph = block(&[
+        &[0x48, 0x83, 0xec, 0x38],
+        &[0x48, 0x8d, 0x4c, 0x24, 0x20],
+        CALL,
+        &[0x8b, 0x44, 0x24, 0x24],
+        &[0x48, 0x03, 0x44, 0x24, 0x20],
+        &[0x48, 0x83, 0xc4, 0x38],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(!after.contains("struct"), "{after}");
+    assert!(after.contains("*(uint32_t*)(rsp - 0x14)"), "{after}");
+}
+
+#[test]
+fn a_misaligned_access_of_an_object_passed_by_address_stays_memory() {
+    // As above with a 32-bit read at offset 2 of the object.
+    let graph = block(&[
+        &[0x48, 0x83, 0xec, 0x38],
+        &[0x48, 0x8d, 0x4c, 0x24, 0x20],
+        CALL,
+        &[0x8b, 0x44, 0x24, 0x22],
+        &[0x48, 0x83, 0xc4, 0x38],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(!after.contains("struct"), "{after}");
+    assert!(after.contains("*(uint32_t*)(rsp - 0x16)"), "{after}");
 }

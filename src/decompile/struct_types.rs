@@ -63,6 +63,9 @@ pub struct StructDef {
     pub fields: Vec<StructField>,
     /// Loads and stores printed as fields.
     pub accesses: usize,
+    /// The size of an object of the structure, where it is known: a frame
+    /// object's bytes, padded after its last field.
+    pub size: Option<u64>,
 }
 
 /// A field: an integer of `bits` at `offset` bytes, or a pointer to the
@@ -104,6 +107,13 @@ impl StructDef {
             }
             lines.push(format!("    {}{};", field_type(field, all), field.name()));
             at = field.offset + u64::from(field.bits / 8);
+        }
+        if let Some(size) = self.size.filter(|&size| size > at) {
+            lines.push(format!(
+                "    uint8_t pad_{:x}[{}];",
+                at,
+                size_literal(size - at)
+            ));
         }
         lines.push("};".to_owned());
         lines
@@ -569,6 +579,7 @@ impl Pass<'_> {
                 name: format!("s_{entry:x}_{}", structure + 1),
                 fields,
                 accesses: candidate.evidence.accesses.len(),
+                size: None,
             });
             for access in &candidate.evidence.accesses {
                 inferred.fields.insert(
@@ -656,6 +667,7 @@ mod tests {
                 },
             ],
             accesses: 3,
+            size: None,
         };
         let all = [node.clone()];
         assert_eq!(

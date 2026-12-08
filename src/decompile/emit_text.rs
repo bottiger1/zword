@@ -1692,7 +1692,7 @@ impl Printer<'_> {
             && let Some((index, named)) = self.decls.taken_slot(id)
         {
             // An array is passed as itself.
-            let name = if named.array > 0 {
+            let name = if named.array > 0 && named.structure.is_none() {
                 named.name()
             } else {
                 format!("&{}", named.name())
@@ -2063,6 +2063,32 @@ impl Printer<'_> {
     /// `*(type*)address` as a token of the load or store `id`.
     fn dereference(&mut self, line: &mut Line, id: ValueId, bits: u16, address: ValueId) {
         let value = self.function.value(id);
+        // The struct-types layer: a field of a frame object laid out as a
+        // structure.
+        if self.inferred()
+            && let Some(&(index, offset)) = self.decls.frame_fields.get(&address)
+            && let Some(named) = self.decls.named.get(index)
+            && let Some(structure) = named
+                .structure
+                .and_then(|structure| self.decls.structs.get(usize::from(structure)))
+            && structure
+                .fields
+                .iter()
+                .any(|field| field.offset == offset && field.bits == bits)
+        {
+            let name = named.name();
+            let field = format!("field_{offset:x}");
+            // A load the layer types as a pointer's value is that pointer.
+            if let Some(&width) = self.decls.pointer_loads.get(&id) {
+                self.cast(line, id, &format!("uint{width}_t *"));
+            }
+            self.cite(line, address);
+            self.token(line, &name, TokenKind::Local, value.origin, value.basis);
+            self.token(line, ".", TokenKind::Operator, value.origin, value.basis);
+            self.token(line, &field, TokenKind::Field, value.origin, Basis::Assumed);
+            self.named_used[index] = true;
+            return;
+        }
         // An incoming stack argument the header declares: a load narrower
         // than the parameter reads its low bits.
         if self.inferred()
@@ -4872,7 +4898,7 @@ impl Printer<'_> {
         }
         if self.inferred() && self.decls.layout_sized {
             parts.push(
-                "the size of an array passed by address is bounded by the frame layout".to_owned(),
+                "the size of an object passed by address is bounded by the frame layout".to_owned(),
             );
         }
         // Callees named from their code by a library rule rather than by a
@@ -5317,6 +5343,24 @@ impl Printer<'_> {
                 continue;
             }
             let mut line = Line::new(1);
+            // The struct-types layer: a frame object laid out as a
+            // structure (`struct s_1400010a0_1 local_58;`).
+            if let Some(structure) = named
+                .structure
+                .and_then(|index| self.decls.structs.get(usize::from(index)))
+            {
+                let _ = write!(line.text, "struct {} ", structure.name);
+                self.token(
+                    &mut line,
+                    &named.name(),
+                    TokenKind::Local,
+                    EMPTY_ORIGIN,
+                    Basis::Assumed,
+                );
+                line.text.push(';');
+                lines.push(line);
+                continue;
+            }
             line.text.push_str("uint8_t ");
             self.token(
                 &mut line,
@@ -5764,6 +5808,14 @@ fn emit_with(
             .as_ref()
             .is_some_and(|rendered| rendered.in_buffer(value))
     };
+    let prototyped = |value| {
+        rendered.as_ref().is_some_and(|rendered| {
+            calls.calls.iter().any(|call| {
+                call.args.iter().any(|arg| arg.value == value)
+                    && rendered.prototyped_call(call.instruction)
+            })
+        })
+    };
     let typed_slot = |offset| {
         rendered
             .as_ref()
@@ -5824,6 +5876,7 @@ fn emit_with(
                     .map(|rendered| rendered.buffer_extents())
                     .unwrap_or_default(),
                 typed_slot: &typed_slot,
+                prototyped: &prototyped,
                 home: if summary.convention == Some(crate::ir::CallConvention::MicrosoftX64) {
                     0x20
                 } else {
@@ -6256,7 +6309,7 @@ fn emit_with(
         .structs
         .iter()
         .filter(|structure| {
-            let spelled = format!("struct {} *", structure.name);
+            let spelled = format!("struct {} ", structure.name);
             lines.iter().any(|line| line.text.contains(&spelled))
         })
         .flat_map(|structure| decls.definition(structure))
