@@ -3,9 +3,9 @@
 `stack.so` (x86-64 ELF) and `stack.dll` (x86-64 PE) are built by `build.sh`
 from `stack.c` with zig 0.17.1 (`zig cc -O2`, no runtime libraries,
 stripped). The build is reproducible: SHA-256
-`87d02abbc4f5fa1c1802f76bf45c0f579c9910630a99c8fe3ee27b4272669f59`
+`971a4685088248e41935be485b12c888a39814cb6714af482047a801467c7cd8`
 (`stack.so`) and
-`4f80cf4d91046bed9d9038b8299113fad68c2ecdf5458d1f73adac8e5e70a599`
+`a0fc35f8505177ce6724fffcef938145bad0e1b306104773548844acd6c10ae0`
 (`stack.dll`). Neither is ever run. zig keeps the frame pointer, which
 zword folds into the entry stack pointer.
 
