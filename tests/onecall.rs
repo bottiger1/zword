@@ -231,7 +231,7 @@ fn six_tasks_answer_in_one_call_from_a_cold_store_on_elf() {
     assert_eq!(below["match"], "none");
 
     // 3. Whole-function decompilation by name and by an interior address.
-    let by_name = cold.cold("decompile", &["main"]);
+    let by_name = cold.cold("decompile", &["main", "--verbose"]);
     assert_eq!(by_name["address"], "0x400100");
     assert_eq!(by_name["function"]["name"], "main");
     // lea, call, ret.
@@ -264,6 +264,7 @@ fn six_tasks_answer_in_one_call_from_a_cold_store_on_elf() {
                 "1",
                 "--offset",
                 &offset.to_string(),
+                "--verbose",
             ],
         );
         assert_eq!(page["lines_returned"], 1);
@@ -771,6 +772,30 @@ fn chained_unwind_parts_print_as_their_owner_s_part() {
         "{slow}"
     );
     assert!(lines.any(|line| line.contains("sub_140001060(")), "{slow}");
+}
+
+#[test]
+fn decompile_prints_the_quiet_view_unless_asked_for_the_verbose_text() {
+    let bytes =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pe_chained/split.exe"))
+            .unwrap();
+    let cold = Cold::new("onecall-quiet", &bytes);
+    let quiet = cold.cold("decompile", &["0x140001030"]);
+    settled(&quiet);
+    let verbose = cold.cold("decompile", &["0x140001030", "--verbose"]);
+    settled(&verbose);
+    // The view changes the text only.
+    assert_eq!(quiet["decompilation"], verbose["decompilation"]);
+    let quiet = quiet["pseudocode"].as_str().unwrap();
+    let verbose = verbose["pseudocode"].as_str().unwrap();
+    assert!(verbose.contains(" /* arguments inferred */"), "{verbose}");
+    assert!(verbose.starts_with("// assumes: "), "{verbose}");
+    let expected: String = verbose
+        .lines()
+        .filter(|line| !line.starts_with("// assumes: "))
+        .map(|line| line.replace(" /* arguments inferred */", "") + "\n")
+        .collect();
+    assert_eq!(quiet, expected);
 }
 
 #[test]
@@ -1485,8 +1510,11 @@ fn the_mcp_server_sends_each_result_once_and_lists_the_one_call_tools() {
     assert_eq!(payload["detail"], "brief");
     assert!(payload["binary_id"].is_string() && payload.get("input").is_none());
 
-    let decompiled =
-        text_payload(&server.call("decompile", json!({"path": "fixture.elf", "name": "main"})));
+    // The stored text, paged by stored lines.
+    let decompiled = text_payload(&server.call(
+        "decompile",
+        json!({"path": "fixture.elf", "name": "main", "verbose": true}),
+    ));
     assert_eq!(
         decompiled["function"],
         json!({"name": "main", "named_by": ["symbol"]}),
@@ -1496,7 +1524,7 @@ fn the_mcp_server_sends_each_result_once_and_lists_the_one_call_tools() {
     assert!(decompiled.get("next_call").is_none(), "{decompiled}");
     let cut = text_payload(&server.call(
         "decompile",
-        json!({"path": "fixture.elf", "name": "main", "max_bytes": 1}),
+        json!({"path": "fixture.elf", "name": "main", "max_bytes": 1, "verbose": true}),
     ));
     assert_eq!(cut["complete_text"], false, "{cut}");
     assert_eq!(
@@ -1504,7 +1532,7 @@ fn the_mcp_server_sends_each_result_once_and_lists_the_one_call_tools() {
         json!({"tool": "decompile", "arguments": {
             "binary_id": payload["binary_id"], "address": "0x400100", "offset": 1,
             "max_reply_bytes": 16384, "max_bytes": 1, "detail": "brief",
-            "with_evidence": false, "assume_entry": false}}),
+            "with_evidence": false, "assume_entry": false, "verbose": true}}),
         "{cut}"
     );
     let mut page = cut;
@@ -1522,6 +1550,27 @@ fn the_mcp_server_sends_each_result_once_and_lists_the_one_call_tools() {
         page = text_payload(&server.call("decompile", arguments.clone()));
     }
     assert_eq!(continued, decompiled["pseudocode"]);
+    // The quiet view pages by the same stored lines: its pages, one stored
+    // line each, make up its whole text.
+    let quiet =
+        text_payload(&server.call("decompile", json!({"path": "fixture.elf", "name": "main"})));
+    let mut page = text_payload(&server.call(
+        "decompile",
+        json!({"path": "fixture.elf", "name": "main", "max_bytes": 1}),
+    ));
+    let mut continued = String::new();
+    loop {
+        continued.push_str(page["pseudocode"].as_str().unwrap());
+        let Some(next) = page["next_offset"].as_u64() else {
+            break;
+        };
+        let arguments = &page["next_call"]["arguments"];
+        assert_eq!(arguments["offset"], next, "{page}");
+        assert!(arguments.get("verbose").is_none(), "{page}");
+        page = text_payload(&server.call("decompile", arguments.clone()));
+    }
+    assert_eq!(continued, quiet["pseudocode"]);
+    assert_ne!(quiet["pseudocode"], decompiled["pseudocode"]);
     let found = text_payload(&server.call(
         "find_function",
         json!({"path": "fixture.elf", "name": "main"}),

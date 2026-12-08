@@ -32,7 +32,7 @@ use super::{
 };
 use crate::{
     decompile::{
-        SourceLine,
+        SourceLine, quiet,
         tokens::{EntityRef, TokenKind},
     },
     function_index::NameQuery,
@@ -234,6 +234,128 @@ pub fn finish_in(
         types,
         shape,
     )
+}
+
+/// What a read-time pass shows of a one-call answer besides its stored
+/// text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct View {
+    /// Saved annotations and the names of applied library signatures.
+    pub annotations: bool,
+    /// Saved types (`crate::types`), when annotations are shown.
+    pub types: bool,
+    /// The quiet view of a decompilation's pseudocode
+    /// (`crate::decompile::quiet`), applied last, to the text every other
+    /// layer (`shape` included) wrote. Evidence line records keep every
+    /// comment.
+    pub quiet: bool,
+}
+
+/// [`finish_in`] with the layers of `view`.
+pub fn finish_view(
+    session: &Session<'_>,
+    answer: Value,
+    max_bytes: Option<usize>,
+    view: View,
+    shape: impl FnOnce(Value) -> Value,
+) -> Value {
+    let page = if view.quiet {
+        QuietPage::of(&answer)
+    } else {
+        None
+    };
+    let mut shaped = if view.annotations {
+        finish_in(session, answer, max_bytes, view.types, shape)
+    } else {
+        shape(answer)
+    };
+    if let Some(page) = page {
+        page.apply(session, &mut shaped);
+    }
+    shaped
+}
+
+/// Make the continuation of a decompile answer ask for the verbose text
+/// again.
+pub fn continue_verbose(answer: &mut Value) {
+    if answer["next_call"]["tool"] == "decompile"
+        && let Some(arguments) = answer["next_call"]["arguments"].as_object_mut()
+    {
+        arguments.insert("verbose".into(), json!(true));
+    }
+}
+
+/// The stored page a decompile answer's text shows, for its quiet view.
+struct QuietPage {
+    entry: u64,
+    artifact: String,
+    offset: usize,
+    partial: bool,
+}
+
+impl QuietPage {
+    fn of(answer: &Value) -> Option<Self> {
+        answer["pseudocode"].as_str()?;
+        Some(Self {
+            entry: answer.get("address").and_then(parse_hex)?,
+            artifact: answer["decompilation"]["artifact_id"].as_str()?.to_owned(),
+            offset: answer["offset"].as_u64().unwrap_or(0) as usize,
+            partial: answer["decompilation"]["status"] == "partial",
+        })
+    }
+
+    /// Replace the shaped answer's text by its quiet view: line by line
+    /// against the stored lines it shows (every layer keeps one shown line
+    /// per stored line), with the `// partial:` line first on the first
+    /// page of a partial decompilation. Paging still counts stored lines.
+    /// A text that does not line up with the stored page is left as it is.
+    fn apply(self, session: &Session<'_>, shaped: &mut Value) {
+        let Some(text) = shaped["pseudocode"].as_str() else {
+            return;
+        };
+        let shown: Vec<&str> = text.split_terminator('\n').collect();
+        if shown.is_empty() {
+            return;
+        }
+        let Ok(lines) = onecall::answer_lines(
+            session.root,
+            session.binary_id,
+            Some(session),
+            self.entry,
+            &self.artifact,
+            self.offset,
+            shown.len(),
+        ) else {
+            return;
+        };
+        if lines.len() != shown.len() {
+            return;
+        }
+        let mut out = String::with_capacity(text.len());
+        if self.partial
+            && self.offset == 0
+            && let Ok(page) = crate::decomp_store::read_diagnostic_page(
+                session.root,
+                session.binary_id,
+                self.entry,
+                &self.artifact,
+                0,
+                1,
+            )
+            && let Some(first) = page.unknowns.first()
+        {
+            let more = (page.unknown_count + page.omitted_unknowns).saturating_sub(1);
+            out.push_str(&quiet::partial_line(first, more));
+            out.push('\n');
+        }
+        for (line, shown) in lines.iter().zip(shown) {
+            if let Some(projected) = quiet::project(line, shown) {
+                out.push_str(&projected);
+                out.push('\n');
+            }
+        }
+        shaped["pseudocode"] = json!(out);
+    }
 }
 
 fn finish_inner(

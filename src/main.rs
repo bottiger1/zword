@@ -385,6 +385,10 @@ struct OneCallTarget {
     /// The pseudocode budget of a decompile answer, for annotated lines.
     #[arg(skip)]
     annotated_bytes: Option<usize>,
+    /// A decompile answer: whether its pseudocode is the stored text with
+    /// every comment (`--verbose`) rather than the quiet view.
+    #[arg(skip)]
+    verbose: Option<bool>,
 }
 
 impl OneCallTarget {
@@ -516,17 +520,21 @@ impl OneCallTarget {
                     onecall::shaped(tool, detail, answer, by_path)
                 })
             };
-            result = if self.no_annotations {
-                shape(result)
-            } else {
-                zword::annotations::present::finish_in(
-                    &session,
-                    result,
-                    self.annotated_bytes,
-                    !self.no_types,
-                    shape,
-                )
+            let view = zword::annotations::present::View {
+                annotations: !self.no_annotations,
+                types: !self.no_types,
+                quiet: self.verbose == Some(false),
             };
+            result = zword::annotations::present::finish_view(
+                &session,
+                result,
+                self.annotated_bytes,
+                view,
+                shape,
+            );
+            if self.verbose == Some(true) {
+                zword::annotations::present::continue_verbose(&mut result);
+            }
             if let Some(pdb) = pdb {
                 result["pdb"] = zword::types::symbols::shown(pdb, detail == onecall::Detail::Brief);
             }
@@ -1722,6 +1730,13 @@ enum Command {
         /// Print only the pseudocode text instead of the JSON result.
         #[arg(long)]
         text: bool,
+        /// Print the pseudocode as stored, with every comment. By default
+        /// the comments nearly every function repeats are left out (`/*
+        /// arguments inferred */`, the address after a string literal, the
+        /// standard clauses of `// assumes:`) and a partial function's first
+        /// page starts with `// partial: <reason>`.
+        #[arg(long)]
+        verbose: bool,
     },
     /// List references to a function, import, or address. One call from a path.
     Xrefs {
@@ -4235,6 +4250,7 @@ fn run(command: Command) -> Result<()> {
             evidence,
             assume_entry,
             text,
+            verbose,
         } => {
             let subject = onecall::parse_subject(&function.function)?;
             let options = onecall::DecompileOptions {
@@ -4248,6 +4264,7 @@ fn run(command: Command) -> Result<()> {
                 tables_first: detail.detail()? == onecall::Detail::Brief,
             };
             target.annotated_bytes = Some(max_bytes);
+            target.verbose = Some(verbose);
             let annotated = !target.no_annotations;
             let task = |session: &onecall::Session<'_>| {
                 zword::annotations::present::by_name(session, &subject, annotated, |subject| {

@@ -72,6 +72,9 @@ pub mod pipeline;
 pub mod profile;
 pub mod protos;
 pub mod provenance;
+pub mod quiet;
+#[cfg(test)]
+mod quiet_tests;
 pub(crate) mod readable_declarations;
 pub mod readable_text;
 pub(crate) mod resource_calls;

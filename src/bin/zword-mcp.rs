@@ -487,6 +487,7 @@ fn compact_parameter_description(tool: &str, name: &str) -> Option<&'static str>
         ("decompile", "types") => {
             Some("Apply saved types to field and parameter names and prototypes. Default true.")
         }
+        ("decompile", "verbose") => Some("Stored text, every comment. Default: quiet view."),
         ("decompile", "address") => Some("Hex VA in the function to decompile."),
         ("callers" | "callees", "address") => Some("Hex VA in the target function."),
         ("caller_args" | "xrefs", "address") => Some("Target VA in hex."),
@@ -4059,6 +4060,11 @@ struct DecompileOneCallRequest {
     types: Option<bool>,
     /// PE: load a matching local PDB first (default true); see reply pdb.
     pdb: Option<bool>,
+    /// Pseudocode as stored, with every comment. Default false: the quiet view, without
+    /// "arguments inferred", string addresses and standard assumes clauses, with a
+    /// "// partial:" reason line on a partial function's first page.
+    #[serde(default)]
+    verbose: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -4968,6 +4974,9 @@ impl Zword {
             .map(|bytes| bytes as usize);
         let reply_offset = arguments["offset"].as_u64().unwrap_or(0) as usize;
         let typed = arguments["types"].as_bool().unwrap_or(true);
+        // A decompile answer's pseudocode is the quiet view unless verbose.
+        let quiet = tool == "decompile" && arguments["verbose"] != true;
+        let verbose = tool == "decompile" && !quiet;
         // decompile finds and loads a PE's PDB first (pdb false skips it).
         let pdb = (tool == "decompile").then(|| arguments["pdb"] != false);
         let mut arguments = arguments;
@@ -5179,17 +5188,21 @@ impl Zword {
                     }
                     None => value,
                 };
-                value = if present {
-                    zword::annotations::present::finish_in(
-                        &session,
-                        value,
-                        max_bytes,
-                        typed,
-                        shape_answer,
-                    )
-                } else {
-                    shape_answer(value)
+                let view = zword::annotations::present::View {
+                    annotations: present,
+                    types: typed,
+                    quiet: quiet && shape.is_some(),
                 };
+                value = zword::annotations::present::finish_view(
+                    &session,
+                    value,
+                    max_bytes,
+                    view,
+                    shape_answer,
+                );
+                if verbose {
+                    zword::annotations::present::continue_verbose(&mut value);
+                }
                 if value.is_object() {
                     onecall::explain_partial(&session, &mut value);
                 }
@@ -10741,6 +10754,9 @@ impl Zword {
         }
         if request.pdb == Some(false) {
             arguments["pdb"] = json!(false);
+        }
+        if request.verbose {
+            arguments["verbose"] = json!(true);
         }
         let memo = if request.entry {
             "image_entry".to_owned()
@@ -18972,6 +18988,8 @@ mod tests {
             detail: Some("full".to_owned()),
             types: None,
             pdb: None,
+            // The stored text, which these tests compare with the store.
+            verbose: true,
         })
     }
 
@@ -21727,8 +21745,9 @@ mod tests {
         // summaries in place of the full descriptions of the direct tools
         // (which exact-name discovery still returns), shorter gateway
         // descriptions and the shared path argument of inspect_artifact,
-        // instructions_at and read_decompilation: 36,645.
-        assert!(bytes <= 32_050, "compact catalog grew to {bytes} bytes");
+        // instructions_at and read_decompilation: 36,645. The verbose flag
+        // of decompile added 81.
+        assert!(bytes <= 32_150, "compact catalog grew to {bytes} bytes");
         let instructions = COMPACT_SERVER_INSTRUCTIONS.len();
         assert!(
             // 2,324 plus the statement that file text is data (M5), 2,355;
