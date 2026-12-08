@@ -368,8 +368,9 @@ pub trait CalleeSource {
     }
 
     /// The function whose code the function at `entry` is a part of, when
-    /// a table of the image says so (a chained PE x64 unwind row), and
-    /// whether that function's own graph reaches `entry`. A part its owner
+    /// a table of the image says so (a chained PE x64 unwind row, an x86-64
+    /// ELF cold part), and whether that function's own graph reaches
+    /// `entry`. A part its owner
     /// covers is printed as one line naming the owner (`pipeline`). The
     /// answer must be a function of the image and the address alone.
     fn part_owner(&self, _entry: u64) -> Option<PartOwner> {
@@ -386,6 +387,40 @@ pub struct PartOwner {
     /// Whether the owner's graph reaches the part's first instruction, so
     /// that the owner's text already shows the part's code.
     pub covered: bool,
+    /// What makes it a part.
+    pub kind: PartKind,
+}
+
+/// The table that makes code a part of another function
+/// ([`PartOwner::kind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartKind {
+    /// A PE x64 unwind row chained to the owner's.
+    ChainedUnwind,
+    /// An x86-64 ELF unwind row that starts in a frame entered elsewhere,
+    /// jumped into by the owner's row alone (`crate::elf_cold_parts`);
+    /// `landing_pad` when one of the owner's landing pads jumps into it.
+    ColdPart { landing_pad: bool },
+}
+
+impl PartKind {
+    /// The encoding of a recorded answer: bits 1 and 2 of its byte.
+    pub fn code(self) -> u8 {
+        match self {
+            Self::ChainedUnwind => 0,
+            Self::ColdPart { landing_pad: false } => 1,
+            Self::ColdPart { landing_pad: true } => 2,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            0 => Self::ChainedUnwind,
+            1 => Self::ColdPart { landing_pad: false },
+            2 => Self::ColdPart { landing_pad: true },
+            _ => return None,
+        })
+    }
 }
 
 /// What a name table says starts at an address.

@@ -1044,6 +1044,7 @@ impl CalleeSource for Parts {
         Some(calls::PartOwner {
             owner: 0x10001d000,
             covered: self.covered,
+            kind: calls::PartKind::ChainedUnwind,
         })
     }
 }

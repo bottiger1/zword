@@ -606,8 +606,8 @@ pub fn run_owned_with(
 }
 
 /// A part of another function ([`CalleeSource::part_owner`]: a later row
-/// of a function the PE x64 unwind table describes with several) is code
-/// that runs in its owner's frame. When the owner's graph reaches it, the
+/// of a function the PE x64 unwind table describes with several, or an
+/// x86-64 ELF cold part) is code that runs in its owner's frame. When the owner's graph reaches it, the
 /// owner's text shows that code, and the part prints as one line naming
 /// its owner, complete and resting on no assumption. A part the owner's
 /// graph does not reach keeps its own text under a line that says whose
@@ -631,10 +631,15 @@ fn with_part_owner(mut output: Output, callees: &dyn CalleeSource) -> Output {
         stack_accesses: Vec::new(),
         tokens: Vec::new(),
     };
+    let what = match part.kind {
+        super::calls::PartKind::ChainedUnwind => "chained unwind record (observed)",
+        super::calls::PartKind::ColdPart { landing_pad: false } => "cold part (observed)",
+        super::calls::PartKind::ColdPart { landing_pad: true } => {
+            "cold part entered from its landing pads (observed)"
+        }
+    };
     if part.covered {
-        decompilation.lines = vec![line(format!(
-            "// part of {owner}: chained unwind record (observed)"
-        ))];
+        decompilation.lines = vec![line(format!("// part of {owner}: {what}"))];
         decompilation.status = DecompilationStatus::Complete;
         decompilation.unknowns.clear();
         decompilation.omitted_unknowns = 0;
@@ -657,7 +662,7 @@ fn with_part_owner(mut output: Output, callees: &dyn CalleeSource) -> Output {
         decompilation.lines.insert(
             0,
             line(format!(
-                "// part of {owner}: chained unwind record (observed); not reached by its graph"
+                "// part of {owner}: {what}; not reached by its graph"
             )),
         );
     }

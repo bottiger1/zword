@@ -153,6 +153,9 @@ struct ImageTables {
     /// Chained AMD64 PE rows by start, with the start of the row each chain
     /// ends at (see [`Image::pe_x64_chained_owner`]).
     pe_x64_chained_owners: OnceLock<BTreeMap<u64, u64>>,
+    /// x86-64 ELF cold parts by start, with their owners (see
+    /// [`Image::elf_x64_cold_part_owner`]).
+    elf_x64_cold_owners: OnceLock<BTreeMap<u64, crate::elf_cold_parts::ColdOwner>>,
     pe_x64_scope_targets: OnceLock<pe_eh::ScopeIndex>,
     pe_x64_verified_scope_targets: OnceLock<pe_eh::ScopeIndex>,
     pe_x64_fh4_scope_targets: OnceLock<pe_eh::ScopeIndex>,
@@ -3178,6 +3181,24 @@ impl Image {
         self.function_evidence
             .pe_x64_chained_owners
             .get_or_init(|| self.read_pe_x64_chained_owners(MAX_ROWS))
+            .get(&address)
+            .copied()
+    }
+
+    /// The function the x86-64 ELF cold part starting at `address` belongs
+    /// to, when its unwind row starts in a frame entered elsewhere and one
+    /// other row jumps into it (see [`crate::elf_cold_parts`]). Read once
+    /// per image.
+    pub(crate) fn elf_x64_cold_part_owner(
+        &self,
+        address: u64,
+    ) -> Option<crate::elf_cold_parts::ColdOwner> {
+        if self.info.format != "elf" || self.info.architecture != "x86_64" {
+            return None;
+        }
+        self.function_evidence
+            .elf_x64_cold_owners
+            .get_or_init(|| crate::elf_cold_parts::owners(self))
             .get(&address)
             .copied()
     }

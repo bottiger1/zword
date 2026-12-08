@@ -774,6 +774,56 @@ fn chained_unwind_parts_print_as_their_owner_s_part() {
     assert!(lines.any(|line| line.contains("sub_140001060(")), "{slow}");
 }
 
+/// `tests/fixtures/elf_cold/cold.so` (see its README): a cold part its
+/// function jumps into prints as one line naming the function; a part
+/// entered only from the function's landing pads keeps its text under a
+/// line that names the function.
+#[test]
+fn elf_cold_parts_print_as_their_owner_s_part() {
+    let bytes =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/elf_cold/cold.so"))
+            .unwrap();
+    let cold = Cold::new("onecall-elf-cold", &bytes);
+    let text = |address: &str| {
+        let answer = cold.cold("decompile", &[address]);
+        settled(&answer);
+        answer["pseudocode"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(
+        text("0x1bc5"),
+        "// part of check_range: cold part (observed)\n"
+    );
+    let owner = text("0x1bb4");
+    assert!(owner.contains("return 0xffffffff;"), "{owner}");
+    for (part, owner) in [
+        ("0x1a8b", "cleaned"),
+        ("0x1ac3", "guarded"),
+        ("0x1b58", "unlikely_path"),
+    ] {
+        let shown = text(part);
+        let mut lines = shown.lines();
+        assert_eq!(
+            lines.next(),
+            Some(
+                format!(
+                    "// part of {owner}: cold part entered from its landing pads (observed); \
+                     not reached by its graph"
+                )
+                .as_str()
+            ),
+            "{shown}"
+        );
+        assert!(
+            lines.any(|line| line.contains("_Unwind_Resume(")),
+            "{shown}"
+        );
+    }
+    // The functions themselves are not parts.
+    for function in ["0x1a50", "0x1aa0", "0x1b00"] {
+        assert!(!text(function).contains("// part of"), "{function}");
+    }
+}
+
 #[test]
 fn decompile_prints_the_quiet_view_unless_asked_for_the_verbose_text() {
     let bytes =

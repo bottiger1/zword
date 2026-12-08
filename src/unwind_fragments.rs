@@ -34,6 +34,16 @@ pub(crate) struct UnwindFacts {
     /// Rows whose FDE was read completely and names no language-specific
     /// data area: no exception handler or landing pad covers the range.
     pub without_handlers: BTreeSet<u64>,
+    /// Rows whose CIE's own initial instructions already describe a frame
+    /// entered elsewhere (a compiler gives every cold part of its functions
+    /// one such CIE), with the exclusive end of the range each covers.
+    /// Kept apart from `fragments`, which the graphs read.
+    pub cold_parts: BTreeMap<u64, u64>,
+    /// The language-specific data area of each row that names one: the
+    /// exclusive end of the row's range and the LSDA's address.
+    pub lsda: BTreeMap<u64, (u64, u64)>,
+    /// Every row read, with the exclusive end of its range.
+    pub ranges: BTreeMap<u64, u64>,
 }
 
 /// The facts of `rows` (function start, FDE address). `read(address,
@@ -67,10 +77,20 @@ pub(crate) fn facts(
         if !entry.lsda {
             found.without_handlers.insert(start);
         }
+        let end = start.saturating_add(entry.range);
+        if entry.range > 0 {
+            found.ranges.insert(start, end);
+        }
+        if let Some(lsda) = entry.lsda_address
+            && entry.range > 0
+        {
+            found.lsda.insert(start, (end, lsda));
+        }
         if entry.mid_frame && cie.standard_entry && entry.range > 0 {
-            found
-                .fragments
-                .insert(start, start.saturating_add(entry.range));
+            found.fragments.insert(start, end);
+        }
+        if cie.mid_frame && cie.standard_entry && entry.range > 0 {
+            found.cold_parts.insert(start, end);
         }
     }
     found
@@ -82,6 +102,8 @@ struct Fde {
     range: u64,
     /// A nonzero language-specific data area pointer.
     lsda: bool,
+    /// Its address, when its encoding is absolute or pc-relative.
+    lsda_address: Option<u64>,
     /// A rule changes at the first address, before any location advance,
     /// other than a restatement of the entry CFA offset.
     mid_frame: bool,
@@ -99,6 +121,10 @@ struct Cie {
     /// The CIE's own initial instructions leave the entry state: the CFA
     /// at rsp+8 and the return address at CFA-8.
     standard_entry: bool,
+    /// After the entry state, the CIE's initial instructions change a rule
+    /// (other than restating the entry CFA): an FDE under it starts in a
+    /// frame entered elsewhere.
+    mid_frame: bool,
 }
 
 struct Cursor<'a> {
@@ -214,14 +240,49 @@ fn parse_cie(bytes: &[u8]) -> Option<Cie> {
     // The CIE's own initial instructions: the common entry state is
     // `DW_CFA_def_cfa: rsp+8` and `DW_CFA_offset: r16 at cfa-8`.
     let instructions = bytes.get(cursor.at..end.min(bytes.len()))?;
-    let standard_entry =
-        instructions.starts_with(&[0x0c, RSP as u8, 8, 0x80 | RETURN_ADDRESS as u8, 1]);
+    const ENTRY: [u8; 5] = [0x0c, RSP as u8, 8, 0x80 | RETURN_ADDRESS as u8, 1];
+    let standard_entry = instructions.starts_with(&ENTRY);
+    let mid_frame = standard_entry && changes_a_rule(&instructions[ENTRY.len()..]);
     Some(Cie {
         pointer_encoding,
         lsda_encoding,
         has_length,
         standard_entry,
+        mid_frame,
     })
+}
+
+/// Whether CIE initial instructions after the entry state change a rule
+/// at the first address: anything but a no-op or a restatement of the
+/// entry CFA. An instruction this reader cannot step over counts as a
+/// change only when it is not a location advance (which would apply later).
+fn changes_a_rule(instructions: &[u8]) -> bool {
+    let mut cursor = Cursor {
+        bytes: instructions,
+        at: 0,
+    };
+    while let Some(opcode) = cursor.u8() {
+        match opcode {
+            0x00 => {} // DW_CFA_nop
+            // DW_CFA_def_cfa_offset: 8 restates the entry CFA.
+            0x0e => match cursor.uleb() {
+                Some(8) => {}
+                Some(_) => return true,
+                None => return false,
+            },
+            // DW_CFA_def_cfa: rsp+8 restates it too.
+            0x0c => match (cursor.uleb(), cursor.uleb()) {
+                (Some(RSP), Some(8)) => {}
+                (Some(_), Some(_)) => return true,
+                _ => return false,
+            },
+            // A location advance: the rules that follow apply later.
+            op if op & 0xc0 == 0x40 => return false,
+            0x01..=0x04 => return false,
+            _ => return true,
+        }
+    }
+    false
 }
 
 /// Bytes of an encoded pointer, by its DW_EH_PE format (low nibble).
@@ -264,6 +325,7 @@ fn parse_fde(bytes: &[u8], address: u64, cie: &Cie) -> Option<Fde> {
     };
     cursor.skip(size)?;
     let mut lsda = false;
+    let mut lsda_address = None;
     if cie.has_length {
         let data_end = cursor.uleb_span()?;
         if let Some(lsda_encoding) = cie.lsda_encoding
@@ -272,6 +334,20 @@ fn parse_fde(bytes: &[u8], address: u64, cie: &Cie) -> Option<Fde> {
             let width = pointer_size(lsda_encoding)?;
             let raw = bytes.get(cursor.at..cursor.at.checked_add(width)?)?;
             lsda = raw.iter().any(|&byte| byte != 0);
+            let field = address.checked_add(cursor.at as u64)?;
+            let value: Option<i64> = match lsda_encoding & 0x0f {
+                0x03 => Some(i64::from(u32::from_le_bytes(raw.try_into().ok()?))),
+                0x0b => Some(i64::from(i32::from_le_bytes(raw.try_into().ok()?))),
+                0x00 | 0x04 | 0x0c => Some(i64::from_le_bytes(raw.try_into().ok()?)),
+                _ => None,
+            };
+            lsda_address = value
+                .filter(|_| lsda)
+                .and_then(|value| match lsda_encoding & 0x70 {
+                    0x00 => Some(value as u64),
+                    0x10 => field.checked_add_signed(value),
+                    _ => None,
+                });
         }
         cursor.at = data_end;
     } else if cie.lsda_encoding.is_some() {
@@ -300,6 +376,7 @@ fn parse_fde(bytes: &[u8], address: u64, cie: &Cie) -> Option<Fde> {
         begin,
         range,
         lsda,
+        lsda_address,
         mid_frame,
     })
 }
@@ -456,6 +533,80 @@ mod tests {
         assert_eq!(
             found.without_handlers.into_iter().collect::<Vec<_>>(),
             vec![0x4000, 0x5000, 0x6000]
+        );
+        assert!(found.cold_parts.is_empty() && found.lsda.is_empty());
+    }
+
+    /// A "zLR" CIE whose initial instructions go on past the entry state,
+    /// as a compiler writes one for the cold parts of its functions:
+    /// `extra` follows def_cfa rsp+8 and offset r16 at cfa-8.
+    fn cold_cie(extra: &[u8]) -> Vec<u8> {
+        let mut body = vec![
+            0, 0, 0, 0, // CIE id
+            1, b'z', b'L', b'R', 0, 1, 0x78, 16, 2, 0x1b,
+            0x1b, // LSDA and pointers pcrel|sdata4
+            0x0c, 7, 8, 0x90, 1,
+        ];
+        body.extend_from_slice(extra);
+        let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
+        bytes.extend(body);
+        bytes
+    }
+
+    /// An FDE under a "zLR" CIE with the LSDA at `lsda` (0 for none).
+    fn fde_with_lsda(address: u64, cie: u64, begin: u64, range: u32, lsda: u64) -> Vec<u8> {
+        let mut body = ((address + 4 - cie) as u32).to_le_bytes().to_vec();
+        let field = address + 8;
+        body.extend(((begin as i64 - field as i64) as i32).to_le_bytes());
+        body.extend(range.to_le_bytes());
+        body.push(4);
+        let field = address + 17;
+        let pointer = if lsda == 0 {
+            0
+        } else {
+            (lsda as i64 - field as i64) as i32
+        };
+        body.extend(pointer.to_le_bytes());
+        let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
+        bytes.extend(body);
+        bytes
+    }
+
+    #[test]
+    fn rows_under_a_cie_that_starts_mid_frame_are_cold_parts_with_their_lsda() {
+        // def_cfa rbp+16, rbx at cfa-56: every row under it is a part.
+        let cold = cold_cie(&[0x0c, 6, 16, 0x83, 7, 0]);
+        // Only restating the entry CFA: an ordinary CIE.
+        let plain = cold_cie(&[0x0e, 8, 0x0c, 7, 8, 0]);
+        let part = fde_with_lsda(0x1100, 0x1000, 0x4000, 0x30, 0x9000);
+        let function = fde_with_lsda(0x1200, 0x1080, 0x5000, 0x40, 0x9100);
+        let bare = fde_with_lsda(0x1300, 0x1080, 0x6000, 0x10, 0);
+        let read = |address: u64, _limit: usize| -> Option<Vec<u8>> {
+            match address {
+                0x1000 => Some(cold.clone()),
+                0x1080 => Some(plain.clone()),
+                0x1100 => Some(part.clone()),
+                0x1200 => Some(function.clone()),
+                0x1300 => Some(bare.clone()),
+                _ => None,
+            }
+        };
+        let found = facts(
+            &[(0x4000, 0x1100), (0x5000, 0x1200), (0x6000, 0x1300)],
+            read,
+        );
+        assert_eq!(
+            found.cold_parts.into_iter().collect::<Vec<_>>(),
+            vec![(0x4000, 0x4030)]
+        );
+        assert!(found.fragments.is_empty());
+        assert_eq!(
+            found.lsda.into_iter().collect::<Vec<_>>(),
+            vec![(0x4000, (0x4030, 0x9000)), (0x5000, (0x5040, 0x9100))]
+        );
+        assert_eq!(
+            found.without_handlers.into_iter().collect::<Vec<_>>(),
+            vec![0x6000]
         );
     }
 }

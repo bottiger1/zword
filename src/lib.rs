@@ -130,6 +130,7 @@ mod leb128;
 mod libid;
 mod line_codec;
 pub mod lookup;
+mod lsda;
 pub mod lzbitmap;
 pub mod lzvn;
 pub mod macho_fileset;
@@ -194,6 +195,7 @@ mod source_rust;
 pub mod source_symbols;
 pub mod ssa;
 // Uses FFI the standard library does not cover (SUP-A1).
+mod elf_cold_parts;
 #[allow(unsafe_code)]
 pub mod store;
 pub mod strings;

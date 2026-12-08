@@ -40,7 +40,7 @@ use crate::ir::{BinaryOp, CallConvention, lift_function_for_schema};
 use crate::ssa::Variable;
 
 use super::calls::{
-    MAX_STACK_ARGUMENTS, PartOwner, argument_registers, incoming_stack_base,
+    MAX_STACK_ARGUMENTS, PartKind, PartOwner, argument_registers, incoming_stack_base,
     stack_argument_slot_bytes, stack_pointer,
 };
 use super::hir::{ArgLoc, Function, Op, Target, Terminator, ValueId};
@@ -713,12 +713,26 @@ impl StoredReads {
 
     /// The function the code at `entry` is a part of, when the image's
     /// unwind table chains its row to another function's
-    /// (`Image::pe_x64_chained_owner`), and whether that function's graph
-    /// reaches `entry`. Each owner's graph is traversed once per process,
-    /// under the bounds a sweep gives that function ([`owner_limits`]).
+    /// (`Image::pe_x64_chained_owner`) or makes it a cold part of one
+    /// (`Image::elf_x64_cold_part_owner`), and whether that function's
+    /// graph reaches `entry`. Each owner's graph is traversed once per
+    /// process, under the bounds a sweep gives that function
+    /// ([`owner_limits`]). A cold part that neither the owner's graph nor
+    /// one of its landing pads enters has no owner.
     pub fn part_owner(&self, entry: u64) -> Option<PartOwner> {
         let image = self.image()?;
-        let owner = image.pe_x64_chained_owner(entry)?;
+        let (owner, kind) = match image.pe_x64_chained_owner(entry) {
+            Some(owner) => (owner, PartKind::ChainedUnwind),
+            None => {
+                let cold = image.elf_x64_cold_part_owner(entry)?;
+                (
+                    cold.owner,
+                    PartKind::ColdPart {
+                        landing_pad: cold.from_landing_pad,
+                    },
+                )
+            }
+        };
         let known = self
             .covered_parts
             .lock()
@@ -742,9 +756,14 @@ impl StoredReads {
                 found
             }
         };
+        let covered = parts.is_some_and(|parts| parts.binary_search(&entry).is_ok());
+        if !covered && kind == (PartKind::ColdPart { landing_pad: false }) {
+            return None;
+        }
         Some(PartOwner {
             owner,
-            covered: parts.is_some_and(|parts| parts.binary_search(&entry).is_ok()),
+            covered,
+            kind,
         })
     }
 
@@ -783,7 +802,7 @@ fn owner_limits(image: &Image, owner: u64) -> Limits {
     }
 }
 
-/// The starts of the chained parts of `owner` whose first instruction the
+/// The starts of the parts of `owner` whose first instruction the
 /// owner's own graph holds, ascending. `None` when the owner cannot be
 /// traversed.
 fn covered_parts(image: &Image, owner: u64) -> Option<Vec<u64>> {
@@ -800,7 +819,12 @@ fn covered_parts(image: &Image, owner: u64) -> Option<Vec<u64>> {
         .iter()
         .flat_map(|block| &block.instructions)
         .map(|record| record.address)
-        .filter(|&address| image.pe_x64_chained_owner(address) == Some(owner))
+        .filter(|&address| {
+            image.pe_x64_chained_owner(address) == Some(owner)
+                || image
+                    .elf_x64_cold_part_owner(address)
+                    .is_some_and(|cold| cold.owner == owner)
+        })
         .collect();
     parts.sort_unstable();
     parts.dedup();

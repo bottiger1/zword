@@ -1,0 +1,200 @@
+//! The function each cold part of an x86-64 ELF image belongs to.
+//!
+//! A compiler that moves the unlikely blocks of a function (error paths and
+//! the cleanups that run while an exception unwinds through it) into a part
+//! of their own gives that part a frame description entry of its own whose
+//! first rules, or whose CIE's initial instructions, already describe the
+//! function's frame ([`crate::unwind_fragments`]: `fragments`,
+//! `cold_parts`). The part is entered
+//! only from its function, by direct jumps: from the function's body or
+//! from one of its landing pads.
+//!
+//! The owner of a part is the one other row of the unwind table that
+//! enters it: by a direct jump found by its bytes (`jmp rel32` and `jcc
+//! rel32`) inside the row, or by a landing pad of the row's call-site table
+//! ([`crate::lsda`]) that lies in the part or jumps into it within its first
+//! instructions. A part that two rows enter has no owner here. Whether the
+//! owner's own graph reaches the part is for the caller to check
+//! ([`crate::decompile::callee_reads`]); a part it does not reach is
+//! attributed only by a landing pad, which states an instruction boundary.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::image::Image;
+
+/// Bytes of one row scanned for jumps. A longer row is scanned up to here.
+const MAX_ROW_BYTES: usize = 64 * 1024;
+/// Bytes of one LSDA read: a longer call-site table is not read.
+const MAX_LSDA_BYTES: usize = crate::image::MAX_MAPPED_BYTE_READ;
+/// Instructions decoded from one landing pad.
+const MAX_PAD_INSTRUCTIONS: usize = 16;
+
+/// The function a cold part belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ColdOwner {
+    /// The owner's start (its unwind row).
+    pub owner: u64,
+    /// One of the owner's landing pads jumps into the part.
+    pub from_landing_pad: bool,
+}
+
+/// Every cold part of `image` whose owner is known, by part start.
+pub(crate) fn owners(image: &Image) -> BTreeMap<u64, ColdOwner> {
+    let facts = image.unwind_facts();
+    // Rows whose FDE or whose CIE starts in the frame of another function.
+    let mut parts = facts.cold_parts.clone();
+    parts.extend(&facts.fragments);
+    let parts = &parts;
+    let mut found = BTreeMap::new();
+    if parts.is_empty() {
+        return found;
+    }
+    let part_of = |target: u64| {
+        let (&start, &end) = parts.range(..=target).next_back()?;
+        (target < end).then_some(start)
+    };
+    // Rows that jump into each part.
+    let mut sources: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    for (&start, &end) in &facts.ranges {
+        if parts.contains_key(&start) {
+            continue;
+        }
+        let length = usize::try_from(end - start)
+            .unwrap_or(usize::MAX)
+            .min(MAX_ROW_BYTES);
+        let Ok(bytes) = image.read_code(start, length) else {
+            continue;
+        };
+        for at in 0..bytes.len() {
+            let (size, field) = match bytes[at] {
+                0xe9 => (5, at + 1),
+                0x0f if bytes.get(at + 1).is_some_and(|byte| byte & 0xf0 == 0x80) => (6, at + 2),
+                _ => continue,
+            };
+            let Some(raw) = bytes.get(field..field + 4) else {
+                continue;
+            };
+            let displacement = i32::from_le_bytes(raw.try_into().expect("four bytes"));
+            let target = (start + (at + size) as u64).wrapping_add_signed(i64::from(displacement));
+            if let Some(part) = part_of(target) {
+                sources.entry(part).or_default().insert(start);
+            }
+        }
+    }
+    // Rows whose landing pads are in a part, or jump into one: the
+    // owner's call-site table states the pad, at an instruction boundary.
+    let mut padded: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let tables: BTreeSet<u64> = facts.lsda.values().map(|&(_, lsda)| lsda).collect();
+    for (&owner, &(end, lsda)) in &facts.lsda {
+        if parts.contains_key(&owner) {
+            continue;
+        }
+        let Ok(mapped) = image.read_mapped_prefix(lsda, MAX_LSDA_BYTES) else {
+            continue;
+        };
+        let next = tables.range(lsda + 1..).next().copied();
+        let Some(table) = crate::lsda::parse(&mapped.bytes, lsda, owner, next) else {
+            continue;
+        };
+        for (pad, _) in table.landing_pads() {
+            let targets = if (owner..end).contains(&pad) {
+                pad_jumps(image, pad)
+            } else {
+                vec![pad]
+            };
+            for target in targets {
+                if let Some(part) = part_of(target) {
+                    padded.entry(part).or_default().insert(owner);
+                }
+            }
+        }
+    }
+    let entered: BTreeSet<u64> = sources.keys().chain(padded.keys()).copied().collect();
+    for part in entered {
+        let pads = padded.get(&part);
+        let all: BTreeSet<u64> = sources
+            .get(&part)
+            .into_iter()
+            .chain(pads)
+            .flatten()
+            .copied()
+            .collect();
+        let [owner] = all.into_iter().collect::<Vec<_>>()[..] else {
+            continue;
+        };
+        found.insert(
+            part,
+            ColdOwner {
+                owner,
+                from_landing_pad: pads.is_some(),
+            },
+        );
+    }
+    found
+}
+
+/// The targets of the direct jumps among the first instructions of the
+/// landing pad at `pad`, decoded straight on (a call returns to the next
+/// instruction) up to the first unconditional transfer.
+fn pad_jumps(image: &Image, pad: u64) -> Vec<u64> {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl};
+    let Ok(bytes) = image.read_code(pad, MAX_PAD_INSTRUCTIONS * 15) else {
+        return Vec::new();
+    };
+    let mut decoder = Decoder::with_ip(64, &bytes, pad, DecoderOptions::NONE);
+    let mut targets = Vec::new();
+    for _ in 0..MAX_PAD_INSTRUCTIONS {
+        if !decoder.can_decode() {
+            break;
+        }
+        let instruction = decoder.decode();
+        if instruction.is_invalid() {
+            break;
+        }
+        match instruction.flow_control() {
+            FlowControl::ConditionalBranch => targets.push(instruction.near_branch_target()),
+            FlowControl::UnconditionalBranch => {
+                if instruction.is_jmp_short_or_near() {
+                    targets.push(instruction.near_branch_target());
+                }
+                break;
+            }
+            FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall => {}
+            _ => break,
+        }
+    }
+    targets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `tests/fixtures/elf_cold/cold.so` (see its README): three
+    /// functions whose landing pads are in parts of their own, and one that
+    /// jumps into its unlikely part.
+    #[test]
+    fn each_part_of_the_fixture_has_the_function_that_enters_it() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/elf_cold/cold.so");
+        let image = Image::open(&path).unwrap();
+        let owner = |owner, from_landing_pad| ColdOwner {
+            owner,
+            from_landing_pad,
+        };
+        assert_eq!(
+            owners(&image),
+            BTreeMap::from([
+                (0x1a8b, owner(0x1a50, true)),
+                (0x1ac3, owner(0x1aa0, true)),
+                (0x1b58, owner(0x1b00, true)),
+                (0x1bc5, owner(0x1bb4, false)),
+            ])
+        );
+        assert_eq!(
+            image.elf_x64_cold_part_owner(0x1bc5),
+            Some(owner(0x1bb4, false))
+        );
+        assert_eq!(image.elf_x64_cold_part_owner(0x1bb4), None);
+    }
+}
