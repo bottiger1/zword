@@ -1662,8 +1662,27 @@ impl Pass<'_> {
                     }
                     // The slot is the whole object: C passes the address
                     // of an object of exactly the bytes the callee may use.
-                    [bits] if !elsewhere && offset + i64::from(bits / 8) == end => {
+                    // Bytes up to the next 8-byte boundary that nothing
+                    // accesses are the padding after a narrower slot.
+                    [bits]
+                        if !elsewhere
+                            && (offset + i64::from(bits / 8) == end
+                                || (typed.is_none()
+                                    && end.rem_euclid(8) == 0
+                                    && offset + i64::from(bits / 8) < end
+                                    && end - offset <= 8)) =>
+                    {
                         taken.push((offset, bits, address));
+                    }
+                    // Nothing accesses the object and it is one 8-byte
+                    // slot up to the next address let go of: the slot.
+                    [] if !elsewhere
+                        && typed.is_none()
+                        && end - offset == 8
+                        && end != top(offset)
+                        && offset.rem_euclid(8) == 0 =>
+                    {
+                        taken.push((offset, 64, address));
                     }
                     _ => refused.push((i128::from(offset), i128::from(end.max(offset + 1)))),
                 }

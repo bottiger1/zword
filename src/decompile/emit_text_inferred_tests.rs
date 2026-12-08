@@ -381,6 +381,41 @@ fn an_xmm6_save_read_back_into_another_register_stays() {
     assert!(!after.contains("saves of xmm6"), "{after}");
 }
 
+#[test]
+fn a_narrow_slot_passed_by_address_is_named_across_its_padding() {
+    // lea rcx, [rsp-0x10]; lea rdx, [rsp-8]; call; mov eax, [rsp-0x10];
+    // ret: the object at -0x10 reaches the next address passed, -8; the
+    // function uses its first four bytes only. The object at -8 reaches
+    // the entry stack pointer untouched and stays memory.
+    let graph = block(&[
+        &[0x48, 0x8d, 0x4c, 0x24, 0xf0],
+        &[0x48, 0x8d, 0x54, 0x24, 0xf8],
+        CALL,
+        &[0x8b, 0x44, 0x24, 0xf0],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    has(&after, "uint32_t local_10;");
+    assert!(after.contains("(&local_10, rsp - 8"), "{after}");
+    has(&after, "return local_10;");
+}
+
+#[test]
+fn an_untouched_eight_byte_object_passed_by_address_is_a_local() {
+    // lea rcx, [rsp-0x18]; lea rdx, [rsp-0x10]; call; ret: the object at
+    // -0x18 is the eight bytes up to the next address passed; the one at
+    // -0x10 reaches the entry stack pointer and stays memory.
+    let graph = block(&[
+        &[0x48, 0x8d, 0x4c, 0x24, 0xe8],
+        &[0x48, 0x8d, 0x54, 0x24, 0xf0],
+        CALL,
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    has(&after, "uint64_t local_18;");
+    assert!(after.contains("(&local_18, rsp - 0x10"), "{after}");
+}
+
 // The struct-types layer (`PassSet::STRUCT_TYPES`).
 
 /// The text under the dispatcher before the struct-types layer and under
