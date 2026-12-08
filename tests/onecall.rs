@@ -1040,6 +1040,61 @@ fn scalar_float_code_prints_as_c_operators() {
             scale.contains("+ 8) / (double)_mm_cvtss_f32(xmm"),
             "{file}: {scale}"
         );
+        // System V returns the result in XMM0 (`lerp`); XORPS leaves a
+        // whole register there.
+        if file == "float.so" {
+            let lerp = text("0x1920");
+            assert!(lerp.contains("/*float*/ uint32_t lerp("), "{lerp}");
+            let negate = text("0x1ab0");
+            assert!(negate.contains("/*xmm0*/ uint128_t negate("), "{negate}");
+        }
+    }
+}
+
+/// The text of the row at `address`, which must be complete.
+fn complete_row(rows: &[ExportRow], file: &str, address: &str) -> String {
+    let row = rows
+        .iter()
+        .find(|row| row.0 == address)
+        .unwrap_or_else(|| panic!("{file}: no row {address}"));
+    assert_eq!(row.1, "complete", "{file} {address}: {}", row.2);
+    row.2.clone()
+}
+
+#[test]
+fn system_v_functions_show_a_float_result_and_are_void_only_without_one() {
+    let bytes =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_calls/calls.so"))
+            .unwrap();
+    let cold = Cold::new("onecall-float-returns", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    let text = |address: &str| complete_row(&rows, "calls.so", address);
+    // MOVSS from memory, ADDSD: XMM0 holds what only the return reads.
+    let get_x = text("0x14d0");
+    assert!(get_x.contains("/*float*/ uint32_t sub_14d0("), "{get_x}");
+    assert!(get_x.contains("return /*float*/ "), "{get_x}");
+    let twice = text("0x14e0");
+    assert!(twice.contains("/*double*/ uint64_t sub_14e0("), "{twice}");
+    // The parameter in XMM0 reaches the return: void or the parameter.
+    let set_x = text("0x14f0");
+    assert!(
+        set_x.contains("/*?*/ /*xmm0*/ uint128_t sub_14f0("),
+        "{set_x}"
+    );
+    assert!(set_x.contains("return /*?*/ /*xmm0*/ xmm0;"), "{set_x}");
+    // A result made in RAX is the one shown.
+    let store_sum = text("0x1500");
+    assert!(store_sum.contains("uint64_t sub_1500("), "{store_sum}");
+    assert!(store_sum.contains("return 1;"), "{store_sum}");
+    // A product that a jump out of the function may pass on as an
+    // argument is no certain result.
+    let forward = text("0x14c0");
+    assert!(
+        forward.contains("/*?*/ /*float*/ uint32_t sub_14c0("),
+        "{forward}"
+    );
+    for row in &rows {
+        assert!(!row.2.contains("void "), "{}: {}", row.0, row.2);
     }
 }
 

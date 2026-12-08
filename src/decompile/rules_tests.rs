@@ -53,6 +53,8 @@ impl Sketch {
                 issues: Vec::new(),
                 omitted_issues: 0,
                 fragment_exits: Vec::new(),
+                sysv_float_returns: false,
+                sysv_float_shared: false,
             },
             block: 0,
             current: 0,

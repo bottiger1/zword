@@ -1190,8 +1190,19 @@ pub(crate) fn native(
     // The places that need a floating-point value the text would not show:
     // the builder observes the value there, so that it can be rendered.
     let renders_xmm_values = profile.renders_xmm_values();
+    // System V AMD64 returns a floating-point result in XMM0: whether one
+    // does is observed at every return.
+    let sysv_float = calls::function_convention(&ir, side.as_ref())
+        == Some(crate::ir::CallConvention::SysvAmd64);
+    let float_abi = if sysv_float {
+        super::xmm_results::Abi::SystemV
+    } else {
+        super::xmm_results::Abi::Microsoft
+    };
     let float_sites = |ir: &FunctionIr| {
-        if renders_xmm_values {
+        if sysv_float {
+            super::xmm_results::sites_for(ir, float_abi)
+        } else if renders_xmm_values {
             super::xmm_results::sites(ir)
         } else {
             super::xmm_results::Sites::default()
@@ -1323,8 +1334,8 @@ pub(crate) fn native(
             }
             // A floating-point result the text will not show makes the
             // function partial, with the instruction that left it.
-            if profile.reports_unrendered_xmm_results() {
-                super::xmm_results::report(&ir, &mut function);
+            if profile.reports_unrendered_xmm_results() || sysv_float {
+                super::xmm_results::report(&ir, &mut function, float_abi);
             }
             // Simplification spends what construction left of the
             // function's budget. At a cap it stops with a valid, partially
@@ -1372,8 +1383,8 @@ pub(crate) fn native(
                 );
                 // The floating-point values the recovered calls and
                 // returns show are no longer missing from the text.
-                if renders_xmm_values {
-                    super::xmm_results::discharge(&ir, &mut function, &table);
+                if renders_xmm_values || sysv_float {
+                    super::xmm_results::discharge(&ir, &mut function, &table, float_abi);
                 }
                 if profile.renders_constant_literals() {
                     table.constants = if profile.has_names() {

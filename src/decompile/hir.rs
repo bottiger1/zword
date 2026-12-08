@@ -1080,6 +1080,14 @@ pub struct Function {
     /// Each ends a block as an `Unrecovered` exit to its known target.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fragment_exits: Vec<u64>,
+    /// System V AMD64: every return observes XMM0, and one shows what XMM0
+    /// holds wherever it may be a floating-point result (`emit::returned_at`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sysv_float_returns: bool,
+    /// System V: a value XMM0 holds at a return may also be an argument of
+    /// a call or jump (`xmm_results::Sites::shared`): no result is certain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sysv_float_shared: bool,
 }
 
 fn is_zero(value: &usize) -> bool {

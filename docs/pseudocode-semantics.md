@@ -294,6 +294,16 @@ Under the readable-text layer an x86 SSE scalar instruction whose operands the f
 - A value such an operation gives is a `float` or a `double`; a variable that holds only such values (a join of them included) is declared so. An operand that is not one prints as how its bits become the lane: `*(float*)addr` for a load, `*(float*)&name` for a named object, `_mm_cvtss_f32(xmm0)`/`_mm_cvtsd_f64(xmm0)` for the low lane of an XMM register, a literal for a normal constant (`0.5f`), `__float_from_bits(x)`/`__double_from_bits(x)` otherwise. Where an integer is read from one, `__float_bits(v)`/`__double_bits(v)` gives its bits.
 - Packed instructions, scalar compares into a mask (`CMPEQSS`), `RCPSS`/`RSQRTSS` and the `XORPS`/`ANDPS` sign idioms are not rewritten.
 
+## Floating-point results (System V AMD64)
+
+A System V x86-64 function returns a `float` or `double` in `xmm0`, and nothing in the code says whether a value left there is one. Every return observes `xmm0` (`src/decompile/emit.rs` `sysv_float_result`):
+
+- On every path what the function received in `xmm0` and never read, what a call left there, or unknown: no result, as before (a function that only computes integers may be `void`).
+- A value the function computed on every path and that nothing but the return reads: the result. The return shows its lane, `return /*float*/ __float_bits(a * b);`, and the header declares `/*float*/ uint32_t`; a register holding a vector is shown whole, `/*xmm0*/ uint128_t`.
+- Otherwise the value may or may not be a result, and the function may not be declared `void`: the function's floating-point parameter reaching the return unchanged (`void f(float *p, float x) { *p = x; }` and the same function returning `x` compile alike), a computed value the function also stores or compares, a value that on another path reaches a call or a jump out of the function in `xmm0` (where it may be an argument: `if (p) p->g(x);`), paths that disagree. The return shows the value marked `/*?*/` (`return /*?*/ /*xmm0*/ xmm0;`) and so does the header.
+- A value the return shows in `rax` is shown instead of an uncertain `xmm0`. Against a certain one it is shown when the function made it for the return, and the function keeps the issue `floating-point return value is not rendered`, as under Microsoft x64; a leftover in `rax` (what a call or an earlier computation left there) gives way to the certain `xmm0`.
+- The return-types layer still declares the function `void` when every caller overwrites `xmm0` before reading it.
+
 ## 32-bit x86 calls (PE i386)
 
 From semantic profile 79 (sweep profile v120, IR schema 49; `src/x86_32_abi.rs`) a call in a PE i386 function is modeled only when evidence fixes how many bytes its callee removes from the stack; otherwise it stays `__opaque` with the reason (`32-bit call stack effect is not known: ...`). The evidence, in the order it is used:

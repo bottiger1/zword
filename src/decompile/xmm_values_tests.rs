@@ -335,11 +335,13 @@ fn a_float_widened_to_a_double_is_the_argument_of_the_call() {
     );
     // cvtss2sd xmm1, xmm0; call; ret: the double is the second argument.
     // The first position holds what the function received there; RCX is
-    // shown for it, as for any position before the last one set.
+    // shown for it, as for any position before the last one set. The
+    // conversion keeps XMM1's other lanes, which the argument (its low
+    // lane) does not read.
     rendered(
         &block(&[&[0xf3, 0x0f, 0x5a, 0xc8], CALL, RET]),
         (Argument, ENTRY),
-        "uint64_t sub_140001000(uint64_t rcx, uint128_t xmm1)",
+        "uint64_t sub_140001000(uint64_t rcx)",
         &[
             "return sub_140002009(rcx, /*double*/ __double_bits((double)_mm_cvtss_f32(xmm0))) /* arguments inferred */;",
         ],

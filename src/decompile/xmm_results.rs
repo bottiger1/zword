@@ -55,10 +55,40 @@ use crate::ssa::{Variable, effect_variables};
 
 /// XMM0 to XMM3: the floating-point argument registers. XMM0 also returns.
 const ARGUMENTS: usize = 4;
-/// XMM0 to XMM5 are volatile across a call.
-const VOLATILE: u16 = 0x3f;
+/// XMM0 to XMM7: the floating-point argument registers of System V.
+const MAX_ARGUMENTS: usize = 8;
 /// Passes over the blocks before a fixed point is given up.
 const MAX_PASSES: usize = 64;
+
+/// The convention whose XMM registers the analysis follows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Abi {
+    /// Microsoft x64: XMM0 to XMM3 pass arguments by position, XMM0 to
+    /// XMM5 are volatile across a call.
+    #[default]
+    Microsoft,
+    /// System V AMD64: XMM0 to XMM7 pass arguments, every XMM register is
+    /// volatile across a call.
+    SystemV,
+}
+
+impl Abi {
+    /// How many XMM registers pass arguments.
+    pub(crate) fn arguments(self) -> usize {
+        match self {
+            Self::Microsoft => ARGUMENTS,
+            Self::SystemV => MAX_ARGUMENTS,
+        }
+    }
+
+    /// The XMM registers a call leaves undefined.
+    fn volatile(self) -> u16 {
+        match self {
+            Self::Microsoft => 0x3f,
+            Self::SystemV => 0xffff,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -136,7 +166,7 @@ fn step(instruction: &InstructionIr, schema_version: u32, rendered: &Sites) -> S
 
 /// The registers whose current value something the text shows will read,
 /// before the instruction, given those after it.
-fn live_before(step: Step, after: u16) -> u16 {
+fn live_before(step: Step, after: u16, abi: Abi) -> u16 {
     match step {
         Step::Plain {
             reads,
@@ -146,7 +176,7 @@ fn live_before(step: Step, after: u16) -> u16 {
             let result_shown = shown || writes & after != 0;
             (after & !writes) | if result_shown { reads } else { 0 }
         }
-        Step::Call { shown } => (after & !VOLATILE) | shown,
+        Step::Call { shown } => (after & !abi.volatile()) | shown,
         Step::Unknown => after,
     }
 }
@@ -180,6 +210,19 @@ pub struct Sites {
     pub spare: BTreeMap<u64, u8>,
     /// The return instructions XMM0 reaches with such a value.
     pub returns: BTreeSet<u64>,
+    /// System V: XMM0 is observed at every return whatever it holds, and
+    /// a return shows what may be a floating-point result
+    /// (`emit::returned_at`). A function may only be `void` where XMM0 is
+    /// known to carry no result.
+    pub sysv: bool,
+    /// System V: no value XMM0 holds at a return is a certain result. A
+    /// value that reaches a return also reaches a call or a jump out of
+    /// the function in XMM0, where it may be an argument (`void f(T *p,
+    /// float x) { if (p) p->g(x); }` leaves `x` in XMM0 at the return as
+    /// well), or a value the function wrote to XMM0 reaches a return after
+    /// something the text shows read it (a zero compared with and left
+    /// there).
+    pub shared: bool,
 }
 
 impl Sites {
@@ -187,6 +230,8 @@ impl Sites {
         arguments: BTreeMap::new(),
         spare: BTreeMap::new(),
         returns: BTreeSet::new(),
+        sysv: false,
+        shared: false,
     };
 
     pub fn is_empty(&self) -> bool {
@@ -214,8 +259,38 @@ impl Sites {
 /// [`hidden`] by place. A register that some path brings to a call unread
 /// and another read is listed as read.
 pub(crate) fn sites(ir: &FunctionIr) -> Sites {
-    let mut sites = Sites::default();
-    for entry in hidden(ir, &Sites::NONE) {
+    sites_for(ir, Abi::Microsoft)
+}
+
+/// [`sites`] under `abi`. Under System V only the returns are listed so
+/// far, and XMM0 is observed at every return (`Sites::sysv`).
+pub(crate) fn sites_for(ir: &FunctionIr, abi: Abi) -> Sites {
+    let mut sites = Sites {
+        sysv: abi == Abi::SystemV,
+        ..Sites::default()
+    };
+    let all = hidden(ir, &Sites::NONE, abi);
+    if abi == Abi::SystemV {
+        let handed: BTreeSet<u64> = all
+            .iter()
+            .filter(|entry| {
+                entry.kind == IssueKind::FloatCallArgumentNotRendered && entry.register == 0
+            })
+            .map(|entry| entry.definition)
+            .collect();
+        let unshown: BTreeSet<u64> = all
+            .iter()
+            .filter(|entry| entry.kind == IssueKind::FloatReturnNotRendered)
+            .map(|entry| entry.site)
+            .collect();
+        sites.shared = all.iter().any(|entry| {
+            entry.kind == IssueKind::FloatReturnNotRendered && handed.contains(&entry.definition)
+        }) || !written_at_returns(ir).is_subset(&unshown);
+    }
+    for entry in all {
+        if abi == Abi::SystemV && entry.kind != IssueKind::FloatReturnNotRendered {
+            continue;
+        }
         sites.insert(&entry);
     }
     for (address, read) in &sites.spare {
@@ -225,6 +300,54 @@ pub(crate) fn sites(ir: &FunctionIr) -> Sites {
     }
     sites.arguments.retain(|_, mask| *mask != 0);
     sites
+}
+
+/// The return instructions that some path reaches with a value the
+/// function wrote to XMM0 since its entry or its last call.
+fn written_at_returns(ir: &FunctionIr) -> BTreeSet<u64> {
+    let index: BTreeMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let mut written_in = vec![false; ir.blocks.len()];
+    let mut returns = BTreeSet::new();
+    for _ in 0..MAX_PASSES {
+        let mut changed = false;
+        for (position, block) in ir.blocks.iter().enumerate() {
+            let mut written = written_in[position];
+            for instruction in &block.instructions {
+                match step(instruction, ir.schema_version, &Sites::NONE) {
+                    Step::Plain { writes, .. } => written |= writes & 1 != 0,
+                    Step::Call { .. } | Step::Unknown => written = false,
+                }
+            }
+            if let Some(last) = block.instructions.last()
+                && written
+                && last
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Return { .. }))
+            {
+                returns.insert(last.address);
+            }
+            for next in block
+                .successors
+                .iter()
+                .filter_map(|start| index.get(start).copied())
+            {
+                if written && !written_in[next] {
+                    written_in[next] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    returns
 }
 
 /// The number of XMM0 to XMM3 a register name gives.
@@ -270,7 +393,7 @@ pub(crate) fn rendered(function: &Function, calls: &CallTable) -> Sites {
 /// Drop the floating-point issues of the places the recovered text shows
 /// (see [`rendered`]). `function` carries the issues [`report`] gave it
 /// from the same `ir`.
-pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTable) {
+pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTable, abi: Abi) {
     // Issues that did not fit were only counted: which ones is not known.
     if function.omitted_issues > 0 {
         return;
@@ -285,7 +408,7 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
     // which the analysis finds with the shown places counted as readers.
     // A register nothing read was written for its place, and keeps its
     // issue until that place shows it.
-    let still: BTreeSet<(u64, u8)> = hidden(ir, &shown)
+    let still: BTreeSet<(u64, u8)> = hidden(ir, &shown, abi)
         .iter()
         .map(|entry| (entry.site, entry.register))
         .collect();
@@ -296,12 +419,12 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
         .iter()
         .filter_map(|call| Some((function.insns.get(call.instruction as usize)?, call)))
         .flat_map(|(insn, call)| {
-            (0..ARGUMENTS as u8)
+            (0..abi.arguments() as u8)
                 .filter(move |register| call.float_withheld & (1 << register) != 0)
                 .map(move |register| (insn.address, register))
         })
         .collect();
-    let remaining: Vec<Issue> = hidden(ir, &Sites::NONE)
+    let remaining: Vec<Issue> = hidden(ir, &Sites::NONE, abi)
         .iter()
         .filter(|entry| match entry.kind {
             IssueKind::FloatReturnNotRendered => !shown.returns.contains(&entry.site),
@@ -326,15 +449,17 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
 
 /// The issues of a lifted Microsoft x64 function, sorted and without
 /// duplicates. An issue's address is the instruction that left the value.
-pub(crate) fn unrendered(ir: &FunctionIr) -> Vec<Issue> {
-    unrendered_with(ir, &Sites::NONE)
+pub(crate) fn unrendered(ir: &FunctionIr, abi: Abi) -> Vec<Issue> {
+    unrendered_with(ir, &Sites::NONE, abi)
 }
 
 /// [`unrendered`] when the text shows the XMM registers of `rendered` at
 /// its calls and jumps and XMM0 at its returns.
-fn unrendered_with(ir: &FunctionIr, rendered: &Sites) -> Vec<Issue> {
-    let mut issues: Vec<Issue> = hidden(ir, rendered)
+fn unrendered_with(ir: &FunctionIr, rendered: &Sites, abi: Abi) -> Vec<Issue> {
+    let mut issues: Vec<Issue> = hidden(ir, rendered, abi)
         .iter()
+        // System V call arguments are not followed yet.
+        .filter(|entry| abi == Abi::Microsoft || entry.kind == IssueKind::FloatReturnNotRendered)
         .map(|entry| Issue {
             kind: entry.kind,
             address: Some(entry.definition),
@@ -349,7 +474,8 @@ fn unrendered_with(ir: &FunctionIr, rendered: &Sites) -> Vec<Issue> {
 /// text does not show, with the instruction that left the value. The text
 /// shows the XMM registers of `rendered` at its calls and jumps and XMM0
 /// at its returns.
-pub(crate) fn hidden(ir: &FunctionIr, rendered: &Sites) -> Vec<Hidden> {
+pub(crate) fn hidden(ir: &FunctionIr, rendered: &Sites, abi: Abi) -> Vec<Hidden> {
+    let arguments_of = abi.arguments();
     let index: BTreeMap<u64, usize> = ir
         .blocks
         .iter()
@@ -435,7 +561,7 @@ pub(crate) fn hidden(ir: &FunctionIr, rendered: &Sites) -> Vec<Hidden> {
         for block in (0..ir.blocks.len()).rev() {
             let mut live = live_out(&live_in, block);
             for &step in steps[block].iter().rev() {
-                live = live_before(step, live);
+                live = live_before(step, live, abi);
             }
             if live != live_in[block] {
                 live_in[block] = live;
@@ -450,10 +576,10 @@ pub(crate) fn hidden(ir: &FunctionIr, rendered: &Sites) -> Vec<Hidden> {
     // Forward: for XMM0 to XMM3, the instruction that left a value the
     // text does not show, at the start of each block.
     // With the instruction: whether another has read the register since.
-    type Held = [Option<(u64, bool)>; ARGUMENTS];
+    type Held = [Option<(u64, bool)>; MAX_ARGUMENTS];
     let arguments = |held: &Held, site: u64| {
         let held = *held;
-        (0..ARGUMENTS).filter_map(move |register| {
+        (0..arguments_of).filter_map(move |register| {
             held[register].map(|(definition, read)| Hidden {
                 kind: IssueKind::FloatCallArgumentNotRendered,
                 definition,
@@ -475,7 +601,7 @@ pub(crate) fn hidden(ir: &FunctionIr, rendered: &Sites) -> Vec<Hidden> {
         }
         changed
     };
-    let mut hidden_in = vec![[None; ARGUMENTS]; ir.blocks.len()];
+    let mut hidden_in = vec![[None; MAX_ARGUMENTS]; ir.blocks.len()];
     let mut issues = Vec::new();
     // The last pass runs once more after the fixed point and reports.
     let mut settled = false;
@@ -489,13 +615,13 @@ pub(crate) fn hidden(ir: &FunctionIr, rendered: &Sites) -> Vec<Hidden> {
             let mut live = live_out(&live_in, block);
             for (position, &step) in steps[block].iter().enumerate().rev() {
                 after[position] = live;
-                live = live_before(step, live);
+                live = live_before(step, live, abi);
             }
             let mut hidden = hidden_in[block];
             for (position, instruction) in ir.blocks[block].instructions.iter().enumerate() {
                 match steps[block][position] {
                     Step::Plain { reads, writes, .. } => {
-                        for (register, slot) in hidden.iter_mut().enumerate() {
+                        for (register, slot) in hidden.iter_mut().enumerate().take(arguments_of) {
                             if reads & (1 << register) != 0
                                 && let Some((_, read)) = slot
                             {
@@ -511,9 +637,9 @@ pub(crate) fn hidden(ir: &FunctionIr, rendered: &Sites) -> Vec<Hidden> {
                         if report {
                             issues.extend(arguments(&hidden, instruction.address));
                         }
-                        hidden = [None; ARGUMENTS];
+                        hidden = [None; MAX_ARGUMENTS];
                     }
-                    Step::Unknown => hidden = [None; ARGUMENTS],
+                    Step::Unknown => hidden = [None; MAX_ARGUMENTS],
                 }
             }
             if report && let Some(last) = ir.blocks[block].instructions.last() {
@@ -552,8 +678,8 @@ pub(crate) fn hidden(ir: &FunctionIr, rendered: &Sites) -> Vec<Hidden> {
 }
 
 /// Add the issues of [`unrendered`] to a function built from `ir`.
-pub(crate) fn report(ir: &FunctionIr, function: &mut Function) {
-    for issue in unrendered(ir) {
+pub(crate) fn report(ir: &FunctionIr, function: &mut Function, abi: Abi) {
+    for issue in unrendered(ir, abi) {
         if function.issues.contains(&issue) {
             continue;
         }
@@ -579,7 +705,7 @@ mod tests {
     /// The issues of one block of a PE32+ x86-64 graph at 0x1000 with
     /// these instructions.
     fn issues(instructions: &[&[u8]]) -> Vec<(IssueKind, u64)> {
-        unrendered(&lifted(instructions))
+        unrendered(&lifted(instructions), Abi::Microsoft)
             .into_iter()
             .map(|issue| (issue.kind, issue.address.unwrap()))
             .collect()
@@ -747,11 +873,11 @@ mod tests {
             arguments: BTreeMap::from([(0x100c, 0b01)]),
             ..Sites::default()
         };
-        assert_eq!(unrendered_with(&ir, &shown), []);
+        assert_eq!(unrendered_with(&ir, &shown, Abi::Microsoft), []);
         // With nothing shown there, both instructions are reported: the
         // one that left XMM1 and the one that left XMM0.
         assert_eq!(
-            unrendered_with(&ir, &Sites::NONE)
+            unrendered_with(&ir, &Sites::NONE, Abi::Microsoft)
                 .iter()
                 .map(|issue| issue.address.unwrap())
                 .collect::<Vec<_>>(),
@@ -762,7 +888,7 @@ mod tests {
             returns: BTreeSet::from([0x1011]),
             ..Sites::default()
         };
-        assert_eq!(unrendered_with(&ir, &shown).len(), 2);
+        assert_eq!(unrendered_with(&ir, &shown, Abi::Microsoft).len(), 2);
 
         // cvtsi2ss xmm1, ecx; jmp rax: a jump out of the function is a
         // place like a call.

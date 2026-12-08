@@ -1221,6 +1221,16 @@ pub(super) fn float_lane(function: &Function, value: ValueId) -> Option<(ValueId
     {
         return Some((*v, lane));
     }
+    // A scalar result written over the register's low lane (MOVSD from
+    // memory into a register, a scalar operation): the lane is that value,
+    // whatever the other lanes hold.
+    if let Op::Insert { lo: 0, v, .. } = &function.value(value).op
+        && function.value(*v).class == Class::Int
+        && let Some(lane) = FloatLane::of_bits(function.value(*v).bits)
+        && written_lane(function, value, 0) == Some(lane)
+    {
+        return Some((*v, lane));
+    }
     Some((value, written_lane(function, value, 0)?))
 }
 

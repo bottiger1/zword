@@ -525,24 +525,41 @@ pub fn returned(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<Val
 /// or unknown, shows no floating-point value (`returned_value`): whether
 /// that path returns the function's first floating-point parameter or
 /// nothing is not known, and the function keeps its issue.
+///
+/// Under System V (`Function::sysv_float_returns`) every return observes
+/// XMM0, and a return shows its value wherever it may be a result
+/// ([`sysv_float_result`]); where it is not certainly one the value is
+/// marked uncertain ([`float_return_uncertain`]) and gives way to a value
+/// the function made in RAX.
 pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<(RetLoc, ValueId)> {
     let integer = values.iter().find_map(|&(loc, value)| match loc {
         RetLoc::Integer(var) if returned_value(function, var, value) => Some((loc, value)),
         _ => None,
     });
+    // System V: whether XMM0 only may hold the result.
+    let mut uncertain = false;
     let float = values.iter().find_map(|&(loc, value)| match loc {
-        RetLoc::Vector(var)
-            if function.var_name(var) == "xmm0" && returned_value(function, var, value) =>
-        {
+        RetLoc::Vector(var) if function.var_name(var) == "xmm0" => {
+            if function.sysv_float_returns {
+                match sysv_float_result(function, var, value) {
+                    FloatResult::None => return None,
+                    FloatResult::Certain => {}
+                    FloatResult::Uncertain => uncertain = true,
+                }
+            } else if !returned_value(function, var, value) {
+                return None;
+            }
             // The lane itself where the register holds it zero-extended;
-            // nothing where it holds a vector.
-            super::calls::float_lane(function, value).map(|(shown, _)| (loc, shown))
+            // nothing where it holds a vector (System V: the register).
+            shown_float_lane(function, value).map(|(shown, _)| (loc, shown))
         }
         _ => None,
     });
     match (integer, float) {
+        // A value in RAX keeps the return unless XMM0 surely holds the
+        // result and RAX only what is left of other work.
         (Some((_, value)), Some(float)) => {
-            if super::calls::leftover(function, value, true) {
+            if !uncertain && super::calls::leftover(function, value, true) {
                 Some(float)
             } else {
                 integer
@@ -551,6 +568,123 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
         (None, float) => float,
         (integer, None) => integer,
     }
+}
+
+/// What XMM0 holds at a System V return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FloatResult {
+    /// No result: on every path what the function received and never read,
+    /// what a call left, or unknown.
+    None,
+    /// A value the function computed on every path and nothing but the
+    /// return reads: a compiler leaves such a value there to return it.
+    Certain,
+    /// Possibly a result: the function also uses the value otherwise (a
+    /// stored float may be returned too), a path brings the floating-point
+    /// parameter the function read (`float f(float x) { g = x; return x; }`
+    /// and `void f(float x) { g = x; }` compile to the same code), or paths
+    /// differ.
+    Uncertain,
+}
+
+/// [`FloatResult`] of `value`, what the System V register `var` (XMM0)
+/// holds at a return.
+pub(crate) fn sysv_float_result(function: &Function, var: VarId, value: ValueId) -> FloatResult {
+    let (mut computed, mut parameter, mut other, mut used) = (false, false, false, false);
+    let mut seen: Vec<ValueId> = Vec::new();
+    let mut work = vec![(value, 0u8)];
+    let read = |id: ValueId| super::calls::read_by_an_instruction(function, id);
+    while let Some((id, depth)) = work.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        match &function.value(id).op {
+            Op::Phi { inputs, .. } if depth < 8 && seen.len() < 64 => {
+                used |= read(id);
+                work.extend(inputs.iter().map(|&(_, input)| (input, depth + 1)));
+            }
+            // A join too deep to follow may hold anything.
+            Op::Phi { .. } => return FloatResult::Uncertain,
+            Op::LiveIn(same) if *same == var => {
+                if read(id) {
+                    parameter = true;
+                } else {
+                    other = true;
+                }
+            }
+            Op::CallResult { .. } | Op::Unknown { .. } => other = true,
+            op => {
+                computed = true;
+                used |= read(id);
+                // The lane a scalar operation wrote, which a store or a
+                // compare reads; not counting the register value made of it.
+                if let Op::Ext { signed: false, v } | Op::Insert { lo: 0, v, .. } = op {
+                    used |= read_by_another(function, *v, id);
+                }
+            }
+        }
+    }
+    match (computed, parameter, other, used) {
+        (false, false, _, _) => FloatResult::None,
+        (true, false, false, false) if !function.sysv_float_shared => FloatResult::Certain,
+        _ => FloatResult::Uncertain,
+    }
+}
+
+/// Whether an instruction other than `except` reads `value`
+/// (`calls::read_by_an_instruction`).
+fn read_by_another(function: &Function, value: ValueId, except: ValueId) -> bool {
+    function.blocks.iter().any(|block| {
+        block.body.iter().any(|&id| {
+            if id == except {
+                return false;
+            }
+            match &function.value(id).op {
+                Op::Phi { .. } => false,
+                op => {
+                    let mut found = false;
+                    op.for_each_operand(|operand| found |= operand == value);
+                    found
+                }
+            }
+        }) || {
+            let mut found = false;
+            match &block.term {
+                Terminator::Return { .. } => {}
+                term => term.for_each_operand(|operand| found |= operand == value),
+            }
+            found
+        }
+    })
+}
+
+/// The value and lane a System V return shows for what XMM0 holds: the
+/// lane, or the whole register where it holds a vector or a lane of an
+/// unknown width (the raw form: `float f(float)` and a 16-byte vector
+/// result are returned alike).
+fn shown_float_lane(
+    function: &Function,
+    value: ValueId,
+) -> Option<(ValueId, super::calls::FloatLane)> {
+    super::calls::float_lane(function, value).or_else(|| {
+        (function.sysv_float_returns
+            && function.value(value).bits == 128
+            && function.value(value).class == Class::Int)
+            .then_some((value, super::calls::FloatLane::Register))
+    })
+}
+
+/// Whether the XMM0 value a System V return shows may be no result
+/// ([`FloatResult::Uncertain`]).
+pub fn float_return_uncertain(function: &Function, values: &[(RetLoc, ValueId)]) -> bool {
+    function.sysv_float_returns
+        && matches!(returned_at(function, values), Some((RetLoc::Vector(_), _)))
+        && values.iter().any(|&(loc, value)| {
+            matches!(loc, RetLoc::Vector(var)
+                if function.var_name(var) == "xmm0"
+                    && sysv_float_result(function, var, value) == FloatResult::Uncertain)
+        })
 }
 
 /// The value a return statement shows when it is XMM0's.
@@ -568,7 +702,7 @@ pub fn float_returned_lane(
 ) -> Option<super::calls::FloatLane> {
     float_returned(function, values)?;
     values.iter().find_map(|&(loc, value)| match loc {
-        RetLoc::Vector(_) => super::calls::float_lane(function, value).map(|(_, lane)| lane),
+        RetLoc::Vector(_) => shown_float_lane(function, value).map(|(_, lane)| lane),
         _ => None,
     })
 }

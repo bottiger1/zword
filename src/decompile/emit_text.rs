@@ -3658,6 +3658,10 @@ impl Printer<'_> {
                     // XMM0's value, under the type its writer's width gives.
                     line.text
                         .push_str(if target.is_some() { ", " } else { " " });
+                    // A System V return whose XMM0 may be no result.
+                    if emit::float_return_uncertain(function, values) {
+                        line.text.push_str("/*?*/ ");
+                    }
                     self.float_label(line, lane, "xmm0", origin, None);
                     self.float_operand(line, value, lane, TOP);
                 } else if let Some(value) = emit::returned(function, values) {
@@ -5206,10 +5210,14 @@ impl Printer<'_> {
         // nothing against it.
         let mut float_lanes: Vec<FloatLane> = Vec::new();
         let mut integer_returns = false;
+        let mut uncertain = false;
         for block in &function.blocks {
             if let Terminator::Return { values, .. } = &block.term {
                 match emit::float_returned_lane(function, values) {
-                    Some(lane) => float_lanes.push(lane),
+                    Some(lane) => {
+                        float_lanes.push(lane);
+                        uncertain |= emit::float_return_uncertain(function, values);
+                    }
                     None => integer_returns |= emit::returned(function, values).is_some(),
                 }
             }
@@ -5229,6 +5237,9 @@ impl Printer<'_> {
                 } else {
                     FloatLane::Register
                 };
+                if uncertain {
+                    line.text.push_str("/*?*/ ");
+                }
                 self.float_label(&mut line, lane, "xmm0", EMPTY_ORIGIN, None);
                 match lane {
                     FloatLane::Float => "uint32_t",

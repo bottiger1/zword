@@ -207,6 +207,8 @@ pub(super) fn build_with_float_sites(
         callee_overwrites_preserved,
     );
     builder.float_sites = float_sites;
+    builder.function.sysv_float_returns = float_sites.sysv;
+    builder.function.sysv_float_shared = float_sites.shared;
     builder.collect().map_err(stop_error)?;
     builder.solve().map_err(BuildError::Limit)?;
     builder.place_phis().map_err(BuildError::Limit)?;
@@ -3926,6 +3928,8 @@ impl<'a> Builder<'a> {
                 issues: Vec::new(),
                 omitted_issues: 0,
                 fragment_exits: Vec::new(),
+                sysv_float_returns: false,
+                sysv_float_shared: false,
             },
             block_phis: vec![Vec::new(); blocks],
             phi_inputs: HashMap::new(),
@@ -4348,12 +4352,13 @@ impl<'a> Builder<'a> {
                     result.push((RetLoc::Vector(var), var));
                 }
                 // XMM0 at a return it reaches with a value nothing else
-                // shows (`FloatSites`).
+                // shows (`FloatSites`), and at every System V return.
                 if kind == ReturnKind::X86
-                    && self
-                        .instructions(block)
-                        .last()
-                        .is_some_and(|last| self.float_sites.returns.contains(&last.address))
+                    && (self.float_sites.sysv
+                        || self
+                            .instructions(block)
+                            .last()
+                            .is_some_and(|last| self.float_sites.returns.contains(&last.address)))
                     && let Some(var) = lookup("xmm0")
                 {
                     result.push((RetLoc::Vector(var), var));
