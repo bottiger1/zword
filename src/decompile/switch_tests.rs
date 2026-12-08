@@ -1,12 +1,12 @@
 //! Switch statements from jump tables: recognition, layout, text and the
 //! tree evaluator. Expected values are computed by hand from the fixture.
 
-use crate::decompile::emit::tests::{check_citations, run, side, text};
+use crate::decompile::emit::tests::{check_citations, run, run_profile, side, text};
 use crate::decompile::emit_text::case_labels;
 use crate::decompile::eval::{self, Exit, Machine, V};
 use crate::decompile::pipeline::{GraphSideInfo, Output};
 use crate::decompile::ssa_build::tests::{
-    add, based, block, branch, compare, constant, function, read, slice, store, write,
+    add, based, block, branch, compare, constant, function, load, read, slice, store, write,
 };
 use crate::ir::{
     BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FunctionIr, IrBlock,
@@ -724,4 +724,79 @@ fn case_labels_merge_runs_of_three_or_more_values() {
     );
     assert_eq!(case_labels(&[3]), "case 3:");
     assert_eq!(case_labels(&[16, 17, 18, 19]), "case 0x10 ... 0x13:");
+}
+
+/// ```text
+/// 0x00: rax = 0; if ([rdi + 0xe8] > 3) goto 0x100   the guard reads the field
+/// 0x03: rcx = [rdi + 0xe8]; jmp [0x5000 + rcx * 8]   and the dispatch again
+/// 0x10: rax = 1; return
+/// 0x20: [0x6000] = 2; goto 0x30
+/// 0x30: rax = rcx + 7; return
+/// 0x100: rax = 0; return
+/// ```
+fn reloaded_dispatch(store_between: bool) -> FunctionIr {
+    let mut ir = table_dispatch();
+    ir.blocks[0] = block(
+        0,
+        &[0x100, 3],
+        vec![
+            write("rax", constant(0)),
+            compare(load(based("rdi", 0xe8)), constant(3)),
+            branch(0x100, Some("a")),
+        ],
+    );
+    let mut dispatch_block = Vec::new();
+    if store_between {
+        dispatch_block.push(store(based("rsi", 0), constant(9)));
+    }
+    dispatch_block.push(write("rcx", load(based("rdi", 0xe8))));
+    dispatch_block.push(dispatch("rcx"));
+    ir.blocks[1] = block(3, &[0x10, 0x20, 0x30], dispatch_block);
+    ir
+}
+
+#[test]
+fn a_selector_loaded_again_from_the_guarded_field_is_a_switch() {
+    let ir = reloaded_dispatch(false);
+    let layer =
+        crate::decompile::profile::with_reloaded_selector(crate::decompile::profile::native());
+    assert!(layer.has_reloaded_selector());
+    // The indirect jump follows the reload, at 4.
+    let output = run_profile(
+        &ir,
+        Some(pe_side(4, evidence(&[0x10, 0x20, 0x10, 0x30]))),
+        layer,
+    );
+    let source = text(&output);
+    check_citations("reloaded_dispatch", &output);
+    assert!(source.contains("switch ("), "{source}");
+    assert!(source.contains("case 0: case 2:"), "{source}");
+    assert!(!source.contains("__jump_indirect"), "{source}");
+    traces(&ir, &output);
+
+    // Without the layer the dispatch keeps its indirect jump.
+    let before = run(&ir, Some(pe_side(4, evidence(&[0x10, 0x20, 0x10, 0x30]))));
+    assert!(
+        text(&before).contains("__jump_indirect"),
+        "{}",
+        text(&before)
+    );
+}
+
+#[test]
+fn a_store_between_guard_and_reload_keeps_the_indirect_jump() {
+    // The store may write the field: the reload need not be the value the
+    // guard compared.
+    let ir = reloaded_dispatch(true);
+    let layer =
+        crate::decompile::profile::with_reloaded_selector(crate::decompile::profile::native());
+    // The indirect jump follows the store and the reload, at 5.
+    let output = run_profile(
+        &ir,
+        Some(pe_side(5, evidence(&[0x10, 0x20, 0x10, 0x30]))),
+        layer,
+    );
+    let source = text(&output);
+    assert!(!source.contains("switch ("), "{source}");
+    assert!(source.contains("__jump_indirect"), "{source}");
 }

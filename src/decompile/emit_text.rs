@@ -5646,7 +5646,7 @@ fn emit_with(
     record: bool,
     types: Option<&super::library_types::Typing>,
 ) -> Result<(Emitted, Option<Recorded>), EmitError> {
-    let switches = switch::recover(function, jump_tables);
+    let switches = switch::recover(function, jump_tables, profile.has_reloaded_selector());
     let tree = emit::build_declared(
         function,
         calls,
