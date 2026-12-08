@@ -381,6 +381,68 @@ pub enum FloatPred {
     Uge,
     /// Either operand is a NaN.
     Uno,
+    /// Unordered or equal: neither less than nor greater than.
+    Ueq,
+    /// Less than or greater than: ordered and not equal.
+    One,
+}
+
+impl FloatPred {
+    /// The relations the predicate holds for, as a mask of
+    /// [`FloatPred::LESS`], [`FloatPred::EQUAL`], [`FloatPred::GREATER`]
+    /// and [`FloatPred::UNORDERED`].
+    pub const LESS: u8 = 1;
+    pub const EQUAL: u8 = 2;
+    pub const GREATER: u8 = 4;
+    pub const UNORDERED: u8 = 8;
+
+    pub fn relations(self) -> u8 {
+        let (l, e, g, u) = (Self::LESS, Self::EQUAL, Self::GREATER, Self::UNORDERED);
+        match self {
+            Self::Oeq => e,
+            Self::Olt => l,
+            Self::Ole => l | e,
+            Self::Ogt => g,
+            Self::Oge => g | e,
+            Self::Ord => l | e | g,
+            Self::Une => l | g | u,
+            Self::Ult => l | u,
+            Self::Ule => l | e | u,
+            Self::Ugt => g | u,
+            Self::Uge => g | e | u,
+            Self::Uno => u,
+            Self::Ueq => e | u,
+            Self::One => l | g,
+        }
+    }
+
+    /// The predicate that holds for exactly `relations`; `None` for no
+    /// relation or all four, which are constants.
+    pub fn from_relations(relations: u8) -> Option<Self> {
+        [
+            Self::Oeq,
+            Self::Olt,
+            Self::Ole,
+            Self::Ogt,
+            Self::Oge,
+            Self::Ord,
+            Self::Une,
+            Self::Ult,
+            Self::Ule,
+            Self::Ugt,
+            Self::Uge,
+            Self::Uno,
+            Self::Ueq,
+            Self::One,
+        ]
+        .into_iter()
+        .find(|pred| pred.relations() == relations & 0xf)
+    }
+
+    /// The predicate that holds exactly where this one does not.
+    pub fn inverse(self) -> Self {
+        Self::from_relations(!self.relations() & 0xf).expect("a predicate has an inverse")
+    }
 }
 
 /// Pure IR value operators retained as intrinsics.
@@ -412,6 +474,21 @@ pub enum ValueOp {
     Aarch64Intrinsic { op: Aarch64IntrinsicOp },
     /// `Value::ReadMemoryLanes`: arguments are the memory state and address.
     LoadLanes { lane_bits: u16 },
+    /// An x86 SSE scalar floating-point operation (`Effect::X86Float`) on
+    /// lanes of `bits`, as the instruction computes it under the default
+    /// MXCSR (round to nearest, exceptions masked, no DAZ or FTZ), with
+    /// the operands as values. Arguments: the left and right lanes of
+    /// ADD to MAX and of the comparisons, the source lane of SQRT, CVTSS2SD,
+    /// CVTSD2SS and the conversions to an integer, the signed integer of
+    /// CVTSI2SS/SD. The result is the lane of `bits`, the integer of
+    /// `integer_bits` of a conversion to an integer, or the x86 flag tuple
+    /// of a comparison (a value of class `Flags`). Packed operations are
+    /// not represented.
+    X86Float {
+        op: crate::ir::X86FloatOp,
+        bits: u16,
+        integer_bits: Option<u16>,
+    },
 }
 
 /// An exact operation without a first-class `Op`.

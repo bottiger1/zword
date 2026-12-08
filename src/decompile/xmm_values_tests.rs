@@ -229,9 +229,7 @@ fn a_floating_point_return_is_shown_with_the_lane_its_writer_gives() {
         &block(&[&[0xf2, 0x0f, 0x2a, 0xc1], RET]),
         (Return, ENTRY),
         "/*double*/ uint64_t sub_140001000(uint64_t rcx)",
-        &[
-            "return /*double*/ (uint64_t)__x86_float_bits64_integer_bits32_from_signed(mxcsr=mxcsr, xmm0=xmm0, src=(uint32_t)rcx).xmm0;",
-        ],
+        &["return /*double*/ __double_bits((double)(int32_t)(uint32_t)rcx);"],
     );
     // movss xmm0, [rcx]; ret: the load is the lane.
     rendered(
@@ -246,9 +244,7 @@ fn a_floating_point_return_is_shown_with_the_lane_its_writer_gives() {
         &block(&[&[0xf3, 0x0f, 0x10, 0x01], &[0xf3, 0x0f, 0x58, 0xc1], RET]),
         (Return, ENTRY + 4),
         "/*float*/ uint32_t sub_140001000(uint64_t rcx, uint128_t xmm1)",
-        &[
-            "return /*float*/ (uint32_t)__x86_float_bits32_add(mxcsr=mxcsr, xmm0=(uint128_t)*(uint32_t*)rcx, src=(uint32_t)xmm1).xmm0;",
-        ],
+        &["return /*float*/ __float_bits(*(float*)rcx + _mm_cvtss_f32(xmm1));"],
     );
     // mov rax, [rcx]; movss xmm0, [rax+8]; ret: the load reads RAX, so
     // what RAX holds at the return is a leftover and XMM0 is the result.
@@ -334,8 +330,7 @@ fn a_float_widened_to_a_double_is_the_argument_of_the_call() {
         (Argument, ENTRY),
         "uint64_t sub_140001000(uint128_t xmm0)",
         &[
-            "uint128_t v1 = __x86_float_bits64_widen(mxcsr=mxcsr, xmm0=xmm0, src=(uint32_t)xmm0).xmm0;",
-            "return sub_140002009(/*double*/ (uint64_t)v1) /* arguments inferred */;",
+            "return sub_140002009(/*double*/ __double_bits((double)_mm_cvtss_f32(xmm0))) /* arguments inferred */;",
         ],
     );
     // cvtss2sd xmm1, xmm0; call; ret: the double is the second argument.
@@ -346,8 +341,7 @@ fn a_float_widened_to_a_double_is_the_argument_of_the_call() {
         (Argument, ENTRY),
         "uint64_t sub_140001000(uint64_t rcx, uint128_t xmm1)",
         &[
-            "uint128_t v1 = __x86_float_bits64_widen(mxcsr=mxcsr, xmm1=xmm1, src=(uint32_t)xmm0).xmm1;",
-            "return sub_140002009(rcx, /*double*/ (uint64_t)v1) /* arguments inferred */;",
+            "return sub_140002009(rcx, /*double*/ __double_bits((double)_mm_cvtss_f32(xmm0))) /* arguments inferred */;",
         ],
     );
 }
@@ -512,8 +506,7 @@ fn a_register_an_instruction_read_is_an_argument_or_a_temporary() {
     assert_eq!(
         after.body(),
         [
-            "uint128_t v1 = __x86_float_bits32_add(mxcsr=mxcsr, xmm0=(uint128_t)*(uint32_t*)rdx, src=(uint32_t)*(uint32_t*)rcx).xmm0;",
-            "return sub_140002011(/*float*/ (uint32_t)v1) /* arguments inferred */;",
+            "return sub_140002011(/*float*/ __float_bits(*(float*)rdx + *(float*)rcx)) /* arguments inferred */;",
         ]
     );
     // movss xmm3, [rcx]; movaps xmm0, xmm3; call; ret: the same with a
@@ -556,8 +549,7 @@ fn a_register_an_instruction_read_is_an_argument_or_a_temporary() {
     assert_eq!(
         after.body(),
         [
-            "uint128_t v1 = __x86_float_bits32_multiply(mxcsr=mxcsr, xmm1=(uint128_t)*(uint32_t*)rcx, src=*(uint32_t*)(rdx)).xmm1;",
-            "return sub_140002010(rcx, /*float*/ (uint32_t)v1) /* arguments inferred */;",
+            "return sub_140002010(rcx, /*float*/ __float_bits(*(float*)rcx * *(float*)rdx)) /* arguments inferred */;",
         ]
     );
     // call; movss xmm0, [rbx]; movaps xmm1, xmm0; mulss xmm1, [rdi]; call;
@@ -582,8 +574,7 @@ fn a_register_an_instruction_read_is_an_argument_or_a_temporary() {
         after.body(),
         [
             "sub_140002005(?);",
-            "uint128_t v1 = __x86_float_bits32_multiply(mxcsr=mxcsr, xmm1=(uint128_t)*(uint32_t*)rbx, src=*(uint32_t*)(rdi)).xmm1;",
-            "return sub_140002015(/*?*/ /*float*/ *(uint32_t*)rbx, /*float*/ (uint32_t)v1) /* arguments inferred */;",
+            "return sub_140002015(/*?*/ /*float*/ *(uint32_t*)rbx, /*float*/ __float_bits(*(float*)rbx * *(float*)rdi)) /* arguments inferred */;",
         ]
     );
 }
@@ -769,6 +760,117 @@ fn the_translation_check_accepts_the_values_the_tree_shows() {
     }
 }
 
+/// SSE scalar arithmetic and the conditions on a compare's flags print as
+/// C, and what the tree computes is what the IR does, NaN operands among
+/// the seeds included.
+#[test]
+fn scalar_float_operations_and_compares_keep_the_ir_values() {
+    use super::eval;
+    const MOV_EAX_1: &[u8] = &[0xb8, 1, 0, 0, 0];
+    const MOV_EAX_2: &[u8] = &[0xb8, 2, 0, 0, 0];
+    const UCOMISS: &[u8] = &[0x0f, 0x2e, 0xc1];
+    const COMISD: &[u8] = &[0x66, 0x0f, 0x2f, 0xc1];
+    let mut cases: Vec<(String, FunctionGraph)> = Vec::new();
+    // ucomiss xmm0, xmm1 (comisd xmm0, xmm1); j<cc> over mov eax, 1; ret
+    for (compare, name) in [(UCOMISS, "ucomiss"), (COMISD, "comisd")] {
+        for (opcode, code) in [
+            (0x77, "a"),
+            (0x73, "ae"),
+            (0x72, "b"),
+            (0x76, "be"),
+            (0x74, "e"),
+            (0x75, "ne"),
+            (0x7a, "p"),
+            (0x7b, "np"),
+        ] {
+            let jump: &[u8] = &[opcode, 0x06];
+            cases.push((
+                format!("{name} j{code}"),
+                graph(&[
+                    (&[compare, jump], &[1, 2]),
+                    (&[MOV_EAX_1, RET], &[]),
+                    (&[MOV_EAX_2, RET], &[]),
+                ]),
+            ));
+        }
+        // C's `a == b`: jne and jp to the same place; `a != b`: jne, then
+        // jnp past the not-equal block.
+        cases.push((
+            format!("{name} jne jp"),
+            graph(&[
+                (&[compare, &[0x75, 0x08]], &[1, 3]),
+                (&[&[0x7a, 0x06]], &[2, 3]),
+                (&[MOV_EAX_1, RET], &[]),
+                (&[MOV_EAX_2, RET], &[]),
+            ]),
+        ));
+        cases.push((
+            format!("{name} jne jnp"),
+            graph(&[
+                (&[compare, &[0x75, 0x02]], &[1, 2]),
+                (&[&[0x7b, 0x06]], &[2, 3]),
+                (&[MOV_EAX_1, RET], &[]),
+                (&[MOV_EAX_2, RET], &[]),
+            ]),
+        ));
+    }
+    // ucomisd xmm1, xmm0; seta al / setbe al / setp al; ret
+    for set in [0x97, 0x96, 0x9a] {
+        let setcc: &[u8] = &[0x0f, set, 0xc0];
+        cases.push((
+            format!("setcc {set:x}"),
+            block(&[&[0x31, 0xc0], &[0x66, 0x0f, 0x2e, 0xc8], setcc, RET]),
+        ));
+    }
+    // movss xmm0, [rcx]; addss xmm0, [rdx]; mulss xmm0, xmm1;
+    // minss xmm0, xmm2; maxss xmm0, xmm3; cvttss2si eax, xmm0; ret
+    cases.push((
+        "single".to_owned(),
+        block(&[
+            &[0xf3, 0x0f, 0x10, 0x01],
+            &[0xf3, 0x0f, 0x58, 0x02],
+            &[0xf3, 0x0f, 0x59, 0xc1],
+            &[0xf3, 0x0f, 0x5d, 0xc2],
+            &[0xf3, 0x0f, 0x5f, 0xc3],
+            &[0xf3, 0x0f, 0x2c, 0xc0],
+            RET,
+        ]),
+    ));
+    // subsd xmm0, xmm1; divsd xmm0, xmm2; sqrtsd xmm0, xmm0;
+    // cvtsd2ss xmm0, xmm0; cvtss2sd xmm1, xmm0; cvtsi2sd xmm2, ecx;
+    // addsd xmm1, xmm2; movsd [rdx], xmm1; ret
+    cases.push((
+        "double".to_owned(),
+        block(&[
+            &[0xf2, 0x0f, 0x5c, 0xc1],
+            &[0xf2, 0x0f, 0x5e, 0xc2],
+            &[0xf2, 0x0f, 0x51, 0xc0],
+            &[0xf2, 0x0f, 0x5a, 0xc0],
+            &[0xf3, 0x0f, 0x5a, 0xc8],
+            &[0xf2, 0x0f, 0x2a, 0xd1],
+            &[0xf2, 0x0f, 0x58, 0xca],
+            &[0xf2, 0x0f, 0x11, 0x0a],
+            RET,
+        ]),
+    ));
+    for (name, graph) in &cases {
+        let run = run(graph);
+        let text = run.text();
+        assert!(!text.contains("__x86_float_"), "{name}\n{text}");
+        assert!(!text.contains("__x86_cond_"), "{name}\n{text}");
+        assert!(text.contains("default MXCSR"), "{name}\n{text}");
+        let function = run.function();
+        let emitted = run.output.emitted.as_ref().unwrap();
+        for seed in 1..400 {
+            let expected = eval::run_ir(&run.output.ir, seed, 64).unwrap();
+            let actual = eval::run_tree(function, &emitted.tree, &emitted.calls, seed, 10_000)
+                .unwrap_or_else(|error| panic!("{name} {seed}: {error:?}\n{text}"));
+            eval::check_refines_tree(&expected, &actual)
+                .unwrap_or_else(|error| panic!("{name} {seed}: {error}\n{text}"));
+        }
+    }
+}
+
 /// The value the text shows against the processor.
 #[cfg(target_arch = "x86_64")]
 mod native {
@@ -841,6 +943,58 @@ mod native {
         }};
     }
 
+    /// The low lane of an SSE scalar operation of `left` and `source`, as
+    /// the Intel SDM defines it under the default MXCSR.
+    fn lane_operation(
+        op: X86FloatOp,
+        bits: u16,
+        integer_bits: Option<u16>,
+        left: u128,
+        source: u128,
+    ) -> u128 {
+        let single = |value: u128| f32::from_bits(value as u32);
+        let double = |value: u128| f64::from_bits(value as u64);
+        // MINSS and MAXSS return the source when either operand is a
+        // NaN or both are zeroes.
+        match (bits, op) {
+            (32, X86FloatOp::Add) => u128::from((single(left) + single(source)).to_bits()),
+            (32, X86FloatOp::Subtract) => u128::from((single(left) - single(source)).to_bits()),
+            (32, X86FloatOp::Multiply) => u128::from((single(left) * single(source)).to_bits()),
+            (32, X86FloatOp::Divide) => u128::from((single(left) / single(source)).to_bits()),
+            (32, X86FloatOp::SquareRoot) => u128::from(single(source).sqrt().to_bits()),
+            (32, X86FloatOp::Minimum) => {
+                let (a, b) = (single(left), single(source));
+                u128::from(if a < b { a } else { b }.to_bits())
+            }
+            (32, X86FloatOp::Maximum) => {
+                let (a, b) = (single(left), single(source));
+                u128::from(if a > b { a } else { b }.to_bits())
+            }
+            (64, X86FloatOp::Add) => u128::from((double(left) + double(source)).to_bits()),
+            (64, X86FloatOp::Subtract) => u128::from((double(left) - double(source)).to_bits()),
+            (64, X86FloatOp::Multiply) => u128::from((double(left) * double(source)).to_bits()),
+            (64, X86FloatOp::Divide) => u128::from((double(left) / double(source)).to_bits()),
+            (64, X86FloatOp::SquareRoot) => u128::from(double(source).sqrt().to_bits()),
+            (32, X86FloatOp::FromSigned) => u128::from(
+                match integer_bits {
+                    Some(32) => source as u32 as i32 as f32,
+                    _ => source as u64 as i64 as f32,
+                }
+                .to_bits(),
+            ),
+            (64, X86FloatOp::FromSigned) => u128::from(
+                match integer_bits {
+                    Some(32) => f64::from(source as u32 as i32),
+                    _ => source as u64 as i64 as f64,
+                }
+                .to_bits(),
+            ),
+            (64, X86FloatOp::Widen) => u128::from(f64::from(single(source)).to_bits()),
+            (32, X86FloatOp::Narrow) => u128::from((double(source) as f32).to_bits()),
+            other => panic!("the case needs no {other:?}"),
+        }
+    }
+
     /// Evaluates values of a function from an entry state.
     struct Machine<'a> {
         function: &'a Function,
@@ -888,6 +1042,26 @@ mod native {
                 Op::Bin(op, a, b) => binary(*op, self.value(*a), self.value(*b), bits),
                 Op::Load { addr, .. } => self.load(self.value(*addr), bits),
                 Op::Result { of, index } => self.float(*of, *index),
+                // The lane an SSE scalar operation gives, read as a value.
+                Op::Intrinsic { name, args } => {
+                    let IntrinsicDef::Value {
+                        op:
+                            super::super::hir::ValueOp::X86Float {
+                                op,
+                                bits,
+                                integer_bits,
+                            },
+                    } = &self.function.intrinsics[*name as usize]
+                    else {
+                        panic!("the case needs no intrinsic {name}")
+                    };
+                    let (left, source) = match args.as_ref() {
+                        &[left, source] => (self.value(left), self.value(source)),
+                        &[source] => (0, self.value(source)),
+                        other => panic!("operands {other:?}"),
+                    };
+                    lane_operation(*op, *bits, *integer_bits, left, source)
+                }
                 other => panic!("the case needs no {other:?}"),
             }
         }
@@ -948,47 +1122,7 @@ mod native {
                 other => panic!("the case needs no {other:?}"),
             };
             let left = read[register.root.as_str()];
-            let single = |value: u128| f32::from_bits(value as u32);
-            let double = |value: u128| f64::from_bits(value as u64);
-            // MINSS and MAXSS return the source when either operand is a
-            // NaN or both are zeroes.
-            let low = match (*bits, *op) {
-                (32, X86FloatOp::Add) => u128::from((single(left) + single(source)).to_bits()),
-                (32, X86FloatOp::Subtract) => u128::from((single(left) - single(source)).to_bits()),
-                (32, X86FloatOp::Multiply) => u128::from((single(left) * single(source)).to_bits()),
-                (32, X86FloatOp::Divide) => u128::from((single(left) / single(source)).to_bits()),
-                (32, X86FloatOp::SquareRoot) => u128::from(single(source).sqrt().to_bits()),
-                (32, X86FloatOp::Minimum) => {
-                    let (a, b) = (single(left), single(source));
-                    u128::from(if a < b { a } else { b }.to_bits())
-                }
-                (32, X86FloatOp::Maximum) => {
-                    let (a, b) = (single(left), single(source));
-                    u128::from(if a > b { a } else { b }.to_bits())
-                }
-                (64, X86FloatOp::Add) => u128::from((double(left) + double(source)).to_bits()),
-                (64, X86FloatOp::Subtract) => u128::from((double(left) - double(source)).to_bits()),
-                (64, X86FloatOp::Multiply) => u128::from((double(left) * double(source)).to_bits()),
-                (64, X86FloatOp::Divide) => u128::from((double(left) / double(source)).to_bits()),
-                (64, X86FloatOp::SquareRoot) => u128::from(double(source).sqrt().to_bits()),
-                (32, X86FloatOp::FromSigned) => u128::from(
-                    match integer_bits {
-                        Some(32) => source as u32 as i32 as f32,
-                        _ => source as u64 as i64 as f32,
-                    }
-                    .to_bits(),
-                ),
-                (64, X86FloatOp::FromSigned) => u128::from(
-                    match integer_bits {
-                        Some(32) => f64::from(source as u32 as i32),
-                        _ => source as u64 as i64 as f64,
-                    }
-                    .to_bits(),
-                ),
-                (64, X86FloatOp::Widen) => u128::from(f64::from(single(source)).to_bits()),
-                (32, X86FloatOp::Narrow) => u128::from((double(source) as f32).to_bits()),
-                other => panic!("the case needs no {other:?}"),
-            };
+            let low = lane_operation(*op, *bits, *integer_bits, left, source);
             (left & !mask(*bits)) | low
         }
 

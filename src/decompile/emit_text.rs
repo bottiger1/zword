@@ -24,6 +24,9 @@ mod inferred;
 #[path = "emit_text_casts.rs"]
 mod casts;
 
+#[path = "emit_text_float.rs"]
+mod float;
+
 use serde::Serialize;
 
 use crate::ir::{
@@ -447,6 +450,15 @@ struct Printer<'a> {
     pointer_ok: Option<ValueId>,
     /// The propagated-types layer (`PassSet::PROPAGATED_TYPES`).
     propagated_types: bool,
+    /// The readable-text layer prints x86 SSE scalar operations as C
+    /// (`float`).
+    floats: bool,
+    /// The lane type of each variable (`float::float_vars`).
+    float_vars: Vec<Option<u16>>,
+    /// The next operand is read as a lane: a lane prints as itself.
+    float_ok: bool,
+    /// The next dereference reads or writes a lane of this width.
+    deref_float: Option<u16>,
 }
 
 /// What a value is given to, for the readable-text layer's implicit
@@ -696,8 +708,10 @@ impl Printer<'_> {
         self.named(var);
         if !std::mem::replace(&mut self.declared[var as usize], true) {
             self.declared_in[var as usize] = self.open_blocks.last().copied().unwrap_or(0);
-            let typed = self.types.and_then(|types| types.var_type(var));
+            let float = self.float_var_type(var);
+            let typed = float.or_else(|| self.types.and_then(|types| types.var_type(var)));
             let inferred = self.decls.var(var).map(|decl| self.decls.spelling(decl));
+            let inferred = if float.is_some() { None } else { inferred };
             let name = typed
                 .map(str::to_owned)
                 .or(inferred.clone())
@@ -864,6 +878,13 @@ impl Printer<'_> {
 
     /// A value as an operand: its variable, its name, or its expression.
     fn operand(&mut self, line: &mut Line, id: ValueId, min: u8) {
+        // A lane read where an integer is: its bits.
+        if !std::mem::take(&mut self.float_ok)
+            && let Some(bits) = self.float_bits(id)
+        {
+            self.float_as_bits(line, id, bits, false);
+            return;
+        }
         // The inferred-types layer: a typed pointer read as an integer is
         // converted to one (`(uint64_t)p`), as C requires; where a pointer
         // is read as a pointer the reader says so first (`pointer_ok`).
@@ -972,6 +993,18 @@ impl Printer<'_> {
     /// The lane of a floating-point value: `id` itself when it is the
     /// lane or the lane is not known, its low bits otherwise.
     fn float_operand(&mut self, line: &mut Line, id: ValueId, lane: FloatLane, min: u8) {
+        // A lane inserted into the register's other bits is the lane.
+        if lane != FloatLane::Register
+            && self.tree.var(id).is_none()
+            && let Op::Insert { lo: 0, into, v } = self.function.value(id).op
+            && self.bits(v) == lane.bits()
+            && self.float_bits(v).is_some()
+        {
+            self.cite(line, id);
+            self.cite(line, into);
+            self.operand(line, v, min);
+            return;
+        }
         if lane != FloatLane::Register && self.bits(id) > lane.bits() {
             self.cast(line, id, &type_name(lane.bits()));
             self.operand(line, id, UNARY);
@@ -1115,6 +1148,16 @@ impl Printer<'_> {
     /// unsigned type by the same zero extension; and a string or data name
     /// given to a pointer loses its integer cast.
     fn give(&mut self, line: &mut Line, id: ValueId, dest: Dest, min: u8, operation: bool) {
+        // A lane given where an integer is: its bits.
+        let lane = if operation {
+            float::lane_bits(self.function, id).filter(|_| self.floats)
+        } else {
+            self.float_bits(id)
+        };
+        if let Some(bits) = lane {
+            self.float_as_bits(line, id, bits, operation);
+            return;
+        }
         // The inferred-types layer: a destination of M bits reads the low
         // M bits of what it is given.
         if let Dest::Unsigned(bits) = dest
@@ -1890,6 +1933,7 @@ impl Printer<'_> {
                 };
                 self.call_like(line, id, &name, &[*flags]);
             }
+            Op::FloatCmp { pred, .. } if self.float_relation(line, id, *pred, min) => {}
             Op::FloatCmp { pred, .. } => {
                 let mut args = Vec::new();
                 emit::printed_operands(function, self.calls, id, &mut args);
@@ -1938,6 +1982,7 @@ impl Printer<'_> {
                     self.call_like(line, id, &name, &[*addr]);
                 }
             }
+            Op::Intrinsic { .. } if self.float_operation(line, id, min) => {}
             Op::Intrinsic { name, .. } => {
                 // Big-endian code: a swapped little-endian load printed in
                 // place is a load in the target's byte order.
@@ -2063,6 +2108,16 @@ impl Printer<'_> {
     /// `*(type*)address` as a token of the load or store `id`.
     fn dereference(&mut self, line: &mut Line, id: ValueId, bits: u16, address: ValueId) {
         let value = self.function.value(id);
+        // A lane read or written through a named object is that object's
+        // bits read as the lane type (`*(float*)&local_18`); a lane
+        // through any other address is a `float *` dereference.
+        let float = self.deref_float.take().map(float::float_type);
+        let float_prefix = |printer: &mut Self, line: &mut Line| {
+            if let Some(float) = float {
+                let text = format!("*({float}*)&");
+                printer.token(line, &text, TokenKind::Operator, value.origin, value.basis);
+            }
+        };
         // The struct-types layer: a field of a frame object laid out as a
         // structure.
         if self.inferred()
@@ -2078,6 +2133,7 @@ impl Printer<'_> {
         {
             let name = named.name();
             let field = format!("field_{offset:x}");
+            float_prefix(self, line);
             // A load the layer types as a pointer's value is that pointer.
             if let Some(&width) = self.decls.pointer_loads.get(&id) {
                 self.cast(line, id, &format!("uint{width}_t *"));
@@ -2096,7 +2152,9 @@ impl Printer<'_> {
         {
             let name = param.name.clone();
             // A load the layer types as a pointer's value is that pointer.
-            if let Some(&width) = self.decls.pointer_loads.get(&id) {
+            if float.is_some() {
+                float_prefix(self, line);
+            } else if let Some(&width) = self.decls.pointer_loads.get(&id) {
                 self.cast(line, id, &format!("uint{width}_t *"));
             } else if bits < param.bits {
                 self.cast(line, id, &type_name(bits));
@@ -2105,7 +2163,8 @@ impl Printer<'_> {
             self.token(line, &name, TokenKind::Param, value.origin, value.basis);
             return;
         }
-        if let Some((base, field)) = self.types.and_then(|types| types.field(address, bits))
+        if float.is_none()
+            && let Some((base, field)) = self.types.and_then(|types| types.field(address, bits))
             && !(self.array_types
                 && self.tree.var(base).is_none()
                 && matches!(self.function.value(base).op, Op::Bin(..)))
@@ -2131,6 +2190,7 @@ impl Printer<'_> {
         }
         // A field of a structure the struct-types layer recovered.
         if self.inferred()
+            && float.is_none()
             && let Some((base, index, field)) = self.decls.struct_field(address, bits)
             && self.struct_pointer(base) == Some(index as u16)
         {
@@ -2156,6 +2216,7 @@ impl Printer<'_> {
         }
         // An element of an array at a fixed address (array-types layer).
         if self.inferred()
+            && float.is_none()
             && let Some(&(array, element)) = self.decls.array_at.get(&address)
         {
             let computed = self.function.value(address);
@@ -2189,24 +2250,28 @@ impl Printer<'_> {
                 super::inferred_types::Place::Frame(_) => TokenKind::Local,
                 super::inferred_types::Place::Global(_) => TokenKind::Global,
             };
+            float_prefix(self, line);
             self.cite(line, address);
             self.token(line, &name, kind, value.origin, value.basis);
             self.named_used[index] = true;
             return;
         }
         if self.inferred()
+            && float.is_none()
             && !self.decls.pointer_loads.contains_key(&id)
             && self.typed_dereference(line, id, bits, address)
         {
             return;
         }
         if self.exact_casts
+            && float.is_none()
             && !self.decls.pointer_loads.contains_key(&id)
             && self.library_dereference(line, id, bits, address)
         {
             return;
         }
         let text = match self.decls.pointer_loads.get(&id) {
+            _ if float.is_some() => format!("*({}*)", float.unwrap_or_default()),
             // The value of a pointer the inferred-types layer types.
             Some(&width) if self.inferred() => format!("*(uint{width}_t **)"),
             _ => format!("*({}*)", type_name(bits)),
@@ -2301,6 +2366,14 @@ impl Printer<'_> {
             && let Op::Cmp { pred, a, b } = value.op
         {
             self.compare(line, cond.value, inverted(pred), a, b, min);
+            return;
+        }
+        // The negation of a floating-point relation is the relation of the
+        // other outcomes.
+        if self.is_inline(cond.value)
+            && let Op::FloatCmp { pred, .. } = value.op
+            && self.float_relation(line, cond.value, pred.inverse(), min)
+        {
             return;
         }
         self.token(line, "!", TokenKind::Operator, value.origin, value.basis);
@@ -3115,6 +3188,12 @@ impl Printer<'_> {
                             self.call_like(&mut line, id, &name, &[*addr, *v]);
                         }
                     }
+                } else if self.float_bits(*v) == Some(bits) {
+                    // A lane stored as its type.
+                    self.deref_float = Some(bits);
+                    self.dereference(&mut line, id, bits, *addr);
+                    line.text.push_str(" = ");
+                    self.lane_operand(&mut line, *v, bits, TERNARY);
                 } else if is_standard(bits) || bits == 128 {
                     self.dereference(&mut line, id, bits, *addr);
                     line.text.push_str(" = ");
@@ -3479,8 +3558,13 @@ impl Printer<'_> {
                 let mut line = Line::new(indent);
                 self.var_write(&mut line, *var, source.origin, source.basis);
                 line.text.push_str(" = ");
-                let dest = self.var_dest(*var);
-                self.give(&mut line, *value, dest, TERNARY, true);
+                match self.float_vars.get(*var as usize).copied().flatten() {
+                    Some(bits) if self.floats => self.lane_value(&mut line, *value, bits),
+                    _ => {
+                        let dest = self.var_dest(*var);
+                        self.give(&mut line, *value, dest, TERNARY, true);
+                    }
+                }
                 line.text.push(';');
                 self.push(line);
             }
@@ -3489,8 +3573,15 @@ impl Printer<'_> {
                 let mut line = Line::new(indent);
                 self.var_write(&mut line, *var, value.origin, value.basis);
                 line.text.push_str(" = ");
-                let dest = self.var_dest(*var);
-                self.give(&mut line, *source, dest, TERNARY, false);
+                match self.float_vars.get(*var as usize).copied().flatten() {
+                    Some(bits) if self.floats => {
+                        self.lane_operand(&mut line, *source, bits, TERNARY)
+                    }
+                    _ => {
+                        let dest = self.var_dest(*var);
+                        self.give(&mut line, *source, dest, TERNARY, false);
+                    }
+                }
                 line.text.push(';');
                 self.push(line);
             }
@@ -4702,13 +4793,17 @@ impl Printer<'_> {
             if let Node::Stmt(Stmt::Effect { value, .. }) = node
                 && let Op::Store { addr, v, .. } = self.function.value(*value).op
             {
+                self.deref_float = self.float_bits(v).filter(|&bits| bits == self.bits(v));
                 self.dereference(&mut line, *value, self.bits(v), addr);
                 line.text.push_str(" = ");
                 last = Some(v);
             }
         }
         if let Some(v) = last {
-            self.operand(&mut line, v, TERNARY);
+            match self.float_bits(v).filter(|&bits| bits == self.bits(v)) {
+                Some(bits) => self.lane_operand(&mut line, v, bits, TERNARY),
+                None => self.operand(&mut line, v, TERNARY),
+            }
         }
         line.text.push(';');
         let mark = self.lines.len();
@@ -4893,6 +4988,14 @@ impl Printer<'_> {
                 .any(|named| matches!(named.place, super::inferred_types::Place::Frame(_)))
         {
             parts.push("a variable added to a frame address is never negative".to_owned());
+        }
+        // Floating-point operators print the operation of the default
+        // MXCSR state; NaN payloads are not part of what they say.
+        if self.floats && float::prints_float_operations(self.function, self.tree) {
+            parts.push(
+                "default MXCSR (round to nearest, exceptions masked); NaN payloads unspecified"
+                    .to_owned(),
+            );
         }
         if self.inferred() && self.decls.layout_sized {
             parts.push(
@@ -5254,7 +5357,13 @@ impl Printer<'_> {
         let decls = self.decls;
         // A pointer the inferred-types layer declares is declared on a line
         // of its own, as a library type is.
+        let floats: Vec<Option<&'static str>> = (0..self.tree.vars.len())
+            .map(|var| self.float_var_type(var as VarIx))
+            .collect();
         let typed = |var: usize| -> Option<String> {
+            if let Some(float) = floats[var] {
+                return Some(float.to_owned());
+            }
             types
                 .and_then(|types| types.var_type(var as VarIx))
                 .map(str::to_owned)
@@ -5987,6 +6096,14 @@ fn emit_with(
             arrays_used: vec![false; decls.global_arrays.len()],
             array_types: profile.has_array_types(),
             cast_types: profile.has_exact_casts() && profile.has_cast_types(),
+            floats: profile.has_readable_text(),
+            float_vars: if profile.has_readable_text() {
+                float::float_vars(function, &tree)
+            } else {
+                Vec::new()
+            },
+            float_ok: false,
+            deref_float: None,
         };
         printer.number_all(&tree.nodes);
         printer.header();

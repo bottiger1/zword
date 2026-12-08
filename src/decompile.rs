@@ -49,6 +49,7 @@ pub mod emit_text;
 #[cfg(test)]
 mod emit_text_inferred_tests;
 pub mod eval;
+pub mod float_branches;
 pub mod go_recovery;
 pub mod hir;
 pub mod home_space;

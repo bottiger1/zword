@@ -389,7 +389,7 @@ pub fn printed_operands(
         | Op::SlotAddr(_) => {}
         Op::Load { addr, .. } => out.push(*addr),
         Op::Store { addr, v, .. } => out.extend([*addr, *v]),
-        Op::Intrinsic { args, .. } => {
+        Op::Intrinsic { name, args } => {
             if let Some(divide) = mips_division(function, id) {
                 let (left, right) = (divide.left, divide.right);
                 // Match the occurrences printed by the guards and both arms,
@@ -410,6 +410,18 @@ pub fn printed_operands(
                         .copied()
                         .filter(|&arg| function.value(arg).class != Class::Mem),
                 );
+                // MINSS and MAXSS print as `a < b ? a : b`: each operand
+                // twice.
+                if let Some(IntrinsicDef::Value {
+                    op:
+                        ValueOp::X86Float {
+                            op: crate::ir::X86FloatOp::Minimum | crate::ir::X86FloatOp::Maximum,
+                            ..
+                        },
+                }) = function.intrinsics.get(*name as usize)
+                {
+                    out.extend_from_slice(&args[..]);
+                }
             }
         }
         // The compare intrinsic holds the operands of the relation.

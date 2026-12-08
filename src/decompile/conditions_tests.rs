@@ -717,6 +717,8 @@ fn float_holds(pred: FloatPred, order: FloatOrder) -> bool {
         FloatPred::Ugt => matches!(order, Greater | Unordered),
         FloatPred::Uge => order != Less,
         FloatPred::Uno => order == Unordered,
+        FloatPred::Ueq => matches!(order, Equal | Unordered),
+        FloatPred::One => matches!(order, Less | Greater),
     }
 }
 
@@ -753,4 +755,93 @@ fn float_recipes_match_the_nzcv_a_compare_produces() {
     // operands.
     assert_eq!(float_recipe(11), Some(FloatPred::Ult));
     assert_eq!(float_recipe(4), Some(FloatPred::Olt));
+}
+
+#[test]
+fn x86_float_recipes_match_the_compare_flags_for_every_relation() {
+    use crate::decompile::eval::ScalarFloat;
+    let codes = [
+        X86Cc::O,
+        X86Cc::No,
+        X86Cc::B,
+        X86Cc::Ae,
+        X86Cc::E,
+        X86Cc::Ne,
+        X86Cc::Be,
+        X86Cc::A,
+        X86Cc::S,
+        X86Cc::Ns,
+        X86Cc::P,
+        X86Cc::Np,
+        X86Cc::L,
+        X86Cc::Ge,
+        X86Cc::Le,
+        X86Cc::G,
+    ];
+    // (less, equal, unordered) and the relation each one is.
+    let relations = [
+        (true, false, false, FloatOrder::Less),
+        (false, true, false, FloatOrder::Equal),
+        (false, false, false, FloatOrder::Greater),
+        (false, false, true, FloatOrder::Unordered),
+    ];
+    let mut covered = 0;
+    for code in codes {
+        let Some(pred) = x86_float_recipe(code) else {
+            continue;
+        };
+        covered += 1;
+        for (less, equal, unordered, order) in relations {
+            let flags = ScalarFloat::flags(less, equal, unordered);
+            let holds = eval::condition(CondCode::X86(code), &flags)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                float_holds(pred, order),
+                holds,
+                "{code:?} as {pred:?} on {order:?}"
+            );
+        }
+    }
+    assert_eq!(covered, 8);
+    // The parity check C's `==` and `!=` compile to: `jp` or `jne` to the
+    // same place is "unordered or not equal", `!=`; its negation is `==`.
+    let either = FloatPred::Uno.relations() | FloatPred::One.relations();
+    assert_eq!(FloatPred::from_relations(either), Some(FloatPred::Une));
+    assert_eq!(FloatPred::Une.inverse(), FloatPred::Oeq);
+    assert_eq!(FloatPred::Ult.inverse(), FloatPred::Oge);
+    assert_eq!(FloatPred::Ueq.inverse(), FloatPred::One);
+    for pred in [
+        FloatPred::Oeq,
+        FloatPred::Olt,
+        FloatPred::Ole,
+        FloatPred::Ogt,
+        FloatPred::Oge,
+        FloatPred::Ord,
+        FloatPred::Une,
+        FloatPred::Ult,
+        FloatPred::Ule,
+        FloatPred::Ugt,
+        FloatPred::Uge,
+        FloatPred::Uno,
+        FloatPred::Ueq,
+        FloatPred::One,
+    ] {
+        assert_eq!(pred.inverse().inverse(), pred);
+        for order in [
+            FloatOrder::Less,
+            FloatOrder::Equal,
+            FloatOrder::Greater,
+            FloatOrder::Unordered,
+        ] {
+            assert_ne!(float_holds(pred, order), float_holds(pred.inverse(), order));
+            let bit = match order {
+                FloatOrder::Less => FloatPred::LESS,
+                FloatOrder::Equal => FloatPred::EQUAL,
+                FloatOrder::Greater => FloatPred::GREATER,
+                FloatOrder::Unordered => FloatPred::UNORDERED,
+            };
+            assert_eq!(pred.relations() & bit != 0, float_holds(pred, order));
+        }
+    }
 }

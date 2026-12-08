@@ -1715,6 +1715,7 @@ fn every_rule_keeps_the_value_on_all_8_bit_inputs() {
     for rule in RULES {
         // The rules over intrinsic effects are checked through the IR
         // evaluator in `compare_exchange_and_bit_test_flags_become_comparisons`
+        // and `scalar_float_operations_and_compares_keep_the_ir_values`,
         // and against hand-computed SDM values in
         // `bit_test_conditions_follow_the_sdm`.
         if matches!(
@@ -1724,6 +1725,7 @@ fn every_rule_keeps_the_value_on_all_8_bit_inputs() {
                 | COND_X86_BIT_TEST
                 | COND_COMPARE_EXCHANGE
                 | BIT_TEST_UPDATE
+                | X86_FLOAT_VALUE
         ) {
             continue;
         }
@@ -1811,6 +1813,7 @@ fn every_rule_keeps_the_value_on_100_000_random_inputs_per_width() {
     for rule in RULES {
         // The rules over intrinsic effects are checked through the IR
         // evaluator in `compare_exchange_and_bit_test_flags_become_comparisons`
+        // and `scalar_float_operations_and_compares_keep_the_ir_values`,
         // and against hand-computed SDM values in
         // `bit_test_conditions_follow_the_sdm`.
         if matches!(
@@ -1820,6 +1823,7 @@ fn every_rule_keeps_the_value_on_100_000_random_inputs_per_width() {
                 | COND_X86_BIT_TEST
                 | COND_COMPARE_EXCHANGE
                 | BIT_TEST_UPDATE
+                | X86_FLOAT_VALUE
         ) {
             continue;
         }

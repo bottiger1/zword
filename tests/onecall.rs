@@ -952,6 +952,98 @@ fn frame_objects_of_built_code_are_named() {
 }
 
 #[test]
+fn scalar_float_code_prints_as_c_operators() {
+    for (file, [clamp, below, not_below, pick_equal, pick_differ, scale]) in [
+        (
+            "float.so",
+            ["0x1970", "0x19e0", "0x1a00", "0x1a10", "0x1a30", "0x1ad0"],
+        ),
+        (
+            "float.dll",
+            [
+                "0x180001050",
+                "0x1800010c0",
+                "0x1800010e0",
+                "0x1800010f0",
+                "0x180001110",
+                "0x1800011c0",
+            ],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/float_scalar")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-float-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for row in &rows {
+            assert!(
+                !row.2.contains("__x86_float_"),
+                "{file} {}: {}",
+                row.0,
+                row.2
+            );
+            assert!(
+                !row.2.contains("__x86_cond_"),
+                "{file} {}: {}",
+                row.0,
+                row.2
+            );
+        }
+        let text = |address: &str| {
+            let row = rows
+                .iter()
+                .find(|row| row.0 == address)
+                .unwrap_or_else(|| panic!("{file}: no row {address}"));
+            assert_eq!(row.1, "complete", "{file} {address}: {}", row.2);
+            row.2.clone()
+        };
+        // `x < 0.0f` is UCOMISS of the constant and x, then JA.
+        let clamp = text(clamp);
+        assert!(
+            clamp.contains("if (0.0f > _mm_cvtss_f32(xmm0))"),
+            "{file}: {clamp}"
+        );
+        assert!(
+            clamp.contains("(uint32_t)(int32_t)_mm_cvtss_f32(xmm0)"),
+            "{file}: {clamp}"
+        );
+        assert!(clamp.contains("default MXCSR"), "{file}: {clamp}");
+        // SETA, and SETBE as the negation C's `!(a < b)` compiles to.
+        let below = text(below);
+        assert!(
+            below.contains("(_mm_cvtsd_f64(xmm1) > _mm_cvtsd_f64(xmm0))"),
+            "{file}: {below}"
+        );
+        let not_below = text(not_below);
+        assert!(
+            not_below.contains("!(_mm_cvtss_f32(xmm1) > _mm_cvtss_f32(xmm0))"),
+            "{file}: {not_below}"
+        );
+        // JNE and JP to one place is `!=`; JNE then JNP is `==`.
+        let pick_equal = text(pick_equal);
+        assert!(
+            pick_equal.contains("if (_mm_cvtss_f32(xmm0) != _mm_cvtss_f32(xmm1)) return 3;"),
+            "{file}: {pick_equal}"
+        );
+        let pick_differ = text(pick_differ);
+        assert!(
+            pick_differ.contains("if (_mm_cvtsd_f64(xmm0) == _mm_cvtsd_f64(xmm1)) return 4;"),
+            "{file}: {pick_differ}"
+        );
+        // Lanes stored through a pointer are stored as their type.
+        let scale = text(scale);
+        assert!(scale.contains("*(float*)"), "{file}: {scale}");
+        assert!(
+            scale.contains("+ 8) / (double)_mm_cvtss_f32(xmm"),
+            "{file}: {scale}"
+        );
+    }
+}
+
+#[test]
 fn decompile_prints_the_quiet_view_unless_asked_for_the_verbose_text() {
     let bytes =
         fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pe_chained/split.exe"))

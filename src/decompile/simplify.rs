@@ -581,6 +581,22 @@ impl<'a> Cx<'a> {
         Some(id)
     }
 
+    /// The identifier of a value intrinsic, added to the function when it
+    /// has none yet.
+    pub fn value_intrinsic(&mut self, op: ValueOp) -> Option<IntrinsicId> {
+        if let Some(index) = self
+            .function
+            .intrinsics
+            .iter()
+            .position(|def| matches!(def, IntrinsicDef::Value { op: known } if *known == op))
+        {
+            return IntrinsicId::try_from(index).ok();
+        }
+        let id = IntrinsicId::try_from(self.function.intrinsics.len()).ok()?;
+        self.function.intrinsics.push(IntrinsicDef::Value { op });
+        Some(id)
+    }
+
     /// A constant for the rewrite in progress.
     pub fn make_const(&mut self, constant: u128, bits: u16) -> Option<ValueId> {
         let id = self.push_value(
@@ -1334,6 +1350,11 @@ pub fn run(function: &mut Function, options: &Options) -> Stats {
                 limit = Some(stage);
                 break;
             }
+        }
+        // Two branches on one floating-point compare become one, leaving
+        // the second a constant branch for constant propagation to fold.
+        if options.conditions {
+            super::float_branches::run(function);
         }
         if !options.constants {
             break;

@@ -417,6 +417,25 @@ pub fn flag_recipe(rule: FlagRule, which: Flag) -> Option<Form> {
 /// unordered operands is therefore the negation of an ordered relation: LT
 /// (N != V) holds for "less than" and for "unordered", which is "not
 /// greater than or equal".
+/// The relation an x86 condition code tests on the flags of COMISS or
+/// UCOMISS (`a` compared with `b`): ZF, PF and CF are all set when the
+/// operands are unordered, CF alone when `a < b`, ZF alone when equal,
+/// none when greater; OF, SF and AF are cleared. Codes that read only the
+/// cleared flags are constants and have no row.
+pub fn x86_float_recipe(code: X86Cc) -> Option<FloatPred> {
+    Some(match code {
+        X86Cc::A => FloatPred::Ogt,
+        X86Cc::Ae => FloatPred::Oge,
+        X86Cc::B => FloatPred::Ult,
+        X86Cc::Be => FloatPred::Ule,
+        X86Cc::E => FloatPred::Ueq,
+        X86Cc::Ne => FloatPred::One,
+        X86Cc::P => FloatPred::Uno,
+        X86Cc::Np => FloatPred::Ord,
+        _ => return None,
+    })
+}
+
 pub fn float_recipe(code: u8) -> Option<FloatPred> {
     Some(match code {
         0 => FloatPred::Oeq,

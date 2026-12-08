@@ -547,8 +547,9 @@ fn pe_x64_float_result_is_rendered_or_partial_with_its_reason() {
     assert_eq!(
         text,
         [
-            "/*double*/ uint64_t sub_140001000(uint64_t rcx) {",
-            "    return /*double*/ (uint64_t)__x86_float_bits64_integer_bits32_from_signed(mxcsr=mxcsr, xmm0=xmm0, src=(uint32_t)rcx).xmm0;",
+            "// assumes: default MXCSR (round to nearest, exceptions masked); NaN payloads unspecified",
+            "/*double*/ uint64_t sub_140001000(uint32_t rcx) {",
+            "    return /*double*/ __double_bits((double)(int32_t)rcx);",
             "}",
         ]
     );

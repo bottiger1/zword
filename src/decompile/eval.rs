@@ -22,7 +22,7 @@ use crate::ir::{
     Aarch64AesOp, Aarch64Condition, Arm32Condition, BinaryOp, CallConvention, ControlTarget,
     Effect, EffectiveAddress, FlagRule, FunctionIr, InstructionIr, IrBlock, LiftStatus, Location,
     PackedBinaryOp, RegisterSlice, SelectCondition, Value, X86BitCountOp, X86BitUpdate, X86Flag,
-    X86Repeat, X86StringOp, X86SystemOp, r5900_gpr_slice,
+    X86FloatOp, X86Repeat, X86StringOp, X86SystemOp, r5900_gpr_slice,
 };
 use crate::ssa::Variable;
 
@@ -2062,6 +2062,56 @@ impl Machine {
                     staged.bounded.push(Key::Memory);
                 }
             }
+            // A scalar operation under the default MXCSR: the text assumes
+            // it. What it adds to the MXCSR flags is not determined.
+            Effect::X86Float {
+                op,
+                bits,
+                integer_bits,
+                register,
+                source,
+            } if !op.is_packed() => {
+                let source = self.value(source)?;
+                let left = if op.to_integer() {
+                    Some(0)
+                } else {
+                    self.register(&register.root)
+                };
+                let result = match (left, source) {
+                    (Some(left), Some(source)) => Some(
+                        x86_scalar_float(*op, *bits, *integer_bits, left, source)
+                            .ok_or_else(|| Unmodeled("malformed x86 float effect".into()))?,
+                    ),
+                    _ => None,
+                };
+                staged.mark(Key::Register("mxcsr_status".to_owned()), index);
+                staged.registers.push(("mxcsr_status".to_owned(), None));
+                if op.is_comparison() {
+                    let flags = match result {
+                        Some(ScalarFloat::Compare {
+                            less,
+                            equal,
+                            unordered,
+                        }) => ScalarFloat::flags(less, equal, unordered),
+                        _ => FlagsValue::default(),
+                    };
+                    self.stage_flags(staged, index, flags);
+                } else if op.to_integer() {
+                    let value = match result {
+                        Some(ScalarFloat::Integer(value)) => Some(value),
+                        _ => None,
+                    };
+                    self.stage_register(staged, index, register, value, register.bits == 32)?;
+                } else {
+                    let value = match (result, left) {
+                        (Some(ScalarFloat::Lane(lane)), Some(left)) => {
+                            Some((left & !mask(*bits)) | (lane & mask(*bits)))
+                        }
+                        _ => None,
+                    };
+                    self.stage_register(staged, index, register, value, false)?;
+                }
+            }
             other => return unmodeled(effect_name(other)),
         }
         Ok(())
@@ -2411,6 +2461,197 @@ fn aarch64_intrinsic(
     }
 }
 
+/// The relation of a compare's operands that COMISS/UCOMISS flags give,
+/// as a [`hir::FloatPred::relations`] mask; `None` while a flag is not
+/// determined.
+fn float_relation(flags: &FlagsValue) -> Option<u8> {
+    let (zf, pf, cf) = (flags.zf?, flags.pf?, flags.cf?);
+    Some(match (zf, pf, cf) {
+        (_, true, _) => hir::FloatPred::UNORDERED,
+        (_, false, true) => hir::FloatPred::LESS,
+        (true, false, false) => hir::FloatPred::EQUAL,
+        (false, false, false) => hir::FloatPred::GREATER,
+    })
+}
+
+/// What an x86 SSE scalar floating-point operation computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScalarFloat {
+    /// The result lane, of the operation's `bits`.
+    Lane(u128),
+    /// The integer of a conversion to one, of its `integer_bits`.
+    Integer(u128),
+    /// The relation of a comparison's operands.
+    Compare {
+        less: bool,
+        equal: bool,
+        unordered: bool,
+    },
+}
+
+impl ScalarFloat {
+    /// The flags COMISS and UCOMISS set for a relation: ZF, PF and CF all
+    /// set when unordered, CF when less, ZF when equal; OF, SF and AF clear.
+    pub(crate) fn flags(less: bool, equal: bool, unordered: bool) -> FlagsValue {
+        FlagsValue::x86(
+            less || unordered,
+            unordered,
+            false,
+            equal || unordered,
+            false,
+            false,
+        )
+    }
+}
+
+/// An x86 SSE scalar floating-point operation (`Effect::X86Float`, not a
+/// packed one) of `left` (the low lane of its register) and `source`, as
+/// the Intel SDM defines it under the default MXCSR: round to nearest
+/// even, exceptions masked, no DAZ or FTZ. A NaN operand of the
+/// arithmetic gives the first NaN of left and source made quiet; an
+/// invalid operation gives the default NaN. `None` for a malformed width.
+pub(crate) fn x86_scalar_float(
+    op: X86FloatOp,
+    bits: u16,
+    integer_bits: Option<u16>,
+    left: u128,
+    source: u128,
+) -> Option<ScalarFloat> {
+    if !matches!(bits, 32 | 64) || op.is_packed() {
+        return None;
+    }
+    let single = bits == 32;
+    let value = |raw: u128, width: u16| -> f64 {
+        if width == 32 {
+            f64::from(f32::from_bits(raw as u32))
+        } else {
+            f64::from_bits(raw as u64)
+        }
+    };
+    let quiet = |raw: u128, width: u16| -> u128 {
+        let raw = raw & mask(width);
+        if width == 32 {
+            raw | 1 << 22
+        } else {
+            raw | 1 << 51
+        }
+    };
+    let default_nan = |width: u16| -> u128 {
+        if width == 32 {
+            0xffc0_0000
+        } else {
+            0xfff8_0000_0000_0000
+        }
+    };
+    let encode = |result: f64, width: u16| -> u128 {
+        if result.is_nan() {
+            default_nan(width)
+        } else if width == 32 {
+            u128::from((result as f32).to_bits())
+        } else {
+            u128::from(result.to_bits())
+        }
+    };
+    let (a, b) = (value(left, bits), value(source, bits));
+    Some(match op {
+        X86FloatOp::Add | X86FloatOp::Subtract | X86FloatOp::Multiply | X86FloatOp::Divide => {
+            if a.is_nan() {
+                ScalarFloat::Lane(quiet(left, bits))
+            } else if b.is_nan() {
+                ScalarFloat::Lane(quiet(source, bits))
+            } else if single {
+                let (a, b) = (a as f32, b as f32);
+                let result = match op {
+                    X86FloatOp::Add => a + b,
+                    X86FloatOp::Subtract => a - b,
+                    X86FloatOp::Multiply => a * b,
+                    _ => a / b,
+                };
+                ScalarFloat::Lane(encode(f64::from(result), 32))
+            } else {
+                let result = match op {
+                    X86FloatOp::Add => a + b,
+                    X86FloatOp::Subtract => a - b,
+                    X86FloatOp::Multiply => a * b,
+                    _ => a / b,
+                };
+                ScalarFloat::Lane(encode(result, 64))
+            }
+        }
+        // The source when either is a NaN or both are zeros.
+        X86FloatOp::Minimum => ScalarFloat::Lane(if a < b { left } else { source } & mask(bits)),
+        X86FloatOp::Maximum => ScalarFloat::Lane(if a > b { left } else { source } & mask(bits)),
+        X86FloatOp::SquareRoot => ScalarFloat::Lane(if b.is_nan() {
+            quiet(source, bits)
+        } else if single {
+            encode(f64::from((b as f32).sqrt()), 32)
+        } else {
+            encode(b.sqrt(), 64)
+        }),
+        X86FloatOp::CompareOrdered | X86FloatOp::CompareUnordered => ScalarFloat::Compare {
+            less: a < b,
+            equal: a == b,
+            unordered: a.is_nan() || b.is_nan(),
+        },
+        X86FloatOp::FromSigned => {
+            let width = integer_bits?;
+            let integer = signed(source, width);
+            ScalarFloat::Lane(if single {
+                u128::from((integer as f32).to_bits())
+            } else {
+                u128::from((integer as f64).to_bits())
+            })
+        }
+        X86FloatOp::ToSigned | X86FloatOp::ToSignedTruncate => {
+            let width = integer_bits?;
+            let rounded = if op == X86FloatOp::ToSigned {
+                b.round_ties_even()
+            } else {
+                b.trunc()
+            };
+            let limit = 2f64.powi(i32::from(width) - 1);
+            ScalarFloat::Integer(
+                if rounded.is_nan() || rounded >= limit || rounded < -limit {
+                    1u128 << (width - 1)
+                } else {
+                    (rounded as i128) as u128 & mask(width)
+                },
+            )
+        }
+        // CVTSS2SD: exact; a NaN keeps its sign and high payload, quiet.
+        X86FloatOp::Widen => {
+            let raw = source as u32;
+            ScalarFloat::Lane(if f32::from_bits(raw).is_nan() {
+                (u128::from(raw >> 31) << 63)
+                    | (0x7ff << 52)
+                    | (1 << 51)
+                    | (u128::from(raw & 0x007f_ffff) << 29)
+            } else {
+                u128::from(f64::from(f32::from_bits(raw)).to_bits())
+            })
+        }
+        // CVTSD2SS: rounded to nearest even; a NaN as for CVTSS2SD.
+        X86FloatOp::Narrow => {
+            let raw = source as u64;
+            ScalarFloat::Lane(if f64::from_bits(raw).is_nan() {
+                u128::from(
+                    (((raw >> 63) as u32) << 31)
+                        | (0xff << 23)
+                        | (1 << 22)
+                        | ((raw >> 29) as u32 & 0x007f_ffff),
+                )
+            } else {
+                u128::from((f64::from_bits(raw) as f32).to_bits())
+            })
+        }
+        X86FloatOp::PackedFromSigned
+        | X86FloatOp::PackedWiden
+        | X86FloatOp::PackedNarrow
+        | X86FloatOp::PackedToSigned
+        | X86FloatOp::PackedToSignedTruncate => return None,
+    })
+}
+
 /// A HIR value intrinsic on operands given with their widths.
 fn value_op(
     op: &super::hir::ValueOp,
@@ -2462,6 +2703,26 @@ fn value_op(
             op: op @ (PackedBinaryOp::CompareEqual | PackedBinaryOp::AddPairs),
             lane_bits,
         } => packed_compare_add(*op, operands, bits, *lane_bits)?,
+        ValueOp::X86Float {
+            op,
+            bits: lane,
+            integer_bits,
+        } => {
+            let (left, source) = match operands {
+                [(left, _), (right, _)] => (*left, *right),
+                [(only, _)] => (Some(0), *only),
+                _ => return unmodeled("x86 float operand count"),
+            };
+            match (left, source) {
+                (Some(left), Some(source)) => {
+                    match x86_scalar_float(*op, *lane, *integer_bits, left, source) {
+                        Some(ScalarFloat::Lane(value) | ScalarFloat::Integer(value)) => Some(value),
+                        _ => return unmodeled("x86 float value operation"),
+                    }
+                }
+                _ => None,
+            }
+        }
         other => return unmodeled(format!("value intrinsic {other:?}")),
     })
 }
@@ -3551,9 +3812,34 @@ impl HirRun<'_> {
                     _ => None,
                 })
             }
-            Op::FloatCmp { .. } => {
-                return Err(Unmodeled("floating-point comparison".into()).into());
-            }
+            // The relation an x86 compare's flags give (the value
+            // intrinsic of a lowered compare); other compares are not
+            // modeled.
+            // The text prints the relation of the compare's operands, not
+            // the compare: the operands are what it reads.
+            Op::FloatCmp { pred, compare } => match &function.value(*compare).op {
+                Op::Intrinsic { name, args } => match function.intrinsics.get(*name as usize) {
+                    Some(IntrinsicDef::Value {
+                        op: hir::ValueOp::X86Float { op, bits, .. },
+                    }) if op.is_comparison() && args.len() == 2 => {
+                        let (a, b) = (self.int(args[0])?, self.int(args[1])?);
+                        V::Int(match (a, b) {
+                            (Some(a), Some(b)) => match x86_scalar_float(*op, *bits, None, a, b) {
+                                Some(ScalarFloat::Compare {
+                                    less,
+                                    equal,
+                                    unordered,
+                                }) => float_relation(&ScalarFloat::flags(less, equal, unordered))
+                                    .map(|relation| u128::from(pred.relations() & relation != 0)),
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                    }
+                    _ => return Err(Unmodeled("floating-point comparison".into()).into()),
+                },
+                _ => return Err(Unmodeled("floating-point comparison".into()).into()),
+            },
             Op::Select { c, t, f } => {
                 let (t, f) = (self.get(*t)?, self.get(*f)?);
                 match self.int(*c)? {
@@ -3730,7 +4016,31 @@ impl HirRun<'_> {
                     for &arg in args.iter() {
                         operands.push((self.int(arg)?, width(arg)));
                     }
-                    V::Int(value_op(op, &operands, bits)?)
+                    if let hir::ValueOp::X86Float {
+                        op: float_op,
+                        bits: lane,
+                        integer_bits,
+                    } = *op
+                        && float_op.is_comparison()
+                    {
+                        V::Flags(match operands.as_slice() {
+                            [(Some(left), _), (Some(right), _)] => {
+                                match x86_scalar_float(float_op, lane, integer_bits, *left, *right)
+                                {
+                                    Some(ScalarFloat::Compare {
+                                        less,
+                                        equal,
+                                        unordered,
+                                    }) => ScalarFloat::flags(less, equal, unordered),
+                                    _ => return Err(Unmodeled("x86 float compare".into()).into()),
+                                }
+                            }
+                            [_, _] => FlagsValue::default(),
+                            _ => return Err(Unmodeled("x86 float compare arity".into()).into()),
+                        })
+                    } else {
+                        V::Int(value_op(op, &operands, bits)?)
+                    }
                 }
                 None => return invalid(format!("value {id}: unknown intrinsic")),
             },

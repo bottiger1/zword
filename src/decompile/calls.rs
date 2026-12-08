@@ -1361,6 +1361,11 @@ pub(super) fn leftover(function: &Function, value: ValueId, at_return: bool) -> 
             // register.
             Op::LiveIn(_) | Op::Unknown { .. } if depth > 0 => {}
             op if op.is_leaf() || matches!(op, Op::CallResult { .. }) => return false,
+            // A 32-bit write zero-extends into the register: an
+            // instruction that read the 32 bits read the register's value.
+            Op::Ext { signed: false, v }
+                if read_by_an_instruction(function, id) || read_by_an_instruction(function, *v) => {
+            }
             _ => {
                 if !read_by_an_instruction(function, id) {
                     return false;

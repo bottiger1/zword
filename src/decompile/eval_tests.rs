@@ -2558,3 +2558,73 @@ fn conditional_compare_flags_refine_the_ir() {
         }
     }
 }
+
+#[test]
+fn scalar_float_operations_follow_the_sdm_at_edge_values() {
+    use crate::ir::X86FloatOp as F;
+    let f = |x: f32| u128::from(x.to_bits());
+    let d = |x: f64| u128::from(x.to_bits());
+    let lane = |op, bits, a, b| match x86_scalar_float(op, bits, None, a, b) {
+        Some(ScalarFloat::Lane(v)) => v,
+        other => panic!("{op:?}: {other:?}"),
+    };
+    let snan = 0x7f80_0001u128;
+    let qnan = 0x7fc0_0001u128;
+    // Arithmetic rounds to nearest even.
+    assert_eq!(lane(F::Add, 32, f(1.0), f(f32::EPSILON / 2.0)), f(1.0));
+    assert_eq!(lane(F::Divide, 64, d(1.0), d(3.0)), d(1.0 / 3.0));
+    assert_eq!(lane(F::Add, 32, f(0.0), f(-0.0)), f(0.0));
+    assert_eq!(lane(F::Subtract, 32, f(-0.0), f(0.0)), f(-0.0));
+    // A NaN operand gives the first NaN, made quiet.
+    assert_eq!(lane(F::Add, 32, snan, qnan), 0x7fc0_0001);
+    assert_eq!(lane(F::Multiply, 32, f(2.0), snan), 0x7fc0_0001);
+    // An invalid operation gives the default NaN.
+    assert_eq!(
+        lane(F::Subtract, 32, f(f32::INFINITY), f(f32::INFINITY)),
+        0xffc0_0000
+    );
+    assert_eq!(lane(F::SquareRoot, 64, 0, d(-1.0)), 0xfff8_0000_0000_0000);
+    // MINSS and MAXSS give the source unless the first operand is strictly
+    // less (greater): NaNs and equal zeros give the source.
+    assert_eq!(lane(F::Minimum, 32, f(0.0), f(-0.0)), f(-0.0));
+    assert_eq!(lane(F::Minimum, 32, f(-0.0), f(0.0)), f(0.0));
+    assert_eq!(lane(F::Minimum, 32, qnan, f(1.0)), f(1.0));
+    assert_eq!(lane(F::Maximum, 32, f(1.0), qnan), qnan);
+    assert_eq!(lane(F::Maximum, 64, d(2.0), d(1.0)), d(2.0));
+    // Conversions between widths keep the value; a signalling NaN becomes
+    // quiet.
+    assert_eq!(lane(F::Widen, 64, 0, f(0.1)), d(f64::from(0.1f32)));
+    assert_eq!(lane(F::Narrow, 32, 0, d(0.1)), f(0.1));
+    assert_eq!(lane(F::Widen, 64, 0, snan), 0x7ff8_0000_2000_0000);
+    // Integer conversions: truncate, or round to nearest even; out of
+    // range and NaN give the integer indefinite value.
+    let int = |op, bits, width, source| match x86_scalar_float(op, bits, Some(width), 0, source) {
+        Some(ScalarFloat::Integer(v)) => v,
+        other => panic!("{op:?}: {other:?}"),
+    };
+    assert_eq!(int(F::ToSignedTruncate, 32, 32, f(-2.7)), 0xffff_fffe);
+    assert_eq!(int(F::ToSigned, 32, 32, f(2.5)), 2);
+    assert_eq!(int(F::ToSigned, 32, 32, f(3.5)), 4);
+    assert_eq!(int(F::ToSignedTruncate, 32, 32, f(3e9)), 0x8000_0000);
+    assert_eq!(
+        int(F::ToSignedTruncate, 64, 64, 0x7ff8_0000_0000_0001),
+        0x8000_0000_0000_0000
+    );
+    assert!(matches!(
+        x86_scalar_float(F::FromSigned, 32, Some(32), 0, 0xffff_ffff),
+        Some(ScalarFloat::Lane(v)) if v == f(-1.0)
+    ));
+    // Compares: unordered when either is a NaN; equal zeros.
+    let cmp = |a, b| match x86_scalar_float(F::CompareUnordered, 32, None, a, b) {
+        Some(ScalarFloat::Compare {
+            less,
+            equal,
+            unordered,
+        }) => (less, equal, unordered),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(cmp(f(0.0), f(-0.0)), (false, true, false));
+    assert_eq!(cmp(f(1.0), f(2.0)), (true, false, false));
+    assert_eq!(cmp(f(2.0), f(1.0)), (false, false, false));
+    assert_eq!(cmp(qnan, f(1.0)), (false, false, true));
+}

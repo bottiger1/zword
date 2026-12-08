@@ -16,11 +16,14 @@
 //! The constant folding here is written independently of the reference
 //! evaluator, which the tests compare it with.
 
-use crate::ir::{BinaryOp, Effect, FlagRule, Location, Value as IrValue, X86BitUpdate};
+use crate::ir::{
+    BinaryOp, Effect, EffectiveAddress, FlagRule, Location, Value as IrValue, X86BitUpdate,
+    X86FloatOp,
+};
 use crate::ssa::Variable;
 
 use super::conditions::{self, Form};
-use super::hir::{Class, CondCode, IntrinsicDef, Op, Pred, ValueId, VarId, X86Cc};
+use super::hir::{Class, CondCode, IntrinsicDef, Op, Pred, ValueId, ValueOp, VarId, X86Cc};
 use super::origin::RuleId;
 use super::simplify::{Action, Cx};
 
@@ -140,9 +143,13 @@ pub const COND_X86_BIT_TEST: RuleId = 99;
 pub const COND_COMPARE_EXCHANGE: RuleId = 100;
 pub const BIT_TEST_UPDATE: RuleId = 101;
 pub const COND_AARCH64_SIGNED_ADD: RuleId = 102;
+pub const X86_FLOAT_VALUE: RuleId = 103;
+/// Two branches on relations of one floating-point compare joined into one
+/// (`float_branches`).
+pub const FLOAT_BRANCH_JOIN: RuleId = 104;
 
 /// One past the largest rule identifier.
-pub const RULE_ID_LIMIT: usize = 103;
+pub const RULE_ID_LIMIT: usize = 105;
 
 macro_rules! rule {
     ($id:ident, $kind:ident, $apply:ident) => {
@@ -240,6 +247,7 @@ pub static RULES: &[Rule] = &[
         condition
     ),
     rule!(BIT_TEST_UPDATE, Result, bit_test_update),
+    rule!(X86_FLOAT_VALUE, Result, x86_float_value, condition),
 ];
 
 /// The name of a rule, including the three the driver applies itself.
@@ -1300,8 +1308,32 @@ fn cond_over_select(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     Some(Action::Rewrite(Op::Select { c, t, f }))
 }
 
-/// A condition on the NZCV result of an A64 floating-point compare.
+/// A condition on the NZCV result of an A64 floating-point compare, or on
+/// the flags of an x86 COMISS/UCOMISS whose operands are values
+/// ([`x86_float_value`]).
 fn cond_float_compare(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    if let Op::Cond {
+        cc: CondCode::X86(cc),
+        flags,
+    } = cx.op(v)
+    {
+        let flags = cx.find(flags);
+        let Op::Intrinsic { name, .. } = cx.op(flags) else {
+            return None;
+        };
+        let compares = matches!(
+            cx.intrinsic(name),
+            Some(IntrinsicDef::Value {
+                op: ValueOp::X86Float { op, .. }
+            }) if op.is_comparison()
+        );
+        compares.then_some(())?;
+        let pred = conditions::x86_float_recipe(cc)?;
+        return Some(Action::Rewrite(Op::FloatCmp {
+            pred,
+            compare: flags,
+        }));
+    }
     let Op::Cond {
         cc: CondCode::Aarch64(code),
         flags,
@@ -1622,6 +1654,194 @@ fn bit_test_update(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     };
     let constant = cx.make_const(constant, 64)?;
     Some(Action::Rewrite(Op::Bin(op, before, constant)))
+}
+
+/// A result of an x86 SSE scalar floating-point operation as values: the
+/// operation of its lanes ([`ValueOp::X86Float`]) and, for a register
+/// result, the lane inserted into the register's other bits. Only where
+/// nothing reads the MXCSR flags the operation adds to (the update is gone,
+/// `condense_status`) and the MXCSR it reads is the function's entry value,
+/// which the text assumes is the default. CVTSS2SI/CVTSD2SI, which round by
+/// MXCSR.RC, and packed operations stay effects.
+fn x86_float_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let Op::Result { of, index: 0 } = cx.op(v) else {
+        return None;
+    };
+    let (effect, reads, writes, args) = effect_of(cx, of)?;
+    let Effect::X86Float {
+        op,
+        bits,
+        integer_bits,
+        register,
+        source,
+    } = effect
+    else {
+        return None;
+    };
+    if op.is_packed() || op == X86FloatOp::ToSigned || writes.len() != 1 {
+        return None;
+    }
+    let mxcsr = cx.variable(&Variable::Register {
+        root: "mxcsr".into(),
+    })?;
+    let control = read_arg(&reads, &args, mxcsr)?;
+    if !matches!(cx.op(control), Op::LiveIn(var) if var == mxcsr) {
+        return None;
+    }
+    let source_bits = op.source_bits(bits, integer_bits)?;
+    let right = x86_float_source(cx, &source, source_bits, &reads, &args)?;
+    let lane = |cx: &mut Cx<'_>| -> Option<(ValueId, ValueId)> {
+        let var = cx.variable(&Variable::Register {
+            root: register.root.as_str().into(),
+        })?;
+        let whole = read_arg(&reads, &args, var)?;
+        (cx.class(whole) == Class::Int && cx.bits(whole) == 128).then_some(())?;
+        let low = cx.make(Op::Extract { lo: 0, v: whole }, bits, Class::Int)?;
+        Some((whole, low))
+    };
+    let name = cx.value_intrinsic(ValueOp::X86Float {
+        op,
+        bits,
+        integer_bits,
+    })?;
+    if op.is_comparison() {
+        let (_, left) = lane(cx)?;
+        cx.consume(of);
+        return Some(Action::Rewrite(Op::Intrinsic {
+            name,
+            args: Box::new([left, right]),
+        }));
+    }
+    if op.to_integer() {
+        let width = integer_bits?;
+        let result = cx.bits(v);
+        if width == result {
+            cx.consume(of);
+            return Some(Action::Rewrite(Op::Intrinsic {
+                name,
+                args: Box::new([right]),
+            }));
+        }
+        (width < result).then_some(())?;
+        let integer = cx.make(
+            Op::Intrinsic {
+                name,
+                args: Box::new([right]),
+            },
+            width,
+            Class::Int,
+        )?;
+        cx.consume(of);
+        return Some(Action::Rewrite(Op::Ext {
+            signed: false,
+            v: integer,
+        }));
+    }
+    let (whole, left) = lane(cx)?;
+    let operands: Box<[ValueId]> = match op {
+        X86FloatOp::Add
+        | X86FloatOp::Subtract
+        | X86FloatOp::Multiply
+        | X86FloatOp::Divide
+        | X86FloatOp::Minimum
+        | X86FloatOp::Maximum => Box::new([left, right]),
+        _ => Box::new([right]),
+    };
+    let lane_value = cx.make(
+        Op::Intrinsic {
+            name,
+            args: operands,
+        },
+        bits,
+        Class::Int,
+    )?;
+    cx.consume(of);
+    Some(Action::Rewrite(Op::Insert {
+        lo: 0,
+        into: whole,
+        v: lane_value,
+    }))
+}
+
+/// The source of an x86 SSE scalar operation as a value of `bits`: a
+/// register's low bits, or a load at its address (placed where the
+/// operation was).
+fn x86_float_source(
+    cx: &mut Cx<'_>,
+    source: &IrValue,
+    bits: u16,
+    reads: &[VarId],
+    args: &[ValueId],
+) -> Option<ValueId> {
+    let IrValue::Read { location } = source else {
+        return None;
+    };
+    match location.as_ref() {
+        Location::Register { slice } => {
+            (u16::from(slice.bits) == bits).then_some(())?;
+            register_slice(cx, reads, args, &slice.root, slice.low_bit, bits)
+        }
+        Location::Memory {
+            address,
+            bits: width,
+        } => {
+            (*width == bits).then_some(())?;
+            let address = address_value(cx, address, reads, args)?;
+            let memory = cx.variable(&Variable::Memory)?;
+            let memory = read_arg(reads, args, memory)?;
+            cx.make(
+                Op::Load {
+                    mem: memory,
+                    addr: address,
+                },
+                bits,
+                Class::Int,
+            )
+        }
+    }
+}
+
+/// A 64-bit effective address without a segment as the sum ssa_build
+/// computes for it.
+fn address_value(
+    cx: &mut Cx<'_>,
+    address: &EffectiveAddress,
+    reads: &[VarId],
+    args: &[ValueId],
+) -> Option<ValueId> {
+    if address.address_bits != 64 || address.segment.is_some() || address.linear_bits.is_some() {
+        return None;
+    }
+    if let Some(absolute) = address.absolute {
+        return cx.make_const(u128::from(absolute), 64);
+    }
+    let whole = |slice: &crate::ir::RegisterSlice| slice.low_bit == 0 && slice.bits == 64;
+    let mut sum = None;
+    if let Some(base) = &address.base {
+        whole(base).then_some(())?;
+        sum = Some(register_slice(cx, reads, args, &base.root, 0, 64)?);
+    }
+    if let Some(index) = &address.index {
+        (whole(index) && !address.index_signed).then_some(())?;
+        let mut index = register_slice(cx, reads, args, &index.root, 0, 64)?;
+        if address.scale != 1 {
+            let scale = cx.make_const(u128::from(address.scale), 64)?;
+            index = cx.make(Op::Bin(BinaryOp::Multiply, index, scale), 64, Class::Int)?;
+        }
+        sum = Some(match sum {
+            Some(base) => cx.make(Op::Bin(BinaryOp::Add, base, index), 64, Class::Int)?,
+            None => index,
+        });
+    }
+    if address.displacement != 0 || sum.is_none() {
+        let displacement =
+            cx.make_const(address.displacement as i128 as u128 & low_mask(64), 64)?;
+        sum = Some(match sum {
+            Some(sum) => cx.make(Op::Bin(BinaryOp::Add, sum, displacement), 64, Class::Int)?,
+            None => displacement,
+        });
+    }
+    sum
 }
 
 #[cfg(test)]
