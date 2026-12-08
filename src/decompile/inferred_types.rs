@@ -145,9 +145,8 @@ pub struct Inferred {
     /// structures, by address value, with the object (`named`) and the
     /// field's offset in it.
     pub frame_fields: HashMap<ValueId, (usize, u64)>,
-    /// Whether naming the frame rests on the assumption that a pointer
-    /// the function computes from a frame address with a variable stays in
-    /// the object there.
+    /// Whether naming the frame rests on the assumption that a variable
+    /// the function adds to a frame address is never negative.
     pub arithmetic_assumed: bool,
     /// The structures the struct-types layer declares (`struct_types`).
     pub structs: Vec<StructDef>,
@@ -1622,8 +1621,8 @@ impl Pass<'_> {
     /// types the slot it points at (the slot is then `&local_N`, of that
     /// type's width). An address passed, stored or joined is the address of
     /// one object (below); one a variable is added to, compared, or
-    /// subtracted from another value makes the object the computed pointers
-    /// point into stay memory (`Pass::derived`). Any other use (a mask, a
+    /// subtracted from another value makes every byte from the lowest
+    /// pointer computed from it up stay memory (`Pass::derived`). Any other use (a mask, a
     /// variable subtracted from it, an operation the text does not follow),
     /// or an instruction whose effects on memory are not modeled, leaves the
     /// whole frame as memory: it could reach any slot. A slot is
@@ -1815,18 +1814,6 @@ impl Pass<'_> {
                     _ => None,
                 })
                 .collect();
-            // Every frame offset some load or store accesses, printed or
-            // not.
-            let touched: Vec<i64> = function
-                .values
-                .iter()
-                .filter_map(|value| match value.op {
-                    Op::Load { addr, .. } | Op::Store { addr, .. } => {
-                        sp.and_then(|sp| super::calls::entry_stack_offset(function, addr, sp))
-                    }
-                    _ => None,
-                })
-                .collect();
             for &(offset, address) in &escapes {
                 let typed = frame
                     .and_then(|frame| (frame.typed_slot)(offset))
@@ -1862,14 +1849,7 @@ impl Pass<'_> {
                     // the end of it may be a variadic function's
                     // `va_start`: the callee reads on into the incoming
                     // stack arguments.
-                    _ if typed.is_none()
-                        && home > 0
-                        && offset > 0
-                        && reach == top(offset)
-                        && touched
-                            .iter()
-                            .any(|&at| (offset..top(offset)).contains(&at)) =>
-                    {
+                    _ if typed.is_none() && home > 0 && offset > 0 && reach == top(offset) => {
                         refused.push((i128::from(offset), i128::from(end.max(offset + 1))));
                     }
                     // The slot is the whole object: C passes the address
@@ -1920,18 +1900,14 @@ impl Pass<'_> {
                     },
                 }
             }
-            // The pointers computed from a frame address with a variable
-            // point into one object, from the lowest of them up to the next
-            // address let go of (or a save, or the top) above the highest:
-            // all of it stays memory.
+            // A pointer computed from a frame address with a variable may
+            // point anywhere from the lowest of them up: a constant folded
+            // into the index (`buf[n - 1]` at `buf - 1 + n`) puts the lowest
+            // below the object it indexes, so no address let go of bounds
+            // it. Everything from there to the top of the frame part stays
+            // memory.
             for &(low, high) in &arith {
-                let end = saves
-                    .iter()
-                    .copied()
-                    .chain(lets_go.iter().copied())
-                    .filter(|&other| other > high)
-                    .fold(top(high), i64::min)
-                    .max(high + 16);
+                let end = top(low).max(high + 16);
                 refused.push((i128::from(low), i128::from(end)));
             }
             inferred.escapes_assumed |= !escapes.is_empty();

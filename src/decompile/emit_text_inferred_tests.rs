@@ -311,8 +311,8 @@ fn a_home_slot_holding_another_value_is_a_local() {
 fn a_home_slot_whose_address_is_passed_keeps_its_store() {
     // mov [rsp+0x10], rcx; lea rcx, [rsp+0x10]; lea rdx, [rsp+0x18]; call;
     // mov rax, [rsp+0x10]; ret: the callee may change the slot, so it is no
-    // parameter. Nothing accesses the object at 0x18, which reaches the end
-    // of the home space: a byte array of that extent.
+    // parameter. The object at 0x18 reaches the end of the home space and
+    // may go on into the stack arguments (`va_start`): it stays memory.
     let graph = block(&[
         &[0x48, 0x89, 0x4c, 0x24, 0x10],
         &[0x48, 0x8d, 0x4c, 0x24, 0x10],
@@ -324,8 +324,7 @@ fn a_home_slot_whose_address_is_passed_keeps_its_store() {
     let after = run_with(&graph, profile::current()).decompilation.text();
     assert!(!after.contains("rsp + 0x10"), "{after}");
     has(&after, "home_10 = rcx;");
-    assert!(after.contains("(&home_10, home_18)"), "{after}");
-    has(&after, "uint8_t home_18[0x10];");
+    assert!(after.contains("(&home_10, rsp + 0x18"), "{after}");
     has(&after, "return home_10;");
     assert!(!after.contains("spills of"), "{after}");
 }
@@ -732,7 +731,7 @@ fn an_array_indexed_by_a_variable_leaves_a_slot_below_it_named() {
     assert!(after.contains("rsp - 0x48 + "), "{after}");
     assert!(after.contains("(rsp - 0x18)"), "{after}");
     assert!(
-        after.contains("a pointer computed from a frame address stays within the object there"),
+        after.contains("a variable added to a frame address is never negative"),
         "{after}"
     );
 }
@@ -840,4 +839,25 @@ fn a_misaligned_access_of_an_object_passed_by_address_stays_memory() {
     let after = run_with(&graph, profile::current()).decompilation.text();
     assert!(!after.contains("struct"), "{after}");
     assert!(after.contains("*(uint32_t*)(rsp - 0x16)"), "{after}");
+}
+
+#[test]
+fn an_index_with_a_constant_below_an_object_keeps_the_object_memory() {
+    // sub rsp, 0x58; lea rcx, [rsp+0x10]; call; mov byte [rsp+rax-0x10], 0;
+    // mov eax, [rsp+0x28]; add eax, [rsp+0x10]; add rsp, 0x58; ret: the
+    // store is `buf[n - 0x20]` for the object at entry RSP - 0x48, whose
+    // lowest computed address lies below it.
+    let graph = block(&[
+        &[0x48, 0x83, 0xec, 0x58],
+        &[0x48, 0x8d, 0x4c, 0x24, 0x10],
+        CALL,
+        &[0xc6, 0x44, 0x04, 0xf0, 0x00],
+        &[0x8b, 0x44, 0x24, 0x28],
+        &[0x03, 0x44, 0x24, 0x10],
+        &[0x48, 0x83, 0xc4, 0x58],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(!after.contains("struct"), "{after}");
+    assert!(after.contains("*(uint32_t*)(rsp - 0x30)"), "{after}");
 }

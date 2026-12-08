@@ -4892,9 +4892,7 @@ impl Printer<'_> {
                 .iter()
                 .any(|named| matches!(named.place, super::inferred_types::Place::Frame(_)))
         {
-            parts.push(
-                "a pointer computed from a frame address stays within the object there".to_owned(),
-            );
+            parts.push("a variable added to a frame address is never negative".to_owned());
         }
         if self.inferred() && self.decls.layout_sized {
             parts.push(

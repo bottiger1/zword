@@ -923,11 +923,10 @@ fn frame_objects_of_built_code_are_named() {
                 .contains("the size of an object passed by address is bounded by the frame layout"),
             "{file}: {buffer}"
         );
-        // The array read at a variable index stays memory; the scalar
-        // passed by address above it is named.
+        // The array read at a variable index and everything above it
+        // stay memory.
         let indexed = text(indexed);
-        assert!(indexed.contains("uint32_t local_14;"), "{file}: {indexed}");
-        assert!(indexed.contains("(&local_14, 4)"), "{file}: {indexed}");
+        assert!(indexed.contains("(rsp - 0x14, 4)"), "{file}: {indexed}");
         assert!(indexed.contains("(rsp - 0x38, 0x20)"), "{file}: {indexed}");
         // The structure a callee fills, read member by member.
         let dog = text(dog);
