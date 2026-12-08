@@ -160,6 +160,9 @@ pub struct Inferred {
     /// The cast-types layer: named slots and globals that hold only one
     /// inferred pointer type, declared with it, by slot.
     pub named_decls: HashMap<usize, Decl>,
+    /// The incoming stack-argument slots read and written as the
+    /// parameters the header declares (`stack_28`).
+    pub stack_params: super::home_space::StackParams,
 }
 
 impl Inferred {

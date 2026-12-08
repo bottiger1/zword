@@ -524,3 +524,95 @@ fn a_pointer_in_other_arithmetic_is_no_structure() {
     assert_eq!(before, after);
     has(&after, "uint64_t sub_140001000(uint32_t *rcx) {");
 }
+
+// Incoming stack arguments the header declares.
+
+#[test]
+fn a_stack_parameter_read_at_32_bits_is_the_parameter() {
+    // mov eax, [rsp+0x28]; ret: the fifth Microsoft x64 argument.
+    let (before, after, _) = texts(&[&[0x8b, 0x44, 0x24, 0x28], RET]);
+    assert!(before.contains("*(uint32_t*)(rsp + 0x28)"), "{before}");
+    assert!(after.contains("uint32_t stack_28) {"), "{after}");
+    has(&after, "return stack_28;");
+}
+
+#[test]
+fn a_stack_parameter_read_at_two_widths_reads_its_low_bits() {
+    // mov eax, [rsp+0x28]; movzx ecx, byte [rsp+0x28]; add eax, ecx; ret
+    let (_, after, _) = texts(&[
+        &[0x8b, 0x44, 0x24, 0x28],
+        &[0x0f, 0xb6, 0x4c, 0x24, 0x28],
+        &[0x01, 0xc8],
+        RET,
+    ]);
+    assert!(after.contains("uint32_t stack_28) {"), "{after}");
+    assert!(after.contains("(uint8_t)stack_28"), "{after}");
+    assert!(!after.contains("rsp + 0x28"), "{after}");
+}
+
+#[test]
+fn a_stored_stack_parameter_is_assigned() {
+    // mov [rsp+0x28], rcx; mov rax, [rsp+0x30]; add rax, [rsp+0x28]; ret
+    let graph = block(&[
+        &[0x48, 0x89, 0x4c, 0x24, 0x28],
+        &[0x48, 0x8b, 0x44, 0x24, 0x30],
+        &[0x48, 0x03, 0x44, 0x24, 0x28],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(
+        after.contains("uint64_t stack_28, uint64_t stack_30) {"),
+        "{after}"
+    );
+    assert!(!after.contains("rsp + 0x"), "{after}");
+    has(&after, "stack_28 = rcx;");
+}
+
+#[test]
+fn a_stack_parameter_stored_narrower_than_it_is_read_stays_memory() {
+    // mov [rsp+0x28], ecx; mov rax, [rsp+0x28]; ret: the load reads bytes
+    // the store leaves as the caller wrote them.
+    let graph = block(&[
+        &[0x89, 0x4c, 0x24, 0x28],
+        &[0x48, 0x8b, 0x44, 0x24, 0x28],
+        &[0x48, 0x03, 0x44, 0x24, 0x30],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(after.contains("*(uint32_t*)(rsp + 0x28) = "), "{after}");
+    assert!(
+        after.contains("*(uint64_t*)(rsp + 0x28) + stack_30"),
+        "{after}"
+    );
+}
+
+#[test]
+fn a_stack_parameter_below_an_address_let_go_stays_memory() {
+    // lea rcx, [rsp+0x20]; call; mov eax, [rsp+0x28]; ret: the object at
+    // the home space's end may be a `va_start` that reaches the argument.
+    let (_, after, _) = texts(&[
+        &[0x48, 0x8d, 0x4c, 0x24, 0x20],
+        CALL,
+        &[0x8b, 0x44, 0x24, 0x28],
+        RET,
+    ]);
+    assert!(after.contains("*(uint32_t*)(rsp + 0x28)"), "{after}");
+}
+
+#[test]
+fn a_stack_parameter_read_inside_its_slot_stays_memory() {
+    // mov eax, [rsp+0x28]; add eax, [rsp+0x2c]; ret
+    let (_, after, _) = texts(&[&[0x8b, 0x44, 0x24, 0x28], &[0x03, 0x44, 0x24, 0x2c], RET]);
+    assert!(after.contains("*(uint32_t*)(rsp + 0x28)"), "{after}");
+    assert!(after.contains("*(uint32_t*)(rsp + 0x2c)"), "{after}");
+}
+
+#[test]
+fn a_system_v_stack_parameter_is_the_parameter() {
+    // mov rax, [rsp+8]; ret: the seventh System V argument.
+    let mut graph = block(&[&[0x48, 0x8b, 0x44, 0x24, 0x08], RET]);
+    graph.format = "elf".to_owned();
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(after.contains("uint64_t stack_8) {"), "{after}");
+    has(&after, "return stack_8;");
+}

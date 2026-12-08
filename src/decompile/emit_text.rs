@@ -2058,6 +2058,22 @@ impl Printer<'_> {
     /// `*(type*)address` as a token of the load or store `id`.
     fn dereference(&mut self, line: &mut Line, id: ValueId, bits: u16, address: ValueId) {
         let value = self.function.value(id);
+        // An incoming stack argument the header declares: a load narrower
+        // than the parameter reads its low bits.
+        if self.inferred()
+            && let Some(param) = self.decls.stack_params.access(id)
+        {
+            let name = param.name.clone();
+            // A load the layer types as a pointer's value is that pointer.
+            if let Some(&width) = self.decls.pointer_loads.get(&id) {
+                self.cast(line, id, &format!("uint{width}_t *"));
+            } else if bits < param.bits {
+                self.cast(line, id, &type_name(bits));
+            }
+            self.cite(line, address);
+            self.token(line, &name, TokenKind::Param, value.origin, value.basis);
+            return;
+        }
         if let Some((base, field)) = self.types.and_then(|types| types.field(address, bits))
             && !(self.array_types
                 && self.tree.var(base).is_none()
@@ -5149,6 +5165,12 @@ impl Printer<'_> {
                         decl => decl.map(|decl| self.decls.spelling(decl)),
                     }
                 }
+                ParamPlace::Stack { offset } => self
+                    .decls
+                    .stack_params
+                    .at(i64::from(offset))
+                    .filter(|param| param.bits < 64)
+                    .map(|param| type_name(param.bits)),
                 _ => None,
             };
             line.text.push_str(if float {
@@ -5727,7 +5749,7 @@ fn emit_with(
             .as_ref()
             .is_some_and(|rendered| rendered.integer_argument(value))
     };
-    let decls = if profile.has_readable_text() && profile.has_inferred_types() {
+    let mut decls = if profile.has_readable_text() && profile.has_inferred_types() {
         super::inferred_types::infer(
             function,
             calls,
@@ -5789,6 +5811,30 @@ fn emit_with(
     } else {
         super::inferred_types::Inferred::default()
     };
+    // The inferred-types layer: incoming stack-argument slots the header
+    // declares read and write as those parameters (x86-64).
+    if profile.has_readable_text()
+        && profile.has_inferred_types()
+        && matches!(
+            summary.convention,
+            Some(crate::ir::CallConvention::SysvAmd64 | crate::ir::CallConvention::MicrosoftX64)
+        )
+        && let Some(sp) = function
+            .vars
+            .iter()
+            .position(|var| matches!(&var.variable, Variable::Register { root } if root == "rsp"))
+    {
+        let declared: Vec<(i64, String)> = summary
+            .params
+            .iter()
+            .filter_map(|param| match param.place {
+                ParamPlace::Stack { offset } => Some((i64::from(offset), param.name.clone())),
+                ParamPlace::Register(_) => None,
+            })
+            .collect();
+        decls.stack_params =
+            super::home_space::stack_parameters(function, sp as super::hir::VarId, &declared);
+    }
     let print = |hoisted: Vec<bool>, condensed: condense::Plan| {
         let mut printer = Printer {
             ir,
@@ -5954,6 +6000,18 @@ fn emit_with(
                 }
                 None => inferred.push((param.name.clone(), "parameter", decl)),
             }
+        }
+        if let ParamPlace::Stack { offset } = param.place
+            && let Some(stack) = decls
+                .stack_params
+                .at(i64::from(offset))
+                .filter(|stack| stack.bits < 64)
+        {
+            inferred.push((
+                param.name.clone(),
+                "parameter",
+                super::inferred_types::Decl::Uint(stack.bits),
+            ));
         }
     }
     if !inferred.is_empty() {

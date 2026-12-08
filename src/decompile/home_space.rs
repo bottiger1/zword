@@ -50,57 +50,7 @@ pub fn parameter_homes(function: &Function, sp: VarId) -> Homes {
     {
         return homes;
     }
-    // Accesses of the home space: (offset, bytes, value, is a store).
-    let mut accesses: Vec<(i64, i64, ValueId, bool)> = Vec::new();
-    // Home-space addresses used as anything but an access address.
-    let mut let_go: Vec<i64> = Vec::new();
-    let ids = function
-        .blocks
-        .iter()
-        .flat_map(|block| block.phis.iter().chain(&block.body).copied());
-    for id in ids {
-        let value = function.value(id);
-        match value.op {
-            Op::Load { addr, .. } => {
-                if let Some(offset) = entry_stack_offset(function, addr, sp) {
-                    accesses.push((offset, i64::from(value.bits.div_ceil(8)), id, false));
-                }
-            }
-            Op::Store { addr, v, .. } => {
-                if let Some(offset) = entry_stack_offset(function, addr, sp) {
-                    let bits = function.value(v).bits;
-                    accesses.push((offset, i64::from(bits.div_ceil(8)), id, true));
-                }
-            }
-            _ => {}
-        }
-        // A stack address used as a value: stored, passed to a call, or
-        // anything else but the address of an access or a constant step
-        // (the rule of `calls::Frame`).
-        let mut escape = |operand: ValueId| {
-            if let Some(offset) = entry_stack_offset(function, operand, sp)
-                && !matches!(function.value(operand).op, Op::LiveIn(_))
-            {
-                let_go.push(offset);
-            }
-        };
-        match &value.op {
-            Op::Load { .. } => {}
-            Op::Store { v, .. } => escape(*v),
-            Op::Call(site) => {
-                for arg in &site.args {
-                    let super::hir::ArgLoc::Register(var) = arg.loc;
-                    if var != sp {
-                        escape(arg.value);
-                    }
-                }
-            }
-            Op::Bin(crate::ir::BinaryOp::Add | crate::ir::BinaryOp::Subtract, a, b)
-                if matches!(function.value(*b).op, Op::Const(_))
-                    || matches!(function.value(*a).op, Op::Const(_)) => {}
-            op => op.for_each_operand(escape),
-        }
-    }
+    let (accesses, let_go) = frame_uses(function, sp);
     for (slot, root) in HOME_REGISTERS.iter().enumerate() {
         let start = 8 + 8 * slot as i64;
         let end = start + 8;
@@ -158,6 +108,166 @@ pub fn parameter_homes(function: &Function, sp: VarId) -> Homes {
         homes.registers.push((*root).to_owned());
     }
     homes
+}
+
+/// An access of the frame: its offset from the entry stack pointer, its
+/// bytes, the load or store, and whether it is a store.
+type Access = (i64, i64, ValueId, bool);
+
+/// The accesses of `function` at constant offsets from the entry stack
+/// pointer, and the offsets of the frame addresses it uses as a value:
+/// stored, passed to a call, or anything else but the address of an access
+/// or a constant step (the rule of `calls::Frame`).
+fn frame_uses(function: &Function, sp: VarId) -> (Vec<Access>, Vec<i64>) {
+    let mut accesses: Vec<Access> = Vec::new();
+    let mut let_go: Vec<i64> = Vec::new();
+    let ids = function
+        .blocks
+        .iter()
+        .flat_map(|block| block.phis.iter().chain(&block.body).copied());
+    for id in ids {
+        let value = function.value(id);
+        match value.op {
+            Op::Load { addr, .. } => {
+                if let Some(offset) = entry_stack_offset(function, addr, sp) {
+                    accesses.push((offset, i64::from(value.bits.div_ceil(8)), id, false));
+                }
+            }
+            Op::Store { addr, v, .. } => {
+                if let Some(offset) = entry_stack_offset(function, addr, sp) {
+                    let bits = function.value(v).bits;
+                    accesses.push((offset, i64::from(bits.div_ceil(8)), id, true));
+                }
+            }
+            _ => {}
+        }
+        let mut escape = |operand: ValueId| {
+            if let Some(offset) = entry_stack_offset(function, operand, sp)
+                && !matches!(function.value(operand).op, Op::LiveIn(_))
+            {
+                let_go.push(offset);
+            }
+        };
+        match &value.op {
+            Op::Load { .. } => {}
+            Op::Store { v, .. } => escape(*v),
+            Op::Call(site) => {
+                for arg in &site.args {
+                    let super::hir::ArgLoc::Register(var) = arg.loc;
+                    if var != sp {
+                        escape(arg.value);
+                    }
+                }
+            }
+            Op::Bin(crate::ir::BinaryOp::Add | crate::ir::BinaryOp::Subtract, a, b)
+                if matches!(function.value(*b).op, Op::Const(_))
+                    || matches!(function.value(*a).op, Op::Const(_)) => {}
+            op => op.for_each_operand(escape),
+        }
+    }
+    (accesses, let_go)
+}
+
+/// A stack parameter the header declares whose slot the text reads and
+/// writes as the parameter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackParam {
+    /// Bytes above the entry stack pointer.
+    pub offset: i64,
+    /// The header's name (`stack_28`).
+    pub name: String,
+    /// The width it is declared with: that of its stores, or of its widest
+    /// load when nothing stores it.
+    pub bits: u16,
+}
+
+/// The loads and stores of incoming stack-argument slots that print as the
+/// parameters the header declares.
+#[derive(Debug, Default, Clone)]
+pub struct StackParams {
+    pub params: Vec<StackParam>,
+    /// Each load or store of such a slot, with its parameter.
+    pub accesses: HashMap<ValueId, usize>,
+}
+
+impl StackParams {
+    /// The parameter a load or store `id` reads or writes, if any.
+    pub fn access(&self, id: ValueId) -> Option<&StackParam> {
+        self.params.get(*self.accesses.get(&id)?)
+    }
+
+    /// The parameter declared at `offset`, if it is read as one.
+    pub fn at(&self, offset: i64) -> Option<&StackParam> {
+        self.params.iter().find(|param| param.offset == offset)
+    }
+}
+
+/// The incoming stack-argument slots of `function` (entry stack pointer
+/// `sp`) that read and write as the parameters `declared` (offset and
+/// name) of the header, on x86-64, where a slot is 8 bytes.
+///
+/// A parameter in a slot is the slot's memory under another name: every
+/// load of it reads the last store to it, or the caller's value before
+/// any. That holds for the slot's bytes as a variable when every access
+/// touching them is a load or store of 1, 2, 4 or 8 bytes at its start,
+/// every store is of one width and no load is wider (a load then reads the
+/// low bits of what the variable holds; the bytes above the widest access
+/// are never read), no frame address from the return address up to the
+/// slot's end is used as a value (a callee given one could reach the
+/// slot; a `va_start` in the home space is such a use), and the function
+/// has no instruction whose effects on memory are not modeled. Like the
+/// names of locals, it rests on no access through another pointer
+/// reaching the slot.
+pub fn stack_parameters(function: &Function, sp: VarId, declared: &[(i64, String)]) -> StackParams {
+    let mut found = StackParams::default();
+    if declared.is_empty()
+        || function.values.iter().any(|value| {
+            matches!(
+                value.op,
+                Op::SlotAddr(_) | Op::OpaqueEffect { memory: true, .. }
+            )
+        })
+    {
+        return found;
+    }
+    let (accesses, let_go) = frame_uses(function, sp);
+    for (offset, name) in declared {
+        let (start, end) = (*offset, *offset + 8);
+        if let_go.iter().any(|&other| (0..end).contains(&other)) {
+            continue;
+        }
+        let touching: Vec<&Access> = accesses
+            .iter()
+            .filter(|&&(at, bytes, ..)| at < end && start < at.saturating_add(bytes))
+            .collect();
+        if touching.is_empty()
+            || touching
+                .iter()
+                .any(|&&(at, bytes, ..)| at != start || !matches!(bytes, 1 | 2 | 4 | 8))
+        {
+            continue;
+        }
+        let mut stores = touching
+            .iter()
+            .filter(|access| access.3)
+            .map(|access| access.1);
+        let widest = touching.iter().map(|access| access.1).max().unwrap_or(8);
+        let bytes = match stores.next() {
+            Some(first) if stores.all(|other| other == first) && first == widest => first,
+            Some(_) => continue,
+            None => widest,
+        };
+        let index = found.params.len();
+        found.params.push(StackParam {
+            offset: start,
+            name: name.clone(),
+            bits: (bytes * 8) as u16,
+        });
+        for access in touching {
+            found.accesses.insert(access.2, index);
+        }
+    }
+    found
 }
 
 fn is_register(function: &Function, var: VarId, root: &str) -> bool {
