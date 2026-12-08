@@ -196,6 +196,7 @@ pub mod source_symbols;
 pub mod ssa;
 // Uses FFI the standard library does not cover (SUP-A1).
 mod elf_cold_parts;
+mod elf_resume;
 #[allow(unsafe_code)]
 pub mod store;
 pub mod strings;

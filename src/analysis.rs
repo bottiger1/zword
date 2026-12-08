@@ -1701,6 +1701,12 @@ pub(crate) fn analyze_function_with_profile(
     // v112 to v123 arrive as `PrePeUnwindInCode` and keep every other rule
     // of `Current`.
     let unwind_in_code = matches!(profile, AnalysisProfile::Current);
+    // x86-64 ELF graphs of the profiles that name the analyzer with these
+    // rules (`store::elf_x64_exception_entries`) end at calls to the routine
+    // that resumes unwinding.
+    let elf_eh = crate::store::elf_x64_exception_entries(profile)
+        && image.info.format == "elf"
+        && image.info.architecture == "x86_64";
     let profile = match profile {
         AnalysisProfile::PrePeUnwindInCode => AnalysisProfile::Current,
         profile => profile,
@@ -1721,6 +1727,7 @@ pub(crate) fn analyze_function_with_profile(
         pe_handler_kinds,
         matches!(profile, AnalysisProfile::Current),
         unwind_in_code,
+        elf_eh,
     )
 }
 
@@ -1741,6 +1748,7 @@ pub(crate) fn analyze_function_by_handler_kind(
         true,
         false,
         false,
+        false,
     )
 }
 
@@ -1754,6 +1762,7 @@ fn analyze_function_as(
     pe_handler_kinds: bool,
     prove_fh4_rethrows: bool,
     unwind_in_code: bool,
+    elf_eh: bool,
 ) -> Result<FunctionGraph> {
     if matches!(profile, AnalysisProfile::I386Abi) {
         let mut graph = analyze_function_as(
@@ -1765,6 +1774,7 @@ fn analyze_function_as(
             pe_handler_kinds,
             prove_fh4_rethrows,
             unwind_in_code,
+            false,
         )?;
         crate::x86_32_abi::annotate(image, &mut graph);
         return Ok(graph);
@@ -1981,6 +1991,7 @@ fn analyze_function_as(
                 MAX_NORETURN_DEPTH,
                 defer_x86_text,
                 early_stack_failure,
+                elf_eh,
             )
         };
         // The Intel Mach-O sweep can discard most of the preliminary
@@ -2814,6 +2825,7 @@ fn refine(
     depth: u32,
     defer_x86_text: bool,
     early_stack_failure: Option<&BTreeMap<u64, u64>>,
+    elf_eh: bool,
 ) -> Result<FunctionGraph> {
     let profile = analysis_profile.decoding();
     let analyze = |tables: &[crate::jump_table::Dispatch], noreturn: &BTreeMap<u64, String>| {
@@ -2844,7 +2856,16 @@ fn refine(
     let mut proposals = TableProposals::default();
     for _ in 0..MAX_REFINEMENTS {
         let mut changed = false;
-        for (address, evidence) in noreturn_calls(image, &graph, isa, depth) {
+        let resumes = if elf_eh {
+            resume_calls(image, &graph, isa)
+        } else {
+            Vec::new()
+        };
+        // Other evidence for the same call, inserted last, is kept.
+        for (address, evidence) in resumes
+            .into_iter()
+            .chain(noreturn_calls(image, &graph, isa, depth))
+        {
             changed |= noreturn.insert(address, evidence).is_none();
         }
         if changed {
@@ -3391,6 +3412,39 @@ fn direct_record_target(isa: InstructionSet, record: &InstructionRecord) -> Opti
     InstructionDecoder::new(isa, bytes, record.address)
         .decode()
         .direct_target(record.address)
+}
+
+/// Direct calls in an x86-64 ELF `graph` to the routine that resumes
+/// unwinding (`crate::elf_resume`), which does not return to its caller,
+/// each with the text of the warning the refined graph carries. A call that
+/// other evidence already ends is left to that evidence.
+pub(crate) fn resume_calls(
+    image: &Image,
+    graph: &FunctionGraph,
+    isa: InstructionSet,
+) -> Vec<(u64, String)> {
+    let mut found = Vec::new();
+    for record in graph.blocks.iter().flat_map(|block| &block.instructions) {
+        if record.successors.is_empty() || record.flow != "call" {
+            continue;
+        }
+        let Some(target) = direct_record_target(isa, record) else {
+            continue;
+        };
+        if image.noreturn_names().entries.contains_key(&target) {
+            continue;
+        }
+        if let Some(pads) = image.elf_x64_resume_routine(target) {
+            found.push((
+                record.address,
+                format!(
+                    "{NORETURN_WARNING_PREFIX}call at 0x{:x} to 0x{target:x}: it resumes unwinding (inferred: {pads} cleanup landing pads end by passing it their exception object)",
+                    record.address
+                ),
+            ));
+        }
+    }
+    found
 }
 
 /// Calls in `graph` that evidence says do not return, with the evidence as

@@ -84,16 +84,11 @@ pub(crate) fn owners(image: &Image) -> BTreeMap<u64, ColdOwner> {
     // Rows whose landing pads are in a part, or jump into one: the
     // owner's call-site table states the pad, at an instruction boundary.
     let mut padded: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
-    let tables: BTreeSet<u64> = facts.lsda.values().map(|&(_, lsda)| lsda).collect();
-    for (&owner, &(end, lsda)) in &facts.lsda {
+    for (&owner, table) in image.elf_x64_call_site_tables() {
         if parts.contains_key(&owner) {
             continue;
         }
-        let Ok(mapped) = image.read_mapped_prefix(lsda, MAX_LSDA_BYTES) else {
-            continue;
-        };
-        let next = tables.range(lsda + 1..).next().copied();
-        let Some(table) = crate::lsda::parse(&mapped.bytes, lsda, owner, next) else {
+        let Some(&(end, _)) = facts.lsda.get(&owner) else {
             continue;
         };
         for (pad, _) in table.landing_pads() {
@@ -131,6 +126,25 @@ pub(crate) fn owners(image: &Image) -> BTreeMap<u64, ColdOwner> {
         );
     }
     found
+}
+
+/// The call-site table of every unwind row that names a language-specific
+/// data area, by the row's start. A table that does not parse, or whose
+/// bytes cannot be read, is left out.
+pub(crate) fn call_site_tables(image: &Image) -> BTreeMap<u64, crate::lsda::CallSiteTable> {
+    let facts = image.unwind_facts();
+    let starts: BTreeSet<u64> = facts.lsda.values().map(|&(_, lsda)| lsda).collect();
+    let mut tables = BTreeMap::new();
+    for (&owner, &(_, lsda)) in &facts.lsda {
+        let Ok(mapped) = image.read_mapped_prefix(lsda, MAX_LSDA_BYTES) else {
+            continue;
+        };
+        let next = starts.range(lsda + 1..).next().copied();
+        if let Some(table) = crate::lsda::parse(&mapped.bytes, lsda, owner, next) {
+            tables.insert(owner, table);
+        }
+    }
+    tables
 }
 
 /// The targets of the direct jumps among the first instructions of the

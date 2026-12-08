@@ -156,6 +156,13 @@ struct ImageTables {
     /// x86-64 ELF cold parts by start, with their owners (see
     /// [`Image::elf_x64_cold_part_owner`]).
     elf_x64_cold_owners: OnceLock<BTreeMap<u64, crate::elf_cold_parts::ColdOwner>>,
+    /// x86-64 ELF call-site tables by the start of the unwind row that
+    /// names them (see [`Image::elf_x64_call_site_tables`]).
+    elf_x64_call_site_tables: OnceLock<BTreeMap<u64, crate::lsda::CallSiteTable>>,
+    /// x86-64 ELF routines that resume unwinding, with the number of
+    /// cleanup landing pads that call them (see
+    /// [`Image::elf_x64_resume_routine`]).
+    elf_x64_resume_routines: OnceLock<BTreeMap<u64, usize>>,
     pe_x64_scope_targets: OnceLock<pe_eh::ScopeIndex>,
     pe_x64_verified_scope_targets: OnceLock<pe_eh::ScopeIndex>,
     pe_x64_fh4_scope_targets: OnceLock<pe_eh::ScopeIndex>,
@@ -3196,9 +3203,42 @@ impl Image {
         if self.info.format != "elf" || self.info.architecture != "x86_64" {
             return None;
         }
+        self.elf_x64_cold_owners().get(&address).copied()
+    }
+
+    /// Every x86-64 ELF cold part whose owner is known, by start.
+    pub(crate) fn elf_x64_cold_owners(&self) -> &BTreeMap<u64, crate::elf_cold_parts::ColdOwner> {
         self.function_evidence
             .elf_x64_cold_owners
             .get_or_init(|| crate::elf_cold_parts::owners(self))
+    }
+
+    /// The call-site table of every x86-64 ELF unwind row that names a
+    /// language-specific data area this reader understands, by the row's
+    /// start (see [`crate::elf_cold_parts::call_site_tables`]). Read once
+    /// per image.
+    pub(crate) fn elf_x64_call_site_tables(&self) -> &BTreeMap<u64, crate::lsda::CallSiteTable> {
+        self.function_evidence
+            .elf_x64_call_site_tables
+            .get_or_init(|| {
+                if self.info.format != "elf" || self.info.architecture != "x86_64" {
+                    return BTreeMap::new();
+                }
+                crate::elf_cold_parts::call_site_tables(self)
+            })
+    }
+
+    /// How many cleanup landing pads of an x86-64 ELF image end by passing
+    /// the exception object they were entered with to the routine at
+    /// `address`, when enough do for it to be the routine that resumes
+    /// unwinding (see [`crate::elf_resume`]). Read once per image.
+    pub(crate) fn elf_x64_resume_routine(&self, address: u64) -> Option<usize> {
+        if self.info.format != "elf" || self.info.architecture != "x86_64" {
+            return None;
+        }
+        self.function_evidence
+            .elf_x64_resume_routines
+            .get_or_init(|| crate::elf_resume::routines(self))
             .get(&address)
             .copied()
     }

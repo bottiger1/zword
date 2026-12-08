@@ -155,6 +155,21 @@ const PE_UNWIND_IN_CODE_ANALYZER: &str = concat!(
     "+reachable-disassembly-pe-unwind-in-code-v1"
 );
 
+/// x86-64 ELF under `AnalysisProfile::Current` and `PreXbeKernelImports`
+/// (one-function commands, sweep profile v98): calls to a statically linked
+/// routine that resumes unwinding do not return. Earlier profiles keep
+/// `EXTENDED_DISPATCH_ANALYZER`.
+const ELF_X64_EH_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-elf-x64-eh-v1"
+);
+
+/// Whether a graph of an x86-64 ELF function analysed under `profile` has
+/// the rules of [`ELF_X64_EH_ANALYZER`].
+pub(crate) fn elf_x64_exception_entries(profile: AnalysisProfile) -> bool {
+    analyzer_version(profile, "elf", "x86_64", None) == ELF_X64_EH_ANALYZER
+}
+
 fn analyzer_version(
     profile: AnalysisProfile,
     format: &str,
@@ -170,6 +185,16 @@ fn analyzer_version(
         AnalysisProfile::PrePeUnwindInCode => AnalysisProfile::Current,
         profile => profile,
     };
+    // Sweeps of the readable profile (v98) analyse as `PreXbeKernelImports`
+    // and one-function commands as `Current`; both share x86-64 ELF graphs.
+    if matches!(
+        profile,
+        AnalysisProfile::Current | AnalysisProfile::PreXbeKernelImports
+    ) && format == "elf"
+        && architecture == "x86_64"
+    {
+        return ELF_X64_EH_ANALYZER;
+    }
     if matches!(profile, AnalysisProfile::MachoEarlyStackFailure)
         && format == "macho"
         && architecture == "x86_64"
@@ -3153,6 +3178,7 @@ fn current_manifest(
                     | PE_SWITCH_BOUNDS_ANALYZER
                     | PE_REMAPPED_SWITCH_ANALYZER
                     | PE_DISPATCH_REENTRY_ANALYZER
+                    | ELF_X64_EH_ANALYZER
             ),
             |profile| {
                 manifest.analyzer_version
@@ -4750,7 +4776,8 @@ mod derived {
                 | PE_UNWIND_IN_CODE_ANALYZER
                 | PE_SWITCH_BOUNDS_ANALYZER
                 | PE_REMAPPED_SWITCH_ANALYZER
-                | PE_DISPATCH_REENTRY_ANALYZER => &[
+                | PE_DISPATCH_REENTRY_ANALYZER
+                | ELF_X64_EH_ANALYZER => &[
                     AnalysisProfile::PrePeUnwindInCode,
                     AnalysisProfile::I386Abi,
                     AnalysisProfile::PreAarch64CalleeWrites,
