@@ -45,6 +45,30 @@ pub struct JumpTableEvidence {
     pub assumptions: Vec<String>,
 }
 
+/// The end of an assumption note saying that a register holding part of
+/// the dispatch keeps its value across a call: what the calling convention
+/// requires of every callee, and what the decompiler takes for granted of
+/// every call anyway.
+pub(crate) const CONVENTION_NOTE_END: &str = "calling convention requires";
+/// The assumption note of a selector the dispatch loads again from the
+/// memory operand its guard compared.
+pub(crate) const RELOADED_SELECTOR_NOTE: &str =
+    "the compared memory operand holds the same value when the dispatch reloads it";
+
+impl JumpTableEvidence {
+    /// Whether the table takes for granted more than a switch on the
+    /// selector shows: a callee keeping what its calling convention
+    /// preserves is assumed of every call, and a reloaded selector is
+    /// shown by a switch only when the two loads read one memory state
+    /// (`reload_proven`).
+    pub fn assumes_beyond(&self, reload_proven: bool) -> bool {
+        self.assumptions.iter().any(|note| {
+            !(note.ends_with(CONVENTION_NOTE_END)
+                || (reload_proven && note == RELOADED_SELECTOR_NOTE))
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexRemapEvidence {
     pub address: u64,
@@ -173,18 +197,30 @@ pub(crate) fn infer(image: &Image, graph: &FunctionGraph) -> Option<Dispatch> {
 ///   register before the comparison has the 32-bit register as its
 ///   destination, which in 64-bit mode clears bits 63:32 (Intel SDM volume
 ///   1, section 3.4.1.1).
+///
+/// `widened` (the current x86-64 ELF and PE analyzers) also admits
+/// instructions that write no flags between the comparison and its branch,
+/// a `jae` guard, a shrink-wrapped prologue in the dispatch block and an
+/// index computed from the compared value by a right shift.
 pub(crate) fn infer_all(
     image: &Image,
     graph: &FunctionGraph,
     allow_prospero: bool,
     pe_profile: PeSwitchProfile,
+    widened: bool,
 ) -> Vec<Dispatch> {
     if !matches!(image.info.format.as_str(), "elf" | "pe") || image.info.architecture != "x86_64" {
         return Vec::new();
     }
     let prospero = allow_prospero && image.is_sectionless_prospero_elf();
+    let widened = widened && !prospero;
+    // The widened forms also read ELF tables with the proofs of the PE
+    // bounds profile (sign-extended selectors, register-bounded guards);
+    // the PE-only readers check the format themselves.
     let pe_profile = if image.info.format == "pe" {
         pe_profile
+    } else if widened {
+        PeSwitchProfile::Bounds
     } else {
         PeSwitchProfile::Original
     };
@@ -215,13 +251,15 @@ pub(crate) fn infer_all(
             }
             let facts = facts
                 .get_or_insert_with(|| general::Facts::compute(image, graph, prospero, pe_profile));
-            general::infer(image, graph, facts, block, prospero, pe_profile).or_else(|| {
-                if pe_profile == PeSwitchProfile::Bounds {
-                    bounds::infer(image, graph, block, &mut bounds_maps)
-                } else {
-                    None
-                }
-            })
+            general::infer(image, graph, facts, block, prospero, pe_profile, widened).or_else(
+                || {
+                    if pe_profile == PeSwitchProfile::Bounds {
+                        bounds::infer(image, graph, block, &mut bounds_maps)
+                    } else {
+                        None
+                    }
+                },
+            )
         })
         .collect()
 }

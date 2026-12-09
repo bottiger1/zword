@@ -147,12 +147,13 @@ const PE_I386_ABI_ANALYZER: &str = concat!(
 );
 /// PE x64 under `AnalysisProfile::Current` (sweep profile v124 and
 /// one-function commands): v112's rules, with unwind records also read from
-/// read-only code where no loader write reaches them. Sweeps v112 to v123
+/// read-only code where no loader write reaches them; v2 reads the
+/// widened jump table forms (`jump_table::infer_all`). Sweeps v112 to v123
 /// arrive as `AnalysisProfile::PrePeUnwindInCode` and keep
 /// `PE_FH4_RETHROW_ANALYZER`.
 const PE_UNWIND_IN_CODE_ANALYZER: &str = concat!(
     env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-pe-unwind-in-code-v1"
+    "+reachable-disassembly-pe-unwind-in-code-v2"
 );
 
 /// x86-64 ELF under `AnalysisProfile::Current` and `PreXbeKernelImports`
@@ -160,17 +161,26 @@ const PE_UNWIND_IN_CODE_ANALYZER: &str = concat!(
 /// routine that resumes unwinding do not return (v1), and the landing pads
 /// of the function's call-site tables are decoded as detached entries
 /// (`analysis::elf_pads`, v2); call-site tables longer than one mapped
-/// read are read (v3). Earlier profiles keep
+/// read are read (v3); the widened jump table forms are read
+/// (`jump_table::infer_all`, v4). Earlier profiles keep
 /// `EXTENDED_DISPATCH_ANALYZER`.
 const ELF_X64_EH_ANALYZER: &str = concat!(
     env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-elf-x64-eh-v3"
+    "+reachable-disassembly-elf-x64-eh-v4"
 );
 
 /// Whether a graph of an x86-64 ELF function analysed under `profile` has
 /// the rules of [`ELF_X64_EH_ANALYZER`].
 pub(crate) fn elf_x64_exception_entries(profile: AnalysisProfile) -> bool {
     analyzer_version(profile, "elf", "x86_64", None) == ELF_X64_EH_ANALYZER
+}
+
+/// Whether an x86-64 graph of a `format` image analysed under `profile`
+/// reads the widened jump table forms: the analyzers
+/// [`ELF_X64_EH_ANALYZER`] and [`PE_UNWIND_IN_CODE_ANALYZER`].
+pub(crate) fn widened_x86_dispatch(profile: AnalysisProfile, format: &str) -> bool {
+    let analyzer = analyzer_version(profile, format, "x86_64", None);
+    analyzer == ELF_X64_EH_ANALYZER || analyzer == PE_UNWIND_IN_CODE_ANALYZER
 }
 
 fn analyzer_version(

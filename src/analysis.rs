@@ -3362,7 +3362,8 @@ fn infer_dispatches(
                 AnalysisProfile::PrePeRemappedSwitches => PeSwitchProfile::Reentry,
                 _ => PeSwitchProfile::Original,
             };
-            crate::jump_table::infer_all(image, graph, extended, pe_profile)
+            let widened = crate::store::widened_x86_dispatch(profile, &image.info.format);
+            crate::jump_table::infer_all(image, graph, extended, pe_profile, widened)
         }
         ("elf" | "macho" | "pe", "aarch64") => {
             let mut tables = crate::aarch64_jump_table::infer_all(image, graph, bounded_dispatch);

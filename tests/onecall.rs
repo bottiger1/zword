@@ -1356,6 +1356,96 @@ fn float_idioms_print_as_the_c_they_compile_from() {
     }
 }
 
+/// `tests/fixtures/switch_shapes` (see its README): jump table dispatches
+/// whose bounds check has an instruction before its branch, a `jae`
+/// branch, a shifted or unoptimised index, a reloaded memory selector or a
+/// shrink-wrapped prologue print as switches; a flag write or a write of
+/// the compared register before the branch leaves the jump unresolved; and
+/// the indirect jump of a devirtualised call in tail position is a tail call.
+#[test]
+fn guarded_dispatches_in_compiler_shapes_print_as_switches() {
+    for (
+        file,
+        [
+            gap,
+            shift,
+            unaligned,
+            o0,
+            below,
+            memory,
+            wrapped,
+            flags,
+            overwrite,
+            devirt,
+        ],
+    ) in [
+        (
+            "sw.so",
+            [
+                "0x1370", "0x13b0", "0x13f0", "0x1430", "0x1480", "0x14c0", "0x1500", "0x1560",
+                "0x15a0", "0x15e0",
+            ],
+        ),
+        (
+            "sw.dll",
+            [
+                "0x180001000",
+                "0x180001050",
+                "0x1800010a0",
+                "0x1800010f0",
+                "0x180001160",
+                "0x1800011b0",
+                "0x180001200",
+                "0x180001270",
+                "0x1800012c0",
+                "0x180001310",
+            ],
+        ),
+    ] {
+        let bytes_of = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/switch_shapes")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-switch-shapes-{file}"), &bytes_of);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for address in [gap, shift, unaligned, o0, below, memory, wrapped] {
+            let text = complete_row(&rows, file, address);
+            assert!(text.contains("switch ("), "{file} {address}: {text}");
+            assert!(!text.contains("__jump"), "{file} {address}: {text}");
+        }
+        // Every value the guard admits is a case, shifted or not: 0x1f and
+        // 0x1c are the last ones, 0x1d is not one.
+        let text = complete_row(&rows, file, shift);
+        assert!(text.contains("0x1f"), "{file} {shift}: {text}");
+        let text = complete_row(&rows, file, unaligned);
+        assert!(
+            text.contains("0x1c") && !text.contains("0x1d"),
+            "{file}: {text}"
+        );
+        // Arguments 3 to 7, rebased to the rows 0 to 4.
+        let text = complete_row(&rows, file, o0);
+        assert!(
+            text.contains("case 0:") && text.contains("case 4:") && !text.contains("case 5:"),
+            "{file} {o0}: {text}"
+        );
+        let text = complete_row(&rows, file, below);
+        assert!(
+            text.contains("case 4:") && !text.contains("case 5:"),
+            "{file} {below}: {text}"
+        );
+        for address in [flags, overwrite] {
+            let row = rows.iter().find(|row| row.0 == address).unwrap();
+            assert!(!row.2.contains("switch ("), "{file} {address}: {}", row.2);
+            assert!(row.2.contains("__jump"), "{file} {address}: {}", row.2);
+        }
+        let text = complete_row(&rows, file, devirt);
+        assert!(text.contains("/* tail call */"), "{file} {devirt}: {text}");
+        assert!(!text.contains("__jump"), "{file} {devirt}: {text}");
+    }
+}
+
 /// `tests/fixtures/inline_mem` (see its README): `rep stos` and `rep
 /// movs` with the direction flag clear print as the `memset` / `memcpy`
 /// they have the effect of; a fill whose bytes differ and a backward copy

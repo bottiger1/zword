@@ -1990,6 +1990,17 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
         image_convention,
         CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
     );
+    // A function that names no stack pointer leaves it as it was at entry
+    // at every jump. The first conversion below adds the variable (the
+    // callee reads it), which a later jump's observed values then lack.
+    let entry_stack =
+        stack_pointer(image_convention).is_some_and(|root| register(function, root).is_none());
+    let in_tail_position =
+        |function: &Function, values: &[(RetLoc, ValueId)], convention: CallConvention| {
+            in_tail_position(function, values, convention)
+                || (entry_stack
+                    && super::structure_tail::link_is_the_callers(function, values, convention))
+        };
     for index in 0..function.blocks.len() {
         let block = &function.blocks[index];
         if block.insn_count == 0 {

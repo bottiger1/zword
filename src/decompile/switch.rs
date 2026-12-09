@@ -433,7 +433,11 @@ fn recover_one(
         guard,
         cases,
         image: read.into_iter().collect(),
-        assumed: !evidence.assumptions.is_empty(),
+        // Every case was evaluated from the compared value itself, or from
+        // a load of the same bytes in the same memory state, so a reloaded
+        // selector is shown; a register kept across a call is assumed of
+        // every call the text shows.
+        assumed: evidence.assumes_beyond(true),
     })
 }
 

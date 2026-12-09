@@ -28,8 +28,8 @@ use iced_x86::{
 };
 
 use super::{
-    Dispatch, IndexRemapEvidence, JumpTableEntry, JumpTableEvidence, PeSwitchProfile,
-    SelectorProof, decode_any,
+    CONVENTION_NOTE_END, Dispatch, IndexRemapEvidence, JumpTableEntry, JumpTableEvidence,
+    PeSwitchProfile, RELOADED_SELECTOR_NOTE, SelectorProof, decode_any,
 };
 use crate::analysis::{FunctionGraph, InstructionRecord};
 use crate::image::Image;
@@ -40,6 +40,9 @@ const MAX_ENTRIES: u64 = 512;
 const MAX_DISPATCH_INSTRUCTIONS: usize = 12;
 /// Allows a short prologue between the bounds check and table load.
 const MAX_PROSPERO_DISPATCH_INSTRUCTIONS: usize = 16;
+/// Allows a shrink-wrapped prologue (pushes, frame setup, spills) between
+/// the guard and the table load.
+const MAX_WIDENED_DISPATCH_INSTRUCTIONS: usize = 24;
 /// Bound on data-flow block visits per block.
 const MAX_VISITS_PER_BLOCK: usize = 16;
 
@@ -420,6 +423,9 @@ enum Abstract {
     /// The zero-extended byte read from the selector map.
     RemappedIndex(u64),
     Constant(u64),
+    /// The whole register is the guarded selector times a row size, from
+    /// `lea r64, [index*scale]` (unoptimised GCC).
+    Scaled(u8),
     Row {
         table: u64,
         bytes: u8,
@@ -441,21 +447,39 @@ pub(super) fn infer(
     block: &crate::analysis::Block,
     prospero: bool,
     pe_profile: PeSwitchProfile,
+    widened: bool,
 ) -> Option<Dispatch> {
     let format = image.info.format.as_str();
-    let [.., compare_record, branch_record] = block.instructions.as_slice() else {
-        return None;
+    let branch_position = block.instructions.len().checked_sub(1)?;
+    let compare_position = if widened && !prospero {
+        guard_compare(block)?
+    } else {
+        branch_position.checked_sub(1)?
     };
+    let compare_record = &block.instructions[compare_position];
+    let branch_record = &block.instructions[branch_position];
     let compare = decode_any(compare_record)?;
     let branch = decode_any(branch_record)?;
-    if !matches!(branch.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64)
-        || compare.next_ip() != branch.ip()
+    // `cmp x, n; ja default` admits 0 ..= n; with `jae` (widened) the
+    // dispatch is reached for 0 ..= n - 1.
+    let below = widened && matches!(branch.code(), Code::Jae_rel8_64 | Code::Jae_rel32_64);
+    if !(below || matches!(branch.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64))
+        || (compare_position + 1 == branch_position && compare.next_ip() != branch.ip())
         || compare.mnemonic() != iced_x86::Mnemonic::Cmp
         || !plain(compare_record)
     {
         return None;
     }
-    let immediate_count = guarded_count(&compare);
+    let immediate_count = if below {
+        guarded_count(&compare)
+            .and_then(|count| count.checked_sub(1))
+            .filter(|count| *count > 0)
+    } else {
+        guarded_count(&compare)
+    };
+    if below && immediate_count.is_none() {
+        return None;
+    }
     if immediate_count.is_none()
         && (pe_profile != PeSwitchProfile::Bounds
             || !matches!(compare.code(), Code::Cmp_rm32_r32 | Code::Cmp_r32_rm32)
@@ -480,6 +504,35 @@ pub(super) fn infer(
         OpKind::Memory => (Selector::Memory, "memory".to_owned()),
         _ => return None,
     };
+    // Between the comparison and its branch: nothing that writes the flags
+    // (checked by `guard_compare`) or the compared register, or the
+    // registers that address a compared memory operand. A store there is
+    // covered by the reloaded selector's assumption, which a switch shows
+    // only when the decompiler proves both loads read one memory state.
+    for record in &block.instructions[compare_position + 1..branch_position] {
+        let instruction = decode_any(record)?;
+        let mut factory = InstructionInfoFactory::new();
+        let info = factory.info(&instruction);
+        let writes_selector = info.used_registers().iter().any(|used| {
+            !matches!(
+                used.access(),
+                OpAccess::Read | OpAccess::CondRead | OpAccess::None
+            ) && match selector {
+                Selector::Register { index, .. } => gpr(used.register()) == Some(index),
+                // The registers that address the compared operand.
+                Selector::Memory => {
+                    [compare.memory_base(), compare.memory_index()]
+                        .iter()
+                        .any(|register| {
+                            gpr(*register).is_some() && gpr(*register) == gpr(used.register())
+                        })
+                }
+            }
+        });
+        if writes_selector {
+            return None;
+        }
+    }
     let default_address = branch.near_branch_target();
     let fallthrough = branch.next_ip();
     let dispatch = graph
@@ -488,6 +541,8 @@ pub(super) fn infer(
         .find(|candidate| candidate.start == fallthrough)?;
     let max_instructions = if prospero {
         MAX_PROSPERO_DISPATCH_INSTRUCTIONS
+    } else if widened {
+        MAX_WIDENED_DISPATCH_INSTRUCTIONS
     } else {
         MAX_DISPATCH_INSTRUCTIONS
     };
@@ -521,7 +576,7 @@ pub(super) fn infer(
         }
         None => return None,
     };
-    let mut state = facts.at(format, block, block.instructions.len() - 2)?;
+    let mut state = facts.at(format, block, branch_position)?;
     let mut assumptions = Vec::new();
     let mut alternate_guard_address = None;
     if prospero {
@@ -592,6 +647,54 @@ pub(super) fn infer(
             _ => Abstract::Low(bits),
         };
     }
+    let evaluated = evaluate_dispatch(
+        dispatch, &compare, selector, count, registers, pe_profile, widened,
+    );
+    let (evaluated, count, selector_proof, selector_name) = match (evaluated, selector) {
+        (Some(evaluated), _) => (evaluated, count, selector_proof, selector_name),
+        // The dispatch indexes the table with the compared value shifted
+        // right, computed before the guard: `mov eax, esi; shr eax, 3;
+        // cmp esi, 0x2f; ja default`.
+        (None, Selector::Register { index, bits: 32 }) if widened && selector_proof.is_none() => {
+            shifted_index(block, compare_position, branch_position, index)
+                .into_iter()
+                .find_map(|(derived, shift, calculations)| {
+                    let rows = ((count - 1) >> shift) + 1;
+                    let mut shifted = registers;
+                    shifted[index] = Abstract::Unknown;
+                    shifted[derived] = Abstract::Index;
+                    let derived_selector = Selector::Register {
+                        index: derived,
+                        bits: 32,
+                    };
+                    let evaluated = evaluate_dispatch(
+                        dispatch,
+                        &compare,
+                        derived_selector,
+                        rows,
+                        shifted,
+                        pe_profile,
+                        widened,
+                    )?;
+                    let proof = SelectorProof::RoundedUnsigned {
+                        compare_address: compare.ip(),
+                        source: selector_name.clone(),
+                        input_upper_bound: count - 1,
+                        addend: 0,
+                        mask: u64::MAX,
+                        shift,
+                        calculation_addresses: calculations,
+                    };
+                    Some((
+                        evaluated,
+                        rows,
+                        Some(proof),
+                        REGISTER_NAMES[derived].to_owned(),
+                    ))
+                })?
+        }
+        (None, _) => return None,
+    };
     let EvaluatedDispatch {
         jump,
         table_address,
@@ -599,7 +702,7 @@ pub(super) fn infer(
         signed,
         base,
         remap_address,
-    } = evaluate_dispatch(dispatch, &compare, selector, count, registers, pe_profile)?;
+    } = evaluated;
     let dispatch_end = jump.next_ip();
     let guarded_start = compare.ip();
     let valid_destination = |address: u64| {
@@ -713,7 +816,7 @@ pub(super) fn infer(
     assumptions.dedup();
     for index in assumptions {
         notes.push(format!(
-            "{} keeps its value across a call, as the {} calling convention requires",
+            "{} keeps its value across a call, as the {} {CONVENTION_NOTE_END}",
             REGISTER_NAMES[index],
             if format == "pe" {
                 "Microsoft x64"
@@ -728,10 +831,7 @@ pub(super) fn infer(
         );
     }
     if selector == Selector::Memory {
-        notes.push(
-            "the compared memory operand holds the same value when the dispatch reloads it"
-                .to_owned(),
-        );
+        notes.push(RELOADED_SELECTOR_NOTE.to_owned());
     }
     Some(Dispatch {
         jump_address: jump.ip(),
@@ -753,6 +853,161 @@ pub(super) fn infer(
             assumptions: notes,
         },
     })
+}
+
+/// Most instructions between a guard's comparison and its branch.
+const MAX_GUARD_GAP: usize = 12;
+
+/// The position of the comparison whose flags the block's final branch
+/// tests: the last instruction before the branch that writes the flags,
+/// when every instruction after it falls through, is decoded without
+/// prefixes and writes no flag (Intel SDM volume 1, section 3.4.3: only
+/// flag writes change what a conditional branch tests). The caller checks
+/// that they leave the compared value alone.
+fn guard_compare(block: &crate::analysis::Block) -> Option<usize> {
+    let branch_position = block.instructions.len().checked_sub(1)?;
+    let mut expected = block.instructions[branch_position].address;
+    for position in (0..branch_position).rev().take(MAX_GUARD_GAP + 1) {
+        let record = &block.instructions[position];
+        let instruction = decode_any(record)?;
+        if instruction.next_ip() != expected {
+            return None;
+        }
+        expected = instruction.ip();
+        if instruction.rflags_modified() != 0 {
+            return Some(position);
+        }
+        if !plain(record)
+            || instruction.flow_control() != FlowControl::Next
+            || matches!(record.flow.as_str(), "call" | "indirect_call")
+        {
+            return None;
+        }
+    }
+    None
+}
+
+/// Registers that hold the compared 32-bit register shifted right at the
+/// guard's branch, from the guard block's own instructions: `mov r32, s32`
+/// copies the low DWORD and zero-extends it (Intel SDM volume 1, section
+/// 3.4.1.1); `shr r32, imm` shifts the low DWORD and zero-extends the
+/// result. Each candidate is the register, the shift relative to the
+/// compared value, and the addresses of the instructions that computed it.
+fn shifted_index(
+    block: &crate::analysis::Block,
+    compare_position: usize,
+    branch_position: usize,
+    selector: usize,
+) -> Vec<(usize, u8, Vec<u64>)> {
+    // Per register: an origin (a value the block cannot see into) and, when
+    // known, the right shift of that origin's low DWORD it holds
+    // zero-extended. `None` is the whole origin.
+    #[derive(Clone)]
+    struct Symbol {
+        origin: usize,
+        shift: Option<u8>,
+        addresses: Vec<u64>,
+    }
+    let mut symbols: Vec<Symbol> = (0..16)
+        .map(|origin| Symbol {
+            origin,
+            shift: None,
+            addresses: Vec::new(),
+        })
+        .collect();
+    let mut fresh = 16;
+    let mut compared = None;
+    let mut factory = InstructionInfoFactory::new();
+    for (position, record) in block.instructions[..branch_position].iter().enumerate() {
+        if position == compare_position {
+            let symbol = &symbols[selector];
+            compared = Some((symbol.origin, symbol.shift.unwrap_or(0)));
+            continue;
+        }
+        let Some(instruction) = decode_any(record) else {
+            return Vec::new();
+        };
+        if matches!(record.flow.as_str(), "call" | "indirect_call") || !plain(record) {
+            return Vec::new();
+        }
+        let register_source = instruction.op_count() == 2
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op1_kind() == OpKind::Register;
+        let derived = match instruction.code() {
+            Code::Mov_r32_rm32 | Code::Mov_rm32_r32 if register_source => {
+                gpr(instruction.op1_register()).map(|source| {
+                    let symbol = &symbols[source];
+                    let mut addresses = symbol.addresses.clone();
+                    addresses.push(instruction.ip());
+                    Symbol {
+                        origin: symbol.origin,
+                        shift: Some(symbol.shift.unwrap_or(0)),
+                        addresses,
+                    }
+                })
+            }
+            Code::Shr_rm32_imm8 | Code::Shr_rm32_1
+                if instruction.op0_kind() == OpKind::Register =>
+            {
+                let amount = if instruction.code() == Code::Shr_rm32_1 {
+                    1
+                } else {
+                    instruction.immediate8() & 31
+                };
+                gpr(instruction.op0_register()).and_then(|target| {
+                    let symbol = &symbols[target];
+                    let shift = symbol.shift.unwrap_or(0).checked_add(amount)?;
+                    (shift < 32).then(|| {
+                        let mut addresses = symbol.addresses.clone();
+                        addresses.push(instruction.ip());
+                        Symbol {
+                            origin: symbol.origin,
+                            shift: Some(shift),
+                            addresses,
+                        }
+                    })
+                })
+            }
+            _ => None,
+        };
+        let info = factory.info(&instruction);
+        for used in info.used_registers() {
+            if matches!(
+                used.access(),
+                OpAccess::Read | OpAccess::CondRead | OpAccess::None
+            ) {
+                continue;
+            }
+            if let Some(index) = gpr(used.register()) {
+                symbols[index] = Symbol {
+                    origin: fresh,
+                    shift: None,
+                    addresses: Vec::new(),
+                };
+                fresh += 1;
+            }
+        }
+        if let (Some(symbol), Some(target)) = (
+            derived,
+            (instruction.op0_kind() == OpKind::Register)
+                .then(|| gpr(instruction.op0_register()))
+                .flatten(),
+        ) {
+            symbols[target] = symbol;
+        }
+    }
+    let Some((origin, base)) = compared else {
+        return Vec::new();
+    };
+    symbols
+        .iter()
+        .enumerate()
+        .filter_map(|(index, symbol)| {
+            let shift = symbol.shift?;
+            (index != selector && symbol.origin == origin && shift > base)
+                .then(|| (index, shift - base, symbol.addresses.clone()))
+        })
+        .collect()
 }
 
 fn guarded_count(compare: &Instruction) -> Option<u64> {
@@ -785,12 +1040,15 @@ fn evaluate_dispatch(
     count: u64,
     mut registers: [Abstract; 16],
     pe_profile: PeSwitchProfile,
+    widened: bool,
 ) -> Option<EvaluatedDispatch> {
     let mut expected = dispatch.start;
     let [setup @ .., jump_record] = dispatch.instructions.as_slice() else {
         return None;
     };
-    for (position, record) in setup.iter().enumerate() {
+    // Instructions stepped so far, not counting NOPs.
+    let mut position = 0;
+    for record in setup {
         if record.address != expected {
             return None;
         }
@@ -804,6 +1062,9 @@ fn evaluate_dispatch(
         if pe_profile == PeSwitchProfile::Bounds
             && instruction.mnemonic() == iced_x86::Mnemonic::Nop
         {
+            if !widened {
+                position += 1;
+            }
             continue;
         }
         if !plain(record) {
@@ -816,8 +1077,10 @@ fn evaluate_dispatch(
             position,
             count,
             pe_profile,
+            widened,
             &mut registers,
         )?;
+        position += 1;
     }
     if jump_record.address != expected {
         return None;
@@ -941,6 +1204,7 @@ pub(super) fn replay_from_guard(graph: &FunctionGraph, table: &Dispatch) -> Opti
         } else {
             PeSwitchProfile::Original
         },
+        false,
     )?;
     (jump.ip() == table.jump_address
         && address == table.evidence.table_address
@@ -1000,6 +1264,19 @@ fn row_address(
     if instruction.memory_index().size() != 8 {
         return None;
     }
+    // `[scaled + table*1]` or `[table + scaled*1]`: one register holds the
+    // selector already multiplied by the row size, the other the table.
+    if instruction.memory_index_scale() == 1 && instruction.memory_base().size() == 8 {
+        let base = gpr(instruction.memory_base())?;
+        let displacement = instruction.memory_displacement64();
+        match (registers[base], registers[index]) {
+            (Abstract::Scaled(scale), Abstract::Constant(table))
+            | (Abstract::Constant(table), Abstract::Scaled(scale)) => {
+                return Some((table.wrapping_add(displacement), scale, None));
+            }
+            _ => {}
+        }
+    }
     let remap_address = match registers[index] {
         Abstract::Index => None,
         Abstract::RemappedIndex(address) => Some(address),
@@ -1019,7 +1296,11 @@ fn row_address(
 }
 
 /// Apply one dispatch instruction to the abstract registers. `None` when
-/// the instruction does something this recovery does not follow.
+/// the instruction does something this recovery does not follow. With
+/// `widened`, an instruction that overwrites a followed register (a
+/// shrink-wrapped prologue between the guard and the table load) leaves
+/// that register unknown instead.
+#[allow(clippy::too_many_arguments)]
 fn step(
     instruction: &Instruction,
     compare: &Instruction,
@@ -1027,6 +1308,7 @@ fn step(
     position: usize,
     count: u64,
     pe_profile: PeSwitchProfile,
+    widened: bool,
     registers: &mut [Abstract; 16],
 ) -> Option<()> {
     let destination = |instruction: &Instruction| {
@@ -1055,10 +1337,11 @@ fn step(
             && instruction.memory_displacement64() == compare.memory_displacement64()
             && instruction.segment_prefix() == compare.segment_prefix()
             && compare.memory_size().size() as u32 * 8 == bits
-            && instruction
-                .memory_base()
-                .full_register()
-                .ne(&instruction.op0_register().full_register())
+            && (widened
+                || instruction
+                    .memory_base()
+                    .full_register()
+                    .ne(&instruction.op0_register().full_register()))
     };
     let index_of = |value: Option<Abstract>, bits: u8| match value {
         Some(Abstract::Index) => true,
@@ -1099,12 +1382,37 @@ fn step(
         Code::Movsx_r64_rm8 | Code::Movsx_r32_rm8 if instruction.op1_kind() == OpKind::Register => {
             (count <= 1 << 7 && index_of(source(registers), 8)).then_some(Abstract::Index)
         }
-        Code::Cdqe => {
-            (count <= 1 << 31 && index_of(Some(registers[0]), 32)).then_some(Abstract::Index)
-        }
+        // CDQE after a 32-bit row load sign-extends the row, as MOVSXD
+        // would have (unoptimised GCC).
+        Code::Cdqe => match registers[0] {
+            Abstract::Row {
+                table,
+                bytes: 4,
+                signed: false,
+                remap_address: None,
+            } if widened => Some(Abstract::Row {
+                table,
+                bytes: 4,
+                signed: true,
+                remap_address: None,
+            }),
+            _ => (count <= 1 << 31 && index_of(Some(registers[0]), 32)).then_some(Abstract::Index),
+        },
         Code::Lea_r64_m if instruction.is_ip_rel_memory_operand() => {
             Some(Abstract::Constant(instruction.ip_rel_memory_address()))
         }
+        Code::Lea_r64_m
+            if widened
+                && instruction.memory_base() == Register::None
+                && instruction.memory_displacement64() == 0
+                && matches!(instruction.memory_index_scale(), 4 | 8)
+                && instruction.memory_index().size() == 8
+                && gpr(instruction.memory_index())
+                    .is_some_and(|index| registers[index] == Abstract::Index) =>
+        {
+            Some(Abstract::Scaled(instruction.memory_index_scale() as u8))
+        }
+
         // A load of a table row. Any other load (a spill reloaded between
         // the guard and the jump, `mov r10, [rbp-0x60]`) is no row: it is
         // judged below like any other instruction, by what it writes.
@@ -1177,7 +1485,9 @@ fn step(
                     continue;
                 }
                 if let Some(index) = gpr(used.register()) {
-                    if !matches!(registers[index], Abstract::Unknown) {
+                    if widened {
+                        registers[index] = Abstract::Unknown;
+                    } else if !matches!(registers[index], Abstract::Unknown) {
                         return None;
                     }
                 }
@@ -1360,6 +1670,7 @@ mod tests {
                 position,
                 11,
                 PeSwitchProfile::Original,
+                false,
                 &mut registers,
             )
             .unwrap_or_else(|| panic!("stopped at {address:#x}"));
@@ -1387,6 +1698,7 @@ mod tests {
                 0,
                 11,
                 PeSwitchProfile::Original,
+                false,
                 &mut followed
             )
             .is_none()
@@ -1413,7 +1725,7 @@ mod tests {
         registers[8] = Abstract::Index;
         registers[10] = Abstract::Constant(0x180000000);
         let evaluate = |block: &Block, profile| {
-            evaluate_dispatch(block, &compare, selector, 16, registers, profile)
+            evaluate_dispatch(block, &compare, selector, 16, registers, profile, false)
         };
         assert!(evaluate(&block, PeSwitchProfile::Remapped).is_none());
         let dispatch = evaluate(&block, PeSwitchProfile::Bounds).unwrap();
@@ -1426,6 +1738,62 @@ mod tests {
         ];
         block.instructions[0] = record(0x1008, &write);
         assert!(evaluate(&block, PeSwitchProfile::Bounds).is_none());
+    }
+
+    /// `mov eax, esi; shr eax, 3; cmp esi, 0x2f; ja`: EAX holds the
+    /// compared value shifted right by 3. A later write of EAX, or a write
+    /// of ESI between the copy and the comparison, leaves no candidate.
+    #[test]
+    fn a_shifted_copy_of_the_compared_register_indexes_the_table() {
+        let block = |middle: &[&[u8]]| {
+            let mut instructions = Vec::new();
+            let mut address = 0x1000;
+            for bytes in [&[0x89u8, 0xf0][..], &[0xc1, 0xe8, 0x03]]
+                .into_iter()
+                .chain(middle.iter().copied())
+                .chain([&[0x83u8, 0xfe, 0x2f][..], &[0x77, 0x10]])
+            {
+                instructions.push(record(address, bytes));
+                address += bytes.len() as u64;
+            }
+            Block {
+                start: 0x1000,
+                instructions,
+                successors: vec![],
+            }
+        };
+        let plain = block(&[]);
+        let compare = plain.instructions.len() - 2;
+        assert_eq!(guard_compare(&plain), Some(compare));
+        let found = shifted_index(&plain, compare, compare + 1, 6);
+        assert_eq!(found, vec![(0, 3, vec![0x1000, 0x1002])]);
+        // shr eax, 1 again: the shifts add up.
+        let twice = block(&[&[0xd1, 0xe8]]);
+        let compare = twice.instructions.len() - 2;
+        assert_eq!(shifted_index(&twice, compare, compare + 1, 6)[0].1, 4);
+        // mov esi, 1 (BE 01 00 00 00) after the copy: another value.
+        let rewritten = block(&[&[0xbe, 1, 0, 0, 0]]);
+        let compare = rewritten.instructions.len() - 2;
+        assert!(shifted_index(&rewritten, compare, compare + 1, 6).is_empty());
+    }
+
+    /// Only instructions that write no flag may separate a guard's
+    /// comparison from its branch.
+    #[test]
+    fn the_guard_comparison_is_the_last_flag_write_before_the_branch() {
+        let records = |middle: &[u8]| Block {
+            start: 0x1000,
+            instructions: vec![
+                record(0x1000, &[0x83, 0xff, 0x07]),
+                record(0x1003, middle),
+                record(0x1003 + middle.len() as u64, &[0x77, 0x10]),
+            ],
+            successors: vec![],
+        };
+        // mov rbp, rsp (48 89 E5) writes no flag.
+        assert_eq!(guard_compare(&records(&[0x48, 0x89, 0xe5])), Some(0));
+        // test esi, esi (85 F6) does: it is what the branch tests.
+        assert_eq!(guard_compare(&records(&[0x85, 0xf6])), Some(1));
     }
 
     #[test]
