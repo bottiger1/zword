@@ -830,7 +830,7 @@ fn try_regions_mark_the_calls_their_landing_pads_cover() {
     };
     let three = text("0x1da0");
     for line in [
-        "    // try region 1 covers the calls of the next line: exceptions from its calls go to landing_pad_1dd1, which catches zoo::Animal, char const*, any type\n    uint64_t v1 = (uint32_t)sub_1f50(?);\n",
+        "    // try region 1 covers the calls of the next line: exceptions from its calls go to landing_pad_1dd1, which catches zoo::Animal, char const*, any type\n    uint64_t v1 = (uint32_t)risky(?);\n",
         "// landing pad 0x1dd1 (catch or filter, try region 1): ",
         "// observed: the action chain, in order: zoo::Animal (rdx = 3), char const* (rdx = 2), any type (rdx = 1)\n",
     ] {
@@ -859,6 +859,58 @@ fn try_regions_mark_the_calls_their_landing_pads_cover() {
         swept.contains("    // try region 1 covers the calls of the next line: "),
         "{swept}"
     );
+}
+
+/// `tests/fixtures/cxx_calls` (see its README): calls through PLT entries
+/// whose relocations bind symbols the object defines are named by those
+/// symbols, printed as the C++ names they decode to, in the callers and in
+/// the entries themselves.
+#[test]
+fn calls_through_plt_entries_print_the_cxx_names_they_bind() {
+    let bytes =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cxx_calls/calls.so"))
+            .unwrap();
+    let cold = Cold::new("onecall-cxx-calls", &bytes);
+    let text = |address: &str| {
+        let answer = cold.cold("decompile", &[address]);
+        settled(&answer);
+        answer["pseudocode"].as_str().unwrap().to_owned()
+    };
+    for (address, lines) in [
+        (
+            "0x1b90",
+            &[
+                "zoo::Animal::count(rdi, 7);\n",
+                "zoo::Animal::count((uint32_t)rdi, 9)",
+            ][..],
+        ),
+        ("0x1bd0", &["    zoo::make_trio(&local_20, rdi);\n"]),
+        ("0x1c40", &["pick_long(rdi, 5);\n", "pick_long(rdi, 6)"]),
+        (
+            "0x1c70",
+            &[
+                "    zoo::Animal::Animal(&local_20",
+                "    zoo::Animal::operator_aS(rdi, &local_20);\n",
+                "zoo::Animal::~Animal(&local_20);\n",
+            ],
+        ),
+        (
+            "0x1cd0",
+            &[
+                "// name: zoo::Animal::walk\n",
+                "    return zoo::Animal::walk(?); /* tail call */\n",
+            ],
+        ),
+    ] {
+        let shown = text(address);
+        for line in lines {
+            assert!(shown.contains(line), "{address}: {shown}");
+        }
+        assert!(!shown.contains("_Z"), "{shown}");
+        assert!(!shown.contains("sub_1d"), "{shown}");
+    }
+    let plains = text("0x1c00");
+    assert_eq!(plains.matches(" plain(").count(), 2, "{plains}");
 }
 
 /// `tests/fixtures/void_returns` (see its README): a result each caller

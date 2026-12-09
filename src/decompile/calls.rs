@@ -1825,13 +1825,18 @@ pub fn import_name(target: &PeImportTarget) -> String {
 }
 
 /// The name an import is printed under: the qualified name of a decorated
-/// C++ import, which `crate::demangle_msvc` reads from the decoration, and
-/// [`import_name`] otherwise. The decorated name stays in the provenance.
+/// C++ import, which `crate::demangle_msvc` reads from an MSVC decoration
+/// and `callees::itanium_qualified_name` from an Itanium one (an ELF slot's
+/// relocation symbol), and [`import_name`] otherwise. The decorated name
+/// stays in the provenance.
 pub fn import_display_name(target: &PeImportTarget) -> String {
     target
         .name
         .as_ref()
-        .and_then(|name| crate::demangle_msvc::qualified_name(&name.text))
+        .and_then(|name| {
+            crate::demangle_msvc::qualified_name(&name.text)
+                .or_else(|| super::callees::itanium_qualified_name(&name.text))
+        })
         .map(|qualified| super::callees::c_identifier(&qualified))
         .unwrap_or_else(|| import_name(target))
 }

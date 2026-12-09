@@ -1429,6 +1429,26 @@ fn decorated_imports_are_printed_qualified() {
         import_display_name(&target("??$Make@H@@YAXXZ")),
         import_name(&target("??$Make@H@@YAXXZ"))
     );
+    // An Itanium decoration (an ELF slot's relocation symbol) is read as
+    // `display_name` reads a table's: templates and operators included;
+    // a special name and an undecodable one stay raw.
+    assert_eq!(
+        import_display_name(&target("_ZN3zoo6Animal4walkEl")),
+        "zoo::Animal::walk"
+    );
+    assert_eq!(
+        import_display_name(&target("_ZN3zoo6AnimalaSERKS0_")),
+        "zoo::Animal::operator_aS"
+    );
+    assert_eq!(
+        import_display_name(&target("_Z4pickIlET_S0_S0_")),
+        "pick_long"
+    );
+    assert_eq!(
+        import_display_name(&target("_ZTVN3zoo6AnimalE")),
+        "_ZTVN3zoo6AnimalE"
+    );
+    assert_eq!(import_display_name(&target("_ZN3zoo")), "_ZN3zoo");
 }
 
 #[test]

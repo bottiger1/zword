@@ -77,7 +77,7 @@ const ARC_CONTRACT_NAMES_VERSION: &str = "callee-names-v11";
 /// graph artifacts and function indexes keep their identifiers. Bump it in
 /// every change that alters what a native profile prints, so results stored
 /// by an earlier build are recomputed instead of served.
-pub const FORK_REVISION: &str = "fork/56";
+pub const FORK_REVISION: &str = "fork/57";
 /// Symbol rows read in all.
 const MAX_SYMBOL_ROWS: usize = 1_000_000;
 /// Name text kept from the symbol tables in all.
@@ -565,6 +565,10 @@ pub struct CalleeNames {
     /// later read them; earlier rows keep the names they printed.
     guard_dispatch_starts: BTreeSet<u64>,
     guard_dispatch_slots: BTreeSet<u64>,
+    /// PLT entries named by a relocation that binds a symbol the image
+    /// defines (see `Builder::elf_stubs`): they name calls, but a jump to
+    /// one is not taken for a tail call by their name alone.
+    defined_stubs: BTreeSet<u64>,
     /// Import slots of data objects (ELF `STT_OBJECT` imports): the slot
     /// holds the variable's address, so a call through the pointer the
     /// variable holds is a call through the variable.
@@ -1034,26 +1038,39 @@ pub fn display_name(raw: &str, format: &str) -> String {
     if let Some(qualified) = crate::demangle_msvc::qualified_name(name) {
         return c_identifier(&qualified);
     }
+    if let Some(qualified) = itanium_qualified_name(name) {
+        return c_identifier(&qualified);
+    }
     if let Some((text, _)) = crate::symbols::demangle(name) {
         return c_identifier(&text);
+    }
+    c_identifier(name)
+}
+
+/// The qualified name of the entity an Itanium C++ symbol (`_Z...`, as the
+/// table stores it) denotes, as [`display_name`] prints it before
+/// [`c_identifier`]; `None` for any other name and for a special name
+/// (`vtable for X`), which names no function.
+pub fn itanium_qualified_name(name: &str) -> Option<String> {
+    if !name.starts_with("_Z") {
+        return None;
+    }
+    if let Some((text, _)) = crate::symbols::demangle(name) {
+        return Some(text);
     }
     // `_ZL<length><name>`: an entity with internal linkage, which some
     // demanglers reject; the `L` only says the symbol is file-local.
     if let Some(rest) = name.strip_prefix("_ZL")
         && let Some((text, _)) = crate::symbols::demangle(&format!("_Z{rest}"))
     {
-        return c_identifier(&text);
+        return Some(text);
     }
     // Templates, substitutions, operators and ABI tags: the full Itanium
     // decoder (`classes::demangle`, c++filt's text), the entity's qualified
-    // name. A special name (`vtable for X`) names no function.
-    if name.starts_with("_Z")
-        && let Some(symbol) = crate::classes::demangle::itanium_symbol(name)
-        && symbol.special.is_none()
-    {
-        return c_identifier(&symbol.qualified);
-    }
-    c_identifier(name)
+    // name.
+    crate::classes::demangle::itanium_symbol(name)
+        .filter(|symbol| symbol.special.is_none())
+        .map(|symbol| symbol.qualified)
 }
 
 /// The Itanium C++ ABI's code of the operator spelled at the start of
@@ -1239,6 +1256,7 @@ impl CalleeNames {
             delay_thunks: Vec::new(),
             guard_dispatch_starts: BTreeSet::new(),
             guard_dispatch_slots: BTreeSet::new(),
+            defined_stubs: BTreeSet::new(),
         };
         builder.go(image);
         match image.info.format.as_str() {
@@ -1663,6 +1681,9 @@ impl CalleeSource for CalleeNames {
             return self.dyld_target(address).map(|_| calls::Start::Function);
         };
         let entry = Some(entry).filter(|entry| !entry.source.inferred())?;
+        if entry.source == NameSource::ImportStub && self.defined_stubs.contains(&address) {
+            return None;
+        }
         // Go's table names Go functions only (a Go method may be called
         // `cold`); the split-fragment spelling is a C compiler's.
         Some(if entry.source == NameSource::GoRuntime {
@@ -2639,6 +2660,7 @@ struct Builder {
     delay_thunks: Vec<(u64, (u64, u64))>,
     guard_dispatch_starts: BTreeSet<u64>,
     guard_dispatch_slots: BTreeSet<u64>,
+    defined_stubs: BTreeSet<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -3687,13 +3709,24 @@ impl Builder {
     }
 
     /// PLT entries: the first jump of an entry in `.plt`, `.plt.sec` or
-    /// `.plt.got` goes through the slot its relocation names.
+    /// `.plt.got` goes through the slot its relocation names. A slot whose
+    /// `JUMP_SLOT`/`GLOB_DAT` relocation binds a symbol the image defines
+    /// itself (a call to an exported function that the link left
+    /// interposable) has no import row; its stub takes the relocation's
+    /// symbol all the same, which is what the loader binds it to. Such a
+    /// stub names the calls to it only: a jump to it stays where the
+    /// function's graph puts it, as it did when the stub had no name.
     fn elf_stubs(&mut self, image: &Image, root: &Path, snapshot: &Path) {
-        let named: HashMap<u64, String> = self
+        let mut named: HashMap<u64, (String, bool)> = self
             .slots
             .iter()
-            .map(|(slot, name, _)| (*slot, name.clone()))
+            .map(|(slot, name, _)| (*slot, (name.clone(), true)))
             .collect();
+        for (slot, bound) in image.import_slots() {
+            if let Some((name, _)) = &bound.name {
+                named.entry(*slot).or_insert_with(|| (name.clone(), false));
+            }
+        }
         if named.is_empty() {
             return;
         }
@@ -3744,9 +3777,12 @@ impl Builder {
             }
         }
         for (entry, slot) in found {
-            if let Some(name) = named.get(&slot) {
+            if let Some((name, imported)) = named.get(&slot) {
                 self.candidates
                     .push((entry, NameSource::ImportStub, name.clone(), None));
+                if !imported {
+                    self.defined_stubs.insert(entry);
+                }
             }
         }
     }
@@ -3828,6 +3864,7 @@ impl Builder {
             delay_thunks: self.delay_thunks.into_iter().collect(),
             guard_dispatch_starts: self.guard_dispatch_starts,
             guard_dispatch_slots: self.guard_dispatch_slots,
+            defined_stubs: self.defined_stubs,
             data_slots: self
                 .data_slots
                 .into_iter()
