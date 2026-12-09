@@ -1206,10 +1206,6 @@ fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatL
                 scalar(written_lane(function, *b, depth + 1)),
             ) {
                 (Some(left), Some(right)) => (left == right).then_some(left),
-                // A lane moved into the upper lanes beside it (a shuffle
-                // gathering lanes) makes a vector.
-                (_, None) if fills_upper_lanes(function, *b, 0) => None,
-                (None, _) if fills_upper_lanes(function, *a, 0) => None,
                 (lane, None) | (None, lane) => lane,
             }
         }
@@ -1275,22 +1271,6 @@ fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatL
             lane
         }
         _ => None,
-    }
-}
-
-/// Whether the 128-bit `value` puts something above its low 64 bits'
-/// first lane: a lane shifted up by a whole lane or more, or inserted
-/// there, as the lifter gathers the lanes of a shuffle.
-fn fills_upper_lanes(function: &Function, value: ValueId, depth: u8) -> bool {
-    match function.value(value).op {
-        Op::Bin(BinaryOp::ShiftLeft, _, count) => {
-            matches!(function.value(count).op, Op::Const(count) if count != 0)
-        }
-        Op::Bin(BinaryOp::Or, a, b) if depth < 4 => {
-            fills_upper_lanes(function, a, depth + 1) || fills_upper_lanes(function, b, depth + 1)
-        }
-        Op::Insert { lo, .. } => lo >= 32,
-        _ => false,
     }
 }
 

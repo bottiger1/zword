@@ -1582,20 +1582,28 @@ fn sse_shuffles_print_as_their_intrinsics() {
         (
             "vectors.so",
             vec![
+                // A System V return keeps the low lane: the register may hold a
+                // float result.
                 (
                     "0x27b0",
-                    "return /*xmm0*/ _mm_shuffle_ps(xmm0, xmm1, _MM_SHUFFLE(1, 0, 3, 2));",
+                    "return /*float*/ __float_bits(_mm_cvtss_f32(_mm_shuffle_ps(xmm0, xmm1, _MM_SHUFFLE(1, 0, 3, 2))));",
                 ),
-                ("0x27c0", "return /*xmm0*/ _mm_unpacklo_ps(xmm0, xmm1);"),
-                ("0x27d0", "return /*xmm0*/ _mm_unpackhi_ps(xmm0, xmm1);"),
+                (
+                    "0x27c0",
+                    "return /*float*/ __float_bits(_mm_cvtss_f32(xmm0));",
+                ),
+                (
+                    "0x27d0",
+                    "return /*float*/ __float_bits(_mm_cvtss_f32(_mm_unpackhi_ps(xmm0, xmm1)));",
+                ),
                 ("0x27f0", "return /*xmm0*/ _mm_movelh_ps(xmm0, xmm1);"),
                 (
                     "0x2800",
-                    "return /*xmm0*/ _mm_shuffle_ps(v1, v1, _MM_SHUFFLE(0, 0, 0, 0));",
+                    "return /*float*/ __float_bits(_mm_cvtss_f32(v1));",
                 ),
                 (
                     "0x2810",
-                    "return /*xmm0*/ _mm_shuffle_ps(xmm0, xmm0, _MM_SHUFFLE(0, 3, 2, 1));",
+                    "return /*float*/ __float_bits(_mm_cvtss_f32(_mm_shuffle_ps(xmm0, xmm0, _MM_SHUFFLE(0, 3, 2, 1))));",
                 ),
                 (
                     "0x2820",
