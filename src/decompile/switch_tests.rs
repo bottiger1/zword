@@ -800,3 +800,55 @@ fn a_store_between_guard_and_reload_keeps_the_indirect_jump() {
     assert!(!source.contains("switch ("), "{source}");
     assert!(source.contains("__jump_indirect"), "{source}");
 }
+
+/// Under the readable-structure layer a dispatch that stays an indirect
+/// jump says which condition of the switch rule it does not meet, in the
+/// text and in the function's unknowns.
+#[test]
+fn a_refused_dispatch_says_why_it_is_no_switch() {
+    let current = crate::decompile::profile::current();
+    let mut disagreeing = evidence(&[0x10, 0x20, 0x10, 0x30]);
+    disagreeing.entries[3].bytes = "1000000000000000".to_owned();
+    let mut signed = defaulted_dispatch();
+    let Effect::Branch { condition, .. } = &mut signed.blocks[0].instructions[2].effects[0] else {
+        panic!("the guard's branch");
+    };
+    *condition = Some("g".to_owned());
+    for (name, ir, table, reason) in [
+        (
+            "bytes",
+            table_dispatch(),
+            disagreeing,
+            "the target computed for some index is not the table's destination",
+        ),
+        (
+            "rows",
+            table_dispatch(),
+            evidence(&[0x10, 0x20, 0x10]),
+            "the guard's bound differs from the table's rows",
+        ),
+        (
+            "signed",
+            signed,
+            evidence(&[0x10, 0x100, 0x20]),
+            "the block before the dispatch does not compare the index with a constant",
+        ),
+    ] {
+        let output = run_profile(&ir, Some(pe_side(3, table.clone())), current);
+        let printed = text(&output);
+        assert!(
+            printed.contains(&format!("; not a switch: {reason} */")),
+            "{name}: {printed}"
+        );
+        assert!(
+            output.decompilation.unknowns.iter().any(|unknown| unknown
+                .reason
+                .ends_with(&format!("(not a switch: {reason})"))),
+            "{name}: {:?}",
+            output.decompilation.unknowns
+        );
+        // The native profile keeps the text it had.
+        let printed = text(&run(&ir, Some(pe_side(3, table))));
+        assert!(!printed.contains("not a switch"), "{name}: {printed}");
+    }
+}

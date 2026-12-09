@@ -615,6 +615,9 @@ struct Printer<'a> {
     /// The readable-declarations layer and a `void` definition: a tail
     /// call prints as `f(...); return;`, as C allows in a `void` function.
     void_tail_calls: bool,
+    /// Why each indirect jump with inferred destinations is not a switch
+    /// (`switch::Refusal`), printed beside them; empty when not shown.
+    refusals: std::collections::HashMap<BlockId, switch::Refusal>,
     /// What a return statement gives its value to (`Dest`).
     return_dest: Dest,
     /// Which named frame slots and globals the text printed.
@@ -4815,7 +4818,11 @@ impl Printer<'_> {
                     sorted.dedup();
                     let names: Vec<String> =
                         sorted.iter().map(|&target| name(self, target)).collect();
-                    let _ = write!(line.text, " /* inferred: {} */", names.join(", "));
+                    let _ = write!(line.text, " /* inferred: {}", names.join(", "));
+                    if let Some(refusal) = self.refusals.get(&block) {
+                        let _ = write!(line.text, "; not a switch: {}", refusal.reason());
+                    }
+                    line.text.push_str(" */");
                 }
             }
             Terminator::Unrecovered {
@@ -7025,7 +7032,8 @@ fn emit_with(
     record: bool,
     types: Option<&super::library_types::Typing>,
 ) -> Result<(Emitted, Option<Recorded>), EmitError> {
-    let switches = switch::recover(function, jump_tables, profile.has_reloaded_selector());
+    let (switches, refusals) =
+        switch::recover_with_refusals(function, jump_tables, profile.has_reloaded_selector());
     let tree = emit::build_declared(
         function,
         calls,
@@ -7237,6 +7245,11 @@ fn emit_with(
                 && profile.has_exact_casts(),
             void_return: void_return.clone(),
             void_tail_calls,
+            refusals: if profile.has_readable_structure() {
+                refusals.clone()
+            } else {
+                std::collections::HashMap::new()
+            },
             return_dest: Dest::Other,
             pointer_ok: None,
             lane_form: false,
@@ -7569,11 +7582,24 @@ fn emit_with(
             .flatten()
             .map(|insn| insn.address);
         match &block.term {
-            Terminator::IndirectJump { targets, .. } if !targets.is_empty() && !switched => result
-                .unknown(
+            Terminator::IndirectJump { targets, .. } if !targets.is_empty() && !switched => {
+                let refusal = refusals
+                    .get(&(index as BlockId))
+                    .filter(|_| profile.has_readable_structure());
+                result.unknown(
                     address,
-                    "indirect jump may continue outside its inferred destinations",
-                ),
+                    match refusal {
+                        Some(refusal) => format!(
+                            "indirect jump may continue outside its inferred destinations \
+                             (not a switch: {})",
+                            refusal.reason()
+                        ),
+                        None => {
+                            "indirect jump may continue outside its inferred destinations".into()
+                        }
+                    },
+                )
+            }
             Terminator::Switch { .. } => {
                 result.unknown(address, "switch dispatch is not structured")
             }

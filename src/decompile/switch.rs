@@ -349,31 +349,79 @@ fn same_expression(function: &Function, a: ValueId, b: ValueId, nodes: &mut usiz
     }
 }
 
+/// Why a dispatch with jump table evidence is not a switch: the first
+/// condition of the rule above that it does not meet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// No jump table evidence is recorded for the jump.
+    NoEvidence,
+    /// The evidence names no out-of-range destination, so no guard of the
+    /// selector was found.
+    NoGuard,
+    /// The dispatch is entered from more than one block.
+    Predecessors(usize),
+    /// The dispatch's predecessor does not branch on an unsigned compare
+    /// of a value with a constant, with the dispatch on one arm.
+    Compare,
+    /// The guard admits more values than one switch covers.
+    TooManyCases,
+    /// The guard admits other values than the table has rows for.
+    Bound,
+    /// The table bytes recorded with the evidence cannot be read.
+    Table,
+    /// For some admitted value the target expression does not evaluate
+    /// to the destination the table records.
+    Destination,
+}
+
+impl Refusal {
+    /// The reason, as a clause after "not a switch:".
+    pub fn reason(self) -> String {
+        match self {
+            Self::NoEvidence => "no jump table evidence".into(),
+            Self::NoGuard => "no guard of the index was found".into(),
+            Self::Predecessors(count) => format!("the dispatch is entered from {count} blocks"),
+            Self::Compare => {
+                "the block before the dispatch does not compare the index with a constant".into()
+            }
+            Self::TooManyCases => format!("the guard admits more than {MAX_CASES} values"),
+            Self::Bound => "the guard's bound differs from the table's rows".into(),
+            Self::Table => "the table bytes cannot be read".into(),
+            Self::Destination => {
+                "the target computed for some index is not the table's destination".into()
+            }
+        }
+    }
+}
+
 /// The switch of one dispatch block, if it is shown as described above.
 fn recover_one(
     function: &Function,
     dispatch: BlockId,
     evidence: &JumpTableEvidence,
     reloaded: bool,
-) -> Option<Switch> {
+) -> Result<Switch, Refusal> {
     // The HIR rule below proves a condition on an incoming branch.
-    evidence.default_address?;
-    let block = function.blocks.get(dispatch as usize)?;
+    evidence.default_address.ok_or(Refusal::NoGuard)?;
+    let block = function
+        .blocks
+        .get(dispatch as usize)
+        .ok_or(Refusal::NoEvidence)?;
     let Terminator::IndirectJump {
         target, targets, ..
     } = &block.term
     else {
-        return None;
+        return Err(Refusal::NoEvidence);
     };
     let &[guard] = block.preds.as_slice() else {
-        return None;
+        return Err(Refusal::Predecessors(block.preds.len()));
     };
     if guard == dispatch {
-        return None;
+        return Err(Refusal::Compare);
     }
-    let (sel, high) = admitted(function, guard, dispatch)?;
+    let (sel, high) = admitted(function, guard, dispatch).ok_or(Refusal::Compare)?;
     if high >= MAX_CASES {
-        return None;
+        return Err(Refusal::TooManyCases);
     }
     let rounded = match &evidence.selector_proof {
         Some(SelectorProof::RoundedUnsigned {
@@ -384,11 +432,13 @@ fn recover_one(
             ..
         }) => {
             if *input_upper_bound != high {
-                return None;
+                return Err(Refusal::Bound);
             }
             Some((*addend, *mask, u32::from(*shift)))
         }
-        _ if high.checked_add(1)? > evidence.entries.len() as u64 => return None,
+        _ if high.checked_add(1).ok_or(Refusal::Bound)? > evidence.entries.len() as u64 => {
+            return Err(Refusal::Bound);
+        }
         _ => None,
     };
     let destination: HashMap<u64, u64> = evidence
@@ -396,17 +446,18 @@ fn recover_one(
         .iter()
         .map(|entry| (u64::from(entry.index), entry.target_address))
         .collect();
-    let table = table_bytes(evidence)?;
+    let table = table_bytes(evidence).ok_or(Refusal::Table)?;
     let mut read = BTreeMap::new();
     let mut cases = Vec::new();
     for value in 0..=high {
         let row = match rounded {
-            Some((addend, mask, shift)) => {
-                (value.checked_add(addend)? & mask).checked_shr(shift)?
-            }
+            Some((addend, mask, shift)) => (value.checked_add(addend).ok_or(Refusal::Bound)?
+                & mask)
+                .checked_shr(shift)
+                .ok_or(Refusal::Bound)?,
             None => value,
         };
-        let expected = *destination.get(&row)?;
+        let expected = *destination.get(&row).ok_or(Refusal::Bound)?;
         let mut evaluate = Evaluate {
             function,
             sel,
@@ -417,18 +468,19 @@ fn recover_one(
             nodes: 0,
             memo: HashMap::new(),
         };
-        let address = evaluate.eval(*target)?;
+        let address = evaluate.eval(*target).ok_or(Refusal::Destination)?;
         read = evaluate.read;
         if address != u128::from(expected) {
-            return None;
+            return Err(Refusal::Destination);
         }
         let next = targets
             .iter()
             .copied()
-            .find(|&next| function.blocks[next as usize].start == expected)?;
+            .find(|&next| function.blocks[next as usize].start == expected)
+            .ok_or(Refusal::Destination)?;
         cases.push((value, next));
     }
-    Some(Switch {
+    Ok(Switch {
         sel,
         guard,
         cases,
@@ -448,10 +500,18 @@ pub fn recover(
     jump_tables: &[(u64, JumpTableEvidence)],
     reloaded: bool,
 ) -> Switches {
+    recover_with_refusals(function, jump_tables, reloaded).0
+}
+
+/// As `recover`, with the reason each other indirect jump that has
+/// inferred destinations is not a switch, by block.
+pub fn recover_with_refusals(
+    function: &Function,
+    jump_tables: &[(u64, JumpTableEvidence)],
+    reloaded: bool,
+) -> (Switches, HashMap<BlockId, Refusal>) {
     let mut switches = Switches::new();
-    if jump_tables.is_empty() {
-        return switches;
-    }
+    let mut refusals = HashMap::new();
     for (index, block) in function.blocks.iter().enumerate() {
         if !matches!(&block.term, Terminator::IndirectJump { targets, .. } if !targets.is_empty())
             || block.insn_count == 0
@@ -459,17 +519,25 @@ pub fn recover(
             continue;
         }
         let last = block.first_insn + block.insn_count - 1;
-        let Some(address) = function.insns.get(last as usize).map(|insn| insn.address) else {
+        let evidence = function
+            .insns
+            .get(last as usize)
+            .map(|insn| insn.address)
+            .and_then(|address| jump_tables.iter().find(|(jump, _)| *jump == address));
+        let Some((_, evidence)) = evidence else {
+            refusals.insert(index as BlockId, Refusal::NoEvidence);
             continue;
         };
-        let Some((_, evidence)) = jump_tables.iter().find(|(jump, _)| *jump == address) else {
-            continue;
-        };
-        if let Some(switch) = recover_one(function, index as BlockId, evidence, reloaded) {
-            switches.insert(index as BlockId, switch);
+        match recover_one(function, index as BlockId, evidence, reloaded) {
+            Ok(switch) => {
+                switches.insert(index as BlockId, switch);
+            }
+            Err(refusal) => {
+                refusals.insert(index as BlockId, refusal);
+            }
         }
     }
-    switches
+    (switches, refusals)
 }
 
 #[cfg(test)]
