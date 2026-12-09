@@ -1290,10 +1290,11 @@ pub(crate) fn forget_unread_result(
             _ => {}
         }
     }
+    // A count read from a C++ symbol says nothing about the result.
     if !shows
         || callees
             .prototype(&Callee::Address(function.entry))
-            .is_some()
+            .is_some_and(|prototype| !prototype.from_itanium_symbol())
     {
         return None;
     }

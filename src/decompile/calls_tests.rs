@@ -1508,6 +1508,72 @@ fn a_prototype_source_fixes_the_argument_count() {
     assert_eq!(confidence.heuristic_arity_calls, 0);
 }
 
+#[test]
+fn a_cxx_symbol_bounds_the_argument_count() {
+    // The callee's symbol declares one parameter and leaves a `this` open:
+    // one or two integer arguments.
+    struct Bounded(u32);
+    impl CalleeSource for Bounded {
+        fn name(&self, address: u64) -> Option<String> {
+            (address == 0x9000).then(|| "zoo::walk".to_owned())
+        }
+
+        fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
+            matches!(callee, Callee::Address(0x9000)).then_some(Prototype {
+                parameters: 1,
+                variadic: false,
+                row: self.0,
+            })
+        }
+    }
+    let shown = |effects: Vec<Effect>, row: u32| {
+        let output = crate::decompile::pipeline::native(
+            program(effects),
+            Some(side("elf", "x86_64")),
+            crate::decompile::profile::native(),
+            &crate::decompile::ssa_build::BuildOptions::default(),
+            &Bounded(row),
+        );
+        let emitted = output.emitted.as_ref().unwrap();
+        let [call] = emitted.calls.calls.as_slice() else {
+            panic!("one call expected");
+        };
+        (call.arity, call.args.len(), text(&output))
+    };
+    // Registers set past the most are no arguments.
+    let (arity, count, text) = shown(
+        vec![
+            set("rdx", 3),
+            set("rsi", 2),
+            set("rdi", 1),
+            call(CallConvention::SysvAmd64, None),
+            ret(),
+        ],
+        ITANIUM_ONE_MORE_ROW,
+    );
+    assert_eq!((arity, count), (Source::Heuristic, 2), "{text}");
+    assert!(text.contains("zoo::walk(1, 2);"), "{text}");
+    // Within the bounds the caller's registers decide.
+    let (_, count, text) = shown(
+        vec![set("rdi", 1), call(CallConvention::SysvAmd64, None), ret()],
+        ITANIUM_ONE_MORE_ROW,
+    );
+    assert_eq!(count, 1, "{text}");
+    // Nothing set: the symbol does not say which count it is.
+    let (_, count, text) = shown(
+        vec![call(CallConvention::SysvAmd64, None), ret()],
+        ITANIUM_ONE_MORE_ROW,
+    );
+    assert_eq!(count, 0, "{text}");
+    // An exact count is a declaration's: the parameter handed on is shown.
+    let (arity, count, text) = shown(
+        vec![call(CallConvention::SysvAmd64, None), ret()],
+        ITANIUM_EXACT_ROW,
+    );
+    assert_eq!((arity, count), (Source::Prototype, 1), "{text}");
+    assert!(text.contains("zoo::walk(rdi)"), "{text}");
+}
+
 fn xor(left: Value, right: Value) -> Value {
     Value::Binary {
         op: BinaryOp::Xor,

@@ -2940,6 +2940,214 @@ fn special_label(k: SpecialKind) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Itanium: how a function's arguments are passed (System V x86-64)
+// ---------------------------------------------------------------------------
+
+/// What an Itanium function symbol says about the integer argument
+/// registers a call to it uses under the System V x86-64 ABI (see
+/// [`itanium_call_shape`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallShape {
+    /// Declared parameters before any `...`. Each is an integer, a pointer
+    /// or a reference: one integer register or stack slot.
+    pub parameters: usize,
+    /// The parameter list ends with `...`.
+    pub variadic: bool,
+    /// Whether the function takes `this`. `Some(true)`: a constructor, a
+    /// destructor, a cv- or ref-qualified member, or an operator only a
+    /// non-static member can be (`operator=`, `operator->`, a conversion).
+    /// `Some(false)`: no enclosing scope, a scope that is a namespace of
+    /// the standard library, or a class's `operator new`/`delete` (static).
+    /// `None`: the scope may be a class (and the function a non-static
+    /// member) or a namespace (or the function static); the symbol does not
+    /// say.
+    pub this: Option<bool>,
+    /// Whether the result may come back through a hidden pointer argument.
+    /// `Some(false)`: the symbol encodes a result that is void, an integer,
+    /// a pointer, a reference or a floating-point type, or the function
+    /// has none (a constructor or destructor). `None`: the result type is
+    /// not encoded (an ordinary function's symbol does not carry it) or is
+    /// a class.
+    pub hidden_result: Option<bool>,
+}
+
+/// How a parameter or result type is passed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// One integer register (INTEGER class, eight bytes or fewer).
+    Integer,
+    /// An SSE register.
+    Float,
+    Void,
+    Ellipsis,
+    /// A class, an enumeration (indistinguishable by name), `long double`,
+    /// `__int128`, a pointer to member function, or anything unresolved.
+    Other,
+}
+
+fn pass_of(n: &N, args: Option<&[N]>) -> Pass {
+    match &n.kind {
+        Kind::Builtin(builtin) => match builtin.name {
+            "void" => Pass::Void,
+            "..." => Pass::Ellipsis,
+            "bool" | "char" | "signed char" | "unsigned char" | "short" | "unsigned short"
+            | "int" | "unsigned int" | "long" | "unsigned long" | "long long"
+            | "unsigned long long" | "wchar_t" | "char8_t" | "char16_t" | "char32_t"
+            | "decltype(nullptr)" => Pass::Integer,
+            "float" | "double" => Pass::Float,
+            _ => Pass::Other,
+        },
+        Kind::Pointer(_) | Kind::Ref(_) | Kind::RRef(_) => Pass::Integer,
+        Kind::Cv(_, inner) => pass_of(inner, args),
+        // A pointer to a data member is one offset; to a member function,
+        // two words.
+        Kind::PtrMem(_, member) => {
+            let mut member = member;
+            while let Kind::Cv(_, inner) | Kind::FnQual(_, inner) = &member.kind {
+                member = inner;
+            }
+            if matches!(member.kind, Kind::Function { .. }) {
+                Pass::Other
+            } else {
+                Pass::Integer
+            }
+        }
+        // A function template's own parameter, resolved once against its
+        // arguments (a pack or a parameter of an outer template is not).
+        Kind::TemplateParam(index) => match args.and_then(|args| args.get(*index)) {
+            Some(arg) if !matches!(arg.kind, Kind::ArgList(_) | Kind::TemplateParam(_)) => {
+                pass_of(arg, None)
+            }
+            _ => Pass::Other,
+        },
+        _ => Pass::Other,
+    }
+}
+
+/// The scopes of the standard libraries that are namespaces: a function
+/// directly in one takes no `this`.
+const NAMESPACE_SCOPES: &[&str] = &["std", "std::__1", "std::__cxx11", "__gnu_cxx"];
+
+/// What the Itanium symbol of a function says about how a call passes its
+/// arguments under the System V x86-64 ABI: the declared parameters, and
+/// whether a `this` or a hidden result pointer comes before them. `None`
+/// when the symbol is not a function's, is a special name (thunk, guard),
+/// a compiler clone (`.isra`, `.constprop`: its parameters may differ from
+/// the declaration), or has a parameter that is not passed in exactly one
+/// integer register: a class or enumeration by value (the name does not
+/// say which, nor how a class is passed), a floating-point value (an SSE
+/// register, whose order against the integer ones the list would lose),
+/// `long double`, `__int128` or a pack.
+pub fn itanium_call_shape(mangled: &str) -> Option<CallShape> {
+    begin_call();
+    if mangled.len() > MAX_INPUT_BYTES || !mangled.is_ascii() {
+        return None;
+    }
+    let mut p = Parser::new(mangled.as_bytes());
+    if !p.check(b'_') || !p.check(b'Z') {
+        return None;
+    }
+    let enc = p.encoding(true)?;
+    if !p.at_end() {
+        return None;
+    }
+    let Kind::TypedName(name, ft) = &enc.kind else {
+        return None;
+    };
+    let Kind::Function { ret, params } = &ft.kind else {
+        return None;
+    };
+    let tpl = signature_template(name);
+    let args: Option<&[N]> = match tpl.as_ref().map(|tpl| &tpl.kind) {
+        Some(Kind::Template(_, args)) => match &args.kind {
+            Kind::ArgList(list) => Some(list.as_slice()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut parameters = 0;
+    let mut variadic = false;
+    for (index, param) in params.iter().enumerate() {
+        match pass_of(param, args) {
+            Pass::Integer if !variadic => parameters += 1,
+            // `(void)` is the empty list.
+            Pass::Void if params.len() == 1 => {}
+            Pass::Ellipsis if index + 1 == params.len() => variadic = true,
+            _ => return None,
+        }
+    }
+    // The member qualifiers, the entity (inside a local name) and its scope.
+    let mut qualified = false;
+    let mut entity = name.clone();
+    loop {
+        match &entity.kind {
+            Kind::FnQual(qualifier, inner) => {
+                qualified |= matches!(
+                    qualifier,
+                    FnQ::Const | FnQ::Volatile | FnQ::Restrict | FnQ::Ref | FnQ::RRef
+                );
+                entity = inner.clone();
+            }
+            Kind::LocalName(_, inner) | Kind::DefaultArg(_, inner) => entity = inner.clone(),
+            _ => break,
+        }
+    }
+    let local = matches!(name.kind, Kind::LocalName(..))
+        || matches!(&name.kind, Kind::FnQual(_, inner) if matches!(inner.kind, Kind::LocalName(..)));
+    let scope = prefix_of(&entity);
+    let last = last_component(&entity);
+    let (mut this, mut hidden_result) = (None, None);
+    match &last.kind {
+        Kind::Ctor(..) | Kind::Dtor(..) => {
+            this = Some(true);
+            hidden_result = Some(false);
+        }
+        Kind::Conversion(target) => {
+            this = Some(true);
+            if matches!(
+                pass_of(target, args),
+                Pass::Integer | Pass::Float | Pass::Void
+            ) {
+                hidden_result = Some(false);
+            }
+        }
+        Kind::Operator(op) if matches!(op.code, "aS" | "pt") => this = Some(true),
+        Kind::Operator(op) if matches!(op.code, "nw" | "na" | "dl" | "da") => this = Some(false),
+        _ => {}
+    }
+    if qualified {
+        if this == Some(false) {
+            return None;
+        }
+        this = Some(true);
+    }
+    if this.is_none() && !local {
+        match &scope {
+            None => this = Some(false),
+            Some(scope) => {
+                if print_node(scope, tpl.as_ref())
+                    .is_some_and(|text| NAMESPACE_SCOPES.contains(&text.as_str()))
+                {
+                    this = Some(false);
+                }
+            }
+        }
+    }
+    if hidden_result.is_none()
+        && let Some(ret) = ret
+        && matches!(pass_of(ret, args), Pass::Integer | Pass::Float | Pass::Void)
+    {
+        hidden_result = Some(false);
+    }
+    Some(CallShape {
+        parameters,
+        variadic,
+        this,
+        hidden_result,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // MSVC RTTI type descriptor names (mirrors LLVM's MicrosoftDemangle)
 // ---------------------------------------------------------------------------
 
@@ -3967,6 +4175,52 @@ mod tests {
             }
             let _ = itanium_type(&s[2..]);
             let _ = msvc_type_descriptor(&s[2..]);
+        }
+    }
+
+    #[test]
+    fn call_shapes() {
+        let shape = |m: &str| {
+            itanium_call_shape(m).map(|s| (s.parameters, s.variadic, s.this, s.hidden_result))
+        };
+        let (yes, no) = (Some(true), Some(false));
+        for (mangled, want) in [
+            // Constructors and destructors: `this`, no result.
+            ("_ZN3zoo6AnimalD1Ev", (0, false, yes, no)),
+            ("_ZN3zoo6AnimalC2El", (1, false, yes, no)),
+            // A const member takes `this`; its result type is not encoded.
+            ("_ZNK3zoo6Animal4restEi", (1, false, yes, None)),
+            // A scope that may be a class or a namespace.
+            ("_ZN3zoo6Animal4walkEl", (1, false, None, None)),
+            ("_ZN3zoo6AnimalaSERKS0_", (1, false, yes, None)),
+            ("_ZN3zoo6AnimalnwEm", (1, false, no, None)),
+            ("_ZN3zoo6AnimalcvlEv", (0, false, yes, no)),
+            ("_Z5plainiPl", (2, false, no, None)),
+            ("_Z1fv", (0, false, no, None)),
+            // Templates encode the result: resolved through the arguments.
+            ("_Z4pickIlET_S0_S0_", (2, false, no, no)),
+            ("_ZSt4swapIiEvRT_S1_", (2, false, no, no)),
+            ("_ZNSt3__14swapIiEEvRT_S2_", (2, false, no, no)),
+            ("_Z4makeIN3zoo4TrioEET_l", (1, false, no, None)),
+            ("_Z6printfPKcz", (1, true, no, None)),
+            ("_Z1fPFviEM3zoolDn", (3, false, no, None)),
+        ] {
+            assert_eq!(shape(mangled), Some(want), "{mangled}");
+        }
+        for mangled in [
+            "_Z1fd",
+            "_Z1fN3zoo4TrioE",
+            "_Z1fe",
+            "_Z1fn",
+            "_Z1fM3zooFvvE",
+            "_Z5plainiPl.isra.0",
+            "_ZTVN3zoo6AnimalE",
+            "_ZThn8_N3zoo6Animal4walkEl",
+            "_ZN3zoo1xE",
+            "_ZN3zoo",
+            "plain",
+        ] {
+            assert_eq!(shape(mangled), None, "{mangled}");
         }
     }
 }

@@ -889,7 +889,7 @@ fn calls_through_plt_entries_print_the_cxx_names_they_bind() {
         (
             "0x1c70",
             &[
-                "    zoo::Animal::Animal(&local_20",
+                "    zoo::Animal::Animal(&local_20, rsi);\n",
                 "    zoo::Animal::operator_aS(rdi, &local_20);\n",
                 "zoo::Animal::~Animal(&local_20);\n",
             ],
@@ -911,6 +911,32 @@ fn calls_through_plt_entries_print_the_cxx_names_they_bind() {
     }
     let plains = text("0x1c00");
     assert_eq!(plains.matches(" plain(").count(), 2, "{plains}");
+    // The symbol gives the count when it settles `this` and a hidden
+    // result: a destructor takes `this` alone, so the register handed on
+    // is shown. A non-const member may be static and may return a class
+    // through a hidden pointer: what it is handed on stays unknown.
+    let drop = text("0x1b60");
+    assert!(
+        drop.contains("    return zoo::Animal::~Animal(rdi); /* tail call */\n"),
+        "{drop}"
+    );
+    for (address, line) in [
+        (
+            "0x1b70",
+            "    return zoo::Animal::walk(?); /* tail call */\n",
+        ),
+        (
+            "0x1b80",
+            "    return zoo::Animal::rest(?); /* tail call */\n",
+        ),
+        (
+            "0x1bc0",
+            "    return zoo::Animal::operator_aS(?); /* tail call */\n",
+        ),
+    ] {
+        let shown = text(address);
+        assert!(shown.contains(line), "{shown}");
+    }
 }
 
 /// `tests/fixtures/void_returns` (see its README): a result each caller

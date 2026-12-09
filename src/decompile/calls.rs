@@ -92,8 +92,40 @@ pub struct Prototype {
     pub parameters: u8,
     pub variadic: bool,
     /// Row of the prototype database, or a reserved value for a separately
-    /// documented runtime contract (see `callees::objc_arc_runtime_prototype`).
+    /// documented runtime contract (see `callees::objc_arc_runtime_prototype`)
+    /// or for a count read from a C++ symbol ([`ITANIUM_EXACT_ROW`]).
     pub row: u32,
+}
+
+/// Reserved prototype rows for an argument count read from the callee's
+/// Itanium C++ symbol (`callees::itanium_prototype`), which no database
+/// row types. `ITANIUM_EXACT_ROW`: exactly `parameters` arguments, as a
+/// database row says. `ITANIUM_ONE_MORE_ROW` and `ITANIUM_TWO_MORE_ROW`:
+/// at least `parameters`, at most one or two more (a `this` or a hidden
+/// result pointer the symbol does not rule out); every one of them is
+/// passed in an integer register.
+pub const ITANIUM_EXACT_ROW: u32 = u32::MAX - 8;
+pub const ITANIUM_ONE_MORE_ROW: u32 = u32::MAX - 9;
+pub const ITANIUM_TWO_MORE_ROW: u32 = u32::MAX - 10;
+
+impl Prototype {
+    /// A count read from a C++ symbol (see [`ITANIUM_EXACT_ROW`]): it says
+    /// nothing about types or the result.
+    pub fn from_itanium_symbol(self) -> bool {
+        (ITANIUM_TWO_MORE_ROW..=ITANIUM_EXACT_ROW).contains(&self.row)
+    }
+
+    /// The least and the most arguments of a count a C++ symbol leaves
+    /// open; `None` for an exact one.
+    fn open_bounds(self) -> Option<(usize, usize)> {
+        let more = match self.row {
+            ITANIUM_ONE_MORE_ROW => 1,
+            ITANIUM_TWO_MORE_ROW => 2,
+            _ => return None,
+        };
+        let least = usize::from(self.parameters);
+        Some((least, least + more))
+    }
 }
 
 /// A register-specific Objective-C ARC helper imported through a verified
@@ -3128,7 +3160,11 @@ fn arguments(
 ) -> (Vec<RecoveredArg>, Source) {
     let (mut args, source) =
         ordered_arguments(function, site, frame, prototype, callees, further, calls_at);
-    if site.convention == Some(CallConvention::SysvAmd64) && source != Source::Prototype {
+    // A count a C++ symbol bounds has no floating-point parameter.
+    if site.convention == Some(CallConvention::SysvAmd64)
+        && source != Source::Prototype
+        && prototype.is_none_or(|prototype| prototype.open_bounds().is_none())
+    {
         args.extend(sysv_float_arguments(function, site, callees));
     }
     (args, source)
@@ -3254,18 +3290,28 @@ fn ordered_arguments(
         })
         .collect();
     let floats = float_arguments(function, site, convention, &state);
-    let (count, source) = match prototype {
-        Some(prototype) if !prototype.variadic => {
+    // A C++ symbol that leaves a `this` or a hidden result pointer open
+    // bounds what the caller's registers show: positions below the least
+    // count are arguments, and none past the most. A call that sets no
+    // register (one handing on its own) stays without a count: the symbol
+    // does not say which of the counts it is.
+    let bounds = prototype.and_then(Prototype::open_bounds);
+    // The last register the function set itself bounds the count: a
+    // register still holding its entry value past that point is not
+    // evidence of an argument.
+    let set = state
+        .iter()
+        .rposition(|arg| arg.is_some_and(|(_, held)| held == Held::Set))
+        .map_or(0, |last| last + 1);
+    let (count, source) = match (prototype, bounds) {
+        (_, Some((least, most))) => {
+            let count = if set == 0 { 0 } else { set.clamp(least, most) };
+            (count, Source::Heuristic)
+        }
+        (Some(prototype), None) if !prototype.variadic => {
             (usize::from(prototype.parameters), Source::Prototype)
         }
         _ => {
-            // The last register the function set itself bounds the count:
-            // a register still holding its entry value past that point is
-            // not evidence of an argument.
-            let set = state
-                .iter()
-                .rposition(|arg| arg.is_some_and(|(_, held)| held == Held::Set))
-                .map_or(0, |last| last + 1);
             let declared = prototype.map_or(0, |prototype| usize::from(prototype.parameters));
             // A floating-point argument is one the function set. One
             // that may be a temporary is no evidence of a position.
@@ -3316,8 +3362,12 @@ fn ordered_arguments(
     // jump).
     if count == 0
         && source == Source::Heuristic
-        && let Some(args) = read_arguments(function, &state, site, convention, callees, calls_at)
+        && let Some(mut args) =
+            read_arguments(function, &state, site, convention, callees, calls_at)
     {
+        if let Some((_, most)) = bounds {
+            args.truncate(most);
+        }
         return (args, Source::Summary);
     }
     let mut args = Vec::new();
@@ -3379,8 +3429,9 @@ fn ordered_arguments(
             });
         }
     }
-    // Stack arguments exist only past a full set of register arguments.
-    if args.len() < registers.len() || count < registers.len() {
+    // Stack arguments exist only past a full set of register arguments,
+    // and not past a C++ symbol's most.
+    if args.len() < registers.len() || count < registers.len() || bounds.is_some() {
         return (args, source);
     }
     let wanted = match source {

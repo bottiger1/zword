@@ -77,7 +77,7 @@ const ARC_CONTRACT_NAMES_VERSION: &str = "callee-names-v11";
 /// graph artifacts and function indexes keep their identifiers. Bump it in
 /// every change that alters what a native profile prints, so results stored
 /// by an earlier build are recomputed instead of served.
-pub const FORK_REVISION: &str = "fork/57";
+pub const FORK_REVISION: &str = "fork/58";
 /// Symbol rows read in all.
 const MAX_SYMBOL_ROWS: usize = 1_000_000;
 /// Name text kept from the symbol tables in all.
@@ -1386,7 +1386,47 @@ impl CalleeNames {
         }
     }
 
+    /// The database's declaration of `symbol`, or else the argument count
+    /// its Itanium C++ decoration gives ([`Self::itanium_prototype`]).
     fn prototype_for(&self, library: Option<&str>, symbol: &str) -> Option<Prototype> {
+        self.database_prototype_for(library, symbol)
+            .or_else(|| self.itanium_prototype(symbol))
+    }
+
+    /// The argument count of a System V x86-64 call to the function an
+    /// Itanium C++ symbol names, from the parameter types the symbol
+    /// encodes (`classes::demangle::itanium_call_shape`): exact
+    /// (`calls::ITANIUM_EXACT_ROW`) when the symbol also settles whether a
+    /// `this` and a hidden result pointer come first, otherwise the least
+    /// and the most (`ITANIUM_ONE_MORE_ROW`, `ITANIUM_TWO_MORE_ROW`). The
+    /// symbol is the image's binding of the call, as a database row's name
+    /// is; it gives no types.
+    fn itanium_prototype(&self, raw: &str) -> Option<Prototype> {
+        if self.format != "elf" || self.architecture != "x86_64" {
+            return None;
+        }
+        let symbol = raw.split_once('@').map_or(raw, |(base, _)| base);
+        let shape = crate::classes::demangle::itanium_call_shape(symbol)?;
+        let least = shape.parameters + usize::from(shape.this == Some(true));
+        let more = usize::from(shape.this.is_none()) + usize::from(shape.hidden_result.is_none());
+        let row = match more {
+            0 => calls::ITANIUM_EXACT_ROW,
+            1 => calls::ITANIUM_ONE_MORE_ROW,
+            _ => calls::ITANIUM_TWO_MORE_ROW,
+        };
+        // An open count is bounded in the six argument registers, and
+        // `...` would leave it open above.
+        if more > 0 && (shape.variadic || least + more > 6) {
+            return None;
+        }
+        Some(Prototype {
+            parameters: u8::try_from(least).ok()?,
+            variadic: shape.variadic,
+            row,
+        })
+    }
+
+    fn database_prototype_for(&self, library: Option<&str>, symbol: &str) -> Option<Prototype> {
         let family = Family::for_format(&self.format)?;
         let symbol = match self.format.as_str() {
             "macho" => symbol.strip_prefix('_').unwrap_or(symbol),
@@ -1764,8 +1804,9 @@ impl CalleeSource for CalleeNames {
             {
                 let entry = self.functions.get(&address)?;
                 let family = Family::for_format(&self.format)?;
-                let found = protos::lookup_exact(family, &entry.raw)?;
-                convert(found, &self.format, &self.architecture)
+                protos::lookup_exact(family, &entry.raw)
+                    .and_then(|found| convert(found, &self.format, &self.architecture))
+                    .or_else(|| self.itanium_prototype(&entry.raw))
             }
             Callee::Address(address) => self
                 .functions

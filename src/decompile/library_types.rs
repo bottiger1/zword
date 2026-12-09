@@ -1446,6 +1446,7 @@ impl<'a> Pass<'a> {
             if let Some(own) = self
                 .callees
                 .prototype(&Callee::Address(self.function.entry))
+                .filter(|own| !own.from_itanium_symbol())
             {
                 self.own_prototype(own.row, facts);
             } else if self.declarations {
