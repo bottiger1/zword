@@ -4747,6 +4747,11 @@ pub struct TreeTrace {
     /// What the exit statement shows: the returned value, or the register
     /// arguments of a tail call.
     pub observed: Vec<(Variable, V)>,
+    /// The entries of `observed` that show only the low lanes of their
+    /// register, with the number of bits shown: a `float` or `double`
+    /// returned or passed in an XMM register, whose other lanes the type
+    /// leaves undefined.
+    pub observed_lanes: Vec<(usize, u16)>,
 }
 
 enum Step<'a> {
@@ -5127,6 +5132,7 @@ pub fn run_tree(
             .ok_or_else(|| HirError::Invalid(format!("block {block} has no label in the tree")))
     };
     let mut observed = Vec::new();
+    let mut observed_lanes = Vec::new();
     let mut exit_named = false;
     let mut pc = 0;
     let mut steps = 0;
@@ -5176,7 +5182,13 @@ pub fn run_tree(
             }
             Step::Goto(block) => pc = label(&compiled, *block)?,
             Step::Exit(block) => {
-                match state.exit_step(*block, calls, &mut observed, &mut exit_named)? {
+                match state.exit_step(
+                    *block,
+                    calls,
+                    &mut observed,
+                    &mut observed_lanes,
+                    &mut exit_named,
+                )? {
                     ExitStep::Leave(exit) => break exit,
                     ExitStep::Next(next) => {
                         pc = match compiled.landings.get(&(*block, next)) {
@@ -5194,6 +5206,7 @@ pub fn run_tree(
         exit,
         exit_named,
         observed,
+        observed_lanes,
     })
 }
 
@@ -5215,6 +5228,7 @@ impl TreeRun<'_> {
         block: BlockId,
         calls: &CallTable,
         observed: &mut Vec<(Variable, V)>,
+        lanes: &mut Vec<(usize, u16)>,
         exit_named: &mut bool,
     ) -> Result<ExitStep, HirError> {
         let function = self.run.function;
@@ -5229,6 +5243,10 @@ impl TreeRun<'_> {
                     if let Some((loc, value)) = returned_at(function, values) {
                         state.operand(value, 0)?;
                         let var = loc.var();
+                        let shown = function.value(value).bits;
+                        if shown < function.vars[usize::from(var)].bits {
+                            lanes.push((observed.len(), shown));
+                        }
                         observed.push((
                             function.vars[usize::from(var)].variable.clone(),
                             state.run.get(value)?,
@@ -5247,6 +5265,11 @@ impl TreeRun<'_> {
                     for arg in &call.args {
                         state.operand(arg.value, 0)?;
                         if let ArgPlace::Register(var) = arg.place {
+                            // A `float` argument in an XMM register.
+                            let shown = function.value(arg.value).bits;
+                            if shown < function.vars[usize::from(var)].bits {
+                                lanes.push((observed.len(), shown));
+                            }
                             observed.push((
                                 function.vars[usize::from(var)].variable.clone(),
                                 state.run.get(arg.value)?,
@@ -5306,6 +5329,7 @@ pub struct TreeDriver<'a> {
     state: TreeRun<'a>,
     calls: &'a CallTable,
     observed: Vec<(Variable, V)>,
+    observed_lanes: Vec<(usize, u16)>,
     exit_named: bool,
 }
 
@@ -5336,6 +5360,7 @@ impl<'a> TreeDriver<'a> {
             },
             calls,
             observed: Vec::new(),
+            observed_lanes: Vec::new(),
             exit_named: false,
         }
     }
@@ -5363,8 +5388,13 @@ impl<'a> TreeDriver<'a> {
     }
 
     pub fn exit(&mut self, block: BlockId) -> Result<ExitStep, HirError> {
-        self.state
-            .exit_step(block, self.calls, &mut self.observed, &mut self.exit_named)
+        self.state.exit_step(
+            block,
+            self.calls,
+            &mut self.observed,
+            &mut self.observed_lanes,
+            &mut self.exit_named,
+        )
     }
 
     /// The trace of the run, which ended in `exit`.
@@ -5375,6 +5405,7 @@ impl<'a> TreeDriver<'a> {
             exit,
             exit_named: self.exit_named,
             observed: self.observed,
+            observed_lanes: self.observed_lanes,
         }
     }
 }
@@ -5483,8 +5514,17 @@ pub fn check_refines_tree(ir: &IrTrace, tree: &TreeTrace) -> Result<(), String> 
             ir.exit, tree.exit
         ));
     }
-    for (variable, value) in &tree.observed {
-        let expected = ir.machine.variable(variable);
+    for (index, (variable, value)) in tree.observed.iter().enumerate() {
+        let mut expected = ir.machine.variable(variable);
+        // Only the lanes the return type covers.
+        if let (Some(&(_, bits)), V::Int(Some(whole))) = (
+            tree.observed_lanes.iter().find(|&&(at, _)| at == index),
+            &mut expected,
+        ) {
+            *whole &= u128::MAX
+                .checked_shr(128 - u32::from(bits).min(128))
+                .unwrap_or(0);
+        }
         if !value_refines(&expected, value) {
             return Err(format!(
                 "{variable:?} at exit: IR {expected:?} and tree {value:?}"

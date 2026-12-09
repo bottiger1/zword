@@ -451,11 +451,11 @@ fn case_lines_list_their_values() {
     assert_eq!(case_values("case x:"), None);
 }
 
-/// The loops of `tests/fixtures/loops`, which print as `for`, `while` and
-/// `do`/`while` loops: the tree and the printed text of every function run
-/// as the IR does.
-#[test]
-fn the_text_of_built_loops_runs_as_their_ir_does() {
+/// Run the tree and the printed text of every function of the built
+/// fixtures `files` (paths under `tests/fixtures`) against their IR on
+/// seeds 1 to 3. Returns the `for` loops printed and the text runs
+/// compared.
+fn check_built_fixtures(files: &[&str]) -> (usize, usize) {
     use crate::analysis::{Limits, analyze_function};
     use crate::decompile::pipeline::{self, Context};
     use crate::discovery::{DiscoveryLimits, discover};
@@ -467,9 +467,9 @@ fn the_text_of_built_loops_runs_as_their_ir_does() {
     };
     let context = Context::current();
     let (mut fors, mut compared) = (0, 0);
-    for file in ["loops-O2.so", "loops-O0.so", "loops-O2.dll", "loops-O0.dll"] {
+    for file in files {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/loops")
+            .join("tests/fixtures")
             .join(file);
         let image = Image::open(&path).expect("open image");
         let discovery = discover(&image, DiscoveryLimits::default());
@@ -496,9 +496,45 @@ fn the_text_of_built_loops_runs_as_their_ir_does() {
             compared += passed(&name, &output.ir, &output);
         }
     }
+    (fors, compared)
+}
+
+/// The loops of `tests/fixtures/loops`, which print as `for`, `while` and
+/// `do`/`while` loops: the tree and the printed text of every function run
+/// as the IR does.
+#[test]
+fn the_text_of_built_loops_runs_as_their_ir_does() {
+    let (fors, compared) = check_built_fixtures(&[
+        "loops/loops-O2.so",
+        "loops/loops-O0.so",
+        "loops/loops-O2.dll",
+        "loops/loops-O0.dll",
+    ]);
     assert!(fors >= 8, "{fors} `for` loops");
     assert!(
         compared >= 100,
+        "only {compared} runs of the text were compared"
+    );
+}
+
+/// The SSE fixtures, whose functions return `float` lanes, vectors and
+/// packed results in XMM0: the tree and the text match the IR in the
+/// lanes the printed return type covers (a `float` returned in XMM0
+/// leaves the other lanes undefined).
+#[test]
+fn the_text_of_built_sse_code_runs_as_its_ir_does() {
+    let (_, compared) = check_built_fixtures(&[
+        "sse_packed/vec.so",
+        "sse_packed/vec.dll",
+        "float_idioms/idioms.so",
+        "float_idioms/idioms.dll",
+        "float_scalar/float.so",
+        "float_scalar/float.dll",
+        "float_calls/calls.so",
+        "float_calls/calls.dll",
+    ]);
+    assert!(
+        compared >= 50,
         "only {compared} runs of the text were compared"
     );
 }
