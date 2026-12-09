@@ -1368,6 +1368,12 @@ pub(crate) fn native(
                     discharge_terminal_noreturn_abi(&mut function, side);
                 }
                 calls::keep_checked_results(&mut function);
+                // 128-bit stores of two 64-bit values as the two stores,
+                // so that each half prints as what it is.
+                if simplify.is_some() && super::wide_stores::split(&mut function, &ir) > 0 {
+                    let records = simplify::records_of(&function);
+                    super::dce::run(&mut function, &records);
+                }
                 // What loads of read-only constants read (floating-point
                 // literals and sign masks).
                 super::literals::read_only_loads(&mut function, callees);

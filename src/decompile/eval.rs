@@ -45,6 +45,31 @@ fn unmodeled<T>(what: impl Into<String>) -> Result<T, Unmodeled> {
     Err(Unmodeled(what.into()))
 }
 
+/// Record a store. One of 16 bytes is recorded as its two 8-byte halves,
+/// low first: a store of two 64-bit values joined in a vector register and
+/// the two stores of those values (`wide_stores`) write the same bytes in
+/// the same order.
+fn push_store(events: &mut Vec<Event>, address: u64, bits: u16, value: Scalar) {
+    if bits == 128 {
+        events.push(Event::Store {
+            address,
+            bits: 64,
+            value: value.map(|value| value & mask(64)),
+        });
+        events.push(Event::Store {
+            address: address.wrapping_add(8),
+            bits: 64,
+            value: value.map(|value| value >> 64),
+        });
+    } else {
+        events.push(Event::Store {
+            address,
+            bits,
+            value,
+        });
+    }
+}
+
 pub fn mask(bits: u16) -> u128 {
     if bits >= 128 {
         u128::MAX
@@ -1277,11 +1302,12 @@ impl Machine {
         };
         let address = address as u64;
         staged.bytes.extend(store_bytes(address, bits, value));
-        staged.events.push(Event::Store {
+        push_store(
+            &mut staged.events,
             address,
             bits,
-            value: value.map(|value| value & mask(bits)),
-        });
+            value.map(|value| value & mask(bits)),
+        );
         Ok(())
     }
 
@@ -4044,11 +4070,7 @@ impl HirRun<'_> {
                     Some(address) => {
                         let address = address as u64;
                         self.machine.store(address, store_bits, stored);
-                        self.events.push(Event::Store {
-                            address,
-                            bits: store_bits,
-                            value: stored,
-                        });
+                        push_store(&mut self.events, address, store_bits, stored);
                     }
                     None => {
                         self.stop.get_or_insert(StopReason::PoisonAddress);

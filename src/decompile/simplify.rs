@@ -1277,7 +1277,7 @@ fn placed(function: &Function) -> usize {
         .sum()
 }
 
-fn records_of(function: &Function) -> Records {
+pub(crate) fn records_of(function: &Function) -> Records {
     let count = function.insns.len();
     let mut records = Records {
         cited: vec![false; count],

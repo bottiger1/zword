@@ -1381,17 +1381,28 @@ fn r5900_quadwords_wrap_align_and_transfer_full_gprs_in_prestate() {
         );
         assert_eq!(source.machine.load(0x120 + index as u64, 8), Some(0));
     }
+    // A 16-byte store is recorded as its two 8-byte halves.
     assert_eq!(
         source.events,
         [
             Event::Store {
                 address: WRAPPED,
-                bits: 128,
-                value: Some(input)
+                bits: 64,
+                value: Some(input & u128::from(u64::MAX))
+            },
+            Event::Store {
+                address: WRAPPED + 8,
+                bits: 64,
+                value: Some(input >> 64)
             },
             Event::Store {
                 address: 0x120,
-                bits: 128,
+                bits: 64,
+                value: Some(0)
+            },
+            Event::Store {
+                address: 0x128,
+                bits: 64,
                 value: Some(0)
             },
         ]

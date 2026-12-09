@@ -1466,6 +1466,81 @@ fn bytes_of_strings_compare_with_character_literals() {
     }
 }
 
+/// `tests/fixtures/wide_stores` (see its README): a 128-bit store of two
+/// 64-bit values joined in an XMM register prints as the two stores, so
+/// each half prints as what it is; a zero, a vector result, a 32-bit value
+/// and a 16-byte copy stay one store.
+#[test]
+fn wide_stores_of_two_halves_print_as_two_stores() {
+    for (file, [named, pair, global, vector, narrow, copy], p1, p2, names) in [
+        (
+            "wide.so",
+            ["0x1360", "0x1390", "0x13b0", "0x13d0", "0x13f0", "0x1400"],
+            "rsi",
+            "rdx",
+            false,
+        ),
+        (
+            "wide.dll",
+            [
+                "0x180001000",
+                "0x180001040",
+                "0x180001060",
+                "0x180001090",
+                "0x1800010b0",
+                "0x1800010d0",
+            ],
+            "rdx",
+            "r8",
+            true,
+        ),
+    ] {
+        let bytes_of = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/wide_stores")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-wide-stores-{file}"), &bytes_of);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        // Two pointers computed from the instruction pointer: split, and
+        // the zero after them stays one store.
+        let text = complete_row(&rows, file, named);
+        assert!(!text.contains("__u128"), "{file} {named}: {text}");
+        assert!(
+            text.contains("*(uint128_t*)") && text.contains(") = 0;"),
+            "{file} {named}: {text}"
+        );
+        if names {
+            assert!(
+                text.contains("\"rex\"") && text.contains("sub_180001110;"),
+                "{file} {named}: {text}"
+            );
+        }
+        // Two registers joined.
+        let text = complete_row(&rows, file, pair);
+        assert!(!text.contains("uint128_t"), "{file} {pair}: {text}");
+        assert!(
+            text.contains(&format!(" = {p1};")) && text.contains(&format!(" = {p2};")),
+            "{file} {pair}: {text}"
+        );
+        // A loaded value and an address joined.
+        let text = complete_row(&rows, file, global);
+        assert!(!text.contains("uint128_t"), "{file} {global}: {text}");
+        // A vector result, a 32-bit value and a copy stay whole.
+        let text = complete_row(&rows, file, vector);
+        assert!(text.contains("_mm_add_epi32"), "{file} {vector}: {text}");
+        let text = complete_row(&rows, file, narrow);
+        assert!(text.contains("*(uint128_t*)"), "{file} {narrow}: {text}");
+        let text = complete_row(&rows, file, copy);
+        assert!(
+            text.contains("*(uint128_t*)rcx = *(uint128_t*)")
+                || text.contains("*(uint128_t*)rdi = *(uint128_t*)"),
+            "{file} {copy}: {text}"
+        );
+    }
+}
+
 /// `tests/fixtures/sse_packed` (see its README): packed SSE arithmetic,
 /// compare masks, approximations and vectorised loops print as the
 /// intrinsics they compile from, with no opaque instruction left.
