@@ -933,19 +933,25 @@ fn shuffles(function: &Function, tree: &Tree) -> HashMap<ValueId, [Lane; 4]> {
                     | Op::Insert { .. }
             )
     };
-    let mut inside = Vec::new();
-    for id in 0..count as ValueId {
-        if !gather_op(id) || found.contains_key(&id) {
-            continue;
-        }
-        function.value(id).op.for_each_operand(|operand| {
-            if found.contains_key(&operand) && tree.var(operand).is_none() {
-                inside.push(operand);
+    // Repeated: a shuffle that leaves lane form exposes its own operands.
+    loop {
+        let mut inside = Vec::new();
+        for id in 0..count as ValueId {
+            if !gather_op(id) || found.contains_key(&id) {
+                continue;
             }
-        });
-    }
-    for id in inside {
-        found.remove(&id);
+            function.value(id).op.for_each_operand(|operand| {
+                if found.contains_key(&operand) && tree.var(operand).is_none() {
+                    inside.push(operand);
+                }
+            });
+        }
+        if inside.is_empty() {
+            break;
+        }
+        for id in inside {
+            found.remove(&id);
+        }
     }
     found
 }
