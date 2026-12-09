@@ -605,3 +605,197 @@ fn approximations_stop_the_emulator() {
         assert_ne!(reason(&body), "returned", "{bytes:02x?}: {body:?}");
     }
 }
+
+/// The SSE2 packed integer instructions of IR schema 62 in register and
+/// memory form (`66 0F xx /r`).
+fn packed_integer() -> Vec<Arithmetic> {
+    vec![
+        arithmetic!(
+            "pcmpeqb",
+            [0x66, 0x0f, 0x74, 0xc8],
+            [0x66, 0x0f, 0x74, 0x09]
+        ),
+        arithmetic!(
+            "pcmpeqw",
+            [0x66, 0x0f, 0x75, 0xc8],
+            [0x66, 0x0f, 0x75, 0x09]
+        ),
+        arithmetic!(
+            "pcmpeqd",
+            [0x66, 0x0f, 0x76, 0xc8],
+            [0x66, 0x0f, 0x76, 0x09]
+        ),
+        arithmetic!(
+            "pcmpgtb",
+            [0x66, 0x0f, 0x64, 0xc8],
+            [0x66, 0x0f, 0x64, 0x09]
+        ),
+        arithmetic!(
+            "pcmpgtw",
+            [0x66, 0x0f, 0x65, 0xc8],
+            [0x66, 0x0f, 0x65, 0x09]
+        ),
+        arithmetic!(
+            "pcmpgtd",
+            [0x66, 0x0f, 0x66, 0xc8],
+            [0x66, 0x0f, 0x66, 0x09]
+        ),
+        arithmetic!(
+            "packsswb",
+            [0x66, 0x0f, 0x63, 0xc8],
+            [0x66, 0x0f, 0x63, 0x09]
+        ),
+        arithmetic!(
+            "packssdw",
+            [0x66, 0x0f, 0x6b, 0xc8],
+            [0x66, 0x0f, 0x6b, 0x09]
+        ),
+        arithmetic!(
+            "packuswb",
+            [0x66, 0x0f, 0x67, 0xc8],
+            [0x66, 0x0f, 0x67, 0x09]
+        ),
+        arithmetic!("paddsb", [0x66, 0x0f, 0xec, 0xc8], [0x66, 0x0f, 0xec, 0x09]),
+        arithmetic!("paddsw", [0x66, 0x0f, 0xed, 0xc8], [0x66, 0x0f, 0xed, 0x09]),
+        arithmetic!("psubsb", [0x66, 0x0f, 0xe8, 0xc8], [0x66, 0x0f, 0xe8, 0x09]),
+        arithmetic!("psubsw", [0x66, 0x0f, 0xe9, 0xc8], [0x66, 0x0f, 0xe9, 0x09]),
+        arithmetic!(
+            "paddusb",
+            [0x66, 0x0f, 0xdc, 0xc8],
+            [0x66, 0x0f, 0xdc, 0x09]
+        ),
+        arithmetic!(
+            "paddusw",
+            [0x66, 0x0f, 0xdd, 0xc8],
+            [0x66, 0x0f, 0xdd, 0x09]
+        ),
+        arithmetic!(
+            "psubusb",
+            [0x66, 0x0f, 0xd8, 0xc8],
+            [0x66, 0x0f, 0xd8, 0x09]
+        ),
+        arithmetic!(
+            "psubusw",
+            [0x66, 0x0f, 0xd9, 0xc8],
+            [0x66, 0x0f, 0xd9, 0x09]
+        ),
+        arithmetic!("pminsw", [0x66, 0x0f, 0xea, 0xc8], [0x66, 0x0f, 0xea, 0x09]),
+        arithmetic!("pmaxsw", [0x66, 0x0f, 0xee, 0xc8], [0x66, 0x0f, 0xee, 0x09]),
+        arithmetic!("pminub", [0x66, 0x0f, 0xda, 0xc8], [0x66, 0x0f, 0xda, 0x09]),
+        arithmetic!("pmaxub", [0x66, 0x0f, 0xde, 0xc8], [0x66, 0x0f, 0xde, 0x09]),
+        arithmetic!("pavgb", [0x66, 0x0f, 0xe0, 0xc8], [0x66, 0x0f, 0xe0, 0x09]),
+        arithmetic!("pavgw", [0x66, 0x0f, 0xe3, 0xc8], [0x66, 0x0f, 0xe3, 0x09]),
+        arithmetic!("pmulhw", [0x66, 0x0f, 0xe5, 0xc8], [0x66, 0x0f, 0xe5, 0x09]),
+        arithmetic!(
+            "pmulhuw",
+            [0x66, 0x0f, 0xe4, 0xc8],
+            [0x66, 0x0f, 0xe4, 0x09]
+        ),
+        arithmetic!(
+            "pmuludq",
+            [0x66, 0x0f, 0xf4, 0xc8],
+            [0x66, 0x0f, 0xf4, 0x09]
+        ),
+        arithmetic!(
+            "pmaddwd",
+            [0x66, 0x0f, 0xf5, 0xc8],
+            [0x66, 0x0f, 0xf5, 0x09]
+        ),
+        arithmetic!("psadbw", [0x66, 0x0f, 0xf6, 0xc8], [0x66, 0x0f, 0xf6, 0x09]),
+    ]
+}
+
+/// Integer vectors: the lane boundaries of every width (zero, one, the
+/// signed limits, all ones) repeated in every lane, and xorshift values.
+fn integer_inputs() -> Vec<u128> {
+    let repeat = |pattern: u128, bits: u32| {
+        (0..128 / bits).fold(0_u128, |acc, lane| acc | (pattern << (lane * bits)))
+    };
+    let mut inputs = Vec::new();
+    for (bits, patterns) in [
+        (8, &[0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff][..]),
+        (16, &[0x0001, 0x7fff, 0x8000, 0x00ff, 0xff00, 0xffff]),
+        (32, &[0x7fff_ffff, 0x8000_0000, 0x0000_8000, 0xffff_7fff]),
+    ] {
+        for &pattern in patterns {
+            inputs.push(repeat(pattern, bits));
+        }
+    }
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..24 {
+        inputs.push(u128::from(next()) | (u128::from(next()) << 64));
+    }
+    inputs
+}
+
+#[test]
+fn packed_integer_operations_match_the_host_processor() {
+    let inputs = integer_inputs();
+    let mut compared = 0;
+    for operation in packed_integer() {
+        let register = open(
+            &format!("emu-native-{}-register", operation.name),
+            &pe(&register_form(operation.register_bytes)),
+        );
+        let memory = open(
+            &format!("emu-native-{}-memory", operation.name),
+            &pe(&memory_form(operation.memory_bytes)),
+        );
+        for (index, &input) in inputs.iter().enumerate() {
+            for step in [1, 7, 19] {
+                let destination = inputs[(index + step) % inputs.len()];
+                let expected = (operation.register_native)(input, destination);
+                assert_eq!(
+                    (operation.memory_native)(input, destination),
+                    expected,
+                    "{}: the host's two forms differ for {input:#034x}",
+                    operation.name
+                );
+                for (form, fixture) in [("register", &register), ("memory", &memory)] {
+                    let actual = emulated_over(fixture, input, destination);
+                    assert_eq!(
+                        actual, expected,
+                        "{} ({form} form) of {input:#034x} into {destination:#034x}: emulator \
+                         {actual:#034x}, host {expected:#034x}",
+                        operation.name
+                    );
+                    compared += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(compared, 28 * 3 * 2 * inputs.len());
+}
+
+#[test]
+fn the_host_executes_the_integer_operation_the_bytes_decode_to() {
+    use iced_x86::{Decoder, DecoderOptions};
+    for operation in packed_integer() {
+        for bytes in [operation.register_bytes, operation.memory_bytes] {
+            let instruction = Decoder::with_ip(64, bytes, TEXT, DecoderOptions::NONE).decode();
+            assert_eq!(instruction.len(), bytes.len(), "{}", operation.name);
+            assert_eq!(
+                format!("{:?}", instruction.mnemonic()).to_ascii_lowercase(),
+                operation.name
+            );
+        }
+    }
+    // Hand-checked anchors: packuswb clamps 0x0100 to 0xff and -1 to 0;
+    // psadbw of 3 and 1 in every byte is 16 in each half.
+    let all = packed_integer();
+    let words = |value: u128| (0..8).fold(0_u128, |acc, lane| acc | (value << (16 * lane)));
+    let bytes = |value: u128| (0..16).fold(0_u128, |acc, lane| acc | (value << (8 * lane)));
+    let pack = all.iter().find(|op| op.name == "packuswb").unwrap();
+    assert_eq!(
+        (pack.register_native)(words(0xffff), words(0x0100)),
+        bytes(0xff) & u128::from(u64::MAX)
+    );
+    let sad = all.iter().find(|op| op.name == "psadbw").unwrap();
+    assert_eq!((sad.register_native)(bytes(1), bytes(3)), 16 | (16 << 64));
+}

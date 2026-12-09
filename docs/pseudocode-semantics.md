@@ -319,6 +319,14 @@ Each 128-bit value has a vector type where the operations around it fix one (`de
 - A value that moves whole 32-bit lanes of vectors (the lane expressions SHUFPS, UNPCKLPS, UNPCKHPS, MOVHLPS, MOVLHPS, MOVSS, PSHUFD and the like lift to) and is read as a vector prints as the intrinsic that computes those lanes: `_mm_shuffle_ps(a, b, _MM_SHUFFLE(1, 0, 3, 2))`, `_mm_unpacklo_ps`, `_mm_unpackhi_ps`, `_mm_movehl_ps`, `_mm_movelh_ps`, `_mm_move_ss`, `_mm_shuffle_pd` and the `epi32`/`epi64` forms for `__m128i`, `_mm_set1_epi32(x)` for one 32-bit value in every lane, `_mm_setzero_ps()` for zero lanes. A value of shuffles only is `__m128`. A value read only for its low lane keeps its lane expression, and reads the lane it moved there (`_mm_cvtss_f32(v)`). A Microsoft x64 function returning a shuffle keeps the return issue: MSVC moves a lane to the low lane with SHUFPS for a `float` return.
 - Each lane is evaluated as the scalar operation of that lane (`decompile::eval::x86_packed_arithmetic`), checked against the processor in `emulate/tests/x86_native.rs`. The approximations stop the evaluator and the emulator.
 
+## Packed SSE2 integers (x86-64, IR schema 62)
+
+IR schema 62 lifts the legacy SSE2 packed integer instructions schema 61 leaves opaque as `Value::PackedBinary` of the destination and the source: `PCMPEQB/W/D`, `PCMPGTB/W/D`, `PACKSSWB`, `PACKSSDW`, `PACKUSWB`, `PADDSB/W`, `PSUBSB/W`, `PADDUSB/W`, `PSUBUSB/W`, `PMINSW`, `PMAXSW`, `PMINUB`, `PMAXUB`, `PAVGB/W`, `PMULHW`, `PMULHUW`, `PMULUDQ`, `PMADDWD` and `PSADBW`. The x86-64 rows lift with schema 62.
+
+- Under the readable-text layer each prints as its intrinsic on `__m128i` values: `_mm_cmpgt_epi32(a, b)`, `_mm_packus_epi16`, `_mm_adds_epu8`, `_mm_min_epi16`, `_mm_avg_epu8`, `_mm_mulhi_epi16`, `_mm_mul_epu32`, `_mm_madd_epi16`, `_mm_sad_epu8`, and the schema 17 operations as `_mm_add_epi32`, `_mm_sub_epi8`, `_mm_mullo_epi16`.
+- `PackedBinaryOp::apply` computes each operation; the IR and HIR evaluators and the emulator use it, checked against the processor in `emulate/tests/x86_native.rs`.
+- A Microsoft x64 function returning such a result in `xmm0` returns the whole register.
+
 ## Floating-point results (System V AMD64)
 
 A System V x86-64 function returns a `float` or `double` in `xmm0`, and nothing in the code says whether a value left there is one. Every return observes `xmm0` (`src/decompile/emit.rs` `sysv_float_result`):

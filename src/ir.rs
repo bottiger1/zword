@@ -128,6 +128,12 @@ pub(crate) const I386_ABI_IR_SCHEMA_VERSION: u32 = 49;
 /// duplications MOVSLDUP, MOVSHDUP and MOVDDUP (x86-64 ELF and PE32+
 /// graphs; ELF graphs also lift the packed conversions of schema 48).
 pub(crate) const X86_PACKED_ARITHMETIC_IR_SCHEMA_VERSION: u32 = 61;
+/// Legacy SSE2 packed integer instructions schema 61 leaves opaque: PCMPEQ
+/// and PCMPGT compares, PACKSSWB, PACKSSDW and PACKUSWB, the saturating
+/// PADDS/PSUBS/PADDUS/PSUBUS forms, PMINSW, PMAXSW, PMINUB, PMAXUB, PAVGB,
+/// PAVGW, PMULHW, PMULHUW, PMULUDQ, PMADDWD and PSADBW, as
+/// [`Value::PackedBinary`] (x86-64 ELF and PE32+ graphs).
+pub(crate) const X86_PACKED_INTEGER_IR_SCHEMA_VERSION: u32 = 62;
 
 pub use crate::x86_32_abi::{I386Basis, I386Call, I386Kind};
 
@@ -179,6 +185,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | I386_ABI_IR_SCHEMA_VERSION
             | AARCH64_PE_GAPS_IR_SCHEMA_VERSION
             | X86_PACKED_ARITHMETIC_IR_SCHEMA_VERSION
+            | X86_PACKED_INTEGER_IR_SCHEMA_VERSION
     )
 }
 
@@ -966,6 +973,46 @@ pub enum PackedBinaryOp {
     /// Add adjacent pairs modulo their lane width. The reduced left source
     /// supplies the low output half, and the reduced right source the high half.
     AddPairs,
+    /// PADDSB/PADDSW (IR schema 62): lane sums clamped to the signed range.
+    SignedSaturatingAdd,
+    /// PSUBSB/PSUBSW (IR schema 62): lane differences clamped to the signed
+    /// range.
+    SignedSaturatingSubtract,
+    /// PCMPGTB/W/D (IR schema 62): all ones in each lane where the left lane
+    /// is greater than the right as signed numbers, zero elsewhere.
+    CompareGreater,
+    /// PMINSW (IR schema 62): the signed smaller lane.
+    MinimumSigned,
+    /// PMAXSW (IR schema 62): the signed larger lane.
+    MaximumSigned,
+    /// PMINUB (IR schema 62): the unsigned smaller lane.
+    MinimumUnsigned,
+    /// PMAXUB (IR schema 62): the unsigned larger lane.
+    MaximumUnsigned,
+    /// PAVGB/PAVGW (IR schema 62): `(a + b + 1) >> 1` of each unsigned lane
+    /// pair, without overflow.
+    AverageUnsigned,
+    /// PMULHW (IR schema 62): the high half of each signed lane product.
+    MultiplyHigh,
+    /// PMULHUW (IR schema 62): the high half of each unsigned lane product.
+    MultiplyHighUnsigned,
+    /// PMULUDQ (IR schema 62), lanes of 64 bits: the 64-bit product of the
+    /// low 32 bits of each pair of lanes, unsigned.
+    MultiplyEvenUnsigned,
+    /// PMADDWD (IR schema 62), lanes of 16 bits: the 32-bit sums of the
+    /// signed products of adjacent lane pairs.
+    MultiplyAddPairs,
+    /// PACKSSWB/PACKSSDW (IR schema 62), source lanes of `lane_bits`: each
+    /// lane clamped to the signed range of half its width; the left
+    /// source's lanes give the low half of the result, the right source's
+    /// the high half.
+    PackSigned,
+    /// PACKUSWB (IR schema 62): as `PackSigned`, each signed lane clamped
+    /// to the unsigned range of half its width.
+    PackUnsigned,
+    /// PSADBW (IR schema 62), lanes of 8 bits: in each 64-bit half, the sum
+    /// of the absolute differences of its eight unsigned byte pairs.
+    SumAbsoluteDifferences,
 }
 
 impl PackedBinaryOp {
@@ -973,12 +1020,147 @@ impl PackedBinaryOp {
         let vector = matches!(bits, 64 | 128) && matches!(lane_bits, 8 | 16 | 32 | 64);
         match self {
             Self::UnsignedSaturatingAdd | Self::UnsignedSaturatingSubtract => {
-                bits == 32 && matches!(lane_bits, 8 | 16)
+                matches!(bits, 32 | 128) && matches!(lane_bits, 8 | 16)
             }
             Self::Add if bits == 32 => lane_bits == 8,
             Self::CompareEqual | Self::AddPairs => vector && lane_bits < bits,
+            Self::SignedSaturatingAdd | Self::SignedSaturatingSubtract | Self::AverageUnsigned => {
+                bits == 128 && matches!(lane_bits, 8 | 16)
+            }
+            Self::CompareGreater
+            | Self::MinimumSigned
+            | Self::MaximumSigned
+            | Self::MinimumUnsigned
+            | Self::MaximumUnsigned => bits == 128 && matches!(lane_bits, 8 | 16 | 32),
+            Self::MultiplyHigh | Self::MultiplyHighUnsigned | Self::MultiplyAddPairs => {
+                bits == 128 && lane_bits == 16
+            }
+            Self::PackSigned | Self::PackUnsigned => bits == 128 && matches!(lane_bits, 16 | 32),
+            Self::MultiplyEvenUnsigned => bits == 128 && lane_bits == 64,
+            Self::SumAbsoluteDifferences => bits == 128 && lane_bits == 8,
             _ => vector,
         }
+    }
+
+    /// The operations of IR schema 62 (the SSE2 integer instructions), which
+    /// [`Self::apply`] computes.
+    pub(crate) const fn is_x86_integer(self) -> bool {
+        matches!(
+            self,
+            Self::SignedSaturatingAdd
+                | Self::SignedSaturatingSubtract
+                | Self::CompareGreater
+                | Self::MinimumSigned
+                | Self::MaximumSigned
+                | Self::MinimumUnsigned
+                | Self::MaximumUnsigned
+                | Self::AverageUnsigned
+                | Self::MultiplyHigh
+                | Self::MultiplyHighUnsigned
+                | Self::MultiplyEvenUnsigned
+                | Self::MultiplyAddPairs
+                | Self::PackSigned
+                | Self::PackUnsigned
+                | Self::SumAbsoluteDifferences
+        )
+    }
+
+    /// The result of the operation on `left` and `right`, values of `bits`,
+    /// with lanes of `lane_bits`; `None` for widths it does not support.
+    /// Computes every operation but `AddPairs`, whose two architectures
+    /// order lanes differently.
+    pub(crate) fn apply(self, left: u128, right: u128, bits: u16, lane_bits: u16) -> Option<u128> {
+        if !self.supports_widths(bits, lane_bits) || self == Self::AddPairs {
+            return None;
+        }
+        let width = u32::from(lane_bits);
+        let lane_mask = u128::MAX >> (128 - width);
+        let lanes = bits / lane_bits;
+        let get = |value: u128, index: u16| (value >> (u32::from(index) * width)) & lane_mask;
+        let signed = |value: u128| {
+            let shift = 128 - width;
+            ((value << shift) as i128) >> shift
+        };
+        let (min, max) = (-(1i128 << (width - 1)), (1i128 << (width - 1)) - 1);
+        let mut out = 0u128;
+        match self {
+            Self::PackSigned | Self::PackUnsigned => {
+                let half = width / 2;
+                let (low, high) = if self == Self::PackSigned {
+                    (-(1i128 << (half - 1)), (1i128 << (half - 1)) - 1)
+                } else {
+                    (0, (1i128 << half) - 1)
+                };
+                let narrow = u128::MAX >> (128 - half);
+                for index in 0..lanes * 2 {
+                    let source = if index < lanes { left } else { right };
+                    let lane = signed(get(source, index % lanes)).clamp(low, high);
+                    out |= (lane as u128 & narrow) << (u32::from(index) * half);
+                }
+                return Some(out);
+            }
+            Self::MultiplyAddPairs => {
+                for index in 0..lanes / 2 {
+                    let product = |at: u16| signed(get(left, at)) * signed(get(right, at));
+                    let sum = product(2 * index) + product(2 * index + 1);
+                    out |= (sum as u128 & u128::from(u32::MAX)) << (u32::from(index) * 32);
+                }
+                return Some(out);
+            }
+            Self::SumAbsoluteDifferences => {
+                for half in 0..2u16 {
+                    let sum: u128 = (0..8)
+                        .map(|at| get(left, half * 8 + at).abs_diff(get(right, half * 8 + at)))
+                        .sum();
+                    out |= sum << (u32::from(half) * 64);
+                }
+                return Some(out);
+            }
+            _ => {}
+        }
+        for index in 0..lanes {
+            let (a, b) = (get(left, index), get(right, index));
+            let value = match self {
+                Self::Add => a.wrapping_add(b),
+                Self::Subtract => a.wrapping_sub(b),
+                Self::Multiply => a.wrapping_mul(b),
+                Self::UnsignedSaturatingAdd => (a + b).min(lane_mask),
+                Self::UnsignedSaturatingSubtract => a.saturating_sub(b),
+                Self::SignedSaturatingAdd => (signed(a) + signed(b)).clamp(min, max) as u128,
+                Self::SignedSaturatingSubtract => (signed(a) - signed(b)).clamp(min, max) as u128,
+                Self::CompareEqual => {
+                    if a == b {
+                        lane_mask
+                    } else {
+                        0
+                    }
+                }
+                Self::CompareGreater => {
+                    if signed(a) > signed(b) {
+                        lane_mask
+                    } else {
+                        0
+                    }
+                }
+                Self::MinimumSigned => signed(a).min(signed(b)) as u128,
+                Self::MaximumSigned => signed(a).max(signed(b)) as u128,
+                Self::MinimumUnsigned => a.min(b),
+                Self::MaximumUnsigned => a.max(b),
+                Self::AverageUnsigned => (a + b + 1) >> 1,
+                Self::MultiplyHigh => ((signed(a) * signed(b)) >> width) as u128,
+                Self::MultiplyHighUnsigned => (a * b) >> width,
+                Self::MultiplyEvenUnsigned => {
+                    (a & u128::from(u32::MAX)) * (b & u128::from(u32::MAX))
+                }
+                Self::AddPairs
+                | Self::PackSigned
+                | Self::PackUnsigned
+                | Self::MultiplyAddPairs
+                | Self::SumAbsoluteDifferences => unreachable!("handled above"),
+            } & lane_mask;
+            out |= value << (u32::from(index) * width);
+        }
+        Some(out)
     }
 }
 
@@ -3918,11 +4100,12 @@ pub(crate) fn graph_has_x86_packed_convert(graph: &FunctionGraph) -> bool {
             })
 }
 
-/// Whether IR schema 61 lifts an instruction of this x86-64 graph (ELF or
-/// PE) that the native schema leaves opaque: a packed arithmetic operation,
-/// compare mask or approximation, or (for an ELF graph, which no earlier
-/// row lifts them for) a packed conversion. Such a graph selects the x86
-/// rows, which lift with schema 61.
+/// Whether IR schema 61 or 62 lifts an instruction of this x86-64 graph
+/// (ELF or PE) that the native schema leaves opaque: a packed arithmetic
+/// operation, compare mask or approximation, a packed integer instruction
+/// of schema 62, or (for an ELF graph, which no earlier row lifts them for)
+/// a packed conversion. Such a graph selects the x86 rows, which lift with
+/// schema 62.
 pub(crate) fn graph_has_x86_packed_arithmetic(graph: &FunctionGraph) -> bool {
     graph.architecture == "x86_64"
         && matches!(graph.format.as_str(), "pe" | "elf")
@@ -3951,6 +4134,7 @@ pub(crate) fn graph_has_x86_packed_arithmetic(graph: &FunctionGraph) -> bool {
                 !instruction.is_invalid()
                     && instruction.len() == length
                     && (x86_simd::lift_packed_arithmetic(&instruction).is_some()
+                        || x86_simd::lift_packed_integer(&instruction).is_some()
                         || x86_simd_shuffle::lift_duplicate(&instruction).is_some()
                         || x86_simd::lift_packed_convert(&instruction).is_some())
             })

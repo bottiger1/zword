@@ -2084,6 +2084,21 @@ impl Expression<'_> {
                     PackedBinaryOp::UnsignedSaturatingSubtract => "packed_usat_sub",
                     PackedBinaryOp::CompareEqual => "packed_cmp_eq",
                     PackedBinaryOp::AddPairs => "packed_add_pairs",
+                    PackedBinaryOp::SignedSaturatingAdd => "packed_ssat_add",
+                    PackedBinaryOp::SignedSaturatingSubtract => "packed_ssat_sub",
+                    PackedBinaryOp::CompareGreater => "packed_cmp_gt",
+                    PackedBinaryOp::MinimumSigned => "packed_smin",
+                    PackedBinaryOp::MaximumSigned => "packed_smax",
+                    PackedBinaryOp::MinimumUnsigned => "packed_umin",
+                    PackedBinaryOp::MaximumUnsigned => "packed_umax",
+                    PackedBinaryOp::AverageUnsigned => "packed_uavg",
+                    PackedBinaryOp::MultiplyHigh => "packed_smulh",
+                    PackedBinaryOp::MultiplyHighUnsigned => "packed_umulh",
+                    PackedBinaryOp::MultiplyEvenUnsigned => "packed_umul_even",
+                    PackedBinaryOp::MultiplyAddPairs => "packed_madd_pairs",
+                    PackedBinaryOp::PackSigned => "packed_pack_ssat",
+                    PackedBinaryOp::PackUnsigned => "packed_pack_usat",
+                    PackedBinaryOp::SumAbsoluteDifferences => "packed_sad",
                 };
                 let left = self.value(left);
                 let right = self.value(right);

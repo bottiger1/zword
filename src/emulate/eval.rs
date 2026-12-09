@@ -2561,6 +2561,11 @@ fn packed(op: PackedBinaryOp, left: u128, right: u128, bits: u16, lane: u16) -> 
     if lane == 0 || bits % lane != 0 || bits > 128 {
         return Err(Stop::Unmodeled("packed lane width".to_owned()));
     }
+    if op.is_x86_integer() {
+        return op
+            .apply(left, right, bits, lane)
+            .ok_or_else(|| Stop::Unmodeled("packed lane width".to_owned()));
+    }
     let lanes = bits / lane;
     let get = |value: u128, index: u16| (value >> (index * lane)) & mask(lane);
     let mut out = 0u128;
@@ -2589,7 +2594,7 @@ fn packed(op: PackedBinaryOp, left: u128, right: u128, bits: u16, lane: u16) -> 
                     0
                 }
             }
-            PackedBinaryOp::AddPairs => unreachable!("handled above"),
+            _ => unreachable!("handled above"),
         } & mask(lane);
         out |= value << (index * lane);
     }

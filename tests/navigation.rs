@@ -383,7 +383,7 @@ fn pe_x64_vex_register_extraction_lifts_in_fresh_sweep_and_selected_paths() {
 
     ok(store, &["analyze-id", &id, "--address", entry]);
     let standalone = ok(store, &["decompile-id", &id, "--address", entry]);
-    assert_eq!(standalone["ir_schema_version"], 61);
+    assert_eq!(standalone["ir_schema_version"], 62);
     assert_eq!(standalone["coverage"]["rendered_opaque"], 0);
     let selected = ok(store, &["decompile-at", &id, entry]);
     assert_eq!(
@@ -409,7 +409,7 @@ fn pe_x64_vex_register_extraction_lifts_in_fresh_sweep_and_selected_paths() {
         4096,
     )
     .unwrap();
-    assert_eq!(page.schema_version, 61);
+    assert_eq!(page.schema_version, 62);
 }
 
 #[test]
@@ -427,7 +427,7 @@ fn pe_x64_packed_conversion_lifts_in_fresh_sweep_and_selected_paths() {
 
     ok(store, &["analyze-id", &id, "--address", entry]);
     let standalone = ok(store, &["decompile-id", &id, "--address", entry]);
-    assert_eq!(standalone["ir_schema_version"], 61);
+    assert_eq!(standalone["ir_schema_version"], 62);
     assert_eq!(standalone["status"], "complete", "{standalone}");
     assert_eq!(standalone["ir_status"], "complete");
     assert_eq!(standalone["coverage"]["rendered_opaque"], 0);
@@ -457,7 +457,7 @@ fn pe_x64_packed_conversion_lifts_in_fresh_sweep_and_selected_paths() {
         4096,
     )
     .unwrap();
-    assert_eq!(page.schema_version, 61);
+    assert_eq!(page.schema_version, 62);
     // The low lane is the scalar conversion of the source's; nothing is
     // left unknown.
     let text = zword::decomp_store::read_decompilation_page(store, &id, 0x1_4000_1000, pin, 0, 64)
@@ -489,7 +489,7 @@ fn pe_x64_vex_packed_conversion_stays_opaque_and_partial() {
     let standalone = ok(store, &["decompile-id", &id, "--address", entry]);
     // XMM1 is named first, so the function selects row 72 (IR schema 48),
     // which lifts no VEX conversion either.
-    assert_eq!(standalone["ir_schema_version"], 61);
+    assert_eq!(standalone["ir_schema_version"], 62);
     assert_eq!(standalone["status"], "partial", "{standalone}");
     assert_eq!(standalone["coverage"]["rendered_opaque"], 1);
 }
@@ -539,7 +539,7 @@ fn pe_x64_float_result_is_rendered_or_partial_with_its_reason() {
     let scratch = fixtures::Scratch::new("pe-x64-float-return");
     let (standalone, diagnostics) = entry_diagnostics(&scratch.0, &[0xf2, 0x0f, 0x2a, 0xc1, 0xc3]);
     assert_eq!(standalone["status"], "complete", "{standalone}");
-    assert_eq!(standalone["ir_schema_version"], 61);
+    assert_eq!(standalone["ir_schema_version"], 62);
     assert_eq!(standalone["coverage"]["rendered_opaque"], 0);
     assert_eq!(diagnostics, []);
     let text: Vec<&str> = standalone["lines"]
@@ -607,7 +607,7 @@ fn pe_x64_integer_result_and_shown_float_value_stay_complete() {
         &[0xf2, 0x0f, 0x2a, 0xc1, 0x66, 0x48, 0x0f, 0x7e, 0xc0, 0xc3],
     );
     assert_eq!(standalone["status"], "complete", "{standalone}");
-    assert_eq!(standalone["ir_schema_version"], 61);
+    assert_eq!(standalone["ir_schema_version"], 62);
     assert_eq!(diagnostics, []);
 }
 

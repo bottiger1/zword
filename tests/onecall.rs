@@ -1637,6 +1637,80 @@ fn sse_shuffles_print_as_their_intrinsics() {
     }
 }
 
+/// `tests/fixtures/sse_vectors`: the SSE2 packed integer instructions of IR
+/// schema 62 print as their intrinsics on `__m128i` values.
+#[test]
+fn sse2_integer_operations_print_as_their_intrinsics() {
+    for (file, expected) in [
+        (
+            "vectors.so",
+            vec![
+                (
+                    "0x2840",
+                    "/*xmm0*/ __m128i greater32(__m128i xmm0, __m128i xmm1) {",
+                ),
+                ("0x2840", "return /*xmm0*/ _mm_cmpgt_epi32(xmm0, xmm1);"),
+                ("0x2850", "return /*xmm0*/ _mm_cmpgt_epi16(xmm0, xmm1);"),
+                ("0x2860", "return /*xmm0*/ _mm_cmpgt_epi8(xmm0, xmm1);"),
+                ("0x2870", "return /*xmm0*/ _mm_cmpeq_epi32(xmm0, xmm1);"),
+                ("0x28a0", "return /*xmm0*/ _mm_packus_epi16(xmm0, xmm1);"),
+                ("0x28c0", "return /*xmm0*/ _mm_packs_epi32(xmm0, xmm1);"),
+                ("0x28d0", "return /*xmm0*/ _mm_adds_epu8(xmm0, xmm1);"),
+                ("0x2900", "return /*xmm0*/ _mm_subs_epu16(xmm0, xmm1);"),
+                ("0x2910", "return /*xmm0*/ _mm_adds_epi16(xmm0, xmm1);"),
+                ("0x2930", "return /*xmm0*/ _mm_min_epi16(xmm0, xmm1);"),
+                ("0x2960", "return /*xmm0*/ _mm_max_epu8(xmm0, xmm1);"),
+                ("0x2970", "return /*xmm0*/ _mm_avg_epu8(xmm0, xmm1);"),
+                ("0x2990", "return /*xmm0*/ _mm_mulhi_epi16(xmm0, xmm1);"),
+                ("0x29a0", "return /*xmm0*/ _mm_mulhi_epu16(xmm0, xmm1);"),
+                ("0x29b0", "return /*xmm0*/ _mm_mul_epu32(xmm0, xmm1);"),
+                ("0x29c0", "return /*xmm0*/ _mm_madd_epi16(xmm0, xmm1);"),
+                ("0x29d0", "return /*xmm0*/ _mm_sad_epu8(xmm0, xmm1);"),
+                ("0x29e0", "return /*xmm0*/ _mm_add_epi8(xmm0, xmm1);"),
+                ("0x2a00", "return /*xmm0*/ _mm_mullo_epi16(xmm0, xmm1);"),
+                ("0x2a20", "__m128i v1 = _mm_cmpeq_epi8(xmm0, xmm1);"),
+            ],
+        ),
+        (
+            "vectors.dll",
+            vec![
+                (
+                    "0x180001190",
+                    "/*xmm0*/ __m128i greater32(uint64_t rcx, uint64_t rdx) {",
+                ),
+                (
+                    "0x180001190",
+                    "return /*xmm0*/ _mm_cmpgt_epi32(*(__m128i*)rcx, *(__m128i*)rdx);",
+                ),
+                (
+                    "0x1800011f0",
+                    "return /*xmm0*/ _mm_packus_epi16(*(__m128i*)rcx, *(__m128i*)rdx);",
+                ),
+                (
+                    "0x180001300",
+                    "return /*xmm0*/ _mm_mul_epu32(*(__m128i*)rdx, *(__m128i*)rcx);",
+                ),
+            ],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/sse_vectors")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(
+            &format!("onecall-sse2_integer_operations_print_as_their_intrinsics-{file}"),
+            &bytes,
+        );
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for (address, line) in expected {
+            let text = complete_row(&rows, file, address);
+            assert!(text.contains(line), "{file} {address}: {line}\n{text}");
+        }
+    }
+}
+
 #[test]
 fn decompile_prints_the_quiet_view_unless_asked_for_the_verbose_text() {
     let bytes =

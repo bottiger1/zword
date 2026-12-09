@@ -1308,17 +1308,23 @@ fn x86_mask_lane(function: &Function, value: ValueId) -> bool {
 }
 
 /// Whether the XMM register value `value` is the result of an SSE packed
-/// operation (IR schemas 48 and 61) on every path, or a bitwise operation
-/// on one: a 16-byte vector.
+/// operation (IR schemas 17, 48, 61 and 62) on every path, or a bitwise
+/// operation on one: a 16-byte vector.
 pub(crate) fn packed_vector(function: &Function, value: ValueId) -> bool {
     fn packed(function: &Function, value: ValueId, depth: u8) -> bool {
         match &function.value(value).op {
-            Op::Intrinsic { name, .. } => matches!(
-                function.intrinsics.get(*name as usize),
+            Op::Intrinsic { name, .. } => match function.intrinsics.get(*name as usize) {
                 Some(super::hir::IntrinsicDef::Value {
                     op: super::hir::ValueOp::X86Float { op, .. },
-                }) if op.is_packed() && !op.is_packed_conversion()
-            ),
+                }) => op.is_packed() && !op.is_packed_conversion(),
+                // An SSE2 packed integer operation (IR schemas 17 and 62).
+                Some(super::hir::IntrinsicDef::Value {
+                    op: super::hir::ValueOp::PackedBinary { op, .. },
+                }) => {
+                    function.value(value).bits == 128 && *op != crate::ir::PackedBinaryOp::AddPairs
+                }
+                _ => false,
+            },
             Op::Result { of, .. } => {
                 let Op::Intrinsic { name, .. } = &function.value(*of).op else {
                     return false;

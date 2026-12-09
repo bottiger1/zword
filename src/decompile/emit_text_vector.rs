@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use super::*;
 use crate::decompile::hir::ValueOp;
 use crate::decompile::hir::VarId;
-use crate::ir::X86FloatOp;
+use crate::ir::{PackedBinaryOp, X86FloatOp};
 
 /// The vector type of a 128-bit XMM value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +86,9 @@ fn defined(function: &Function, id: ValueId) -> Option<Domain> {
             IntrinsicDef::Value {
                 op: ValueOp::X86Float { op, bits, .. },
             } if op.is_packed() && !op.is_packed_conversion() => Domain::of_float(*bits),
+            IntrinsicDef::Value {
+                op: ValueOp::PackedBinary { op, lane_bits },
+            } if integer_intrinsic(*op, *lane_bits).is_some() => Some(Domain::Si),
             _ => None,
         },
         Op::Insert { .. } => {
@@ -103,6 +106,39 @@ fn defined(function: &Function, id: ValueId) -> Option<Domain> {
         }
         _ => None,
     }
+}
+
+/// The SSE2 intrinsic of a packed integer operation on 128 bits with lanes
+/// of `lane_bits` (`_mm_add_epi32`, `_mm_cmpgt_epi16`, `_mm_packus_epi16`,
+/// ...), `None` where there is none.
+pub(super) fn integer_intrinsic(op: PackedBinaryOp, lane_bits: u16) -> Option<String> {
+    use PackedBinaryOp::*;
+    let lanes = |known: &[u16]| known.contains(&lane_bits).then_some(lane_bits);
+    let (name, sign, bits) = match op {
+        Add => ("add", "epi", lanes(&[8, 16, 32, 64])?),
+        Subtract => ("sub", "epi", lanes(&[8, 16, 32, 64])?),
+        Multiply => ("mullo", "epi", lanes(&[16, 32])?),
+        UnsignedSaturatingAdd => ("adds", "epu", lanes(&[8, 16])?),
+        UnsignedSaturatingSubtract => ("subs", "epu", lanes(&[8, 16])?),
+        SignedSaturatingAdd => ("adds", "epi", lanes(&[8, 16])?),
+        SignedSaturatingSubtract => ("subs", "epi", lanes(&[8, 16])?),
+        CompareEqual => ("cmpeq", "epi", lanes(&[8, 16, 32])?),
+        CompareGreater => ("cmpgt", "epi", lanes(&[8, 16, 32])?),
+        MinimumSigned => ("min", "epi", lanes(&[8, 16, 32])?),
+        MaximumSigned => ("max", "epi", lanes(&[8, 16, 32])?),
+        MinimumUnsigned => ("min", "epu", lanes(&[8, 16, 32])?),
+        MaximumUnsigned => ("max", "epu", lanes(&[8, 16, 32])?),
+        AverageUnsigned => ("avg", "epu", lanes(&[8, 16])?),
+        MultiplyHigh => ("mulhi", "epi", lanes(&[16])?),
+        MultiplyHighUnsigned => ("mulhi", "epu", lanes(&[16])?),
+        MultiplyEvenUnsigned => ("mul", "epu", lanes(&[64]).map(|_| 32)?),
+        MultiplyAddPairs => ("madd", "epi", lanes(&[16])?),
+        PackSigned => ("packs", "epi", lanes(&[16, 32])?),
+        PackUnsigned => ("packus", "epi", lanes(&[16, 32])?),
+        SumAbsoluteDifferences => ("sad", "epu", lanes(&[8])?),
+        AddPairs => return None,
+    };
+    Some(format!("_mm_{name}_{sign}{bits}"))
 }
 
 /// The CMPSS/CMPSD compare mask `id` puts into the low lane of `into`,
@@ -227,6 +263,15 @@ fn demanded(function: &Function, id: ValueId, out: &mut Vec<(ValueId, Domain)>) 
                             .map(|&arg| (arg, domain)),
                     );
                 }
+            }
+            Some(IntrinsicDef::Value {
+                op: ValueOp::PackedBinary { op, lane_bits },
+            }) if value.bits == 128 && integer_intrinsic(*op, *lane_bits).is_some() => {
+                out.extend(
+                    args.iter()
+                        .filter(|&&arg| function.value(arg).bits == 128)
+                        .map(|&arg| (arg, Domain::Si)),
+                );
             }
             Some(IntrinsicDef::Effect { .. }) => {
                 if let Some((op, bits, Some(operand))) = packed_effect(function, id)
@@ -485,6 +530,32 @@ impl Printer<'_> {
             return false;
         }
         if self.vector_shuffle(line, id, domain) {
+            return true;
+        }
+        if let Op::Intrinsic { name, args } = &value.op
+            && let Some(IntrinsicDef::Value {
+                op: ValueOp::PackedBinary { op, lane_bits },
+            }) = function.intrinsics.get(*name as usize)
+            && let Some(text) = integer_intrinsic(*op, *lane_bits)
+            && let [left, right] = **args
+        {
+            // An integer operation of another vector type goes through the
+            // cast intrinsic.
+            let cast = domain != Domain::Si;
+            if cast {
+                let text = format!("_mm_castsi128_{}", domain.suffix());
+                self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+            }
+            self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
+            line.text.push('(');
+            self.vector_operand(line, left, Domain::Si, TERNARY + 1);
+            line.text.push_str(", ");
+            self.vector_operand(line, right, Domain::Si, TERNARY + 1);
+            line.text.push(')');
+            if cast {
+                line.text.push(')');
+            }
             return true;
         }
         match value.op {

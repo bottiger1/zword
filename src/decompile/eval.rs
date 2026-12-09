@@ -1004,11 +1004,7 @@ impl Machine {
             Value::MipsDivide { .. } => 32,
             Value::Aarch64Aes { .. } => 128,
             Value::Aarch64Intrinsic { op, .. } => op.result_bits(),
-            Value::PackedBinary {
-                op: PackedBinaryOp::CompareEqual | PackedBinaryOp::AddPairs,
-                bits,
-                ..
-            } => *bits,
+            Value::PackedBinary { op, bits, .. } if packed_modeled(*op) => *bits,
             other => return unmodeled(value_name(other)),
         })
     }
@@ -1210,12 +1206,12 @@ impl Machine {
                 }
             }
             Value::PackedBinary {
-                op: op @ (PackedBinaryOp::CompareEqual | PackedBinaryOp::AddPairs),
+                op,
                 left,
                 right,
                 bits,
                 lane_bits,
-            } => packed_compare_add(
+            } if packed_modeled(*op) => packed_compare_add(
                 *op,
                 &[
                     (self.value_at(left, depth + 1)?, Self::value_bits(left)?),
@@ -2441,9 +2437,16 @@ pub(super) fn mips_divide(left: u128, right: u128, signed: bool, remainder: bool
     }
 }
 
+/// The packed operations the evaluator computes: lane equality, pairwise
+/// addition and the SSE2 integer operations of IR schema 62.
+fn packed_modeled(op: PackedBinaryOp) -> bool {
+    matches!(op, PackedBinaryOp::CompareEqual | PackedBinaryOp::AddPairs) || op.is_x86_integer()
+}
+
 /// Equality guards each lane independently. Pairwise addition reads both
 /// sources in lane order, wraps within lanes, and places the reduced left
-/// source in the low half. Both operations take pre-instruction values.
+/// source in the low half. Both operations take pre-instruction values; the
+/// SSE2 integer operations are [`PackedBinaryOp::apply`].
 fn packed_compare_add(
     op: PackedBinaryOp,
     operands: &[(Scalar, u16)],
@@ -2479,7 +2482,10 @@ fn packed_compare_add(
                 result |= (left << (index * lane_bits)) | (right << ((index + pairs) * lane_bits));
             }
         }
-        _ => return unmodeled("packed compare or pairwise add operation"),
+        _ => match op.apply(left, right, bits, lane_bits) {
+            Some(value) => result = value,
+            None => return unmodeled("packed compare or pairwise add operation"),
+        },
     }
     Ok(Some(result))
 }
@@ -2841,10 +2847,9 @@ fn value_op(
         },
         ValueOp::Aarch64Aes { op } => aarch64_aes(*op, operands, bits)?,
         ValueOp::Aarch64Intrinsic { op } => aarch64_intrinsic(*op, operands)?,
-        ValueOp::PackedBinary {
-            op: op @ (PackedBinaryOp::CompareEqual | PackedBinaryOp::AddPairs),
-            lane_bits,
-        } => packed_compare_add(*op, operands, bits, *lane_bits)?,
+        ValueOp::PackedBinary { op, lane_bits } if packed_modeled(*op) => {
+            packed_compare_add(*op, operands, bits, *lane_bits)?
+        }
         ValueOp::X86Float {
             op,
             bits: lane,

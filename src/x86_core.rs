@@ -125,6 +125,13 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
     {
         return exact(effects);
     }
+    // SSE2 packed integer compares, packs and arithmetic, from IR schema 62
+    // only.
+    if schema_version >= super::X86_PACKED_INTEGER_IR_SCHEMA_VERSION
+        && let Some(effects) = super::x86_simd::lift_packed_integer(instruction)
+    {
+        return exact(effects);
+    }
     if let Some(effects) = lift_core(instruction) {
         return exact(effects);
     }

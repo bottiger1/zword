@@ -78,6 +78,58 @@ pub(super) fn lift_integer_arithmetic(
     Some((LiftStatus::Exact, vec![write(destination, value, false)]))
 }
 
+/// The legacy SSE2 packed integer instructions of IR schema 62: compares,
+/// packs, saturating sums and differences, minimum, maximum, average, high
+/// products, PMULUDQ, PMADDWD and PSADBW, each a [`Value::PackedBinary`] of
+/// the destination register and the source written to the destination.
+pub(super) fn lift_packed_integer(instruction: &Instruction) -> Option<Vec<Effect>> {
+    use Code::*;
+    if instruction.encoding() != EncodingKind::Legacy {
+        return None;
+    }
+    let (op, lane_bits) = match instruction.code() {
+        Pcmpeqb_xmm_xmmm128 => (PackedBinaryOp::CompareEqual, 8),
+        Pcmpeqw_xmm_xmmm128 => (PackedBinaryOp::CompareEqual, 16),
+        Pcmpeqd_xmm_xmmm128 => (PackedBinaryOp::CompareEqual, 32),
+        Pcmpgtb_xmm_xmmm128 => (PackedBinaryOp::CompareGreater, 8),
+        Pcmpgtw_xmm_xmmm128 => (PackedBinaryOp::CompareGreater, 16),
+        Pcmpgtd_xmm_xmmm128 => (PackedBinaryOp::CompareGreater, 32),
+        Packsswb_xmm_xmmm128 => (PackedBinaryOp::PackSigned, 16),
+        Packssdw_xmm_xmmm128 => (PackedBinaryOp::PackSigned, 32),
+        Packuswb_xmm_xmmm128 => (PackedBinaryOp::PackUnsigned, 16),
+        Paddsb_xmm_xmmm128 => (PackedBinaryOp::SignedSaturatingAdd, 8),
+        Paddsw_xmm_xmmm128 => (PackedBinaryOp::SignedSaturatingAdd, 16),
+        Psubsb_xmm_xmmm128 => (PackedBinaryOp::SignedSaturatingSubtract, 8),
+        Psubsw_xmm_xmmm128 => (PackedBinaryOp::SignedSaturatingSubtract, 16),
+        Paddusb_xmm_xmmm128 => (PackedBinaryOp::UnsignedSaturatingAdd, 8),
+        Paddusw_xmm_xmmm128 => (PackedBinaryOp::UnsignedSaturatingAdd, 16),
+        Psubusb_xmm_xmmm128 => (PackedBinaryOp::UnsignedSaturatingSubtract, 8),
+        Psubusw_xmm_xmmm128 => (PackedBinaryOp::UnsignedSaturatingSubtract, 16),
+        Pminsw_xmm_xmmm128 => (PackedBinaryOp::MinimumSigned, 16),
+        Pmaxsw_xmm_xmmm128 => (PackedBinaryOp::MaximumSigned, 16),
+        Pminub_xmm_xmmm128 => (PackedBinaryOp::MinimumUnsigned, 8),
+        Pmaxub_xmm_xmmm128 => (PackedBinaryOp::MaximumUnsigned, 8),
+        Pavgb_xmm_xmmm128 => (PackedBinaryOp::AverageUnsigned, 8),
+        Pavgw_xmm_xmmm128 => (PackedBinaryOp::AverageUnsigned, 16),
+        Pmulhw_xmm_xmmm128 => (PackedBinaryOp::MultiplyHigh, 16),
+        Pmulhuw_xmm_xmmm128 => (PackedBinaryOp::MultiplyHighUnsigned, 16),
+        Pmuludq_xmm_xmmm128 => (PackedBinaryOp::MultiplyEvenUnsigned, 64),
+        Pmaddwd_xmm_xmmm128 => (PackedBinaryOp::MultiplyAddPairs, 16),
+        Psadbw_xmm_xmmm128 => (PackedBinaryOp::SumAbsoluteDifferences, 8),
+        _ => return None,
+    };
+    let destination = operand(instruction, 0, XMM_BITS)?;
+    let source = operand(instruction, 1, XMM_BITS)?;
+    let value = Value::PackedBinary {
+        op,
+        left: Box::new(read(destination.clone())),
+        right: Box::new(read(source)),
+        bits: XMM_BITS.into(),
+        lane_bits,
+    };
+    Some(vec![write(destination, value, false)])
+}
+
 /// Legacy SSE scalar floating-point arithmetic, comparisons and
 /// conversions (IR schema 33): one [`Effect::X86Float`].
 pub(super) fn lift_float(instruction: &Instruction) -> Option<Vec<Effect>> {
@@ -915,5 +967,190 @@ mod tests {
         ));
         // A reserved compare predicate (8 and above) is not lifted.
         assert!(lift_packed_arithmetic(&decode(&[0x0f, 0xc2, 0xc8, 0x08])).is_none());
+    }
+
+    #[test]
+    fn packed_integer_instructions_lift_as_packed_binary_values() {
+        for (bytes, op, lane_bits) in [
+            (
+                &[0x66, 0x0f, 0x74, 0xc1][..],
+                PackedBinaryOp::CompareEqual,
+                8,
+            ),
+            (&[0x66, 0x0f, 0x76, 0xc1], PackedBinaryOp::CompareEqual, 32),
+            (
+                &[0x66, 0x0f, 0x65, 0xc1],
+                PackedBinaryOp::CompareGreater,
+                16,
+            ),
+            (
+                &[0x66, 0x0f, 0x66, 0xc1],
+                PackedBinaryOp::CompareGreater,
+                32,
+            ),
+            (&[0x66, 0x0f, 0x63, 0xc1], PackedBinaryOp::PackSigned, 16),
+            (&[0x66, 0x0f, 0x6b, 0xc1], PackedBinaryOp::PackSigned, 32),
+            (&[0x66, 0x0f, 0x67, 0xc1], PackedBinaryOp::PackUnsigned, 16),
+            (
+                &[0x66, 0x0f, 0xec, 0xc1],
+                PackedBinaryOp::SignedSaturatingAdd,
+                8,
+            ),
+            (
+                &[0x66, 0x0f, 0xe9, 0xc1],
+                PackedBinaryOp::SignedSaturatingSubtract,
+                16,
+            ),
+            (
+                &[0x66, 0x0f, 0xdd, 0xc1],
+                PackedBinaryOp::UnsignedSaturatingAdd,
+                16,
+            ),
+            (
+                &[0x66, 0x0f, 0xd8, 0xc1],
+                PackedBinaryOp::UnsignedSaturatingSubtract,
+                8,
+            ),
+            (&[0x66, 0x0f, 0xea, 0xc1], PackedBinaryOp::MinimumSigned, 16),
+            (
+                &[0x66, 0x0f, 0xde, 0xc1],
+                PackedBinaryOp::MaximumUnsigned,
+                8,
+            ),
+            (
+                &[0x66, 0x0f, 0xe3, 0xc1],
+                PackedBinaryOp::AverageUnsigned,
+                16,
+            ),
+            (
+                &[0x66, 0x0f, 0xe4, 0xc1],
+                PackedBinaryOp::MultiplyHighUnsigned,
+                16,
+            ),
+            (
+                &[0x66, 0x0f, 0xf4, 0xc1],
+                PackedBinaryOp::MultiplyEvenUnsigned,
+                64,
+            ),
+            (
+                &[0x66, 0x0f, 0xf5, 0xc1],
+                PackedBinaryOp::MultiplyAddPairs,
+                16,
+            ),
+            (
+                &[0x66, 0x0f, 0xf6, 0xc1],
+                PackedBinaryOp::SumAbsoluteDifferences,
+                8,
+            ),
+        ] {
+            let destination = xmm_location(Register::XMM0, 128);
+            assert_eq!(
+                lift_packed_integer(&decode(bytes)),
+                Some(vec![write(
+                    destination.clone(),
+                    Value::PackedBinary {
+                        op,
+                        left: Box::new(read(destination)),
+                        right: Box::new(read(xmm_location(Register::XMM1, 128))),
+                        bits: 128,
+                        lane_bits,
+                    },
+                    false,
+                )]),
+                "{bytes:02x?}"
+            );
+            assert!(op.supports_widths(128, lane_bits), "{op:?}");
+        }
+        let instruction = decode(&[0x66, 0x0f, 0x66, 0x00]); // pcmpgtd xmm0,[rax]
+        let source = read(Location::Memory {
+            address: effective_address_with_absolute(&instruction, true).unwrap(),
+            bits: 128,
+        });
+        assert!(matches!(
+            lift_packed_integer(&instruction).as_deref(),
+            Some([Effect::Write { value: Value::PackedBinary { right, .. }, .. }])
+                if **right == source
+        ));
+        for bytes in [
+            &[0x0f, 0x66, 0xc1][..],   // pcmpgtd mm0,mm1
+            &[0xc5, 0xf9, 0x66, 0xc1], // vpcmpgtd xmm0,xmm0,xmm1
+            &[0x66, 0x0f, 0xfc, 0xc1], // paddb (schema 17)
+        ] {
+            assert!(lift_packed_integer(&decode(bytes)).is_none());
+        }
+    }
+
+    #[test]
+    fn packed_integer_values_follow_the_instruction_definitions() {
+        let words = |values: [u16; 8]| {
+            values
+                .iter()
+                .enumerate()
+                .fold(0_u128, |acc, (lane, &value)| {
+                    acc | (u128::from(value) << (16 * lane))
+                })
+        };
+        let apply =
+            |op: PackedBinaryOp, left, right, lane| op.apply(left, right, 128, lane).unwrap();
+        // PCMPGTW is signed: 1 > -1, -2 > -3.
+        assert_eq!(
+            apply(
+                PackedBinaryOp::CompareGreater,
+                words([1, 0xfffe, 0, 0, 0, 0, 0, 0]),
+                words([0xffff, 0xfffd, 0, 0, 0, 0, 0, 0]),
+                16
+            ),
+            words([0xffff, 0xffff, 0, 0, 0, 0, 0, 0])
+        );
+        // PACKSSDW clamps 70000 to 32767 and -70000 to -32768, left source low.
+        let dwords = |values: [u32; 4]| {
+            values
+                .iter()
+                .enumerate()
+                .fold(0_u128, |acc, (lane, &value)| {
+                    acc | (u128::from(value) << (32 * lane))
+                })
+        };
+        assert_eq!(
+            apply(
+                PackedBinaryOp::PackSigned,
+                dwords([70000, (-70000_i32) as u32, 5, 0]),
+                dwords([1, 2, 3, 4]),
+                32
+            ),
+            words([0x7fff, 0x8000, 5, 0, 1, 2, 3, 4])
+        );
+        // PMADDWD: 0x8000 * 0x8000 twice wraps to 0x80000000.
+        assert_eq!(
+            apply(
+                PackedBinaryOp::MultiplyAddPairs,
+                words([0x8000; 8]),
+                words([0x8000; 8]),
+                16
+            ),
+            dwords([0x8000_0000; 4])
+        );
+        // PMULHW of -2 and 3 is the high word of -6: all ones.
+        assert_eq!(
+            apply(
+                PackedBinaryOp::MultiplyHigh,
+                words([0xfffe; 8]),
+                words([3; 8]),
+                16
+            ),
+            words([0xffff; 8])
+        );
+        // PAVGB rounds up: (1 + 2 + 1) >> 1 = 2.
+        assert_eq!(apply(PackedBinaryOp::AverageUnsigned, 1, 2, 8), 2);
+        // PMULUDQ multiplies the low doublewords of each quadword.
+        assert_eq!(
+            apply(
+                PackedBinaryOp::MultiplyEvenUnsigned,
+                dwords([0xffff_ffff, 7, 2, 9]),
+                dwords([0xffff_ffff, 7, 3, 9]),
+                64
+            ),
+            0xffff_fffe_0000_0001 | (6 << 64)
+        );
     }
 }
