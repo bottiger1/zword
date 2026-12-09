@@ -1356,6 +1356,84 @@ fn float_idioms_print_as_the_c_they_compile_from() {
     }
 }
 
+/// `tests/fixtures/inline_mem` (see its README): `rep stos` and `rep
+/// movs` with the direction flag clear print as the `memset` / `memcpy`
+/// they have the effect of; a fill whose bytes differ and a backward copy
+/// keep the instruction's form.
+#[test]
+fn inline_string_instructions_print_as_memset_and_memcpy() {
+    for (file, [zero, bytes, ones, mixed, words, backward, end], p0, p1, p2) in [
+        (
+            "mem.so",
+            [
+                "0x1310", "0x1330", "0x1340", "0x1360", "0x1370", "0x1380", "0x1390",
+            ],
+            "rdi",
+            "rsi",
+            "rdx",
+        ),
+        (
+            "mem.dll",
+            [
+                "0x180001000",
+                "0x180001020",
+                "0x180001040",
+                "0x180001060",
+                "0x180001080",
+                "0x1800010a0",
+                "0x1800010c0",
+            ],
+            "rcx",
+            "rdx",
+            "r8",
+        ),
+    ] {
+        let bytes_of = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/inline_mem")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-inline-mem-{file}"), &bytes_of);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for (address, line) in [
+            (
+                zero,
+                format!("memset({p0} + 0x128, 0, 0x100); /* inline: rep stosq */"),
+            ),
+            (
+                bytes,
+                format!("memset({p0}, (uint8_t){p1}, {p2}); /* inline: rep stosb */"),
+            ),
+            (
+                ones,
+                format!("memset({p0}, 1, 0x20); /* inline: rep stosq */"),
+            ),
+            (
+                words,
+                format!("memcpy({p0}, {p1}, {p2} * 8); /* inline: rep movsq */"),
+            ),
+        ] {
+            let text = complete_row(&rows, file, address);
+            assert!(text.contains(&line), "{file} {address}: {text}");
+            assert!(!text.contains("__x86_string"), "{file} {address}: {text}");
+        }
+        for address in [mixed, backward] {
+            let text = complete_row(&rows, file, address);
+            assert!(text.contains("__x86_string"), "{file} {address}: {text}");
+            assert!(!text.contains("inline:"), "{file} {address}: {text}");
+        }
+        // RDI after the stores is read: given its value after the call.
+        let text = complete_row(&rows, file, end);
+        assert!(
+            text.contains(&format!("memset({p0}, 0, 0x20); /* inline: rep stosq */\n"))
+                && text.contains(&format!(" = {p0} + 0x20;")),
+            "{file} {end}: {text}"
+        );
+        assert!(!text.contains("__x86_string"), "{file} {end}: {text}");
+    }
+}
+
 /// `tests/fixtures/sse_packed` (see its README): packed SSE arithmetic,
 /// compare masks, approximations and vectorised loops print as the
 /// intrinsics they compile from, with no opaque instruction left.

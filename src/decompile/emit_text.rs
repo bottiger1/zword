@@ -228,6 +228,10 @@ fn mask(bits: u16) -> u128 {
     }
 }
 
+/// Values followed back to show the direction flag clear before a string
+/// instruction.
+const MAX_DF_SOURCES: usize = 64;
+
 fn literal(constant: u128) -> String {
     if constant < 10 {
         format!("{constant}")
@@ -479,6 +483,8 @@ struct Printer<'a> {
     deref_vector: Option<vector::Domain>,
     /// A memory source operand is printed as a vector of this type.
     vector_source: Option<vector::Domain>,
+    /// A comment the statement being printed ends with, after its `;`.
+    trailing: Option<String>,
 }
 
 /// What a value is given to, for the readable-text layer's implicit
@@ -2897,6 +2903,9 @@ impl Printer<'_> {
                         Op::Result { index, .. } if writes.get(usize::from(index)) == Some(&var))
                 })
         };
+        if results.is_empty() && self.inline_memory(line, id, effect, reads, args) {
+            return;
+        }
         let mut first = true;
         if let Effect::X86BitCount {
             op,
@@ -3033,6 +3042,268 @@ impl Printer<'_> {
                 let _ = write!(line.text, ".{}", written(bind));
             }
         }
+    }
+
+    /// The lines that give the registers a `rep stos` / `rep movs` leaves
+    /// their values after the statement [`Self::inline_memory`] prints for
+    /// it: RCX is 0 when the count runs out, RDI (and RSI) the address
+    /// past the bytes written (read) when it and the count are a variable
+    /// or a leaf. `None` when another result is read or the effect is no
+    /// such instruction.
+    fn inline_memory_results(
+        &mut self,
+        indent: usize,
+        id: ValueId,
+        results: &[(ValueId, VarIx)],
+    ) -> Option<Vec<Line>> {
+        use crate::ir::{X86Repeat, X86StringOp};
+        let function = self.function;
+        let value = function.value(id);
+        let Op::Intrinsic { name, args } = &value.op else {
+            return None;
+        };
+        let Some(IntrinsicDef::Effect {
+            effect,
+            reads,
+            writes,
+            ..
+        }) = function.intrinsics.get(*name as usize)
+        else {
+            return None;
+        };
+        let Effect::X86String {
+            op: op @ (X86StringOp::Store | X86StringOp::Move),
+            element_bits,
+            repeat: X86Repeat::Count,
+        } = effect.as_ref()
+        else {
+            return None;
+        };
+        let read_of = |name: &str| {
+            reads
+                .iter()
+                .zip(args.iter())
+                .find_map(|(&var, &arg)| (function.var_name(var) == name).then_some(arg))
+        };
+        let simple = |v: ValueId| self.tree.var(v).is_some() || function.value(v).op.is_leaf();
+        let count = read_of("rcx")?;
+        let bytes = element_bits / 8;
+        let mut lines = Vec::new();
+        for &(bind, var) in results {
+            let Op::Result { index, .. } = function.value(bind).op else {
+                return None;
+            };
+            let register = function.var_name(*writes.get(usize::from(index))?);
+            let start = match register.as_str() {
+                "rcx" => None,
+                "rdi" => Some(read_of("rdi")?),
+                "rsi" if *op == X86StringOp::Move => Some(read_of("rsi")?),
+                _ => return None,
+            };
+            if start.is_some_and(|start| !simple(start)) || !simple(count) {
+                return None;
+            }
+            let mut line = Line::new(indent);
+            if self.open_blocks.len() > 1 {
+                self.declare_at_top(var);
+            }
+            let source = function.value(bind);
+            self.var_write(&mut line, var, source.origin, source.basis);
+            line.text.push_str(" = ");
+            match start {
+                None => self.token(
+                    &mut line,
+                    "0",
+                    TokenKind::Literal,
+                    source.origin,
+                    source.basis,
+                ),
+                Some(start) => {
+                    self.operand(&mut line, start, ADD);
+                    line.text.push_str(" + ");
+                    match self.constant(count) {
+                        Some(elements) => self.token(
+                            &mut line,
+                            &literal(elements.wrapping_mul(u128::from(bytes)) & mask(64)),
+                            TokenKind::Literal,
+                            source.origin,
+                            source.basis,
+                        ),
+                        None if bytes == 1 => self.operand(&mut line, count, ADD + 1),
+                        None => {
+                            self.operand(&mut line, count, MULTIPLY);
+                            let _ = write!(line.text, " * {bytes}");
+                        }
+                    }
+                }
+            }
+            line.text.push(';');
+            lines.push(line);
+        }
+        Some(lines)
+    }
+
+    /// `rep stos` and `rep movs` with the direction flag clear (as the
+    /// function received it, or cleared), whose
+    /// updated registers nothing reads, as the `memset` / `memcpy` call
+    /// with the same effect: `memset(dst, 0, 0x100) /* inline: rep stosq
+    /// */`. `rep stos` of a wider element is a `memset` only when the
+    /// element's bytes are one constant byte; a byte element stores the
+    /// low byte of RAX. A forward `rep movs` copies element by element, so
+    /// overlapping ranges are not `memcpy`'s concern: the comment says the
+    /// copy is the instruction. Anything else keeps the effect form.
+    fn inline_memory(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        effect: &Effect,
+        reads: &[super::hir::VarId],
+        args: &[ValueId],
+    ) -> bool {
+        use crate::ir::{X86Repeat, X86StringOp};
+        let Effect::X86String {
+            op,
+            element_bits,
+            repeat: X86Repeat::Count,
+        } = effect
+        else {
+            return false;
+        };
+        if !matches!(op, X86StringOp::Store | X86StringOp::Move) {
+            return false;
+        }
+        let function = self.function;
+        let read_of = |name: &str| {
+            reads
+                .iter()
+                .zip(args.iter())
+                .find_map(|(&var, &arg)| (function.var_name(var) == name).then_some(arg))
+        };
+        // Clear on every path: set to 0 in the function, as the function
+        // received it or as a call left it (both conventions clear it on
+        // entry and on return).
+        let clear = read_of("df").is_some_and(|df| {
+            let mut work = vec![df];
+            let mut seen = std::collections::HashSet::new();
+            while let Some(value) = work.pop() {
+                if !seen.insert(value) || seen.len() > MAX_DF_SOURCES {
+                    return false;
+                }
+                match &function.value(value).op {
+                    Op::Const(_) if self.constant(value) == Some(0) => {}
+                    Op::LiveIn(var) if function.var_name(*var) == "df" => {}
+                    Op::CallResult {
+                        loc: RetLoc::Live(var),
+                        ..
+                    } if function.var_name(*var) == "df" => {}
+                    Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+                    _ => return false,
+                }
+            }
+            true
+        });
+        if !clear {
+            return false;
+        }
+        let (Some(count), Some(destination)) = (read_of("rcx"), read_of("rdi")) else {
+            return false;
+        };
+        let bytes = u128::from(element_bits / 8);
+        let value = function.value(id);
+        let name = match op {
+            X86StringOp::Store => {
+                let Some(fill) = read_of("rax") else {
+                    return false;
+                };
+                let byte = match self.constant(fill) {
+                    Some(constant) => {
+                        let low = constant & 0xff;
+                        let repeated = (0..bytes).fold(0u128, |all, _| (all << 8) | low);
+                        if constant & mask(*element_bits) != repeated {
+                            return false;
+                        }
+                        Some(low)
+                    }
+                    None if *element_bits == 8 => None,
+                    None => return false,
+                };
+                self.token(
+                    line,
+                    "memset",
+                    TokenKind::Intrinsic,
+                    value.origin,
+                    value.basis,
+                );
+                line.text.push('(');
+                self.operand(line, destination, TERNARY + 1);
+                line.text.push_str(", ");
+                match byte {
+                    Some(byte) => self.token(
+                        line,
+                        &literal(byte),
+                        TokenKind::Literal,
+                        value.origin,
+                        value.basis,
+                    ),
+                    None => {
+                        // An extension leaves the low byte as it was.
+                        let mut fill = fill;
+                        while self.tree.var(fill).is_none()
+                            && let Op::Ext { v, .. } = function.value(fill).op
+                            && self.bits(v) >= 8
+                        {
+                            fill = v;
+                        }
+                        if self.bits(fill) != 8 {
+                            line.text.push_str("(uint8_t)");
+                        }
+                        self.operand(line, fill, UNARY);
+                    }
+                }
+                "stos"
+            }
+            _ => {
+                let Some(source) = read_of("rsi") else {
+                    return false;
+                };
+                self.token(
+                    line,
+                    "memcpy",
+                    TokenKind::Intrinsic,
+                    value.origin,
+                    value.basis,
+                );
+                line.text.push('(');
+                self.operand(line, destination, TERNARY + 1);
+                line.text.push_str(", ");
+                self.operand(line, source, TERNARY + 1);
+                "movs"
+            }
+        };
+        line.text.push_str(", ");
+        match self.constant(count) {
+            Some(elements) => self.token(
+                line,
+                &literal(elements.wrapping_mul(bytes) & mask(64)),
+                TokenKind::Literal,
+                value.origin,
+                value.basis,
+            ),
+            None if bytes == 1 => self.operand(line, count, TERNARY + 1),
+            None => {
+                self.operand(line, count, MULTIPLY);
+                let _ = write!(line.text, " * {bytes}");
+            }
+        }
+        line.text.push(')');
+        let suffix = match element_bits {
+            8 => "b",
+            16 => "w",
+            32 => "d",
+            _ => "q",
+        };
+        self.trailing = Some(format!(" /* inline: rep {name}{suffix} */"));
+        true
     }
 
     /// A packed conversion of an XMM register whose register result alone
@@ -3669,6 +3940,29 @@ impl Printer<'_> {
                     self.push(line);
                     return;
                 };
+                // `rep stos` / `rep movs` as `memset` / `memcpy`, then the
+                // registers it leaves that something reads.
+                if !results.is_empty()
+                    && let Some(lines) = self.inline_memory_results(indent, id, &results)
+                {
+                    let mut copy = Line::new(indent);
+                    if let Some(IntrinsicDef::Effect { effect, reads, .. }) =
+                        function.intrinsics.get(*name as usize)
+                        && let Op::Intrinsic { args, .. } = &value.op
+                        && self.inline_memory(&mut copy, id, effect, reads, args)
+                    {
+                        copy.text.push(';');
+                        if let Some(comment) = self.trailing.take() {
+                            copy.text.push_str(&comment);
+                        }
+                        self.notes(&mut copy, condense::NoteHost::Effect(id));
+                        self.push(copy);
+                        for line in lines {
+                            self.push(line);
+                        }
+                        return;
+                    }
+                }
                 // One result is the value of the statement; several are
                 // written through their addresses.
                 if results.len() > 1 {
@@ -3700,6 +3994,9 @@ impl Printer<'_> {
             ),
         }
         line.text.push(';');
+        if let Some(comment) = self.trailing.take() {
+            line.text.push_str(&comment);
+        }
         self.notes(&mut line, condense::NoteHost::Effect(id));
         self.push(line);
         for (bind, var) in after {
@@ -6541,6 +6838,7 @@ fn emit_with(
             },
             deref_vector: None,
             vector_source: None,
+            trailing: None,
         };
         printer.number_all(&tree.nodes);
         printer.header();
