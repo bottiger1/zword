@@ -2442,6 +2442,17 @@ impl Printer<'_> {
         self.call_with(line, call, site_origin, target, &[]);
     }
 
+    /// The mark for arguments a call is not known to take or not:
+    /// `?`, or `...` where the count is not known at all.
+    fn unknown_arguments(&mut self, line: &mut Line, call: &RecoveredCall, site_origin: OriginId) {
+        if call.hide_arguments {
+            self.token(line, "...", TokenKind::Unknown, site_origin, Basis::Unknown);
+            line.text.push_str(" /* argument count unknown */");
+        } else {
+            self.token(line, "?", TokenKind::Unknown, site_origin, Basis::Unknown);
+        }
+    }
+
     /// A call with `further` results, each written as `&register=var`
     /// after the arguments.
     fn call_with(
@@ -2549,13 +2560,28 @@ impl Printer<'_> {
                 line.text.push('(');
             }
         }
+        // System V floating-point arguments follow the others
+        // (`calls::sysv_float_arguments`): integer arguments that are not
+        // known are marked before them.
+        let floats_last = call.convention == Some(crate::ir::CallConvention::SysvAmd64);
+        let integer_args = if floats_last {
+            args.iter()
+                .position(|arg| arg.float.is_some())
+                .unwrap_or(args.len())
+        } else {
+            args.len()
+        };
         let unknown_arguments = self.explicit_call_arguments
             && (call.hide_arguments
                 || call.incomplete_arguments
                 || matches!(call.arity, Source::Unknown | Source::AbiDefault)
-                || (call.arity == Source::Heuristic && args.is_empty()));
+                || (call.arity == Source::Heuristic && integer_args == 0));
         for (index, arg) in args.iter().enumerate() {
             if index > 0 {
+                line.text.push_str(", ");
+            }
+            if unknown_arguments && index == integer_args {
+                self.unknown_arguments(line, call, site_origin);
                 line.text.push_str(", ");
             }
             if arg.confidence == Confidence::Low {
@@ -2661,16 +2687,11 @@ impl Printer<'_> {
                 let _ = write!(line.text, " /* {} */", super::callees::c_identifier(class));
             }
         }
-        if unknown_arguments {
+        if unknown_arguments && integer_args == args.len() {
             if !args.is_empty() {
                 line.text.push_str(", ");
             }
-            if call.hide_arguments {
-                self.token(line, "...", TokenKind::Unknown, site_origin, Basis::Unknown);
-                line.text.push_str(" /* argument count unknown */");
-            } else {
-                self.token(line, "?", TokenKind::Unknown, site_origin, Basis::Unknown);
-            }
+            self.unknown_arguments(line, call, site_origin);
         }
         let has_arguments = !args.is_empty() || unknown_arguments;
         // The return register is no argument of the convention: it is

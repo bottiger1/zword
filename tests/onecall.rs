@@ -1139,14 +1139,14 @@ fn system_v_calls_list_floating_point_arguments_after_integer_ones() {
             "/*float*/ *(uint32_t*)0x288, /*float*/ __float_bits((float)(int32_t)(uint32_t)rdi))",
         ),
         // apply and use_hyp hand their parameter on in XMM0 below a
-        // constant in XMM1.
+        // constant in XMM1; their integer arguments are not known.
         (
             "0x15b0",
-            "return ((*rdi)(/*xmm0*/ xmm0, /*double*/ *(uint64_t*)0x278)",
+            "return ((*rdi)(?, /*xmm0*/ xmm0, /*double*/ *(uint64_t*)0x278)",
         ),
         (
             "0x15e0",
-            "sub_15c0(/*xmm0*/ xmm0, /*double*/ *(uint64_t*)0x280)",
+            "sub_15c0(?, /*xmm0*/ xmm0, /*double*/ *(uint64_t*)0x280)",
         ),
         (
             "0x1600",
