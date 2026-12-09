@@ -231,6 +231,10 @@ impl Printer<'_> {
 
     /// The type of a variable that holds lanes.
     pub(super) fn float_var_type(&self, var: VarIx) -> Option<&'static str> {
+        // The sign of a `memcmp` that `repz cmpsb` computes.
+        if self.memcmp_vars.get(var as usize) == Some(&true) {
+            return Some("int");
+        }
         if !self.floats {
             return None;
         }

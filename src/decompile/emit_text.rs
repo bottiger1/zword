@@ -45,7 +45,7 @@ use super::confidence::Confidence;
 use super::emit::{self, Cond, EmitError, Kind, Node, Stmt, SwitchCase, Tree, TreeStats, VarIx};
 use super::hir::{
     BlockId, BlockKind, Class, CondCode, Elimination, Fate, Function, IntrinsicDef, IssueKind, Op,
-    Pred, RetLoc, Target, Terminator, ValueId,
+    Pred, RetLoc, Target, Terminator, ValueId, X86Cc,
 };
 use super::limits::Budget;
 use super::listing::issue_reason;
@@ -244,6 +244,138 @@ fn char_literal(constant: u128) -> Option<String> {
 /// Values followed back to show the direction flag clear before a string
 /// instruction.
 const MAX_DF_SOURCES: usize = 64;
+
+/// Whether the direction flag a string instruction reads is clear on every
+/// path: set to 0 in the function, as the function received it or as a
+/// call left it (both x86-64 conventions clear it on entry and on return).
+fn direction_clear(function: &Function, df: ValueId) -> bool {
+    let mut work = vec![df];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(value) = work.pop() {
+        if !seen.insert(value) || seen.len() > MAX_DF_SOURCES {
+            return false;
+        }
+        match &function.value(value).op {
+            Op::Const(constant) if constant.get() & 1 == 0 => {}
+            Op::LiveIn(var) if function.var_name(*var) == "df" => {}
+            Op::CallResult {
+                loc: RetLoc::Live(var),
+                ..
+            } if function.var_name(*var) == "df" => {}
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// The flag results of the `repz cmpsb` instructions that print as
+/// `memcmp(rsi, rdi, n)`, with their instruction: a constant count above
+/// zero, the direction flag clear, no other result printed, and every reader
+/// a condition that the sign of `memcmp` decides (`e`, `ne`, `a`, `ae`,
+/// `b`, `be`: the bytes compare as unsigned, the first that differs
+/// decides, and all equal sets ZF). A count of zero would leave the flags
+/// as they were.
+fn memcmp_compares(
+    function: &Function,
+    printed: impl Fn(ValueId) -> bool,
+) -> std::collections::HashMap<ValueId, ValueId> {
+    use crate::ir::{X86Repeat, X86StringOp};
+    use std::collections::HashMap;
+    let compares = function.intrinsics.iter().any(|definition| {
+        matches!(definition, IntrinsicDef::Effect { effect, .. }
+            if matches!(effect.as_ref(), Effect::X86String { op: X86StringOp::Compare, .. }))
+    });
+    if !compares {
+        return HashMap::new();
+    }
+    let mut results: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    let mut readers: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    for (index, value) in function.values.iter().enumerate() {
+        if let Op::Result { of, .. } = value.op {
+            results.entry(of).or_default().push(index as ValueId);
+        }
+        value.op.for_each_operand(|operand| {
+            readers.entry(operand).or_default().push(index as ValueId);
+        });
+    }
+    let mut found = HashMap::new();
+    for (&of, bound) in &results {
+        let Op::Intrinsic { name, args } = &function.value(of).op else {
+            continue;
+        };
+        let Some(IntrinsicDef::Effect {
+            effect,
+            reads,
+            writes,
+            ..
+        }) = function.intrinsics.get(*name as usize)
+        else {
+            continue;
+        };
+        if !matches!(
+            effect.as_ref(),
+            Effect::X86String {
+                op: X86StringOp::Compare,
+                element_bits: 8,
+                repeat: X86Repeat::WhileEqual,
+            }
+        ) {
+            continue;
+        }
+        let read_of = |name: &str| {
+            reads
+                .iter()
+                .zip(args.iter())
+                .find_map(|(&var, &arg)| (function.var_name(var) == name).then_some(arg))
+        };
+        let count = read_of("rcx").and_then(|count| match function.value(count).op {
+            Op::Const(constant) => Some(constant.get() & u128::from(u64::MAX)),
+            _ => None,
+        });
+        if !count.is_some_and(|count| count > 0)
+            || !read_of("df").is_some_and(|df| direction_clear(function, df))
+            || read_of("rsi").is_none()
+            || read_of("rdi").is_none()
+        {
+            continue;
+        }
+        let mut flags = None;
+        let mut other = false;
+        for &result in bound {
+            let value = function.value(result);
+            let Op::Result { index, .. } = value.op else {
+                continue;
+            };
+            let register = writes
+                .get(usize::from(index))
+                .map(|&var| function.var_name(var));
+            if register.as_deref() == Some("flags") {
+                flags = Some(result);
+            } else if printed(result) {
+                other = true;
+            }
+        }
+        let Some(flags) = flags else { continue };
+        let decided = readers.get(&flags).is_some_and(|readers| {
+            readers.iter().all(|&reader| {
+                matches!(
+                    function.value(reader).op,
+                    Op::Cond {
+                        cc: CondCode::X86(
+                            X86Cc::E | X86Cc::Ne | X86Cc::A | X86Cc::Ae | X86Cc::B | X86Cc::Be
+                        ),
+                        ..
+                    }
+                )
+            })
+        });
+        if !other && decided {
+            found.insert(flags, of);
+        }
+    }
+    found
+}
 
 fn literal(constant: u128) -> String {
     if constant < 10 {
@@ -498,6 +630,10 @@ struct Printer<'a> {
     vector_source: Option<vector::Domain>,
     /// A comment the statement being printed ends with, after its `;`.
     trailing: Option<String>,
+    /// The flag results of `repz cmpsb` that print as `memcmp`, with their
+    /// instruction ([`memcmp_compares`]), and the variables holding them.
+    memcmp: std::collections::HashMap<ValueId, ValueId>,
+    memcmp_vars: Vec<bool>,
     /// A constant compared with a character: printed as a character
     /// literal.
     char_literal: Option<ValueId>,
@@ -2130,6 +2266,28 @@ impl Printer<'_> {
                 let name = format!("__flag_{}", snake(&format!("{which:?}")));
                 self.call_like(line, id, &name, &[*flags]);
             }
+            Op::Cond {
+                cc: CondCode::X86(code),
+                flags,
+            } if self.memcmp.contains_key(flags) => {
+                let (symbol, precedence) = match code {
+                    X86Cc::E => ("==", EQUAL),
+                    X86Cc::Ne => ("!=", EQUAL),
+                    X86Cc::A => (">", RELATION),
+                    X86Cc::Ae => (">=", RELATION),
+                    X86Cc::B => ("<", RELATION),
+                    _ => ("<=", RELATION),
+                };
+                if precedence < min {
+                    line.text.push('(');
+                }
+                self.operand(line, *flags, precedence + 1);
+                let _ = write!(line.text, " {symbol} ");
+                self.token(line, "0", TokenKind::Literal, value.origin, value.basis);
+                if precedence < min {
+                    line.text.push(')');
+                }
+            }
             Op::Cond { cc, flags } => {
                 let name = match cc {
                     CondCode::X86(code) => format!("__x86_cond_{}", code.name()),
@@ -3128,6 +3286,53 @@ impl Printer<'_> {
         }
     }
 
+    /// `memcmp(rsi, rdi, n)` for a `repz cmpsb` whose flags alone are read
+    /// and only as the sign of that call ([`memcmp_compares`]).
+    fn memcmp_call(&mut self, line: &mut Line, id: ValueId) {
+        let function = self.function;
+        let value = function.value(id);
+        let Op::Intrinsic { name, args } = &value.op else {
+            return;
+        };
+        let Some(IntrinsicDef::Effect { reads, .. }) = function.intrinsics.get(*name as usize)
+        else {
+            return;
+        };
+        let read_of = |name: &str| {
+            reads
+                .iter()
+                .zip(args.iter())
+                .find_map(|(&var, &arg)| (function.var_name(var) == name).then_some(arg))
+        };
+        let (Some(first), Some(second), Some(count)) =
+            (read_of("rsi"), read_of("rdi"), read_of("rcx"))
+        else {
+            return;
+        };
+        self.token(
+            line,
+            "memcmp",
+            TokenKind::Intrinsic,
+            value.origin,
+            value.basis,
+        );
+        line.text.push('(');
+        self.operand(line, first, TERNARY + 1);
+        line.text.push_str(", ");
+        self.operand(line, second, TERNARY + 1);
+        line.text.push_str(", ");
+        let count = self.constant(count).unwrap_or(0) & mask(64);
+        self.token(
+            line,
+            &literal(count),
+            TokenKind::Literal,
+            value.origin,
+            value.basis,
+        );
+        line.text.push(')');
+        self.trailing = Some(" /* inline: repz cmpsb */".to_owned());
+    }
+
     /// The lines that give the registers a `rep stos` / `rep movs` leaves
     /// their values after the statement [`Self::inline_memory`] prints for
     /// it: RCX is 0 when the count runs out, RDI (and RSI) the address
@@ -3184,7 +3389,9 @@ impl Printer<'_> {
                 "rsi" if *op == X86StringOp::Move => Some(read_of("rsi")?),
                 _ => return None,
             };
-            if start.is_some_and(|start| !simple(start)) || !simple(count) {
+            // RCX is 0 whatever the count was; the address after the bytes
+            // repeats the start and the count where it is read.
+            if start.is_some_and(|start| !simple(start) || !simple(count)) {
                 return None;
             }
             let mut line = Line::new(indent);
@@ -3266,26 +3473,7 @@ impl Printer<'_> {
         // Clear on every path: set to 0 in the function, as the function
         // received it or as a call left it (both conventions clear it on
         // entry and on return).
-        let clear = read_of("df").is_some_and(|df| {
-            let mut work = vec![df];
-            let mut seen = std::collections::HashSet::new();
-            while let Some(value) = work.pop() {
-                if !seen.insert(value) || seen.len() > MAX_DF_SOURCES {
-                    return false;
-                }
-                match &function.value(value).op {
-                    Op::Const(_) if self.constant(value) == Some(0) => {}
-                    Op::LiveIn(var) if function.var_name(*var) == "df" => {}
-                    Op::CallResult {
-                        loc: RetLoc::Live(var),
-                        ..
-                    } if function.var_name(*var) == "df" => {}
-                    Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
-                    _ => return false,
-                }
-            }
-            true
-        });
+        let clear = read_of("df").is_some_and(|df| direction_clear(function, df));
         if !clear {
             return false;
         }
@@ -4067,7 +4255,13 @@ impl Printer<'_> {
                     self.var_write(&mut line, var, source.origin, source.basis);
                     line.text.push_str(" = ");
                 }
-                self.intrinsic_effect(&mut line, id, &results);
+                if let [(bind, _)] = results.as_slice()
+                    && self.memcmp.contains_key(bind)
+                {
+                    self.memcmp_call(&mut line, id);
+                } else {
+                    self.intrinsic_effect(&mut line, id, &results);
+                }
             }
             _ => self.token(
                 &mut line,
@@ -6840,6 +7034,7 @@ fn emit_with(
             super::home_space::stack_parameters(function, sp as super::hir::VarId, &declared);
     }
     let print = |hoisted: Vec<bool>, condensed: condense::Plan| {
+        let memcmp = memcmp_compares(function, |result| tree.var(result).is_some());
         let mut printer = Printer {
             ir,
             function,
@@ -6923,6 +7118,16 @@ fn emit_with(
             deref_vector: None,
             vector_source: None,
             trailing: None,
+            memcmp_vars: {
+                let mut vars = vec![false; tree.vars.len()];
+                for &flags in memcmp.keys() {
+                    if let Some(var) = tree.var(flags) {
+                        vars[var as usize] = true;
+                    }
+                }
+                vars
+            },
+            memcmp,
             char_literal: None,
         };
         printer.number_all(&tree.nodes);

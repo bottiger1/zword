@@ -1571,6 +1571,55 @@ fn a_tail_where_both_arms_meet_prints_once() {
     }
 }
 
+/// `tests/fixtures/inline_cmp` (see its README): `repz cmpsb` of a
+/// constant length whose flags are read only as the sign of the result
+/// prints as `memcmp`; one whose count is read keeps the instruction's
+/// form. A `rep stosq` whose count register is read after it prints as
+/// `memset` and the count as 0, whatever the count was.
+#[test]
+fn repz_cmpsb_prints_as_memcmp_and_rep_stos_leaves_a_zero_count() {
+    for (file, [order, same, left, zero]) in [
+        ("cmp.so", ["0x1310", "0x1330", "0x1350", "0x1360"]),
+        (
+            "cmp.dll",
+            ["0x180001000", "0x180001030", "0x180001060", "0x180001080"],
+        ),
+    ] {
+        let bytes_of = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/inline_cmp")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-inline-cmp-{file}"), &bytes_of);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for (address, length) in [(order, "0xb"), (same, "5")] {
+            let text = complete_row(&rows, file, address);
+            assert!(
+                text.contains(&format!(", {length}); /* inline: repz cmpsb */")),
+                "{file} {address}: {text}"
+            );
+            assert!(text.contains("int "), "{file} {address}: {text}");
+            assert!(!text.contains("__x86_"), "{file} {address}: {text}");
+        }
+        let text = complete_row(&rows, file, same);
+        assert!(text.contains(" == 0"), "{file} {same}: {text}");
+        let text = complete_row(&rows, file, order);
+        assert!(
+            text.contains(" > 0") && text.contains(" < 0"),
+            "{file} {order}: {text}"
+        );
+        let text = complete_row(&rows, file, left);
+        assert!(text.contains("__x86_string"), "{file} {left}: {text}");
+        assert!(!text.contains("memcmp"), "{file} {left}: {text}");
+        let text = complete_row(&rows, file, zero);
+        assert!(
+            text.contains(" * 8); /* inline: rep stosq */") && !text.contains("__x86_string"),
+            "{file} {zero}: {text}"
+        );
+    }
+}
+
 /// `tests/fixtures/sse_packed` (see its README): packed SSE arithmetic,
 /// compare masks, approximations and vectorised loops print as the
 /// intrinsics they compile from, with no opaque instruction left.
