@@ -2805,6 +2805,8 @@ pub(crate) fn x86_float_valid(
     let widths = match op {
         Widen | PackedWiden => bits == 64,
         Narrow | PackedNarrow => bits == 32,
+        // RCPSS, RSQRTSS and their packed forms are single precision only.
+        _ if op.is_approximation() => bits == 32,
         _ => matches!(bits, 32 | 64),
     };
     let integer = match integer_bits {
@@ -2911,7 +2913,7 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             }
             value_reads([source], &mut reads)?;
             let root = register(&slice.root);
-            if !op.to_integer() && !op.is_packed() {
+            if op.reads_register() {
                 reads.insert(root.clone());
             }
             reads.insert(register("mxcsr"));

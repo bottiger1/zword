@@ -2887,6 +2887,9 @@ impl Printer<'_> {
             source,
         } = effect.as_ref()
         {
+            if self.packed_conversion(line, id, effect.as_ref(), results) {
+                return;
+            }
             let text = format!("__{}", label(effect.as_ref()));
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
@@ -2897,7 +2900,7 @@ impl Printer<'_> {
                     continue;
                 }
                 let name = function.var_name(var);
-                let shown = (name == register.root && !op.to_integer() && !op.is_packed())
+                let shown = (name == register.root && op.reads_register())
                     || matches!(name.as_str(), "mxcsr" | "mxcsr_status");
                 if !shown {
                     continue;
@@ -2971,6 +2974,96 @@ impl Printer<'_> {
                 let _ = write!(line.text, ".{}", written(bind));
             }
         }
+    }
+
+    /// A packed conversion of an XMM register whose register result alone
+    /// is read, under the MXCSR the function received, as the
+    /// `<immintrin.h>` intrinsic of the instruction on the source register:
+    /// `_mm_cvtepi32_ps(xmm1)`. A memory source keeps the effect form.
+    fn packed_conversion(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        effect: &Effect,
+        results: &[(ValueId, VarIx)],
+    ) -> bool {
+        use crate::ir::X86FloatOp;
+        let Effect::X86Float {
+            op,
+            bits,
+            register,
+            source,
+            ..
+        } = effect
+        else {
+            return false;
+        };
+        let name = match (op, bits) {
+            (X86FloatOp::PackedFromSigned, 32) => "_mm_cvtepi32_ps",
+            (X86FloatOp::PackedFromSigned, 64) => "_mm_cvtepi32_pd",
+            (X86FloatOp::PackedWiden, 64) => "_mm_cvtps_pd",
+            (X86FloatOp::PackedNarrow, 32) => "_mm_cvtpd_ps",
+            (X86FloatOp::PackedToSigned, 32) => "_mm_cvtps_epi32",
+            (X86FloatOp::PackedToSigned, 64) => "_mm_cvtpd_epi32",
+            (X86FloatOp::PackedToSignedTruncate, 32) => "_mm_cvttps_epi32",
+            (X86FloatOp::PackedToSignedTruncate, 64) => "_mm_cvttpd_epi32",
+            _ => return false,
+        };
+        let function = self.function;
+        let value = function.value(id);
+        let (
+            Op::Intrinsic {
+                name: intrinsic,
+                args,
+            },
+            true,
+        ) = (&value.op, self.floats)
+        else {
+            return false;
+        };
+        let Some(IntrinsicDef::Effect { reads, writes, .. }) =
+            function.intrinsics.get(*intrinsic as usize)
+        else {
+            return false;
+        };
+        // One result, the register; the MXCSR the function received.
+        let [(bind, _)] = results else {
+            return false;
+        };
+        let written = match function.value(*bind).op {
+            Op::Result { index, .. } => writes.get(usize::from(index)).copied(),
+            _ => None,
+        };
+        if written.map(|var| function.var_name(var)).as_deref() != Some(register.root.as_str()) {
+            return false;
+        }
+        let read_of = |root: &str| {
+            reads
+                .iter()
+                .zip(args.iter())
+                .find(|&(&var, _)| function.var_name(var) == root)
+                .map(|(_, &arg)| arg)
+        };
+        let entry_mxcsr = read_of("mxcsr").is_some_and(|arg| {
+            matches!(function.value(arg).op, Op::LiveIn(var) if function.var_name(var) == "mxcsr")
+        });
+        let IrValue::Read { location } = source else {
+            return false;
+        };
+        let Location::Register { slice } = location.as_ref() else {
+            return false;
+        };
+        let Some(operand) = read_of(slice.root.as_str()) else {
+            return false;
+        };
+        if !entry_mxcsr || slice.low_bit != 0 || self.bits(operand) != 128 {
+            return false;
+        }
+        self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+        line.text.push('(');
+        self.operand(line, operand, TOP);
+        line.text.push(')');
+        true
     }
 
     fn spu_quadword_address(

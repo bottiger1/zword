@@ -1851,12 +1851,24 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             ));
         }
         let source = self.value(source)?;
-        if op.is_packed() {
+        if op.is_approximation() {
+            return Err(Stop::Unmodeled(
+                "an SSE reciprocal approximation, whose bits the processor chooses".to_owned(),
+            ));
+        }
+        if op.is_packed_conversion() {
             // The whole register is replaced; its earlier value is not read.
             self.write_root(&register.root, x86_packed_convert(op, bits, source));
             return Ok(());
         }
         let left = self.machine.register_of(&register.root);
+        if op.is_packed() {
+            let result = x86_packed_arithmetic(op, bits, left, source).ok_or_else(|| {
+                Stop::Unmodeled(format!("packed SSE operation {op:?} on lanes of {bits}"))
+            })?;
+            self.write_root(&register.root, result);
+            return Ok(());
+        }
         let float = |value: u128, bits: u16| Float::new(value, bits);
         let result: Option<u128> = match op {
             X86FloatOp::Add
@@ -1889,6 +1901,10 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 })
             }
             X86FloatOp::SquareRoot => Some(float(source, bits).unary(f64::sqrt)),
+            X86FloatOp::CompareMask { predicate } => {
+                let (a, b) = (float(left, bits).value(), float(source, bits).value());
+                Some(if predicate.holds(a, b) { mask(bits) } else { 0 })
+            }
             X86FloatOp::CompareOrdered | X86FloatOp::CompareUnordered => {
                 let (a, b) = (float(left, bits).value(), float(source, bits).value());
                 let (zf, pf, cf) = if a.is_nan() || b.is_nan() {
@@ -1938,12 +1954,9 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             X86FloatOp::Narrow => {
                 Some(u128::from((f64::from_bits(source as u64) as f32).to_bits()))
             }
-            // Evaluated above: a packed conversion replaces the register.
-            X86FloatOp::PackedFromSigned
-            | X86FloatOp::PackedWiden
-            | X86FloatOp::PackedNarrow
-            | X86FloatOp::PackedToSigned
-            | X86FloatOp::PackedToSignedTruncate => None,
+            // Evaluated above: a packed operation replaces the register,
+            // and an approximation stops.
+            _ => None,
         };
         if let Some(result) = result {
             let merged = (left & !mask(bits)) | (result & mask(bits));
@@ -2314,6 +2327,20 @@ pub(crate) fn x86_packed_convert(op: X86FloatOp, bits: u16, source: u128) -> u12
         }
         _ => 0,
     }
+}
+
+/// The 128-bit result of an SSE packed arithmetic operation or compare
+/// mask of IR schema 61 on the register's value `left` and the source,
+/// under the default MXCSR, each lane as the scalar operation computes it
+/// (`x86_scalar_float` of the decompiler's evaluator, which states the
+/// NaN rules). `None` for an approximation or another operation.
+pub(crate) fn x86_packed_arithmetic(
+    op: X86FloatOp,
+    bits: u16,
+    left: u128,
+    source: u128,
+) -> Option<u128> {
+    crate::decompile::eval::x86_packed_arithmetic(op, bits, left, source)
 }
 
 fn fused(bits: u16, addend: f64, left: f64, right: f64) -> f64 {

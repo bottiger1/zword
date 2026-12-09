@@ -50,7 +50,38 @@ pub(super) fn x86_float_op(
 /// (not a comparison's flags or a conversion's integer).
 pub(super) fn lane_bits(function: &Function, id: ValueId) -> Option<u16> {
     let (op, bits, _) = x86_float_op(function, id)?;
-    (!op.is_comparison() && !op.to_integer()).then_some(bits)
+    (!op.is_comparison() && !op.to_integer() && !op.gives_mask() && !op.is_packed()).then_some(bits)
+}
+
+/// The `<immintrin.h>` intrinsic of an SSE packed operation of IR schema
+/// 61 on lanes of `bits`: the function a C or C++ source calls for exactly
+/// that instruction, with the same operand order (`_mm_sub_ps(a, b)` is
+/// SUBPS of `a` and `b`, MINPS's NaN and zero rule included).
+pub(super) fn packed_intrinsic(op: X86FloatOp, bits: u16) -> Option<String> {
+    let kind = match bits {
+        32 => "ps",
+        64 => "pd",
+        _ => return None,
+    };
+    let name = match op {
+        X86FloatOp::PackedAdd => "add",
+        X86FloatOp::PackedSubtract => "sub",
+        X86FloatOp::PackedMultiply => "mul",
+        X86FloatOp::PackedDivide => "div",
+        X86FloatOp::PackedMinimum => "min",
+        X86FloatOp::PackedMaximum => "max",
+        X86FloatOp::PackedSquareRoot => "sqrt",
+        X86FloatOp::PackedAddSubtract => "addsub",
+        X86FloatOp::PackedHorizontalAdd => "hadd",
+        X86FloatOp::PackedHorizontalSubtract => "hsub",
+        X86FloatOp::PackedCompareMask { predicate } => {
+            return Some(format!("_mm_cmp{}_{kind}", predicate.intrinsic()));
+        }
+        X86FloatOp::PackedReciprocalApprox if bits == 32 => "rcp",
+        X86FloatOp::PackedReciprocalSqrtApprox if bits == 32 => "rsqrt",
+        _ => return None,
+    };
+    Some(format!("_mm_{name}_{kind}"))
 }
 
 /// The lane type of each variable of the tree: the width every value it
@@ -405,6 +436,9 @@ impl Printer<'_> {
                 }
                 return;
             }
+            if self.packed_low_lane(line, id, bits, min) {
+                return;
+            }
         }
         let name = if bits == 32 {
             "_mm_cvtss_f32"
@@ -415,6 +449,85 @@ impl Printer<'_> {
         line.text.push('(');
         self.operand(line, id, TOP);
         line.text.push(')');
+    }
+
+    /// The low lane of a packed lane-wise operation printed in place (read
+    /// for that lane alone): the scalar operation of the operands' low
+    /// lanes, which the instruction computes in that lane exactly as the
+    /// scalar one does (`mulps` lane 0 is `mulss`): `a * b`, `a < b ? a :
+    /// b`, `sqrtf(a)`. `false` for another value.
+    fn packed_low_lane(&mut self, line: &mut Line, id: ValueId, bits: u16, min: u8) -> bool {
+        let function = self.function;
+        let value = function.value(id);
+        let Some((op, lane, _)) = x86_float_op(function, id) else {
+            return false;
+        };
+        let Op::Intrinsic { args, .. } = &value.op else {
+            return false;
+        };
+        let (Some(scalar), true) = (op.lane_operation(), lane == bits) else {
+            return false;
+        };
+        let symbol = match scalar {
+            X86FloatOp::Add => Some(("+", ADD)),
+            X86FloatOp::Subtract => Some(("-", ADD)),
+            X86FloatOp::Multiply => Some(("*", MULTIPLY)),
+            X86FloatOp::Divide => Some(("/", MULTIPLY)),
+            _ => None,
+        };
+        match (scalar, args.as_ref(), symbol) {
+            (_, &[a, b], Some((symbol, precedence))) => {
+                let parens = precedence < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.cite(line, id);
+                self.low_lane(line, a, bits, precedence);
+                line.text.push(' ');
+                self.token(line, symbol, TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                self.low_lane(line, b, bits, precedence + 1);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (X86FloatOp::Minimum | X86FloatOp::Maximum, &[a, b], None) => {
+                let symbol = if scalar == X86FloatOp::Minimum {
+                    "<"
+                } else {
+                    ">"
+                };
+                let parens = TERNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.cite(line, id);
+                self.low_lane(line, a, bits, RELATION + 1);
+                line.text.push(' ');
+                self.token(line, symbol, TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                self.low_lane(line, b, bits, RELATION + 1);
+                line.text.push(' ');
+                self.token(line, "?", TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                self.low_lane(line, a, bits, TERNARY + 1);
+                line.text.push_str(" : ");
+                self.low_lane(line, b, bits, TERNARY + 1);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (X86FloatOp::SquareRoot, &[a], None) => {
+                let name = if bits == 32 { "sqrtf" } else { "sqrt" };
+                self.cite(line, id);
+                self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                self.low_lane(line, a, bits, TOP);
+                line.text.push(')');
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Whether every reader of the 32-bit value `id` reads its bits the same
@@ -615,6 +728,116 @@ impl Printer<'_> {
                 self.lane_operand(line, a, bits, UNARY);
                 if parens {
                     line.text.push(')');
+                }
+            }
+            // A packed operation: its intrinsic, on the registers' values.
+            (op, args) if op.is_packed() && !op.is_packed_conversion() => {
+                let Some(name) = packed_intrinsic(op, bits) else {
+                    return false;
+                };
+                self.token(line, &name, TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                for (index, &arg) in args.iter().enumerate() {
+                    if index > 0 {
+                        line.text.push_str(", ");
+                    }
+                    self.operand(line, arg, TERNARY + 1);
+                }
+                line.text.push(')');
+            }
+            // CMPSS/CMPSD: the lane is all ones when the relation holds.
+            // C's relations are the predicates exactly, NaN operands
+            // included: `<` and `<=` are false on a NaN and `!=` true.
+            (X86FloatOp::CompareMask { predicate }, &[a, b]) => {
+                use crate::ir::X86ComparePredicate as P;
+                let parens = TERNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                let relation = match predicate {
+                    P::Equal => Some("=="),
+                    P::Less | P::NotLess => Some("<"),
+                    P::LessEqual | P::NotLessEqual => Some("<="),
+                    P::NotEqual => Some("!="),
+                    P::Unordered | P::Ordered => None,
+                };
+                let negate = matches!(predicate, P::NotLess | P::NotLessEqual | P::Ordered);
+                if negate {
+                    self.token(line, "!", TokenKind::Operator, value.origin, value.basis);
+                }
+                match relation {
+                    Some(symbol) => {
+                        line.text.push('(');
+                        self.lane_operand(line, a, bits, RELATION + 1);
+                        line.text.push(' ');
+                        self.token(line, symbol, TokenKind::Operator, value.origin, value.basis);
+                        line.text.push(' ');
+                        self.lane_operand(line, b, bits, RELATION + 1);
+                        line.text.push(')');
+                    }
+                    None => {
+                        self.token(
+                            line,
+                            "isunordered",
+                            TokenKind::Intrinsic,
+                            value.origin,
+                            value.basis,
+                        );
+                        line.text.push('(');
+                        self.lane_operand(line, a, bits, TERNARY + 1);
+                        line.text.push_str(", ");
+                        self.lane_operand(line, b, bits, TERNARY + 1);
+                        line.text.push(')');
+                    }
+                }
+                line.text.push_str(" ? ");
+                let ones = literal(mask(bits));
+                self.token(line, &ones, TokenKind::Literal, value.origin, value.basis);
+                line.text.push_str(" : 0");
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            // RCPSS and RSQRTSS: the processor's approximation, which no C
+            // operator gives; the intrinsic of the instruction on the lane.
+            (X86FloatOp::ReciprocalApprox | X86FloatOp::ReciprocalSqrtApprox, &[a]) => {
+                let name = if op == X86FloatOp::ReciprocalApprox {
+                    "_mm_rcp_ss"
+                } else {
+                    "_mm_rsqrt_ss"
+                };
+                self.token(
+                    line,
+                    "_mm_cvtss_f32",
+                    TokenKind::Intrinsic,
+                    value.origin,
+                    value.basis,
+                );
+                line.text.push('(');
+                self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                // The low lane of a register: the intrinsic of the register,
+                // whose other lanes do not reach the low result lane.
+                match self.function.value(a).op {
+                    Op::Extract { lo: 0, v }
+                        if self.tree.var(a).is_none() && self.bits(v) == 128 =>
+                    {
+                        self.cite(line, a);
+                        self.operand(line, v, TOP);
+                        line.text.push_str("))");
+                    }
+                    _ => {
+                        self.token(
+                            line,
+                            "_mm_set_ss",
+                            TokenKind::Intrinsic,
+                            value.origin,
+                            value.basis,
+                        );
+                        line.text.push('(');
+                        self.lane_operand(line, a, bits, TOP);
+                        line.text.push_str(")))");
+                    }
                 }
             }
             (X86FloatOp::CompareOrdered | X86FloatOp::CompareUnordered, &[a, b]) => {

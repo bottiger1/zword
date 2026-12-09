@@ -892,6 +892,114 @@ fn scalar_float_operations_and_compares_keep_the_ir_values() {
     }
 }
 
+/// SSE packed arithmetic, compare masks and lane duplications (IR schema
+/// 61) print as their intrinsics, and what the tree computes is what the
+/// IR does, NaN lanes among the seeds included.
+#[test]
+fn packed_float_operations_keep_the_ir_values() {
+    use super::eval;
+    let cases: Vec<(&str, FunctionGraph, &[&str])> = vec![
+        // movups xmm0, [rcx]; movups xmm1, [rdx]; addps xmm0, xmm1;
+        // mulps xmm0, [r8]; subps xmm0, xmm1; divps xmm0, xmm1;
+        // minps xmm0, xmm1; maxps xmm0, [r8]; sqrtps xmm2, xmm0;
+        // haddps xmm2, xmm1; addsubps xmm2, xmm0; movups [rcx], xmm2; ret
+        (
+            "single",
+            block(&[
+                &[0x0f, 0x10, 0x01],
+                &[0x0f, 0x10, 0x0a],
+                &[0x0f, 0x58, 0xc1],
+                &[0x41, 0x0f, 0x59, 0x00],
+                &[0x0f, 0x5c, 0xc1],
+                &[0x0f, 0x5e, 0xc1],
+                &[0x0f, 0x5d, 0xc1],
+                &[0x41, 0x0f, 0x5f, 0x00],
+                &[0x0f, 0x51, 0xd0],
+                &[0xf2, 0x0f, 0x7c, 0xd1],
+                &[0xf2, 0x0f, 0xd0, 0xd0],
+                &[0x0f, 0x11, 0x11],
+                RET,
+            ]),
+            &[
+                "_mm_add_ps",
+                "_mm_mul_ps",
+                "_mm_sub_ps",
+                "_mm_div_ps",
+                "_mm_min_ps",
+                "_mm_max_ps",
+                "_mm_sqrt_ps",
+                "_mm_hadd_ps",
+                "_mm_addsub_ps",
+            ],
+        ),
+        // movupd xmm0, [rcx]; movupd xmm1, [rdx]; addpd xmm0, xmm1;
+        // mulpd xmm0, xmm1; hsubpd xmm0, xmm1; movddup xmm1, xmm0;
+        // cmppd xmm1, xmm0, 1 (lt); cmppd xmm0, [rdx], 4 (neq);
+        // andpd xmm0, xmm1; movupd [rcx], xmm0; ret
+        (
+            "double",
+            block(&[
+                &[0x66, 0x0f, 0x10, 0x01],
+                &[0x66, 0x0f, 0x10, 0x0a],
+                &[0x66, 0x0f, 0x58, 0xc1],
+                &[0x66, 0x0f, 0x59, 0xc1],
+                &[0x66, 0x0f, 0x7d, 0xc1],
+                &[0xf2, 0x0f, 0x12, 0xc8],
+                &[0x66, 0x0f, 0xc2, 0xc8, 0x01],
+                &[0x66, 0x0f, 0xc2, 0x02, 0x04],
+                &[0x66, 0x0f, 0x54, 0xc1],
+                &[0x66, 0x0f, 0x11, 0x01],
+                RET,
+            ]),
+            &[
+                "_mm_add_pd",
+                "_mm_mul_pd",
+                "_mm_hsub_pd",
+                "_mm_cmplt_pd",
+                "_mm_cmpneq_pd",
+            ],
+        ),
+        // movups xmm0, [rcx]; movsldup xmm1, xmm0; movshdup xmm2, [rdx];
+        // cmpps xmm1, xmm2, 3 (unord); cmpnless xmm0, xmm2;
+        // cmpeqsd xmm2, [rdx]; orps xmm0, xmm1; orps xmm0, xmm2;
+        // movups [rcx], xmm0; ret
+        (
+            "masks",
+            block(&[
+                &[0x0f, 0x10, 0x01],
+                &[0xf3, 0x0f, 0x12, 0xc8],
+                &[0xf3, 0x0f, 0x16, 0x12],
+                &[0x0f, 0xc2, 0xca, 0x03],
+                &[0xf3, 0x0f, 0xc2, 0xc2, 0x06],
+                &[0xf2, 0x0f, 0xc2, 0x12, 0x00],
+                &[0x0f, 0x56, 0xc1],
+                &[0x0f, 0x56, 0xc2],
+                &[0x0f, 0x11, 0x01],
+                RET,
+            ]),
+            &["_mm_cmpunord_ps", "!(", "? 0xffffffff : 0", "== "],
+        ),
+    ];
+    for (name, graph, expected) in &cases {
+        let run = run(graph);
+        let text = run.text();
+        assert!(!text.contains("__x86_float_"), "{name}\n{text}");
+        assert!(!text.contains("__opaque"), "{name}\n{text}");
+        for part in *expected {
+            assert!(text.contains(part), "{name}: {part}\n{text}");
+        }
+        let function = run.function();
+        let emitted = run.output.emitted.as_ref().unwrap();
+        for seed in 1..400 {
+            let expected = eval::run_ir(&run.output.ir, seed, 64).unwrap();
+            let actual = eval::run_tree(function, &emitted.tree, &emitted.calls, seed, 10_000)
+                .unwrap_or_else(|error| panic!("{name} {seed}: {error:?}\n{text}"));
+            eval::check_refines_tree(&expected, &actual)
+                .unwrap_or_else(|error| panic!("{name} {seed}: {error}\n{text}"));
+        }
+    }
+}
+
 /// The value the text shows against the processor.
 #[cfg(target_arch = "x86_64")]
 mod native {

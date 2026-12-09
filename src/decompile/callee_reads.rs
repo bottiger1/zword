@@ -384,7 +384,8 @@ fn read_as_number(
                 | X86FloatOp::Widen
                 | X86FloatOp::Narrow
                 | X86FloatOp::SquareRoot
-        );
+                | X86FloatOp::PackedSquareRoot
+        ) || op.is_approximation();
         let from_itself = matches!(source, Value::Read { location }
             if matches!(location.as_ref(), Location::Register { slice } if slice.root.as_str() == root));
         !(unary && register.root.as_str() == root && !from_itself)

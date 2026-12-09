@@ -1185,6 +1185,8 @@ fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatL
         return Some(lane);
     }
     match &function.value(value).op {
+        // A compare mask (CMPSS) is no floating-point lane.
+        Op::Insert { lo: 0, v, .. } if x86_mask_lane(function, *v) => None,
         Op::Ext { signed: false, v } | Op::Insert { lo: 0, v, .. } => {
             FloatLane::of_bits(function.value(*v).bits)
         }
@@ -1219,7 +1221,10 @@ fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatL
                 return None;
             };
             let written = writes.get(usize::from(*index))?;
-            if function.var_name(*written) != register.root || op.to_integer() || op.is_comparison()
+            if function.var_name(*written) != register.root
+                || op.to_integer()
+                || op.is_comparison()
+                || op.gives_mask()
             {
                 return None;
             }
@@ -1259,6 +1264,51 @@ fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatL
         }
         _ => None,
     }
+}
+
+/// Whether `value` is the lane of a CMPSS/CMPSD compare mask.
+fn x86_mask_lane(function: &Function, value: ValueId) -> bool {
+    let Op::Intrinsic { name, .. } = function.value(value).op else {
+        return false;
+    };
+    matches!(
+        function.intrinsics.get(name as usize),
+        Some(super::hir::IntrinsicDef::Value {
+            op: super::hir::ValueOp::X86Float { op, .. },
+        }) if op.gives_mask()
+    )
+}
+
+/// Whether the XMM register value `value` is the result of an SSE packed
+/// operation (IR schemas 48 and 61) on every path: a 16-byte vector.
+pub(crate) fn packed_vector(function: &Function, value: ValueId) -> bool {
+    fn packed(function: &Function, value: ValueId, depth: u8) -> bool {
+        match &function.value(value).op {
+            Op::Intrinsic { name, .. } => matches!(
+                function.intrinsics.get(*name as usize),
+                Some(super::hir::IntrinsicDef::Value {
+                    op: super::hir::ValueOp::X86Float { op, .. },
+                }) if op.is_packed() && !op.is_packed_conversion()
+            ),
+            Op::Result { of, .. } => {
+                let Op::Intrinsic { name, .. } = &function.value(*of).op else {
+                    return false;
+                };
+                matches!(
+                    function.intrinsics.get(*name as usize),
+                    Some(super::hir::IntrinsicDef::Effect { effect, .. })
+                        if matches!(effect.as_ref(), Effect::X86Float { op, .. } if op.is_packed() && !op.is_packed_conversion())
+                ) && function.value(value).bits == 128
+            }
+            Op::Phi { inputs, .. } if depth < 4 && inputs.len() <= 16 => inputs
+                .iter()
+                .all(|&(_, input)| input == value || packed(function, input, depth + 1)),
+            // CMPSS/CMPSD: the mask lane with the register's other lanes.
+            Op::Insert { lo: 0, v, .. } => x86_mask_lane(function, *v),
+            _ => false,
+        }
+    }
+    packed(function, value, 0)
 }
 
 /// The scalar conversion the low lane of `value` is when `value` is the

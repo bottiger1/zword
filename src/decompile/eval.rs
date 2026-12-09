@@ -2067,7 +2067,7 @@ impl Machine {
                 integer_bits,
                 register,
                 source,
-            } if !op.is_packed() => {
+            } if !op.is_packed() && !op.is_approximation() => {
                 let source = self.value(source)?;
                 let left = if op.to_integer() {
                     Some(0)
@@ -2108,6 +2108,32 @@ impl Machine {
                     };
                     self.stage_register(staged, index, register, value, false)?;
                 }
+            }
+            // A packed arithmetic operation or compare mask: each lane as
+            // the scalar one.
+            Effect::X86Float {
+                op,
+                bits,
+                register,
+                source,
+                ..
+            } if op.is_packed() && !op.is_packed_conversion() && !op.is_approximation() => {
+                let source = self.value(source)?;
+                let left = if op.reads_register() {
+                    self.register(&register.root)
+                } else {
+                    Some(0)
+                };
+                let value = match (left, source) {
+                    (Some(left), Some(source)) => Some(
+                        x86_packed_arithmetic(*op, *bits, left, source)
+                            .ok_or_else(|| Unmodeled("malformed x86 float effect".into()))?,
+                    ),
+                    _ => None,
+                };
+                staged.mark(Key::Register("mxcsr_status".to_owned()), index);
+                staged.registers.push(("mxcsr_status".to_owned(), None));
+                self.stage_register(staged, index, register, value, false)?;
             }
             // A packed conversion: each lane as the scalar one.
             Effect::X86Float {
@@ -2664,12 +2690,75 @@ pub(crate) fn x86_scalar_float(
                 u128::from((f64::from_bits(raw) as f32).to_bits())
             })
         }
-        X86FloatOp::PackedFromSigned
-        | X86FloatOp::PackedWiden
-        | X86FloatOp::PackedNarrow
-        | X86FloatOp::PackedToSigned
-        | X86FloatOp::PackedToSignedTruncate => return None,
+        // CMPSS/CMPSD: all ones when the predicate holds (a NaN makes the
+        // ordered predicates false and the unordered ones true).
+        X86FloatOp::CompareMask { predicate } => {
+            ScalarFloat::Lane(if predicate.holds(a, b) { mask(bits) } else { 0 })
+        }
+        // Packed operations (`x86_packed_arithmetic`, `x86_packed_conversion`)
+        // and the approximations, whose bits the processor chooses.
+        _ => return None,
     })
+}
+
+/// An SSE packed arithmetic operation or compare mask of IR schema 61
+/// (ADDPS to SQRTPD, ADDSUBPS, HADDPS, HSUBPS, CMPPS and their double
+/// forms) of the register's value `left` and `source`, under the default
+/// MXCSR. Every lane is the scalar operation's (`x86_scalar_float`) on the
+/// lanes the SDM pairs: the same lane of both for the lane-wise
+/// operations, adjacent lanes of one operand for the horizontal ones.
+/// `None` for an approximation, a conversion or a malformed width.
+pub(crate) fn x86_packed_arithmetic(
+    op: X86FloatOp,
+    bits: u16,
+    left: u128,
+    source: u128,
+) -> Option<u128> {
+    if !matches!(bits, 32 | 64) || !op.is_packed() {
+        return None;
+    }
+    let count = 128 / u32::from(bits);
+    let lane = |value: u128, index: u32| (value >> (index * u32::from(bits))) & mask(bits);
+    let scalar = |op: X86FloatOp, a: u128, b: u128| match x86_scalar_float(op, bits, None, a, b)? {
+        ScalarFloat::Lane(value) => Some(value & mask(bits)),
+        _ => None,
+    };
+    let mut result = 0u128;
+    for index in 0..count {
+        let value = match op {
+            X86FloatOp::PackedAddSubtract => {
+                let scalar_op = if index % 2 == 0 {
+                    X86FloatOp::Subtract
+                } else {
+                    X86FloatOp::Add
+                };
+                scalar(scalar_op, lane(left, index), lane(source, index))?
+            }
+            X86FloatOp::PackedHorizontalAdd | X86FloatOp::PackedHorizontalSubtract => {
+                let scalar_op = if op == X86FloatOp::PackedHorizontalAdd {
+                    X86FloatOp::Add
+                } else {
+                    X86FloatOp::Subtract
+                };
+                // The low half from the register's pairs, the high half
+                // from the source's.
+                let half = count / 2;
+                let (operand, pair) = if index < half {
+                    (left, index)
+                } else {
+                    (source, index - half)
+                };
+                scalar(
+                    scalar_op,
+                    lane(operand, 2 * pair),
+                    lane(operand, 2 * pair + 1),
+                )?
+            }
+            _ => scalar(op.lane_operation()?, lane(left, index), lane(source, index))?,
+        };
+        result |= value << (index * u32::from(bits));
+    }
+    Some(result)
 }
 
 /// CVTDQ2PS, CVTDQ2PD, CVTPS2PD and CVTPD2PS of `source` under the default
@@ -2766,6 +2855,23 @@ fn value_op(
                 [(only, _)] => (Some(0), *only),
                 _ => return unmodeled("x86 float operand count"),
             };
+            if op.is_approximation() {
+                return unmodeled("an SSE reciprocal approximation");
+            }
+            if op.is_packed() && !op.is_packed_conversion() {
+                return Ok(match operands {
+                    [(Some(left), _), (Some(right), _)] => Some(
+                        x86_packed_arithmetic(*op, *lane, *left, *right)
+                            .ok_or_else(|| Unmodeled("x86 packed operation".into()))?,
+                    ),
+                    [(Some(only), _)] if !op.reads_register() => Some(
+                        x86_packed_arithmetic(*op, *lane, 0, *only)
+                            .ok_or_else(|| Unmodeled("x86 packed operation".into()))?,
+                    ),
+                    [_, _] | [_] => None,
+                    _ => return unmodeled("x86 float operand count"),
+                });
+            }
             match (left, source) {
                 (Some(left), Some(source)) => {
                     match x86_scalar_float(*op, *lane, *integer_bits, left, source) {

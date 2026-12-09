@@ -668,15 +668,20 @@ fn read_by_another(function: &Function, value: ValueId, except: ValueId) -> bool
 /// The value and lane a System V return shows for what XMM0 holds: the
 /// lane, or the whole register where it holds a vector or a lane of an
 /// unknown width (the raw form: `float f(float)` and a 16-byte vector
-/// result are returned alike).
+/// result are returned alike). Under Microsoft x64, which returns a
+/// `__m128` in XMM0 as well, the whole register where it holds the result
+/// of a packed operation on every path that nothing but the return reads.
 fn shown_float_lane(
     function: &Function,
     value: ValueId,
 ) -> Option<(ValueId, super::calls::FloatLane)> {
     super::calls::float_lane(function, value).or_else(|| {
-        (function.sysv_float_returns
-            && function.value(value).bits == 128
-            && function.value(value).class == Class::Int)
+        let whole = function.value(value).bits == 128 && function.value(value).class == Class::Int;
+        let vector = || {
+            super::calls::packed_vector(function, value)
+                && !super::calls::read_by_an_instruction(function, value)
+        };
+        (whole && (function.sysv_float_returns || vector()))
             .then_some((value, super::calls::FloatLane::Register))
     })
 }

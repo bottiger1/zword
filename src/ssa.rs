@@ -918,7 +918,7 @@ fn effect_access(
             }
             value_reads([source], &mut access.reads, remaining_nodes)?;
             let root = register(&slice.root);
-            if !op.to_integer() && !op.is_packed() {
+            if op.reads_register() {
                 access.reads.insert(root.clone());
             }
             access.reads.insert(register("mxcsr"));

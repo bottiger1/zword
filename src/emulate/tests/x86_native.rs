@@ -44,9 +44,15 @@ fn hex(value: u128) -> String {
 
 /// The 16 bytes the emulated routine leaves in its second argument.
 fn emulated(fixture: &Fixture, input: u128) -> u128 {
+    emulated_over(fixture, input, u128::MAX)
+}
+
+/// As `emulated`, with `destination` in the second argument: the
+/// destination register's value before the instruction.
+fn emulated_over(fixture: &Fixture, input: u128, destination: u128) -> u128 {
     let arguments = [
         format!("hex:{}", hex(input)),
-        format!("hex:{}", hex(u128::MAX)),
+        format!("hex:{}", hex(destination)),
     ];
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let (status, body) = go(fixture, &request(TEXT, &arguments));
@@ -372,4 +378,230 @@ fn the_host_executes_the_instruction_the_bytes_decode_to() {
         (all[0].register_native)(input),
         u128::from(1.0_f64.to_bits()) | (u128::from((-2.0_f64).to_bits()) << 64)
     );
+}
+
+/// One packed arithmetic operation, compare mask or lane duplication of IR
+/// schema 61: its register form `xmm1 <- op(xmm1, xmm0)` and memory form
+/// `xmm1 <- op(xmm1, [rcx])`, as bytes and as host routines of the source
+/// operand and the destination's earlier value.
+struct Arithmetic {
+    name: &'static str,
+    register_bytes: &'static [u8],
+    memory_bytes: &'static [u8],
+    register_native: fn(u128, u128) -> u128,
+    memory_native: fn(u128, u128) -> u128,
+}
+
+macro_rules! arithmetic {
+    ($name:expr, [$($register:literal),+], [$($memory:literal),+]) => {{
+        fn register_native(input: u128, destination: u128) -> u128 {
+            let input = input.to_le_bytes();
+            let mut output = destination.to_le_bytes();
+            // SAFETY: SSE3 is checked by the caller. The block reads 16
+            // bytes of `input` and of `output`, writes 16 bytes of
+            // `output`, and declares the two vector registers it changes.
+            unsafe {
+                asm!(
+                    "movdqu xmm0, xmmword ptr [{input}]",
+                    "movdqu xmm1, xmmword ptr [{output}]",
+                    concat!(".byte ", stringify!($($register),+)),
+                    "movdqu xmmword ptr [{output}], xmm1",
+                    input = in(reg) input.as_ptr(),
+                    output = in(reg) output.as_mut_ptr(),
+                    out("xmm0") _,
+                    out("xmm1") _,
+                    options(nostack),
+                );
+            }
+            u128::from_le_bytes(output)
+        }
+        fn memory_native(input: u128, destination: u128) -> u128 {
+            let input = input.to_le_bytes();
+            let mut output = destination.to_le_bytes();
+            // SAFETY: as above; the instruction reads at most the 16
+            // bytes RCX points to.
+            unsafe {
+                asm!(
+                    "movdqu xmm1, xmmword ptr [{output}]",
+                    concat!(".byte ", stringify!($($memory),+)),
+                    "movdqu xmmword ptr [{output}], xmm1",
+                    in("rcx") input.as_ptr(),
+                    output = in(reg) output.as_mut_ptr(),
+                    out("xmm1") _,
+                    options(nostack),
+                );
+            }
+            u128::from_le_bytes(output)
+        }
+        Arithmetic {
+            name: $name,
+            register_bytes: &[$($register),+],
+            memory_bytes: &[$($memory),+],
+            register_native,
+            memory_native,
+        }
+    }};
+}
+
+/// The eight predicates of a compare instruction: `$prefix 0F C2 /r ib`.
+macro_rules! compares {
+    ($name:literal, $($prefix:literal)?) => {
+        [
+            arithmetic!(concat!($name, "/0"), [$($prefix,)? 0x0f, 0xc2, 0xc8, 0], [$($prefix,)? 0x0f, 0xc2, 0x09, 0]),
+            arithmetic!(concat!($name, "/1"), [$($prefix,)? 0x0f, 0xc2, 0xc8, 1], [$($prefix,)? 0x0f, 0xc2, 0x09, 1]),
+            arithmetic!(concat!($name, "/2"), [$($prefix,)? 0x0f, 0xc2, 0xc8, 2], [$($prefix,)? 0x0f, 0xc2, 0x09, 2]),
+            arithmetic!(concat!($name, "/3"), [$($prefix,)? 0x0f, 0xc2, 0xc8, 3], [$($prefix,)? 0x0f, 0xc2, 0x09, 3]),
+            arithmetic!(concat!($name, "/4"), [$($prefix,)? 0x0f, 0xc2, 0xc8, 4], [$($prefix,)? 0x0f, 0xc2, 0x09, 4]),
+            arithmetic!(concat!($name, "/5"), [$($prefix,)? 0x0f, 0xc2, 0xc8, 5], [$($prefix,)? 0x0f, 0xc2, 0x09, 5]),
+            arithmetic!(concat!($name, "/6"), [$($prefix,)? 0x0f, 0xc2, 0xc8, 6], [$($prefix,)? 0x0f, 0xc2, 0x09, 6]),
+            arithmetic!(concat!($name, "/7"), [$($prefix,)? 0x0f, 0xc2, 0xc8, 7], [$($prefix,)? 0x0f, 0xc2, 0x09, 7]),
+        ]
+    };
+}
+
+fn arithmetic() -> Vec<Arithmetic> {
+    let mut all = vec![
+        arithmetic!("addps", [0x0f, 0x58, 0xc8], [0x0f, 0x58, 0x09]),
+        arithmetic!("addpd", [0x66, 0x0f, 0x58, 0xc8], [0x66, 0x0f, 0x58, 0x09]),
+        arithmetic!("mulps", [0x0f, 0x59, 0xc8], [0x0f, 0x59, 0x09]),
+        arithmetic!("mulpd", [0x66, 0x0f, 0x59, 0xc8], [0x66, 0x0f, 0x59, 0x09]),
+        arithmetic!("subps", [0x0f, 0x5c, 0xc8], [0x0f, 0x5c, 0x09]),
+        arithmetic!("subpd", [0x66, 0x0f, 0x5c, 0xc8], [0x66, 0x0f, 0x5c, 0x09]),
+        arithmetic!("minps", [0x0f, 0x5d, 0xc8], [0x0f, 0x5d, 0x09]),
+        arithmetic!("minpd", [0x66, 0x0f, 0x5d, 0xc8], [0x66, 0x0f, 0x5d, 0x09]),
+        arithmetic!("divps", [0x0f, 0x5e, 0xc8], [0x0f, 0x5e, 0x09]),
+        arithmetic!("divpd", [0x66, 0x0f, 0x5e, 0xc8], [0x66, 0x0f, 0x5e, 0x09]),
+        arithmetic!("maxps", [0x0f, 0x5f, 0xc8], [0x0f, 0x5f, 0x09]),
+        arithmetic!("maxpd", [0x66, 0x0f, 0x5f, 0xc8], [0x66, 0x0f, 0x5f, 0x09]),
+        arithmetic!("sqrtps", [0x0f, 0x51, 0xc8], [0x0f, 0x51, 0x09]),
+        arithmetic!("sqrtpd", [0x66, 0x0f, 0x51, 0xc8], [0x66, 0x0f, 0x51, 0x09]),
+        arithmetic!(
+            "addsubps",
+            [0xf2, 0x0f, 0xd0, 0xc8],
+            [0xf2, 0x0f, 0xd0, 0x09]
+        ),
+        arithmetic!(
+            "addsubpd",
+            [0x66, 0x0f, 0xd0, 0xc8],
+            [0x66, 0x0f, 0xd0, 0x09]
+        ),
+        arithmetic!("haddps", [0xf2, 0x0f, 0x7c, 0xc8], [0xf2, 0x0f, 0x7c, 0x09]),
+        arithmetic!("haddpd", [0x66, 0x0f, 0x7c, 0xc8], [0x66, 0x0f, 0x7c, 0x09]),
+        arithmetic!("hsubps", [0xf2, 0x0f, 0x7d, 0xc8], [0xf2, 0x0f, 0x7d, 0x09]),
+        arithmetic!("hsubpd", [0x66, 0x0f, 0x7d, 0xc8], [0x66, 0x0f, 0x7d, 0x09]),
+        arithmetic!(
+            "movsldup",
+            [0xf3, 0x0f, 0x12, 0xc8],
+            [0xf3, 0x0f, 0x12, 0x09]
+        ),
+        arithmetic!(
+            "movshdup",
+            [0xf3, 0x0f, 0x16, 0xc8],
+            [0xf3, 0x0f, 0x16, 0x09]
+        ),
+        arithmetic!(
+            "movddup",
+            [0xf2, 0x0f, 0x12, 0xc8],
+            [0xf2, 0x0f, 0x12, 0x09]
+        ),
+    ];
+    all.extend(compares!("cmpps",));
+    all.extend(compares!("cmppd", 0x66));
+    all.extend(compares!("cmpss", 0xf3));
+    all.extend(compares!("cmpsd", 0xf2));
+    all
+}
+
+#[test]
+fn packed_arithmetic_matches_the_host_processor() {
+    if !std::arch::is_x86_feature_detected!("sse3") {
+        return;
+    }
+    let inputs = inputs();
+    let mut compared = 0;
+    for operation in arithmetic() {
+        let label = operation.name.replace('/', "-");
+        let register = open(
+            &format!("emu-native-{label}-register"),
+            &pe(&register_form(operation.register_bytes)),
+        );
+        let memory = open(
+            &format!("emu-native-{label}-memory"),
+            &pe(&memory_form(operation.memory_bytes)),
+        );
+        // Each input against two others, so that every pair of lane
+        // values meets in some lane, NaNs and zeros on either side.
+        for (index, &input) in inputs.iter().enumerate() {
+            for step in [3, 17] {
+                let destination = inputs[(index + step) % inputs.len()];
+                let expected = (operation.register_native)(input, destination);
+                assert_eq!(
+                    (operation.memory_native)(input, destination),
+                    expected,
+                    "{}: the host's two forms differ for {input:#034x}",
+                    operation.name
+                );
+                for (form, fixture) in [("register", &register), ("memory", &memory)] {
+                    let actual = emulated_over(fixture, input, destination);
+                    assert_eq!(
+                        actual, expected,
+                        "{} ({form} form) of {input:#034x} into {destination:#034x}: emulator \
+                         {actual:#034x}, host {expected:#034x}",
+                        operation.name
+                    );
+                    compared += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(compared, (23 + 32) * 2 * 2 * inputs.len());
+}
+
+#[test]
+fn the_host_executes_the_arithmetic_the_bytes_decode_to() {
+    use iced_x86::{Decoder, DecoderOptions};
+    for operation in arithmetic() {
+        let name = operation.name.split('/').next().unwrap();
+        for bytes in [operation.register_bytes, operation.memory_bytes] {
+            let instruction = Decoder::with_ip(64, bytes, TEXT, DecoderOptions::NONE).decode();
+            assert_eq!(instruction.len(), bytes.len(), "{}", operation.name);
+            assert_eq!(
+                format!("{:?}", instruction.mnemonic()).to_ascii_lowercase(),
+                name,
+                "{}",
+                operation.name
+            );
+        }
+    }
+    // A hand-checked anchor: addps of 1.0 and 2.0 in every lane is 3.0.
+    let all = arithmetic();
+    let splat = |value: f32| {
+        (0..4).fold(0_u128, |acc, lane| {
+            acc | (u128::from(value.to_bits()) << (32 * lane))
+        })
+    };
+    assert_eq!((all[0].register_native)(splat(1.0), splat(2.0)), splat(3.0));
+}
+
+#[test]
+fn approximations_stop_the_emulator() {
+    // rcpps, rsqrtps, rcpss, rsqrtss: the processor chooses the bits.
+    for bytes in [
+        &[0x0f, 0x53, 0xc8][..],
+        &[0x0f, 0x52, 0xc8],
+        &[0xf3, 0x0f, 0x53, 0xc8],
+        &[0xf3, 0x0f, 0x52, 0xc8],
+    ] {
+        let fixture = open(
+            &format!("emu-native-approx-{:02x}", bytes[bytes.len() - 2]),
+            &pe(&register_form(bytes)),
+        );
+        let arguments = [
+            format!("hex:{}", hex(1.0_f32.to_bits().into())),
+            format!("hex:{}", hex(0)),
+        ];
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        let (_, body) = go(&fixture, &request(TEXT, &arguments));
+        assert_ne!(reason(&body), "returned", "{bytes:02x?}: {body:?}");
+    }
 }

@@ -12,7 +12,7 @@ SHA-256 `669f5f1842361011cfd18d781920b70fe28c4bcbf187afc585284833b80a05f9`
 The image has no floating-point compare followed by a parity test, so its
 equality compares read as fast floating-point code. The ELF read-only
 data starts at 0x1000: smaller constants are not taken for addresses. The
-ELF IR does not lift the packed conversions; their functions stay partial.
+ELF x86 rows lift the packed conversions since IR schema 61.
 
 | Function | ELF | PE | Code |
 |---|---|---|---|

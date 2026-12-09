@@ -1356,14 +1356,14 @@ fn profile(name: &str) -> ProfileKey {
         PE_X64_VEX_EXTRACT_SWEEP_PROFILE
         | READABLE_SWEEP_PROFILE
         | PE_X64_HANDLER_KIND_SWEEP_PROFILE
-        | PE_X64_FH4_THROW_SWEEP_PROFILE => crate::ir::X86_VEX_EXTRACT_IR_SCHEMA_VERSION,
-        PE_X64_PACKED_CONVERT_SWEEP_PROFILE
+        | PE_X64_FH4_THROW_SWEEP_PROFILE
+        | PE_X64_PACKED_CONVERT_SWEEP_PROFILE
         | PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE
         | PE_X64_FLOAT_VALUES_SWEEP_PROFILE
         | PE_X64_CARRIED_LOAD_SWEEP_PROFILE
         | PE_X64_GUARD_DISPATCH_SWEEP_PROFILE
         | PE_X64_RESOURCE_CALLS_SWEEP_PROFILE
-        | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE => crate::ir::X86_PACKED_CONVERT_IR_SCHEMA_VERSION,
+        | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE => crate::ir::X86_PACKED_ARITHMETIC_IR_SCHEMA_VERSION,
         PE_AARCH64_SWEEP_PROFILE => crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION,
         PE_I386_ABI_SWEEP_PROFILE => crate::ir::I386_ABI_IR_SCHEMA_VERSION,
         MACHO_READABLE_SWEEP_PROFILE => crate::ir::AARCH64_AES_IR_SCHEMA_VERSION,
@@ -6944,7 +6944,7 @@ mod tests {
         // `callees::FORK_REVISION`.
         assert_eq!(
             legacy,
-            "b59044d1d9e4d66aedff648986d818541b3f9512666e18a16bf0f20d9348be4a"
+            "13737cfc5e352024dbb5e5c16b4759fdd01ae3ff8d1e1a1ab6cce058c6fa5239"
         );
         assert_eq!(offline()?.sweep_id, legacy);
         let updated = seal(XBE_SWEEP_PROFILE)?;
@@ -7302,7 +7302,7 @@ mod tests {
         over_v113.semantic_profile =
             semantic_profiles::with_readable(semantic_profiles::x86_carried_load()).id;
         assert_eq!(v116, over_v113);
-        assert_eq!(v116.ir_schema_version, 48);
+        assert_eq!(v116.ir_schema_version, 61);
         assert_ne!(
             profile_id_for(DiscoveryLimits::default(), &v116)?,
             profile_id_for(
@@ -7320,7 +7320,7 @@ mod tests {
         over_v113.semantic_profile =
             semantic_profiles::with_readable(semantic_profiles::x86_float_values()).id;
         assert_eq!(v115, over_v113);
-        assert_eq!(v115.ir_schema_version, 48);
+        assert_eq!(v115.ir_schema_version, 61);
         for other in [
             PE_X64_CARRIED_LOAD_SWEEP_PROFILE,
             PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE,
@@ -7340,7 +7340,7 @@ mod tests {
         over_v113.semantic_profile =
             semantic_profiles::with_readable(semantic_profiles::pe_catch_continuation()).id;
         assert_eq!(v114, over_v113);
-        assert_eq!(v114.ir_schema_version, 48);
+        assert_eq!(v114.ir_schema_version, 61);
         assert_ne!(
             profile_id_for(DiscoveryLimits::default(), &v114)?,
             profile_id_for(
@@ -7355,11 +7355,11 @@ mod tests {
         let v113 = profile(PE_X64_PACKED_CONVERT_SWEEP_PROFILE);
         let mut over_v112 = profile(PE_X64_FH4_THROW_SWEEP_PROFILE);
         over_v112.name = v113.name.clone();
-        over_v112.ir_schema_version = crate::ir::X86_PACKED_CONVERT_IR_SCHEMA_VERSION;
+        over_v112.ir_schema_version = crate::ir::X86_PACKED_ARITHMETIC_IR_SCHEMA_VERSION;
         over_v112.semantic_profile =
             semantic_profiles::with_readable(semantic_profiles::x86_packed_convert()).id;
         assert_eq!(v113, over_v112);
-        assert_eq!(v113.ir_schema_version, 48);
+        assert_eq!(v113.ir_schema_version, 61);
         assert_ne!(
             profile_id_for(DiscoveryLimits::default(), &v113)?,
             profile_id_for(
@@ -8634,7 +8634,7 @@ mod tests {
         // change of 2026-12-06 moved it (docs/prototype-sources.md).
         assert_eq!(
             legacy,
-            "355fdc495a371fdf63fb8436e6a9d899ef09ead9b796818fa8b0e352accb74e3"
+            "977620678e3e12d0e59ad21b134aa6c5a5daffd016841cd910b86dad7c935ac2"
         );
         assert_ne!(legacy, current.sweep_id);
         plan.sweep_id = legacy.clone();
@@ -9452,7 +9452,7 @@ mod tests {
         // docs/prototype-sources.md).
         assert_eq!(
             profile_id_for(DiscoveryLimits::default(), &v67).unwrap(),
-            "d690f0ccdcf6829c4bcf6a2504dcd1d365ca5b49963e27c89398469b1f991614",
+            "d7fb0660117de1b6fc15bffedbe0b60a2edfb517b2948bb28e2887f081958f9d",
         );
         assert_ne!(
             profile_id_for(DiscoveryLimits::default(), &v67).unwrap(),

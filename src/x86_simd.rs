@@ -189,6 +189,91 @@ pub(super) fn lift_packed_convert(instruction: &Instruction) -> Option<Vec<Effec
     }])
 }
 
+/// Legacy SSE, SSE2 and SSE3 packed floating-point arithmetic, the
+/// CMPPS/CMPPD/CMPSS/CMPSD masks and the RCP/RSQRT approximations (IR
+/// schema 61): one [`Effect::X86Float`]. A packed operation computes the
+/// whole destination register; CMPSS, CMPSD, RCPSS and RSQRTSS write its
+/// low lane and keep the others. A compare immediate above 7 is reserved
+/// in the legacy encoding and is not lifted.
+pub(super) fn lift_packed_arithmetic(instruction: &Instruction) -> Option<Vec<Effect>> {
+    use Code::*;
+    use X86FloatOp::*;
+    if instruction.encoding() != EncodingKind::Legacy {
+        return None;
+    }
+    let predicate = || super::X86ComparePredicate::from_immediate(instruction.immediate8().into());
+    let (op, bits) = match instruction.code() {
+        Addps_xmm_xmmm128 => (PackedAdd, 32),
+        Addpd_xmm_xmmm128 => (PackedAdd, 64),
+        Subps_xmm_xmmm128 => (PackedSubtract, 32),
+        Subpd_xmm_xmmm128 => (PackedSubtract, 64),
+        Mulps_xmm_xmmm128 => (PackedMultiply, 32),
+        Mulpd_xmm_xmmm128 => (PackedMultiply, 64),
+        Divps_xmm_xmmm128 => (PackedDivide, 32),
+        Divpd_xmm_xmmm128 => (PackedDivide, 64),
+        Minps_xmm_xmmm128 => (PackedMinimum, 32),
+        Minpd_xmm_xmmm128 => (PackedMinimum, 64),
+        Maxps_xmm_xmmm128 => (PackedMaximum, 32),
+        Maxpd_xmm_xmmm128 => (PackedMaximum, 64),
+        Sqrtps_xmm_xmmm128 => (PackedSquareRoot, 32),
+        Sqrtpd_xmm_xmmm128 => (PackedSquareRoot, 64),
+        Addsubps_xmm_xmmm128 => (PackedAddSubtract, 32),
+        Addsubpd_xmm_xmmm128 => (PackedAddSubtract, 64),
+        Haddps_xmm_xmmm128 => (PackedHorizontalAdd, 32),
+        Haddpd_xmm_xmmm128 => (PackedHorizontalAdd, 64),
+        Hsubps_xmm_xmmm128 => (PackedHorizontalSubtract, 32),
+        Hsubpd_xmm_xmmm128 => (PackedHorizontalSubtract, 64),
+        Cmpps_xmm_xmmm128_imm8 => (
+            PackedCompareMask {
+                predicate: predicate()?,
+            },
+            32,
+        ),
+        Cmppd_xmm_xmmm128_imm8 => (
+            PackedCompareMask {
+                predicate: predicate()?,
+            },
+            64,
+        ),
+        Cmpss_xmm_xmmm32_imm8 => (
+            CompareMask {
+                predicate: predicate()?,
+            },
+            32,
+        ),
+        Cmpsd_xmm_xmmm64_imm8 => (
+            CompareMask {
+                predicate: predicate()?,
+            },
+            64,
+        ),
+        Rcpps_xmm_xmmm128 => (PackedReciprocalApprox, 32),
+        Rsqrtps_xmm_xmmm128 => (PackedReciprocalSqrtApprox, 32),
+        Rcpss_xmm_xmmm32 => (ReciprocalApprox, 32),
+        Rsqrtss_xmm_xmmm32 => (ReciprocalSqrtApprox, 32),
+        _ => return None,
+    };
+    if instruction.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let destination = instruction.op0_register();
+    if !destination.is_xmm() || destination.number() >= 16 {
+        return None;
+    }
+    if instruction.op1_kind() == OpKind::Register && !instruction.op1_register().is_xmm() {
+        return None;
+    }
+    let source_bits = u8::try_from(op.source_bits(bits, None)?).ok()?;
+    let source = operand(instruction, 1, source_bits)?;
+    Some(vec![Effect::X86Float {
+        op,
+        bits,
+        integer_bits: None,
+        register: xmm(destination, XMM_BITS),
+        source: read(source),
+    }])
+}
+
 fn packed_logic(instruction: &Instruction, op: BinaryOp) -> Option<Effect> {
     let destination = operand(instruction, 0, XMM_BITS)?;
     let source = operand(instruction, 1, XMM_BITS)?;
@@ -697,5 +782,138 @@ mod tests {
         ] {
             assert!(lift_integer_arithmetic(&decode(bytes)).is_none());
         }
+    }
+
+    #[test]
+    fn packed_arithmetic_reads_the_register_and_the_whole_source() {
+        use super::super::X86ComparePredicate as P;
+        use X86FloatOp::*;
+        let lifted = |bytes: &[u8]| match lift_packed_arithmetic(&decode(bytes)).as_deref() {
+            Some(
+                [
+                    Effect::X86Float {
+                        op,
+                        bits,
+                        integer_bits: None,
+                        register,
+                        source,
+                    },
+                ],
+            ) => (*op, *bits, register.clone(), source.clone()),
+            other => panic!("{bytes:x?}: {other:?}"),
+        };
+        // Operation, lane width and source bits (Intel SDM operation
+        // sections): xmm1 <- op(xmm1, xmm0).
+        for (bytes, op, bits, source_bits, reads) in [
+            (&[0x0f, 0x58, 0xc8][..], PackedAdd, 32, 128, true), // addps
+            (&[0x66, 0x0f, 0x58, 0xc8], PackedAdd, 64, 128, true), // addpd
+            (&[0x0f, 0x5c, 0xc8], PackedSubtract, 32, 128, true), // subps
+            (&[0x66, 0x0f, 0x5c, 0xc8], PackedSubtract, 64, 128, true), // subpd
+            (&[0x0f, 0x59, 0xc8], PackedMultiply, 32, 128, true), // mulps
+            (&[0x66, 0x0f, 0x59, 0xc8], PackedMultiply, 64, 128, true), // mulpd
+            (&[0x0f, 0x5e, 0xc8], PackedDivide, 32, 128, true),  // divps
+            (&[0x66, 0x0f, 0x5e, 0xc8], PackedDivide, 64, 128, true), // divpd
+            (&[0x0f, 0x5d, 0xc8], PackedMinimum, 32, 128, true), // minps
+            (&[0x66, 0x0f, 0x5f, 0xc8], PackedMaximum, 64, 128, true), // maxpd
+            (&[0x0f, 0x51, 0xc8], PackedSquareRoot, 32, 128, false), // sqrtps
+            (&[0x66, 0x0f, 0x51, 0xc8], PackedSquareRoot, 64, 128, false), // sqrtpd
+            (&[0xf2, 0x0f, 0xd0, 0xc8], PackedAddSubtract, 32, 128, true), // addsubps
+            (
+                &[0x66, 0x0f, 0x7c, 0xc8],
+                PackedHorizontalAdd,
+                64,
+                128,
+                true,
+            ), // haddpd
+            (
+                &[0xf2, 0x0f, 0x7d, 0xc8],
+                PackedHorizontalSubtract,
+                32,
+                128,
+                true,
+            ), // hsubps
+            (&[0x0f, 0x53, 0xc8], PackedReciprocalApprox, 32, 128, false), // rcpps
+            (
+                &[0x0f, 0x52, 0xc8],
+                PackedReciprocalSqrtApprox,
+                32,
+                128,
+                false,
+            ), // rsqrtps
+            (&[0xf3, 0x0f, 0x53, 0xc8], ReciprocalApprox, 32, 32, true), // rcpss
+            (
+                &[0xf3, 0x0f, 0x52, 0xc8],
+                ReciprocalSqrtApprox,
+                32,
+                32,
+                true,
+            ), // rsqrtss
+            (
+                &[0x0f, 0xc2, 0xc8, 0x01],
+                PackedCompareMask { predicate: P::Less },
+                32,
+                128,
+                true,
+            ), // cmpltps
+            (
+                &[0x66, 0x0f, 0xc2, 0xc8, 0x07],
+                PackedCompareMask {
+                    predicate: P::Ordered,
+                },
+                64,
+                128,
+                true,
+            ), // cmpordpd
+            (
+                &[0xf3, 0x0f, 0xc2, 0xc8, 0x06],
+                CompareMask {
+                    predicate: P::NotLessEqual,
+                },
+                32,
+                32,
+                true,
+            ), // cmpnless
+            (
+                &[0xf2, 0x0f, 0xc2, 0xc8, 0x04],
+                CompareMask {
+                    predicate: P::NotEqual,
+                },
+                64,
+                64,
+                true,
+            ), // cmpneqsd
+        ] {
+            assert_eq!(
+                lifted(bytes),
+                (
+                    op,
+                    bits,
+                    xmm(Register::XMM1, 128),
+                    read(xmm_location(Register::XMM0, source_bits))
+                ),
+                "{bytes:x?}"
+            );
+            assert_eq!(op.reads_register(), reads, "{bytes:x?}");
+            assert_eq!(op.is_packed(), source_bits == 128, "{bytes:x?}");
+            assert!(!op.to_integer() && !op.is_comparison());
+            // No other lift takes these forms.
+            assert!(lift_float(&decode(bytes)).is_none());
+            assert!(lift_packed_convert(&decode(bytes)).is_none());
+        }
+        // A memory source of a packed operation is 128 bits, of a scalar
+        // one its lane: mulps xmm9, [rax]; cmpless xmm0, [rip+0x10].
+        assert!(matches!(
+            lifted(&[0x44, 0x0f, 0x59, 0x08]),
+            (PackedMultiply, 32, register, Value::Read { location })
+                if register == xmm(Register::XMM9, 128)
+                    && matches!(*location, Location::Memory { bits: 128, .. })
+        ));
+        assert!(matches!(
+            lifted(&[0xf3, 0x0f, 0xc2, 0x05, 0x10, 0, 0, 0, 0x02]),
+            (CompareMask { predicate: P::LessEqual }, 32, _, Value::Read { location })
+                if matches!(*location, Location::Memory { bits: 32, .. })
+        ));
+        // A reserved compare predicate (8 and above) is not lifted.
+        assert!(lift_packed_arithmetic(&decode(&[0x0f, 0xc2, 0xc8, 0x08])).is_none());
     }
 }

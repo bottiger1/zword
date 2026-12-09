@@ -1287,6 +1287,12 @@ fn float_idioms_print_as_the_c_they_compile_from() {
             "idioms.so",
             vec![
                 (
+                    "0x2080",
+                    "return /*float*/ __float_bits((float)(int32_t)rdi);",
+                ),
+                ("0x2090", "__double_bits((double)*(float*)rdi)"),
+                ("0x20a0", "__float_bits((float)*(double*)rdi)"),
+                (
                     "0x20b0",
                     "return /*float*/ __float_bits(-_mm_cvtss_f32(xmm0));",
                 ),
@@ -1346,6 +1352,89 @@ fn float_idioms_print_as_the_c_they_compile_from() {
                     "{file} {address}: {text}"
                 );
             }
+        }
+    }
+}
+
+/// `tests/fixtures/sse_packed` (see its README): packed SSE arithmetic,
+/// compare masks, approximations and vectorised loops print as the
+/// intrinsics they compile from, with no opaque instruction left.
+#[test]
+fn sse_packed_operations_print_as_their_intrinsics() {
+    for (file, expected) in [
+        (
+            "vec.so",
+            vec![
+                ("0x1950", "return /*xmm0*/ _mm_add_ps(xmm0, xmm1);"),
+                ("0x1970", "return /*xmm0*/ _mm_mul_pd(xmm0, xmm1);"),
+                (
+                    "0x1980",
+                    "return /*xmm0*/ _mm_min_ps(_mm_max_ps(xmm0, xmm1), xmm2);",
+                ),
+                (
+                    "0x1990",
+                    "return /*xmm0*/ _mm_sqrt_ps(_mm_div_ps(xmm0, xmm1));",
+                ),
+                ("0x19a0", "return /*xmm0*/ _mm_rsqrt_ps(xmm0);"),
+                ("0x19b0", "return /*xmm0*/ _mm_rcp_ps(xmm0);"),
+                (
+                    "0x19c0",
+                    "return /*float*/ __float_bits(_mm_cvtss_f32(_mm_rsqrt_ss(xmm0)));",
+                ),
+                ("0x19e0", "return /*xmm0*/ _mm_cmpunord_pd(xmm0, xmm1);"),
+                (
+                    "0x19f0",
+                    "(!(_mm_cvtss_f32(xmm0) < _mm_cvtss_f32(xmm1)) ? 0xffffffff : 0)",
+                ),
+                ("0x1a00", "return /*xmm0*/ _mm_hadd_ps(xmm0, xmm1);"),
+                ("0x1a10", "return /*xmm0*/ _mm_addsub_pd(xmm0, xmm1);"),
+                (
+                    "0x1a40",
+                    "*(uint128_t*)v5 = _mm_mul_ps(*(uint128_t*)v5, v3);",
+                ),
+                ("0x1ac0", "_mm_add_pd(*(uint128_t*)v5, _mm_mul_pd("),
+                ("0x1b70", "return /*xmm0*/ _mm_cvtepi32_ps(xmm0);"),
+                ("0x1b80", "return /*xmm0*/ _mm_cvttps_epi32(xmm0);"),
+            ],
+        ),
+        (
+            "vec.dll",
+            vec![
+                (
+                    "0x180001000",
+                    "return /*xmm0*/ _mm_add_ps(*(uint128_t*)rcx, *(uint128_t*)rdx);",
+                ),
+                (
+                    "0x180001090",
+                    "return /*xmm0*/ _mm_cmpunord_pd(*(uint128_t*)rdx, *(uint128_t*)rcx);",
+                ),
+                (
+                    "0x1800010a0",
+                    "(!(_mm_cvtss_f32(v1) < *(float*)rdx) ? 0xffffffff : 0)",
+                ),
+                (
+                    "0x1800010d0",
+                    "*(uint128_t*)rcx = _mm_add_ps(*(uint128_t*)r8, *(uint128_t*)rdx);",
+                ),
+                ("0x180001170", "_mm_add_pd(*(uint128_t*)v5, _mm_mul_pd("),
+            ],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/sse_packed")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-sse-packed-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for (_, _, text, _) in &rows {
+            assert!(!text.contains("__opaque"), "{file}: {text}");
+            assert!(!text.contains("__x86_float_"), "{file}: {text}");
+        }
+        for (address, line) in expected {
+            let text = complete_row(&rows, file, address);
+            assert!(text.contains(line), "{file} {address}: {text}");
         }
     }
 }

@@ -302,6 +302,47 @@ pub(super) fn lift(instruction: &Instruction) -> Option<Vec<Effect>> {
     Some(vec![effect])
 }
 
+/// SSE3 MOVSLDUP, MOVSHDUP and MOVDDUP (IR schema 61): the even or odd
+/// single-precision lanes of the source each written twice, or the low
+/// double-precision lane twice. MOVDDUP reads 64 bits of a memory source.
+pub(super) fn lift_duplicate(instruction: &Instruction) -> Option<Vec<Effect>> {
+    use Mnemonic::*;
+    if instruction.encoding() != EncodingKind::Legacy {
+        return None;
+    }
+    let effect = match instruction.mnemonic() {
+        Movsldup | Movshdup => {
+            let source = Lanes::of(instruction, 1)?;
+            let odd = u64::from(instruction.mnemonic() == Movshdup);
+            let picks = [
+                (&source, odd),
+                (&source, odd),
+                (&source, 2 + odd),
+                (&source, 2 + odd),
+            ];
+            write_xmm(instruction, gather(&picks, 32))?
+        }
+        Movddup => {
+            let low = match instruction.op1_kind() {
+                OpKind::Register => read(Location::Register {
+                    slice: xmm_slice(xmm_register(instruction, 1)?, 0, 64),
+                }),
+                OpKind::Memory => read(memory(instruction, 64)?),
+                _ => return None,
+            };
+            let wide = Value::Extend {
+                value: Box::new(low),
+                bits: XMM_BITS,
+                signed: false,
+            };
+            let high = binary(BinaryOp::ShiftLeft, wide.clone(), constant(64), XMM_BITS);
+            write_xmm(instruction, binary(BinaryOp::Or, wide, high, XMM_BITS))?
+        }
+        _ => return None,
+    };
+    Some(vec![effect])
+}
+
 /// The lanes of an operand: an XMM register's slices, or a 128-bit memory
 /// operand read once per lane at its offset.
 enum Lanes {

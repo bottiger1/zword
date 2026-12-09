@@ -168,7 +168,7 @@ fn a_catch_continuation_is_rendered_as_a_routine_after_the_body() {
     assert!(has_continuations(&graph));
     let selected = profile::for_graph(profile::current(), &graph);
     assert!(selected.renders_pe_catch_continuations());
-    assert_eq!(selected.ir_schema, 48);
+    assert_eq!(selected.ir_schema, 61);
 
     let before = run_before(&graph);
     assert_eq!(before.status, DecompilationStatus::Partial);

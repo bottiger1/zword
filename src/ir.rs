@@ -121,6 +121,13 @@ pub(crate) const AARCH64_PE_GAPS_IR_SCHEMA_VERSION: u32 = 60;
 /// modeled under `__cdecl`, `__stdcall`, `__fastcall` or `__thiscall` from
 /// the evidence `crate::x86_32_abi` reads (`CallConvention::I386`).
 pub(crate) const I386_ABI_IR_SCHEMA_VERSION: u32 = 49;
+/// Legacy SSE, SSE2 and SSE3 packed floating-point arithmetic on XMM
+/// registers (ADDPS to SQRTPD, ADDSUBPS, HADDPS, HSUBPS and their double
+/// forms), the CMPPS/CMPPD/CMPSS/CMPSD masks and the RCPPS, RCPSS, RSQRTPS
+/// and RSQRTSS approximations, as [`Effect::X86Float`], and the SSE3 lane
+/// duplications MOVSLDUP, MOVSHDUP and MOVDDUP (x86-64 ELF and PE32+
+/// graphs; ELF graphs also lift the packed conversions of schema 48).
+pub(crate) const X86_PACKED_ARITHMETIC_IR_SCHEMA_VERSION: u32 = 61;
 
 pub use crate::x86_32_abi::{I386Basis, I386Call, I386Kind};
 
@@ -171,6 +178,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | X86_PACKED_CONVERT_IR_SCHEMA_VERSION
             | I386_ABI_IR_SCHEMA_VERSION
             | AARCH64_PE_GAPS_IR_SCHEMA_VERSION
+            | X86_PACKED_ARITHMETIC_IR_SCHEMA_VERSION
     )
 }
 
@@ -1755,6 +1763,129 @@ pub enum X86FloatOp {
     /// CVTTPS2DQ and CVTTPD2DQ, IR schema 48: as `PackedToSigned`,
     /// truncated toward zero.
     PackedToSignedTruncate,
+    /// ADDPS/ADDPD, IR schema 61: every lane of `bits` of the register
+    /// plus the same lane of the 128-bit source, as ADDSS/ADDSD computes
+    /// one lane.
+    PackedAdd,
+    /// SUBPS/SUBPD, IR schema 61: lane-wise register minus source.
+    PackedSubtract,
+    /// MULPS/MULPD, IR schema 61: lane-wise product.
+    PackedMultiply,
+    /// DIVPS/DIVPD, IR schema 61: lane-wise register divided by source.
+    PackedDivide,
+    /// MINPS/MINPD, IR schema 61: lane-wise MINSS/MINSD (the source lane
+    /// when either is a NaN or both are zeros).
+    PackedMinimum,
+    /// MAXPS/MAXPD, IR schema 61: lane-wise MAXSS/MAXSD.
+    PackedMaximum,
+    /// SQRTPS/SQRTPD, IR schema 61: the square root of every source lane;
+    /// the register's earlier value is not read.
+    PackedSquareRoot,
+    /// ADDSUBPS/ADDSUBPD (SSE3), IR schema 61: even lanes register minus
+    /// source, odd lanes register plus source.
+    PackedAddSubtract,
+    /// HADDPS/HADDPD (SSE3), IR schema 61: sums of adjacent lane pairs,
+    /// the register's pairs in the low half of the result and the
+    /// source's in the high half.
+    PackedHorizontalAdd,
+    /// HSUBPS/HSUBPD (SSE3), IR schema 61: as `PackedHorizontalAdd`, the
+    /// lower lane of each pair minus the upper.
+    PackedHorizontalSubtract,
+    /// CMPPS/CMPPD with an immediate predicate of 0 to 7, IR schema 61:
+    /// each lane all ones when the predicate holds between the register's
+    /// lane and the source's, else zero.
+    PackedCompareMask { predicate: X86ComparePredicate },
+    /// CMPSS/CMPSD with an immediate predicate of 0 to 7, IR schema 61:
+    /// the low lane as `PackedCompareMask` computes it; the register's
+    /// other lanes are kept.
+    CompareMask { predicate: X86ComparePredicate },
+    /// RCPPS, IR schema 61: an approximation of the reciprocal of every
+    /// single-precision source lane, with a relative error of at most
+    /// 1.5 * 2^-12 (Intel SDM). The bits differ between processors, so
+    /// the value is not determined by the operands.
+    PackedReciprocalApprox,
+    /// RSQRTPS, IR schema 61: as `PackedReciprocalApprox`, of the
+    /// reciprocal square root.
+    PackedReciprocalSqrtApprox,
+    /// RCPSS, IR schema 61: `PackedReciprocalApprox` of the low source
+    /// lane into the low lane; the register's other lanes are kept.
+    ReciprocalApprox,
+    /// RSQRTSS, IR schema 61: as `ReciprocalApprox`, of the reciprocal
+    /// square root.
+    ReciprocalSqrtApprox,
+}
+
+/// The predicate of a CMPPS/CMPPD/CMPSS/CMPSD immediate (Intel SDM table
+/// "Comparison Predicate for CMPPD and CMPPS Instructions", values 0 to
+/// 7). The ordered relations are false and the unordered ones true when
+/// either lane is a NaN.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum X86ComparePredicate {
+    /// 0: EQ_OQ.
+    Equal,
+    /// 1: LT_OS.
+    Less,
+    /// 2: LE_OS.
+    LessEqual,
+    /// 3: UNORD_Q.
+    Unordered,
+    /// 4: NEQ_UQ.
+    NotEqual,
+    /// 5: NLT_US.
+    NotLess,
+    /// 6: NLE_US.
+    NotLessEqual,
+    /// 7: ORD_Q.
+    Ordered,
+}
+
+impl X86ComparePredicate {
+    /// The predicate of an immediate of 0 to 7.
+    pub(crate) fn from_immediate(immediate: u32) -> Option<Self> {
+        Some(match immediate {
+            0 => Self::Equal,
+            1 => Self::Less,
+            2 => Self::LessEqual,
+            3 => Self::Unordered,
+            4 => Self::NotEqual,
+            5 => Self::NotLess,
+            6 => Self::NotLessEqual,
+            7 => Self::Ordered,
+            _ => return None,
+        })
+    }
+
+    /// Whether the predicate holds between `a` and `b`.
+    pub(crate) fn holds(self, a: f64, b: f64) -> bool {
+        let unordered = a.is_nan() || b.is_nan();
+        match self {
+            Self::Equal => a == b,
+            Self::Less => a < b,
+            Self::LessEqual => a <= b,
+            Self::Unordered => unordered,
+            Self::NotEqual => a != b,
+            // The negations of the ordered predicates: true on a NaN.
+            Self::NotLess => unordered || a >= b,
+            Self::NotLessEqual => unordered || a > b,
+            Self::Ordered => !unordered,
+        }
+    }
+
+    /// The part of the intrinsic names after `_mm_cmp`: `lt` in
+    /// `_mm_cmplt_ps`.
+    pub(crate) fn intrinsic(self) -> &'static str {
+        match self {
+            Self::Equal => "eq",
+            Self::Less => "lt",
+            Self::LessEqual => "le",
+            Self::Unordered => "unord",
+            Self::NotEqual => "neq",
+            Self::NotLess => "nlt",
+            Self::NotLessEqual => "nle",
+            Self::Ordered => "ord",
+        }
+    }
 }
 
 impl X86FloatOp {
@@ -1766,9 +1897,30 @@ impl X86FloatOp {
         matches!(self, Self::ToSigned | Self::ToSignedTruncate)
     }
 
-    /// A packed conversion (IR schema 48): it writes all 128 bits of its
-    /// XMM register and does not read the register's earlier value.
+    /// A packed operation (IR schemas 48 and 61): it computes all 128 bits
+    /// of its XMM register.
     pub(crate) fn is_packed(self) -> bool {
+        self.is_packed_conversion()
+            || matches!(
+                self,
+                Self::PackedAdd
+                    | Self::PackedSubtract
+                    | Self::PackedMultiply
+                    | Self::PackedDivide
+                    | Self::PackedMinimum
+                    | Self::PackedMaximum
+                    | Self::PackedSquareRoot
+                    | Self::PackedAddSubtract
+                    | Self::PackedHorizontalAdd
+                    | Self::PackedHorizontalSubtract
+                    | Self::PackedCompareMask { .. }
+                    | Self::PackedReciprocalApprox
+                    | Self::PackedReciprocalSqrtApprox
+            )
+    }
+
+    /// A packed conversion (IR schema 48).
+    pub(crate) fn is_packed_conversion(self) -> bool {
         matches!(
             self,
             Self::PackedFromSigned
@@ -1777,6 +1929,59 @@ impl X86FloatOp {
                 | Self::PackedToSigned
                 | Self::PackedToSignedTruncate
         )
+    }
+
+    /// Whether the operation reads its XMM register's earlier value: as
+    /// the left operand, or for the lanes a scalar operation keeps. The
+    /// packed conversions, square roots and approximations read only the
+    /// source; a conversion to an integer writes a general register.
+    pub(crate) fn reads_register(self) -> bool {
+        !self.to_integer()
+            && !self.is_packed_conversion()
+            && !matches!(
+                self,
+                Self::PackedSquareRoot
+                    | Self::PackedReciprocalApprox
+                    | Self::PackedReciprocalSqrtApprox
+            )
+    }
+
+    /// Whether the result lanes are compare masks (all ones or zero), not
+    /// floating-point values.
+    pub(crate) fn gives_mask(self) -> bool {
+        matches!(
+            self,
+            Self::CompareMask { .. } | Self::PackedCompareMask { .. }
+        )
+    }
+
+    /// Whether the result is an approximation the operands do not
+    /// determine (RCPSS and the like).
+    pub(crate) fn is_approximation(self) -> bool {
+        matches!(
+            self,
+            Self::ReciprocalApprox
+                | Self::ReciprocalSqrtApprox
+                | Self::PackedReciprocalApprox
+                | Self::PackedReciprocalSqrtApprox
+        )
+    }
+
+    /// The operation of IR schema 48 and earlier a packed operation of
+    /// schema 61 applies to each lane, for those that compute every
+    /// result lane from the same lane of the register and the source.
+    pub(crate) fn lane_operation(self) -> Option<Self> {
+        Some(match self {
+            Self::PackedAdd => Self::Add,
+            Self::PackedSubtract => Self::Subtract,
+            Self::PackedMultiply => Self::Multiply,
+            Self::PackedDivide => Self::Divide,
+            Self::PackedMinimum => Self::Minimum,
+            Self::PackedMaximum => Self::Maximum,
+            Self::PackedSquareRoot => Self::SquareRoot,
+            Self::PackedCompareMask { predicate } => Self::CompareMask { predicate },
+            _ => return None,
+        })
     }
 
     /// Whether a packed conversion converts from or to doubleword
@@ -1798,6 +2003,7 @@ impl X86FloatOp {
             Self::PackedFromSigned => Some(if bits == 64 { 64 } else { 128 }),
             Self::PackedWiden => Some(64),
             Self::PackedNarrow | Self::PackedToSigned | Self::PackedToSignedTruncate => Some(128),
+            _ if self.is_packed() => Some(128),
             _ => Some(bits),
         }
     }
@@ -3709,6 +3915,44 @@ pub(crate) fn graph_has_x86_packed_convert(graph: &FunctionGraph) -> bool {
                 !instruction.is_invalid()
                     && instruction.len() == length
                     && x86_simd::lift_packed_convert(&instruction).is_some()
+            })
+}
+
+/// Whether IR schema 61 lifts an instruction of this x86-64 graph (ELF or
+/// PE) that the native schema leaves opaque: a packed arithmetic operation,
+/// compare mask or approximation, or (for an ELF graph, which no earlier
+/// row lifts them for) a packed conversion. Such a graph selects the x86
+/// rows, which lift with schema 61.
+pub(crate) fn graph_has_x86_packed_arithmetic(graph: &FunctionGraph) -> bool {
+    graph.architecture == "x86_64"
+        && matches!(graph.format.as_str(), "pe" | "elf")
+        && graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|record| {
+                // Every such instruction has the 0F escape and a ModRM byte.
+                if record.size < 3
+                    || record.flow != "next"
+                    || record.bytes.len() != record.size as usize * 2
+                {
+                    return false;
+                }
+                let mut bytes = [0; 15];
+                let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
+                    return false;
+                };
+                if length != record.size as usize || length > bytes.len() {
+                    return false;
+                }
+                let instruction =
+                    Decoder::with_ip(64, &bytes[..length], record.address, DecoderOptions::NONE)
+                        .decode();
+                !instruction.is_invalid()
+                    && instruction.len() == length
+                    && (x86_simd::lift_packed_arithmetic(&instruction).is_some()
+                        || x86_simd_shuffle::lift_duplicate(&instruction).is_some()
+                        || x86_simd::lift_packed_convert(&instruction).is_some())
             })
 }
 

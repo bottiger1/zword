@@ -155,8 +155,12 @@ pub const X86_PACKED_LANE: RuleId = 105;
 /// (`x86_packed_zero_upper`).
 pub const X86_PACKED_ZERO_UPPER: RuleId = 106;
 
+/// A packed arithmetic operation, compare mask or approximation as a
+/// 128-bit value (`x86_packed_value`).
+pub const X86_PACKED_VALUE: RuleId = 107;
+
 /// One past the largest rule identifier.
-pub const RULE_ID_LIMIT: usize = 107;
+pub const RULE_ID_LIMIT: usize = 108;
 
 macro_rules! rule {
     ($id:ident, $kind:ident, $apply:ident) => {
@@ -255,6 +259,7 @@ pub static RULES: &[Rule] = &[
     ),
     rule!(BIT_TEST_UPDATE, Result, bit_test_update),
     rule!(X86_FLOAT_VALUE, Result, x86_float_value, condition),
+    rule!(X86_PACKED_VALUE, Result, x86_packed_value, condition),
     rule!(X86_PACKED_LANE, Extract, x86_packed_lane, condition),
     rule!(
         X86_PACKED_ZERO_UPPER,
@@ -1758,7 +1763,8 @@ fn x86_float_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
         | X86FloatOp::Multiply
         | X86FloatOp::Divide
         | X86FloatOp::Minimum
-        | X86FloatOp::Maximum => Box::new([left, right]),
+        | X86FloatOp::Maximum
+        | X86FloatOp::CompareMask { .. } => Box::new([left, right]),
         _ => Box::new([right]),
     };
     let lane_value = cx.make(
@@ -1774,6 +1780,61 @@ fn x86_float_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
         lo: 0,
         into: whole,
         v: lane_value,
+    }))
+}
+
+/// A result of an x86 SSE packed arithmetic operation, compare mask or
+/// approximation of IR schema 61 as a value of 128 bits: the operation
+/// ([`ValueOp::X86Float`]) of the register's earlier value, where the
+/// instruction reads it, and the source. Under the conditions of
+/// `x86_float_value`: nothing reads the MXCSR flags it adds to, and the
+/// MXCSR it reads is the function's entry value. The packed conversions
+/// keep their rules (`x86_packed_lane`, `x86_packed_zero_upper`).
+fn x86_packed_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let Op::Result { of, index: 0 } = cx.op(v) else {
+        return None;
+    };
+    let (effect, reads, writes, args) = effect_of(cx, of)?;
+    let Effect::X86Float {
+        op,
+        bits,
+        integer_bits,
+        register,
+        source,
+    } = effect
+    else {
+        return None;
+    };
+    if !op.is_packed() || op.is_packed_conversion() || writes.len() != 1 || cx.bits(v) != 128 {
+        return None;
+    }
+    let mxcsr = cx.variable(&Variable::Register {
+        root: "mxcsr".into(),
+    })?;
+    let control = read_arg(&reads, &args, mxcsr)?;
+    if !matches!(cx.op(control), Op::LiveIn(var) if var == mxcsr) {
+        return None;
+    }
+    let right = x86_float_source(cx, &source, 128, &reads, &args)?;
+    let operands: Box<[ValueId]> = if op.reads_register() {
+        let var = cx.variable(&Variable::Register {
+            root: register.root.as_str().into(),
+        })?;
+        let left = read_arg(&reads, &args, var)?;
+        (cx.class(left) == Class::Int && cx.bits(left) == 128).then_some(())?;
+        Box::new([left, right])
+    } else {
+        Box::new([right])
+    };
+    let name = cx.value_intrinsic(ValueOp::X86Float {
+        op,
+        bits,
+        integer_bits,
+    })?;
+    cx.consume(of);
+    Some(Action::Rewrite(Op::Intrinsic {
+        name,
+        args: operands,
     }))
 }
 
