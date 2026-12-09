@@ -51,6 +51,8 @@ use super::liveness::{self, BitMatrix};
 use super::summary::returned_value;
 use super::switch::Switches;
 
+/// Steps the loop form rewrites (`loop_forms`) take per function at most.
+const LOOP_FORM_STEPS: u64 = 1 << 18;
 /// Nodes of one folded expression.
 pub const MAX_TREE_NODES: u32 = 24;
 /// Nesting depth of control constructs. Deeper regions stay flat.
@@ -2053,6 +2055,9 @@ struct Builder<'a> {
     /// Plain post-dominators (`NONE` for the virtual exit), under the
     /// readable-structure layer only.
     joins: Vec<u32>,
+    /// The readable-declarations layer: loop forms with copies moved
+    /// before the latch's test (`back_copies_sink`).
+    loop_forms: bool,
 }
 
 /// Whether a pending tree must be written out before `store` runs: it
@@ -3950,6 +3955,70 @@ impl Builder<'_> {
         }
     }
 
+    /// Whether the copies of a loop's back edge may run before the test
+    /// at its latch: the test reads no variable they write, and no value
+    /// of such a variable is read outside the loop (other than by the
+    /// header's joins on entering it), so the overwritten value is never
+    /// needed once the test leaves the loop.
+    fn back_copies_sink(
+        &mut self,
+        copies: &[Node],
+        cond_vars: &[VarIx],
+        header: BlockId,
+        info: &LoopInfo,
+    ) -> Result<bool, EmitError> {
+        let mut written: Vec<VarIx> = Vec::new();
+        for node in copies {
+            match node {
+                Node::Stmt(Stmt::Copy { var, .. }) => written.push(*var),
+                Node::Stmt(Stmt::Move { dst, .. }) => written.push(*dst),
+                _ => return Ok(false),
+            }
+        }
+        if written.iter().any(|var| cond_vars.contains(var)) {
+            return Ok(false);
+        }
+        let function = self.function;
+        let var_of = &self.plan.var_of;
+        let reads_written = |id: ValueId| {
+            let var = var_of[id as usize];
+            var != NONE && written.contains(&var)
+        };
+        for (index, block) in function.blocks.iter().enumerate() {
+            let index = index as BlockId;
+            if info.contains(index) {
+                continue;
+            }
+            self.budget.spend(1 + block.body.len() as u64)?;
+            let mut read = false;
+            for &id in &block.body {
+                function.value(id).op.for_each_operand(|operand| {
+                    read |= reads_written(operand);
+                });
+            }
+            block
+                .term
+                .for_each_operand(|operand| read |= reads_written(operand));
+            // A join reads its input at the end of the edge's source.
+            for &next in &block.succs {
+                if next == header {
+                    continue;
+                }
+                for &phi in &function.blocks[next as usize].phis {
+                    if let Op::Phi { inputs, .. } = &function.value(phi).op {
+                        read |= inputs
+                            .iter()
+                            .any(|&(pred, input)| pred == index && reads_written(input));
+                    }
+                }
+            }
+            if read {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Lay out the natural loop headed by `header`.
     fn loop_(
         &mut self,
@@ -4101,7 +4170,16 @@ impl Builder<'_> {
             let back_copies = self.edge_copies(latch, header)?;
             let exit_copies = self.edge_copies(latch, latch_exit)?;
             self.flush_all(&mut body);
-            if back_copies.is_empty() && exit_copies.is_empty() && latch_exit == exit {
+            // Copies on the back edge run before the test instead when
+            // the test reads nothing they write and nothing after the loop
+            // reads what they overwrite: `do { ...; p = q; } while (c)`.
+            let sunk = self.loop_forms
+                && !back_copies.is_empty()
+                && exit_copies.is_empty()
+                && latch_exit == exit
+                && self.back_copies_sink(&back_copies, &reads.vars, header, info)?;
+            if (back_copies.is_empty() || sunk) && exit_copies.is_empty() && latch_exit == exit {
+                body.extend(back_copies);
                 out.push(Node::DoWhile {
                     latch,
                     body,
@@ -4807,6 +4885,7 @@ fn build_inner(
             } else {
                 Vec::new()
             },
+            loop_forms: readable && declared,
         };
         let nodes = builder.layout(&graph)?;
         if compound_ok && (builder.compound_overflow || labels_repeat(&nodes, &builder.label_used))
@@ -4843,6 +4922,42 @@ fn build_inner(
         stats.merged_tails += merged;
     }
     super::condense_layout::guard_clauses(function, &mut nodes, &label_used);
+    if readable && declared {
+        let mut block_of = vec![NONE; function.values.len()];
+        for (index, block) in function.blocks.iter().enumerate() {
+            for &id in block.phis.iter().chain(&block.body) {
+                block_of[id as usize] = index as u32;
+            }
+        }
+        let loops = graph
+            .loops
+            .iter()
+            .enumerate()
+            .filter_map(|(header, info)| {
+                let info = info.as_ref()?;
+                match info.latches.as_slice() {
+                    &[latch] => Some((
+                        latch,
+                        super::loop_forms::LoopShape {
+                            header: header as BlockId,
+                            members: &info.members,
+                        },
+                    )),
+                    _ => None,
+                }
+            })
+            .collect();
+        let mut facts = super::loop_forms::Facts {
+            function,
+            var_of: &builder.plan.var_of,
+            kind: &builder.plan.kind,
+            label_used: &label_used,
+            loops,
+            block_of,
+            budget: LOOP_FORM_STEPS,
+        };
+        super::loop_forms::rotated(&mut facts, &mut nodes, 0);
+    }
     stats.variables = builder.plan.vars.len() as u32;
     stats.join_variables = builder.plan.vars.iter().filter(|var| var.web).count() as u32;
     let mut image: Vec<(u64, u8)> = switches

@@ -1371,6 +1371,11 @@ pub(crate) fn native(
                 // What loads of read-only constants read (floating-point
                 // literals and sign masks).
                 super::literals::read_only_loads(&mut function, callees);
+                // Loop steps where the loop tests them, so that a join and
+                // its step can share a variable.
+                if profile.has_readable_declarations() {
+                    super::loop_steps::sink_steps(&mut function);
+                }
                 // Whether an equality compare that does not test for NaNs
                 // is `==` (asked only of a function that has one).
                 if function.values.iter().any(|value| {

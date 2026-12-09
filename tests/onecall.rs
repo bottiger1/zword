@@ -1186,6 +1186,74 @@ fn read_only_float_arguments_print_as_literals() {
     }
 }
 
+/// `tests/fixtures/loops` (see its README): rotated loops whose guard
+/// proves the first test print as `while`, the steps of an induction
+/// variable at the latch, and loops of other shapes keep their form.
+#[test]
+fn rotated_loops_print_as_the_loops_they_compile_from() {
+    for (file, expected, kept) in [
+        (
+            "loops-O2.so",
+            vec![
+                // sum: `n > 0` proves `n != 0` at entry.
+                ("0x1450", "    while (rsi != v2) {"),
+                ("0x1450", "        v2 = v2 + 1;\n    }\n    return v1;"),
+                // count_old: the guard is the test on the start pointer.
+                ("0x1480", "    while (v1 != rsi) {"),
+                ("0x1480", "        v1 = v1 + 0x10;\n    }"),
+                ("0x14e0", "    while (rsi != v1) {"),
+                ("0x1510", "    while (v1 != 0) {"),
+                // nested: the inner loop has two exits and stays.
+                ("0x1530", "    while (v2 != rsi) {"),
+                ("0x1530", "            while (true) {"),
+                ("0x1600", "    while ((int64_t)v2 < (int64_t)rsi) {"),
+            ],
+            // digits is a `do`/`while`: there is no guard.
+            vec![("0x15d0", "    do {")],
+        ),
+        (
+            "loops-O2.dll",
+            vec![
+                ("0x180001000", "    while (rdx != v2) {"),
+                ("0x180001030", "    while (v2 != rdx) {"),
+                ("0x180001090", "    while (rdx != v1) {"),
+                ("0x1800010c0", "    while (v2 != 0) {"),
+                ("0x1800010e0", "    while (v3 != rdx) {"),
+            ],
+            vec![("0x180001180", "    do {")],
+        ),
+        (
+            "loops-O0.so",
+            vec![(
+                "0x1430",
+                "    while ((int32_t)local_1c < (int32_t)local_14) {",
+            )],
+            vec![],
+        ),
+        (
+            "loops-O0.dll",
+            vec![("0x180001150", "    while (local_10 != 0) {")],
+            vec![("0x180001290", "    do {")],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/loops")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-loops-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for (address, line) in expected.into_iter().chain(kept) {
+            let text = complete_row(&rows, file, address);
+            assert!(text.contains(line), "{file} {address}: {text}");
+        }
+        for row in &rows {
+            assert_eq!(row.1, "complete", "{file} {}: {}", row.0, row.2);
+        }
+    }
+}
+
 /// `tests/fixtures/float_idioms` (see its README): packed conversions of
 /// a scalar, sign masks and constants from read-only data, equality
 /// compares in an image without parity tests, and a truncated conversion

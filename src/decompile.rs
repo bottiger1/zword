@@ -59,6 +59,8 @@ pub mod limits;
 pub mod listing;
 pub mod literals;
 pub mod liveness;
+mod loop_forms;
+mod loop_steps;
 pub mod macho_cleanup;
 pub mod names;
 pub mod narrow_args;
