@@ -142,6 +142,12 @@ pub enum Piece {
     },
     /// The block's own terminator: a return, tail call or other exit.
     Exit { block: BlockId },
+    /// The first statement of a `for` line, printed as bytes `.. end`: it
+    /// runs once, before the first test.
+    ForInit { stmt: Stmt, end: u32 },
+    /// The last statement of a `for` line: it runs after the body, before
+    /// each test but the first.
+    ForStep { stmt: Stmt },
 }
 
 /// The printed lines of a function with what each runs.
@@ -3631,38 +3637,11 @@ impl Printer<'_> {
     }
 
     fn statement_text(&mut self, indent: usize, statement: &Stmt) {
-        let function = self.function;
         match statement {
             Stmt::MemJoin { .. } | Stmt::HiddenSave { .. } => self.hide(statement),
-            Stmt::Assign { var, value } => {
-                let source = function.value(*value);
+            Stmt::Assign { .. } | Stmt::Copy { .. } => {
                 let mut line = Line::new(indent);
-                self.var_write(&mut line, *var, source.origin, source.basis);
-                line.text.push_str(" = ");
-                match self.float_vars.get(*var as usize).copied().flatten() {
-                    Some(bits) if self.floats => self.lane_value(&mut line, *value, bits),
-                    _ => {
-                        let dest = self.var_dest(*var);
-                        self.give(&mut line, *value, dest, TERNARY, true);
-                    }
-                }
-                line.text.push(';');
-                self.push(line);
-            }
-            Stmt::Copy { var, source } => {
-                let value = function.value(*source);
-                let mut line = Line::new(indent);
-                self.var_write(&mut line, *var, value.origin, value.basis);
-                line.text.push_str(" = ");
-                match self.float_vars.get(*var as usize).copied().flatten() {
-                    Some(bits) if self.floats => {
-                        self.lane_operand(&mut line, *source, bits, TERNARY)
-                    }
-                    _ => {
-                        let dest = self.var_dest(*var);
-                        self.give(&mut line, *source, dest, TERNARY, false);
-                    }
-                }
+                self.assignment(&mut line, statement);
                 line.text.push(';');
                 self.push(line);
             }
@@ -3680,6 +3659,121 @@ impl Printer<'_> {
             Stmt::Effect { value, .. } if self.condensed.is_quiet(*value) => self.hide(statement),
             Stmt::Effect { value, binds } => self.effect(indent, *value, binds),
         }
+    }
+
+    /// `var = value` of an assignment or a copy, without the semicolon.
+    fn assignment(&mut self, line: &mut Line, statement: &Stmt) {
+        let function = self.function;
+        match statement {
+            Stmt::Assign { var, value } => {
+                let source = function.value(*value);
+                self.var_write(line, *var, source.origin, source.basis);
+                line.text.push_str(" = ");
+                match self.float_vars.get(*var as usize).copied().flatten() {
+                    Some(bits) if self.floats => self.lane_value(line, *value, bits),
+                    _ => {
+                        let dest = self.var_dest(*var);
+                        self.give(line, *value, dest, TERNARY, true);
+                    }
+                }
+            }
+            Stmt::Copy { var, source } => {
+                let value = function.value(*source);
+                self.var_write(line, *var, value.origin, value.basis);
+                line.text.push_str(" = ");
+                match self.float_vars.get(*var as usize).copied().flatten() {
+                    Some(bits) if self.floats => self.lane_operand(line, *source, bits, TERNARY),
+                    _ => {
+                        let dest = self.var_dest(*var);
+                        self.give(line, *source, dest, TERNARY, false);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the `while` loop `next`, which the tree marks as a `for`
+    /// loop (`Tree::for_loops`), prints as one with `init` before it: both
+    /// statements print a line of their own, no call waits to be printed
+    /// in a variable's place, and the variable holds no lanes.
+    fn prints_for(&self, init: &Stmt, next: Option<&Node>) -> bool {
+        let Some(Node::While { header, body, .. }) = next else {
+            return false;
+        };
+        let Some(Node::Stmt(step)) = body.last() else {
+            return false;
+        };
+        let (Stmt::Assign { var, .. } | Stmt::Copy { var, .. }) = *init else {
+            return false;
+        };
+        self.tree.for_loops.binary_search(header).is_ok()
+            && !self.silent(init)
+            && !self.silent(step)
+            && self.folded.is_empty()
+            && self.substitute.is_none()
+            && self
+                .float_vars
+                .get(var as usize)
+                .copied()
+                .flatten()
+                .is_none()
+    }
+
+    /// `for (init; cond; step) {`, the body without its last statement,
+    /// and `}`. The loop's own variables are declared outside it.
+    fn for_(&mut self, indent: usize, init: &Stmt, next: &Node) {
+        let Node::While {
+            header,
+            prelude,
+            cond,
+            body,
+        } = next
+        else {
+            return;
+        };
+        let Some((Node::Stmt(step), body)) = body.split_last() else {
+            return;
+        };
+        let (waiting, mark) = (self.hidden.len(), self.lines.len());
+        self.nodes(prelude, indent);
+        if self.record {
+            let start = if self.lines.len() > mark { 0 } else { waiting };
+            for piece in &mut self.hidden[start.min(waiting)..] {
+                if let Piece::Stmt { stmt, .. } = piece {
+                    *piece = Piece::Head { stmt: stmt.clone() };
+                }
+            }
+        }
+        // A block of its own: what the line writes is declared outside.
+        let number = self.block_open.len() as u32;
+        self.block_open.push(true);
+        self.open_blocks.push(number);
+        let origin = self.end_origin(*header);
+        let mut line = Line::new(indent);
+        self.token(&mut line, "for", TokenKind::Keyword, origin, Basis::Derived);
+        line.text.push_str(" (");
+        self.assignment(&mut line, init);
+        if self.record {
+            let end = line.text.len() as u32;
+            line.pieces.push(Piece::ForInit {
+                stmt: init.clone(),
+                end,
+            });
+        }
+        line.text.push_str("; ");
+        self.condition(&mut line, *cond);
+        line.text.push_str("; ");
+        self.assignment(&mut line, step);
+        if self.record {
+            line.pieces.push(Piece::ForStep { stmt: step.clone() });
+        }
+        line.text.push_str(") {");
+        self.push(line);
+        self.block(body, indent + 1);
+        self.plain(indent, "}");
+        self.open_blocks.pop();
+        self.block_open[number as usize] = false;
     }
 
     /// Whether a statement prints nothing.
@@ -4565,7 +4659,12 @@ impl Printer<'_> {
                     }
                 }
                 Node::Stmt(statement) => {
-                    if let Some(end) = self.store_chain(nodes, index - 1) {
+                    if self.prints_for(statement, nodes.get(index)) {
+                        // `v = 0; while (c) { ...; v = v + 1; }` is
+                        // `for (v = 0; c; v = v + 1) { ... }`.
+                        self.for_(indent, statement, &nodes[index]);
+                        index += 1;
+                    } else if let Some(end) = self.store_chain(nodes, index - 1) {
                         // `*a = 0; *b = 0;` is `*a = *b = 0;`.
                         self.chained_stores(indent, &nodes[index - 1..end]);
                         index = end;

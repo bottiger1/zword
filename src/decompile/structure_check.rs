@@ -251,6 +251,11 @@ impl Parser<'_> {
     /// The condition that starts at byte `start` of line `line`, after the
     /// opening bracket, up to its closing bracket.
     fn condition(&self, line: usize, start: usize) -> Result<Condition, String> {
+        self.condition_to(line, start, ')')
+    }
+
+    /// As `condition`, up to `close` (`)`, or `;` in a `for` line).
+    fn condition_to(&self, line: usize, start: usize, close: char) -> Result<Condition, String> {
         let text = self.lines[line];
         // Each condition, and the statements that print nothing recorded
         // just before it: they run when the test reaches it.
@@ -299,8 +304,11 @@ impl Parser<'_> {
         let mut position = start;
         let formula = self.or(line, &atoms, &mut used, &mut position, 0)?;
         skip_spaces(text, &mut position);
-        if !text[position..].starts_with(')') {
-            return err(line, format!("a condition does not end at `)`: {text}"));
+        if !text[position..].starts_with(close) {
+            return err(
+                line,
+                format!("a condition does not end at `{close}`: {text}"),
+            );
         }
         if used.contains(&false) {
             return err(
@@ -489,6 +497,75 @@ impl Parser<'_> {
             self.close();
             return Ok(());
         }
+        if text.starts_with("for (") {
+            // `for (init; cond; step) {`: the first statement runs once,
+            // the loop's head and the test before each pass, the step after
+            // each, where `continue` goes too.
+            self.pieces(prefix);
+            let mut init = Vec::new();
+            let mut step = Vec::new();
+            let mut init_end = None;
+            for piece in &rest {
+                match piece {
+                    Piece::ForInit { stmt, end } => {
+                        init.push(Piece::Stmt {
+                            stmt: stmt.clone(),
+                            prefix: false,
+                        });
+                        init_end = Some(*end as usize);
+                    }
+                    Piece::ForStep { stmt } => step.push(Piece::Stmt {
+                        stmt: stmt.clone(),
+                        prefix: false,
+                    }),
+                    _ => {}
+                }
+            }
+            let (Some(init_end), [_], [_]) = (init_end, &init[..], &step[..]) else {
+                return err(line, "a `for` without one first statement and one step");
+            };
+            if self.lines[line].get(init_end..init_end + 2) != Some("; ") {
+                return err(line, "a `for` whose first statement does not end at `;`");
+            }
+            self.pieces(init);
+            let top = self.steps.len();
+            let head: Vec<Piece> = rest
+                .iter()
+                .filter(|piece| matches!(piece, Piece::Head { .. }))
+                .cloned()
+                .collect();
+            self.pieces(head);
+            let condition = self.condition_to(line, init_end + 2, ';')?;
+            if !self.lines[line][condition.end..]
+                .trim_end()
+                .ends_with(") {")
+            {
+                return err(line, "a `for` without a block");
+            }
+            let test = self.push(Step::Test {
+                formula: condition.formula,
+                atoms: condition.atoms,
+                when: false,
+                target: PATCH,
+            });
+            self.at += 1;
+            self.open(Some(ContinueAt::Pending));
+            self.block()?;
+            self.expect_close("}")?;
+            let continues = self
+                .open
+                .last_mut()
+                .map(|open| std::mem::take(&mut open.continues))
+                .unwrap_or_default();
+            for at in continues {
+                self.patch(at);
+            }
+            self.pieces(step);
+            self.push(Step::Jump(top));
+            self.patch(test);
+            self.close();
+            return Ok(());
+        }
         if text == "do {" {
             self.pieces(prefix);
             self.at += 1;
@@ -605,6 +682,7 @@ impl Parser<'_> {
             return Ok(());
         }
         if text.starts_with("if ")
+            || text.starts_with("for ")
             || text.starts_with("while ")
             || text.starts_with("switch ")
             || text.starts_with("do ")

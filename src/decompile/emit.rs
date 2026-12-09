@@ -292,6 +292,10 @@ pub struct Tree {
     /// printed, and the loads of those slots, printed as the parameter.
     pub homes: super::home_space::Homes,
     pub stats: TreeStats,
+    /// Headers of the `while` loops that print as `for` loops with the
+    /// statement before them and the last statement of their body
+    /// (`loop_forms::counted`), which runs the same statements either way.
+    pub for_loops: Vec<BlockId>,
     /// Jump table bytes the switches of the tree take as the image's
     /// read-only memory, by address.
     pub image: Vec<(u64, u8)>,
@@ -4922,6 +4926,7 @@ fn build_inner(
         stats.merged_tails += merged;
     }
     super::condense_layout::guard_clauses(function, &mut nodes, &label_used);
+    let mut for_loops = Vec::new();
     if readable && declared {
         let mut block_of = vec![NONE; function.values.len()];
         for (index, block) in function.blocks.iter().enumerate() {
@@ -4957,6 +4962,8 @@ fn build_inner(
             budget: LOOP_FORM_STEPS,
         };
         super::loop_forms::rotated(&mut facts, &mut nodes, 0);
+        super::loop_forms::counted(&mut facts, &mut nodes, &mut for_loops, 0);
+        for_loops.sort_unstable();
     }
     stats.variables = builder.plan.vars.len() as u32;
     stats.join_variables = builder.plan.vars.iter().filter(|var| var.web).count() as u32;
@@ -4975,6 +4982,7 @@ fn build_inner(
         vars: builder.plan.vars,
         label_used,
         hidden_saves: builder.plan.hidden_saves,
+        for_loops,
         homes: builder.plan.homes,
         stats,
     })

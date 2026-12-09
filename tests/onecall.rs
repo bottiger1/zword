@@ -1195,45 +1195,67 @@ fn rotated_loops_print_as_the_loops_they_compile_from() {
         (
             "loops-O2.so",
             vec![
-                // sum: `n > 0` proves `n != 0` at entry.
-                ("0x1450", "    while (rsi != v2) {"),
-                ("0x1450", "        v2 = v2 + 1;\n    }\n    return v1;"),
-                // count_old: the guard is the test on the start pointer.
-                ("0x1480", "    while (v1 != rsi) {"),
-                ("0x1480", "        v1 = v1 + 0x10;\n    }"),
-                ("0x14e0", "    while (rsi != v1) {"),
-                ("0x1510", "    while (v1 != 0) {"),
-                // nested: the inner loop has two exits and stays.
-                ("0x1530", "    while (v2 != rsi) {"),
-                ("0x1530", "            while (true) {"),
-                ("0x1600", "    while ((int64_t)v2 < (int64_t)rsi) {"),
+                // sum: `n > 0` proves `n != 0` at entry; the counter is
+                // stepped last on every pass.
+                ("0x1450", "    for (v2 = 0; rsi != v2; v2 = v2 + 1) {"),
+                // count_old: the guard is the test on the start pointer;
+                // the pointer's first value moves past the sum's.
+                (
+                    "0x1480",
+                    "    uint64_t v1 = 0;\n    for (v2 = rdi; v2 != rsi; v2 = v2 + 0x10) {",
+                ),
+                ("0x14e0", "    for (v1 = 0; rsi != v1; v1 = v1 + 1) {"),
+                ("0x1530", "    for (v4 = 0; v4 != rsi; v4 = v4 + 1) {"),
+                (
+                    "0x1600",
+                    "    for (v2 = 0; (int64_t)v2 < (int64_t)rsi; v2 = v2 + 2) {",
+                ),
             ],
-            // digits is a `do`/`while`: there is no guard.
-            vec![("0x15d0", "    do {")],
+            vec![
+                // find: two exits.
+                ("0x14b0", "    while (v1 != rsi) {"),
+                // list_sum: the step is a load.
+                ("0x1510", "    while (v1 != 0) {"),
+                // nested: the inner loop has two exits.
+                ("0x1530", "            while (true) {"),
+                // digits is a `do`/`while`: there is no guard.
+                ("0x15d0", "    do {"),
+            ],
         ),
         (
             "loops-O2.dll",
             vec![
-                ("0x180001000", "    while (rdx != v2) {"),
-                ("0x180001030", "    while (v2 != rdx) {"),
-                ("0x180001090", "    while (rdx != v1) {"),
-                ("0x1800010c0", "    while (v2 != 0) {"),
-                ("0x1800010e0", "    while (v3 != rdx) {"),
+                ("0x180001000", "    for (v2 = 0; rdx != v2; v2 = v2 + 1) {"),
+                (
+                    "0x180001030",
+                    "    for (v2 = rcx; v2 != rdx; v2 = v2 + 0x10) {",
+                ),
+                ("0x180001090", "    for (v1 = 0; rdx != v1; v1 = v1 + 1) {"),
+                ("0x1800010e0", "    for (v4 = 0; v4 != rdx; v4 = v4 + 1) {"),
+                // `n > 0` signed proves `0 < n` unsigned.
+                ("0x1800011b0", "    for (v2 = 0; v2 < rdx; v2 = v2 + 2) {"),
             ],
-            vec![("0x180001180", "    do {")],
+            vec![
+                ("0x1800010c0", "    while (v2 != 0) {"),
+                ("0x180001180", "    do {"),
+            ],
         ),
         (
             "loops-O0.so",
+            vec![],
+            // Counters in memory stay `while` loops.
             vec![(
                 "0x1430",
                 "    while ((int32_t)local_1c < (int32_t)local_14) {",
             )],
-            vec![],
         ),
         (
             "loops-O0.dll",
-            vec![("0x180001150", "    while (local_10 != 0) {")],
-            vec![("0x180001290", "    do {")],
+            vec![],
+            vec![
+                ("0x180001150", "    while (local_10 != 0) {"),
+                ("0x180001290", "    do {"),
+            ],
         ),
     ] {
         let bytes = fs::read(

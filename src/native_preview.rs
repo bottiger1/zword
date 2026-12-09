@@ -958,7 +958,7 @@ fn control_sites(
         };
         let text = line.text.get(token.start as usize..end);
         let control_token = if !is_condition {
-            token.kind == TokenKind::Keyword && matches!(text, Some("if" | "while"))
+            token.kind == TokenKind::Keyword && matches!(text, Some("if" | "while" | "for"))
         } else {
             token.kind == TokenKind::Operator && matches!(text, Some("&&" | "||"))
         };
@@ -996,7 +996,8 @@ fn control_sites(
     }
     if !is_condition
         && (line.text.trim_start().starts_with("if (")
-            || line.text.trim_start().starts_with("while ("))
+            || line.text.trim_start().starts_with("while (")
+            || line.text.trim_start().starts_with("for ("))
     {
         is_condition = true;
         partial = true;

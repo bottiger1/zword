@@ -30,6 +30,7 @@ use std::collections::HashMap;
 use super::dom::NONE;
 use super::emit::{Cond, Kind, Node, Stmt};
 use super::hir::{BlockId, Function, Op, Pred, ValueId};
+use crate::ir::BinaryOp;
 
 /// Values compared per condition at most.
 const MAX_COMPARED: usize = 64;
@@ -113,8 +114,10 @@ impl Facts<'_> {
         if self.var(test.value).is_some() {
             return false;
         }
-        let (Some((p, a, b)), Some((q, c, d))) = (self.comparison(guard), self.comparison(test))
-        else {
+        let (Some((p, a, b)), Some((q, c, d))) = (
+            self.comparison(guard, None),
+            self.comparison(test, Some(&entry)),
+        ) else {
             return false;
         };
         for (q, c, d) in [(q, c, d), (swapped(q), d, c)] {
@@ -139,11 +142,34 @@ impl Facts<'_> {
 
     /// An integer comparison with the condition's negation taken into its
     /// relation.
-    fn comparison(&self, cond: Cond) -> Option<(Pred, ValueId, ValueId)> {
+    /// `entry`, for the loop's test, gives what the header's variables
+    /// hold where the loop starts.
+    fn comparison(
+        &self,
+        cond: Cond,
+        entry: Option<&HashMap<u32, Option<ValueId>>>,
+    ) -> Option<(Pred, ValueId, ValueId)> {
         let Op::Cmp { pred, a, b } = self.function.value(cond.value).op else {
             return None;
         };
-        Some((if cond.negate { inverse(pred) } else { pred }, a, b))
+        let pred = if cond.negate { inverse(pred) } else { pred };
+        // `0 < x` and `x > 0` unsigned are `x != 0`.
+        let zero = |id: ValueId| {
+            let id = match (self.var(id), entry) {
+                (None, _) => id,
+                (Some(var), Some(entry)) => match entry.get(&var) {
+                    Some(Some(input)) => *input,
+                    _ => return false,
+                },
+                (Some(_), None) => return false,
+            };
+            matches!(self.function.value(id).op, Op::Const(c) if c.get() == 0)
+        };
+        Some(match pred {
+            Pred::Ult if zero(a) => (Pred::Ne, a, b),
+            Pred::Ugt if zero(b) => (Pred::Ne, a, b),
+            _ => (pred, a, b),
+        })
     }
 
     /// Whether the test's operands `c`, `d` are the guard's `a`, `b`
@@ -570,4 +596,186 @@ fn swapped(pred: Pred) -> Pred {
         Pred::Sgt => Pred::Slt,
         Pred::Sge => Pred::Sle,
     }
+}
+
+/// The variable a `for` loop's step writes: `v = v + c` or `v = v - c` of
+/// the variable itself and a constant.
+pub(super) fn step_var(facts: &Facts<'_>, statement: &Stmt) -> Option<u32> {
+    let (var, value) = match *statement {
+        Stmt::Assign { var, value } => (var, value),
+        Stmt::Copy { var, source } if facts.var(source).is_none() => (var, source),
+        _ => return None,
+    };
+    let Op::Bin(BinaryOp::Add | BinaryOp::Subtract, read, constant) =
+        facts.function.value(value).op
+    else {
+        return None;
+    };
+    (facts.var(read) == Some(var)
+        && matches!(facts.function.value(constant).op, Op::Const(_))
+        && facts.var(constant).is_none())
+    .then_some(var)
+}
+
+/// Whether the condition, printed in place, reads `var`.
+fn reads_var(facts: &Facts<'_>, id: ValueId, var: u32, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    if let Some(read) = facts.var(id) {
+        return read == var;
+    }
+    let value = facts.function.value(id);
+    if value.op.is_leaf() {
+        return false;
+    }
+    let mut found = false;
+    value.op.for_each_operand(|operand| {
+        found = found || reads_var(facts, operand, var, depth + 1);
+    });
+    found
+}
+
+/// Whether `nodes` hold a `continue` of the loop they are the body of.
+fn continues(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| match node {
+        Node::Continue { .. } => true,
+        Node::If { then_, else_, .. } => continues(then_) || continues(else_),
+        Node::Switch { cases, default, .. } => {
+            cases.iter().any(|case| continues(&case.body))
+                || default.as_deref().is_some_and(continues)
+        }
+        _ => false,
+    })
+}
+
+/// The variable a statement writes and whether what it computes reads
+/// `var`: an assignment prints its operation, a copy its source.
+fn assigns(facts: &Facts<'_>, statement: &Stmt, var: u32) -> Option<(u32, bool)> {
+    match *statement {
+        Stmt::Assign {
+            var: written,
+            value,
+        } => {
+            let mut read = false;
+            facts.function.value(value).op.for_each_operand(|operand| {
+                read = read || reads_var(facts, operand, var, 1);
+            });
+            Some((written, read))
+        }
+        Stmt::Copy {
+            var: written,
+            source,
+        } => Some((written, reads_var(facts, source, var, 0))),
+        _ => None,
+    }
+}
+
+/// Mark the `while` loops of `nodes` that print as `for` loops: a
+/// statement before the loop writes a variable the condition reads, and
+/// the body ends with a step of that variable by a constant that every
+/// pass through the body reaches (the body has no `continue` of its own).
+/// When other assignments stand between that statement and the loop, it
+/// moves past them if none reads the variable and it reads none of theirs.
+/// The text regroups those statements; what runs is unchanged.
+pub(super) fn counted(
+    facts: &mut Facts<'_>,
+    nodes: &mut Vec<Node>,
+    out: &mut Vec<BlockId>,
+    depth: usize,
+) {
+    if depth > super::emit::MAX_NESTING {
+        return;
+    }
+    let mut index = 0;
+    while index < nodes.len() {
+        if !facts.spend(1) {
+            return;
+        }
+        let mut candidate = None;
+        match &mut nodes[index] {
+            Node::If { then_, else_, .. } => {
+                counted(facts, then_, out, depth + 1);
+                counted(facts, else_, out, depth + 1);
+            }
+            Node::DoWhile { body, .. } | Node::Loop { body, .. } => {
+                counted(facts, body, out, depth + 1)
+            }
+            Node::Switch { cases, default, .. } => {
+                for case in cases {
+                    counted(facts, &mut case.body, out, depth + 1);
+                }
+                if let Some(default) = default {
+                    counted(facts, default, out, depth + 1);
+                }
+            }
+            Node::While {
+                header,
+                prelude,
+                cond,
+                body,
+            } => {
+                counted(facts, prelude, out, depth + 1);
+                counted(facts, body, out, depth + 1);
+                if let Some(Node::Stmt(step)) = body.last()
+                    && let Some(var) = step_var(facts, step)
+                    && prelude.iter().all(|node| match node {
+                        Node::Stmt(Stmt::MemJoin { .. }) => true,
+                        Node::Label(block) => !facts.label_used[*block as usize],
+                        _ => false,
+                    })
+                    && reads_var(facts, cond.value, var, 0)
+                    && !continues(body)
+                {
+                    candidate = Some((*header, var));
+                }
+            }
+            _ => {}
+        }
+        if let Some((header, var)) = candidate
+            && let Some(init) = initialiser(facts, nodes, index, var)
+        {
+            if init + 1 < index {
+                let moved = nodes.remove(init);
+                nodes.insert(index - 1, moved);
+            }
+            out.push(header);
+        }
+        index += 1;
+    }
+}
+
+/// Where the statement that gives `var` its first value before the loop
+/// at `index` stands, among the assignments just before the loop, if it
+/// may run last of them.
+fn initialiser(facts: &Facts<'_>, nodes: &[Node], index: usize, var: u32) -> Option<usize> {
+    let mut at = index;
+    let mut found = None;
+    while at > 0 {
+        let Node::Stmt(statement) = &nodes[at - 1] else {
+            break;
+        };
+        let Some((written, _)) = assigns(facts, statement, var) else {
+            break;
+        };
+        if written == var {
+            found = Some(at - 1);
+            break;
+        }
+        at -= 1;
+    }
+    let found = found?;
+    let Node::Stmt(init) = &nodes[found] else {
+        return None;
+    };
+    for node in &nodes[found + 1..index] {
+        let Node::Stmt(statement) = node else {
+            return None;
+        };
+        let (written, reads) = assigns(facts, statement, var)?;
+        if reads || assigns(facts, init, written)?.1 {
+            return None;
+        }
+    }
+    Some(found)
 }

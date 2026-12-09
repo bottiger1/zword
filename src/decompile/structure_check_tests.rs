@@ -442,3 +442,55 @@ fn case_lines_list_their_values() {
     assert_eq!(case_values("case 5 ... 3:"), None);
     assert_eq!(case_values("case x:"), None);
 }
+
+/// The loops of `tests/fixtures/loops`, which print as `for`, `while` and
+/// `do`/`while` loops: the tree and the printed text of every function run
+/// as the IR does.
+#[test]
+fn the_text_of_built_loops_runs_as_their_ir_does() {
+    use crate::analysis::{Limits, analyze_function};
+    use crate::decompile::pipeline::{self, Context};
+    use crate::discovery::{DiscoveryLimits, discover};
+    use crate::image::Image;
+
+    let limits = Limits {
+        max_instructions: 8192,
+        max_blocks: 2048,
+    };
+    let context = Context::current();
+    let (mut fors, mut compared) = (0, 0);
+    for file in ["loops-O2.so", "loops-O0.so", "loops-O2.dll", "loops-O0.dll"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/loops")
+            .join(file);
+        let image = Image::open(&path).expect("open image");
+        let discovery = discover(&image, DiscoveryLimits::default());
+        for candidate in &discovery.candidates {
+            let graph = analyze_function(&image, candidate.address, limits).expect("analysis");
+            let output = pipeline::run(&graph, &context);
+            let name = format!("{file} 0x{:x}", candidate.address);
+            fors += text(&output).matches("for (").count();
+            let emitted = output.emitted.as_ref().expect("emitted");
+            let function = output.ssa.hir().expect("native HIR");
+            for seed in 1..4 {
+                let Ok(expected) =
+                    eval::run_ir_with_image(&output.ir, seed, 16, &emitted.tree.image)
+                else {
+                    continue;
+                };
+                match eval::run_tree(function, &emitted.tree, &emitted.calls, seed, 100_000) {
+                    Ok(actual) => eval::check_refines_tree(&expected, &actual)
+                        .unwrap_or_else(|error| panic!("{name}: {error}\n{}", text(&output))),
+                    Err(eval::HirError::Unmodeled(_)) => {}
+                    Err(error) => panic!("{name}: {error:?}\n{}", text(&output)),
+                }
+            }
+            compared += passed(&name, &output.ir, &output);
+        }
+    }
+    assert!(fors >= 8, "{fors} `for` loops");
+    assert!(
+        compared >= 100,
+        "only {compared} runs of the text were compared"
+    );
+}

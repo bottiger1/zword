@@ -30,6 +30,67 @@ use crate::ir::BinaryOp;
 /// Steps moved per function at most.
 const MAX_STEPS: usize = 256;
 
+/// Where a value is read: by a value of a block's body (block, position),
+/// by a block's terminator, or by a join as its input from a block.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reader {
+    Body(u32, usize),
+    Term(u32),
+    Phi(ValueId, u32),
+}
+
+/// Values followed from a join through the values computed from it.
+const MAX_FOLLOWED: usize = 64;
+
+/// Whether `phi`, or a value computed from it (through at most
+/// [`MAX_FOLLOWED`] values, any not followed counting as read late), is
+/// read at or after position `target` of `latch` or by its terminator.
+fn read_late(
+    function: &Function,
+    readers: &HashMap<ValueId, Vec<Reader>>,
+    phi: ValueId,
+    latch: u32,
+    target: usize,
+) -> bool {
+    let mut work = vec![phi];
+    let mut seen = HashSet::new();
+    while let Some(id) = work.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if seen.len() > MAX_FOLLOWED {
+            return true;
+        }
+        for reader in readers.get(&id).map(Vec::as_slice).unwrap_or(&[]) {
+            match *reader {
+                Reader::Term(at) if at == latch => return true,
+                Reader::Body(at, index) if at == latch && index >= target => return true,
+                Reader::Body(at, index) => {
+                    let user = function.blocks[at as usize].body[index];
+                    // The step itself reads the join.
+                    if !user_is_step(function, user, phi) {
+                        work.push(user);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Whether `user` is a step `phi + c` or `phi - c` that flows into `phi`.
+fn user_is_step(function: &Function, user: ValueId, phi: ValueId) -> bool {
+    let Op::Phi { inputs, .. } = &function.value(phi).op else {
+        return false;
+    };
+    inputs.iter().any(|&(_, input)| input == user)
+        && matches!(
+            function.value(user).op,
+            Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, _) if a == phi
+        )
+}
+
 /// Move each loop step whose only readers are the loop's join and values
 /// of its latch to the latch, just before its first reader there.
 pub(crate) fn sink_steps(function: &mut Function) {
@@ -39,14 +100,6 @@ pub(crate) fn sink_steps(function: &mut Function) {
         for (position, &id) in block.body.iter().enumerate() {
             defined.insert(id, (index as u32, position));
         }
-    }
-    // Readers: (block, position in body or usize::MAX for the terminator,
-    // or a phi input as None).
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Reader {
-        Body(u32, usize),
-        Term(u32),
-        Phi(ValueId, u32),
     }
     let mut readers: HashMap<ValueId, Vec<Reader>> = HashMap::new();
     for (index, block) in function.blocks.iter().enumerate() {
@@ -130,6 +183,13 @@ pub(crate) fn sink_steps(function: &mut Function) {
                     continue;
                 }
                 if home == latch && position > target {
+                    continue;
+                }
+                // The join must not be needed where the step would go: no
+                // reader of it, or of a value computed from it, at or after
+                // that place or in the latch's test, where a value read
+                // in place would be printed after the step.
+                if read_late(function, &readers, phi, latch, target) {
                     continue;
                 }
                 moves.push((next, latch, target));
