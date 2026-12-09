@@ -237,3 +237,135 @@ fn a_pdb_is_matched_by_guid_and_age() {
     let text = main["pseudocode"].as_str().unwrap();
     assert!(text.contains("g_root.callback = "), "{text}");
 }
+
+/// `tests/fixtures/type_flow` (see its README): a type applied to one
+/// function's parameter is carried to the variables that hold the same
+/// value in its callers, to the result of a function a caller keeps in
+/// one, to the parameter every caller passes it in, and to a member loaded
+/// through it; removing the type removes all of it.
+#[test]
+fn applied_types_travel_to_other_functions() {
+    let struct_dog = "struct Dog { int legs; int age; struct Dog *next; long weight; };";
+    for (file, feed, functions, shown, register) in [
+        (
+            "../type_flow/dogs.so",
+            "0x15e0",
+            ["0x1610", "0x1600", "0x14d0", "0x1570", "0x15b0", "0x1520"],
+            [
+                ("0x1610", "        v1->legs = 4;"),
+                ("0x1610", "        v1->age = rdi;"),
+                ("0x15e0", "    if (v1 != 0) v1->legs = 3;"),
+                ("0x1600", "    rdi->age = rdi->age + rsi;"),
+                ("0x14d0", "            v2->age = v2->age + 1;"),
+                ("0x1570", "    return v1->legs;"),
+            ],
+            "rdi",
+        ),
+        (
+            "../type_flow/dogs.dll",
+            "0x180001150",
+            [
+                "0x180001180",
+                "0x180001170",
+                "0x180001050",
+                "0x1800010e0",
+                "0x180001120",
+                "0x1800010a0",
+            ],
+            [
+                ("0x180001180", "        v1->legs = 4;"),
+                ("0x180001180", "        v1->age = rcx;"),
+                ("0x180001150", "    if (v1 != 0) v1->legs = 3;"),
+                ("0x180001170", "    rcx->age = rcx->age + rdx;"),
+                ("0x180001050", "        v2->age = v2->age + 1;"),
+                ("0x1800010e0", "    return v1->legs;"),
+            ],
+            "rcx",
+        ),
+    ] {
+        let scratch = fixtures::Scratch::new("types-flow");
+        let store = scratch.0.join("store");
+        let path = fixture(file, &scratch.0.join("in"));
+        let path = path.to_str().unwrap();
+        // Every function is decompiled once, so the store holds the text
+        // of each caller.
+        let first = run(&store, &["decompile", path, feed]);
+        let id = first["binary_id"].as_str().unwrap().to_owned();
+        let plain: Vec<String> = functions
+            .iter()
+            .map(|address| {
+                run(&store, &["decompile", &id, address])["pseudocode"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        let defined = run(&store, &["types-define", &id, "--c", struct_dog]);
+        assert_eq!(defined["status"], "applied", "{defined}");
+        let applied = run(
+            &store,
+            &[
+                "types-apply",
+                &id,
+                "--address",
+                feed,
+                "--signature",
+                "void feed(struct Dog *d)",
+            ],
+        );
+        assert_eq!(applied["status"], "applied", "{applied}");
+        for (address, line) in shown {
+            let answer = run(&store, &["decompile", &id, address]);
+            let text = answer["pseudocode"].as_str().unwrap();
+            assert!(
+                text.lines().any(|shown| shown == line),
+                "{file} {address}: {text}"
+            );
+            let propagated = &answer["types"]["propagated"];
+            assert!(propagated["count"].as_u64().unwrap() >= 1, "{answer}");
+            assert!(
+                propagated["variables"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row["source"] == "propagated" && row["type"] == "struct Dog *"),
+                "{answer}"
+            );
+        }
+        // The parameter every caller passes: the chain names the stated
+        // parameter first.
+        let pet = run(&store, &["decompile", &id, functions[1]]);
+        let row = &pet["types"]["propagated"]["variables"][0];
+        assert_eq!(row["variable"], register, "{pet}");
+        assert!(
+            row["chain"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("parameter 1 of"),
+            "{pet}"
+        );
+        // A loaded member passed on is not a variable: nothing travels.
+        let walk = run(&store, &["decompile", &id, functions[4]]);
+        assert!(walk["types"].get("propagated").is_none(), "{walk}");
+        // Without types, and after the signature is removed, the stored text.
+        let untyped = run(&store, &["decompile", &id, functions[0], "--no-types"]);
+        assert_eq!(untyped["pseudocode"].as_str().unwrap(), plain[0]);
+        let removed = run(
+            &store,
+            &[
+                "types-remove",
+                &id,
+                "--kind",
+                "signature",
+                "--address",
+                feed,
+            ],
+        );
+        assert_eq!(removed["status"], "applied", "{removed}");
+        for (address, text) in functions.iter().zip(&plain) {
+            let again = run(&store, &["decompile", &id, address]);
+            assert_eq!(again["pseudocode"].as_str().unwrap(), text, "{address}");
+            assert!(again["types"].get("propagated").is_none(), "{again}");
+        }
+    }
+}

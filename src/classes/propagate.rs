@@ -111,7 +111,7 @@ fn answers() -> &'static Mutex<HashMap<AnswerKey, Option<ParamClass>>> {
 }
 
 /// The image's caller index, built once per binary and process.
-fn caller_index(session: &Session<'_>) -> Option<Arc<CallerIndex>> {
+pub(crate) fn caller_index(session: &Session<'_>) -> Option<Arc<CallerIndex>> {
     type Built = Vec<(String, Option<Arc<CallerIndex>>)>;
     static BUILT: OnceLock<Mutex<Built>> = OnceLock::new();
     let built = BUILT.get_or_init(Default::default);

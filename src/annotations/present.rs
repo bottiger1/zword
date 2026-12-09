@@ -885,6 +885,14 @@ fn rewrite_decompilation(
         None if offset == 0 && returned >= line_count => lines,
         None => &[],
     };
+    // Other functions' texts and callers, when the answer has a session.
+    let stored = (typed && !function.is_empty())
+        .then(|| {
+            let pointer_bytes = crate::types::store::config_of(set)
+                .map_or(8, |(abi, _)| u64::from(abi.pointer_size));
+            session.and_then(|session| crate::types::flow::Stored::new(session, pointer_bytes))
+        })
+        .flatten();
     let applied = if typed {
         crate::types::present::apply(
             set,
@@ -894,7 +902,9 @@ fn rewrite_decompilation(
             lines,
             &definitions,
             function,
-            None,
+            stored
+                .as_ref()
+                .map(|stored| stored as &dyn crate::types::flow::World),
         )
     } else {
         None

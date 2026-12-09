@@ -1487,6 +1487,11 @@ fn latest_sweep_pins(session: &Session<'_>) -> Option<Arc<Pins>> {
 /// `entry`, when the store has one: the sweep's during an export, else
 /// the newest finished sweep's, else the store's current one.
 fn stored_lines(session: &Session<'_>, entry: u64) -> Option<Vec<SourceLine>> {
+    stored_text(session, entry).map(|(_, lines)| lines)
+}
+
+/// [`stored_lines`] with the decompilation artifact they are read from.
+pub(crate) fn stored_text(session: &Session<'_>, entry: u64) -> Option<(String, Vec<SourceLine>)> {
     let registered = pins()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -1507,7 +1512,7 @@ fn stored_lines(session: &Session<'_>, entry: u64) -> Option<Vec<SourceLine>> {
         false,
     )
     .ok()?;
-    Some(lines)
+    Some((artifact, lines))
 }
 
 /// Whether the definition shown before a method holds every field of its

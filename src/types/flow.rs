@@ -1224,6 +1224,69 @@ impl Facts for Function<'_, '_> {
     }
 }
 
+/// The image and the store of a session, for [`Propagator`]: functions'
+/// current texts, and their callers when the image enters them only
+/// through direct calls and jumps.
+pub(crate) struct Stored<'s> {
+    session: &'s crate::onecall::Session<'s>,
+    index: Arc<crate::function_index::FunctionIndex>,
+    callers: Option<Arc<crate::decompile::return_uses::CallerIndex>>,
+    pointer_bytes: u64,
+}
+
+impl<'s> Stored<'s> {
+    pub(crate) fn new(
+        session: &'s crate::onecall::Session<'s>,
+        pointer_bytes: u64,
+    ) -> Option<Self> {
+        let index = session.stored_function_index().ok()??;
+        Some(Stored {
+            session,
+            index,
+            callers: crate::classes::propagate::caller_index(session),
+            pointer_bytes,
+        })
+    }
+}
+
+impl World for Stored<'_> {
+    fn text(&self, entry: u64) -> Option<Text> {
+        let (artifact, lines) = fields::stored_text(self.session, entry)?;
+        if lines.len() > MAX_LINES {
+            return None;
+        }
+        Some(Text {
+            artifact,
+            body: Arc::new(Body::read(&lines, entry, self.pointer_bytes)),
+        })
+    }
+
+    fn callers(&self, entry: u64) -> Option<Vec<(u64, u64)>> {
+        use crate::function_index::Containing;
+        let callers = self.callers.as_ref()?;
+        if callers.may_be_taken(entry) {
+            return None;
+        }
+        let (calls, jumps) = callers.sites_of(entry, MAX_CALLERS)?;
+        let holder = |site: u64| match self.index.containing(site) {
+            Containing::Inside(holder) => Some(holder.address),
+            _ => None,
+        };
+        let mut out = Vec::new();
+        for site in calls {
+            out.push((site, holder(site)?));
+        }
+        for site in jumps {
+            let caller = holder(site)?;
+            // A jump to the entry from the function's own body is a loop.
+            if caller != entry {
+                out.push((site, caller));
+            }
+        }
+        Some(out)
+    }
+}
+
 #[cfg(test)]
 #[path = "flow_tests.rs"]
 pub(crate) mod tests;
