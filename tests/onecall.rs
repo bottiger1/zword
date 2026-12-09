@@ -1161,6 +1161,31 @@ fn system_v_calls_list_floating_point_arguments_after_integer_ones() {
     assert!(!text("0x14d0").contains(note));
 }
 
+/// A floating-point argument loaded from read-only data prints as its
+/// value with its address, as a lane read does (`tests/fixtures/float_calls`,
+/// PE: the ELF build keeps its constants below the lowest address taken
+/// for one).
+#[test]
+fn read_only_float_arguments_print_as_literals() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_calls/calls.dll"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-float-literal-arguments", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    let text = |address: &str| complete_row(&rows, "calls.dll", address);
+    for (address, line) in [
+        ("0x1800010f0", "/*double*/ 0.25 /* 0x180002010 */)"),
+        (
+            "0x180001130",
+            "sub_180001110(rcx, /*double*/ 3.0 /* 0x180002018 */)",
+        ),
+    ] {
+        let found = text(address);
+        assert!(found.contains(line), "{address}: {found}");
+    }
+}
+
 /// `tests/fixtures/float_idioms` (see its README): packed conversions of
 /// a scalar, sign masks and constants from read-only data, equality
 /// compares in an image without parity tests, and a truncated conversion

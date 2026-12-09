@@ -1027,12 +1027,50 @@ impl Printer<'_> {
             self.operand(line, v, min);
             return;
         }
+        // A lane loaded from read-only data: its value, with its address,
+        // as where a lane is read (`lane_operand`).
+        if self.floats
+            && lane != FloatLane::Register
+            && self.tree.var(id).is_none()
+            && let Some(load) = self.read_only_lane(id, lane.bits())
+            && let Some(constant) = self.function.read_only.get(&load).copied()
+            && let Some(text) = float::exact_float_literal(constant, lane.bits())
+            && let Op::Load { addr, .. } = self.function.value(load).op
+        {
+            if load != id {
+                self.cite(line, id);
+            }
+            self.cite(line, addr);
+            let value = self.function.value(load);
+            self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
+            if let Some(address) = self.constant(addr) {
+                line.text.push_str(&format!(" /* {address:#x} */"));
+            }
+            return;
+        }
         if lane != FloatLane::Register && self.bits(id) > lane.bits() {
             self.cast(line, id, &type_name(lane.bits()));
             self.operand(line, id, UNARY);
         } else {
             self.operand(line, id, min);
         }
+    }
+
+    /// The load of `bits` a floating-point value is: `id` itself, or the
+    /// load an unsigned extension of `id` widens (a scalar load clears the
+    /// register's other bits).
+    fn read_only_lane(&self, id: ValueId, bits: u16) -> Option<ValueId> {
+        let load = match self.function.value(id).op {
+            Op::Load { .. } => id,
+            Op::Ext { signed: false, v }
+                if self.tree.var(v).is_none()
+                    && matches!(self.function.value(v).op, Op::Load { .. }) =>
+            {
+                v
+            }
+            _ => return None,
+        };
+        (self.bits(load) == bits).then_some(load)
     }
 
     fn cast(&mut self, line: &mut Line, id: ValueId, name: &str) {
