@@ -116,6 +116,25 @@ pub enum ProtoSource {
     /// types its body gives its parameters and its result (the
     /// callee-types layer, [`BodySignature`]). Inferred.
     CalleeBody,
+    /// The database's declaration of the name a library signature gives a
+    /// start whose code equals that library function's (`crate::libsig`).
+    /// Inferred from the code.
+    SignatureMatch,
+}
+
+impl ProtoSource {
+    /// The name answers give the source.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ProtoSource::BuiltInTable => "built_in_table",
+            ProtoSource::Symbol => "symbol",
+            ProtoSource::Imported => "imported",
+            ProtoSource::Declared => "declared",
+            ProtoSource::DebugInfo => "debug_info",
+            ProtoSource::CalleeBody => "callee_body",
+            ProtoSource::SignatureMatch => "signature_match",
+        }
+    }
 }
 
 /// A C type as the pass uses it.
@@ -610,6 +629,9 @@ pub struct VoidCallee {
     /// No prototype: the callee's own text is declared `void` (the
     /// callee-types layer, `ProtoSource::CalleeBody`).
     pub from_body: bool,
+    /// The declaration of the name a library signature gives the callee
+    /// (`ProtoSource::SignatureMatch`).
+    pub by_signature: bool,
 }
 
 /// What says that exits of a function leave no result (readable-declarations
@@ -1024,11 +1046,13 @@ impl<'a> Pass<'a> {
             if row.is_unprototyped() || call.args.len() > row.param_count() && !row.is_variadic() {
                 return None;
             }
-            return Some((
-                CallSig::Proto(row),
-                Mapping::ByIndex,
-                ProtoSource::BuiltInTable,
-            ));
+            let source = match callee {
+                Callee::Address(address) if self.signature_named(address) => {
+                    ProtoSource::SignatureMatch
+                }
+                _ => ProtoSource::BuiltInTable,
+            };
+            return Some((CallSig::Proto(row), Mapping::ByIndex, source));
         }
         if call.kind == calls::CalleeKind::Symbol
             && call.inferred.is_none()
@@ -1097,6 +1121,7 @@ impl<'a> Pass<'a> {
                 name: body.name.clone(),
                 by_symbol: false,
                 from_body: true,
+                by_signature: false,
             });
         };
         let (_, ret, _) = self.types(signature);
@@ -1110,6 +1135,7 @@ impl<'a> Pass<'a> {
             },
             by_symbol: source == ProtoSource::Symbol,
             from_body: false,
+            by_signature: source == ProtoSource::SignatureMatch,
         })
     }
 
@@ -1476,10 +1502,18 @@ impl<'a> Pass<'a> {
         })
     }
 
+    /// Whether a library signature names the start at `address`
+    /// (`callees::SIGNATURE_EVIDENCE`).
+    fn signature_named(&self, address: u64) -> bool {
+        self.callees
+            .name_evidence(address)
+            .is_some_and(|evidence| evidence.starts_with(super::callees::SIGNATURE_EVIDENCE))
+    }
+
     /// The function's own declaration, when the name source gives it one: a
-    /// PE export the prototype database declares (the same evidence that
-    /// types the calls to it). Its parameters type the entry values of
-    /// their registers.
+    /// PE export the prototype database declares, or the name a library
+    /// signature gives the function (the same evidence that types the calls
+    /// to it). Its parameters type the entry values of their registers.
     fn own_prototype(&self, row: u32, facts: &mut BTreeMap<ValueId, Vec<Fact>>) {
         let Some(row) = protos::by_row_id(protos::RowId(row)) else {
             return;
@@ -1496,7 +1530,12 @@ impl<'a> Pass<'a> {
                 )
             })
             .collect();
-        self.own_parameters(row.symbol(), params, ProtoSource::BuiltInTable, facts);
+        let source = if self.signature_named(self.function.entry) {
+            ProtoSource::SignatureMatch
+        } else {
+            ProtoSource::BuiltInTable
+        };
+        self.own_parameters(row.symbol(), params, source, facts);
     }
 
     /// The readable-declarations layer: the function's own declaration when
@@ -2934,14 +2973,7 @@ impl Rendered<'_> {
         let &group = self.narrow.get(&(var, bits))?;
         let group = &self.typing()?.groups[group];
         let fact = group.facts.first()?;
-        let source = match fact.source {
-            ProtoSource::BuiltInTable => "built_in_table",
-            ProtoSource::Symbol => "symbol",
-            ProtoSource::Imported => "imported",
-            ProtoSource::Declared => "declared",
-            ProtoSource::DebugInfo => "debug_info",
-            ProtoSource::CalleeBody => "callee_body",
-        };
+        let source = fact.source.as_str();
         let mut via: Vec<String> = group
             .facts
             .iter()
@@ -3120,14 +3152,7 @@ impl Rendered<'_> {
             basis: "inferred".to_owned(),
             ..LibraryTypes::default()
         };
-        let source_name = |source: ProtoSource| match source {
-            ProtoSource::BuiltInTable => "built_in_table",
-            ProtoSource::Symbol => "symbol",
-            ProtoSource::Imported => "imported",
-            ProtoSource::Declared => "declared",
-            ProtoSource::DebugInfo => "debug_info",
-            ProtoSource::CalleeBody => "callee_body",
-        };
+        let source_name = ProtoSource::as_str;
         let push = |list: &mut Vec<TypedName>,
                     total: &mut usize,
                     name: String,

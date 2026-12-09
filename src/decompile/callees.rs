@@ -112,6 +112,115 @@ pub fn source_digest() -> &'static str {
     })
 }
 
+/// Prefix of [`CalleeSource::name_evidence`] for a start a library
+/// signature names; the set's name follows.
+pub const SIGNATURE_EVIDENCE: &str = "library_signature:";
+
+/// The rows of a binary's applied library signatures that name call
+/// targets in decompiled output: shown matches (full-body matches that are
+/// unique among the sets' names or that the binary's references single
+/// out, not low confidence) of a start no table of the image names.
+fn feeding_rows(
+    applied: &crate::libsig::stored::Applied,
+) -> impl Iterator<Item = (u64, &str, &str)> {
+    applied.doc.matches.iter().filter_map(|row| {
+        let name = row.name.as_deref()?;
+        (row.shown
+            && row.status == "matched"
+            && row.confidence != "low"
+            && row.table_name.is_none()
+            && !name.is_empty())
+        .then_some((row.address, name, row.set.as_str()))
+    })
+}
+
+/// Digest of what a binary's applied library signatures give its
+/// decompiled output (the sets used, and each named start and its name),
+/// or `None` when they name nothing, so that a binary without applied
+/// signatures keeps its digests. The same applied rows give the same
+/// digest in any store.
+pub fn library_signature_digest(root: &Path, binary_id: &str) -> Option<String> {
+    let applied = crate::libsig::stored::load(root, binary_id)
+        .ok()
+        .flatten()?;
+    type Digests = Mutex<HashMap<(PathBuf, String, u64), Option<String>>>;
+    static DIGESTS: OnceLock<Digests> = OnceLock::new();
+    let key = (
+        root.to_path_buf(),
+        binary_id.to_ascii_lowercase(),
+        applied.revision(),
+    );
+    let digests = DIGESTS.get_or_init(Default::default);
+    if let Some(known) = digests
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+    {
+        return known.clone();
+    }
+    let mut rows: Vec<(u64, &str)> = feeding_rows(&applied)
+        .map(|(address, name, _)| (address, name))
+        .collect();
+    let digest = (!rows.is_empty()).then(|| {
+        rows.sort_unstable();
+        let mut sets: Vec<&str> = applied.doc.sets.iter().map(|set| set.id.as_str()).collect();
+        sets.sort_unstable();
+        sets.dedup();
+        let mut hasher = Sha256::new();
+        hasher.update(b"library-signatures/v1\0");
+        for set in sets {
+            hasher.update(set.as_bytes());
+            hasher.update([0]);
+        }
+        hasher.update([0]);
+        for (address, name) in rows {
+            hasher.update(address.to_le_bytes());
+            hasher.update(name.as_bytes());
+            hasher.update([0]);
+        }
+        format!("sha256:{:x}", hasher.finalize())
+    });
+    let mut digests = digests
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if digests.len() >= 64 {
+        digests.clear();
+    }
+    digests.insert(key, digest.clone());
+    digest
+}
+
+/// The callee-source digest of a native profile for one stored binary:
+/// [`source_digest_for_profile`], joined with the binary's
+/// [`library_signature_digest`] when its applied signatures name starts
+/// (they are names and prototypes of its call targets).
+pub fn source_digest_for_binary(
+    profile: super::profile::ProfileId,
+    root: &Path,
+    binary_id: &str,
+) -> std::borrow::Cow<'static, str> {
+    with_library_signatures(source_digest_for_profile(profile), root, binary_id)
+}
+
+/// `digest` (a callee-source digest) joined with the binary's
+/// [`library_signature_digest`], or `digest` itself when they name nothing.
+pub fn with_library_signatures<'a>(
+    digest: &'a str,
+    root: &Path,
+    binary_id: &str,
+) -> std::borrow::Cow<'a, str> {
+    match library_signature_digest(root, binary_id) {
+        None => std::borrow::Cow::Borrowed(digest),
+        Some(signatures) => {
+            let mut hasher = Sha256::new();
+            hasher.update(digest.as_bytes());
+            hasher.update(b"\0library-signatures/");
+            hasher.update(signatures.as_bytes());
+            std::borrow::Cow::Owned(format!("sha256:{:x}", hasher.finalize()))
+        }
+    }
+}
+
 fn arc_contract_source_digest() -> &'static str {
     static DIGEST: OnceLock<String> = OnceLock::new();
     DIGEST.get_or_init(|| {
@@ -363,6 +472,10 @@ pub enum NameSource {
     /// `__libc_start_main`. Like a vtable slot, it labels the function
     /// only.
     EntryArgument,
+    /// A start whose code equals a library function's code outside its
+    /// relocated fields: a shown row of the binary's applied library
+    /// signatures (`crate::libsig`). Inferred; only starts no table names.
+    Signature,
 }
 
 impl NameSource {
@@ -370,7 +483,10 @@ impl NameSource {
     fn inferred(self) -> bool {
         matches!(
             self,
-            NameSource::VtableSlot | NameSource::EntryArgument | NameSource::Identified
+            NameSource::VtableSlot
+                | NameSource::EntryArgument
+                | NameSource::Identified
+                | NameSource::Signature
         )
     }
 
@@ -482,6 +598,9 @@ pub struct CalleeNames {
     /// What the image holds at an address, for the names layer
     /// (`CalleeSource::address_name`).
     address_book: super::names::AddressBook,
+    /// The set of each start a library signature names
+    /// (`NameSource::Signature`).
+    signature_sets: HashMap<u64, Box<str>>,
 }
 
 /// Rows of the image's runtime function tables read for
@@ -961,6 +1080,32 @@ impl CalleeNames {
         self.slots.get(&address).map(|entry| &*entry.name)
     }
 
+    /// Name the starts the binary's applied library signatures name and no
+    /// table of the image does (see [`feeding_rows`]).
+    fn add_signature_matches(&mut self, root: &Path, binary_id: &str) {
+        if library_signature_digest(root, binary_id).is_none() {
+            return;
+        }
+        let Ok(Some(applied)) = crate::libsig::stored::load(root, binary_id) else {
+            return;
+        };
+        for (address, raw, set) in feeding_rows(&applied) {
+            if self.functions.contains_key(&address) {
+                continue;
+            }
+            self.functions.insert(
+                address,
+                Entry {
+                    name: display_name(raw, &self.format).into_boxed_str(),
+                    raw: raw.into(),
+                    library: None,
+                    source: NameSource::Signature,
+                },
+            );
+            self.signature_sets.insert(address, set.into());
+        }
+    }
+
     /// Build the names of an image. `tables` is the store root and the
     /// verified snapshot the image was opened from; without it only the
     /// tables the image handle reads are used.
@@ -1364,6 +1509,12 @@ impl CalleeSource for CalleeNames {
                 "libid:{}",
                 self.identified.get(&address).copied().unwrap_or("unknown")
             )),
+            NameSource::Signature => Some(format!(
+                "{SIGNATURE_EVIDENCE}{}",
+                self.signature_sets
+                    .get(&address)
+                    .map_or("unknown", |set| set)
+            )),
             _ => None,
         }
     }
@@ -1478,6 +1629,20 @@ impl CalleeSource for CalleeNames {
                         variadic: false,
                         row: u32::MAX,
                     })
+            }
+            // A start a library signature names has the declaration of that
+            // name, when the database declares it: the code was recognised,
+            // which a bare symbol name of the image's own is not.
+            Callee::Address(address)
+                if self
+                    .functions
+                    .get(&address)
+                    .is_some_and(|entry| entry.source == NameSource::Signature) =>
+            {
+                let entry = self.functions.get(&address)?;
+                let family = Family::for_format(&self.format)?;
+                let found = protos::lookup_exact(family, &entry.raw)?;
+                convert(found, &self.format, &self.architecture)
             }
             Callee::Address(address) => self
                 .functions
@@ -3578,6 +3743,7 @@ impl Builder {
             resource_index: OnceLock::new(),
             runtime_starts: Vec::new(),
             address_book: super::names::AddressBook::default(),
+            signature_sets: HashMap::new(),
         }
     }
 }
@@ -3665,7 +3831,13 @@ fn cache() -> &'static Mutex<Vec<(String, Slot)>> {
 pub fn for_binary(root: &Path, binary_id: &str, image: Option<&Image>) -> Arc<CalleeNames> {
     // Keyed by store and binary: one process (the MCP server, a test run)
     // may hold several stores.
-    let key = format!("{}\0{binary_id}", root.display());
+    // The revision of the binary's applied library signatures is part of
+    // the key: applying or clearing them names other starts.
+    let key = format!(
+        "{}\0{binary_id}\0{}",
+        root.display(),
+        crate::libsig::stored::revision(root, binary_id).unwrap_or(0)
+    );
     let slot: Slot = {
         let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
         match cache.iter().find(|(id, _)| *id == key) {
@@ -3737,6 +3909,7 @@ fn build_stored(
             _ => return failed(),
         },
     };
+    names.add_signature_matches(root, binary_id);
     names.reads = Some(super::callee_reads::StoredReads::new(
         root.to_path_buf(),
         binary_id.to_owned(),

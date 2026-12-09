@@ -901,7 +901,8 @@ fn call(
 /// The prototype of a callee as printed, when the function's library
 /// types say that prototype typed `var`: a row of the prototype database
 /// reached through an import, a library thunk or a symbol of the image
-/// (sources `built_in_table` and `symbol`), never a type inferred from a
+/// or a library signature's name (sources `built_in_table`, `symbol` and
+/// `signature_match`), never a type inferred from a
 /// callee's body.
 fn prototype_for(
     family: Option<Family>,
@@ -918,7 +919,10 @@ fn prototype_for(
         .iter()
         .any(|typed| {
             typed.name == var
-                && matches!(typed.source.as_str(), "built_in_table" | "symbol")
+                && matches!(
+                    typed.source.as_str(),
+                    "built_in_table" | "symbol" | "signature_match"
+                )
                 && typed.via.iter().any(|via| via == symbol)
         })
         .then_some(found)

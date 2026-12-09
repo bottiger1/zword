@@ -443,7 +443,29 @@ impl Manifest {
         Ok(())
     }
 
+    /// Whether the manifest is `profile`'s result with no applied library
+    /// signatures (the callee digest of the profile alone).
+    #[cfg(test)]
     fn matches_profile(&self, profile: &SemanticProfile) -> bool {
+        self.matches_profile_with(
+            profile,
+            crate::decompile::callees::source_digest_for_profile(profile.id),
+        )
+    }
+
+    /// Whether the manifest is `profile`'s result for the binary in `root`.
+    fn matches_profile_in(&self, profile: &SemanticProfile, root: &Path) -> bool {
+        let callees = if profile.is_legacy() {
+            std::borrow::Cow::Borrowed("")
+        } else {
+            crate::decompile::callees::source_digest_for_binary(profile.id, root, &self.binary_id)
+        };
+        self.matches_profile_with(profile, &callees)
+    }
+
+    /// Whether the manifest is `profile`'s result under the callee-source
+    /// digest `callees` (ignored for a legacy profile).
+    fn matches_profile_with(&self, profile: &SemanticProfile, callees: &str) -> bool {
         let schemas = (self.ssa_schema_version, self.schema_version);
         supports_schema(profile.ir_schema)
             && self.analyzer_version == ANALYZER_VERSION
@@ -457,7 +479,7 @@ impl Manifest {
                     .as_ref()
                     .and_then(|dependencies| dependencies.get(CALLEE_SOURCES))
                     .map(String::as_str)
-                    == Some(crate::decompile::callees::source_digest_for_profile(profile.id)))
+                    == Some(callees))
             && (schemas == (profile.ssa_schema, profile.decompilation_schema)
                 // A native profile's resource fallback is the legacy SSA
                 // and renderer under the native profile's identifier.
@@ -588,9 +610,22 @@ impl PublishedDecompilation {
     /// Complete publication after syncing the function directory.
     pub(crate) fn finish(self) -> Result<SavedDecompilation> {
         let profile = manifest_profile(&self.manifest);
-        if self.manifest.matches_profile(profile) {
+        // The manifest was rendered here with the binary's callee digest.
+        let callees = self
+            .manifest
+            .dependencies
+            .as_ref()
+            .and_then(|dependencies| dependencies.get(CALLEE_SOURCES))
+            .cloned()
+            .unwrap_or_default();
+        if self.manifest.matches_profile_with(profile, &callees) {
             // The lookup hint can be rebuilt if its name is lost in a system crash.
-            let path = cache_path(&self.directory, &self.manifest.graph_artifact_id, profile);
+            let path = cache_path_with(
+                &self.directory,
+                &self.manifest.graph_artifact_id,
+                profile,
+                &callees,
+            );
             publish_cache_entry(&self.directory, &path, &self.manifest_digest)?;
         }
         Ok(self.manifest.summary(&self.artifact_id))
@@ -850,7 +885,7 @@ fn stage_parts<S: Serialize + ?Sized>(
     })?;
     let (temporary, file) = temporary_file(&directory)?;
     let mut pack = BufWriter::with_capacity(MAX_SEMANTIC_PAGE_BYTES, file);
-    let encoded = encode_decompilation(&mut pack, binary_id, graph_artifact_id, parts)?;
+    let encoded = encode_decompilation(&mut pack, root, binary_id, graph_artifact_id, parts)?;
     // This process rendered the artifact, so its ID authenticates the pack.
     crate::store::trust::attest(&encoded.artifact_id);
     semantic_pack::append_manifest(&mut pack, encoded.payload_bytes, &encoded.manifest_bytes)?;
@@ -916,7 +951,7 @@ fn stage_parts_batch<S: Serialize + ?Sized>(
         .then(|| function_dir(root, binary_id, entry))
         .transpose()?;
     let mut encoder = batch_pack::EntryEncoder::new();
-    let encoded = encode_decompilation(&mut encoder, binary_id, graph_artifact_id, parts)?;
+    let encoded = encode_decompilation(&mut encoder, root, binary_id, graph_artifact_id, parts)?;
     crate::store::trust::attest(&encoded.artifact_id);
     let summary = encoded.manifest.summary(&encoded.artifact_id);
     // An artifact file with this ID is read before any container. Publish
@@ -992,6 +1027,7 @@ fn derives_documents(semantic_profile: ProfileId) -> bool {
 /// Write the semantic blobs to `pack` and build the manifest that indexes them.
 fn encode_decompilation<S: Serialize + ?Sized>(
     mut pack: &mut impl PackSink,
+    root: &Path,
     binary_id: &str,
     graph_artifact_id: &str,
     parts: &SemanticParts<'_, S>,
@@ -1157,7 +1193,7 @@ fn encode_decompilation<S: Serialize + ?Sized>(
         types: None,
         names: None,
         summary: None,
-        dependencies: native_dependencies(semantic_profile),
+        dependencies: native_dependencies(semantic_profile, root, binary_id),
         confidence: decomp.confidence.clone(),
         documents_sha256,
         line_encoding: derive.then_some(line_codec::LINE_ENCODING),
@@ -1228,7 +1264,12 @@ pub fn cached_decompilation_for_profile(
 ) -> Result<Option<SavedDecompilation>> {
     validate_digest(graph_artifact_id)?;
     let directory = function_dir(root, binary_id, address)?;
-    let index_path = cache_path(&directory, graph_artifact_id, profile);
+    let callees = if profile.is_legacy() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        crate::decompile::callees::source_digest_for_binary(profile.id, root, binary_id)
+    };
+    let index_path = cache_path_with(&directory, graph_artifact_id, profile, &callees);
     let batch = || cached_batch_decompilation(root, binary_id, address, graph_artifact_id, profile);
     let artifact_id = match read_cache_entry(root, &index_path) {
         Ok(Some(artifact_id)) => artifact_id,
@@ -1247,7 +1288,8 @@ pub fn cached_decompilation_for_profile(
     let verified = (|| {
         let (mut storage, manifest) = read_manifest(root, binary_id, address, &artifact_id)?;
         ensure!(
-            manifest.graph_artifact_id == graph_artifact_id && manifest.matches_profile(profile),
+            manifest.graph_artifact_id == graph_artifact_id
+                && manifest.matches_profile_in(profile, root),
             "cached decompilation does not match the requested graph or semantic profile"
         );
         verify_blobs(&mut storage, &manifest)?;
@@ -1367,7 +1409,7 @@ fn cached_batch_decompilation(
             continue;
         };
         if manifest.graph_artifact_id == graph_artifact_id
-            && manifest.matches_profile(profile)
+            && manifest.matches_profile_in(profile, root)
             && crate::store::trust::admits(root, &artifact_id)
             && verify_blobs(&mut storage, &manifest).is_ok()
         {
@@ -1399,7 +1441,25 @@ fn open_batch_manifest(
     Ok((BlobStorage::Batch(Box::new(payload)), manifest, artifact_id))
 }
 
+/// The lookup hint of `profile`'s result with no applied library signatures.
+#[cfg(test)]
 fn cache_path(directory: &Path, graph_artifact_id: &str, profile: &SemanticProfile) -> PathBuf {
+    cache_path_with(
+        directory,
+        graph_artifact_id,
+        profile,
+        crate::decompile::callees::source_digest_for_profile(profile.id),
+    )
+}
+
+/// The lookup hint of `profile`'s result under the callee-source digest
+/// `callees` (the binary's: see `callees::source_digest_for_binary`).
+fn cache_path_with(
+    directory: &Path,
+    graph_artifact_id: &str,
+    profile: &SemanticProfile,
+    callees: &str,
+) -> PathBuf {
     let (id, ir_version) = (profile.id, profile.ir_schema);
     let (ssa_version, schema_version) = (profile.ssa_schema, profile.decompilation_schema);
     // A native profile's output also depends on the callee name rules: the
@@ -1407,7 +1467,7 @@ fn cache_path(directory: &Path, graph_artifact_id: &str, profile: &SemanticProfi
     let callees = if profile.is_legacy() {
         String::new()
     } else {
-        let digest = crate::decompile::callees::source_digest_for_profile(profile.id);
+        let digest = callees;
         let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
         format!("-{}", &hex[..hex.len().min(16)])
     };
@@ -1423,13 +1483,16 @@ const CALLEE_SOURCES: &str = "callee_sources";
 /// depends on: for a native profile, the callee name rules.
 fn native_dependencies(
     semantic_profile: ProfileId,
+    root: &Path,
+    binary_id: &str,
 ) -> Option<std::collections::BTreeMap<String, String>> {
     profile::profile(semantic_profile)
         .filter(|profile| !profile.is_legacy())
         .map(|profile| {
             std::collections::BTreeMap::from([(
                 CALLEE_SOURCES.to_owned(),
-                crate::decompile::callees::source_digest_for_profile(profile.id).to_owned(),
+                crate::decompile::callees::source_digest_for_binary(profile.id, root, binary_id)
+                    .into_owned(),
             )])
         })
 }

@@ -6075,6 +6075,32 @@ impl Printer<'_> {
                 identified.join(", ")
             ));
         }
+        // Callees a library signature names: each once, with its address.
+        let mut recognised: Vec<String> = Vec::new();
+        for call in &self.calls.calls {
+            if call
+                .inferred
+                .as_deref()
+                .is_some_and(|evidence| evidence.starts_with(super::callees::SIGNATURE_EVIDENCE))
+                && let (Some(name), Some(target)) = (&call.name, call.target)
+            {
+                let entry = format!("{name} = sub_{target:x}");
+                if !recognised.contains(&entry) {
+                    recognised.push(entry);
+                }
+            }
+        }
+        if !recognised.is_empty() {
+            parts.push(format!(
+                "{} matched by library signatures: {}",
+                if recognised.len() == 1 {
+                    "callee"
+                } else {
+                    "callees"
+                },
+                recognised.join(", ")
+            ));
+        }
         let plural = |count: usize| if count == 1 { "" } else { "s" };
         let register_of = |call: &RecoveredCall| {
             call.convention
@@ -7382,6 +7408,8 @@ fn emit_with(
                 "callee_body"
             } else if by_symbol {
                 "symbol"
+            } else if via.iter().any(|callee| callee.by_signature) {
+                "signature_match"
             } else {
                 "built_in_table"
             }

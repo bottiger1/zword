@@ -127,17 +127,31 @@ fn applied_signatures_name_functions_in_later_answers() {
         "library_signature"
     );
 
-    // decompile prints the library name for the placeholder.
+    // The decompiler names the call by the library name, and its
+    // assumption line says where the name came from.
     let after = zword(&store, &["decompile", &id, "0x1000"]);
     let text = after["pseudocode"].as_str().unwrap();
-    assert!(text.contains("lib_mix"), "{after}");
-    assert!(!text.contains("sub_1010"), "{after}");
-    assert_eq!(
-        after["library_signatures"]["substitutions"][0]["was"],
-        "sub_1010"
+    assert!(text.contains("return lib_mix("), "{after}");
+    assert!(
+        text.contains("callee matched by library signatures: lib_mix = sub_1010"),
+        "{after}"
     );
-    // Lines are not added or removed.
-    assert_eq!(text.lines().count(), before_text.lines().count());
+    assert!(!text.contains("sub_1010("), "{after}");
+    // The stored text has the name: nothing is left to substitute.
+    assert!(
+        after["library_signatures"].get("substitutions").is_none(),
+        "{after}"
+    );
+    // The function's own definition is labelled with the name, as other
+    // names inferred from code are.
+    let own = zword(&store, &["decompile", &id, "0x1010", "--no-annotations"]);
+    assert!(
+        own["pseudocode"]
+            .as_str()
+            .unwrap()
+            .starts_with("// name: lib_mix (inferred)\n"),
+        "{own}"
+    );
 
     // The name resolves, and find_function lists it.
     let by_name = zword(&store, &["decompile", &id, "lib_mix"]);
@@ -162,9 +176,12 @@ fn applied_signatures_name_functions_in_later_answers() {
     let at = zword(&store, &["function-at", &id, "0x1012"]);
     assert!(at.to_string().contains("\"library_match\""), "{at}");
 
-    // Without annotations the answer is zword's own.
+    // Without annotations the answer is the stored text, which names it.
     let raw = zword(&store, &["decompile", &id, "0x1000", "--no-annotations"]);
-    assert_eq!(raw["pseudocode"].as_str().unwrap(), before_text);
+    assert!(
+        raw["pseudocode"].as_str().unwrap().contains("lib_mix("),
+        "{raw}"
+    );
 
     let listed = zword(
         &store,
@@ -180,6 +197,49 @@ fn applied_signatures_name_functions_in_later_answers() {
     let after_clear = zword(&store, &["decompile", &id, "0x1000"]);
     assert_eq!(after_clear["pseudocode"].as_str().unwrap(), before_text);
     assert!(after_clear.get("library_signatures").is_none());
+}
+
+/// A name the prototype database declares gives the call its declared
+/// argument count, and its parameter and result types reach the caller.
+#[test]
+fn a_signature_name_brings_its_declared_prototype() {
+    let scratch = fixtures::Scratch::new("libsig-proto");
+    let store = scratch.0.join("store");
+    let (binary, _) = inputs(&scratch.0.join("inputs"));
+    let mut declared = set();
+    declared.signatures[0].name = "strlen".into();
+    declared.signatures[0].aliases.clear();
+    let set_file = scratch.0.join("inputs/declared.zls");
+    std::fs::write(&set_file, write(&declared)).unwrap();
+    let binary = binary.to_str().unwrap();
+
+    let before = zword(&store, &["decompile", binary, "0x1000"]);
+    let id = before["binary_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        before["decompilation"]["confidence"]["prototype_calls"], 0,
+        "{before}"
+    );
+    let applied = zword(
+        &store,
+        &[
+            "libsig-apply",
+            &id,
+            "--set-file",
+            set_file.to_str().unwrap(),
+            "--no-build-system",
+        ],
+    );
+    assert_eq!(applied["counts"]["shown"], 1, "{applied}");
+    let after = zword(&store, &["decompile", &id, "0x1000"]);
+    let text = after["pseudocode"].as_str().unwrap();
+    assert!(text.contains("strlen("), "{after}");
+    assert!(!text.contains("strlen(?)"), "{after}");
+    assert_eq!(
+        after["decompilation"]["confidence"]["prototype_calls"], 1,
+        "{after}"
+    );
+    // The declaration types the parameter it is handed and the result.
+    assert!(text.contains("size_t sub_1000(const char *rdi)"), "{after}");
 }
 
 #[test]

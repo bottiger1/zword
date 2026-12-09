@@ -526,14 +526,15 @@ fn name_at(names: &CalleeNames, address: u64, kind: TargetKind) -> Option<FoundN
             NameSource::ObjcMetadata => observed(name, "objc_swift_metadata"),
             // The jump is decoded; that the start is only a thunk is not.
             NameSource::JumpThunk => inferred(name, "jump_thunk".to_owned()),
-            NameSource::Identified | NameSource::VtableSlot | NameSource::EntryArgument => {
-                inferred(
-                    name,
-                    names
-                        .name_evidence(address)
-                        .unwrap_or_else(|| "code_pattern".to_owned()),
-                )
-            }
+            NameSource::Identified
+            | NameSource::VtableSlot
+            | NameSource::EntryArgument
+            | NameSource::Signature => inferred(
+                name,
+                names
+                    .name_evidence(address)
+                    .unwrap_or_else(|| "code_pattern".to_owned()),
+            ),
         })
     };
     let data = || {

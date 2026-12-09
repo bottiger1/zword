@@ -1988,7 +1988,10 @@ fn prepare_sweep_without_snapshot(
     .into_iter()
     .flat_map(detached_semantic_keys)
     {
-        let sweep_id = profile_id_for(limits, &existing_profile)?;
+        let sweep_id = profile_id_for(
+            limits,
+            &with_library_signatures(root, binary_id, existing_profile.clone()),
+        )?;
         if sweep_dir(root, binary_id, &sweep_id)?
             .join("manifest.json")
             .try_exists()?
@@ -2054,7 +2057,10 @@ fn prepare_earlier_sweep_without_snapshot(
     .into_iter()
     .flat_map(detached_semantic_keys)
     {
-        let sweep_id = profile_id_for(limits, &existing_profile)?;
+        let sweep_id = profile_id_for(
+            limits,
+            &with_library_signatures(root, binary_id, existing_profile.clone()),
+        )?;
         if sweep_dir(root, binary_id, &sweep_id)?
             .join("manifest.json")
             .try_exists()?
@@ -2412,6 +2418,20 @@ impl SweepPlanImage<'_> {
     }
 }
 
+/// A native key for one stored binary: its callee sources joined with the
+/// binary's applied library signatures, which name and type call targets
+/// (`callees::with_library_signatures`). A binary without them, and every
+/// key before v47, keeps its key.
+fn with_library_signatures(root: &Path, binary_id: &str, mut key: ProfileKey) -> ProfileKey {
+    if let Some(sources) = &key.callee_sources {
+        key.callee_sources = Some(
+            crate::decompile::callees::with_library_signatures(sources, root, binary_id)
+                .into_owned(),
+        );
+    }
+    key
+}
+
 fn prepare_sweep_plan<'a, T>(
     root: &Path,
     binary_id: &str,
@@ -2420,6 +2440,7 @@ fn prepare_sweep_plan<'a, T>(
     resolve_image: impl FnOnce() -> Result<SweepPlanImage<'a>>,
     ready: impl FnOnce(&str, bool) -> Result<T>,
 ) -> Result<T> {
+    let profile = with_library_signatures(root, binary_id, profile);
     let sweep_id = profile_id_for(limits, &profile)?;
     let directory = sweep_dir(root, binary_id, &sweep_id)?;
     // Created through the store's checked path, so a planted link below
