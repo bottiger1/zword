@@ -968,6 +968,7 @@ pub(crate) fn writes_memory(function: &Function, id: ValueId) -> bool {
     }
 }
 
+#[derive(Clone)]
 struct LoopInfo {
     latches: Vec<u32>,
     /// Sorted blocks of the natural loop, header included.
@@ -980,6 +981,7 @@ impl LoopInfo {
     }
 }
 
+#[derive(Clone)]
 struct Graph {
     dom: DomTree,
     /// Immediate post-dominator, or `NONE` when paths from the block reach
@@ -2246,6 +2248,8 @@ struct Builder<'a> {
     passing: Vec<Option<BlockId>>,
     /// Blocks copied at least once.
     copied: Vec<bool>,
+    /// Tails other than bare exits copied where a jump to them would be.
+    tail_copies: Vec<bool>,
     /// Blocks from which every path leaves the function, as `tails` finds.
     leaving: Vec<bool>,
     /// Post-dominators within one iteration of each loop.
@@ -2568,6 +2572,7 @@ impl Builder<'_> {
                 self.stats.repeated_returns += 1;
             } else {
                 self.stats.duplicated_tails += 1;
+                self.tail_copies[target as usize] = true;
             }
             self.depth += 1;
             let result = self.duplicate(target, out);
@@ -4548,7 +4553,8 @@ fn passing_blocks(function: &Function, plan: &Plan, graph: &Graph) -> Vec<Option
 /// returns stays a nest of `if`s around them. With `extended`, the arms
 /// of a branch also meet at its post-dominator when they branch again
 /// before it; `fired` is set when that keeps a tail where it would
-/// otherwise be copied.
+/// otherwise be copied. A block marked in `unshared` is no tail: it is
+/// laid out once where its paths meet.
 #[allow(clippy::too_many_arguments)]
 fn tails(
     function: &Function,
@@ -4557,6 +4563,7 @@ fn tails(
     joins: &[u32],
     readable: bool,
     extended: bool,
+    unshared: &[bool],
     fired: &mut bool,
     budget: &mut Budget,
 ) -> Result<(Vec<bool>, Vec<bool>), LimitHit> {
@@ -4642,6 +4649,9 @@ fn tails(
             } else {
                 max_tail + 1
             };
+        }
+        if unshared.get(slot).copied().unwrap_or(false) {
+            limit[slot] = 0;
         }
         // The lowest block that dominates this one and every block after
         // it that does not count as leaving.
@@ -4966,11 +4976,17 @@ pub fn build_declared(
     )
 }
 
+/// Rounds of `shared_layout`: each lays the tree out again with the tails
+/// the round before reached only by a `goto` copied again.
+const MAX_SHARING_ROUNDS: usize = 3;
+
 /// The tree with a short tail left where every path from a branch meets
 /// (`tails`, `extended`), when that layout needs no more `goto`s than the
 /// one that copies the tail into the arms; otherwise the copying one. A
 /// copied tail is exact C, and a join the structure can only reach by
-/// jumping is no likelier to be the source than the copies.
+/// jumping is no likelier to be the source than the copies. Under the
+/// readable-structure layer, tails that are still copied are then laid
+/// out once where that needs no `goto` (`shared_layout`).
 #[allow(clippy::too_many_arguments)]
 fn build_inner(
     function: &Function,
@@ -4983,36 +4999,89 @@ fn build_inner(
     structured: bool,
     declared: bool,
 ) -> Result<Tree, EmitError> {
+    let prepared = prepare_layout(
+        function, calls, convention, switches, budget, readable, cycles, declared,
+    )?;
+    let layout = |extended: bool, unshared: &[bool], fired: &mut bool| {
+        build_layout(
+            function, calls, switches, &prepared, readable, structured, declared, extended,
+            unshared, fired,
+        )
+    };
     let mut fired = false;
-    let joined = build_layout(
-        function,
-        calls,
-        convention,
-        switches,
-        budget.clone(),
-        readable,
-        cycles,
-        structured,
-        declared,
-        true,
-        &mut fired,
-    );
-    if !fired && joined.is_ok() {
-        return joined;
+    let joined = layout(true, &[], &mut fired);
+    let (base, extended) = if !fired && joined.is_ok() {
+        (joined, true)
+    } else {
+        let copied = layout(false, &[], &mut fired);
+        match (joined, copied) {
+            (Ok(joined), Ok(copied)) if copied.0.stats.gotos < joined.0.stats.gotos => {
+                (Ok(copied), false)
+            }
+            (Ok(joined), _) => (Ok(joined), true),
+            (Err(_), copied) => (copied, false),
+        }
+    };
+    let (base, copies) = base?;
+    if !structured || !copies.contains(&true) {
+        return Ok(base);
     }
-    let copied = build_layout(
-        function, calls, convention, switches, budget, readable, cycles, structured, declared,
-        false, &mut fired,
-    );
-    match (joined, copied) {
-        (Ok(joined), Ok(copied)) if copied.stats.gotos < joined.stats.gotos => Ok(copied),
-        (Ok(joined), _) => Ok(joined),
-        (Err(_), copied) => copied,
+    Ok(shared_layout(base, copies, |unshared| {
+        layout(extended, unshared, &mut false)
+    }))
+}
+
+/// The tree with the tails `base` copies (other than bare exits) laid out
+/// once each, where their paths meet, when that makes no more `goto`s and
+/// fewer lines; otherwise `base`. A tail the shared layout reaches only by
+/// a `goto` is copied again and the tree is made once more: copies are
+/// exact C, and a join the structure can only reach by jumping is no
+/// likelier to be the source than the copies.
+fn shared_layout(
+    base: Tree,
+    mut unshared: Vec<bool>,
+    layout: impl Fn(&[bool]) -> Result<(Tree, Vec<bool>), EmitError>,
+) -> Tree {
+    let lines = super::structure_merge::cost(&base.nodes);
+    for _ in 0..MAX_SHARING_ROUNDS {
+        let Ok((tree, _)) = layout(&unshared) else {
+            break;
+        };
+        let mut jumped = false;
+        for (block, flag) in unshared.iter_mut().enumerate() {
+            if *flag && tree.label_used.get(block).copied().unwrap_or(false) {
+                *flag = false;
+                jumped = true;
+            }
+        }
+        if !jumped {
+            if tree.stats.gotos <= base.stats.gotos
+                && super::structure_merge::cost(&tree.nodes) < lines
+            {
+                return tree;
+            }
+            break;
+        }
+        if !unshared.contains(&true) {
+            break;
+        }
     }
+    base
+}
+
+/// What every layout of one function shares: the graph, the plan of each
+/// value and where the arms of each branch meet, with the budget left
+/// after making them.
+struct Prepared {
+    graph: Graph,
+    aliasing: super::condense_alias::Aliasing,
+    plan: Plan,
+    joins: Vec<u32>,
+    budget: Budget,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_layout(
+fn prepare_layout(
     function: &Function,
     calls: &CallTable,
     convention: Option<CallConvention>,
@@ -5020,17 +5089,14 @@ fn build_layout(
     budget: Budget,
     readable: bool,
     cycles: bool,
-    structured: bool,
     declared: bool,
-    extended: bool,
-    fired: &mut bool,
-) -> Result<Tree, EmitError> {
+) -> Result<Prepared, EmitError> {
     let mut budget = budget;
     budget.enter(Stage::Emit);
     if function.blocks.is_empty() {
         return Err(EmitError::Internal("function has no blocks"));
     }
-    let mut graph = Graph::new(function, &mut budget, cycles)?;
+    let graph = Graph::new(function, &mut budget, cycles)?;
     let aliasing = super::condense_alias::Aliasing::new(function, convention);
     let plan = plan(
         function,
@@ -5041,20 +5107,50 @@ fn build_layout(
         declared.then_some(&aliasing),
         &mut budget,
     )?;
-    let blocks = function.blocks.len();
     let order = readable.then_some(graph.dom.rpo.as_slice());
     let joins = post_dominators(function, None, &[], &[], order, &mut budget)?;
+    Ok(Prepared {
+        graph,
+        aliasing,
+        plan,
+        joins,
+        budget,
+    })
+}
+
+/// One layout of a prepared function, and the tails it copied
+/// (`Builder::tail_copies`).
+#[allow(clippy::too_many_arguments)]
+fn build_layout(
+    function: &Function,
+    calls: &CallTable,
+    switches: &Switches,
+    prepared: &Prepared,
+    readable: bool,
+    structured: bool,
+    declared: bool,
+    extended: bool,
+    unshared: &[bool],
+    fired: &mut bool,
+) -> Result<(Tree, Vec<bool>), EmitError> {
+    let mut budget = prepared.budget.clone();
+    let mut graph = prepared.graph.clone();
+    let plan = &prepared.plan;
+    let aliasing = &prepared.aliasing;
+    let joins = &prepared.joins;
+    let blocks = function.blocks.len();
     let (tail, leaving) = tails(
         function,
-        &plan,
+        plan,
         &graph,
-        &joins,
+        joins,
         readable,
         extended,
+        unshared,
         fired,
         &mut budget,
     )?;
-    let passing = passing_blocks(function, &plan, &graph);
+    let passing = passing_blocks(function, plan, &graph);
     // The innermost loop of each block.
     let mut innermost = vec![NONE; blocks];
     let mut by_size: Vec<(usize, u32)> = graph
@@ -5171,6 +5267,7 @@ fn build_layout(
             tail: tail.clone(),
             passing: passing.clone(),
             copied: vec![false; blocks],
+            tail_copies: vec![false; blocks],
             leaving: leaving.clone(),
             iteration: iteration.clone(),
             innermost: innermost.clone(),
@@ -5180,7 +5277,7 @@ fn build_layout(
             compound_overflow: false,
             depth: 0,
             pending: Vec::new(),
-            aliasing: &aliasing,
+            aliasing,
             stats: TreeStats::default(),
             budget: budget.clone(),
             scratch: Vec::new(),
@@ -5206,6 +5303,7 @@ fn build_layout(
         break (builder, nodes);
     };
     let mut nodes = nodes;
+    let tail_copies = builder.tail_copies;
     let mut label_used = builder.label_used;
     let mut stats = builder.stats;
     let mut goto_causes = builder.goto_causes;
@@ -5278,7 +5376,7 @@ fn build_layout(
         .collect();
     image.sort_unstable();
     image.dedup();
-    Ok(Tree {
+    let tree = Tree {
         image,
         nodes,
         goto_causes,
@@ -5290,7 +5388,8 @@ fn build_layout(
         for_loops,
         homes: builder.plan.homes,
         stats,
-    })
+    };
+    Ok((tree, tail_copies))
 }
 
 /// How many nodes `nodes` holds, nested ones included, counting no

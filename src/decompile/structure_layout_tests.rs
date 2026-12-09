@@ -598,3 +598,66 @@ fn arms_in_front_of_a_cycle_that_only_returns_meet_under_the_readable_layer() {
     assert!(!printed.contains("goto"), "{printed}");
     assert!(printed.contains("else"), "{printed}");
 }
+
+/// ```c
+/// if (rcx == 0 || rcx < rdx) {       // 0, 2: both tests lead to 0x10
+///     3 stores;                      // 0x10
+/// }
+/// rax = rcx + rdx; store; return;    // 4
+/// ```
+/// The block both tests reach and the return after it are short tails,
+/// which the layout copied to every place that reaches them. Under the
+/// readable-structure layer they are laid out once each, as the source
+/// has them: one `if` of both tests, then the return, with no `goto`.
+#[test]
+fn short_tails_two_tests_reach_print_once_under_the_structure_layer() {
+    let mut shared = Vec::new();
+    for slot in 0..3u64 {
+        shared.push(store(absolute(0x9000 + slot * 8), read("rcx")));
+    }
+    shared.push(branch(4, None));
+    let ir = function(vec![
+        block(
+            0,
+            &[0x10, 2],
+            vec![compare(read("rcx"), constant(0)), branch(0x10, Some("e"))],
+        ),
+        block(
+            2,
+            &[0x10, 4],
+            vec![compare(read("rcx"), read("rdx")), branch(0x10, Some("b"))],
+        ),
+        block(0x10, &[4], shared),
+        block(
+            4,
+            &[],
+            vec![
+                write("rax", add(read("rcx"), read("rdx"))),
+                store(absolute(0x9100), read("rax")),
+                ret(),
+            ],
+        ),
+    ]);
+    let output = crate::decompile::emit::tests::run_profile(
+        &ir,
+        Some(side("pe", "x86_64")),
+        crate::decompile::profile::current(),
+    );
+    let name = "tails_two_tests_reach";
+    assert_eq!(check_traces(name, &ir, &output), 6, "{name}: tree seeds");
+    match check(&ir, &output, 1..9) {
+        TextCheck::Passed { compared } => assert_eq!(compared, 8, "{name}: text seeds"),
+        other => panic!("{name}: {other:?}\n{}", text(&output)),
+    }
+    let printed = text(&output);
+    assert!(!printed.contains("goto"), "{printed}");
+    assert!(printed.contains(" || "), "{printed}");
+    assert_eq!(printed.matches("9000 =").count(), 1, "{printed}");
+    assert_eq!(printed.matches("9100 =").count(), 1, "{printed}");
+    // Under the native profile, which has no such layer, they are copied.
+    let (_, native) = checked(name, &ir);
+    assert!(
+        native.matches("9000 =").count() + native.matches("9100 =").count() > 2,
+        "{native}"
+    );
+}

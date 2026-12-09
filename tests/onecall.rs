@@ -1945,12 +1945,16 @@ fn wide_stores_of_two_halves_print_as_two_stores() {
 
 /// `tests/fixtures/tails` (see its README): the code where the arms of
 /// an `if`/`else` meet prints once after it, also when an arm holds a
-/// branch of its own.
+/// branch of its own, and a tail two tests reach prints once after the
+/// `if` of both tests.
 #[test]
 fn a_tail_where_both_arms_meet_prints_once() {
-    for (file, [finish, both, diamond]) in [
-        ("tails.so", ["sub_14c0", "0x14e0", "0x1530"]),
-        ("tails.dll", ["sub_180001030", "0x180001040", "0x180001090"]),
+    for (file, [finish, both, diamond, checked]) in [
+        ("tails.so", ["sub_1530", "0x1550", "0x15a0", "0x15e0"]),
+        (
+            "tails.dll",
+            ["sub_180001030", "0x180001040", "0x180001090", "0x1800010d0"],
+        ),
     ] {
         let bytes = fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1970,6 +1974,14 @@ fn a_tail_where_both_arms_meet_prints_once() {
             assert!(!text.contains("goto"), "{file} {address}: {text}");
             assert!(text.contains("} else {"), "{file} {address}: {text}");
         }
+        let text = complete_row(&rows, file, checked);
+        assert_eq!(
+            text.matches("return ").count(),
+            1,
+            "{file} {checked}: {text}"
+        );
+        assert!(text.contains(" || "), "{file} {checked}: {text}");
+        assert!(!text.contains("goto"), "{file} {checked}: {text}");
     }
 }
 

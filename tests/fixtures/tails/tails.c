@@ -35,9 +35,17 @@ EXPORT NOINLINE void diamond(long *p, long k) {
     finish(p, k);
 }
 
+/* Two tests that reach the same call, then one return: the return's
+   load is code the function has once. */
+EXPORT NOINLINE long checked(long *p, long i) {
+    if (i < 0 || i >= p[0])
+        note(p, i);
+    return p[i + 1];
+}
+
 EXPORT long entry(long k) {
     long block[4] = {k, k + 1, k + 2, k + 3};
     both_arms(block, k);
     diamond(block, k);
-    return sink;
+    return sink + checked(block, k);
 }

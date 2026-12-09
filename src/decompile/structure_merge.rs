@@ -1232,7 +1232,7 @@ fn names_labels(nodes: &[Node], label_used: &[bool]) -> bool {
 }
 
 /// About the lines a list prints.
-fn cost(nodes: &[Node]) -> u32 {
+pub(crate) fn cost(nodes: &[Node]) -> u32 {
     nodes
         .iter()
         .map(|node| match node {
