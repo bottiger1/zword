@@ -15,6 +15,17 @@ zword decompile --store .zword ./stripped-binary 0x401230   # sub_ names now sho
 
 Over MCP: `apply_signatures` and `signature_matches`. When the store has no set for the binary's architecture, `apply_signatures` first builds sets from the libraries installed on the server's machine (`build_system_sets: false` to refuse). No set is shipped with zword, and nothing is downloaded.
 
+Runtimes whose licences leave signature data to the user are never shipped: build them from the toolchain that built the binary, which is also what makes them match (the bytes depend on the compiler version and flags):
+
+```
+# GCC: libgcc, libgcc_eh, libstdc++ and libsupc++ of an installed GCC (also found by --system)
+zword libsig-build --store .zword /usr/lib/gcc/x86_64-linux-gnu/14/libstdc++.a /usr/lib/gcc/x86_64-linux-gnu/14/libsupc++.a /usr/lib/gcc/x86_64-linux-gnu/14/libgcc.a
+# MSVC: from a Visual Studio developer prompt, --system reads VCToolsInstallDir (lib/x64:
+# libcmt, libvcruntime, libcpmt, libconcrt, vcruntime, msvcrt_static) and the Universal CRT of
+# UniversalCRTSdkDir and UCRTVersion (libucrt.lib); the variables may point at a copy of those directories
+zword libsig-build --store .zword --system
+```
+
 Sets are generated on the user's machine rather than shipped because the libraries installed there are the ones its binaries link, and because tables derived from some sources (glibc is LGPL; libstdc++ is GPL with the runtime exception) are not cleared for redistribution here.
 
 ## What a signature is
@@ -23,7 +34,7 @@ For each function symbol defined in an executable section of an object file (ELF
 
 - the code bytes, `len` long (ELF `st_size`; COFF: up to the next function of the section, or its end);
 - a mask over every byte a relocation can change. On x86-64 the relocated field is masked whole; relocations that the linker may relax mask more: `GOTPCRELX` (2 bytes before the field), `REX_GOTPCRELX`, `GOTTPOFF` and `GOTPC32_TLSDESC` (3 bytes before), `TLSGD` and `TLSLD` (the whole call sequence), `TLSDESC_CALL` (the call). On AArch64 only the immediate bits are masked (`CALL26`/`JUMP26` the 26-bit displacement, `ADRP` immlo/immhi, `ADD`/`LDST` lo12 the imm12, branches and literal loads their imm19 or imm14, `MOVW` the imm16); GOT and TLS forms mask the whole instruction;
-- the first 32 masked bytes (the lookup key) and the FNV-1a 64 hash of the whole masked body;
+- the first 32 masked bytes (the prefix; its first 16 bytes are the lookup key, the rest is compared after a key hit) and the FNV-1a 64 hash of the whole masked body;
 - up to 8 references (strings first, then calls, then data): a direct call or jump to a named symbol; on x86-64 also a named data symbol or a string (its first 64 bytes) the code addresses through a PC-relative operand;
 - the other symbols naming the same code (aliases), and the archive member.
 

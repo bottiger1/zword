@@ -61,6 +61,19 @@ const MINGW_LIBRARIES: &[&str] = &[
     "libpthread.a",
 ];
 
+/// Static libraries of the MSVC C and C++ runtime (`VCToolsInstallDir`,
+/// `lib/x64`): the static CRT start-up and helpers, the C++ standard
+/// library, the vcruntime and the concurrency runtime. `msvcrt.lib` and
+/// `msvcprt.lib` are left out: they are mostly import thunks.
+const MSVC_LIBRARIES: &[&str] = &[
+    "libcmt.lib",
+    "libvcruntime.lib",
+    "libcpmt.lib",
+    "libconcrt.lib",
+    "vcruntime.lib",
+    "msvcrt_static.lib",
+];
+
 /// Rust standard library crates whose rlibs are read.
 const RUST_CRATES: &[&str] = &["libstd-", "libcore-", "liballoc-", "libcompiler_builtins-"];
 
@@ -211,9 +224,53 @@ fn dpkg_versions(paths: &[PathBuf]) -> HashMap<PathBuf, String> {
     out
 }
 
+/// The MSVC runtime libraries a Visual Studio developer environment names:
+/// `VCToolsInstallDir` (`lib/x64`) and the Universal CRT of
+/// `UniversalCRTSdkDir` and `UCRTVersion` (`Lib/<version>/ucrt/x64/libucrt.lib`).
+/// The variables may also point at a copy of those directories on another
+/// system. The version recorded is the tools directory's name.
+fn msvc_directories(
+    tools: Option<PathBuf>,
+    ucrt: Option<(PathBuf, String)>,
+    out: &mut BTreeSet<SystemLibrary>,
+) {
+    if let Some(tools) = tools {
+        let label = tools
+            .components()
+            .next_back()
+            .map(|name| format!("msvc {}", name.as_os_str().to_string_lossy()));
+        for directory in [
+            tools.join("lib").join("x64"),
+            tools.join("lib").join("amd64"),
+        ] {
+            for library in MSVC_LIBRARIES {
+                push(out, directory.join(library), label.clone());
+            }
+        }
+    }
+    if let Some((sdk, version)) = ucrt {
+        let version = version.trim_end_matches(['\\', '/']).to_owned();
+        let path = sdk
+            .join("Lib")
+            .join(&version)
+            .join("ucrt")
+            .join("x64")
+            .join("libucrt.lib");
+        push(out, path, Some(format!("ucrt {version}")));
+    }
+}
+
 /// The libraries this machine has, with versions where it records them.
 pub fn libraries() -> Vec<SystemLibrary> {
     let mut out = BTreeSet::new();
+    let variable = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    msvc_directories(
+        variable("VCToolsInstallDir").map(PathBuf::from),
+        variable("UniversalCRTSdkDir")
+            .map(PathBuf::from)
+            .zip(variable("UCRTVersion").map(|version| version.to_string_lossy().into_owned())),
+        &mut out,
+    );
     if cfg!(unix) {
         for (multiarch, gcc) in [
             ("/usr/lib/x86_64-linux-gnu", "/usr/lib/gcc"),
@@ -281,4 +338,66 @@ pub fn libraries() -> Vec<SystemLibrary> {
         }
     }
     libraries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn msvc_runtime_libraries_come_from_the_developer_environment() {
+        let root = std::env::temp_dir().join(format!("zword-msvc-libs-{}", std::process::id()));
+        let tools = root
+            .join("VC")
+            .join("Tools")
+            .join("MSVC")
+            .join("14.40.33807");
+        let sdk = root.join("Windows Kits").join("10");
+        let library = tools.join("lib").join("x64");
+        let ucrt = sdk
+            .join("Lib")
+            .join("10.0.22621.0")
+            .join("ucrt")
+            .join("x64");
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(&ucrt).unwrap();
+        let bytes = vec![0_u8; MIN_LIBRARY_BYTES as usize];
+        fs::write(library.join("libcmt.lib"), &bytes).unwrap();
+        fs::write(library.join("libcpmt.lib"), &bytes).unwrap();
+        // An import library stub is too small to list.
+        fs::write(library.join("libvcruntime.lib"), b"!<arch>\n").unwrap();
+        fs::write(ucrt.join("libucrt.lib"), &bytes).unwrap();
+        let mut out = BTreeSet::new();
+        msvc_directories(
+            Some(tools.clone()),
+            Some((sdk.clone(), "10.0.22621.0\\".to_owned())),
+            &mut out,
+        );
+        let found: Vec<(PathBuf, Option<String>)> = out
+            .into_iter()
+            .map(|library| (library.path, library.version))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                (
+                    ucrt.join("libucrt.lib"),
+                    Some("ucrt 10.0.22621.0".to_owned())
+                ),
+                (
+                    library.join("libcmt.lib"),
+                    Some("msvc 14.40.33807".to_owned())
+                ),
+                (
+                    library.join("libcpmt.lib"),
+                    Some("msvc 14.40.33807".to_owned())
+                ),
+            ]
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

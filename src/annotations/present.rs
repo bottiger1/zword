@@ -1069,9 +1069,15 @@ fn rewrite_line(
             && name != original
         {
             out.push_str(&line.text[last..start]);
-            // A stored name is printed as one identifier (crate::ident); the
-            // substitution row keeps the stored text beside it.
-            out.push_str(&crate::ident::display(name));
+            if kind == libsig::present::KIND {
+                // A library symbol is printed as the image's own symbols
+                // are: demangled and qualified (`std::locale::operator==`).
+                out.push_str(&crate::decompile::callees::display_name(name, "elf"));
+            } else {
+                // A stored name is printed as one identifier (crate::ident);
+                // the substitution row keeps the stored text beside it.
+                out.push_str(&crate::ident::display(name));
+            }
             last = end;
             summary.substitute(name, original, kind);
         }
