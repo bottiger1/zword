@@ -317,9 +317,75 @@ pub fn export_pseudocode_as(
     text: ExportText,
 ) -> Result<usize> {
     let mut archive = ExportFile::open(output)?;
-    let rows = write_sweep(archive.writer(), root, binary_id, sweep_id, text)?;
+    let (rows, header) = write_sweep(archive.writer(), root, binary_id, sweep_id, text)?;
     archive.publish(|| true)?;
+    if let Some(header) = header {
+        write_class_header(output, &header)?;
+    }
     Ok(rows)
+}
+
+/// The path of the class header written beside the export at `output`.
+pub fn class_header_path(output: &Path) -> PathBuf {
+    let mut name = output.as_os_str().to_owned();
+    name.push(".classes.h");
+    PathBuf::from(name)
+}
+
+/// Write `lines` to [`class_header_path`] of `output`, replacing an older
+/// header.
+fn write_class_header(output: &Path, lines: &[String]) -> Result<()> {
+    let path = class_header_path(output);
+    let directory = path.parent().context("missing export directory")?;
+    let temporary = temporary_path(directory)?;
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    fs::write(&temporary, text)
+        .with_context(|| format!("writing class header {}", temporary.display()))?;
+    fs::rename(&temporary, &path)
+        .with_context(|| format!("publishing class header {}", path.display()))?;
+    Ok(())
+}
+
+/// The decompilation and graph artifacts of every function of a sweep, by
+/// address; `None` when a candidate's result is still pending.
+pub(crate) fn sweep_pins(
+    root: &Path,
+    binary_id: &str,
+    sweep_id: &str,
+) -> Result<Option<std::collections::HashMap<u64, (String, String)>>> {
+    let (directory, manifest) = open_sweep_page_manifest(root, binary_id, sweep_id)?;
+    let count = manifest.candidate_count();
+    let results = directory.join("results");
+    let index = manifest
+        .has_batch_results()
+        .then(|| sweep_results::scan_for_store(root, &results, count))
+        .transpose()?;
+    let mut pins = std::collections::HashMap::with_capacity(count);
+    for offset in (0..count).step_by(MAX_SWEEP_PAGE_ENTRIES) {
+        let end = (offset + MAX_SWEEP_PAGE_ENTRIES).min(count);
+        for entry in read_sweep_entries(
+            root,
+            &directory,
+            &manifest,
+            &results,
+            offset..end,
+            index.as_ref(),
+        )? {
+            let Some(result) = entry.result else {
+                return Ok(None);
+            };
+            if let (Some(decompilation), Some(graph)) =
+                (result.decompilation_artifact_id, result.graph_artifact_id)
+            {
+                pins.insert(result.address, (decompilation, graph));
+            }
+        }
+    }
+    Ok(Some(pins))
 }
 
 struct ExportFile {
@@ -1158,7 +1224,7 @@ fn write_sweep(
     binary_id: &str,
     sweep_id: &str,
     text: ExportText,
-) -> Result<usize> {
+) -> Result<(usize, Option<Vec<String>>)> {
     let (directory, manifest) = open_sweep_page_manifest(root, binary_id, sweep_id)?;
     ensure!(
         matches!(
@@ -1180,25 +1246,8 @@ fn write_sweep(
     if let ExportText::Read { layers, .. } = text
         && layers.classes
     {
-        let mut pins = std::collections::HashMap::with_capacity(count);
-        for offset in (0..count).step_by(MAX_SWEEP_PAGE_ENTRIES) {
-            let end = (offset + MAX_SWEEP_PAGE_ENTRIES).min(count);
-            for entry in read_sweep_entries(
-                root,
-                &directory,
-                &manifest,
-                &results,
-                offset..end,
-                index.as_ref(),
-            )? {
-                if let Some(result) = entry.result
-                    && let (Some(decompilation), Some(graph)) =
-                        (result.decompilation_artifact_id, result.graph_artifact_id)
-                {
-                    pins.insert(result.address, (decompilation, graph));
-                }
-            }
-        }
+        let pins = sweep_pins(root, binary_id, sweep_id)?
+            .with_context(|| format!("sweep {sweep_id} has pending results"))?;
         crate::classes::fields::use_sweep_pins(binary_id, pins);
     }
     let written =
@@ -1250,8 +1299,17 @@ fn write_sweep(
             }
             Ok(count)
         });
+    // The whole structure of every class, from the same artifacts.
+    let header = match (&written, text) {
+        (Ok(_), ExportText::Read { layers, .. }) if layers.classes && layers.class_header => {
+            let open = super::view::opener(root, binary_id);
+            let presenter = super::view::Presenter::new(root, binary_id, &open, &cache, layers);
+            crate::classes::fields::class_header(&presenter.session)
+        }
+        _ => None,
+    };
     crate::classes::fields::forget_sweep_pins(binary_id);
-    written
+    Ok((written?, header))
 }
 
 /// Threads that write rows through the read-time layers

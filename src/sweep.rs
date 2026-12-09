@@ -5108,7 +5108,7 @@ fn open_plan(root: &Path, binary_id: &str, sweep_id: &str) -> Result<(PathBuf, M
     Ok((directory, manifest))
 }
 
-pub(crate) use export::{RetainedExport, write_capsule_row};
+pub(crate) use export::{RetainedExport, sweep_pins, write_capsule_row};
 
 pub(crate) struct CapsulePlan {
     inventory: InventoryIndex,

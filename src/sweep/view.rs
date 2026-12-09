@@ -25,6 +25,9 @@ pub struct ReadLayers {
     pub types: bool,
     /// Resolved virtual calls, slot names and class-typed declarations.
     pub classes: bool,
+    /// With `classes`: write the whole structure of every class to
+    /// `<output>.classes.h` beside the rows.
+    pub class_header: bool,
     /// Threads that apply the layers, each with its own opened image.
     pub workers: usize,
 }
@@ -52,7 +55,7 @@ pub(super) fn opener<'a>(
 
 /// One thread's session for applying the layers.
 pub(super) struct Presenter<'a> {
-    session: Session<'a>,
+    pub(super) session: Session<'a>,
     index: Option<Arc<crate::function_index::FunctionIndex>>,
     layers: ReadLayers,
 }

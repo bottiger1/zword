@@ -3529,9 +3529,55 @@ fn fields_through_this_share_one_structure_per_class() {
             answer["classes"]["fields"]["struct"], "Class_Circle",
             "{file}: {answer}"
         );
+        // --class-definition: the whole structure of the class.
+        let (_, answer) = zword_as(
+            &cold.store("store"),
+            &["decompile", &cold.path, area, "--class-definition"],
+            true,
+        );
+        let pseudocode = answer["pseudocode"].as_str().unwrap_or_default();
+        assert!(
+            pseudocode.starts_with("// Class_Circle: Circle")
+                && pseudocode.contains("; all ")
+                && pseudocode.contains("    uint8_t field_c;\n"),
+            "{file}: {pseudocode}"
+        );
+        // The header beside the export: every class whole, bases first.
+        let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+        assert!(header.contains("#include <stdint.h>\n"), "{file}: {header}");
+        let at = |text: &str| {
+            header
+                .find(text)
+                .unwrap_or_else(|| panic!("{file}: no {text} in {header}"))
+        };
+        assert!(at("// Class_Shape: ") < at("// Class_Circle: "), "{file}");
+        assert!(at("// Class_Box: ") < at("// Class_Crate: "), "{file}");
+        assert!(at("// Class_Labelled: ") < at("// Class_Box: "), "{file}");
+        assert!(
+            header.contains("struct Class_Circle {\n    void *vftable;")
+                || header.contains("struct Class_Circle {\n    uint64_t vftable;"),
+            "{file}: {header}"
+        );
+        assert!(header.contains("    float field_10;\n"), "{file}: {header}");
+        assert!(
+            header.contains(
+                "; all 10 fields known; bases: Shape at 0x0, Box at 0x0, Labelled at \
+                 0x10)\nstruct Class_Crate {\n"
+            ),
+            "{file}: {header}"
+        );
+        assert!(
+            header.contains("struct Class_Circle;\n"),
+            "{file}: {header}"
+        );
+        assert_eq!(header.matches("struct Class_Circle {").count(), 1, "{file}");
+        // Without the header.
+        sweep_export_with(&cold, "store", "plain.tsv", &["--no-class-header"]);
+        assert!(!cold.store("plain.tsv.classes.h").exists(), "{file}");
         // Without the class layer, none of it.
         let bare = sweep_export(&cold, "store", "bare.tsv", false);
         assert!(bare.iter().all(|row| !row.2.contains("Class_")), "{file}");
+        assert!(!cold.store("bare.tsv.classes.h").exists(), "{file}");
     }
 }
 

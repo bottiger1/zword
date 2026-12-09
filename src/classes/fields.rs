@@ -1110,6 +1110,35 @@ fn families() -> &'static Mutex<Vec<Arc<Family>>> {
     FAMILIES.get_or_init(Default::default)
 }
 
+/// The constructors and destructors a symbol of the image names for
+/// `class`: their first parameter points to the class at offset 0.
+fn structors(class: &super::Class) -> impl Iterator<Item = u64> + '_ {
+    class
+        .constructors
+        .iter()
+        .chain(&class.destructors)
+        .filter(|(_, source)| *source == super::Source::Symbol)
+        .map(|(address, _)| *address)
+}
+
+/// The class whose structure the first parameter of the function at
+/// `entry` points into, and the offset there: a method
+/// ([`virtual_calls::method_class`]), or else a constructor or destructor
+/// a symbol names for exactly one class.
+fn function_class(model: &ClassModel, index: &FunctionIndex, entry: u64) -> Option<(usize, i64)> {
+    if let Some(found) = virtual_calls::method_class(model, index, entry) {
+        return Some(found);
+    }
+    let mut classes = model
+        .classes
+        .iter()
+        .enumerate()
+        .filter(|(_, class)| structors(class).any(|address| address == entry))
+        .map(|(number, _)| number);
+    let class = classes.next()?;
+    classes.next().is_none().then_some((class, 0))
+}
+
 fn family(
     session: &Session<'_>,
     index: &FunctionIndex,
@@ -1127,9 +1156,32 @@ fn family(
     for class in &model.classes {
         entries.extend(class.methods.iter().map(|(address, _)| *address));
     }
+    // Constructors and destructors a symbol names, by entry: the class,
+    // or `None` when it names several.
+    let mut structor_classes: HashMap<u64, Option<usize>> = HashMap::new();
+    for (number, class) in model.classes.iter().enumerate() {
+        for entry in structors(class) {
+            structor_classes
+                .entry(entry)
+                .and_modify(|known| {
+                    if *known != Some(number) {
+                        *known = None;
+                    }
+                })
+                .or_insert(Some(number));
+        }
+    }
+    entries.extend(structor_classes.keys().copied());
     let mut methods: HashMap<usize, Vec<(u64, i64)>> = HashMap::new();
     for entry in entries {
-        if let Some((class, offset)) = virtual_calls::method_class(model, index, entry) {
+        let found = virtual_calls::method_class(model, index, entry).or_else(|| {
+            structor_classes
+                .get(&entry)
+                .copied()
+                .flatten()
+                .map(|class| (class, 0))
+        });
+        if let Some((class, offset)) = found {
             methods.entry(class).or_default().push((entry, offset));
         }
     }
@@ -1382,15 +1434,66 @@ pub(crate) fn forget_sweep_pins(binary_id: &str) {
     }
 }
 
+/// Sweeps of one binary tried, newest first, for [`latest_sweep_pins`].
+const MAX_SWEEPS_TRIED: usize = 3;
+
+/// The artifacts of the newest finished sweep of the session's binary in
+/// its store, read once per process and binary: outside an export the
+/// methods of a class are read from them, so `decompile` shows what that
+/// sweep's export shows.
+fn latest_sweep_pins(session: &Session<'_>) -> Option<Arc<Pins>> {
+    type Latest = Mutex<HashMap<String, Arc<OnceLock<Option<Arc<Pins>>>>>>;
+    static LATEST: OnceLock<Latest> = OnceLock::new();
+    let slot = LATEST
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entry(session.binary_id.to_owned())
+        .or_default()
+        .clone();
+    slot.get_or_init(|| {
+        let directory = session.root.join("sweeps").join(session.binary_id);
+        let mut sweeps: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(&directory)
+            .ok()?
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let name = entry.file_name().into_string().ok()?;
+                let modified = entry
+                    .path()
+                    .join("manifest.json")
+                    .metadata()
+                    .ok()?
+                    .modified()
+                    .ok()?;
+                Some((modified, name))
+            })
+            .collect();
+        sweeps.sort_by(|a, b| b.cmp(a));
+        sweeps
+            .into_iter()
+            .take(MAX_SWEEPS_TRIED)
+            .find_map(|(_, sweep_id)| {
+                crate::sweep::sweep_pins(session.root, session.binary_id, &sweep_id)
+                    .ok()
+                    .flatten()
+                    .filter(|pins| !pins.is_empty())
+            })
+            .map(Arc::new)
+    })
+    .clone()
+}
+
 /// The stored lines of the current decompilation of the function at
-/// `entry`, when the store has one (the sweep's, during an export).
+/// `entry`, when the store has one: the sweep's during an export, else
+/// the newest finished sweep's, else the store's current one.
 fn stored_lines(session: &Session<'_>, entry: u64) -> Option<Vec<SourceLine>> {
     let registered = pins()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .as_ref()
         .filter(|(binary_id, _)| binary_id == session.binary_id)
-        .map(|(_, pins)| pins.clone());
+        .map(|(_, pins)| pins.clone())
+        .or_else(|| latest_sweep_pins(session));
     let (artifact, graph) = match registered {
         Some(pins) => pins.get(&entry)?.clone(),
         None => crate::lookup::stored_current(session.root, session.binary_id, entry).ok()??,
@@ -1405,6 +1508,17 @@ fn stored_lines(session: &Session<'_>, entry: u64) -> Option<Vec<SourceLine>> {
     )
     .ok()?;
     Some(lines)
+}
+
+/// Whether the definition shown before a method holds every field of its
+/// class rather than only those the method uses.
+static FULL_DEFINITIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Show the whole structure of the class of `this` before each method
+/// (`zword decompile --class-definition`), not only the fields the method
+/// uses.
+pub fn show_full_definitions(full: bool) {
+    FULL_DEFINITIONS.store(full, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The text an access is shown as, and the field it names.
@@ -1468,16 +1582,27 @@ fn postfix_follows(after: &str) -> bool {
         || after.starts_with("--")
 }
 
-/// The definition lines of `layout` showing the fields at `used`.
-fn definition(layout: &Layout, used: &BTreeSet<usize>) -> Vec<String> {
+/// The definition lines of `layout` showing the fields at `used`, or every
+/// field when `full`.
+fn definition(layout: &Layout, used: &BTreeSet<usize>, full: bool) -> Vec<String> {
+    let all: BTreeSet<usize>;
+    let used = if full {
+        all = (0..layout.fields.len()).collect();
+        &all
+    } else {
+        used
+    };
+    let shown = if full {
+        format!("all {} fields known", layout.fields.len())
+    } else {
+        format!("fields this function uses, {} known", layout.fields.len())
+    };
     let mut about = format!(
-        "// {}: {} (inferred from the accesses through `this` of {} function{}; fields this \
-         function uses, {} known",
+        "// {}: {} (inferred from the accesses through `this` of {} function{}; {shown}",
         layout.struct_name,
         layout.class_name,
         layout.functions,
         if layout.functions == 1 { "" } else { "s" },
-        layout.fields.len()
     );
     if !layout.bases.is_empty() {
         let bases: Vec<String> = layout
@@ -1595,7 +1720,7 @@ pub(super) fn apply(
         return None;
     }
     let (index, model) = (index.as_ref(), &model);
-    let (class, offset) = virtual_calls::method_class(model, index, entry)?;
+    let (class, offset) = function_class(model, index, entry)?;
     if offset != 0 {
         return None;
     }
@@ -1725,7 +1850,8 @@ pub(super) fn apply(
             }
         }
     }
-    let definition = definition(&layout, &used);
+    let full = FULL_DEFINITIONS.load(std::sync::atomic::Ordering::Relaxed);
+    let definition = definition(&layout, &used, full);
     Some(json!({
         "struct": layout.struct_name,
         "class": layout.class_name,
@@ -1738,6 +1864,151 @@ pub(super) fn apply(
         "inferred": true,
         "note": NOTE,
     }))
+}
+
+/// Whether a member type spelled `ty` compiles with the header's
+/// includes; `struct` names it uses are added to `structs`.
+fn header_type(ty: &str, structs: &mut BTreeSet<String>) -> bool {
+    const KNOWN: &[&str] = &[
+        "void",
+        "char",
+        "wchar_t",
+        "bool",
+        "float",
+        "double",
+        "const",
+        "unsigned",
+        "signed",
+        "int",
+        "long",
+        "short",
+        "size_t",
+        "intptr_t",
+        "uintptr_t",
+        "int8_t",
+        "int16_t",
+        "int32_t",
+        "int64_t",
+        "uint8_t",
+        "uint16_t",
+        "uint32_t",
+        "uint64_t",
+        "int128_t",
+        "uint128_t",
+        "__m128",
+        "__m128d",
+        "__m128i",
+    ];
+    let mut tokens = ty
+        .split(|c: char| c.is_ascii_whitespace() || c == '*')
+        .filter(|token| !token.is_empty());
+    while let Some(token) = tokens.next() {
+        if token == "struct" {
+            match tokens.next() {
+                Some(name) if name.bytes().all(ident_byte) => {
+                    structs.insert(name.to_owned());
+                }
+                _ => return false,
+            }
+        } else if !KNOWN.contains(&token) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The lines of a header holding the whole structure of every class the
+/// methods of the session's binary lay out (`<output>.classes.h` of a
+/// sweep export): bases before the classes derived from them, each a
+/// complete definition with every field its accesses place (a derived
+/// structure repeats its bases' fields at their offsets). `None` without
+/// a class model.
+pub(crate) fn class_header(session: &Session<'_>) -> Option<Vec<String>> {
+    let (index, model) = super::tools::prepared(session, false).ok()?.ok()?;
+    if model.is_empty() {
+        return None;
+    }
+    let family = family(session, index.as_ref(), &model)?;
+    // Classes with methods, and their bases; bases first (depth-first,
+    // the order of the model within one level).
+    let mut order: Vec<usize> = Vec::new();
+    let mut state = vec![0u8; model.classes.len()];
+    let mut roots: Vec<usize> = family.methods.keys().copied().collect();
+    roots.sort_unstable();
+    for root in roots {
+        let mut work = vec![(root, false, 0usize)];
+        while let Some((class, done, depth)) = work.pop() {
+            if done {
+                state[class] = 2;
+                order.push(class);
+                continue;
+            }
+            if state[class] != 0 {
+                continue;
+            }
+            state[class] = 1;
+            work.push((class, true, depth));
+            if depth >= MAX_DEPTH {
+                continue;
+            }
+            let bases: Vec<usize> = model.classes[class]
+                .bases
+                .iter()
+                .filter(|base| base.direct)
+                .filter_map(|base| base.class)
+                .filter(|&base| state[base] == 0)
+                .collect();
+            for base in bases.into_iter().rev() {
+                work.push((base, false, depth + 1));
+            }
+        }
+    }
+    let mut structs = BTreeSet::new();
+    let mut bodies = Vec::new();
+    let mut vectors = false;
+    for class in order {
+        let Some(layout) = family.layout(session, class) else {
+            continue;
+        };
+        let mut layout = (*layout).clone();
+        for field in &mut layout.fields {
+            for member in &mut field.members {
+                if !header_type(&member.ty, &mut structs) {
+                    let note = format!("accessed as {}", member.ty);
+                    field.note = Some(match field.note.take() {
+                        Some(other) => format!("{note}; {other}"),
+                        None => note,
+                    });
+                    member.ty = integer(member.bytes).to_owned();
+                }
+                vectors |= member.ty.starts_with("__m128");
+            }
+        }
+        structs.insert(layout.struct_name.clone());
+        bodies.push(String::new());
+        bodies.extend(definition(&layout, &BTreeSet::new(), true));
+    }
+    let mut lines = vec![
+        "// Class structures inferred by zword from the loads and stores each class's methods \
+         (and its bases' methods, and derived classes' methods inside its bytes) make through \
+         `this`."
+            .to_owned(),
+        "// Bases come before the classes derived from them; a derived structure repeats its \
+         bases' fields at their offsets. Bytes no method accesses are padding."
+            .to_owned(),
+        "#pragma once".to_owned(),
+        "#include <stdbool.h>".to_owned(),
+        "#include <stdint.h>".to_owned(),
+    ];
+    if vectors {
+        lines.push("#include <emmintrin.h>".to_owned());
+    }
+    lines.push("typedef unsigned __int128 uint128_t;".to_owned());
+    lines.push("typedef __int128 int128_t;".to_owned());
+    lines.push(String::new());
+    lines.extend(structs.iter().map(|name| format!("struct {name};")));
+    lines.extend(bodies);
+    Some(lines)
 }
 
 #[cfg(test)]
@@ -1998,7 +2269,7 @@ mod tests {
         );
         let used = BTreeSet::from([0, 2]);
         assert_eq!(
-            definition(&layout, &used),
+            definition(&layout, &used, false),
             vec![
                 "// Class_Dog: Dog (inferred from the accesses through `this` of 2 functions; \
                  fields this function uses, 3 known; bases: Animal at 0x0)",
@@ -2010,7 +2281,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            definition(&layout, &BTreeSet::new())[1..],
+            definition(&layout, &BTreeSet::new(), false)[1..],
             ["struct Class_Dog;"]
         );
     }

@@ -89,6 +89,10 @@ struct SweepExportArgs {
     /// --no-annotations` the rows hold the stored text byte for byte.
     #[arg(long)]
     no_classes: bool,
+    /// Do not write `<output>.classes.h`, the whole structure of every
+    /// class the class layer lays out (bases first), beside the rows.
+    #[arg(long)]
+    no_class_header: bool,
 }
 
 impl SweepExportArgs {
@@ -97,6 +101,7 @@ impl SweepExportArgs {
             annotations: !self.no_annotations,
             types: !self.no_types,
             classes: !self.no_classes,
+            class_header: !self.no_class_header,
             workers: self.workers.unwrap_or_else(sweep::default_sweep_workers),
         };
         if layers.any() {
@@ -1776,6 +1781,11 @@ enum Command {
         /// page starts with `// partial: <reason>`.
         #[arg(long)]
         verbose: bool,
+        /// Show the whole structure of the class of `this` before a method
+        /// (every field the class's methods use), not only the fields this
+        /// function uses.
+        #[arg(long)]
+        class_definition: bool,
     },
     /// List references to a function, import, or address. One call from a path.
     Xrefs {
@@ -4302,7 +4312,9 @@ fn run(command: Command) -> Result<()> {
             assume_entry,
             text,
             verbose,
+            class_definition,
         } => {
+            zword::classes::fields::show_full_definitions(class_definition);
             let subject = onecall::parse_subject(&function.function)?;
             let options = onecall::DecompileOptions {
                 offset,
