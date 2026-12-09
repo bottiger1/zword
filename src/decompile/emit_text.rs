@@ -457,6 +457,10 @@ struct Printer<'a> {
     /// pointer (`inferred_types`): an address, a call argument, a
     /// comparison with 0, a pointer variable's value.
     pointer_ok: Option<ValueId>,
+    /// Inside a 128-bit lane expression printed with integer operators:
+    /// a shuffle below it keeps the lane form, so the expression stays one
+    /// type.
+    lane_form: bool,
     /// The propagated-types layer (`PassSet::PROPAGATED_TYPES`).
     propagated_types: bool,
     /// The readable-text layer prints x86 SSE scalar operations as C
@@ -1840,6 +1844,29 @@ impl Printer<'_> {
         if bits == 128 && self.vector_operation(line, id) {
             return;
         }
+        if bits == 128
+            && matches!(
+                value.op,
+                Op::Bin(
+                    BinaryOp::Or | BinaryOp::ShiftLeft | BinaryOp::ShiftRight,
+                    ..
+                ) | Op::Ext { .. }
+                    | Op::Insert { .. }
+            )
+        {
+            let outer = std::mem::replace(&mut self.lane_form, true);
+            self.integer_operation(line, id, min);
+            self.lane_form = outer;
+            return;
+        }
+        self.integer_operation(line, id, min);
+    }
+
+    /// The operation of a value printed with C operators.
+    fn integer_operation(&mut self, line: &mut Line, id: ValueId, min: u8) {
+        let function = self.function;
+        let value = function.value(id);
+        let bits = value.bits;
         match &value.op {
             Op::Const(_) | Op::LiveIn(_) | Op::Unknown { .. } => self.leaf(line, id),
             Op::Bin(op, a, b) => self.binary(line, id, *op, *a, *b, min),
@@ -6483,6 +6510,7 @@ fn emit_with(
             void_tail_calls,
             return_dest: Dest::Other,
             pointer_ok: None,
+            lane_form: false,
             propagated_types: profile.has_readable_text()
                 && profile.has_inferred_types()
                 && profile.has_exact_casts()

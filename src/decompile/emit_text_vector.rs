@@ -490,6 +490,19 @@ pub(super) fn vectors(function: &Function, tree: &Tree) -> Vectors {
         }
         *slot = defs.get(&root).copied().unwrap_or_else(|| read_as(root));
     }
+    // A shuffle left without a vector type, or whose type has no intrinsic
+    // for it, prints in lane form, and so do the shuffles inside it.
+    let mut shuffles = shuffles;
+    loop {
+        let before = shuffles.len();
+        shuffles.retain(|&id, lanes| {
+            values[id as usize].is_some_and(|domain| shuffle_for(lanes, domain).is_some())
+        });
+        drop_nested(function, tree, &mut shuffles);
+        if shuffles.len() == before {
+            break;
+        }
+    }
     Vectors {
         values,
         vars,
@@ -542,6 +555,14 @@ impl Printer<'_> {
     /// operations as their intrinsics, a zero, a zero-extended lane, a
     /// load. `false` for any other value.
     pub(super) fn vector_operation(&mut self, line: &mut Line, id: ValueId) -> bool {
+        // An intrinsic's operands are vectors again.
+        let lane_form = std::mem::replace(&mut self.lane_form, false);
+        let printed = self.vector_operation_in(line, id, lane_form);
+        self.lane_form = lane_form;
+        printed
+    }
+
+    fn vector_operation_in(&mut self, line: &mut Line, id: ValueId, lane_form: bool) -> bool {
         if !self.floats {
             return false;
         }
@@ -553,7 +574,7 @@ impl Printer<'_> {
         if value.bits != 128 {
             return false;
         }
-        if self.vector_shuffle(line, id, domain) {
+        if !lane_form && self.vector_shuffle(line, id, domain) {
             return true;
         }
         if let Op::Intrinsic { name, args } = &value.op
@@ -919,11 +940,18 @@ fn shuffles(function: &Function, tree: &Tree) -> HashMap<ValueId, [Lane; 4]> {
             found.insert(id, lanes);
         }
     }
-    // A shuffle inside a lane expression that is no shuffle keeps the lane
-    // form, so that the expression stays one type.
+    drop_nested(function, tree, &mut found);
+    found
+}
+
+/// Takes out of `found` every shuffle inside a lane expression that is
+/// no shuffle: it keeps the lane form, so that the expression stays one
+/// type.
+fn drop_nested(function: &Function, tree: &Tree, found: &mut HashMap<ValueId, [Lane; 4]>) {
+    let count = function.values.len();
     let gather_op = |id: ValueId| {
         let value = function.value(id);
-        value.bits == 128
+        value.bits > 0
             && matches!(
                 value.op,
                 Op::Bin(
@@ -953,7 +981,6 @@ fn shuffles(function: &Function, tree: &Tree) -> HashMap<ValueId, [Lane; 4]> {
             found.remove(&id);
         }
     }
-    found
 }
 
 /// Where a pick of a lane names zero: any lane of a zero vector.

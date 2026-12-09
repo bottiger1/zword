@@ -537,6 +537,22 @@ impl Printer<'_> {
 
     /// An operation [`Printer::low`] prints at the low `m` bits.
     fn low_operation(&mut self, line: &mut Line, id: ValueId, m: u16, min: u8) {
+        // A 128-bit lane expression keeps the lane form below it.
+        let lanes = self.function.value(id).bits == 128
+            && matches!(
+                self.function.value(id).op,
+                Op::Bin(
+                    BinaryOp::Or | BinaryOp::ShiftLeft | BinaryOp::ShiftRight,
+                    ..
+                )
+            );
+        let outer = self.lane_form;
+        self.lane_form |= lanes;
+        self.low_operation_in(line, id, m, min);
+        self.lane_form = outer;
+    }
+
+    fn low_operation_in(&mut self, line: &mut Line, id: ValueId, m: u16, min: u8) {
         let function = self.function;
         let value = function.value(id);
         match value.op {
