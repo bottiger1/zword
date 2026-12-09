@@ -218,6 +218,11 @@ fn a_negated_condition_must_print_as_a_negation() {
     assert!(negation_of("a <= b", "a > b", true));
     assert!(negation_of("(int32_t)a > 5", "(int32_t)a <= 5", true));
     assert!(negation_of("v3", "!v3", true));
+    // Brackets and spaces inside character literals are no syntax.
+    assert!(negation_of("*p == '('", "*p != '('", true));
+    assert!(negation_of("*p == ' '", "*p != ' '", true));
+    assert!(negation_of("c == '\\''", "!(c == '\\'')", true));
+    assert!(!negation_of("c == '('", "c != ')'", true));
     assert!(negation_of("a + b", "!(a + b)", true));
     assert!(!negation_of("a == b", "a == b", true));
     assert!(!negation_of("a < b", "a > b", true));

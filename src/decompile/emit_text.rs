@@ -228,6 +228,19 @@ fn mask(bits: u16) -> u128 {
     }
 }
 
+/// A printable ASCII constant as the C character literal of the same
+/// value (`'a'`, `'\''`, `'\\'`).
+fn char_literal(constant: u128) -> Option<String> {
+    let byte = u8::try_from(constant)
+        .ok()
+        .filter(|byte| (0x20..=0x7e).contains(byte))?;
+    Some(match byte {
+        b'\'' => "'\\''".to_owned(),
+        b'\\' => "'\\\\'".to_owned(),
+        _ => format!("'{}'", byte as char),
+    })
+}
+
 /// Values followed back to show the direction flag clear before a string
 /// instruction.
 const MAX_DF_SOURCES: usize = 64;
@@ -485,6 +498,9 @@ struct Printer<'a> {
     vector_source: Option<vector::Domain>,
     /// A comment the statement being printed ends with, after its `;`.
     trailing: Option<String>,
+    /// A constant compared with a character: printed as a character
+    /// literal.
+    char_literal: Option<ValueId>,
 }
 
 /// What a value is given to, for the readable-text layer's implicit
@@ -846,7 +862,11 @@ impl Printer<'_> {
                     line.text.push_str(&shown.comment);
                     return;
                 }
-                let text = literal(*constant & mask(value.bits));
+                let text = match self.char_literal {
+                    Some(shown) if shown == id => char_literal(*constant & mask(value.bits))
+                        .unwrap_or_else(|| literal(*constant & mask(value.bits))),
+                    _ => literal(*constant & mask(value.bits)),
+                };
                 self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
             }
             Op::LiveIn(var) => {
@@ -1748,6 +1768,17 @@ impl Printer<'_> {
         if parens {
             line.text.push('(');
         }
+        // A character read through a `char *` compared with a printable
+        // constant: the constant is the character.
+        let saved_char = self.char_literal;
+        if self
+            .constant(b)
+            .is_some_and(|constant| char_literal(constant).is_some())
+            && self.tree.var(b).is_none()
+            && self.is_character(a)
+        {
+            self.char_literal = Some(b);
+        }
         if signed {
             let name = format!("int{bits}_t");
             if self.inferred()
@@ -1764,7 +1795,12 @@ impl Printer<'_> {
             match self.constant(b) {
                 // A constant is printed as the signed number it stands for.
                 Some(constant) => {
-                    let text = signed_literal(constant, bits);
+                    let text = match self.char_literal {
+                        Some(shown) if shown == b => {
+                            char_literal(constant).unwrap_or_else(|| signed_literal(constant, bits))
+                        }
+                        _ => signed_literal(constant, bits),
+                    };
                     let constant_value = self.function.value(b);
                     self.token(
                         line,
@@ -1807,9 +1843,57 @@ impl Printer<'_> {
         } else {
             self.infix(line, id, symbol, (a, ADD), (b, ADD));
         }
+        self.char_literal = saved_char;
         if parens {
             line.text.push(')');
         }
+    }
+
+    /// Whether `id` is a character: a byte loaded (into a variable or not)
+    /// through a pointer the library-types layer types `char *` or `const
+    /// char *` (from a prototype the pointer is passed to or received
+    /// from, whether or not the text declares it so), plus integers, or
+    /// the zero or sign extension of one.
+    fn is_character(&self, id: ValueId) -> bool {
+        let function = self.function;
+        let Some(types) = self.types else {
+            return false;
+        };
+        // A variable holds the value it is named for: its operation still
+        // says what that is.
+        let mut id = id;
+        while let Op::Ext { v, .. } = function.value(id).op {
+            id = v;
+        }
+        if self.bits(id) != 8 {
+            return false;
+        }
+        let Op::Load { addr, .. } = function.value(id).op else {
+            return false;
+        };
+        let char_pointer = |pointer: ValueId| {
+            types.value_type(pointer).is_some_and(|ty| {
+                matches!(
+                    ty.trim().trim_start_matches("const ").trim_end(),
+                    "char *" | "char*"
+                )
+            })
+        };
+        // The pointer plus integers (C has no pointer + pointer).
+        let mut work = vec![addr];
+        let mut seen = 0;
+        while let Some(pointer) = work.pop() {
+            if char_pointer(pointer) {
+                return true;
+            }
+            seen += 1;
+            if seen < 8
+                && let Op::Bin(BinaryOp::Add, x, y) = function.value(pointer).op
+            {
+                work.extend([x, y]);
+            }
+        }
+        false
     }
 
     /// The operation of a value, parenthesised when it binds looser than
@@ -6839,6 +6923,7 @@ fn emit_with(
             deref_vector: None,
             vector_source: None,
             trailing: None,
+            char_literal: None,
         };
         printer.number_all(&tree.nodes);
         printer.header();

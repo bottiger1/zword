@@ -2894,6 +2894,14 @@ impl Rendered<'_> {
         pointee_bits(&self.typing()?.groups[group].ty)
     }
 
+    /// The type the prototypes give the group of `value`, whether or not
+    /// the text declares anything with it.
+    pub fn value_type(&self, value: ValueId) -> Option<&str> {
+        let typing = self.typing()?;
+        let &group = typing.group_of.get(&value)?;
+        Some(&typing.groups.get(group)?.ty.spelling)
+    }
+
     /// The type a variable is declared with.
     pub fn var_type(&self, var: VarIx) -> Option<&str> {
         let group = (*self.vars.get(var as usize)?)?;

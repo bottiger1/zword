@@ -129,7 +129,40 @@ fn err<T>(line: usize, what: impl Into<String>) -> Result<T, String> {
 /// Whether `negated` is the text of the negation of `plain`: `!` before it,
 /// with or without brackets, or, for an integer comparison (`integer`), its
 /// comparison operator inverted.
+/// `text` with the character inside each character literal the printer
+/// writes (`'('`, `' '`, `'\''`, `'\\'`) spelled as a hexadecimal escape,
+/// so brackets and spaces count only where they are syntax.
+fn hide_characters(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\'') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let literal = match bytes[at..] {
+            [b'\'', b'\\', c, b'\'', ..] => Some((c, 4)),
+            [b'\'', c, b'\'', ..] if c != b'\\' => Some((c, 3)),
+            _ => None,
+        };
+        match literal {
+            Some((c, length)) => {
+                out.push_str(&format!("'\\x{c:02x}'"));
+                at += length;
+            }
+            None => {
+                let c = text[at..].chars().next().unwrap_or(' ');
+                out.push(c);
+                at += c.len_utf8();
+            }
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn negation_of(plain: &str, negated: &str, integer: bool) -> bool {
+    let (plain, negated) = (hide_characters(plain), hide_characters(negated));
+    let (plain, negated) = (plain.as_ref(), negated.as_ref());
     // `!` binds tighter than every binary operator, so it may stand
     // unbracketed only before a condition with none outside brackets: the
     // printer spaces every binary operator.

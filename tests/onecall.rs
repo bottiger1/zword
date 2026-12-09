@@ -1434,6 +1434,38 @@ fn inline_string_instructions_print_as_memset_and_memcpy() {
     }
 }
 
+/// `tests/fixtures/chars` (see its README): bytes read through a pointer
+/// a prototype types `const char *` are compared with character literals;
+/// an integer of no known meaning keeps its hexadecimal constants.
+#[test]
+fn bytes_of_strings_compare_with_character_literals() {
+    for (file, [commas, classify, untyped]) in [
+        ("parse.so", ["0x1470", "0x1520", "0x1580"]),
+        ("parse.dll", ["0x180001000", "0x1800010b0", "0x180001110"]),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/chars")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-chars-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        let text = complete_row(&rows, file, commas);
+        assert!(text.contains(" == ','"), "{file}: {text}");
+        assert!(!text.contains("0x2c"), "{file}: {text}");
+        let text = complete_row(&rows, file, classify);
+        for literal in ["'\\\\'", "'\\''", "' '", "'('"] {
+            assert!(text.contains(literal), "{file} {literal}: {text}");
+        }
+        let text = complete_row(&rows, file, untyped);
+        assert!(
+            text.contains("0x41") && text.contains("0x5c") && !text.contains('\''),
+            "{file}: {text}"
+        );
+    }
+}
+
 /// `tests/fixtures/sse_packed` (see its README): packed SSE arithmetic,
 /// compare masks, approximations and vectorised loops print as the
 /// intrinsics they compile from, with no opaque instruction left.
