@@ -326,6 +326,27 @@ impl RenderedMipsDivision {
     }
 }
 
+/// An x86 quotient or remainder printed as C's operator: whether signed,
+/// whether the remainder, and the dividend and divisor.
+pub(super) fn x86_division(
+    function: &Function,
+    id: ValueId,
+) -> Option<(bool, bool, ValueId, ValueId)> {
+    let Op::Intrinsic { name, args } = &function.value(id).op else {
+        return None;
+    };
+    let IntrinsicDef::Value {
+        op: ValueOp::Divide { signed, remainder },
+    } = function.intrinsics.get(*name as usize)?
+    else {
+        return None;
+    };
+    let [left, right] = args.as_ref() else {
+        return None;
+    };
+    Some((*signed, *remainder, *left, *right))
+}
+
 /// Decide which exceptional inputs remain possible after constant propagation.
 pub(super) fn mips_division(function: &Function, id: ValueId) -> Option<RenderedMipsDivision> {
     let Op::Intrinsic { name, args } = &function.value(id).op else {

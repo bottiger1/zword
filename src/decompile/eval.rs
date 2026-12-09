@@ -2863,6 +2863,34 @@ fn value_op(
             ([(_, 32), (_, 32)], 32) => None,
             _ => return unmodeled("MIPS divide operand width"),
         },
+        ValueOp::Divide {
+            signed: sign,
+            remainder,
+        } => match operands {
+            [(Some(left), width), (Some(right), other)]
+                if *width == bits && *other == bits && matches!(bits, 8 | 16 | 32 | 64) =>
+            {
+                let (left, right) = (left & mask(bits), right & mask(bits));
+                if right == 0 {
+                    return unmodeled("an x86 division by zero raises #DE");
+                }
+                if *sign {
+                    let (left, right) = (signed(left, bits), signed(right, bits));
+                    let quotient = left / right;
+                    if quotient != signed(quotient as u128 & mask(bits), bits) {
+                        return unmodeled("an x86 quotient that does not fit raises #DE");
+                    }
+                    let result = if *remainder { left % right } else { quotient };
+                    Some(result as u128 & mask(bits))
+                } else if *remainder {
+                    Some(left % right)
+                } else {
+                    Some(left / right)
+                }
+            }
+            [(_, width), (_, other)] if *width == bits && *other == bits => None,
+            _ => return unmodeled("x86 divide operand width"),
+        },
         ValueOp::RepeatLane { lane_bits } => match one()? {
             Some(value) => Some(repeat_lane(value, bits, *lane_bits)?),
             None => None,

@@ -1446,6 +1446,89 @@ fn guarded_dispatches_in_compiler_shapes_print_as_switches() {
     }
 }
 
+/// `tests/fixtures/division` (see its README): DIV and IDIV after
+/// `xor edx, edx`, `cdq` or `cqo` print as `/` and `%`; multiply-and-shift
+/// sequences for constant divisors print as the division they are proved
+/// to be; a one-operand MUL read for its high half prints as
+/// `__multiply_high_64`; a dividend whose high half is an argument keeps
+/// the effect.
+#[test]
+fn divisions_print_as_c_operators() {
+    let needles = [
+        "__x86_divide_bits64(",
+        "rdi % rsi",
+        "(int32_t)rdi / (int32_t)rsi",
+        "(int32_t)rdi % (int32_t)rsi",
+        "rdi % rsi",
+        "(int64_t)rdi / (int64_t)rsi",
+        "/ 0x3c)",
+        "% 0xa)",
+        "/ 7)",
+        "/ 2)",
+        "/ 8)",
+        "/ 0x3e8",
+        "% 0x3b9aca07",
+        "/ 0x15180)",
+        "% 7)",
+        "/ 0x64)",
+        "__multiply_high_64(",
+    ];
+    for (file, addresses, first, second) in [
+        (
+            "div.so",
+            [
+                0x1570_u64, 0x1580, 0x1590, 0x15a0, 0x15b0, 0x15e0, 0x1600, 0x1620, 0x1640, 0x1660,
+                0x1680, 0x16a0, 0x16d0, 0x1700, 0x1730, 0x1760, 0x1780,
+            ],
+            "rdi",
+            "rsi",
+        ),
+        (
+            "div.dll",
+            [
+                0x1_8000_1000,
+                0x1_8000_1010,
+                0x1_8000_1030,
+                0x1_8000_1040,
+                0x1_8000_1060,
+                0x1_8000_1090,
+                0x1_8000_10c0,
+                0x1_8000_10e0,
+                0x1_8000_1100,
+                0x1_8000_1120,
+                0x1_8000_1140,
+                0x1_8000_1160,
+                0x1_8000_1190,
+                0x1_8000_11c0,
+                0x1_8000_11f0,
+                0x1_8000_1220,
+                0x1_8000_1240,
+            ],
+            "rcx",
+            "rdx",
+        ),
+    ] {
+        let bytes_of = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/division")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-division-{file}"), &bytes_of);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for (index, (address, needle)) in addresses.iter().zip(needles).enumerate() {
+            let address = format!("{address:#x}");
+            let text = complete_row(&rows, file, &address);
+            // The PE arguments are rcx and rdx.
+            let needle = needle.replace("rdi", first).replace("rsi", second);
+            assert!(text.contains(&needle), "{file} {address}: {needle}: {text}");
+            if index > 0 {
+                assert!(!text.contains("__x86_"), "{file} {address}: {text}");
+            }
+        }
+    }
+}
+
 /// `tests/fixtures/inline_mem` (see its README): `rep stos` and `rep
 /// movs` with the direction flag clear print as the `memset` / `memcpy`
 /// they have the effect of; a fill whose bytes differ and a backward copy

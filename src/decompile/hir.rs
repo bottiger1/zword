@@ -458,6 +458,14 @@ pub enum ValueOp {
     /// A MIPS-I 32-bit quotient or remainder. A zero divisor and signed
     /// overflow leave the result undetermined.
     MipsDivide { signed: bool, remainder: bool },
+    /// C's `/` or `%` of the two operands at the result's width (32 or 64
+    /// bits), truncating toward zero: an x86 DIV or IDIV whose dividend's
+    /// high half is the zero or sign extension of its low half, or a
+    /// multiply-and-shift sequence proved to divide by its constant.
+    /// Arguments: the dividend and the divisor. A zero divisor or a
+    /// quotient that does not fit raises #DE in the instruction, so the
+    /// value is that of every execution that goes on.
+    Divide { signed: bool, remainder: bool },
     /// `Value::RepeatLane`.
     RepeatLane { lane_bits: u16 },
     /// `Value::PackedShiftLeft`.

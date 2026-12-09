@@ -2367,6 +2367,11 @@ impl Printer<'_> {
                     });
                 if let Some((inner, addr)) = target_order_load {
                     self.dereference(line, inner, bits, addr);
+                } else if let Some((signed, remainder, a, b)) = emit::x86_division(function, id)
+                    && is_standard(bits)
+                    && bits >= 32
+                {
+                    self.x86_division(line, id, signed, remainder, a, b, min);
                 } else if let Some(divide) = emit::mips_division(function, id) {
                     self.mips_division(line, id, &divide);
                 } else {
@@ -2404,6 +2409,66 @@ impl Printer<'_> {
                 value.origin,
                 Basis::Unknown,
             ),
+        }
+    }
+
+    /// `a / b` or `a % b` of unsigned operands, and
+    /// `(uint32_t)((int32_t)a / (int32_t)b)` of signed ones, as the
+    /// arithmetic right shift prints.
+    #[allow(clippy::too_many_arguments)]
+    fn x86_division(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        signed: bool,
+        remainder: bool,
+        a: ValueId,
+        b: ValueId,
+        min: u8,
+    ) {
+        let value = self.function.value(id);
+        let (origin, basis) = (value.origin, value.basis);
+        let bits = self.bits(id);
+        let symbol = if remainder { "%" } else { "/" };
+        if signed {
+            let parens = UNARY < min;
+            if parens {
+                line.text.push('(');
+            }
+            self.cast(line, id, &type_name(bits));
+            line.text.push('(');
+            self.cast(line, id, &format!("int{bits}_t"));
+            self.signed_operand(line, a, bits);
+            line.text.push(' ');
+            self.token(line, symbol, TokenKind::Operator, origin, basis);
+            line.text.push(' ');
+            // A positive constant divisor is the same `int` literal.
+            if self
+                .constant(b)
+                .is_some_and(|divisor| divisor >> (bits - 1) == 0)
+            {
+                self.operand(line, b, UNARY);
+            } else {
+                self.cast(line, id, &format!("int{bits}_t"));
+                self.signed_operand(line, b, bits);
+            }
+            line.text.push(')');
+            if parens {
+                line.text.push(')');
+            }
+            return;
+        }
+        let parens = MULTIPLY < min;
+        if parens {
+            line.text.push('(');
+        }
+        self.operand(line, a, MULTIPLY);
+        line.text.push(' ');
+        self.token(line, symbol, TokenKind::Operator, origin, basis);
+        line.text.push(' ');
+        self.operand(line, b, UNARY);
+        if parens {
+            line.text.push(')');
         }
     }
 

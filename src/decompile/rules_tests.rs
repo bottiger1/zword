@@ -1384,8 +1384,122 @@ fn flag_cases() -> Vec<Case> {
     cases
 }
 
+/// Division by constants as compilers emit it, at the widths the rules
+/// take.
+fn division_cases() -> Vec<Case> {
+    const WIDE: &[u16] = &[32];
+    const BOTH: &[u16] = &[32, 64];
+    let at = |widths: &'static [u16],
+              rule,
+              name: &str,
+              build: fn(&mut Sketch, u16) -> Option<ValueId>| Case {
+        rule,
+        name: name.into(),
+        constants: 0,
+        widths,
+        build: Box::new(move |s: &mut Sketch, bits, _: &[u128]| build(s, bits)),
+    };
+    // (zext(x) * m) >> s at 64 bits, cut to 32.
+    fn high(s: &mut Sketch, x: ValueId, m: u128, shift: u128) -> ValueId {
+        let wide = s.op(
+            Op::Ext {
+                signed: false,
+                v: x,
+            },
+            64,
+        );
+        let m = s.k(m, 64);
+        let product = s.bin(BinaryOp::Multiply, wide, m, 64);
+        let shift = s.k(shift, 64);
+        let shifted = s.bin(BinaryOp::ShiftRight, product, shift, 64);
+        s.op(Op::Extract { lo: 0, v: shifted }, 32)
+    }
+    vec![
+        at(
+            WIDE,
+            UNSIGNED_CONSTANT_DIVISION,
+            "x / 10 (multiply high)",
+            |s, bits| {
+                let x = s.int(bits);
+                Some(high(s, x, 0xcccc_cccd, 35))
+            },
+        ),
+        at(
+            WIDE,
+            UNSIGNED_CONSTANT_DIVISION,
+            "x / 7 (add fixup)",
+            |s, bits| {
+                let x = s.int(bits);
+                let t = high(s, x, 0x2492_4925, 32);
+                let difference = s.bin(BinaryOp::Subtract, x, t, 32);
+                let one = s.k(1, 32);
+                let half = s.bin(BinaryOp::ShiftRight, difference, one, 32);
+                let sum = s.bin(BinaryOp::Add, t, half, 32);
+                let two = s.k(2, 32);
+                Some(s.bin(BinaryOp::ShiftRight, sum, two, 32))
+            },
+        ),
+        at(
+            WIDE,
+            SIGNED_CONSTANT_DIVISION,
+            "x / 60 (signed)",
+            |s, bits| {
+                let x = s.int(bits);
+                let wide = s.op(Op::Ext { signed: true, v: x }, 64);
+                let m = s.k(0xffff_ffff_8888_8889, 64);
+                let product = s.bin(BinaryOp::Multiply, wide, m, 64);
+                let k32 = s.k(32, 64);
+                let shifted = s.bin(BinaryOp::ShiftRight, product, k32, 64);
+                let t = s.op(Op::Extract { lo: 0, v: shifted }, 32);
+                let sum = s.bin(BinaryOp::Add, t, x, 32);
+                let five = s.k(5, 32);
+                let q = s.bin(BinaryOp::ShiftArithmeticRight, sum, five, 32);
+                let top = s.k(31, 32);
+                let sign = s.bin(BinaryOp::ShiftRight, sum, top, 32);
+                Some(s.bin(BinaryOp::Add, q, sign, 32))
+            },
+        ),
+        at(
+            BOTH,
+            SIGNED_POWER_DIVISION,
+            "x / 8 (shifted sign)",
+            |s, bits| {
+                let x = s.int(bits);
+                let top = s.k(u128::from(bits - 1), bits);
+                let sign = s.bin(BinaryOp::ShiftArithmeticRight, x, top, bits);
+                let down = s.k(u128::from(bits - 3), bits);
+                let bias = s.bin(BinaryOp::ShiftRight, sign, down, bits);
+                let sum = s.bin(BinaryOp::Add, x, bias, bits);
+                let three = s.k(3, bits);
+                Some(s.bin(BinaryOp::ShiftArithmeticRight, sum, three, bits))
+            },
+        ),
+        at(
+            BOTH,
+            SIGNED_POWER_DIVISION,
+            "x / 2 (sign bit)",
+            |s, bits| {
+                let x = s.int(bits);
+                let top = s.k(u128::from(bits - 1), bits);
+                let sign = s.bin(BinaryOp::ShiftRight, x, top, bits);
+                let sum = s.bin(BinaryOp::Add, sign, x, bits);
+                let one = s.k(1, bits);
+                Some(s.bin(BinaryOp::ShiftArithmeticRight, sum, one, bits))
+            },
+        ),
+        at(WIDE, CONSTANT_REMAINDER, "x - (x / 10) * 10", |s, bits| {
+            let x = s.int(bits);
+            let q = high(s, x, 0xcccc_cccd, 35);
+            let ten = s.k(10, 32);
+            let product = s.bin(BinaryOp::Multiply, q, ten, 32);
+            Some(s.bin(BinaryOp::Subtract, x, product, 32))
+        }),
+    ]
+}
+
 fn all_cases() -> Vec<Case> {
     let mut cases = arithmetic_cases();
+    cases.extend(division_cases());
     cases.extend(width_cases());
     cases.extend(compare_cases());
     cases.extend(flag_cases());
@@ -1734,6 +1848,19 @@ fn every_rule_keeps_the_value_on_all_8_bit_inputs() {
                 | X86_PACKED_LANE
                 | X86_PACKED_ZERO_UPPER
                 | X86_PACKED_VALUE
+                | X86_DIVIDE_VALUE
+                | X86_WIDE_MULTIPLY_VALUE
+        ) {
+            continue;
+        }
+        // The division rules exist at 32 and 64 bits only; their bounds
+        // are checked on every 16-bit value in `rules::division`.
+        if matches!(
+            rule.id,
+            UNSIGNED_CONSTANT_DIVISION
+                | SIGNED_CONSTANT_DIVISION
+                | SIGNED_POWER_DIVISION
+                | CONSTANT_REMAINDER
         ) {
             continue;
         }
@@ -1835,6 +1962,8 @@ fn every_rule_keeps_the_value_on_100_000_random_inputs_per_width() {
                 | X86_PACKED_LANE
                 | X86_PACKED_ZERO_UPPER
                 | X86_PACKED_VALUE
+                | X86_DIVIDE_VALUE
+                | X86_WIDE_MULTIPLY_VALUE
         ) {
             continue;
         }

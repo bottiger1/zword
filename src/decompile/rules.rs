@@ -27,6 +27,12 @@ use super::hir::{Class, CondCode, IntrinsicDef, Op, Pred, ValueId, ValueOp, VarI
 use super::origin::RuleId;
 use super::simplify::{Action, Cx};
 
+mod division;
+use division::{
+    constant_remainder, signed_constant_division, signed_power_division,
+    unsigned_constant_division, x86_divide_value, x86_wide_multiply_value,
+};
+
 /// Which operation a rule rewrites.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -159,8 +165,23 @@ pub const X86_PACKED_ZERO_UPPER: RuleId = 106;
 /// 128-bit value (`x86_packed_value`).
 pub const X86_PACKED_VALUE: RuleId = 107;
 
+/// An x86 DIV or IDIV whose dividend's high half is the extension of its
+/// low half, as C's `/` and `%` (`x86_divide_value`).
+pub const X86_DIVIDE_VALUE: RuleId = 108;
+
+/// A one-operand MUL or IMUL's halves as values (`x86_wide_multiply_value`).
+pub const X86_WIDE_MULTIPLY_VALUE: RuleId = 109;
+/// Proved unsigned division by a constant (`unsigned_constant_division`).
+pub const UNSIGNED_CONSTANT_DIVISION: RuleId = 110;
+/// Proved signed division by a constant (`signed_constant_division`).
+pub const SIGNED_CONSTANT_DIVISION: RuleId = 111;
+/// Signed division by a power of two (`signed_power_division`).
+pub const SIGNED_POWER_DIVISION: RuleId = 112;
+/// `x - (x / d) * d` as `x % d` (`constant_remainder`).
+pub const CONSTANT_REMAINDER: RuleId = 113;
+
 /// One past the largest rule identifier.
-pub const RULE_ID_LIMIT: usize = 108;
+pub const RULE_ID_LIMIT: usize = 114;
 
 macro_rules! rule {
     ($id:ident, $kind:ident, $apply:ident) => {
@@ -260,6 +281,12 @@ pub static RULES: &[Rule] = &[
     rule!(BIT_TEST_UPDATE, Result, bit_test_update),
     rule!(X86_FLOAT_VALUE, Result, x86_float_value, condition),
     rule!(X86_PACKED_VALUE, Result, x86_packed_value, condition),
+    rule!(X86_DIVIDE_VALUE, Result, x86_divide_value),
+    rule!(X86_WIDE_MULTIPLY_VALUE, Result, x86_wide_multiply_value),
+    rule!(UNSIGNED_CONSTANT_DIVISION, Bin, unsigned_constant_division),
+    rule!(SIGNED_CONSTANT_DIVISION, Bin, signed_constant_division),
+    rule!(SIGNED_POWER_DIVISION, Bin, signed_power_division),
+    rule!(CONSTANT_REMAINDER, Bin, constant_remainder),
     rule!(X86_PACKED_LANE, Extract, x86_packed_lane, condition),
     rule!(
         X86_PACKED_ZERO_UPPER,
