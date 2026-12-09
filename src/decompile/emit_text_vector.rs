@@ -355,9 +355,33 @@ pub(super) fn vectors(function: &Function, tree: &Tree) -> Vectors {
         }
     };
     let shuffles = shuffles(function, tree);
-    let like: Vec<bool> = (0..count as ValueId)
+    let mut like: Vec<bool> = (0..count as ValueId)
         .map(|id| vector_like(function, id) || shuffles.contains_key(&id))
         .collect();
+    // A bitwise operation on shuffles is vector-like too.
+    loop {
+        let mut changed = false;
+        for id in 0..count as ValueId {
+            if like[id as usize] {
+                continue;
+            }
+            let value = function.value(id);
+            if value.bits != 128 || value.class != Class::Int {
+                continue;
+            }
+            if let Op::Bin(BinaryOp::And | BinaryOp::Or | BinaryOp::Xor, a, b) = value.op {
+                let operand =
+                    |id: ValueId| like[complement_of(function, id).unwrap_or(id) as usize];
+                if operand(a) && operand(b) {
+                    like[id as usize] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     for id in 0..count as ValueId {
         let value = function.value(id);
         if value.bits != 128 || value.class != Class::Int {
@@ -895,6 +919,34 @@ fn shuffles(function: &Function, tree: &Tree) -> HashMap<ValueId, [Lane; 4]> {
             found.insert(id, lanes);
         }
     }
+    // A shuffle inside a lane expression that is no shuffle keeps the lane
+    // form, so that the expression stays one type.
+    let gather_op = |id: ValueId| {
+        let value = function.value(id);
+        value.bits == 128
+            && matches!(
+                value.op,
+                Op::Bin(
+                    BinaryOp::Or | BinaryOp::ShiftLeft | BinaryOp::ShiftRight,
+                    ..
+                ) | Op::Ext { .. }
+                    | Op::Insert { .. }
+            )
+    };
+    let mut inside = Vec::new();
+    for id in 0..count as ValueId {
+        if !gather_op(id) || found.contains_key(&id) {
+            continue;
+        }
+        function.value(id).op.for_each_operand(|operand| {
+            if found.contains_key(&operand) && tree.var(operand).is_none() {
+                inside.push(operand);
+            }
+        });
+    }
+    for id in inside {
+        found.remove(&id);
+    }
     found
 }
 
@@ -910,8 +962,8 @@ pub(super) struct Shuffle {
     /// The vectors it reads ([`ZERO`] for `_mm_setzero_*()`), or the 32-bit
     /// value it broadcasts.
     pub(super) operands: Vec<ValueId>,
-    /// The immediate: `_MM_SHUFFLE(...)` of four lane numbers, or
-    /// `_MM_SHUFFLE2(...)` of two.
+    /// The immediate: `_MM_SHUFFLE(...)` of four lane numbers,
+    /// `_MM_SHUFFLE2(...)` of two, or a byte count (`.1 == 0`).
     pub(super) immediate: Option<(u8, usize)>,
     /// The operand is a 32-bit value broadcast to every lane.
     pub(super) scalar: bool,
@@ -1022,6 +1074,33 @@ pub(super) fn shuffle_for(lanes: &[Lane; 4], domain: Domain) -> Option<Shuffle> 
             return make(family, name, operands, immediate);
         }
     }
+    // A whole-vector shift by whole lanes, zeros shifted in (PSRLDQ,
+    // PSLLDQ).
+    for by in 1..4u8 {
+        let source = p0.0.min(p3.0);
+        let right = (0..4u8).all(|index| match index.checked_add(by).filter(|&at| at < 4) {
+            Some(at) => picks[usize::from(index)] == (source, Some(at)),
+            None => picks[usize::from(index)].0 == ZERO,
+        });
+        let left = (0..4u8).all(|index| match index.checked_sub(by) {
+            Some(at) => picks[usize::from(index)] == (source, Some(at)),
+            None => picks[usize::from(index)].0 == ZERO,
+        });
+        if source != ZERO && (right || left) {
+            let name = if right {
+                "_mm_srli_si128"
+            } else {
+                "_mm_slli_si128"
+            };
+            return Some(Shuffle {
+                family: Domain::Si,
+                name,
+                operands: vec![source],
+                immediate: Some((by * 4, 0)),
+                scalar: false,
+            });
+        }
+    }
     // MOVSS between registers: the low lane of one, the others of another.
     if p0.0 != p1.0
         && p0.0 != ZERO
@@ -1071,9 +1150,15 @@ impl Printer<'_> {
         let Some(lanes) = self.vectors.shuffles.get(&id).copied() else {
             return false;
         };
-        let Some(shuffle) = shuffle_for(&lanes, domain) else {
+        let Some(mut shuffle) = shuffle_for(&lanes, domain) else {
             return false;
         };
+        // A float broadcast to every lane: `_mm_set1_ps(f)`.
+        let float_scalar = shuffle.scalar && self.float_bits(shuffle.operands[0]) == Some(32);
+        if float_scalar {
+            shuffle.family = Domain::Ps;
+            shuffle.name = "_mm_set1_ps";
+        }
         let function = self.function;
         let value = function.value(id);
         let cast = shuffle.family != domain;
@@ -1096,7 +1181,9 @@ impl Printer<'_> {
             if index > 0 {
                 line.text.push_str(", ");
             }
-            if shuffle.scalar {
+            if float_scalar {
+                self.lane_operand(line, operand, 32, TERNARY + 1);
+            } else if shuffle.scalar {
                 self.operand(line, operand, TERNARY + 1);
             } else if operand == ZERO {
                 let text = format!("_mm_setzero_{}()", shuffle.family.suffix());
@@ -1106,7 +1193,10 @@ impl Printer<'_> {
             }
         }
         if let Some((immediate, lanes)) = shuffle.immediate {
-            if lanes == 4 {
+            if lanes == 0 {
+                // A byte count.
+                let _ = write!(line.text, ", {immediate}");
+            } else if lanes == 4 {
                 let _ = write!(
                     line.text,
                     ", _MM_SHUFFLE({}, {}, {}, {})",
