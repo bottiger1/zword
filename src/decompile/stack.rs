@@ -151,6 +151,11 @@ impl<'a> Resolver<'a> {
             | Effect::X86Float { source, .. } => {
                 self.observe_value(source, binding, &mut accesses);
             }
+            Effect::X86FusedMultiplyAdd { operands, .. } => {
+                for operand in operands {
+                    self.observe_value(operand, binding, &mut accesses);
+                }
+            }
             Effect::X86BitTest {
                 target: Location::Memory { address, bits },
                 update,

@@ -799,3 +799,312 @@ fn the_host_executes_the_integer_operation_the_bytes_decode_to() {
     let sad = all.iter().find(|op| op.name == "psadbw").unwrap();
     assert_eq!((sad.register_native)(bytes(1), bytes(3)), 16 | (16 << 64));
 }
+
+/// VEX.128 forms and FMA3 fused multiply-adds of IR schema 63. The register
+/// form is `xmm1 <- op(xmm0, xmm1)` (the first source differs from the
+/// destination, and the second is the destination itself); the memory
+/// form `xmm1 <- op(xmm1, [rcx])`. The immediate shifts shift `xmm0`, then
+/// `xmm1` in place, VMOVSD and VMOVSS load in their memory form, and
+/// VMOVHLPS's memory slot is VMOVLPD.
+fn vex() -> Vec<Arithmetic> {
+    vec![
+        arithmetic!("vaddsd", [0xc5, 0xfb, 0x58, 0xc9], [0xc5, 0xf3, 0x58, 0x09]),
+        arithmetic!("vsubsd", [0xc5, 0xfb, 0x5c, 0xc9], [0xc5, 0xf3, 0x5c, 0x09]),
+        arithmetic!("vmulsd", [0xc5, 0xfb, 0x59, 0xc9], [0xc5, 0xf3, 0x59, 0x09]),
+        arithmetic!("vdivsd", [0xc5, 0xfb, 0x5e, 0xc9], [0xc5, 0xf3, 0x5e, 0x09]),
+        arithmetic!("vminsd", [0xc5, 0xfb, 0x5d, 0xc9], [0xc5, 0xf3, 0x5d, 0x09]),
+        arithmetic!("vmaxsd", [0xc5, 0xfb, 0x5f, 0xc9], [0xc5, 0xf3, 0x5f, 0x09]),
+        arithmetic!(
+            "vsqrtsd",
+            [0xc5, 0xfb, 0x51, 0xc9],
+            [0xc5, 0xf3, 0x51, 0x09]
+        ),
+        arithmetic!("vaddss", [0xc5, 0xfa, 0x58, 0xc9], [0xc5, 0xf2, 0x58, 0x09]),
+        arithmetic!("vsubss", [0xc5, 0xfa, 0x5c, 0xc9], [0xc5, 0xf2, 0x5c, 0x09]),
+        arithmetic!("vmulss", [0xc5, 0xfa, 0x59, 0xc9], [0xc5, 0xf2, 0x59, 0x09]),
+        arithmetic!("vdivss", [0xc5, 0xfa, 0x5e, 0xc9], [0xc5, 0xf2, 0x5e, 0x09]),
+        arithmetic!(
+            "vsqrtss",
+            [0xc5, 0xfa, 0x51, 0xc9],
+            [0xc5, 0xf2, 0x51, 0x09]
+        ),
+        arithmetic!(
+            "vcvtss2sd",
+            [0xc5, 0xfa, 0x5a, 0xc9],
+            [0xc5, 0xf2, 0x5a, 0x09]
+        ),
+        arithmetic!(
+            "vcvtsd2ss",
+            [0xc5, 0xfb, 0x5a, 0xc9],
+            [0xc5, 0xf3, 0x5a, 0x09]
+        ),
+        arithmetic!("vaddpd", [0xc5, 0xf9, 0x58, 0xc9], [0xc5, 0xf1, 0x58, 0x09]),
+        arithmetic!("vsubps", [0xc5, 0xf8, 0x5c, 0xc9], [0xc5, 0xf0, 0x5c, 0x09]),
+        arithmetic!("vmulpd", [0xc5, 0xf9, 0x59, 0xc9], [0xc5, 0xf1, 0x59, 0x09]),
+        arithmetic!("vdivps", [0xc5, 0xf8, 0x5e, 0xc9], [0xc5, 0xf0, 0x5e, 0x09]),
+        arithmetic!("vminpd", [0xc5, 0xf9, 0x5d, 0xc9], [0xc5, 0xf1, 0x5d, 0x09]),
+        arithmetic!("vmaxps", [0xc5, 0xf8, 0x5f, 0xc9], [0xc5, 0xf0, 0x5f, 0x09]),
+        arithmetic!("vandpd", [0xc5, 0xf9, 0x54, 0xc9], [0xc5, 0xf1, 0x54, 0x09]),
+        arithmetic!(
+            "vandnpd",
+            [0xc5, 0xf9, 0x55, 0xc9],
+            [0xc5, 0xf1, 0x55, 0x09]
+        ),
+        arithmetic!("vorps", [0xc5, 0xf8, 0x56, 0xc9], [0xc5, 0xf0, 0x56, 0x09]),
+        arithmetic!("vxorpd", [0xc5, 0xf9, 0x57, 0xc9], [0xc5, 0xf1, 0x57, 0x09]),
+        arithmetic!("vpaddq", [0xc5, 0xf9, 0xd4, 0xc9], [0xc5, 0xf1, 0xd4, 0x09]),
+        arithmetic!("vpsubd", [0xc5, 0xf9, 0xfa, 0xc9], [0xc5, 0xf1, 0xfa, 0x09]),
+        arithmetic!("vpand", [0xc5, 0xf9, 0xdb, 0xc9], [0xc5, 0xf1, 0xdb, 0x09]),
+        arithmetic!("vpor", [0xc5, 0xf9, 0xeb, 0xc9], [0xc5, 0xf1, 0xeb, 0x09]),
+        arithmetic!("vpxor", [0xc5, 0xf9, 0xef, 0xc9], [0xc5, 0xf1, 0xef, 0x09]),
+        arithmetic!(
+            "vpcmpeqd",
+            [0xc5, 0xf9, 0x76, 0xc9],
+            [0xc5, 0xf1, 0x76, 0x09]
+        ),
+        arithmetic!(
+            "vpunpckldq",
+            [0xc5, 0xf9, 0x62, 0xc9],
+            [0xc5, 0xf1, 0x62, 0x09]
+        ),
+        arithmetic!(
+            "vunpcklpd",
+            [0xc5, 0xf9, 0x14, 0xc9],
+            [0xc5, 0xf1, 0x14, 0x09]
+        ),
+        arithmetic!(
+            "vunpckhps",
+            [0xc5, 0xf8, 0x15, 0xc9],
+            [0xc5, 0xf0, 0x15, 0x09]
+        ),
+        arithmetic!(
+            "vpmuludq",
+            [0xc5, 0xf9, 0xf4, 0xc9],
+            [0xc5, 0xf1, 0xf4, 0x09]
+        ),
+        arithmetic!(
+            "vpminsw",
+            [0xc5, 0xf9, 0xea, 0xc9],
+            [0xc5, 0xf1, 0xea, 0x09]
+        ),
+        arithmetic!(
+            "vpackssdw",
+            [0xc5, 0xf9, 0x6b, 0xc9],
+            [0xc5, 0xf1, 0x6b, 0x09]
+        ),
+        arithmetic!(
+            "vcmpltsd",
+            [0xc5, 0xfb, 0xc2, 0xc9, 0x01],
+            [0xc5, 0xf3, 0xc2, 0x09, 0x01]
+        ),
+        arithmetic!(
+            "vcmpnlepd",
+            [0xc5, 0xf9, 0xc2, 0xc9, 0x06],
+            [0xc5, 0xf1, 0xc2, 0x09, 0x06]
+        ),
+        arithmetic!(
+            "vaddsubps",
+            [0xc5, 0xfb, 0xd0, 0xc9],
+            [0xc5, 0xf3, 0xd0, 0x09]
+        ),
+        arithmetic!(
+            "vhaddpd",
+            [0xc5, 0xf9, 0x7c, 0xc9],
+            [0xc5, 0xf1, 0x7c, 0x09]
+        ),
+        arithmetic!(
+            "vfmadd132sd",
+            [0xc4, 0xe2, 0xf9, 0x99, 0xc9],
+            [0xc4, 0xe2, 0xf1, 0x99, 0x09]
+        ),
+        arithmetic!(
+            "vfmadd213sd",
+            [0xc4, 0xe2, 0xf9, 0xa9, 0xc9],
+            [0xc4, 0xe2, 0xf1, 0xa9, 0x09]
+        ),
+        arithmetic!(
+            "vfmadd231sd",
+            [0xc4, 0xe2, 0xf9, 0xb9, 0xc9],
+            [0xc4, 0xe2, 0xf1, 0xb9, 0x09]
+        ),
+        arithmetic!(
+            "vfmsub213sd",
+            [0xc4, 0xe2, 0xf9, 0xab, 0xc9],
+            [0xc4, 0xe2, 0xf1, 0xab, 0x09]
+        ),
+        arithmetic!(
+            "vfnmadd231sd",
+            [0xc4, 0xe2, 0xf9, 0xbd, 0xc9],
+            [0xc4, 0xe2, 0xf1, 0xbd, 0x09]
+        ),
+        arithmetic!(
+            "vfnmsub132sd",
+            [0xc4, 0xe2, 0xf9, 0x9f, 0xc9],
+            [0xc4, 0xe2, 0xf1, 0x9f, 0x09]
+        ),
+        arithmetic!(
+            "vfmadd213ss",
+            [0xc4, 0xe2, 0x79, 0xa9, 0xc9],
+            [0xc4, 0xe2, 0x71, 0xa9, 0x09]
+        ),
+        arithmetic!(
+            "vfmsub231ss",
+            [0xc4, 0xe2, 0x79, 0xbb, 0xc9],
+            [0xc4, 0xe2, 0x71, 0xbb, 0x09]
+        ),
+        arithmetic!(
+            "vfmadd231pd",
+            [0xc4, 0xe2, 0xf9, 0xb8, 0xc9],
+            [0xc4, 0xe2, 0xf1, 0xb8, 0x09]
+        ),
+        arithmetic!(
+            "vfmsub213ps",
+            [0xc4, 0xe2, 0x79, 0xaa, 0xc9],
+            [0xc4, 0xe2, 0x71, 0xaa, 0x09]
+        ),
+        arithmetic!(
+            "vfnmadd132pd",
+            [0xc4, 0xe2, 0xf9, 0x9c, 0xc9],
+            [0xc4, 0xe2, 0xf1, 0x9c, 0x09]
+        ),
+        arithmetic!(
+            "vfnmsub231ps",
+            [0xc4, 0xe2, 0x79, 0xbe, 0xc9],
+            [0xc4, 0xe2, 0x71, 0xbe, 0x09]
+        ),
+        arithmetic!(
+            "vshufps",
+            [0xc5, 0xf8, 0xc6, 0xc9, 0x1b],
+            [0xc5, 0xf0, 0xc6, 0x09, 0x1b]
+        ),
+        arithmetic!("vmovsd", [0xc5, 0xfb, 0x10, 0xc9], [0xc5, 0xfb, 0x10, 0x09]),
+        arithmetic!("vmovss", [0xc5, 0xfa, 0x10, 0xc9], [0xc5, 0xfa, 0x10, 0x09]),
+        arithmetic!(
+            "vmovhlps",
+            [0xc5, 0xf8, 0x12, 0xc9],
+            [0xc5, 0xf1, 0x12, 0x09]
+        ),
+        arithmetic!(
+            "vpsrlq",
+            [0xc5, 0xf1, 0x73, 0xd0, 0x03],
+            [0xc5, 0xf1, 0x73, 0xd1, 0x03]
+        ),
+        arithmetic!(
+            "vpslld",
+            [0xc5, 0xf1, 0x72, 0xf0, 0x05],
+            [0xc5, 0xf1, 0x72, 0xf1, 0x05]
+        ),
+        arithmetic!(
+            "vpshufd",
+            [0xc5, 0xf9, 0x70, 0xc8, 0x4e],
+            [0xc5, 0xf9, 0x70, 0x09, 0x4e]
+        ),
+        arithmetic!(
+            "vcvtdq2pd",
+            [0xc5, 0xfa, 0xe6, 0xc8],
+            [0xc5, 0xfa, 0xe6, 0x09]
+        ),
+        arithmetic!(
+            "vcvttpd2dq",
+            [0xc5, 0xf9, 0xe6, 0xc8],
+            [0xc5, 0xf9, 0xe6, 0x09]
+        ),
+    ]
+}
+
+/// The emulated result of `fixture` over `input` and `destination`, or
+/// `None` when the emulator stops at an operation of a NaN, which it does
+/// not model for a fused multiply-add.
+fn emulated_or_nan_stop(fixture: &Fixture, input: u128, destination: u128) -> Option<u128> {
+    let arguments = [
+        format!("hex:{}", hex(input)),
+        format!("hex:{}", hex(destination)),
+    ];
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let (status, body) = go(fixture, &request(TEXT, &arguments));
+    if status != "complete" && format!("{body:?}").contains("NaN") {
+        return None;
+    }
+    Some(emulated_over(fixture, input, destination))
+}
+
+#[test]
+fn vex_forms_match_the_host_processor() {
+    if !std::arch::is_x86_feature_detected!("avx") || !std::arch::is_x86_feature_detected!("fma") {
+        return;
+    }
+    let inputs = inputs();
+    let mut compared = 0;
+    let mut skipped = 0;
+    for operation in vex() {
+        let fused = operation.name.starts_with("vfm") || operation.name.starts_with("vfnm");
+        let register = open(
+            &format!("emu-native-{}-register", operation.name),
+            &pe(&register_form(operation.register_bytes)),
+        );
+        let memory = open(
+            &format!("emu-native-{}-memory", operation.name),
+            &pe(&memory_form(operation.memory_bytes)),
+        );
+        for (index, &input) in inputs.iter().enumerate() {
+            for step in [3, 17] {
+                let destination = inputs[(index + step) % inputs.len()];
+                for (form, fixture, native) in [
+                    ("register", &register, operation.register_native),
+                    ("memory", &memory, operation.memory_native),
+                ] {
+                    let expected = native(input, destination);
+                    let actual = if fused {
+                        match emulated_or_nan_stop(fixture, input, destination) {
+                            Some(actual) => actual,
+                            None => {
+                                skipped += 1;
+                                continue;
+                            }
+                        }
+                    } else {
+                        emulated_over(fixture, input, destination)
+                    };
+                    assert_eq!(
+                        actual, expected,
+                        "{} ({form} form) of {input:#034x} with {destination:#034x}: emulator \
+                         {actual:#034x}, host {expected:#034x}",
+                        operation.name
+                    );
+                    compared += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(compared + skipped, 61 * 2 * 2 * inputs.len());
+    // Most fused cases have no NaN operand and are compared.
+    assert!(skipped < 11 * 2 * 2 * inputs.len() / 2, "{skipped} skipped");
+}
+
+#[test]
+fn the_host_executes_the_vex_form_the_bytes_decode_to() {
+    use iced_x86::{Decoder, DecoderOptions, EncodingKind};
+    for operation in vex() {
+        for bytes in [operation.register_bytes, operation.memory_bytes] {
+            let instruction = Decoder::with_ip(64, bytes, TEXT, DecoderOptions::NONE).decode();
+            assert_eq!(instruction.len(), bytes.len(), "{}", operation.name);
+            assert_eq!(
+                instruction.encoding(),
+                EncodingKind::VEX,
+                "{}",
+                operation.name
+            );
+            let mnemonic = format!("{:?}", instruction.mnemonic()).to_ascii_lowercase();
+            // VCMPLTSD and VCMPNLEPD are VCMPSD and VCMPPD with a predicate.
+            let mut name = operation
+                .name
+                .replace("vcmplt", "vcmp")
+                .replace("vcmpnle", "vcmp");
+            // VMOVHLPS has no memory form; its memory slot is VMOVLPD.
+            if name == "vmovhlps" && bytes == operation.memory_bytes {
+                name = "vmovlpd".to_owned();
+            }
+            assert_eq!(mnemonic, name, "{}", operation.name);
+        }
+    }
+}

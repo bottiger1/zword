@@ -46,6 +46,8 @@ mod x86_integer_bits;
 mod x86_simd;
 #[path = "x86_simd_shuffle.rs"]
 mod x86_simd_shuffle;
+#[path = "x86_vex.rs"]
+mod x86_vex;
 
 pub(crate) const LEGACY_IR_SCHEMA_VERSION: u32 = 7;
 pub(crate) const PREVIOUS_IR_SCHEMA_VERSION: u32 = 8;
@@ -134,6 +136,12 @@ pub(crate) const X86_PACKED_ARITHMETIC_IR_SCHEMA_VERSION: u32 = 61;
 /// PAVGW, PMULHW, PMULHUW, PMULUDQ, PMADDWD and PSADBW, as
 /// [`Value::PackedBinary`] (x86-64 ELF and PE32+ graphs).
 pub(crate) const X86_PACKED_INTEGER_IR_SCHEMA_VERSION: u32 = 62;
+/// VEX.128 (AVX) forms of the SSE instructions schemas 33 to 62 lift, with
+/// the three-operand forms reading their first source (VEX.vvvv) where the
+/// legacy form reads its destination (`crate::x86_vex`), and the FMA3
+/// fused multiply-adds on XMM registers ([`Effect::X86FusedMultiplyAdd`])
+/// (x86-64 ELF and PE32+ graphs).
+pub(crate) const X86_VEX_IR_SCHEMA_VERSION: u32 = 63;
 
 pub use crate::x86_32_abi::{I386Basis, I386Call, I386Kind};
 
@@ -186,6 +194,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | AARCH64_PE_GAPS_IR_SCHEMA_VERSION
             | X86_PACKED_ARITHMETIC_IR_SCHEMA_VERSION
             | X86_PACKED_INTEGER_IR_SCHEMA_VERSION
+            | X86_VEX_IR_SCHEMA_VERSION
     )
 }
 
@@ -1995,6 +2004,20 @@ pub enum X86FloatOp {
     /// RSQRTSS, IR schema 61: as `ReciprocalApprox`, of the reciprocal
     /// square root.
     ReciprocalSqrtApprox,
+    /// VFMADD/VFMSUB/VFNMADD/VFNMSUB 132/213/231 SS/SD, IR schema 63
+    /// ([`Effect::X86FusedMultiplyAdd`]): `a * b + c` of the low lanes,
+    /// rounded once, with the product negated when `negate_product` and
+    /// the addend when `negate_addend` (C's `fma(-a, b, -c)`).
+    FusedMultiplyAdd {
+        negate_product: bool,
+        negate_addend: bool,
+    },
+    /// The PS/PD forms of `FusedMultiplyAdd` on 128 bits, IR schema 63:
+    /// every lane as the scalar one.
+    PackedFusedMultiplyAdd {
+        negate_product: bool,
+        negate_addend: bool,
+    },
 }
 
 /// The predicate of a CMPPS/CMPPD/CMPSS/CMPSD immediate (Intel SDM table
@@ -2098,7 +2121,89 @@ impl X86FloatOp {
                     | Self::PackedCompareMask { .. }
                     | Self::PackedReciprocalApprox
                     | Self::PackedReciprocalSqrtApprox
+                    | Self::PackedFusedMultiplyAdd { .. }
             )
+    }
+
+    /// A fused multiply-add (IR schema 63), scalar or packed, and its
+    /// signs: whether the product and the addend are negated.
+    pub(crate) fn fused_signs(self) -> Option<(bool, bool)> {
+        match self {
+            Self::FusedMultiplyAdd {
+                negate_product,
+                negate_addend,
+            }
+            | Self::PackedFusedMultiplyAdd {
+                negate_product,
+                negate_addend,
+            } => Some((negate_product, negate_addend)),
+            _ => None,
+        }
+    }
+
+    /// The register root an [`Effect::X86Float`] of this operation reads
+    /// as its earlier value (the left operand and the lanes a scalar
+    /// operation keeps): `first` of a three-operand VEX form, otherwise
+    /// `register`; `None` when it reads none.
+    pub(crate) fn read_root<'a>(
+        self,
+        register: &'a RegisterSlice,
+        first: Option<&'a RegisterSlice>,
+    ) -> Option<&'a RegisterName> {
+        self.reads_register()
+            .then(|| first.map_or(&register.root, |first| &first.root))
+    }
+
+    /// Whether `first` of an [`Effect::X86Float`] has a shape its
+    /// documentation allows: absent, or for an operation that reads its
+    /// register (not a comparison or a conversion to an integer) a whole
+    /// XMM root other than `register`'s.
+    pub(crate) fn first_valid(
+        self,
+        register: &RegisterSlice,
+        first: Option<&RegisterSlice>,
+    ) -> bool {
+        first.is_none_or(|first| {
+            self.reads_register()
+                && !self.is_comparison()
+                && first.low_bit == 0
+                && first.bits == 128
+                && first.root.as_str().starts_with("xmm")
+                && first.root != register.root
+        })
+    }
+
+    /// Whether an [`Effect::X86FusedMultiplyAdd`] has a shape its
+    /// documentation allows: a fused operation on lanes of 32 or 64 bits,
+    /// an XMM root, and three operands of the lane width (scalar) or of
+    /// 128 bits (packed), each a register read or a memory read.
+    pub(crate) fn fused_valid(
+        self,
+        bits: u16,
+        register: &RegisterSlice,
+        operands: &[Value],
+    ) -> bool {
+        let width = match self {
+            Self::FusedMultiplyAdd { .. } => bits,
+            Self::PackedFusedMultiplyAdd { .. } => 128,
+            _ => return false,
+        };
+        matches!(bits, 32 | 64)
+            && register.low_bit == 0
+            && register.bits == 128
+            && register.root.as_str().starts_with("xmm")
+            && operands.len() == 3
+            && operands.iter().all(|operand| match operand {
+                Value::Read { location } => match location.as_ref() {
+                    Location::Register { slice } => {
+                        slice.low_bit == 0
+                            && u16::from(slice.bits) == width
+                            && slice.root.as_str().starts_with("xmm")
+                    }
+                    Location::Memory { bits, .. } => *bits == width,
+                },
+                _ => false,
+            })
     }
 
     /// A packed conversion (IR schema 48).
@@ -2125,6 +2230,7 @@ impl X86FloatOp {
                 Self::PackedSquareRoot
                     | Self::PackedReciprocalApprox
                     | Self::PackedReciprocalSqrtApprox
+                    | Self::PackedFusedMultiplyAdd { .. }
             )
     }
 
@@ -2639,12 +2745,37 @@ pub enum Effect {
     /// raises to the MXCSR flags, the pseudo-register `mxcsr_status`. A
     /// comparison writes the arithmetic flags. An unmasked exception
     /// (a fault) is outside the successful path modeled here.
+    ///
+    /// `first` (IR schema 63) is the first source of a three-operand VEX
+    /// form, an XMM root other than `register`: the operation reads it
+    /// where the legacy form reads `register`'s earlier value (the left
+    /// operand and the lanes a scalar operation keeps), and `register` is
+    /// only written. `None` reads `register` itself.
     X86Float {
         op: X86FloatOp,
         bits: u16,
         integer_bits: Option<u16>,
         register: RegisterSlice,
         source: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first: Option<Box<RegisterSlice>>,
+    },
+    /// An FMA3 fused multiply-add on XMM registers on the successful path
+    /// (IR schema 63): `op` is [`X86FloatOp::FusedMultiplyAdd`] or
+    /// [`X86FloatOp::PackedFusedMultiplyAdd`], which give the signs; the
+    /// product of `operands[0]` and `operands[1]`, plus `operands[2]`, is
+    /// rounded once. The operands are the values of the instruction's
+    /// 132, 213 or 231 order before it: the low lane of `bits` of an XMM
+    /// register or a memory read for the scalar form, 128 bits for the
+    /// packed form, which computes every lane of `bits`. `register` is the
+    /// destination XMM root (128 bits): the scalar result replaces its low
+    /// `bits` and keeps the others, the packed one replaces it. MXCSR is
+    /// read and updated as for [`Effect::X86Float`].
+    X86FusedMultiplyAdd {
+        op: X86FloatOp,
+        bits: u16,
+        register: RegisterSlice,
+        operands: Vec<Value>,
     },
     /// Canonical ENDBR64 CET marker, with no ordinary register, memory,
     /// or arithmetic flag effects.
@@ -4068,8 +4199,9 @@ fn packed_convert_candidate(record: &InstructionRecord) -> bool {
 }
 
 /// Whether IR schema 48 lifts a packed conversion of this graph that the
-/// earlier x86-64 schemas leave opaque. As for the VEX extraction of schema
-/// 46, only PE32+ x86-64 graphs select the schema.
+/// earlier x86-64 schemas leave opaque, or schema 63 its VEX.128 form. As
+/// for the VEX extraction of schema 46, only PE32+ x86-64 graphs select
+/// the schema.
 pub(crate) fn graph_has_x86_packed_convert(graph: &FunctionGraph) -> bool {
     graph.architecture == "x86_64"
         && graph.format == "pe"
@@ -4078,7 +4210,7 @@ pub(crate) fn graph_has_x86_packed_convert(graph: &FunctionGraph) -> bool {
             .iter()
             .flat_map(|block| &block.instructions)
             .any(|record| {
-                if !packed_convert_candidate(record) {
+                if !packed_convert_candidate(record) && !vex_candidate(record) {
                     return false;
                 }
                 let mut bytes = [0; 15];
@@ -4096,16 +4228,29 @@ pub(crate) fn graph_has_x86_packed_convert(graph: &FunctionGraph) -> bool {
                         .decode();
                 !instruction.is_invalid()
                     && instruction.len() == length
-                    && x86_simd::lift_packed_convert(&instruction).is_some()
+                    && (x86_simd::lift_packed_convert(&instruction).is_some()
+                        || x86_vex::same_operand_legacy(&instruction)
+                            .is_some_and(|legacy| x86_simd::lift_packed_convert(&legacy).is_some()))
             })
 }
 
-/// Whether IR schema 61 or 62 lifts an instruction of this x86-64 graph
-/// (ELF or PE) that the native schema leaves opaque: a packed arithmetic
-/// operation, compare mask or approximation, a packed integer instruction
-/// of schema 62, or (for an ELF graph, which no earlier row lifts them for)
-/// a packed conversion. Such a graph selects the x86 rows, which lift with
-/// schema 62.
+/// Whether the record's bytes begin with a VEX prefix (`C4` or `C5`), the
+/// cheap filter before decoding a VEX.128 packed conversion.
+fn vex_candidate(record: &InstructionRecord) -> bool {
+    record.flow == "next"
+        && record.bytes.len() == record.size as usize * 2
+        && record.size >= 4
+        && (record.bytes[..2].eq_ignore_ascii_case("c4")
+            || record.bytes[..2].eq_ignore_ascii_case("c5"))
+}
+
+/// Whether IR schema 61, 62 or 63 lifts an instruction of this x86-64
+/// graph (ELF or PE) that the native schema leaves opaque: a packed
+/// arithmetic operation, compare mask or approximation, a packed integer
+/// instruction of schema 62, a VEX.128 or FMA3 instruction of schema 63, or
+/// (for an ELF graph, which no earlier row lifts them for) a packed
+/// conversion. Such a graph selects the x86 rows, which lift with schema
+/// 63.
 pub(crate) fn graph_has_x86_packed_arithmetic(graph: &FunctionGraph) -> bool {
     graph.architecture == "x86_64"
         && matches!(graph.format.as_str(), "pe" | "elf")
@@ -4136,7 +4281,8 @@ pub(crate) fn graph_has_x86_packed_arithmetic(graph: &FunctionGraph) -> bool {
                     && (x86_simd::lift_packed_arithmetic(&instruction).is_some()
                         || x86_simd::lift_packed_integer(&instruction).is_some()
                         || x86_simd_shuffle::lift_duplicate(&instruction).is_some()
-                        || x86_simd::lift_packed_convert(&instruction).is_some())
+                        || x86_simd::lift_packed_convert(&instruction).is_some()
+                        || x86_vex::lifts(&instruction))
             })
 }
 

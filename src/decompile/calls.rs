@@ -1362,6 +1362,7 @@ pub(crate) fn packed_conversion(
         integer_bits,
         register,
         source,
+        first: None,
     } = effect.as_ref()
     else {
         return None;

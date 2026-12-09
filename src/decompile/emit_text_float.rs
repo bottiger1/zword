@@ -79,6 +79,15 @@ pub(super) fn packed_intrinsic(op: X86FloatOp, bits: u16) -> Option<String> {
         }
         X86FloatOp::PackedReciprocalApprox if bits == 32 => "rcp",
         X86FloatOp::PackedReciprocalSqrtApprox if bits == 32 => "rsqrt",
+        X86FloatOp::PackedFusedMultiplyAdd {
+            negate_product,
+            negate_addend,
+        } => match (negate_product, negate_addend) {
+            (false, false) => "fmadd",
+            (false, true) => "fmsub",
+            (true, false) => "fnmadd",
+            (true, true) => "fnmsub",
+        },
         _ => return None,
     };
     Some(format!("_mm_{name}_{kind}"))
@@ -859,6 +868,42 @@ impl Printer<'_> {
                         line.text.push_str(")))");
                     }
                 }
+            }
+            // VFMADD and its sign forms: C's `fma`, which rounds the
+            // product and the sum once as the instruction does; a negated
+            // operand is negated exactly.
+            (
+                X86FloatOp::FusedMultiplyAdd {
+                    negate_product,
+                    negate_addend,
+                },
+                &[a, b, c],
+            ) => {
+                let name = if bits == 32 { "fmaf" } else { "fma" };
+                self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                for (index, (operand, negate)) in
+                    [(a, negate_product), (b, false), (c, negate_addend)]
+                        .into_iter()
+                        .enumerate()
+                {
+                    if index > 0 {
+                        line.text.push_str(", ");
+                    }
+                    if negate {
+                        self.token(line, "-", TokenKind::Operator, value.origin, value.basis);
+                        // `- -x` must not read as a decrement.
+                        let inner = if self.leads_with_minus(operand, bits) {
+                            PRIMARY
+                        } else {
+                            UNARY
+                        };
+                        self.lane_operand(line, operand, bits, inner);
+                    } else {
+                        self.lane_operand(line, operand, bits, TERNARY + 1);
+                    }
+                }
+                line.text.push(')');
             }
             (X86FloatOp::CompareOrdered | X86FloatOp::CompareUnordered, &[a, b]) => {
                 let name = match (op, bits) {

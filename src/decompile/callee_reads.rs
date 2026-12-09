@@ -373,6 +373,7 @@ fn read_as_number(
             op,
             register,
             source,
+            first,
             ..
         } = effect.as_ref()
         else {
@@ -388,7 +389,8 @@ fn read_as_number(
         ) || op.is_approximation();
         let from_itself = matches!(source, Value::Read { location }
             if matches!(location.as_ref(), Location::Register { slice } if slice.root.as_str() == root));
-        !(unary && register.root.as_str() == root && !from_itself)
+        let kept = first.as_deref().unwrap_or(register);
+        !(unary && kept.root.as_str() == root && !from_itself)
     })
 }
 

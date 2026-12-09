@@ -3292,6 +3292,7 @@ impl Printer<'_> {
             integer_bits,
             register,
             source,
+            first: first_source,
         } = effect.as_ref()
         {
             if self.packed_conversion(line, id, effect.as_ref(), results) {
@@ -3307,7 +3308,9 @@ impl Printer<'_> {
                     continue;
                 }
                 let name = function.var_name(var);
-                let shown = (name == register.root && op.reads_register())
+                let shown = op
+                    .read_root(register, first_source.as_deref())
+                    .is_some_and(|read| name == *read)
                     || matches!(name.as_str(), "mxcsr" | "mxcsr_status");
                 if !shown {
                     continue;

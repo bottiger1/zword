@@ -98,6 +98,7 @@ fn a_zero_integer_width_in_a_float_conversion_is_unmodeled() {
         integer_bits: Some(0),
         register: slice("rax", 0, 64),
         source: constant(one, 64),
+        first: None,
     };
     unmodeled(&[x86], "cvtsd2si to 0 bits");
     let aarch64 = Effect::Aarch64FloatFixed {

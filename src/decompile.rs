@@ -938,7 +938,7 @@ fn render_instructions(
                     source,
                 } => expression.x86_bit_count(*op, destination, source),
                 // IR schema 33 only, which no legacy profile lifts.
-                Effect::X86Float { .. } => {
+                Effect::X86Float { .. } | Effect::X86FusedMultiplyAdd { .. } => {
                     output.result.unknown(
                         Some(instruction.address),
                         "x86 floating-point effects are outside the legacy renderer",

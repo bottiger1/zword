@@ -1198,9 +1198,9 @@ impl<'e, 'a> Run<'e, 'a> {
                 image,
                 // AArch64 code lifts with the newest A64 schema (system
                 // instructions, IR schema 47); x86-64 with the newest x86
-                // one (packed integers, IR schema 62).
+                // one (VEX.128 and FMA3, IR schema 63).
                 schema: if convention.x86() {
-                    crate::ir::X86_PACKED_INTEGER_IR_SCHEMA_VERSION
+                    crate::ir::X86_VEX_IR_SCHEMA_VERSION
                 } else {
                     // Interleaved structures and signed register-offset
                     // loads (IR schema 60) over the system schema 47.

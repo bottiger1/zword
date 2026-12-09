@@ -2306,6 +2306,82 @@ fn sse2_integer_operations_print_as_their_intrinsics() {
     }
 }
 
+/// `tests/fixtures/avx` (see its README): VEX.128 three-operand forms read
+/// their first source, and FMA3 fused multiply-adds print as `fma`, `fmaf`
+/// and `_mm_fmadd_pd`-style intrinsics with their operands in product
+/// order.
+#[test]
+fn avx_and_fma_forms_print_as_c() {
+    for (file, expected) in [
+        (
+            "vec.so",
+            vec![
+                (
+                    "0x19b0",
+                    "fma(_mm_cvtsd_f64(xmm1), _mm_cvtsd_f64(xmm0), _mm_cvtsd_f64(xmm2))",
+                ),
+                (
+                    "0x19c0",
+                    "fmaf(_mm_cvtss_f32(xmm1), _mm_cvtss_f32(xmm0), _mm_cvtss_f32(xmm2))",
+                ),
+                (
+                    "0x19d0",
+                    "fma(_mm_cvtsd_f64(xmm1), _mm_cvtsd_f64(xmm0), -_mm_cvtsd_f64(xmm2))",
+                ),
+                (
+                    "0x19f0",
+                    "fma(-_mm_cvtsd_f64(xmm1), _mm_cvtsd_f64(xmm0), -_mm_cvtsd_f64(xmm2))",
+                ),
+                (
+                    "0x1a40",
+                    "(_mm_cvtsd_f64(xmm0) - _mm_cvtsd_f64(xmm2)) / (_mm_cvtsd_f64(xmm1) - _mm_cvtsd_f64(xmm2))",
+                ),
+                ("0x1a60", "_mm_cvtss_f32(xmm1) + (float)_mm_cvtsd_f64(xmm0)"),
+                (
+                    "0x1a70",
+                    "/*double*/ uint64_t widen_sum(uint32_t rdi, uint128_t xmm0) {",
+                ),
+                ("0x1ae0", "return /*xmm0*/ _mm_fmadd_pd(xmm1, xmm0, xmm2);"),
+                ("0x1af0", "return /*xmm0*/ _mm_fnmsub_ps(xmm1, xmm0, xmm2);"),
+                ("0x1b00", "return /*xmm0*/ _mm_add_epi32(xmm1, xmm0);"),
+            ],
+        ),
+        (
+            "vec.dll",
+            vec![
+                (
+                    "0x180001050",
+                    "fma(fma(_mm_cvtsd_f64(xmm0), fma(_mm_cvtsd_f64(xmm0), 2.0 /* 0x180002000 */, 3.0 /* 0x180002008 */), 4.0 /* 0x180002010 */), _mm_cvtsd_f64(xmm0), 5.0 /* 0x180002018 */)",
+                ),
+                (
+                    "0x180001130",
+                    "_mm_fmadd_pd(*(__m128d*)rcx, *(__m128d*)rdx, *(__m128d*)r8)",
+                ),
+                (
+                    "0x180001190",
+                    "fma(*(double*)rcx, *(double*)rdx, *(double*)((uint64_t)rcx + 8) * *(double*)((uint64_t)rdx + 8))",
+                ),
+            ],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/avx")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(
+            &format!("onecall-avx_and_fma_forms_print_as_c-{file}"),
+            &bytes,
+        );
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for (address, line) in expected {
+            let text = complete_row(&rows, file, address);
+            assert!(text.contains(line), "{file} {address}: {line}\n{text}");
+        }
+    }
+}
+
 #[test]
 fn decompile_prints_the_quiet_view_unless_asked_for_the_verbose_text() {
     let bytes =

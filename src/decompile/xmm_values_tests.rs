@@ -1224,6 +1224,7 @@ mod native {
                 integer_bits,
                 register,
                 source,
+                first,
             } = effect.as_ref()
             else {
                 panic!("the case needs no {effect:?}")
@@ -1257,7 +1258,7 @@ mod native {
                 },
                 other => panic!("the case needs no {other:?}"),
             };
-            let left = read[register.root.as_str()];
+            let left = read[first.as_deref().unwrap_or(register).root.as_str()];
             let low = lane_operation(*op, *bits, *integer_bits, left, source);
             (left & !mask(*bits)) | low
         }

@@ -909,17 +909,20 @@ fn effect_access(
             integer_bits,
             register: slice,
             source,
+            first,
         } => {
             if schema_version < crate::ir::NATIVE_COVERAGE_IR_SCHEMA_VERSION
                 || !matches!(bits, 32 | 64)
                 || !crate::decompile::ssa_build::x86_float_valid(*op, *bits, *integer_bits, slice)
+                || !op.first_valid(slice, first.as_deref())
+                || (first.is_some() && schema_version < crate::ir::X86_VEX_IR_SCHEMA_VERSION)
             {
                 return Err(SsaIssue::SourceSchema);
             }
             value_reads([source], &mut access.reads, remaining_nodes)?;
             let root = register(&slice.root);
-            if op.reads_register() {
-                access.reads.insert(root.clone());
+            if let Some(read) = op.read_root(slice, first.as_deref()) {
+                access.reads.insert(register(read));
             }
             access.reads.insert(register("mxcsr"));
             access.reads.insert(register("mxcsr_status"));
@@ -929,6 +932,26 @@ fn effect_access(
             } else {
                 Writes::Many(Box::new([root, status]))
             };
+        }
+        Effect::X86FusedMultiplyAdd {
+            op,
+            bits,
+            register: slice,
+            operands,
+        } => {
+            if schema_version < crate::ir::X86_VEX_IR_SCHEMA_VERSION
+                || !op.fused_valid(*bits, slice, operands)
+            {
+                return Err(SsaIssue::SourceSchema);
+            }
+            value_reads(operands, &mut access.reads, remaining_nodes)?;
+            let root = register(&slice.root);
+            if !op.is_packed() {
+                access.reads.insert(root.clone());
+            }
+            access.reads.insert(register("mxcsr"));
+            access.reads.insert(register("mxcsr_status"));
+            access.writes = Writes::Many(Box::new([root, register("mxcsr_status")]));
         }
         Effect::X86WideMultiply {
             multiplier, bits, ..

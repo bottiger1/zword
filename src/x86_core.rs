@@ -99,6 +99,14 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
     if instruction.flow_control() != FlowControl::Next {
         return lift_control_flow(instruction, schema_version);
     }
+    // VEX.128 forms of the SSE instructions below and FMA3, from IR schema
+    // 63 only.
+    if schema_version >= super::X86_VEX_IR_SCHEMA_VERSION
+        && let Some(effects) =
+            super::x86_vex::lift(instruction, |legacy| lift_plain(legacy, schema_version))
+    {
+        return exact(effects);
+    }
     // SSE lane rearrangements, from IR schema 33 only (native profiles).
     if schema_version >= super::NATIVE_COVERAGE_IR_SCHEMA_VERSION
         && let Some(effects) = super::x86_simd_shuffle::lift(instruction)

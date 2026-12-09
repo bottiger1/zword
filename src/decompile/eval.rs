@@ -2089,12 +2089,13 @@ impl Machine {
                 integer_bits,
                 register,
                 source,
+                first,
             } if !op.is_packed() && !op.is_approximation() => {
                 let source = self.value(source)?;
                 let left = if op.to_integer() {
                     Some(0)
                 } else {
-                    self.register(&register.root)
+                    self.register(&first.as_deref().unwrap_or(register).root)
                 };
                 let result = match (left, source) {
                     (Some(left), Some(source)) => Some(
@@ -2138,19 +2139,51 @@ impl Machine {
                 bits,
                 register,
                 source,
+                first,
                 ..
             } if op.is_packed() && !op.is_packed_conversion() && !op.is_approximation() => {
                 let source = self.value(source)?;
-                let left = if op.reads_register() {
-                    self.register(&register.root)
-                } else {
-                    Some(0)
+                let left = match op.read_root(register, first.as_deref()) {
+                    Some(root) => self.register(root),
+                    None => Some(0),
                 };
                 let value = match (left, source) {
                     (Some(left), Some(source)) => Some(
                         x86_packed_arithmetic(*op, *bits, left, source)
                             .ok_or_else(|| Unmodeled("malformed x86 float effect".into()))?,
                     ),
+                    _ => None,
+                };
+                staged.mark(Key::Register("mxcsr_status".to_owned()), index);
+                staged.registers.push(("mxcsr_status".to_owned(), None));
+                self.stage_register(staged, index, register, value, false)?;
+            }
+            // A fused multiply-add: each lane rounded once.
+            Effect::X86FusedMultiplyAdd {
+                op,
+                bits,
+                register,
+                operands,
+            } => {
+                let mut values = [None; 3];
+                for (value, operand) in values.iter_mut().zip(operands) {
+                    *value = self.value(operand)?;
+                }
+                let kept = if op.is_packed() {
+                    Some(0)
+                } else {
+                    self.register(&register.root)
+                };
+                let value = match (values, kept) {
+                    ([Some(a), Some(b), Some(c)], Some(kept)) => {
+                        let result = x86_fused(*op, *bits, a, b, c)
+                            .ok_or_else(|| Unmodeled("x86 fused multiply-add of a NaN".into()))?;
+                        Some(if op.is_packed() {
+                            result
+                        } else {
+                            (kept & !mask(*bits)) | result
+                        })
+                    }
                     _ => None,
                 };
                 staged.mark(Key::Register("mxcsr_status".to_owned()), index);
@@ -2164,6 +2197,7 @@ impl Machine {
                 integer_bits,
                 register,
                 source,
+                ..
             } if matches!(
                 op,
                 X86FloatOp::PackedFromSigned | X86FloatOp::PackedWiden | X86FloatOp::PackedNarrow
@@ -2733,6 +2767,56 @@ pub(crate) fn x86_scalar_float(
     })
 }
 
+/// An FMA3 fused multiply-add ([`X86FloatOp::fused_signs`]) of the lanes
+/// of `bits` of `a`, `b` and `c` under the default MXCSR: `a * b + c` with
+/// the signs applied, rounded once to nearest even. A scalar operation
+/// gives the low lane, a packed one every lane of 128 bits. A result that
+/// is a NaN without a NaN operand (zero times infinity, opposite
+/// infinities) is the default NaN, the negative quiet NaN. `None` when an
+/// operand lane is a NaN (which NaN the processor propagates is not
+/// modeled) or for a malformed width.
+pub(crate) fn x86_fused(op: X86FloatOp, bits: u16, a: u128, b: u128, c: u128) -> Option<u128> {
+    let (negate_product, negate_addend) = op.fused_signs()?;
+    if !matches!(bits, 32 | 64) {
+        return None;
+    }
+    let count = if op.is_packed() { 128 / bits } else { 1 };
+    let lane = |value: u128, index: u16| (value >> (index * bits)) & mask(bits);
+    let mut result = 0u128;
+    for index in 0..count {
+        let (a, b, c) = (lane(a, index), lane(b, index), lane(c, index));
+        let value = if bits == 32 {
+            let [a, b, c] = [a, b, c].map(|value| f32::from_bits(value as u32));
+            if a.is_nan() || b.is_nan() || c.is_nan() {
+                return None;
+            }
+            let a = if negate_product { -a } else { a };
+            let c = if negate_addend { -c } else { c };
+            let fused = a.mul_add(b, c);
+            u128::from(if fused.is_nan() {
+                0xffc0_0000
+            } else {
+                fused.to_bits()
+            })
+        } else {
+            let [a, b, c] = [a, b, c].map(|value| f64::from_bits(value as u64));
+            if a.is_nan() || b.is_nan() || c.is_nan() {
+                return None;
+            }
+            let a = if negate_product { -a } else { a };
+            let c = if negate_addend { -c } else { c };
+            let fused = a.mul_add(b, c);
+            u128::from(if fused.is_nan() {
+                0xfff8_0000_0000_0000
+            } else {
+                fused.to_bits()
+            })
+        };
+        result |= value << (index * bits);
+    }
+    Some(result)
+}
+
 /// An SSE packed arithmetic operation or compare mask of IR schema 61
 /// (ADDPS to SQRTPD, ADDSUBPS, HADDPS, HSUBPS, CMPPS and their double
 /// forms) of the register's value `left` and `source`, under the default
@@ -2904,6 +2988,14 @@ fn value_op(
         ValueOp::PackedBinary { op, lane_bits } if packed_modeled(*op) => {
             packed_compare_add(*op, operands, bits, *lane_bits)?
         }
+        ValueOp::X86Float { op, bits: lane, .. } if op.fused_signs().is_some() => match operands {
+            [(Some(a), _), (Some(b), _), (Some(c), _)] => Some(
+                x86_fused(*op, *lane, *a, *b, *c)
+                    .ok_or_else(|| Unmodeled("x86 fused multiply-add of a NaN".into()))?,
+            ),
+            [_, _, _] => None,
+            _ => return unmodeled("x86 float operand count"),
+        },
         ValueOp::X86Float {
             op,
             bits: lane,

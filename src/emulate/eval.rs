@@ -1185,7 +1185,21 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 integer_bits,
                 register,
                 source,
-            } => self.x86_float(*op, *bits, *integer_bits, register, source)?,
+                first,
+            } => self.x86_float(
+                *op,
+                *bits,
+                *integer_bits,
+                register,
+                source,
+                first.as_deref(),
+            )?,
+            Effect::X86FusedMultiplyAdd {
+                op,
+                bits,
+                register,
+                operands,
+            } => self.x86_fused(*op, *bits, register, operands)?,
             Effect::Aarch64PointerAuth {
                 op,
                 pointer,
@@ -1841,6 +1855,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         integer_bits: Option<u16>,
         register: &RegisterSlice,
         source: &Value,
+        first: Option<&RegisterSlice>,
     ) -> Result<(), Stop> {
         self.notes.float = true;
         let mxcsr = self.machine.written("mxcsr").unwrap_or(0x1f80);
@@ -1861,7 +1876,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             self.write_root(&register.root, x86_packed_convert(op, bits, source));
             return Ok(());
         }
-        let left = self.machine.register_of(&register.root);
+        let left = self.machine.register_of(&first.unwrap_or(register).root);
         if op.is_packed() {
             let result = x86_packed_arithmetic(op, bits, left, source).ok_or_else(|| {
                 Stop::Unmodeled(format!("packed SSE operation {op:?} on lanes of {bits}"))
@@ -1879,10 +1894,23 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             | X86FloatOp::Maximum => {
                 let (a, b) = (float(left, bits), float(source, bits));
                 Some(match op {
-                    X86FloatOp::Add => a.op(b, |x, y| x + y),
-                    X86FloatOp::Subtract => a.op(b, |x, y| x - y),
-                    X86FloatOp::Multiply => a.op(b, |x, y| x * y),
-                    X86FloatOp::Divide => a.op(b, |x, y| x / y),
+                    // The SDM's NaN rule: the first operand's NaN, quieted,
+                    // before the source's (the host's operand order is the
+                    // compiler's choice).
+                    X86FloatOp::Add
+                    | X86FloatOp::Subtract
+                    | X86FloatOp::Multiply
+                    | X86FloatOp::Divide => {
+                        match crate::decompile::eval::x86_scalar_float(op, bits, None, left, source)
+                        {
+                            Some(crate::decompile::eval::ScalarFloat::Lane(lane)) => lane,
+                            _ => {
+                                return Err(Stop::Unmodeled(format!(
+                                    "SSE operation {op:?} on {bits} bits"
+                                )));
+                            }
+                        }
+                    }
                     // MINSS/MAXSS: the source when either is NaN or both are zero.
                     X86FloatOp::Minimum => {
                         if a.value() < b.value() {
@@ -1962,6 +1990,38 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             let merged = (left & !mask(bits)) | (result & mask(bits));
             self.write_root(&register.root, merged);
         }
+        Ok(())
+    }
+
+    /// An FMA3 fused multiply-add under the default MXCSR
+    /// (`crate::decompile::eval::x86_fused`).
+    fn x86_fused(
+        &mut self,
+        op: X86FloatOp,
+        bits: u16,
+        register: &RegisterSlice,
+        operands: &[Value],
+    ) -> Result<(), Stop> {
+        self.notes.float = true;
+        let mxcsr = self.machine.written("mxcsr").unwrap_or(0x1f80);
+        if mxcsr & 0xe040 != 0 {
+            return Err(Stop::Unmodeled(
+                "SSE arithmetic under a rounding mode other than nearest, or with DAZ or FTZ"
+                    .to_owned(),
+            ));
+        }
+        let [a, b, c] = operands else {
+            return Err(Stop::Unmodeled("fused multiply-add operands".to_owned()));
+        };
+        let (a, b, c) = (self.value(a)?, self.value(b)?, self.value(c)?);
+        let result = crate::decompile::eval::x86_fused(op, bits, a, b, c)
+            .ok_or_else(|| Stop::Unmodeled("a fused multiply-add of a NaN".to_owned()))?;
+        let merged = if op.is_packed() {
+            result
+        } else {
+            (self.machine.register_of(&register.root) & !mask(bits)) | result
+        };
+        self.write_root(&register.root, merged);
         Ok(())
     }
 
@@ -2234,19 +2294,6 @@ impl Float {
             u128::from((exact as f32).to_bits())
         } else {
             Self::encode(value, width)
-        }
-    }
-
-    fn op(self, other: Self, f: impl Fn(f64, f64) -> f64) -> u128 {
-        if self.width == 32 {
-            let (a, b) = (
-                f32::from_bits(self.bits as u32),
-                f32::from_bits(other.bits as u32),
-            );
-            // f32 arithmetic through f64 is exact for +,-,*,/ and rounds once.
-            u128::from((f(f64::from(a), f64::from(b)) as f32).to_bits())
-        } else {
-            Self::encode(f(self.value(), other.value()), 64)
         }
     }
 

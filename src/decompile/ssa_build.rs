@@ -2907,14 +2907,17 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             integer_bits,
             register: slice,
             source,
+            first,
         } => {
-            if !x86_float_valid(*op, *bits, *integer_bits, slice) {
+            if !x86_float_valid(*op, *bits, *integer_bits, slice)
+                || !op.first_valid(slice, first.as_deref())
+            {
                 return Err(Stop::Malformed);
             }
             value_reads([source], &mut reads)?;
             let root = register(&slice.root);
-            if op.reads_register() {
-                reads.insert(root.clone());
+            if let Some(read) = op.read_root(slice, first.as_deref()) {
+                reads.insert(register(read));
             }
             reads.insert(register("mxcsr"));
             reads.insert(register("mxcsr_status"));
@@ -2923,6 +2926,25 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             } else {
                 root
             });
+            writes.push(register("mxcsr_status"));
+        }
+        Effect::X86FusedMultiplyAdd {
+            op,
+            bits,
+            register: slice,
+            operands,
+        } => {
+            if !op.fused_valid(*bits, slice, operands) {
+                return Err(Stop::Malformed);
+            }
+            value_reads(operands, &mut reads)?;
+            let root = register(&slice.root);
+            if !op.is_packed() {
+                reads.insert(root.clone());
+            }
+            reads.insert(register("mxcsr"));
+            reads.insert(register("mxcsr_status"));
+            writes.push(root);
             writes.push(register("mxcsr_status"));
         }
         Effect::X86WideMultiply {

@@ -328,6 +328,13 @@ IR schema 62 lifts the legacy SSE2 packed integer instructions schema 61 leaves 
 - `PackedBinaryOp::apply` computes each operation; the IR and HIR evaluators and the emulator use it, checked against the processor in `emulate/tests/x86_native.rs`.
 - A Microsoft x64 function returning such a result in `xmm0` returns the whole register.
 
+
+## VEX.128 and FMA3 (x86-64, IR schema 63)
+
+IR schema 63 lifts the VEX-encoded 128-bit forms (AVX) of the SSE instructions schemas 33 to 62 lift, through the legacy lifters: a form with one operand more than its legacy form reads that operand (the VEX.vvvv first source, or the register an immediate shift reads) where the legacy form reads its destination, so `vsubsd xmm0, xmm1, xmm2` is `xmm1 - xmm2` with `xmm1`'s upper lane. `Effect::X86Float` names that register as `first`; a write of part of the destination takes the rest from it. Bits 255:128, which a VEX.128 form clears, are not tracked; 256-bit forms stay opaque. The FMA3 fused multiply-adds (`VFMADD`, `VFMSUB`, `VFNMADD`, `VFNMSUB` in the 132, 213 and 231 orders, SS/SD/PS/PD on XMM registers) are `Effect::X86FusedMultiplyAdd`, whose operands are listed in product order. The x86-64 rows lift with schema 63.
+
+- A fused multiply-add rounds once, so it prints as C's `fma(a, b, c)` (`fmaf` for single precision), never as `a * b + c`; the negated forms negate an operand exactly: `fma(a, b, -c)` (VFMSUB), `fma(-a, b, c)` (VFNMADD), `fma(-a, b, -c)` (VFNMSUB). The packed forms print as `_mm_fmadd_pd`, `_mm_fmsub_ps`, `_mm_fnmadd_pd`, `_mm_fnmsub_ps`.
+- The evaluators stop at a fused multiply-add of a NaN operand (which NaN the processor propagates is not modeled).
 ## Floating-point results (System V AMD64)
 
 A System V x86-64 function returns a `float` or `double` in `xmm0`, and nothing in the code says whether a value left there is one. Every return observes `xmm0` (`src/decompile/emit.rs` `sysv_float_result`):

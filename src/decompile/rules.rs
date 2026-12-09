@@ -180,8 +180,11 @@ pub const SIGNED_POWER_DIVISION: RuleId = 112;
 /// `x - (x / d) * d` as `x % d` (`constant_remainder`).
 pub const CONSTANT_REMAINDER: RuleId = 113;
 
+/// An FMA3 fused multiply-add as a value (`x86_fused_value`).
+pub const X86_FUSED_VALUE: RuleId = 114;
+
 /// One past the largest rule identifier.
-pub const RULE_ID_LIMIT: usize = 114;
+pub const RULE_ID_LIMIT: usize = 115;
 
 macro_rules! rule {
     ($id:ident, $kind:ident, $apply:ident) => {
@@ -281,6 +284,7 @@ pub static RULES: &[Rule] = &[
     rule!(BIT_TEST_UPDATE, Result, bit_test_update),
     rule!(X86_FLOAT_VALUE, Result, x86_float_value, condition),
     rule!(X86_PACKED_VALUE, Result, x86_packed_value, condition),
+    rule!(X86_FUSED_VALUE, Result, x86_fused_value, condition),
     rule!(X86_DIVIDE_VALUE, Result, x86_divide_value),
     rule!(X86_WIDE_MULTIPLY_VALUE, Result, x86_wide_multiply_value),
     rule!(UNSIGNED_CONSTANT_DIVISION, Bin, unsigned_constant_division),
@@ -1720,6 +1724,7 @@ fn x86_float_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
         integer_bits,
         register,
         source,
+        first,
     } = effect
     else {
         return None;
@@ -1727,6 +1732,7 @@ fn x86_float_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     if op.is_packed() || op == X86FloatOp::ToSigned || writes.len() != 1 {
         return None;
     }
+    let left_root = first.as_deref().unwrap_or(&register).root.clone();
     let mxcsr = cx.variable(&Variable::Register {
         root: "mxcsr".into(),
     })?;
@@ -1738,7 +1744,7 @@ fn x86_float_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let right = x86_float_source(cx, &source, source_bits, &reads, &args)?;
     let lane = |cx: &mut Cx<'_>| -> Option<(ValueId, ValueId)> {
         let var = cx.variable(&Variable::Register {
-            root: register.root.as_str().into(),
+            root: left_root.as_str().into(),
         })?;
         let whole = read_arg(&reads, &args, var)?;
         (cx.class(whole) == Class::Int && cx.bits(whole) == 128).then_some(())?;
@@ -1828,6 +1834,7 @@ fn x86_packed_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
         integer_bits,
         register,
         source,
+        first,
     } = effect
     else {
         return None;
@@ -1843,9 +1850,9 @@ fn x86_packed_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
         return None;
     }
     let right = x86_float_source(cx, &source, 128, &reads, &args)?;
-    let operands: Box<[ValueId]> = if op.reads_register() {
+    let operands: Box<[ValueId]> = if let Some(root) = op.read_root(&register, first.as_deref()) {
         let var = cx.variable(&Variable::Register {
-            root: register.root.as_str().into(),
+            root: root.as_str().into(),
         })?;
         let left = read_arg(&reads, &args, var)?;
         (cx.class(left) == Class::Int && cx.bits(left) == 128).then_some(())?;
@@ -1862,6 +1869,73 @@ fn x86_packed_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     Some(Action::Rewrite(Op::Intrinsic {
         name,
         args: operands,
+    }))
+}
+
+/// A result of an FMA3 fused multiply-add (IR schema 63) as values: the
+/// operation of its three operands ([`ValueOp::X86Float`] with
+/// [`X86FloatOp::FusedMultiplyAdd`] or its packed form) and, for the
+/// scalar form, the lane inserted into the register's other bits. Under
+/// the conditions of `x86_float_value`: nothing reads the MXCSR flags it
+/// adds to, and the MXCSR it reads is the function's entry value.
+fn x86_fused_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let Op::Result { of, index: 0 } = cx.op(v) else {
+        return None;
+    };
+    let (effect, reads, writes, args) = effect_of(cx, of)?;
+    let Effect::X86FusedMultiplyAdd {
+        op,
+        bits,
+        register,
+        operands,
+    } = effect
+    else {
+        return None;
+    };
+    if writes.len() != 1 || cx.bits(v) != 128 {
+        return None;
+    }
+    let mxcsr = cx.variable(&Variable::Register {
+        root: "mxcsr".into(),
+    })?;
+    let control = read_arg(&reads, &args, mxcsr)?;
+    if !matches!(cx.op(control), Op::LiveIn(var) if var == mxcsr) {
+        return None;
+    }
+    let width = if op.is_packed() { 128 } else { bits };
+    let mut values = Vec::with_capacity(3);
+    for operand in &operands {
+        values.push(x86_float_source(cx, operand, width, &reads, &args)?);
+    }
+    let whole = if op.is_packed() {
+        None
+    } else {
+        let var = cx.variable(&Variable::Register {
+            root: register.root.as_str().into(),
+        })?;
+        let whole = read_arg(&reads, &args, var)?;
+        (cx.class(whole) == Class::Int && cx.bits(whole) == 128).then_some(())?;
+        Some(whole)
+    };
+    let name = cx.value_intrinsic(ValueOp::X86Float {
+        op,
+        bits,
+        integer_bits: None,
+    })?;
+    let fused = Op::Intrinsic {
+        name,
+        args: values.into_boxed_slice(),
+    };
+    let Some(whole) = whole else {
+        cx.consume(of);
+        return Some(Action::Rewrite(fused));
+    };
+    let lane_value = cx.make(fused, bits, Class::Int)?;
+    cx.consume(of);
+    Some(Action::Rewrite(Op::Insert {
+        lo: 0,
+        into: whole,
+        v: lane_value,
     }))
 }
 
@@ -1888,6 +1962,7 @@ fn x86_packed_lane(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
         integer_bits: _,
         register,
         source,
+        first: None,
     } = effect
     else {
         return None;
@@ -1954,6 +2029,7 @@ fn x86_packed_zero_upper(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
         integer_bits,
         register,
         source,
+        first: None,
     } = effect
     else {
         return None;

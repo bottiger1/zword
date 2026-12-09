@@ -1848,6 +1848,7 @@ fn every_rule_keeps_the_value_on_all_8_bit_inputs() {
                 | X86_PACKED_LANE
                 | X86_PACKED_ZERO_UPPER
                 | X86_PACKED_VALUE
+                | X86_FUSED_VALUE
                 | X86_DIVIDE_VALUE
                 | X86_WIDE_MULTIPLY_VALUE
         ) {
@@ -1962,6 +1963,7 @@ fn every_rule_keeps_the_value_on_100_000_random_inputs_per_width() {
                 | X86_PACKED_LANE
                 | X86_PACKED_ZERO_UPPER
                 | X86_PACKED_VALUE
+                | X86_FUSED_VALUE
                 | X86_DIVIDE_VALUE
                 | X86_WIDE_MULTIPLY_VALUE
         ) {

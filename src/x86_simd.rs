@@ -194,6 +194,7 @@ pub(super) fn lift_float(instruction: &Instruction) -> Option<Vec<Effect>> {
         integer_bits,
         register,
         source: read(source),
+        first: None,
     }])
 }
 
@@ -238,6 +239,7 @@ pub(super) fn lift_packed_convert(instruction: &Instruction) -> Option<Vec<Effec
         integer_bits,
         register: xmm(destination, XMM_BITS),
         source: read(source),
+        first: None,
     }])
 }
 
@@ -323,6 +325,7 @@ pub(super) fn lift_packed_arithmetic(instruction: &Instruction) -> Option<Vec<Ef
         integer_bits: None,
         register: xmm(destination, XMM_BITS),
         source: read(source),
+        first: None,
     }])
 }
 
@@ -576,6 +579,7 @@ mod tests {
                         integer_bits,
                         register,
                         source,
+                        first: None,
                     },
                 ],
             ) => (*op, *bits, *integer_bits, register.clone(), source.clone()),
@@ -661,6 +665,7 @@ mod tests {
                         integer_bits,
                         register,
                         source,
+                        first: None,
                     },
                 ],
             ) => (*op, *bits, *integer_bits, register.clone(), source.clone()),
@@ -849,6 +854,7 @@ mod tests {
                         integer_bits: None,
                         register,
                         source,
+                        first: None,
                     },
                 ],
             ) => (*op, *bits, register.clone(), source.clone()),
