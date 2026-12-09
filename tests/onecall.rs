@@ -830,7 +830,7 @@ fn try_regions_mark_the_calls_their_landing_pads_cover() {
     };
     let three = text("0x1da0");
     for line in [
-        "    // try region 1 covers the calls of the next line: exceptions from its calls go to landing_pad_1dd1, which catches zoo::Animal, char const*, any type\n    uint64_t v1 = (uint32_t)risky(?);\n",
+        "    // try region 1 covers the calls of the next line: exceptions from its calls go to landing_pad_1dd1, which catches zoo::Animal, char const*, any type\n    uint64_t v1 = (uint32_t)risky(rdi);\n",
         "// landing pad 0x1dd1 (catch or filter, try region 1): ",
         "// observed: the action chain, in order: zoo::Animal (rdx = 3), char const* (rdx = 2), any type (rdx = 1)\n",
     ] {
@@ -898,7 +898,7 @@ fn calls_through_plt_entries_print_the_cxx_names_they_bind() {
             "0x1cd0",
             &[
                 "// name: zoo::Animal::walk\n",
-                "    return zoo::Animal::walk(?); /* tail call */\n",
+                "    return zoo::Animal::walk(rdi, rsi); /* tail call */\n",
             ],
         ),
     ] {
@@ -914,7 +914,8 @@ fn calls_through_plt_entries_print_the_cxx_names_they_bind() {
     // The symbol gives the count when it settles `this` and a hidden
     // result: a destructor takes `this` alone, so the register handed on
     // is shown. A non-const member may be static and may return a class
-    // through a hidden pointer: what it is handed on stays unknown.
+    // through a hidden pointer: what it is handed on is what the function
+    // the entry's relocation binds reads.
     let drop = text("0x1b60");
     assert!(
         drop.contains("    return zoo::Animal::~Animal(rdi); /* tail call */\n"),
@@ -923,15 +924,15 @@ fn calls_through_plt_entries_print_the_cxx_names_they_bind() {
     for (address, line) in [
         (
             "0x1b70",
-            "    return zoo::Animal::walk(?); /* tail call */\n",
+            "    return zoo::Animal::walk(rdi, rsi); /* tail call */\n",
         ),
         (
             "0x1b80",
-            "    return zoo::Animal::rest(?); /* tail call */\n",
+            "    return zoo::Animal::rest(rdi, rsi); /* tail call */\n",
         ),
         (
             "0x1bc0",
-            "    return zoo::Animal::operator_aS(?); /* tail call */\n",
+            "    return zoo::Animal::operator_aS(rdi, rsi); /* tail call */\n",
         ),
     ] {
         let shown = text(address);

@@ -77,7 +77,7 @@ const ARC_CONTRACT_NAMES_VERSION: &str = "callee-names-v11";
 /// graph artifacts and function indexes keep their identifiers. Bump it in
 /// every change that alters what a native profile prints, so results stored
 /// by an earlier build are recomputed instead of served.
-pub const FORK_REVISION: &str = "fork/58";
+pub const FORK_REVISION: &str = "fork/59";
 /// Symbol rows read in all.
 const MAX_SYMBOL_ROWS: usize = 1_000_000;
 /// Name text kept from the symbol tables in all.
@@ -569,6 +569,14 @@ pub struct CalleeNames {
     /// defines (see `Builder::elf_stubs`): they name calls, but a jump to
     /// one is not taken for a tail call by their name alone.
     defined_stubs: BTreeSet<u64>,
+    /// The function of the image such a PLT entry, or an ELF import slot
+    /// whose relocation binds a symbol the image defines, reaches: the one
+    /// start a defined function symbol of that name gives. Their argument
+    /// reads are that function's.
+    bound_functions: HashMap<u64, u64>,
+    /// Every ELF import slot (relocation-bound GOT entry): a slot not in
+    /// `bound_functions` has no body to read.
+    elf_slots: BTreeSet<u64>,
     /// Import slots of data objects (ELF `STT_OBJECT` imports): the slot
     /// holds the variable's address, so a call through the pointer the
     /// variable holds is a call through the variable.
@@ -1257,6 +1265,7 @@ impl CalleeNames {
             guard_dispatch_starts: BTreeSet::new(),
             guard_dispatch_slots: BTreeSet::new(),
             defined_stubs: BTreeSet::new(),
+            elf_slots: Vec::new(),
         };
         builder.go(image);
         match image.info.format.as_str() {
@@ -1843,7 +1852,22 @@ impl CalleeSource for CalleeNames {
         self.objc_classes.get(&slot).map(|class| class.to_string())
     }
 
+    /// A PLT entry or an import slot bound to a function the image defines
+    /// reads what that function reads, unless another module interposes it:
+    /// only reads without a skipped register before the last are taken
+    /// from there. Another import slot has no body.
     fn argument_reads(&self, address: u64, convention: crate::ir::CallConvention) -> Option<u32> {
+        let address = match self.bound_functions.get(&address) {
+            Some(&function) => {
+                let mask = self.reads.as_ref()?.argument_reads(function, convention)?;
+                let integer = mask & ((1 << super::callee_reads::FLOAT_READS_SHIFT) - 1);
+                return (integer & integer.wrapping_add(1) == 0).then_some(mask);
+            }
+            None if self.elf_slots.contains(&address) || self.slots.contains_key(&address) => {
+                return None;
+            }
+            None => address,
+        };
         self.reads.as_ref()?.argument_reads(address, convention)
     }
 
@@ -2702,6 +2726,9 @@ struct Builder {
     guard_dispatch_starts: BTreeSet<u64>,
     guard_dispatch_slots: BTreeSet<u64>,
     defined_stubs: BTreeSet<u64>,
+    /// ELF import slots and the symbol their relocation binds, the image's
+    /// own symbols included (see `Builder::elf_stubs`).
+    elf_slots: Vec<(u64, String)>,
 }
 
 #[derive(Clone, Copy)]
@@ -3766,6 +3793,7 @@ impl Builder {
         for (slot, bound) in image.import_slots() {
             if let Some((name, _)) = &bound.name {
                 named.entry(*slot).or_insert_with(|| (name.clone(), false));
+                self.elf_slots.push((*slot, name.clone()));
             }
         }
         if named.is_empty() {
@@ -3828,12 +3856,45 @@ impl Builder {
         }
     }
 
+    /// The function each ELF import slot and each PLT entry of a defined
+    /// symbol reaches (`CalleeNames::bound_functions`): the start of the one
+    /// defined function symbol of the bound name; none when no symbol or
+    /// several starts carry it.
+    fn bound_functions(&self) -> HashMap<u64, u64> {
+        let mut starts: HashMap<&str, Option<u64>> = HashMap::new();
+        for (address, source, raw, _) in &self.candidates {
+            if *source == NameSource::Symbol {
+                let start = starts.entry(raw.as_str()).or_insert(Some(*address));
+                if *start != Some(*address) {
+                    *start = None;
+                }
+            }
+        }
+        let start = |name: &str| starts.get(name).copied().flatten();
+        let mut bound = HashMap::new();
+        for (slot, name) in &self.elf_slots {
+            if let Some(function) = start(name) {
+                bound.insert(*slot, function);
+            }
+        }
+        for (address, source, raw, _) in &self.candidates {
+            if *source == NameSource::ImportStub
+                && self.defined_stubs.contains(address)
+                && let Some(function) = start(raw)
+            {
+                bound.insert(*address, function);
+            }
+        }
+        bound
+    }
+
     fn finish(mut self, image: &Image) -> CalleeNames {
         // One name per address: the most authoritative source, then the
         // smallest name, so the choice does not depend on table order.
         self.candidates
             .sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
         go_abi_suffixes(&mut self.candidates, &self.format);
+        let bound_functions = self.bound_functions();
         self.candidates.dedup_by_key(|candidate| candidate.0);
         self.slots.sort();
         self.darwin_stack_checks.retain(|slot| {
@@ -3906,6 +3967,8 @@ impl Builder {
             guard_dispatch_starts: self.guard_dispatch_starts,
             guard_dispatch_slots: self.guard_dispatch_slots,
             defined_stubs: self.defined_stubs,
+            bound_functions,
+            elf_slots: self.elf_slots.into_iter().map(|(slot, _)| slot).collect(),
             data_slots: self
                 .data_slots
                 .into_iter()

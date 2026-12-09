@@ -2955,6 +2955,26 @@ fn reads_are_asked(convention: CallConvention) -> bool {
     )
 }
 
+/// The address whose argument reads a call's callee has: a direct
+/// target, or under System V a loader-bound import slot the call goes
+/// through (an ELF PLT entry the graph follows), for which the name source
+/// answers with the function the slot's relocation binds when the image
+/// defines it.
+fn reads_address(function: &Function, site: &CallSite, convention: CallConvention) -> Option<u64> {
+    match site.target {
+        Target::Direct { address } => Some(address),
+        Target::Indirect { value } if convention == CallConvention::SysvAmd64 => {
+            loaded_slot(function, value).filter(|slot| {
+                function
+                    .imports
+                    .iter()
+                    .any(|transfer| transfer.target.slot_address == *slot)
+            })
+        }
+        Target::Indirect { .. } => None,
+    }
+}
+
 /// The argument count a callee's own reads give a call that shows no
 /// argument otherwise: up to the last argument register the callee reads,
 /// when the caller hands every register up to it in a known state. The
@@ -2968,9 +2988,7 @@ fn read_arguments(
     callees: &dyn CalleeSource,
     calls_at: &BTreeSet<InsnIx>,
 ) -> Option<Vec<RecoveredArg>> {
-    let Target::Direct { address } = site.target else {
-        return None;
-    };
+    let address = reads_address(function, site, convention)?;
     if !reads_are_asked(convention) {
         return None;
     }
@@ -3212,12 +3230,9 @@ fn sysv_float_arguments(
     if entries.iter().all(Option::is_none) {
         return Vec::new();
     }
-    let reads = match site.target {
-        Target::Direct { address } => callees
-            .argument_reads(address, CallConvention::SysvAmd64)
-            .map_or(0, |mask| mask >> super::callee_reads::FLOAT_READS_SHIFT),
-        _ => 0,
-    };
+    let reads = reads_address(function, site, CallConvention::SysvAmd64)
+        .and_then(|address| callees.argument_reads(address, CallConvention::SysvAmd64))
+        .map_or(0, |mask| mask >> super::callee_reads::FLOAT_READS_SHIFT);
     let count = entries
         .iter()
         .enumerate()
