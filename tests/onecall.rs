@@ -1366,6 +1366,11 @@ fn sse_packed_operations_print_as_their_intrinsics() {
             "vec.so",
             vec![
                 ("0x1950", "return /*xmm0*/ _mm_add_ps(xmm0, xmm1);"),
+                ("0x1950", "/*xmm0*/ __m128 add4(__m128 xmm0, __m128 xmm1) {"),
+                (
+                    "0x1970",
+                    "/*xmm0*/ __m128d mul2(__m128d xmm0, __m128d xmm1) {",
+                ),
                 ("0x1970", "return /*xmm0*/ _mm_mul_pd(xmm0, xmm1);"),
                 (
                     "0x1980",
@@ -1382,19 +1387,15 @@ fn sse_packed_operations_print_as_their_intrinsics() {
                     "return /*float*/ __float_bits(_mm_cvtss_f32(_mm_rsqrt_ss(xmm0)));",
                 ),
                 ("0x19e0", "return /*xmm0*/ _mm_cmpunord_pd(xmm0, xmm1);"),
-                (
-                    "0x19f0",
-                    "(!(_mm_cvtss_f32(xmm0) < _mm_cvtss_f32(xmm1)) ? 0xffffffff : 0)",
-                ),
+                ("0x19f0", "return /*xmm0*/ _mm_cmpnlt_ss(xmm0, xmm1);"),
                 ("0x1a00", "return /*xmm0*/ _mm_hadd_ps(xmm0, xmm1);"),
                 ("0x1a10", "return /*xmm0*/ _mm_addsub_pd(xmm0, xmm1);"),
-                (
-                    "0x1a40",
-                    "*(uint128_t*)v5 = _mm_mul_ps(*(uint128_t*)v5, v3);",
-                ),
-                ("0x1ac0", "_mm_add_pd(*(uint128_t*)v5, _mm_mul_pd("),
+                ("0x1a40", "*(__m128*)v5 = _mm_mul_ps(*(__m128*)v5, v3);"),
+                ("0x1ac0", "_mm_add_pd(*(__m128d*)v5, _mm_mul_pd("),
                 ("0x1b70", "return /*xmm0*/ _mm_cvtepi32_ps(xmm0);"),
+                ("0x1b70", "/*xmm0*/ __m128 from_ints(__m128i xmm0) {"),
                 ("0x1b80", "return /*xmm0*/ _mm_cvttps_epi32(xmm0);"),
+                ("0x1b80", "/*xmm0*/ __m128i to_ints(__m128 xmm0) {"),
             ],
         ),
         (
@@ -1402,21 +1403,21 @@ fn sse_packed_operations_print_as_their_intrinsics() {
             vec![
                 (
                     "0x180001000",
-                    "return /*xmm0*/ _mm_add_ps(*(uint128_t*)rcx, *(uint128_t*)rdx);",
+                    "return /*xmm0*/ _mm_add_ps(*(__m128*)rcx, *(__m128*)rdx);",
                 ),
                 (
                     "0x180001090",
-                    "return /*xmm0*/ _mm_cmpunord_pd(*(uint128_t*)rdx, *(uint128_t*)rcx);",
+                    "return /*xmm0*/ _mm_cmpunord_pd(*(__m128d*)rdx, *(__m128d*)rcx);",
                 ),
                 (
                     "0x1800010a0",
-                    "(!(_mm_cvtss_f32(v1) < *(float*)rdx) ? 0xffffffff : 0)",
+                    "return /*xmm0*/ _mm_cmpnlt_ss(v1, _mm_set_ss(*(float*)rdx));",
                 ),
                 (
                     "0x1800010d0",
-                    "*(uint128_t*)rcx = _mm_add_ps(*(uint128_t*)r8, *(uint128_t*)rdx);",
+                    "*(__m128*)rcx = _mm_add_ps(*(__m128*)r8, *(__m128*)rdx);",
                 ),
-                ("0x180001170", "_mm_add_pd(*(uint128_t*)v5, _mm_mul_pd("),
+                ("0x180001170", "_mm_add_pd(*(__m128d*)v5, _mm_mul_pd("),
             ],
         ),
     ] {
@@ -1435,6 +1436,95 @@ fn sse_packed_operations_print_as_their_intrinsics() {
         for (address, line) in expected {
             let text = complete_row(&rows, file, address);
             assert!(text.contains(line), "{file} {address}: {text}");
+        }
+    }
+}
+
+/// `tests/fixtures/sse_vectors` (see its README): 128-bit values print
+/// with the vector type of the operations that define or read them, the
+/// bitwise operations of typed vectors as their intrinsics, and a value
+/// that changes type through a cast intrinsic.
+#[test]
+fn sse_vectors_print_with_their_vector_types() {
+    for (file, expected) in [
+        (
+            "vectors.so",
+            vec![
+                (
+                    "0x26f0",
+                    "/*xmm0*/ __m128 masked_add(__m128 xmm0, __m128 xmm1, __m128 xmm2) {",
+                ),
+                (
+                    "0x26f0",
+                    "return /*xmm0*/ _mm_add_ps(xmm0, _mm_and_ps(xmm1, xmm2));",
+                ),
+                (
+                    "0x2700",
+                    "return /*xmm0*/ _mm_and_ps(_mm_cmpnlt_ps(xmm0, xmm1), *(__m128*)",
+                ),
+                (
+                    "0x2730",
+                    "return /*xmm0*/ _mm_add_ps(_mm_or_ps(_mm_andnot_ps(xmm0, xmm2), _mm_and_ps(xmm1, xmm0)), xmm1);",
+                ),
+                (
+                    "0x2750",
+                    "/*xmm0*/ __m128d magnitude_sum(__m128d xmm0, __m128d xmm1) {",
+                ),
+                (
+                    "0x2750",
+                    "return /*xmm0*/ _mm_add_pd(_mm_and_pd(xmm0, *(__m128d*)",
+                ),
+                ("0x2770", "__m128i v1 = _mm_cvttps_epi32(xmm0);"),
+                (
+                    "0x2770",
+                    "return /*xmm0*/ _mm_mul_ps(_mm_castsi128_ps(v1), xmm1);",
+                ),
+                (
+                    "0x2780",
+                    "return /*xmm0*/ _mm_mul_ps(_mm_set_ss(_mm_cvtss_f32(xmm0)), xmm1);",
+                ),
+                (
+                    "0x27a0",
+                    "return (uint32_t)_mm_cvtsi128_si32(_mm_castps_si128(_mm_add_ps(xmm0, xmm1)));",
+                ),
+                // Only bitwise operations: the vector type is not known.
+                (
+                    "0x26d0",
+                    "/*xmm0*/ uint128_t flip_signs(uint128_t xmm0, uint128_t xmm1) {",
+                ),
+            ],
+        ),
+        (
+            "vectors.dll",
+            vec![
+                ("0x180001050", "return /*xmm0*/ _mm_and_ps(_mm_cmpnlt_ps("),
+                ("0x180001080", "__m128 v2 = *(__m128*)rcx;"),
+                (
+                    "0x180001080",
+                    "_mm_or_ps(_mm_andnot_ps(v2, *(__m128*)r8), _mm_and_ps(v1, v2))",
+                ),
+                (
+                    "0x1800010c0",
+                    "__m128i v1 = _mm_cvttps_epi32(*(__m128*)(rcx));",
+                ),
+                (
+                    "0x1800010c0",
+                    "return /*xmm0*/ _mm_mul_ps(_mm_castsi128_ps(v1), *(__m128*)rdx);",
+                ),
+            ],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/sse_vectors")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-sse-vectors-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for (address, line) in expected {
+            let text = complete_row(&rows, file, address);
+            assert!(text.contains(line), "{file} {address}: {line}\n{text}");
         }
     }
 }

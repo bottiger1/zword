@@ -977,7 +977,7 @@ fn packed_float_operations_keep_the_ir_values() {
                 &[0x0f, 0x11, 0x01],
                 RET,
             ]),
-            &["_mm_cmpunord_ps", "!(", "? 0xffffffff : 0", "== "],
+            &["_mm_cmpunord_ps", "_mm_cmpnle_ss(v1, ", "_mm_cmpeq_sd("],
         ),
     ];
     for (name, graph, expected) in &cases {

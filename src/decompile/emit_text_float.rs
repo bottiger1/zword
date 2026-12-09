@@ -239,6 +239,7 @@ impl Printer<'_> {
             .copied()
             .flatten()
             .map(float_type)
+            .or_else(|| self.vector_var_type(var))
     }
 
     /// `__float_bits(x)`: the bits of a lane where an integer is read.
@@ -447,7 +448,10 @@ impl Printer<'_> {
         };
         self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
         line.text.push('(');
-        self.operand(line, id, TOP);
+        match super::vector::Domain::of_float(bits) {
+            Some(domain) => self.vector_operand(line, id, domain, TOP),
+            None => self.operand(line, id, TOP),
+        }
         line.text.push(')');
     }
 
@@ -737,11 +741,15 @@ impl Printer<'_> {
                 };
                 self.token(line, &name, TokenKind::Intrinsic, value.origin, value.basis);
                 line.text.push('(');
+                let domain = super::vector::Domain::of_float(bits);
                 for (index, &arg) in args.iter().enumerate() {
                     if index > 0 {
                         line.text.push_str(", ");
                     }
-                    self.operand(line, arg, TERNARY + 1);
+                    match domain {
+                        Some(domain) => self.vector_operand(line, arg, domain, TERNARY + 1),
+                        None => self.operand(line, arg, TERNARY + 1),
+                    }
                 }
                 line.text.push(')');
             }

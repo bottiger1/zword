@@ -1280,7 +1280,8 @@ fn x86_mask_lane(function: &Function, value: ValueId) -> bool {
 }
 
 /// Whether the XMM register value `value` is the result of an SSE packed
-/// operation (IR schemas 48 and 61) on every path: a 16-byte vector.
+/// operation (IR schemas 48 and 61) on every path, or a bitwise operation
+/// on one: a 16-byte vector.
 pub(crate) fn packed_vector(function: &Function, value: ValueId) -> bool {
     fn packed(function: &Function, value: ValueId, depth: u8) -> bool {
         match &function.value(value).op {
@@ -1305,6 +1306,11 @@ pub(crate) fn packed_vector(function: &Function, value: ValueId) -> bool {
                 .all(|&(_, input)| input == value || packed(function, input, depth + 1)),
             // CMPSS/CMPSD: the mask lane with the register's other lanes.
             Op::Insert { lo: 0, v, .. } => x86_mask_lane(function, *v),
+            // A bitwise operation on such a vector (a compare mask selecting
+            // lanes) is one.
+            Op::Bin(BinaryOp::And | BinaryOp::Or | BinaryOp::Xor, a, b) if depth < 4 => {
+                packed(function, *a, depth + 1) || packed(function, *b, depth + 1)
+            }
             _ => false,
         }
     }

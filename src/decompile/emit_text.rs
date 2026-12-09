@@ -27,6 +27,9 @@ mod casts;
 #[path = "emit_text_float.rs"]
 mod float;
 
+#[path = "emit_text_vector.rs"]
+mod vector;
+
 use serde::Serialize;
 
 use crate::ir::{
@@ -465,6 +468,13 @@ struct Printer<'a> {
     float_ok: bool,
     /// The next dereference reads or writes a lane of this width.
     deref_float: Option<u16>,
+    /// The vector type of each 128-bit value and variable
+    /// (`vector::vectors`).
+    vectors: vector::Vectors,
+    /// The next dereference reads or writes a vector of this type.
+    deref_vector: Option<vector::Domain>,
+    /// A memory source operand is printed as a vector of this type.
+    vector_source: Option<vector::Domain>,
 }
 
 /// What a value is given to, for the readable-text layer's implicit
@@ -906,7 +916,9 @@ impl Printer<'_> {
         if let Some(var) = self.tree.var(id) {
             self.var_read(line, var, id);
         } else if self.function.value(id).op.is_leaf() {
-            self.leaf(line, id);
+            if !(self.bits(id) == 128 && self.vector_operation(line, id)) {
+                self.leaf(line, id);
+            }
         } else {
             self.operation(line, id, min);
         }
@@ -1813,6 +1825,9 @@ impl Printer<'_> {
         if self.readable_text && self.readable_operation(line, id, min) {
             return;
         }
+        if bits == 128 && self.vector_operation(line, id) {
+            return;
+        }
         match &value.op {
             Op::Const(_) | Op::LiveIn(_) | Op::Unknown { .. } => self.leaf(line, id),
             Op::Bin(op, a, b) => self.binary(line, id, *op, *a, *b, min),
@@ -1875,6 +1890,7 @@ impl Printer<'_> {
                     self.call_like(line, id, &name, &[*v]);
                 }
             }
+            Op::Extract { lo: 0, .. } if self.vector_low_integer(line, id) => {}
             Op::Extract { lo: 0, .. } if self.inferred() && self.inferred_cut(line, id, min) => {}
             Op::Extract { lo, v } => {
                 let from = self.bits(*v);
@@ -2177,7 +2193,11 @@ impl Printer<'_> {
         // A lane read or written through a named object is that object's
         // bits read as the lane type (`*(float*)&local_18`); a lane
         // through any other address is a `float *` dereference.
-        let float = self.deref_float.take().map(float::float_type);
+        let float = self
+            .deref_float
+            .take()
+            .map(float::float_type)
+            .or_else(|| self.deref_vector.take().map(vector::Domain::type_name));
         let float_prefix = |printer: &mut Self, line: &mut Line| {
             if let Some(float) = float {
                 let text = format!("*({float}*)&");
@@ -3050,18 +3070,44 @@ impl Printer<'_> {
         let IrValue::Read { location } = source else {
             return false;
         };
-        let Location::Register { slice } = location.as_ref() else {
+        if !entry_mxcsr {
             return false;
+        }
+        let Location::Register { slice } = location.as_ref() else {
+            // A memory source: the vector there, of the type the
+            // conversion reads.
+            let (Location::Memory { .. }, Some(domain)) =
+                (location.as_ref(), vector::conversion_source(*op, *bits))
+            else {
+                return false;
+            };
+            let at = line.text.len();
+            let tokens = line.tokens.len();
+            self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+            line.text.push('(');
+            self.vector_source = Some(domain);
+            let shown = self.source_operand(line, source, 128, reads, args, false);
+            self.vector_source = None;
+            if !shown {
+                line.text.truncate(at);
+                line.tokens.truncate(tokens);
+                return false;
+            }
+            line.text.push(')');
+            return true;
         };
         let Some(operand) = read_of(slice.root.as_str()) else {
             return false;
         };
-        if !entry_mxcsr || slice.low_bit != 0 || self.bits(operand) != 128 {
+        if slice.low_bit != 0 || self.bits(operand) != 128 {
             return false;
         }
         self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
         line.text.push('(');
-        self.operand(line, operand, TOP);
+        match vector::conversion_source(*op, *bits) {
+            Some(domain) => self.vector_operand(line, operand, domain, TOP),
+            None => self.operand(line, operand, TOP),
+        }
         line.text.push(')');
         true
     }
@@ -3254,7 +3300,14 @@ impl Printer<'_> {
                         if separate {
                             line.text.push_str(", ");
                         }
-                        let _ = write!(line.text, "src=*({}*)", type_name(bits));
+                        match self.vector_source {
+                            Some(domain) => {
+                                let _ = write!(line.text, "*({}*)", domain.type_name());
+                            }
+                            None => {
+                                let _ = write!(line.text, "src=*({}*)", type_name(bits));
+                            }
+                        }
                         match address.absolute {
                             Some(absolute) => line.text.push_str(&literal(u128::from(absolute))),
                             None => {
@@ -3368,6 +3421,15 @@ impl Printer<'_> {
                             self.call_like(&mut line, id, &name, &[*addr, *v]);
                         }
                     }
+                } else if bits == 128
+                    && let Some(domain) = self.vector_domain(*v)
+                {
+                    // A vector stored as its type.
+                    self.deref_vector = Some(domain);
+                    self.dereference(&mut line, id, bits, *addr);
+                    self.deref_vector = None;
+                    line.text.push_str(" = ");
+                    self.vector_operand(&mut line, *v, domain, TERNARY);
                 } else if self.float_bits(*v) == Some(bits) {
                     // A lane stored as its type.
                     self.deref_float = Some(bits);
@@ -5507,12 +5569,22 @@ impl Printer<'_> {
         let mut float_lanes: Vec<FloatLane> = Vec::new();
         let mut integer_returns = false;
         let mut uncertain = false;
+        // The vector type every whole register returned has.
+        let mut vector_returns: Option<Option<vector::Domain>> = None;
         for block in &function.blocks {
             if let Terminator::Return { values, .. } = &block.term {
                 match emit::float_returned_lane(function, values) {
                     Some(lane) => {
                         float_lanes.push(lane);
                         uncertain |= emit::float_return_uncertain(function, values);
+                        if lane == FloatLane::Register {
+                            let domain = emit::returned_at(function, values)
+                                .and_then(|(_, shown)| self.vector_domain(shown));
+                            vector_returns = match vector_returns {
+                                Some(known) if known != domain => Some(None),
+                                _ => Some(domain),
+                            };
+                        }
                     }
                     None => integer_returns |= emit::returned(function, values).is_some(),
                 }
@@ -5540,7 +5612,9 @@ impl Printer<'_> {
                 match lane {
                     FloatLane::Float => "uint32_t",
                     FloatLane::Double => "uint64_t",
-                    FloatLane::Register => "uint128_t",
+                    FloatLane::Register => vector_returns
+                        .flatten()
+                        .map_or("uint128_t", vector::Domain::type_name),
                 }
             }
             _ => {
@@ -5629,7 +5703,11 @@ impl Printer<'_> {
                 _ => None,
             };
             line.text.push_str(if float {
-                "uint128_t"
+                match param.place {
+                    ParamPlace::Register(var) => self.vector_param_type(var),
+                    _ => None,
+                }
+                .unwrap_or("uint128_t")
             } else {
                 typed.or(inferred.as_deref()).unwrap_or(scalar_type)
             });
@@ -6409,6 +6487,13 @@ fn emit_with(
             },
             float_ok: false,
             deref_float: None,
+            vectors: if profile.has_readable_text() {
+                vector::vectors(function, &tree)
+            } else {
+                vector::Vectors::default()
+            },
+            deref_vector: None,
+            vector_source: None,
         };
         printer.number_all(&tree.nodes);
         printer.header();
