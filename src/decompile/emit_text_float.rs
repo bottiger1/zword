@@ -394,6 +394,14 @@ impl Printer<'_> {
                 self.lane_operand(line, v, bits, min);
                 return;
             }
+            // A shuffle read for its low lane: the lane it moved there.
+            if value.bits == 128
+                && let Some(source) = super::vector::low_lane_source(function, self.tree, id, bits)
+            {
+                self.cite_gather(line, id, 0);
+                self.low_lane(line, source, bits, min);
+                return;
+            }
         }
         if self.floats && self.tree.var(id).is_none() {
             // The low lane of a packed conversion: the scalar conversion of

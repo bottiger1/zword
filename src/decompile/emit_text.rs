@@ -6499,7 +6499,14 @@ fn emit_with(
             },
             float_ok: false,
             deref_float: None,
-            vectors: if profile.has_readable_text() {
+            vectors: if profile.has_readable_text()
+                && matches!(
+                    summary.convention,
+                    Some(
+                        crate::ir::CallConvention::SysvAmd64
+                            | crate::ir::CallConvention::MicrosoftX64
+                    )
+                ) {
                 vector::vectors(function, &tree)
             } else {
                 vector::Vectors::default()

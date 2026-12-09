@@ -1573,6 +1573,70 @@ fn win64_packed_conversion_returns_follow_their_callers() {
     }
 }
 
+/// `tests/fixtures/sse_vectors`: values that move whole 32-bit lanes of
+/// vectors print as the shuffle intrinsics, a value read for its low lane
+/// alone as that lane.
+#[test]
+fn sse_shuffles_print_as_their_intrinsics() {
+    for (file, expected) in [
+        (
+            "vectors.so",
+            vec![
+                (
+                    "0x27b0",
+                    "return /*xmm0*/ _mm_shuffle_ps(xmm0, xmm1, _MM_SHUFFLE(1, 0, 3, 2));",
+                ),
+                ("0x27c0", "return /*xmm0*/ _mm_unpacklo_ps(xmm0, xmm1);"),
+                ("0x27d0", "return /*xmm0*/ _mm_unpackhi_ps(xmm0, xmm1);"),
+                ("0x27f0", "return /*xmm0*/ _mm_movelh_ps(xmm0, xmm1);"),
+                (
+                    "0x2800",
+                    "return /*xmm0*/ _mm_shuffle_ps(v1, v1, _MM_SHUFFLE(0, 0, 0, 0));",
+                ),
+                (
+                    "0x2810",
+                    "return /*xmm0*/ _mm_shuffle_ps(xmm0, xmm0, _MM_SHUFFLE(0, 3, 2, 1));",
+                ),
+                (
+                    "0x2820",
+                    "__m128 v1 = _mm_movehl_ps(_mm_setzero_ps(), xmm0);",
+                ),
+                (
+                    "0x2820",
+                    "__m128 v2 = _mm_add_ps(xmm0, _mm_movelh_ps(v1, v1));",
+                ),
+                (
+                    "0x2820",
+                    "return /*float*/ __float_bits(_mm_cvtss_f32(v2) + _mm_cvtss_f32(v3));",
+                ),
+            ],
+        ),
+        (
+            "vectors.dll",
+            vec![(
+                "0x180001170",
+                "__m128 v3 = _mm_add_ps(_mm_movelh_ps(v2, v2), v1);",
+            )],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/sse_vectors")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(
+            &format!("onecall-sse_shuffles_print_as_their_intrinsics-{file}"),
+            &bytes,
+        );
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for (address, line) in expected {
+            let text = complete_row(&rows, file, address);
+            assert!(text.contains(line), "{file} {address}: {line}\n{text}");
+        }
+    }
+}
+
 #[test]
 fn decompile_prints_the_quiet_view_unless_asked_for_the_verbose_text() {
     let bytes =
