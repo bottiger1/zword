@@ -771,6 +771,80 @@ impl CallerIndex {
         })
     }
 
+    /// Whether some direct caller of `entry` reads more of the vector the
+    /// function leaves in XMM0 than its low lane of `lane_bits`: an
+    /// instruction after the call reads XMM0 (or a whole copy of it) other
+    /// than as a scalar of that width. Paths are followed until the
+    /// register is overwritten, a call clobbers it, or the path leaves; a
+    /// return hands the value on and says nothing; an instruction the walk
+    /// cannot decode, or more than [`MAX_STEPS`] instructions, counts as a
+    /// read of the vector.
+    pub fn xmm0_vector_read(&self, entry: u64, lane_bits: u16) -> bool {
+        let mut factory = InstructionInfoFactory::new();
+        targeted(&self.calls, entry)
+            .iter()
+            .take(MAX_CALL_SITES)
+            .any(|&(_, next)| self.vector_read_after(next, lane_bits, &mut factory))
+    }
+
+    fn vector_read_after(
+        &self,
+        next: u64,
+        lane_bits: u16,
+        factory: &mut InstructionInfoFactory,
+    ) -> bool {
+        let mut seen: HashSet<(u64, u16)> = HashSet::new();
+        let mut work: Vec<(u64, u16)> = vec![(next, 1)];
+        let mut steps = 0usize;
+        while let Some((mut address, mut tracked)) = work.pop() {
+            while tracked != 0 && seen.insert((address, tracked)) {
+                steps += 1;
+                if steps > MAX_STEPS {
+                    return true;
+                }
+                let Some(bytes) = self.code_at(address) else {
+                    return true;
+                };
+                let window = &bytes[..bytes.len().min(16)];
+                let mut decoder = Decoder::with_ip(64, window, address, DecoderOptions::NONE);
+                let instruction = decoder.decode();
+                if instruction.code() == Code::INVALID {
+                    return true;
+                }
+                match vector_step(factory, &instruction, tracked, lane_bits) {
+                    Some(after) => tracked = after,
+                    None => return true,
+                }
+                match instruction.flow_control() {
+                    FlowControl::Next => address = instruction.next_ip(),
+                    FlowControl::ConditionalBranch => {
+                        let Some(target) = near_target(&instruction) else {
+                            return true;
+                        };
+                        work.push((target, tracked));
+                        address = instruction.next_ip();
+                    }
+                    FlowControl::UnconditionalBranch => match near_target(&instruction) {
+                        Some(target) => address = target,
+                        None => return true,
+                    },
+                    // Microsoft x64 and System V let a callee overwrite
+                    // XMM0 to XMM5.
+                    FlowControl::Call | FlowControl::IndirectCall => {
+                        tracked &= !0x3f;
+                        address = instruction.next_ip();
+                    }
+                    // A return hands the value on; a trap ends the path.
+                    FlowControl::Return | FlowControl::Exception | FlowControl::Interrupt => {
+                        break;
+                    }
+                    _ => return true,
+                }
+            }
+        }
+        false
+    }
+
     /// The bytes from `address` to the end of its executable segment.
     fn code_at(&self, address: u64) -> Option<&[u8]> {
         let at = self.code.partition_point(|(start, _)| *start <= address);
@@ -1022,6 +1096,101 @@ fn step(factory: &mut InstructionInfoFactory, instruction: &Instruction, live: u
             OpAccess::Write => after &= !overwritten_bit(used.register()),
             _ => {}
         }
+    }
+    Some(after)
+}
+
+/// The XMM register a register operand names, if any.
+fn xmm_number(register: Register) -> Option<u32> {
+    let full = register.full_register();
+    (full >= Register::ZMM0 && full <= Register::ZMM15).then(|| full as u32 - Register::ZMM0 as u32)
+}
+
+/// The XMM registers that still hold the tracked vector after one legacy
+/// SSE instruction; `None` when it reads more of a tracked register than
+/// the low lane of `lane_bits`. A scalar instruction of that width reads
+/// the low lane alone; a whole-register move to another register copies
+/// the vector; a write of the whole register ends it.
+fn vector_step(
+    factory: &mut InstructionInfoFactory,
+    instruction: &Instruction,
+    tracked: u16,
+    lane_bits: u16,
+) -> Option<u16> {
+    use Mnemonic as M;
+    let mnemonic = instruction.mnemonic();
+    if matches!(mnemonic, M::Nop) {
+        return Some(tracked);
+    }
+    let low32 = matches!(
+        mnemonic,
+        M::Movss
+            | M::Addss
+            | M::Subss
+            | M::Mulss
+            | M::Divss
+            | M::Minss
+            | M::Maxss
+            | M::Sqrtss
+            | M::Comiss
+            | M::Ucomiss
+            | M::Cvtss2sd
+            | M::Cvtss2si
+            | M::Cvttss2si
+            | M::Rcpss
+            | M::Rsqrtss
+            | M::Cmpss
+    ) || (mnemonic == M::Movd && !instruction.op0_register().is_xmm());
+    let low64 = matches!(
+        mnemonic,
+        M::Movsd
+            | M::Addsd
+            | M::Subsd
+            | M::Mulsd
+            | M::Divsd
+            | M::Minsd
+            | M::Maxsd
+            | M::Sqrtsd
+            | M::Comisd
+            | M::Ucomisd
+            | M::Cvtsd2ss
+            | M::Cvtsd2si
+            | M::Cvttsd2si
+            | M::Cmpsd
+    ) || (mnemonic == M::Movq && !instruction.op0_register().is_xmm());
+    let scalar = (low32 && lane_bits == 32) || (low64 && lane_bits == 64);
+    let copy = matches!(
+        mnemonic,
+        M::Movaps | M::Movups | M::Movapd | M::Movupd | M::Movdqa | M::Movdqu
+    ) && instruction.op0_kind() == OpKind::Register
+        && instruction.op1_kind() == OpKind::Register;
+    let info = factory.info(instruction);
+    let mut after = tracked;
+    let mut copied = false;
+    for used in info.used_registers() {
+        let Some(number) = xmm_number(used.register()) else {
+            continue;
+        };
+        let bit = 1u16 << number;
+        match used.access() {
+            OpAccess::Read | OpAccess::CondRead if tracked & bit != 0 => {
+                if copy {
+                    copied = true;
+                } else if !scalar {
+                    return None;
+                }
+            }
+            OpAccess::ReadWrite | OpAccess::ReadCondWrite if tracked & bit != 0 => {
+                if !scalar {
+                    return None;
+                }
+            }
+            OpAccess::Write => after &= !bit,
+            _ => {}
+        }
+    }
+    if copied && let Some(number) = xmm_number(instruction.op0_register()) {
+        after |= 1 << number;
     }
     Some(after)
 }

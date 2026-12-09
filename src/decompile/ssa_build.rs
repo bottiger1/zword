@@ -3948,6 +3948,7 @@ impl<'a> Builder<'a> {
                 sysv_float_shared: false,
                 read_only: Default::default(),
                 fast_math: false,
+                vector_result_read: false,
             },
             block_phis: vec![Vec::new(); blocks],
             phi_inputs: HashMap::new(),

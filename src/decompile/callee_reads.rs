@@ -766,6 +766,13 @@ impl StoredReads {
             .is_some_and(|index| index.fast_math_compares())
     }
 
+    /// Whether some direct caller of `entry` reads more of XMM0 than its
+    /// low lane of `lane_bits` (`CallerIndex::xmm0_vector_read`).
+    pub fn xmm0_vector_read(&self, entry: u64, lane_bits: u16) -> bool {
+        self.caller_index()
+            .is_some_and(|index| index.xmm0_vector_read(entry, lane_bits))
+    }
+
     /// Whether every caller in the image ignores the result of the function
     /// at `entry` (the return-types layer, see `return_uses`), read once per
     /// process from the image's caller index, itself built once.

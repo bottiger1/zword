@@ -437,8 +437,15 @@ fn a_value_that_cannot_be_placed_stays_partial_with_its_reason() {
         ]),
         (Return, ENTRY + 4),
     );
-    // cvtdq2pd xmm0, xmm0; ret: a packed conversion leaves two doubles.
-    kept(&block(&[&[0xf3, 0x0f, 0xe6, 0xc0], RET]), (Return, ENTRY));
+    // cvtdq2pd xmm0, xmm0; ret: a packed conversion leaves two doubles,
+    // or MSVC's scalar conversion one. No caller reads the other, so the
+    // low lane is returned, marked as uncertain.
+    rendered(
+        &block(&[&[0xf3, 0x0f, 0xe6, 0xc0], RET]),
+        (Return, ENTRY),
+        "/*?*/ /*double*/ uint64_t sub_140001000(__m128i xmm0)",
+        &["return /*?*/ /*double*/ __double_bits(_mm_cvtsd_f64(_mm_cvtepi32_pd(xmm0)));"],
+    );
     // movups xmm0, [rcx]; ret: sixteen bytes, of no known lane.
     kept(&block(&[&[0x0f, 0x10, 0x01], RET]), (Return, ENTRY));
     // call; movss xmm1, xmm6; call; ret: neither register of the first

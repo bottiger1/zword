@@ -1100,6 +1100,12 @@ pub struct Function {
     /// `==` or `!=` under the assumption that there are none. Not stored.
     #[serde(skip)]
     pub fast_math: bool,
+    /// Some direct caller reads more of the vector a Microsoft x64 packed
+    /// conversion leaves in XMM0 than its low lane
+    /// (`CalleeSource::xmm0_vector_read`): the result is a `__m128`, not a
+    /// scalar. Not stored.
+    #[serde(skip)]
+    pub vector_result_read: bool,
 }
 
 fn is_zero(value: &usize) -> bool {

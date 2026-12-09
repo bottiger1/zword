@@ -681,14 +681,114 @@ fn shown_float_lane(
             super::calls::packed_vector(function, value)
                 && !super::calls::read_by_an_instruction(function, value)
         };
-        (whole && (function.sysv_float_returns || vector()))
-            .then_some((value, super::calls::FloatLane::Register))
+        if whole && (function.sysv_float_returns || vector()) {
+            return Some((value, super::calls::FloatLane::Register));
+        }
+        let lane = conversion_return(function, value)?;
+        Some((value, lane))
+    })
+}
+
+/// The lane a Microsoft x64 function returns where XMM0 holds the result
+/// of a packed conversion on every path that nothing but the return reads.
+/// MSVC converts a scalar with the packed instruction too (`cvtdq2ps xmm0,
+/// xmm0` for `(float)i`), so the result is the low lane, marked uncertain
+/// (`float_return_uncertain`), unless a caller reads more of the register
+/// (`Function::vector_result_read`): then it is the vector. A conversion to
+/// integers has no scalar form in XMM0: the vector.
+pub(crate) fn conversion_return(
+    function: &Function,
+    value: ValueId,
+) -> Option<super::calls::FloatLane> {
+    use super::calls::FloatLane;
+    if function.sysv_float_returns
+        || function.value(value).bits != 128
+        || function.value(value).class != Class::Int
+    {
+        return None;
+    }
+    let lane = conversion_lane(function, value)?;
+    if super::calls::read_by_an_instruction(function, value) {
+        return None;
+    }
+    Some(if function.vector_result_read {
+        FloatLane::Register
+    } else {
+        lane
+    })
+}
+
+/// The lane of the packed conversion whose register result `value` is:
+/// the scalar lane of a conversion to floating point, the whole register
+/// of one to integers.
+fn conversion_lane(function: &Function, value: ValueId) -> Option<super::calls::FloatLane> {
+    use super::calls::FloatLane;
+    use crate::ir::X86FloatOp;
+    let Op::Result { of, index } = function.value(value).op else {
+        return None;
+    };
+    let Op::Intrinsic { name, .. } = &function.value(of).op else {
+        return None;
+    };
+    let Some(IntrinsicDef::Effect { effect, writes, .. }) = function.intrinsics.get(*name as usize)
+    else {
+        return None;
+    };
+    let Effect::X86Float {
+        op, bits, register, ..
+    } = effect.as_ref()
+    else {
+        return None;
+    };
+    let written = writes.get(usize::from(index))?;
+    if function.var_name(*written) != register.root {
+        return None;
+    }
+    match op {
+        X86FloatOp::PackedFromSigned => FloatLane::of_bits(*bits),
+        X86FloatOp::PackedWiden => Some(FloatLane::Double),
+        X86FloatOp::PackedNarrow => Some(FloatLane::Float),
+        X86FloatOp::PackedToSigned | X86FloatOp::PackedToSignedTruncate => {
+            Some(FloatLane::Register)
+        }
+        _ => None,
+    }
+}
+
+/// The lane width a Microsoft x64 caller check asks about for the packed
+/// conversion a return of `values` shows (`CalleeSource::xmm0_vector_read`).
+pub(crate) fn conversion_return_bits(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+) -> Option<u16> {
+    if function.sysv_float_returns {
+        return None;
+    }
+    values.iter().find_map(|&(loc, value)| match loc {
+        RetLoc::Vector(var) if function.var_name(var) == "xmm0" => {
+            match conversion_lane(function, value)? {
+                super::calls::FloatLane::Float => Some(32),
+                super::calls::FloatLane::Double => Some(64),
+                super::calls::FloatLane::Register => None,
+            }
+        }
+        _ => None,
     })
 }
 
 /// Whether the XMM0 value a System V return shows may be no result
 /// ([`FloatResult::Uncertain`]).
 pub fn float_return_uncertain(function: &Function, values: &[(RetLoc, ValueId)]) -> bool {
+    // Microsoft x64: a packed conversion's low lane (`conversion_return`).
+    if !function.sysv_float_returns
+        && let Some((RetLoc::Vector(_), shown)) = returned_at(function, values)
+    {
+        return function.value(shown).bits == 128
+            && super::calls::float_lane(function, shown).is_none()
+            && !super::calls::packed_vector(function, shown)
+            && conversion_return(function, shown)
+                .is_some_and(|lane| lane != super::calls::FloatLane::Register);
+    }
     function.sysv_float_returns
         && matches!(returned_at(function, values), Some((RetLoc::Vector(_), _)))
         && values.iter().any(|&(loc, value)| {

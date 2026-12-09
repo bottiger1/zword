@@ -77,7 +77,7 @@ const ARC_CONTRACT_NAMES_VERSION: &str = "callee-names-v11";
 /// graph artifacts and function indexes keep their identifiers. Bump it in
 /// every change that alters what a native profile prints, so results stored
 /// by an earlier build are recomputed instead of served.
-pub const FORK_REVISION: &str = "fork/31";
+pub const FORK_REVISION: &str = "fork/32";
 /// Symbol rows read in all.
 const MAX_SYMBOL_ROWS: usize = 1_000_000;
 /// Name text kept from the symbol tables in all.
@@ -1551,6 +1551,12 @@ impl CalleeSource for CalleeNames {
         self.reads
             .as_ref()
             .is_some_and(|reads| reads.fast_math_compares())
+    }
+
+    fn xmm0_vector_read(&self, address: u64, lane_bits: u16) -> bool {
+        self.reads
+            .as_ref()
+            .is_some_and(|reads| reads.xmm0_vector_read(address, lane_bits))
     }
 
     fn string_at(&self, address: u64) -> Option<(String, bool)> {

@@ -1066,7 +1066,19 @@ impl Printer<'_> {
             }
             return;
         }
-        if lane != FloatLane::Register && self.bits(id) > lane.bits() {
+        if lane != FloatLane::Register && self.bits(id) == 128 && self.vector_domain(id).is_some() {
+            // The low lane of a vector: `__float_bits(_mm_cvtss_f32(v))`.
+            let value = self.function.value(id);
+            let name = if lane == FloatLane::Float {
+                "__float_bits"
+            } else {
+                "__double_bits"
+            };
+            self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+            line.text.push('(');
+            self.low_lane(line, id, lane.bits(), TOP);
+            line.text.push(')');
+        } else if lane != FloatLane::Register && self.bits(id) > lane.bits() {
             self.cast(line, id, &type_name(lane.bits()));
             self.operand(line, id, UNARY);
         } else {

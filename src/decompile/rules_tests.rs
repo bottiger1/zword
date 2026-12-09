@@ -57,6 +57,7 @@ impl Sketch {
                 sysv_float_shared: false,
                 read_only: Default::default(),
                 fast_math: false,
+                vector_result_read: false,
             },
             block: 0,
             current: 0,

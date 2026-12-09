@@ -1529,6 +1529,50 @@ fn sse_vectors_print_with_their_vector_types() {
     }
 }
 
+/// `tests/fixtures/sse_vectors`: a Microsoft x64 function returning a packed
+/// conversion in XMM0 returns the low lane, marked as uncertain, unless a
+/// caller reads more of the register, and then the whole vector.
+#[test]
+fn win64_packed_conversion_returns_follow_their_callers() {
+    for (file, expected) in [(
+        "vectors.dll",
+        vec![
+            (
+                "0x1800013a0",
+                "/*?*/ /*float*/ uint32_t convert_for_lane(uint64_t rcx) {",
+            ),
+            (
+                "0x1800013a0",
+                "return /*?*/ /*float*/ __float_bits(_mm_cvtss_f32(_mm_cvtepi32_ps(*(__m128i*)(rcx))));",
+            ),
+            (
+                "0x1800013b0",
+                "/*xmm0*/ __m128 convert_for_vector(uint64_t rcx) {",
+            ),
+            (
+                "0x1800013b0",
+                "return /*xmm0*/ _mm_cvtepi32_ps(*(__m128i*)(rcx));",
+            ),
+        ],
+    )] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/sse_vectors")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(
+            &format!("onecall-win64_packed_conversion_returns_follow_their_callers-{file}"),
+            &bytes,
+        );
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for (address, line) in expected {
+            let text = complete_row(&rows, file, address);
+            assert!(text.contains(line), "{file} {address}: {line}\n{text}");
+        }
+    }
+}
+
 #[test]
 fn decompile_prints_the_quiet_view_unless_asked_for_the_verbose_text() {
     let bytes =

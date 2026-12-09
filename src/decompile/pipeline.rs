@@ -1389,6 +1389,17 @@ pub(crate) fn native(
                 }) {
                     function.fast_math = callees.fast_math_compares();
                 }
+                // Whether a Microsoft x64 packed conversion returned in
+                // XMM0 is read as a vector by some caller (asked only of a
+                // function that returns one).
+                if let Some(bits) = function.blocks.iter().find_map(|block| match &block.term {
+                    super::hir::Terminator::Return { values, .. } => {
+                        super::emit::conversion_return_bits(&function, values)
+                    }
+                    _ => None,
+                }) {
+                    function.vector_result_read = callees.xmm0_vector_read(function.entry, bits);
+                }
                 // The arena still has the room construction and rewriting
                 // needed; most of those values are gone, and nothing from
                 // here on adds one.

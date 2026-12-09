@@ -332,6 +332,14 @@ pub trait CalleeSource {
         false
     }
 
+    /// Whether some direct caller of the function at `address` reads more
+    /// of what it leaves in XMM0 than the low lane of `lane_bits`
+    /// (`CallerIndex::xmm0_vector_read`). A function of the image, the
+    /// address and the width alone.
+    fn xmm0_vector_read(&self, _address: u64, _lane_bits: u16) -> bool {
+        false
+    }
+
     /// The NUL-terminated string a read-only string section of the image
     /// holds starting at `address` (observed bytes), and whether it is
     /// UTF-16. A call argument equal to the address is printed as the
@@ -1104,7 +1112,7 @@ impl FloatLane {
         }
     }
 
-    const fn of_bits(bits: u16) -> Option<Self> {
+    pub(super) const fn of_bits(bits: u16) -> Option<Self> {
         match bits {
             32 => Some(Self::Float),
             64 => Some(Self::Double),
