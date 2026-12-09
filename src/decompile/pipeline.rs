@@ -33,6 +33,7 @@ use super::profile::{self, PassSet, SemanticProfile};
 use super::provenance::{self, Provenance};
 use super::ssa_build::{self, BuildError, BuildOptions, BuildStats};
 use super::summary::{self, FunctionSummary};
+use super::try_regions;
 use super::{
     Decompilation, DecompilationStatus, listing, render, render_with_call_site_evidence, simplify,
 };
@@ -549,13 +550,20 @@ pub fn run_with(graph: &FunctionGraph, context: &Context, callees: &dyn CalleeSo
         let recovery = recovery_document(graph, profile, expected);
         let cleanup = cleanup_document(graph, profile);
         let continuations = exception_continuations(graph, profile);
+        let regions = protected_regions(graph, profile);
         with_part_owner(
             with_detached_documents(
-                with_exception_continuations(
-                    run_lifted(ir, side, profile, callees),
-                    continuations,
+                with_try_regions(
+                    || {
+                        with_exception_continuations(
+                            run_lifted(ir, side, profile, callees),
+                            continuations,
+                            profile,
+                            callees,
+                        )
+                    },
+                    &regions,
                     profile,
-                    callees,
                 ),
                 recovery,
                 expected,
@@ -591,14 +599,21 @@ pub fn run_owned_with(
         let recovery = recovery_document(&graph, profile, expected);
         let cleanup = cleanup_document(&graph, profile);
         let continuations = exception_continuations(&graph, profile);
+        let regions = protected_regions(&graph, profile);
         drop(graph);
         with_part_owner(
             with_detached_documents(
-                with_exception_continuations(
-                    run_lifted(ir, side, profile, callees),
-                    continuations,
+                with_try_regions(
+                    || {
+                        with_exception_continuations(
+                            run_lifted(ir, side, profile, callees),
+                            continuations,
+                            profile,
+                            callees,
+                        )
+                    },
+                    &regions,
                     profile,
-                    callees,
                 ),
                 recovery,
                 expected,
@@ -857,6 +872,51 @@ fn with_exception_continuations(
             total.live_unknown_values += part.live_unknown_values;
             total.unstructured_edges += part.unstructured_edges;
             total.min = total.min.min(part.min);
+        }
+    }
+    output
+}
+
+/// The protected regions of the function's exception tables, for a
+/// current profile (`try_regions`).
+fn protected_regions(graph: &FunctionGraph, profile: &SemanticProfile) -> Vec<try_regions::Region> {
+    if profile.is_legacy() || !profile.passes.contains(PassSet::EMIT) {
+        return Vec::new();
+    }
+    try_regions::of(graph)
+}
+
+/// Mark the regions in the text `render` produces: the function's body,
+/// its exception continuations and landing pads, whose calls may be in
+/// regions too. Only comment lines are added; a text that is a fallback is
+/// left alone. The regions are found by the calls each line prints, which
+/// lines record while rendering; a profile that does not store them gets
+/// its lines without them, as before.
+fn with_try_regions(
+    render: impl FnOnce() -> Output,
+    regions: &[try_regions::Region],
+    profile: &SemanticProfile,
+) -> Output {
+    if regions.is_empty() {
+        return render();
+    }
+    let stored = profile.has_call_site_evidence();
+    let mut output = if stored {
+        render()
+    } else {
+        emit_text::with_call_sites(render)
+    };
+    if output.fallback.is_none() {
+        try_regions::mark(
+            &mut output.decompilation.lines,
+            regions,
+            super::MAX_LINES,
+            super::MAX_TEXT_BYTES,
+        );
+    }
+    if !stored {
+        for line in &mut output.decompilation.lines {
+            line.call_sites = Vec::new();
         }
     }
     output

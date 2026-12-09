@@ -23,6 +23,29 @@ pub struct ExceptionCallSite {
     pub action: Option<NonZeroU64>,
     pub file_offset: u64,
     pub bytes: String,
+    /// The action chain of an x86-64 ELF row with an action, in the order
+    /// the personality routine tries it. Empty when the chain was not read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clauses: Vec<ExceptionClause>,
+}
+
+/// One entry of an Itanium action chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExceptionClause {
+    /// The selector the landing pad receives: positive for a catch, 0 for a
+    /// cleanup, negative for an exception specification.
+    pub filter: i64,
+    /// A catch whose type table entry is null: it catches every exception.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub catch_all: bool,
+    /// The type_info object a catch's entry refers to, when it is in the
+    /// image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_info: Option<u64>,
+    /// The caught type's mangled name, as a type_info name string spells it
+    /// (`7Failure`), from the type_info or the symbol its slot is bound to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +205,29 @@ pub struct PeFh4Catch {
     pub continuation_address: u64,
     pub protected_ranges: Vec<Range<u64>>,
     pub record: PeExceptionScopeWitness,
+    /// What the clause catches, when the analyzer records it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clause: Option<PeCatchClause>,
+}
+
+/// The type an FH4 catch clause names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeCatchClause {
+    /// No TypeDescriptor: the clause catches every exception.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub catch_all: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_descriptor: Option<u64>,
+    /// The TypeDescriptor's decorated name (`.?AVFailure@@`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_name: Option<String>,
+    /// HandlerType adjectives: const 1, volatile 2, unaligned 4, reference 8.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub qualifiers: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -389,6 +435,7 @@ pub(super) fn append(
                 action: row.action,
                 file_offset: row.file_offset,
                 bytes: hex(&row.bytes),
+                clauses: Vec::new(),
             })
             .collect(),
         status: AnalysisStatus::Complete,

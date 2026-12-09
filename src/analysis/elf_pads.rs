@@ -21,9 +21,9 @@ use std::num::NonZeroU64;
 use anyhow::Result;
 
 use super::{
-    AnalysisProfile, AnalysisStatus, CodeSource, ExceptionCallSite, ExceptionCleanup,
-    ExceptionCleanupEvidence, FunctionGraph, Image, InstructionSet, Limits, analyze_seeded, hex,
-    noreturn_calls, push_warning, resume_calls,
+    AnalysisProfile, AnalysisStatus, CodeSource, ExceptionCallSite, ExceptionClause,
+    ExceptionCleanup, ExceptionCleanupEvidence, FunctionGraph, Image, InstructionSet, Limits,
+    analyze_seeded, hex, noreturn_calls, push_warning, resume_calls,
 };
 
 /// Starts a warning of the detached traversal of a function's landing
@@ -108,6 +108,63 @@ fn prefixed(warning: &str) -> String {
     text
 }
 
+/// The action chain of a row's action in `table`, with the type each catch
+/// names; empty for a cleanup row or a chain that cannot be read. Rows
+/// that share a table and action share the chain, decoded once in `seen`.
+fn clauses(
+    image: &Image,
+    table: &crate::lsda::CallSiteTable,
+    action: u64,
+    seen: &mut BTreeMap<(u64, u64), Vec<ExceptionClause>>,
+) -> Vec<ExceptionClause> {
+    if action == 0 {
+        return Vec::new();
+    }
+    seen.entry((table.address, action))
+        .or_insert_with(|| {
+            let read = |address: u64, length: usize| {
+                image
+                    .read_mapped_prefix(address, length)
+                    .ok()
+                    .map(|mapped| mapped.bytes)
+            };
+            let Some(chain) = crate::lsda::clauses(table, action, &read) else {
+                return Vec::new();
+            };
+            chain
+                .into_iter()
+                .map(|clause| match clause {
+                    crate::lsda::Clause::Cleanup => ExceptionClause {
+                        filter: 0,
+                        catch_all: false,
+                        type_info: None,
+                        type_name: None,
+                    },
+                    crate::lsda::Clause::Specification { filter } => ExceptionClause {
+                        filter,
+                        catch_all: false,
+                        type_info: None,
+                        type_name: None,
+                    },
+                    crate::lsda::Clause::Catch { filter, entry } => {
+                        let (type_info, type_name) = match entry {
+                            Some(crate::lsda::Entry::Any) | None => (None, None),
+                            Some(entry) => image.elf_x64_type_info(entry),
+                        };
+                        ExceptionClause {
+                            filter,
+                            catch_all: entry == Some(crate::lsda::Entry::Any),
+                            type_info,
+                            type_name: type_name
+                                .filter(|name| name.len() <= crate::lsda::MAX_TYPE_NAME_BYTES),
+                        }
+                    }
+                })
+                .collect()
+        })
+        .clone()
+}
+
 /// Add the landing pads of the x86-64 ELF function `graph` as detached
 /// blocks with their evidence. A function that is itself a cold part, or
 /// that has no landing pad, is left as it is.
@@ -134,6 +191,7 @@ pub(super) fn append(image: &Image, graph: &mut FunctionGraph, profile: Analysis
     };
     let mut status = AnalysisStatus::Complete;
     let mut call_sites = Vec::new();
+    let mut chains = BTreeMap::new();
     'tables: for table in &owned {
         for (row, &(offset, length)) in table.rows.iter().zip(&table.row_bytes) {
             if row.landing_pad.is_none() {
@@ -161,6 +219,7 @@ pub(super) fn append(image: &Image, graph: &mut FunctionGraph, profile: Analysis
                 action: NonZeroU64::new(row.action),
                 file_offset: table.file_offset.saturating_add(offset as u64),
                 bytes,
+                clauses: clauses(image, table, row.action, &mut chains),
             });
         }
     }

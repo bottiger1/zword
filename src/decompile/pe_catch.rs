@@ -323,6 +323,7 @@ pub(crate) fn elf_sections(graph: &FunctionGraph) -> Vec<Section> {
         .iter()
         .filter_map(|row| row.landing_pad)
         .collect();
+    let regions = super::try_regions::elf(cleanup);
     pads.into_iter()
         .enumerate()
         .map(|(index, address)| {
@@ -345,7 +346,14 @@ pub(crate) fn elf_sections(graph: &FunctionGraph) -> Vec<Section> {
             Section {
                 address,
                 name: format!("landing_pad_{address:x}"),
-                notes: elf_notes(cleanup, address),
+                notes: elf_notes(
+                    cleanup,
+                    address,
+                    regions
+                        .iter()
+                        .find(|region| region.landing_pad == Some(address))
+                        .map(super::try_regions::Region::name),
+                ),
                 graph,
                 open: Vec::new(),
                 own_status: decoded,
@@ -354,8 +362,20 @@ pub(crate) fn elf_sections(graph: &FunctionGraph) -> Vec<Section> {
         .collect()
 }
 
-/// The comment lines in front of a landing pad's routine.
-fn elf_notes(cleanup: &ExceptionCleanup, address: u64) -> Vec<String> {
+/// One entry of a landing pad's action chain, with the selector the pad
+/// receives for it.
+fn clause_text(clause: &crate::analysis::ExceptionClause) -> String {
+    let filter = clause.filter;
+    match filter {
+        0 => "cleanup (rdx = 0)".to_owned(),
+        filter if filter < 0 => format!("exception specification (rdx = {filter})"),
+        filter => format!("{} (rdx = {filter})", super::try_regions::type_text(clause)),
+    }
+}
+
+/// The comment lines in front of a landing pad's routine. `region` names
+/// the region whose exceptions go there.
+fn elf_notes(cleanup: &ExceptionCleanup, address: u64, region: Option<String>) -> Vec<String> {
     let evidence = &cleanup.evidence;
     let rows: Vec<_> = evidence
         .call_sites
@@ -369,9 +389,10 @@ fn elf_notes(cleanup: &ExceptionCleanup, address: u64) -> Vec<String> {
     } else {
         "cleanup, catch or filter"
     };
-    vec![
+    let region = region.map_or_else(String::new, |name| format!(", {name}"));
+    let mut notes = vec![
         format!(
-            "// landing pad 0x{address:x} ({kind}): code of this function that only an exception reaches, shown as a routine of its own"
+            "// landing pad 0x{address:x} ({kind}{region}): code of this function that only an exception reaches, shown as a routine of its own"
         ),
         format!(
             "// observed: the call-site table at 0x{:x} sends exceptions raised in {} here",
@@ -381,8 +402,52 @@ fn elf_notes(cleanup: &ExceptionCleanup, address: u64) -> Vec<String> {
                 row.protected_start, row.protected_end
             ))
         ),
-        "// inferred: the unwinder enters it in this function's frame with the exception object in rax and its type selector in rdx; any other register it reads before writing is what the call left, shown by its name; frame slots are read through the registers that address the frame".to_owned(),
-    ]
+    ];
+    // The distinct action chains of the rows, each with its rows.
+    let mut chains: Vec<(&[crate::analysis::ExceptionClause], Vec<_>)> = Vec::new();
+    for row in rows.iter().filter(|row| row.action.is_some()) {
+        match chains
+            .iter_mut()
+            .find(|(clauses, _)| *clauses == row.clauses.as_slice())
+        {
+            Some((_, rows)) => rows.push(*row),
+            None => chains.push((&row.clauses, vec![*row])),
+        }
+    }
+    let several = chains.len() > 1;
+    for (clauses, rows) in chains.iter().take(MAX_LISTED) {
+        let whose = if several {
+            format!(
+                " of {}",
+                listed(rows, |row| format!(
+                    "0x{:x}..0x{:x}",
+                    row.protected_start, row.protected_end
+                ))
+            )
+        } else {
+            String::new()
+        };
+        notes.push(if clauses.is_empty() {
+            format!("// observed: the action chain{whose} was not read")
+        } else {
+            format!(
+                "// observed: the action chain{whose}, in order: {}",
+                clauses
+                    .iter()
+                    .map(clause_text)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        });
+    }
+    if chains.len() > MAX_LISTED {
+        notes.push(format!(
+            "// observed: {} more action chains",
+            chains.len() - MAX_LISTED
+        ));
+    }
+    notes.push("// inferred: the unwinder enters it in this function's frame with the exception object in rax and its type selector in rdx; any other register it reads before writing is what the call left, shown by its name; frame slots are read through the registers that address the frame".to_owned());
+    notes
 }
 
 /// The routine that starts at `address`: the block there, or the rest of
@@ -536,12 +601,16 @@ fn notes(cleanup: &ExceptionCleanup, address: u64) -> Vec<String> {
             )
         };
         notes.push(format!(
-            "// observed: FH4 handler record at 0x{:x} (file offset 0x{:x}, bytes {}) of FuncInfo 0x{:x} names catch funclet 0x{:x}, a function of its own, and this continuation; {guarded}",
+            "// observed: FH4 handler record at 0x{:x} (file offset 0x{:x}, bytes {}) of FuncInfo 0x{:x} names catch funclet 0x{:x}, a function of its own, and this continuation; {guarded}{}",
             catch.record.address,
             catch.record.file_offset,
             catch.record.bytes,
             scope.fh4.as_ref().map_or(0, |fh4| fh4.function_info_address),
             catch.catch_function_address,
+            catch.clause.as_ref().map_or_else(String::new, |clause| format!(
+                "; it catches {}",
+                super::try_regions::pe_type_text(Some(clause))
+            )),
         ));
     }
     if catches.len() > MAX_LISTED {

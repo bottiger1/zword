@@ -163,6 +163,9 @@ struct ImageTables {
     /// cleanup landing pads that call them (see
     /// [`Image::elf_x64_resume_routine`]).
     elf_x64_resume_routines: OnceLock<BTreeMap<u64, usize>>,
+    /// The relocations a catch clause's type_info reference is read
+    /// through (see [`Image::elf_x64_type_info`]).
+    elf_x64_type_info_relocations: OnceLock<crate::elf_typeinfo::Relocations>,
     pe_x64_scope_targets: OnceLock<pe_eh::ScopeIndex>,
     pe_x64_verified_scope_targets: OnceLock<pe_eh::ScopeIndex>,
     pe_x64_fh4_scope_targets: OnceLock<pe_eh::ScopeIndex>,
@@ -3226,6 +3229,20 @@ impl Image {
                 }
                 crate::elf_cold_parts::call_site_tables(self)
             })
+    }
+
+    /// The type_info address and mangled type name a catch clause's type
+    /// table entry refers to (see [`crate::elf_typeinfo`]). The image's
+    /// relocations are read once, the first time a catch asks.
+    pub(crate) fn elf_x64_type_info(
+        &self,
+        entry: crate::lsda::Entry,
+    ) -> (Option<u64>, Option<String>) {
+        let relocations = self
+            .function_evidence
+            .elf_x64_type_info_relocations
+            .get_or_init(|| crate::elf_typeinfo::Relocations::read(self));
+        crate::elf_typeinfo::resolve(self, relocations, entry)
     }
 
     /// How many cleanup landing pads of an x86-64 ELF image end by passing

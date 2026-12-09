@@ -99,6 +99,7 @@ pub mod summary;
 pub mod switch;
 pub mod tailcall;
 pub mod tokens;
+pub(crate) mod try_regions;
 mod wide_stores;
 mod xmm_results;
 #[cfg(test)]

@@ -1842,6 +1842,7 @@ mod tests {
                             continuation_address: 0x1004,
                             protected_ranges: vec![0x1000..0x1004],
                             record,
+                            clause: None,
                         }],
                         unsupported: vec!["exception entry state is unmodeled".to_owned()],
                     }),

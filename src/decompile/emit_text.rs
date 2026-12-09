@@ -205,6 +205,26 @@ impl Line {
     }
 }
 
+thread_local! {
+    static FORCED_CALL_SITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with every line recording the calls it prints, whatever the
+/// profile: the protected regions of a function's exception tables are
+/// marked by its calls (`try_regions`). The caller removes them again when
+/// the profile does not store them; they do not count toward the output
+/// limit.
+pub(crate) fn with_call_sites<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCED_CALL_SITES.set(self.0);
+        }
+    }
+    let _restore = Restore(FORCED_CALL_SITES.replace(true));
+    f()
+}
+
 fn call_site_bytes(sites: &[CallSiteEvidence]) -> usize {
     sites.iter().map(CallSiteEvidence::encoded_size_hint).sum()
 }
@@ -520,7 +540,13 @@ struct Printer<'a> {
     lines: Vec<SourceLine>,
     bytes: usize,
     limited: bool,
+    /// Whether lines record the calls they print: under a profile with
+    /// call-site evidence, or for marking protected regions
+    /// ([`with_call_sites`]).
     call_site_evidence: bool,
+    /// Whether the recorded calls count toward the output limit: only under
+    /// a profile that stores them.
+    call_sites_stored: bool,
     explicit_call_arguments: bool,
     precise_noreturn: bool,
     qualified_abi_header: bool,
@@ -731,8 +757,14 @@ impl Printer<'_> {
         if self.limited {
             return;
         }
-        self.bytes +=
-            line.text.len() + 1 + line.tokens.len() * 16 + call_site_bytes(&line.call_sites);
+        self.bytes += line.text.len()
+            + 1
+            + line.tokens.len() * 16
+            + if self.call_sites_stored {
+                call_site_bytes(&line.call_sites)
+            } else {
+                0
+            };
         if self.bytes > MAX_TEXT_BYTES - 64 || self.lines.len() >= MAX_LINES - 1 {
             self.limited = true;
             return;
@@ -6712,8 +6744,16 @@ impl Printer<'_> {
         }
         // The body gives way to the declarations at the output limits.
         let room = (MAX_LINES - 1).saturating_sub(lines.len());
+        let stored = self.call_sites_stored;
         let size = |line: &SourceLine| {
-            line.text.len() + 1 + line.tokens.len() * 16 + call_site_bytes(&line.call_sites)
+            line.text.len()
+                + 1
+                + line.tokens.len() * 16
+                + if stored {
+                    call_site_bytes(&line.call_sites)
+                } else {
+                    0
+                }
         };
         let wanted: usize = lines
             .iter()
@@ -7135,7 +7175,8 @@ fn emit_with(
             lines: Vec::new(),
             bytes: 0,
             limited: false,
-            call_site_evidence: profile.has_call_site_evidence(),
+            call_site_evidence: profile.has_call_site_evidence() || FORCED_CALL_SITES.get(),
+            call_sites_stored: profile.has_call_site_evidence(),
             explicit_call_arguments: profile.has_explicit_call_arguments(),
             precise_noreturn: profile.has_precise_noreturn(),
             qualified_abi_header: profile.has_qualified_abi_header(),

@@ -889,6 +889,7 @@ pub(crate) mod tests {
                             action: None,
                             file_offset: 0x146c,
                             bytes: "0004f40400".to_owned(),
+                            clauses: Vec::new(),
                         },
                         ExceptionCallSite {
                             protected_start: OWNER + 4,
@@ -897,6 +898,7 @@ pub(crate) mod tests {
                             action: None,
                             file_offset: 0x1471,
                             bytes: "0404f80400".to_owned(),
+                            clauses: Vec::new(),
                         },
                     ],
                     status: AnalysisStatus::Complete,

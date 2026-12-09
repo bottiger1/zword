@@ -1,0 +1,79 @@
+// Try blocks and catch clauses for the exception-region tests.
+namespace std {
+class exception {
+public:
+    virtual ~exception() noexcept;
+};
+} // namespace std
+
+namespace zoo {
+struct Animal {
+    int legs;
+    virtual ~Animal() {}
+};
+struct Dog : Animal {
+    int tricks;
+};
+} // namespace zoo
+
+struct Failure {
+    int code;
+};
+
+__attribute__((noinline)) int risky(int value) {
+    if (value < 0)
+        throw Failure{value};
+    if (value == 7)
+        throw zoo::Dog();
+    if (value == 9)
+        throw "nine";
+    return value * 3;
+}
+
+__attribute__((noinline)) void note(int *counter, int value) {
+    counter[1] += value;
+}
+
+// One try block with three clauses, the last catching every type.
+extern "C" int three_clauses(int value, int *counter) {
+    int result = 0;
+    try {
+        result = risky(value);
+        note(counter, result);
+    } catch (const zoo::Animal &animal) {
+        note(counter, animal.legs);
+        return -2;
+    } catch (const char *message) {
+        note(counter, message[0]);
+        return -3;
+    } catch (...) {
+        return -4;
+    }
+    note(counter, 100);
+    return result;
+}
+
+// A try block inside another.
+extern "C" int nested(int value, int *counter) {
+    try {
+        note(counter, 1);
+        try {
+            note(counter, risky(value));
+        } catch (const Failure &failure) {
+            note(counter, failure.code);
+            throw;
+        }
+        note(counter, 2);
+    } catch (const std::exception &) {
+        return -5;
+    }
+    return 0;
+}
+
+// A function-try-block.
+extern "C" int whole(int value, int *counter) try {
+    note(counter, risky(value));
+    return 1;
+} catch (const Failure &) {
+    return -6;
+}

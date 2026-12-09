@@ -59,6 +59,12 @@ pub(crate) struct CatchContinuation {
     /// Empty if the metadata does not establish an owner-local interval.
     pub protected_ranges: Vec<Range<u64>>,
     pub evidence: ScopeEvidence,
+    /// The clause's type: `None` for `catch (...)` (no TypeDescriptor),
+    /// else the TypeDescriptor's address.
+    pub type_descriptor: Option<u64>,
+    /// The HandlerType adjectives (const 1, volatile 2, unaligned 4,
+    /// reference 8, ...), 0 when the record states none.
+    pub qualifiers: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -283,7 +289,7 @@ pub(super) fn parse_with<'bytes, 'code>(
         if !map.continuations.is_empty() && ranges.is_empty() {
             out.note("FH4 catch has no verified protected state interval");
         }
-        for (target, catch_function, evidence) in map.continuations {
+        for (target, catch_function, evidence, (type_descriptor, qualifiers)) in map.continuations {
             if out.catch_continuations.len() == MAX_TARGET_ROWS {
                 out.note("FH4 catch continuations exceed their row limit");
                 return Ok(out);
@@ -293,6 +299,8 @@ pub(super) fn parse_with<'bytes, 'code>(
                 catch_function,
                 protected_ranges: ranges.clone(),
                 evidence,
+                type_descriptor,
+                qualifiers,
             });
         }
     }
@@ -451,8 +459,12 @@ fn parse_ip(
     Ok((ranges, cursor.witnesses()?))
 }
 
+/// A catch row's TypeDescriptor address (`None` for `catch (...)`) and
+/// adjectives.
+type CaughtType = (Option<u64>, u32);
+
 struct CatchMap {
-    continuations: Vec<(u64, u64, ScopeEvidence)>,
+    continuations: Vec<(u64, u64, ScopeEvidence, CaughtType)>,
     functions: Vec<u64>,
     catches_without_continuations: Vec<u64>,
     witnesses: Vec<ScopeEvidence>,
@@ -476,12 +488,13 @@ fn parse_catch_map(
         if flags & 0xc0 != 0 || returns == 3 {
             return Err("unsupported FH4 catch-row flags");
         }
-        if flags & 1 != 0 {
-            cursor.uint()?; // Catch qualifiers.
-        }
-        if flags & 2 != 0 {
-            cursor.rva()?; // TypeDescriptor RVA.
-        }
+        let qualifiers = if flags & 1 != 0 { cursor.uint()? } else { 0 };
+        let type_descriptor = if flags & 2 != 0 {
+            let rva = cursor.rva()?;
+            (rva != 0).then(|| cursor.base.checked_add(rva)).flatten()
+        } else {
+            None
+        };
         if flags & 4 != 0 {
             cursor.uint()?; // Catch object displacement.
         }
@@ -517,7 +530,12 @@ fn parse_catch_map(
             if continuations.len() == MAX_TARGET_ROWS {
                 partial.insert("FH4 catch continuations exceed their row limit");
             } else {
-                continuations.push((target, catch, cursor.evidence(start, cursor.position)?));
+                continuations.push((
+                    target,
+                    catch,
+                    cursor.evidence(start, cursor.position)?,
+                    (type_descriptor, qualifiers),
+                ));
             }
         }
     }
@@ -808,6 +826,32 @@ mod tests {
             assert_eq!(witness.address, BASE + offset as u64);
             assert_eq!(witness.bytes, bytes[offset..][..witness.bytes.len()]);
         }
+    }
+
+    /// A catch row with adjectives and a TypeDescriptor keeps both; one
+    /// without a TypeDescriptor catches every type.
+    #[test]
+    fn a_catch_row_keeps_its_type_and_adjectives() {
+        let mut bytes = fixture();
+        let mut catches = vec![4, 0x1b, 0x12];
+        catches.extend(0x2000_u32.to_le_bytes());
+        catches.extend(0x1100_u32.to_le_bytes());
+        catches.extend(0x1040_u32.to_le_bytes());
+        catches.push(0x18);
+        catches.extend(0x1110_u32.to_le_bytes());
+        catches.extend(0x1050_u32.to_le_bytes());
+        write(&mut bytes, HANDLERS, &catches);
+        let data = check(&bytes).unwrap();
+        assert_eq!(
+            data.catch_continuations
+                .iter()
+                .map(|row| (row.target, row.type_descriptor, row.qualifiers))
+                .collect::<Vec<_>>(),
+            [
+                (BASE + 0x1040, Some(BASE + 0x2000), 9),
+                (BASE + 0x1050, None, 0),
+            ]
+        );
     }
 
     #[test]

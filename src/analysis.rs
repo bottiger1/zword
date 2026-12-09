@@ -1115,9 +1115,10 @@ pub(crate) use go_recovery::MAX_INSTRUCTIONS as MAX_GO_RECOVERY_INSTRUCTIONS;
 pub(crate) use macho_cleanup::MAX_CLEANUP_ROWS;
 pub(crate) use macho_cleanup::supported_personality as supported_macho_lsda_personality;
 pub use macho_cleanup::{
-    ExceptionCallSite, ExceptionCleanup, ExceptionCleanupEvidence, GoPanicRecoveryEvidence,
-    MachoLsdaPersonalityEvidence, MachoLsdaTypeTableEvidence, PeExceptionScopeEvidence,
-    PeExceptionScopeWitness, PeExceptionTermination, PeFh4Catch, PeFh4Evidence, PeFh4UnwindAction,
+    ExceptionCallSite, ExceptionClause, ExceptionCleanup, ExceptionCleanupEvidence,
+    GoPanicRecoveryEvidence, MachoLsdaPersonalityEvidence, MachoLsdaTypeTableEvidence,
+    PeCatchClause, PeExceptionScopeEvidence, PeExceptionScopeWitness, PeExceptionTermination,
+    PeFh4Catch, PeFh4Evidence, PeFh4UnwindAction,
 };
 pub(crate) use mips_delay::{
     BEFORE_SLOT as MIPS_BEFORE_SLOT, LOCAL_CALL as MIPS_LOCAL_CALL, SLOT_END as MIPS_SLOT_END,

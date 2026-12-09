@@ -813,6 +813,54 @@ fn elf_cold_parts_print_as_their_owner_s_part() {
     }
 }
 
+/// `tests/fixtures/elf_catch` (see its README): the calls a landing pad
+/// with catch clauses covers are marked as a try region in the body, and
+/// the pad's heading names the types its action chain catches with the
+/// selector each gives.
+#[test]
+fn try_regions_mark_the_calls_their_landing_pads_cover() {
+    let bytes =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/elf_catch/catch.so"))
+            .unwrap();
+    let cold = Cold::new("onecall-elf-catch", &bytes);
+    let text = |address: &str| {
+        let answer = cold.cold("decompile", &[address]);
+        settled(&answer);
+        answer["pseudocode"].as_str().unwrap().to_owned()
+    };
+    let three = text("0x1da0");
+    for line in [
+        "    // try region 1 covers the calls of the next line: exceptions from its calls go to landing_pad_1dd1, which catches zoo::Animal, char const*, any type\n    uint64_t v1 = (uint32_t)sub_1f50(?);\n",
+        "// landing pad 0x1dd1 (catch or filter, try region 1): ",
+        "// observed: the action chain, in order: zoo::Animal (rdx = 3), char const* (rdx = 2), any type (rdx = 1)\n",
+    ] {
+        assert!(three.contains(line), "{three}");
+    }
+    let nested = text("0x1e30");
+    for line in [
+        "// observed: the action chain, in order: Failure (rdx = 2), std::exception (rdx = 1)\n",
+        "        // try region 2 covers the calls of the next line: exceptions from its calls go to landing_pad_1ebb, which catches std::exception\n        __cxa_rethrow(?);\n",
+        "// observed: the action chain, in order: std::exception (rdx = 1), cleanup (rdx = 0)\n",
+        "    // catch-all region 3 covers the calls of the next line: ",
+        "// landing pad 0x1ec8 (catch or filter, catch-all region 3): ",
+    ] {
+        assert!(nested.contains(line), "{nested}");
+    }
+    let whole = text("0x1ed0");
+    assert!(
+        whole.contains("// observed: the action chain, in order: Failure (rdx = 1)\n"),
+        "{whole}"
+    );
+    // A sweep, whose profile does not store the calls of each line, marks
+    // the same regions.
+    let rows = sweep_export(&cold, "store", "rows.tsv", false);
+    let (_, _, swept, _) = rows.iter().find(|row| row.0 == "0x1da0").unwrap();
+    assert!(
+        swept.contains("    // try region 1 covers the calls of the next line: "),
+        "{swept}"
+    );
+}
+
 /// `tests/fixtures/void_returns` (see its README): a result each caller
 /// hands on to callers that overwrite it is no result, on ELF and on PE,
 /// through returns and through a tail jump; a result that is read stays.

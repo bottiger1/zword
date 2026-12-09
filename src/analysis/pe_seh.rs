@@ -12,7 +12,7 @@ use iced_x86::{
 
 use super::{
     AnalysisProfile, AnalysisStatus, CodeSource, ExceptionCallSite, ExceptionCleanup,
-    ExceptionCleanupEvidence, FunctionGraph, Image, InstructionSet, Limits,
+    ExceptionCleanupEvidence, FunctionGraph, Image, InstructionSet, Limits, PeCatchClause,
     PeExceptionScopeEvidence, PeExceptionScopeWitness, PeExceptionTermination, PeFh4Catch,
     PeFh4Evidence, PeFh4UnwindAction, analyze_seeded, annotate_pe_imports, hex, noreturn_calls,
     push_warning,
@@ -134,6 +134,7 @@ pub(super) fn append(
                             continuation_address: catch.target,
                             protected_ranges: catch.protected_ranges.clone(),
                             record: record(&catch.evidence),
+                            clause: None,
                         })
                         .collect(),
                     unsupported: fh4
@@ -163,6 +164,7 @@ pub(super) fn append(
                 action: None,
                 file_offset: row.file_offset,
                 bytes: hex(&row.bytes),
+                clauses: Vec::new(),
             })
             .collect(),
         status: AnalysisStatus::Complete,
@@ -381,6 +383,30 @@ fn bounded(mut text: String) -> String {
 /// [`HANDLER_PROVENANCE_PREFIX`]: what the handler is and whether that rests
 /// on an import or export record (observed metadata), on checks of its code,
 /// or on an assumption.
+/// Bytes of a TypeDescriptor's decorated name read, at most.
+const MAX_TYPE_NAME_BYTES: usize = 256;
+
+/// What an FH4 catch clause catches: its TypeDescriptor (pointer to the
+/// type_info vtable, a spare pointer, then the NUL-terminated decorated
+/// name) and adjectives.
+fn catch_clause(image: &Image, type_descriptor: Option<u64>, qualifiers: u32) -> PeCatchClause {
+    let type_name = type_descriptor.and_then(|descriptor| {
+        let read = image
+            .read_mapped_prefix(descriptor.checked_add(16)?, MAX_TYPE_NAME_BYTES)
+            .ok()?;
+        let end = read.bytes.iter().position(|&byte| byte == 0)?;
+        let text = std::str::from_utf8(&read.bytes[..end]).ok()?;
+        (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_graphic()))
+            .then(|| text.to_owned())
+    });
+    PeCatchClause {
+        catch_all: type_descriptor.is_none(),
+        type_descriptor,
+        type_name,
+        qualifiers,
+    }
+}
+
 pub(super) fn append_by_kind(
     image: &Image,
     graph: &mut FunctionGraph,
@@ -489,6 +515,8 @@ pub(super) fn append_by_kind(
                         continuation_address: catch.target,
                         protected_ranges: catch.protected_ranges.clone(),
                         record: record(&catch.evidence),
+                        clause: unwind_in_code
+                            .then(|| catch_clause(image, catch.type_descriptor, catch.qualifiers)),
                     })
                     .collect(),
                 unsupported: fh4
@@ -513,6 +541,7 @@ pub(super) fn append_by_kind(
                 action: None,
                 file_offset: row.file_offset,
                 bytes: hex(&row.bytes),
+                clauses: Vec::new(),
             })
             .collect(),
         status: AnalysisStatus::Complete,

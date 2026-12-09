@@ -148,12 +148,13 @@ const PE_I386_ABI_ANALYZER: &str = concat!(
 /// PE x64 under `AnalysisProfile::Current` (sweep profile v124 and
 /// one-function commands): v112's rules, with unwind records also read from
 /// read-only code where no loader write reaches them; v2 reads the
-/// widened jump table forms (`jump_table::infer_all`). Sweeps v112 to v123
+/// widened jump table forms (`jump_table::infer_all`); v3 records the type
+/// each FH4 catch clause names. Sweeps v112 to v123
 /// arrive as `AnalysisProfile::PrePeUnwindInCode` and keep
 /// `PE_FH4_RETHROW_ANALYZER`.
 const PE_UNWIND_IN_CODE_ANALYZER: &str = concat!(
     env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-pe-unwind-in-code-v2"
+    "+reachable-disassembly-pe-unwind-in-code-v3"
 );
 
 /// x86-64 ELF under `AnalysisProfile::Current` and `PreXbeKernelImports`
@@ -162,11 +163,12 @@ const PE_UNWIND_IN_CODE_ANALYZER: &str = concat!(
 /// of the function's call-site tables are decoded as detached entries
 /// (`analysis::elf_pads`, v2); call-site tables longer than one mapped
 /// read are read (v3); the widened jump table forms are read
-/// (`jump_table::infer_all`, v4). Earlier profiles keep
+/// (`jump_table::infer_all`, v4); each catch row's action chain and the
+/// types it catches are recorded (v5). Earlier profiles keep
 /// `EXTENDED_DISPATCH_ANALYZER`.
 const ELF_X64_EH_ANALYZER: &str = concat!(
     env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-elf-x64-eh-v4"
+    "+reachable-disassembly-elf-x64-eh-v5"
 );
 
 /// Whether a graph of an x86-64 ELF function analysed under `profile` has
@@ -2840,7 +2842,18 @@ fn validate_manifest(manifest: &Manifest, payload_bytes: Option<u64>) -> Result<
                     row.protected_end < row.protected_start
                         || row.landing_pad.is_none()
                         || row.bytes.len() > 80
+                        || row.clauses.len() > crate::lsda::MAX_CLAUSES
+                        || (row.action.is_none() && !row.clauses.is_empty())
+                        || row.clauses.iter().any(|clause| {
+                            clause.type_name.as_ref().is_some_and(|name| {
+                                name.is_empty() || name.len() > crate::lsda::MAX_TYPE_NAME_BYTES
+                            }) || (clause.filter <= 0
+                                && (clause.catch_all
+                                    || clause.type_info.is_some()
+                                    || clause.type_name.is_some()))
+                        })
                 }))
+            || (!elf_pads && cleanup.call_sites.iter().any(|row| !row.clauses.is_empty()))
             || !elf_pads
                 && cleanup.call_sites.iter().any(|row| {
                     row.protected_start < manifest.entry
@@ -2965,6 +2978,14 @@ fn valid_fh4_evidence(fh4: &crate::analysis::PeFh4Evidence, owner: std::ops::Ran
                 && row.protected_ranges.len() <= crate::analysis::MAX_CLEANUP_ROWS
                 && row.protected_ranges.iter().all(|range| {
                     range.start >= owner.start && range.end <= owner.end && range.start < range.end
+                })
+                && row.clause.as_ref().is_none_or(|clause| {
+                    clause.catch_all == clause.type_descriptor.is_none()
+                        && clause.type_name.as_ref().is_none_or(|name| {
+                            !name.is_empty()
+                                && name.len() <= 256
+                                && clause.type_descriptor.is_some()
+                        })
                 })
         })
 }
@@ -6301,6 +6322,7 @@ mod tests {
                             continuation_address: CONTINUATION,
                             protected_ranges: vec![ENTRY..ENTRY + 1],
                             record: witness(0x2300, 0x500, "180015000040100000"),
+                            clause: None,
                         }],
                         unsupported: vec!["exception entry state is unmodeled".to_owned()],
                     }),

@@ -51,6 +51,7 @@ fn fh4(continuations: &[u64]) -> PeExceptionScopeEvidence {
                     continuation_address,
                     protected_ranges: vec![ENTRY + 4..ENTRY + 0xa],
                     record: witness(0x1_4000_4010),
+                    clause: None,
                 })
                 .collect(),
             unsupported: Vec::new(),
@@ -445,6 +446,7 @@ fn a_c_scope_target_is_a_continuation_too_and_other_images_are_not() {
         action: None,
         file_offset: 0x4008,
         bytes: "04100000091000000100000011100000".to_owned(),
+        clauses: Vec::new(),
     }];
     let now = run(&graph);
     let text = now.text();
@@ -630,6 +632,7 @@ fn elf_function(head: &[u8]) -> FunctionGraph {
         action: None,
         file_offset: 0x4000,
         bytes: "040500".to_owned(),
+        clauses: Vec::new(),
     }];
     graph
 }

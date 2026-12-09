@@ -55,6 +55,12 @@ pub(crate) struct CallSiteTable {
     /// records them.
     pub address: u64,
     pub file_offset: u64,
+    /// Where the action table starts: right after the call-site table as
+    /// its header states its length.
+    pub action_table: u64,
+    /// The type table's encoding and base (the end of the table, which
+    /// entries are indexed backwards from), when the header states one.
+    pub types: Option<(u8, u64)>,
 }
 
 impl CallSiteTable {
@@ -144,10 +150,14 @@ pub(crate) fn parse(
         }
     };
     let type_encoding = cursor.u8()?;
-    if type_encoding != OMIT {
-        // The type table's offset; the types are not read here.
-        cursor.uleb()?;
-    }
+    let types = if type_encoding == OMIT {
+        None
+    } else {
+        // The type table's base is relative to the end of this field.
+        let offset = cursor.uleb()?;
+        let base = address.checked_add(cursor.at as u64)?.checked_add(offset)?;
+        Some((type_encoding, base))
+    };
     let site_encoding = cursor.u8()?;
     // Call-site fields are offsets: only the plain formats are used.
     if site_encoding & 0x70 != 0 || !matches!(site_encoding & 0x0f, 0x01 | 0x03 | 0x04 | 0x0b) {
@@ -155,6 +165,7 @@ pub(crate) fn parse(
     }
     let length = usize::try_from(cursor.uleb()?).ok()?;
     let mut end = cursor.at.checked_add(length)?;
+    let action_table = address.checked_add(end as u64)?;
     // A table that runs over the next one ends where it starts, after
     // fewer than a row's bytes of zero alignment.
     let mut aligned = false;
@@ -196,7 +207,119 @@ pub(crate) fn parse(
         table.row_bytes.push((row_start, cursor.at - row_start));
     }
     table.address = address;
+    table.action_table = action_table;
+    table.types = types;
     Some(table)
+}
+
+/// Action records followed for one call-site row, at most.
+pub(crate) const MAX_CLAUSES: usize = 16;
+/// Bytes of a caught type's name kept, at most.
+pub(crate) const MAX_TYPE_NAME_BYTES: usize = 256;
+
+/// One entry of a row's action chain, in the order the personality routine
+/// tries them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Clause {
+    /// A catch whose type table entry `filter` (counted from 1 backwards
+    /// from the base) holds a type_info reference. The landing pad receives
+    /// `filter` as its selector when the exception matches.
+    Catch { filter: i64, entry: Option<Entry> },
+    /// Filter 0: the landing pad runs cleanups and unwinding continues.
+    Cleanup,
+    /// A negative filter: an exception specification.
+    Specification { filter: i64 },
+}
+
+/// What a type table entry holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Entry {
+    /// A null entry: the clause catches every exception (`catch (...)`).
+    Any,
+    /// The address of a type_info object.
+    TypeInfo(u64),
+    /// The address of a pointer slot that holds a type_info's address
+    /// (`DW_EH_PE_indirect`): the loader fills it.
+    Slot(u64),
+}
+
+/// The action chain that starts at the one-based action `action` of
+/// `table`, with each catch's type table entry decoded. `read(address,
+/// length)` returns up to `length` mapped bytes at `address`. `None` when a
+/// record or entry cannot be read, uses an encoding this reader does not
+/// take, or the chain is longer than [`MAX_CLAUSES`].
+pub(crate) fn clauses(
+    table: &CallSiteTable,
+    action: u64,
+    read: &dyn Fn(u64, usize) -> Option<Vec<u8>>,
+) -> Option<Vec<Clause>> {
+    let mut at = table.action_table.checked_add(action.checked_sub(1)?)?;
+    let mut chain = Vec::new();
+    loop {
+        if chain.len() == MAX_CLAUSES {
+            return None;
+        }
+        let bytes = read(at, 20)?;
+        let mut cursor = Cursor {
+            bytes: &bytes,
+            at: 0,
+        };
+        let filter = cursor.sleb()?;
+        let field = cursor.at;
+        let next = cursor.sleb()?;
+        chain.push(match filter {
+            0 => Clause::Cleanup,
+            filter if filter < 0 => Clause::Specification { filter },
+            filter => Clause::Catch {
+                filter,
+                entry: table
+                    .types
+                    .and_then(|(encoding, base)| entry(encoding, base, filter, read)),
+            },
+        });
+        if next == 0 {
+            return Some(chain);
+        }
+        // The displacement counts from the start of its own field.
+        at = at.checked_add(field as u64)?.checked_add_signed(next)?;
+    }
+}
+
+/// The type table entry `filter` below `base`.
+fn entry(
+    encoding: u8,
+    base: u64,
+    filter: i64,
+    read: &dyn Fn(u64, usize) -> Option<Vec<u8>>,
+) -> Option<Entry> {
+    let size: u64 = match encoding & 0x0f {
+        0x00 | 0x04 | 0x0c => 8,
+        0x02 | 0x0a => 2,
+        0x03 | 0x0b => 4,
+        _ => return None,
+    };
+    let at = base.checked_sub(size.checked_mul(u64::try_from(filter).ok()?)?)?;
+    let bytes = read(at, size as usize)?;
+    let value = Cursor {
+        bytes: &bytes,
+        at: 0,
+    }
+    .value(encoding)?;
+    // A null entry stays null whatever the application (as the
+    // personality routine reads it).
+    if value == 0 {
+        return Some(Entry::Any);
+    }
+    let address = match encoding & 0x70 {
+        0x00 => value,
+        0x10 => at.wrapping_add(value),
+        _ => return None,
+    };
+    Some(if encoding & 0x80 != 0 {
+        Entry::Slot(address)
+    } else {
+        Entry::TypeInfo(address)
+    })
 }
 
 #[cfg(test)]
@@ -274,6 +397,61 @@ mod tests {
         let part = parse(&bytes[0x14..], 0x9014, 0x2040, None).unwrap();
         assert_eq!(part.rows.len(), 2);
         assert_eq!(part.landing_pads(), [(0x2043, true)]);
+    }
+
+    /// The action chain of a row: two catches, the first of every type,
+    /// read from a udata4 type table; then the same entries pc-relative
+    /// and indirect, and a chain with a cleanup and a specification.
+    #[test]
+    fn an_action_chain_names_its_types() {
+        let mut bytes = vec![0xff, 0x03, 0x12, 0x01, 0x04];
+        bytes.extend_from_slice(&[0x04, 0x05, 0x30, 0x01]); // action 1
+        bytes.extend_from_slice(&[0x02, 0x01, 0x01, 0x00]); // 2 -> 1
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // entry 2: null
+        bytes.extend_from_slice(&0x5000u32.to_le_bytes()); // entry 1
+        let read = |bytes: Vec<u8>| {
+            move |address: u64, length: usize| {
+                let at = usize::try_from(address.checked_sub(0x9000)?).ok()?;
+                Some(bytes.get(at..)?.iter().take(length).copied().collect())
+            }
+        };
+        let table = parse(&bytes, 0x9000, 0x2000, None).unwrap();
+        assert_eq!(table.action_table, 0x9009);
+        assert_eq!(table.types, Some((0x03, 0x9015)));
+        assert_eq!(
+            clauses(&table, 1, &read(bytes.clone())),
+            Some(vec![
+                Clause::Catch {
+                    filter: 2,
+                    entry: Some(Entry::Any),
+                },
+                Clause::Catch {
+                    filter: 1,
+                    entry: Some(Entry::TypeInfo(0x5000)),
+                },
+            ])
+        );
+        let mut indirect = bytes.clone();
+        indirect[1] = 0x9b;
+        indirect[17..21].copy_from_slice(&0x100u32.to_le_bytes());
+        let table = parse(&indirect, 0x9000, 0x2000, None).unwrap();
+        assert_eq!(
+            clauses(&table, 3, &read(indirect.clone())),
+            Some(vec![Clause::Catch {
+                filter: 1,
+                entry: Some(Entry::Slot(0x9011 + 0x100)),
+            }])
+        );
+        // A cleanup then a specification (filter -1), which ends the chain.
+        let mut other = bytes;
+        other[9..13].copy_from_slice(&[0x00, 0x01, 0x7f, 0x00]);
+        let table = parse(&other, 0x9000, 0x2000, None).unwrap();
+        assert_eq!(
+            clauses(&table, 1, &read(other.clone())),
+            Some(vec![Clause::Cleanup, Clause::Specification { filter: -1 }])
+        );
+        // An action past the bytes is not read.
+        assert_eq!(clauses(&table, 40, &read(other)), None);
     }
 
     /// A Clang table: udata4 call sites.

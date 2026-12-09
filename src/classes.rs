@@ -637,7 +637,7 @@ impl Data {
 /// The flag is false when a bound cut the read. `None` for an image whose
 /// dynamic table cannot be read; an image without one has no binds.
 #[allow(clippy::type_complexity)]
-fn elf_symbol_relocations(
+pub(crate) fn elf_symbol_relocations(
     image: &Image,
 ) -> Option<(HashMap<u64, String>, HashMap<u64, u64>, bool)> {
     const RELA: u64 = 24;
