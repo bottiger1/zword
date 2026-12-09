@@ -89,6 +89,11 @@ struct SweepExportArgs {
     /// --no-annotations` the rows hold the stored text byte for byte.
     #[arg(long)]
     no_classes: bool,
+    /// Export with the stored variable identifiers (`vN`, register-named
+    /// parameters) instead of the names inferred at read time from library
+    /// prototypes, well-known call results and counted loops.
+    #[arg(long)]
+    no_names: bool,
     /// Do not write `<output>.classes.h`, the whole structure of every
     /// class the class layer lays out (bases first), beside the rows.
     #[arg(long)]
@@ -101,6 +106,7 @@ impl SweepExportArgs {
             annotations: !self.no_annotations,
             types: !self.no_types,
             classes: !self.no_classes,
+            names: !self.no_names,
             class_header: !self.no_class_header,
             workers: self.workers.unwrap_or_else(sweep::default_sweep_workers),
         };
@@ -414,6 +420,12 @@ struct OneCallTarget {
     /// (resolved virtual calls, Class::slot_N names) added at read time.
     #[arg(long)]
     no_classes: bool,
+    /// Print a decompilation with the stored variable identifiers (`vN`,
+    /// register-named parameters) instead of the names inferred at read
+    /// time from library prototypes, well-known call results and counted
+    /// loops (listed in the answer's `names`).
+    #[arg(long)]
+    no_names: bool,
     /// Local directories searched for a PE's PDB before decompile, separated
     /// by semicolons: plain directories or symbol stores
     /// (ROOT\NAME\GUIDAGE\NAME). srv* entries add their local cache only;
@@ -567,6 +579,7 @@ impl OneCallTarget {
                 annotations: !self.no_annotations,
                 types: !self.no_types,
                 quiet: self.verbose == Some(false),
+                names: !self.no_names,
             };
             result = zword::annotations::present::finish_view(
                 &session,

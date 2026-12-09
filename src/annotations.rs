@@ -112,6 +112,7 @@ fn verify_annotation_directory(path: &Path, held: &File) -> Result<()> {
 }
 
 pub mod cli;
+pub mod inferred_names;
 pub mod present;
 pub mod tools;
 

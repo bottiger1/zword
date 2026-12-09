@@ -25,6 +25,8 @@ pub struct ReadLayers {
     pub types: bool,
     /// Resolved virtual calls, slot names and class-typed declarations.
     pub classes: bool,
+    /// With `annotations`: variable names inferred from evidence.
+    pub names: bool,
     /// With `classes`: write the whole structure of every class to
     /// `<output>.classes.h` beside the rows.
     pub class_header: bool,
@@ -140,6 +142,7 @@ impl<'a> Presenter<'a> {
                 "coverage": saved.coverage,
                 "line_count": lines.lines.len(),
                 "unknown_count": saved.unknown_count,
+                "library_types": saved.library_types,
             },
             "graph": {"artifact_id": saved.graph_artifact_id},
             "offset": 0,
@@ -155,6 +158,7 @@ impl<'a> Presenter<'a> {
             annotations: self.layers.annotations,
             types: self.layers.types,
             quiet: false,
+            names: self.layers.names,
         };
         let shown =
             crate::annotations::present::finish_view(session, answer, None, view, |answer| {

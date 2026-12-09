@@ -1446,6 +1446,108 @@ fn guarded_dispatches_in_compiler_shapes_print_as_switches() {
     }
 }
 
+/// `tests/fixtures/names` (see its README): with annotations shown, a
+/// variable passed to a prototyped library call takes the declared
+/// parameter name, the only result of a well-known call its usual name,
+/// and the counter of a counted loop `i`; `--no-names` keeps the stored
+/// identifiers.
+#[test]
+fn variables_take_names_from_their_evidence() {
+    for (file, named, stored) in [
+        (
+            "names.so",
+            vec![
+                (
+                    "0x15b0",
+                    "ssize_t load(const char *filename, void *buf, size_t count) {",
+                ),
+                ("0x15b0", "ssize_t v2 = read(v1, buf, count);"),
+                ("0x1600", "    size_t len = strlen(src);"),
+                ("0x1600", "    void *dest = malloc(len + 1);"),
+                ("0x1640", "    for (i = 0; rsi != i; i = i + 1) {"),
+                ("0x1660", "    uint64_t i, v4;"),
+                ("0x1660", "    for (i = 0; i != rsi; i = i + 1) {"),
+            ],
+            vec![
+                (
+                    "0x15b0",
+                    "ssize_t load(const char *rdi, void *rsi, size_t rdx) {",
+                ),
+                ("0x1640", "    for (v2 = 0; rsi != v2; v2 = v2 + 1) {"),
+            ],
+        ),
+        (
+            "names.dll",
+            vec![
+                (
+                    "0x180001000",
+                    "uint64_t load(LPCSTR lpFileName, LPVOID lpBuffer, DWORD nNumberOfBytesToRead) {",
+                ),
+                (
+                    "0x180001000",
+                    "    HANDLE hFile = CreateFileA(lpFileName, 0x80000000, 0, 0, 3, 0, 0);",
+                ),
+                ("0x180001000", "    CloseHandle(hFile);"),
+                ("0x1800010e0", "    for (i = 0; rdx != i; i = i + 1) {"),
+            ],
+            vec![(
+                "0x180001000",
+                "    HANDLE v1 = CreateFileA(rcx, 0x80000000, 0, 0, 3, 0, 0);",
+            )],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/names")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-names-{file}"), &bytes);
+        let rows = sweep_export_with(&cold, "store", "named.tsv", &["--no-classes"]);
+        for (address, line) in &named {
+            let text = complete_row(&rows, file, address);
+            assert!(text.contains(line), "{file} {address}: {text}");
+        }
+        let plain = sweep_export_with(&cold, "store", "plain.tsv", &["--no-classes", "--no-names"]);
+        for (address, line) in &stored {
+            let text = complete_row(&plain, file, address);
+            assert!(text.contains(line), "{file} {address}: {text}");
+        }
+        // Names change identifiers only: every other row is the same.
+        assert_eq!(rows.len(), plain.len());
+        for (named, plain) in rows.iter().zip(&plain) {
+            assert_eq!(named.0, plain.0);
+            assert_eq!(
+                named.2.lines().count(),
+                plain.2.lines().count(),
+                "{file} {}",
+                named.0
+            );
+        }
+        // The decompile answer lists each name with its source.
+        let address = if file == "names.so" {
+            "0x1600"
+        } else {
+            "0x180001000"
+        };
+        let answer = ok(
+            &cold.store("store"),
+            &["decompile", cold.path.as_str(), address, "--no-classes"],
+        );
+        let rows = answer["names"]["inferred"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .any(|row| row["source"] == "result" && row["was"] == "v1"),
+            "{answer}"
+        );
+        let answer = ok(
+            &cold.store("store"),
+            &["decompile", cold.path.as_str(), address, "--no-names"],
+        );
+        assert!(answer.get("names").is_none(), "{answer}");
+    }
+}
+
 /// `tests/fixtures/division` (see its README): DIV and IDIV after
 /// `xor edx, edx`, `cdq` or `cqo` print as `/` and `%`; multiply-and-shift
 /// sequences for constant divisors print as the division they are proved

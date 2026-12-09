@@ -5192,6 +5192,7 @@ impl Zword {
                     annotations: present,
                     types: typed,
                     quiet: quiet && shape.is_some(),
+                    names: true,
                 };
                 value = zword::annotations::present::finish_view(
                     &session,

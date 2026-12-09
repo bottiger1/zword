@@ -249,6 +249,9 @@ pub struct View {
     /// layer (`shape` included) wrote. Evidence line records keep every
     /// comment.
     pub quiet: bool,
+    /// Variable names inferred from evidence (`super::inferred_names`),
+    /// when annotations are shown.
+    pub names: bool,
 }
 
 /// [`finish_in`] with the layers of `view`.
@@ -264,11 +267,19 @@ pub fn finish_view(
     } else {
         None
     };
+    let named = if view.annotations && view.names {
+        NamesPage::of(&answer)
+    } else {
+        None
+    };
     let mut shaped = if view.annotations {
         finish_in(session, answer, max_bytes, view.types, shape)
     } else {
         shape(answer)
     };
+    if let Some(named) = named {
+        named.apply(session, &mut shaped);
+    }
     if let Some(page) = page {
         page.apply(session, &mut shaped);
     }
@@ -355,6 +366,118 @@ impl QuietPage {
             }
         }
         shaped["pseudocode"] = json!(out);
+    }
+}
+
+/// The stored page a decompile answer's text shows, for the inferred
+/// variable names.
+struct NamesPage {
+    entry: u64,
+    artifact: String,
+    offset: usize,
+    line_count: usize,
+    library_types: Option<Value>,
+}
+
+impl NamesPage {
+    fn of(answer: &Value) -> Option<Self> {
+        answer["pseudocode"].as_str()?;
+        Some(Self {
+            entry: answer.get("address").and_then(parse_hex)?,
+            artifact: answer["decompilation"]["artifact_id"].as_str()?.to_owned(),
+            offset: answer["offset"].as_u64().unwrap_or(0) as usize,
+            line_count: answer["decompilation"]["line_count"].as_u64()? as usize,
+            library_types: answer["decompilation"].get("library_types").cloned(),
+        })
+    }
+
+    /// Show the inferred names in the shaped answer's text, line by line
+    /// against the stored lines it shows. Names come from the whole
+    /// function, so every page shows the same ones. A text that does not
+    /// line up with the stored page is left as it is.
+    fn apply(self, session: &Session<'_>, shaped: &mut Value) {
+        use super::inferred_names;
+        let Some(text) = shaped["pseudocode"].as_str() else {
+            return;
+        };
+        let shown: Vec<&str> = text.split_terminator('\n').collect();
+        if shown.is_empty() || self.line_count == 0 {
+            return;
+        }
+        let Ok(all) = onecall::answer_lines(
+            session.root,
+            session.binary_id,
+            Some(session),
+            self.entry,
+            &self.artifact,
+            0,
+            self.line_count,
+        ) else {
+            return;
+        };
+        let Some(page) = all.get(self.offset..self.offset + shown.len()) else {
+            return;
+        };
+        let types = match self.library_types {
+            Some(value) => serde_json::from_value(value).ok(),
+            None => crate::decomp_store::read_decompilation_page(
+                session.root,
+                session.binary_id,
+                self.entry,
+                &self.artifact,
+                0,
+                1,
+            )
+            .ok()
+            .and_then(|page| page.artifact.library_types),
+        };
+        let family = session
+            .stored_function_index()
+            .ok()
+            .flatten()
+            .and_then(|index| crate::decompile::protos::Family::for_format(&index.header.format));
+        let set = super::load(session.root, session.binary_id).ok();
+        let entry = self.entry;
+        let excluded = |identifier: &str| {
+            set.as_ref().is_some_and(|set| {
+                set.get(VARIABLE_NAME, &variable_key(entry, identifier))
+                    .is_some()
+            })
+        };
+        let prefix = format!("0x{entry:x}/");
+        let taken = |name: &str| {
+            set.as_ref().is_some_and(|set| {
+                set.named(name).is_some()
+                    || set
+                        .prefixed(VARIABLE_NAME, &prefix)
+                        .any(|(_, entry)| entry.value["name"].as_str() == Some(name))
+            }) || shown.iter().any(|line| {
+                inferred_names::identifiers(line)
+                    .into_iter()
+                    .any(|range| &line[range] == name)
+            })
+        };
+        if std::env::var_os("ZWORD_NAMES_DEBUG").is_some() {
+            eprintln!(
+                "{family:?} {}",
+                serde_json::to_string(&types).unwrap_or_default()
+            );
+        }
+        let names = inferred_names::infer(&all, family, types.as_ref(), &excluded, &taken);
+        if names.is_empty() {
+            return;
+        }
+        let (texts, applied) = inferred_names::rename_page(page, &shown, &names);
+        if applied.is_empty() {
+            return;
+        }
+        let mut out = String::with_capacity(text.len() + 64);
+        for line in &texts {
+            out.push_str(line);
+            out.push('\n');
+        }
+        shaped["pseudocode"] = json!(out);
+        shaped["names"] = inferred_names::summary(&applied);
     }
 }
 
