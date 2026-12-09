@@ -9,9 +9,12 @@ use serde_json::Value;
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
 
-/// Run one command against `store` and parse its single JSON line.
+/// Run one command against `store` and parse its single JSON line. The
+/// stores these tests compare hold what the commands build themselves, so
+/// `zword import` applies no library signatures.
 fn zword(store: &Path, args: &[&str]) -> (bool, Value) {
     let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+        .env("ZWORD_LIBRARY_SIGNATURES", "0")
         .args(args)
         .arg("--store")
         .arg(store)

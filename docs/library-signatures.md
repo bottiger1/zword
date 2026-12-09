@@ -13,7 +13,13 @@ zword libsig-matches --store .zword ./stripped-binary --min-confidence medium
 zword decompile --store .zword ./stripped-binary 0x401230   # sub_ names now show library names
 ```
 
-Over MCP: `apply_signatures` and `signature_matches`. When the store has no set for the binary's architecture, `apply_signatures` first builds sets from the libraries installed on the server's machine (`build_system_sets: false` to refuse). No set is shipped with zword, and nothing is downloaded.
+Over MCP: `apply_signatures` and `signature_matches`. When the store has no set for the binary's architecture, `apply_signatures` first builds sets from the libraries installed on the server's machine (`build_system_sets: false` to refuse). Nothing is downloaded.
+
+## Shipped sets, applied on import
+
+zword ships sets for runtimes whose licences permit it, built reproducibly by `signatures/build.sh` with zig 0.17.1 for `x86_64-linux` (ELF) and `x86_64-windows-gnu` (COFF): musl (Linux only), LLVM libc++ and libc++abi 22.1.8, zig's compiler_rt and its C library functions (zigc), and zlib 1.3.1. They match code that zig (or the same clang version with the same flags) built; sources, versions and licences are in `licenses/signatures/README.md`. When a binary is imported by `zword import` or by a sweep command given its path (`sweep-prepare`, `sweep-run`, `sweep-export`), the shipped sets and the store's sets that fit its architecture and format are applied once, as `zword libsig-apply` would (matching needs the function index, so one-call commands and MCP tools, which answer within a time budget, leave it to `libsig-apply` / `apply_signatures`, which include the shipped sets); `ZWORD_LIBRARY_SIGNATURES=0` or `zword import --no-library-signatures` turns that off, `zword libsig-apply --clear` removes the names afterwards, and `--no-builtin` leaves the shipped sets out of a later apply.
+
+The shown names reach the decompiler: a call to a matched start prints the library name, the function's own text is labelled `// name: <name> (inferred)`, the assumption line lists `callees matched by library signatures: <name> = sub_<addr>`, and a name the prototype database declares gives the call its argument count and types (source `signature_match`). Stored results are keyed by the binary's applied matches, so applying or clearing recomputes them.
 
 Runtimes whose licences leave signature data to the user are never shipped: build them from the toolchain that built the binary, which is also what makes them match (the bytes depend on the compiler version and flags):
 

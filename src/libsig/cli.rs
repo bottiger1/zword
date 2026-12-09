@@ -145,6 +145,10 @@ pub struct ApplyArgs {
     /// Do not build the system sets when the store has none.
     #[arg(long)]
     pub no_build_system: bool,
+    /// Without --set: leave out the sets zword ships (musl, libc++,
+    /// libc++abi, compiler_rt, zlib).
+    #[arg(long)]
+    pub no_builtin: bool,
     /// Remove the binary's library names (publishes an empty revision).
     #[arg(long)]
     pub clear: bool,
@@ -165,6 +169,7 @@ pub fn apply(session: &Session<'_>, args: &ApplyArgs) -> Result<Value> {
         sets: args.sets.clone(),
         set_files: args.set_files.clone(),
         build_system: !args.no_build_system,
+        no_builtin: args.no_builtin,
         clear: args.clear,
         limit: args.limit,
         time_limit_ms: args.time_limit_ms,

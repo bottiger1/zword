@@ -8,6 +8,7 @@
 //! - [`matcher`]: match sets against a binary's function starts.
 //! - [`stored`]: sets and applied matches in the store.
 //! - [`present`]: library names in other answers, at read time.
+//! - [`builtin`]: the sets zword ships, applied on import.
 //! - [`cli`]: the CLI commands.
 //!
 //! What is observed and what is inferred: the bytes compared at a start,
@@ -16,6 +17,7 @@
 //! signature never replaces a name the image's tables give, and an
 //! annotation wins over it.
 
+pub mod builtin;
 pub mod cli;
 pub mod format;
 pub mod generate;
@@ -113,6 +115,8 @@ pub struct ApplyOptions {
     pub set_files: Vec<std::path::PathBuf>,
     /// Build the system sets first when the store has none.
     pub build_system: bool,
+    /// Leave out the sets zword ships ([`builtin`]) when no set is named.
+    pub no_builtin: bool,
     /// Publish an empty revision: no library names any more.
     pub clear: bool,
     pub limit: usize,
@@ -305,6 +309,14 @@ pub fn apply(session: &Session<'_>, options: &ApplyOptions) -> Result<Value> {
     {
         generated = build_system_sets(session.root);
         available = stored::stored_sets(session.root)?.0;
+    }
+    // The shipped sets are there like stored ones (once each).
+    if !options.no_builtin {
+        for loaded in builtin::sets() {
+            if !available.iter().any(|known| known.id == loaded.id) {
+                available.push(loaded.clone());
+            }
+        }
     }
     let mut file_errors = Vec::new();
     let mut from_files = Vec::new();

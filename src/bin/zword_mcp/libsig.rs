@@ -51,6 +51,7 @@ impl ApplySignaturesRequest {
             sets: self.sets.clone().unwrap_or_default(),
             set_files: Vec::new(),
             build_system: self.build_system_sets.unwrap_or(true),
+            no_builtin: false,
             clear: self.clear,
             limit: self.limit.unwrap_or(DEFAULT_LIMIT),
             time_limit_ms: self.time_limit_ms,
