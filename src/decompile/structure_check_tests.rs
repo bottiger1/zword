@@ -229,6 +229,14 @@ fn a_negated_condition_must_print_as_a_negation() {
     // `!` states its negation.
     assert!(!negation_of("a < b", "a >= b", false));
     assert!(negation_of("a < b", "!(a < b)", false));
+    // `==` and `!=` are each other's negation for floating point too.
+    assert!(negation_of("a * b != a", "a * b == a", false));
+    assert!(negation_of("a == b", "a != b", false));
+    assert!(!negation_of("f(a == b) < c", "f(a != b) < c", false));
+    // A condition printed under `!` is negated by dropping the `!`.
+    assert!(negation_of("!(a > b)", "a > b", false));
+    assert!(!negation_of("!(a > b)", "a <= b", false));
+    assert!(!negation_of("!(a > b) && (c)", "a > b) && (c", false));
 }
 
 /// Count the `goto` nodes of a tree by where they stand: outside any loop,

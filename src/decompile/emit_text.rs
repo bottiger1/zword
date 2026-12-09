@@ -125,8 +125,8 @@ pub enum Piece {
     /// negated condition, `plain` is the text of the condition itself, so
     /// that the negation can be checked on the text. `integer` says the
     /// condition is an integer comparison, whose negation C's inverse
-    /// relational operator states exactly (it does not for floating point,
-    /// where both are false on a NaN).
+    /// relational operator states exactly (for floating point only `==`
+    /// and `!=` do: both orderings are false on a NaN).
     Atom {
         cond: Cond,
         start: u32,

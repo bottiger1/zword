@@ -148,8 +148,19 @@ fn negation_of(plain: &str, negated: &str, integer: bool) -> bool {
     {
         return true;
     }
-    if !integer {
-        return false;
+    // The negation of a condition printed under `!`: the condition alone,
+    // whose brackets balance on their own.
+    let mut depth = 0i32;
+    let balanced = negated.chars().all(|c| {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            _ => {}
+        }
+        depth >= 0
+    }) && depth == 0;
+    if balanced && plain.strip_prefix('!') == Some(&format!("({negated})")) {
+        return true;
     }
     let position = plain
         .bytes()
@@ -164,7 +175,26 @@ fn negation_of(plain: &str, negated: &str, integer: bool) -> bool {
         ("<", ">="),
         (">", "<="),
     ];
-    INVERSE.iter().any(|(from, to)| {
+    // A floating-point `==` is false and `!=` true when an operand is a
+    // NaN, so each is the other's negation (IEEE 754-2008 5.11); the
+    // ordered relations are not. The operator must be the condition's own,
+    // outside any bracket.
+    let inverses = if integer {
+        &INVERSE[..]
+    } else {
+        let outside = plain.get(..position).is_some_and(|before| {
+            before.chars().fold(0i32, |depth, c| match c {
+                '(' | '[' => depth + 1,
+                ')' | ']' => depth - 1,
+                _ => depth,
+            }) == 0
+        });
+        if !outside {
+            return false;
+        }
+        &INVERSE[..2]
+    };
+    inverses.iter().any(|(from, to)| {
         plain[position..].starts_with(from)
             && negated[position..].starts_with(to)
             && plain[position + from.len()..] == negated[position + to.len()..]
