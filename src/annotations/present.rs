@@ -540,6 +540,13 @@ fn finish_inner(
     ) {
         summary.error = Some(format!("{error:#}"));
     }
+    // Layers that shape the answer next (classes) see what the types
+    // layer did.
+    if let Some(types) = &summary.types
+        && answer.is_object()
+    {
+        answer["types"] = types.clone();
+    }
     let subject = answer.get("address").and_then(parse_hex);
     let carried: Vec<(&str, Value)> = CARRIED
         .iter()
@@ -860,8 +867,35 @@ fn rewrite_decompilation(
     } else {
         Vec::new()
     };
+    // Types travel through the whole function, so every page shows the
+    // same ones.
+    let line_count = answer["decompilation"]["line_count"]
+        .as_u64()
+        .map_or(0, |count| count as usize);
+    let whole = if !typed || (offset == 0 && returned >= line_count) {
+        None
+    } else if line_count <= crate::types::flow::MAX_LINES {
+        onecall::answer_lines(root, binary_id, session, entry, &artifact, 0, line_count).ok()
+    } else {
+        None
+    };
+    let function: &[SourceLine] = match &whole {
+        Some(all) if all.len() == line_count => all,
+        Some(_) => &[],
+        None if offset == 0 && returned >= line_count => lines,
+        None => &[],
+    };
     let applied = if typed {
-        crate::types::present::apply(set, binary_id, entry, &artifact, lines, &definitions)
+        crate::types::present::apply(
+            set,
+            binary_id,
+            entry,
+            &artifact,
+            lines,
+            &definitions,
+            function,
+            None,
+        )
     } else {
         None
     };

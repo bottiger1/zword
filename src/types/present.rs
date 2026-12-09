@@ -41,12 +41,14 @@ use serde_json::{Value, json};
 use super::{
     builtin::Platform,
     c::{self, Resolver},
+    flow,
     layout::{self, PathStep},
     model::{Abi, DefKind, Encoding, Signature, Ty, TypeDef},
     store::{self, Resolvers},
 };
 use crate::{
     annotations::{self, AnnotationSet},
+    classes::fields,
     decompile::{
         SourceLine,
         tokens::{EntityRef, TokenKind},
@@ -66,6 +68,15 @@ pub struct LineEdit {
 
 /// Substitutions listed one by one in a reply.
 const MAX_LISTED: usize = 64;
+/// The source of a type [`flow`] carried to a variable.
+pub const PROPAGATED: &str = "propagated";
+
+const PROPAGATED_NOTE: &str = "Variables with source propagated were not typed by anyone: \
+    the type of a value the set states (a parameter, a result, a member) was carried to the \
+    variables that hold the same value, inside this function and through direct calls \
+    (chain lists each step, the first being the stated type). A variable written with \
+    different values, or offered two types, gets none (conflicts lists those). Only pointers \
+    to structures and unions are carried.";
 /// Nested dereferences parsed in one expression.
 const MAX_EXPR_DEPTH: usize = 16;
 /// Globals indexed per set.
@@ -231,6 +242,13 @@ struct Context<'a> {
     /// The bytes of the frame slots and globals the inferred-types layer
     /// names, from their declarations on the page (`named_widths`).
     named_widths: HashMap<String, u64>,
+    /// How the function's text declares each variable.
+    decls: HashMap<String, flow::Decl>,
+    /// The struct-types layer's structures of the function, by name.
+    structs: fields::LocalStructs,
+    /// What the set states of the function's variables (`vars` before
+    /// propagated types join it).
+    stated: HashMap<String, Ty>,
 }
 
 /// The fields of the structures the struct-types layer defines above a
@@ -349,13 +367,20 @@ fn named_widths<'l>(
 /// decompilation `artifact`). None when the set holds no types.
 /// `definitions` are the stored lines before `lines` that define the
 /// struct-types layer's structures, when the page starts after them.
-pub fn apply(
+/// `function` is every stored line of the function (or `lines` when that
+/// is all of it, or nothing when it was not read): the types the set
+/// states travel through it ([`flow`]), and through the functions
+/// `neighbours` reads.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply(
     set: &AnnotationSet,
     binary_id: &str,
     entry: u64,
     artifact: &str,
     lines: &[SourceLine],
     definitions: &[SourceLine],
+    function: &[SourceLine],
+    neighbours: Option<&dyn flow::World>,
 ) -> Option<Applied> {
     if !has_types(set) {
         return None;
@@ -388,6 +413,9 @@ pub fn apply(
                 .map(|line| line.text.as_str()),
         ),
         named_widths: named_widths(lines.iter().map(|line| line.text.as_str()), pointer_size),
+        decls: HashMap::new(),
+        structs: fields::LocalStructs::new(),
+        stated: HashMap::new(),
     };
     // The function's signature and typed variables, read once per set
     // revision and decompilation artifact.
@@ -404,6 +432,55 @@ pub fn apply(
     context.vars = loaded.vars.clone();
     context.slots = loaded.slots.clone();
     let signature = loaded.signature.clone();
+    context.stated = context
+        .vars
+        .iter()
+        .map(|(name, var)| (name.clone(), var.ty.clone()))
+        .collect();
+    // The types the set states, carried to the variables that hold the
+    // same values ([`flow`]).
+    let body = Arc::new(flow::Body::read(function, entry, pointer_size));
+    context.decls = body.decls.clone();
+    context.structs = body.structs.clone();
+    // Nothing travels from a set that types no function or variable.
+    let sources =
+        set.kind(store::SIGNATURE).next().is_some() || set.kind(store::VARIABLE).next().is_some();
+    let travelled = set.memo(
+        &format!(
+            "types.flow/{entry:x}/{artifact}/{}/{}",
+            function.len(),
+            neighbours.is_some()
+        ),
+        || {
+            if !sources {
+                return Travelled {
+                    solved: flow::Solved::default(),
+                    read: 0,
+                    cut: 0,
+                };
+            }
+            let world = Here {
+                entry,
+                artifact,
+                body: body.clone(),
+                neighbours,
+            };
+            let mut propagator = flow::Propagator::new(&world, &mut context, pointer_size);
+            let solved = propagator.solve(entry, flow::Mode::Full, flow::MAX_DEPTH);
+            Travelled {
+                solved: solved.map(|solved| (*solved).clone()).unwrap_or_default(),
+                read: propagator.read,
+                cut: propagator.cut,
+            }
+        },
+    );
+    for (name, fact) in &travelled.solved.facts {
+        context.vars.entry(name.clone()).or_insert_with(|| Var {
+            name: None,
+            ty: fact.ty.clone(),
+            source: PROPAGATED.to_owned(),
+        });
+    }
     let mut edits = Vec::with_capacity(lines.len());
     let mut header_done = false;
     for line in lines {
@@ -482,6 +559,9 @@ pub fn apply(
     if imported {
         summary["imported_note"] = json!(IMPORTED_NOTE);
     }
+    if let Some(propagated) = travelled_summary(&travelled) {
+        summary["propagated"] = propagated;
+    }
     // Present only when it happened, so replies for ordinary types are
     // unchanged.
     if context.member_lookups_cut > 0 {
@@ -495,6 +575,92 @@ pub fn apply(
         });
     }
     Some(Applied { edits, summary })
+}
+
+/// What [`flow`] found for the function shown.
+struct Travelled {
+    solved: flow::Solved,
+    /// Other functions whose text was read.
+    read: usize,
+    /// Reads refused at the budget.
+    cut: usize,
+}
+
+/// The reply's `propagated` object, when anything travelled.
+fn travelled_summary(travelled: &Travelled) -> Option<Value> {
+    let solved = &travelled.solved;
+    if solved.facts.is_empty() && solved.conflicts.is_empty() {
+        return None;
+    }
+    let variables: Vec<Value> = solved
+        .facts
+        .iter()
+        .take(MAX_LISTED)
+        .map(|(name, fact)| {
+            json!({
+                "variable": name,
+                "type": c::render(&fact.ty, ""),
+                "source": PROPAGATED,
+                "chain": fact.chain,
+            })
+        })
+        .collect();
+    let conflicts: Vec<Value> = solved
+        .conflicts
+        .iter()
+        .take(MAX_LISTED)
+        .map(|(name, types)| {
+            json!({
+                "variable": name,
+                "types": types.iter().map(|ty| c::render(ty, "")).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let mut out = json!({
+        "count": solved.facts.len(),
+        "variables": variables,
+        "functions_read": travelled.read,
+        "note": PROPAGATED_NOTE,
+    });
+    if !conflicts.is_empty() {
+        out["conflicts"] = json!(conflicts);
+    }
+    if travelled.cut > 0 {
+        out["functions_not_read"] = json!({
+            "count": travelled.cut,
+            "reason": format!(
+                "at most {} other functions are read for one answer; types that would \
+                 travel through the rest are not shown",
+                flow::MAX_BODIES
+            ),
+        });
+    }
+    Some(out)
+}
+
+/// The function shown, from the lines the caller read, and the others
+/// from `neighbours`.
+struct Here<'h> {
+    entry: u64,
+    artifact: &'h str,
+    body: Arc<flow::Body>,
+    neighbours: Option<&'h dyn flow::World>,
+}
+
+impl flow::World for Here<'_> {
+    fn text(&self, entry: u64) -> Option<flow::Text> {
+        if entry == self.entry {
+            return Some(flow::Text {
+                artifact: self.artifact.to_owned(),
+                body: self.body.clone(),
+            });
+        }
+        self.neighbours?.text(entry)
+    }
+
+    fn callers(&self, entry: u64) -> Option<Vec<(u64, u64)>> {
+        self.neighbours?.callers(entry)
+    }
 }
 
 /// Integer, pointer or enum: passed in an integer argument register.
@@ -530,36 +696,10 @@ impl Context<'_> {
         let signature = store::signature_from_json(&value).ok()?;
         let source = store::provenance(self.set, &entry.value).to_owned();
         let name = entry.value["name"].as_str().map(str::to_owned);
-        // Parameters by argument register.
-        let registers = store::argument_registers(&self.abi);
-        let positional = self.abi.name.starts_with("win64") && !self.abi.name.contains("arm");
-        let mut next = 0;
-        for (index, (param, ty)) in signature.params.iter().enumerate() {
-            let integer = integer_class(ty, &self.abi, &self.resolvers, 0);
-            let slot = if positional { index } else { next };
-            if !integer {
-                if positional {
-                    continue;
-                }
-                let floating = matches!(
-                    ty,
-                    Ty::Base {
-                        encoding: Encoding::Float,
-                        ..
-                    }
-                );
-                if floating {
-                    continue;
-                }
-                // A struct passed by value: later positions are unknown.
-                break;
-            }
-            next += 1;
-            let Some(register) = registers.get(slot) else {
-                break;
-            };
+        for (register, index) in self.parameter_registers(&signature) {
+            let (param, ty) = &signature.params[index];
             self.vars.insert(
-                (*register).to_owned(),
+                register.to_owned(),
                 Var {
                     name: (!param.is_empty()).then(|| param.clone()),
                     ty: ty.clone(),
@@ -586,6 +726,42 @@ impl Context<'_> {
             );
         }
         Some((name, signature, source))
+    }
+
+    /// The argument register of each parameter of `signature` passed in
+    /// one, with the parameter's index.
+    fn parameter_registers(&self, signature: &Signature) -> Vec<(&'static str, usize)> {
+        let registers = store::argument_registers(&self.abi);
+        let positional = self.abi.name.starts_with("win64") && !self.abi.name.contains("arm");
+        let mut next = 0;
+        let mut out = Vec::new();
+        for (index, (_, ty)) in signature.params.iter().enumerate() {
+            let integer = integer_class(ty, &self.abi, &self.resolvers, 0);
+            let slot = if positional { index } else { next };
+            if !integer {
+                if positional {
+                    continue;
+                }
+                let floating = matches!(
+                    ty,
+                    Ty::Base {
+                        encoding: Encoding::Float,
+                        ..
+                    }
+                );
+                if floating {
+                    continue;
+                }
+                // A struct passed by value: later positions are unknown.
+                break;
+            }
+            next += 1;
+            let Some(register) = registers.get(slot) else {
+                break;
+            };
+            out.push((*register, index));
+        }
+        out
     }
 
     fn load_variables(&mut self) {
@@ -778,6 +954,17 @@ impl Context<'_> {
                 edits.push(edit);
                 continue;
             }
+            // An access through a typed variable in another form the
+            // printer writes (`p[k]`, `*p`, `*(T*)(p + k /* N bytes */)`).
+            if matches!(token.kind, TokenKind::Param | TokenKind::Local)
+                && self.vars.contains_key(original)
+                && let Some(edit) = self.access(text, start, original)
+                && edits.last().is_none_or(|last| last.end <= edit.start)
+            {
+                covered = edit.end;
+                edits.push(edit);
+                continue;
+            }
             if token.kind == TokenKind::Operator && original.starts_with("*(") {
                 // Nothing typed: no access can be rewritten.
                 if self.vars.is_empty() && self.slots.is_empty() && self.globals.is_empty() {
@@ -891,6 +1078,68 @@ impl Context<'_> {
         })
     }
 
+    /// The access through the typed variable `ident` at `start` of `text`
+    /// in any form the printer writes it ([`fields::occurrence`], with the
+    /// element `p + k` steps by as the text declares `p`), as the member
+    /// at its offset with its width and kind of value.
+    fn access(&mut self, text: &str, start: usize, ident: &str) -> Option<LineEdit> {
+        let declared = match self.decls.get(ident) {
+            Some(decl) => decl.declared.clone()?,
+            None => fields::Declared::Integer("uint64_t".into()),
+        };
+        let found = fields::occurrence(text, start, ident.len(), &declared, &self.structs);
+        // `T *p` declares `p`; it does not read through it.
+        if text.get(found.start..start) == Some("*")
+            && let Some(lead) = text[..found.start].strip_suffix(' ')
+            && let Some(word) = lead.trim_end().rsplit([' ', '(', ',']).next()
+            && !word.is_empty()
+            && word
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && !matches!(word, "return" | "case" | "sizeof" | "else" | "do" | "goto")
+        {
+            return None;
+        }
+        let fields::Use::Access {
+            access,
+            address: false,
+        } = found.shown
+        else {
+            return None;
+        };
+        let spelling = access.spelling.as_str();
+        if spelling.starts_with("__m128") || spelling.ends_with("128_t") {
+            return None;
+        }
+        let bytes = fields::spelling_bytes(spelling)?;
+        let ty = self.vars.get(ident)?.ty.clone();
+        let pointee = match self.strip(&ty) {
+            Ty::Pointer { to, .. } => *to,
+            _ => return None,
+        };
+        let shown = self.display(ident);
+        let base_text = if shown.contains(' ') {
+            format!("({shown})")
+        } else {
+            shown
+        };
+        let (member, member_ty) = self.member(&base_text, &pointee, access.offset, bytes)?;
+        let float = matches!(spelling, "float" | "double");
+        let pointer = spelling.ends_with('*');
+        if self.floating(&member_ty) != float
+            || pointer && !matches!(self.strip(&member_ty), Ty::Pointer { .. })
+        {
+            return None;
+        }
+        Some(LineEdit {
+            start: found.start,
+            end: found.end,
+            text: member,
+            kind: "field",
+            was: text.get(found.start..found.end)?.to_owned(),
+        })
+    }
+
     /// `p->field_N` from `tokens[index]` on, where `p` has a known pointer
     /// type and `field_N` is a field of the struct-types layer whose width
     /// the definitions give: the known member at `N` of that size.
@@ -943,13 +1192,165 @@ impl Context<'_> {
     }
 }
 
+impl Context<'_> {
+    /// The type with typedefs and qualifiers followed everywhere a
+    /// pointer or an array reaches: two spellings of one type compare
+    /// equal.
+    fn canonical(&self, ty: &Ty, depth: usize) -> Ty {
+        match self.strip(ty) {
+            Ty::Pointer { to, size, .. } if depth < 8 => Ty::Pointer {
+                to: Box::new(self.canonical(&to, depth + 1)),
+                size,
+                reference: false,
+            },
+            Ty::Array { of, count } if depth < 8 => Ty::Array {
+                of: Box::new(self.canonical(&of, depth + 1)),
+                count,
+            },
+            other => other,
+        }
+    }
+
+    /// The type of the member of `bytes` bytes at `offset` of what
+    /// `pointee` is, and its name as `->name` would print it.
+    fn member_type(&mut self, pointee: &Ty, offset: i64, bytes: u64) -> Option<(Ty, String)> {
+        let offset = u64::try_from(offset).ok()?;
+        let element = self.size_of(pointee).filter(|size| *size > 0)?;
+        let (index, within) = (offset / element, offset % element);
+        let whole = || (within == 0 && element == bytes).then(|| (pointee.clone(), String::new()));
+        let Some(def) = self.aggregate(pointee) else {
+            return whole().map(|(ty, _)| (ty, format!("[{index}]")));
+        };
+        let (path, ty) = self.member_lookup(&def, within, bytes)?;
+        if path.is_empty() {
+            return whole().map(|(ty, _)| (ty, format!("[{index}]")));
+        }
+        let shown = path_text("", &path, index == 0);
+        let shown = match shown.strip_prefix("->") {
+            Some(member) => member.to_owned(),
+            None => format!("[{index}]{shown}"),
+        };
+        Some((ty, shown))
+    }
+
+    /// Whether `ty` is a floating-point value.
+    fn floating(&self, ty: &Ty) -> bool {
+        matches!(
+            self.strip(ty),
+            Ty::Base {
+                encoding: Encoding::Float,
+                ..
+            }
+        )
+    }
+
+    /// The types the set states for the variables of the function at
+    /// `entry` (the function shown: what it loaded).
+    fn stated_variables(&self, entry: u64, artifact: &str) -> HashMap<String, Ty> {
+        if entry == self.entry {
+            return self.stated.clone();
+        }
+        let mut out = HashMap::new();
+        if let Some(signature) = flow::Stated::signature(self, entry) {
+            for (register, index) in self.parameter_registers(&signature) {
+                out.insert(register.to_owned(), signature.params[index].1.clone());
+            }
+        }
+        let prefix = format!("0x{entry:x}/");
+        for (key, value) in self.set.prefixed(store::VARIABLE, &prefix) {
+            if value.value["pin"]
+                .as_str()
+                .is_some_and(|pin| pin != artifact)
+            {
+                continue;
+            }
+            let variable = &key[prefix.len()..];
+            if store::stack_slot(variable, self.stack_pointer).is_some() {
+                continue;
+            }
+            if let Ok(ty) = store::ty_from_json(&value.value["type"]) {
+                out.insert(variable.to_owned(), ty);
+            }
+        }
+        out
+    }
+}
+
+impl flow::Stated for Context<'_> {
+    fn variables(&self, entry: u64, artifact: &str) -> HashMap<String, Ty> {
+        self.stated_variables(entry, artifact)
+    }
+
+    fn signature(&self, entry: u64) -> Option<Signature> {
+        let entry = self
+            .set
+            .get(store::SIGNATURE, &annotations::address_key(entry))?;
+        store::signature_from_json(&store::unpack(&entry.value)).ok()
+    }
+
+    fn param(&self, signature: &Signature, index: usize, count: usize) -> Option<Ty> {
+        let fixed = signature.params.len();
+        if count != fixed && !(signature.variadic && count >= fixed) {
+            return None;
+        }
+        // Arguments print in the order of their registers: only a
+        // parameter after integer ones only is the printed one.
+        let before = signature.params.get(..=index)?;
+        before
+            .iter()
+            .all(|(_, ty)| integer_class(ty, &self.abi, &self.resolvers, 0))
+            .then(|| signature.params[index].1.clone())
+    }
+
+    fn member(&mut self, pointer: &Ty, offset: i64, bytes: u64) -> Option<(Ty, String)> {
+        let Ty::Pointer { to, .. } = self.strip(pointer) else {
+            return None;
+        };
+        self.member_type(&to, offset, bytes)
+    }
+
+    fn travels(&self, ty: &Ty) -> bool {
+        let Ty::Pointer { to, .. } = self.strip(ty) else {
+            return false;
+        };
+        let mut to = *to;
+        for _ in 0..4 {
+            match self.strip(&to) {
+                Ty::Named {
+                    kind: DefKind::Struct | DefKind::Union,
+                    ..
+                } => return true,
+                Ty::Pointer { to: inner, .. } => to = *inner,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn same(&self, a: &Ty, b: &Ty) -> bool {
+        self.canonical(a, 0) == self.canonical(b, 0)
+    }
+
+    fn pointee_size(&self, pointer: &Ty) -> Option<u64> {
+        match self.strip(pointer) {
+            Ty::Pointer { to, .. } => self.size_of(&to),
+            _ => None,
+        }
+    }
+}
+
 /// A parsed memory access.
 #[derive(Debug)]
 enum Node {
     Ident(String),
     Number(u64),
     Offset(Box<Node>, i64),
-    Deref { size: u64, operand: Box<Node> },
+    /// `float`: the cast reads a floating-point value.
+    Deref {
+        size: u64,
+        float: bool,
+        operand: Box<Node>,
+    },
 }
 
 struct Parser<'a> {
@@ -1010,7 +1411,8 @@ impl<'a> Parser<'a> {
         if depth > MAX_EXPR_DEPTH || !self.eat("*(") {
             return None;
         }
-        let size = cast_size(self.word()?)?;
+        let name = self.word()?;
+        let size = cast_size(name)?;
         if !self.eat("*)") {
             return None;
         }
@@ -1019,6 +1421,7 @@ impl<'a> Parser<'a> {
             self.at,
             Node::Deref {
                 size,
+                float: matches!(name, "float" | "double"),
                 operand: Box::new(operand),
             },
         ))
@@ -1343,17 +1746,38 @@ impl Context<'_> {
                 address: Some(*number),
             }),
             Node::Offset(..) => None,
-            Node::Deref { size, operand } => {
+            Node::Deref {
+                size,
+                float,
+                operand,
+            } => {
                 let (base, offset) = match operand.as_ref() {
                     Node::Offset(base, offset) => (base.as_ref(), *offset),
                     other => (other, 0),
+                };
+                // `p + k` steps by the element of the type the text
+                // declares `p` with (a structure's size is not printed).
+                let offset = match base {
+                    Node::Ident(ident) if offset != 0 && ident != self.stack_pointer => {
+                        match self
+                            .decls
+                            .get(ident)
+                            .and_then(|decl| decl.declared.as_ref())
+                        {
+                            Some(declared) => {
+                                offset.checked_mul(i64::try_from(declared.step()?).ok()?)?
+                            }
+                            None => offset,
+                        }
+                    }
+                    _ => offset,
                 };
                 // A stack slot.
                 if let Node::Ident(ident) = base
                     && ident == self.stack_pointer
                 {
                     let var = self.slots.get(&offset)?.clone();
-                    if self.size_of(&var.ty) != Some(*size) {
+                    if self.size_of(&var.ty) != Some(*size) || self.floating(&var.ty) != *float {
                         return None;
                     }
                     self.note_type(&var.ty);
@@ -1377,6 +1801,9 @@ impl Context<'_> {
                 if let Some(address) = inner.address {
                     let address = address.checked_add_signed(offset)?;
                     let (text, ty) = self.global(address, *size)?;
+                    if self.floating(&ty) != *float {
+                        return None;
+                    }
                     return Some(Shown {
                         text,
                         ty: Some(ty),
@@ -1396,6 +1823,9 @@ impl Context<'_> {
                     inner.text
                 };
                 let (text, ty) = self.member(&base_text, &pointee, offset, *size)?;
+                if self.floating(&ty) != *float {
+                    return None;
+                }
                 Some(Shown {
                     text,
                     ty: Some(ty),
@@ -1558,7 +1988,17 @@ mod tests {
 
     fn shown(set: &AnnotationSet, text: &str) -> String {
         let lines = [line(text)];
-        let applied = apply(set, &"a".repeat(64), 0x1000, &"b".repeat(64), &lines, &[]).unwrap();
+        let applied = apply(
+            set,
+            &"a".repeat(64),
+            0x1000,
+            &"b".repeat(64),
+            &lines,
+            &[],
+            &lines,
+            None,
+        )
+        .unwrap();
         let mut out = String::new();
         let mut last = 0;
         for edit in &applied.edits[0] {
@@ -1654,6 +2094,8 @@ mod tests {
                 &"b".repeat(64),
                 &lines,
                 &definitions,
+                &lines,
+                None,
             )
             .unwrap();
             let mut out = String::new();
@@ -1684,6 +2126,85 @@ mod tests {
         assert_eq!(
             shown(&set, "    v1 = rdi->field_4;"),
             "    v1 = c->field_4;"
+        );
+    }
+
+    /// Accesses through a variable the text declares as a typed pointer
+    /// step by its element, in each form the printer writes; a member read
+    /// as another kind of value, and a declaration, are left alone; a type
+    /// travels to a copy.
+    #[test]
+    fn typed_pointer_forms_are_members() {
+        let set = set();
+        let texts = [
+            "uint64_t sub_1000(uint32_t *rdi, uint64_t rsi) {",
+            "    rdi[1] = 2;",
+            "    *rdi = 3;",
+            "    v1 = *(uint64_t*)(rdi + 2);",
+            "    v2 = *(float*)(rdi + 1);",
+            "    uint32_t *v3 = rdi;",
+            "    *v3 = 5;",
+            "    v3[2] = 6;",
+            "}",
+        ];
+        let lines: Vec<SourceLine> = texts
+            .iter()
+            .map(|text| crate::types::flow::tests::stored(text, None))
+            .collect();
+        let applied = apply(
+            &set,
+            &"a".repeat(64),
+            0x1000,
+            &"b".repeat(64),
+            &lines,
+            &[],
+            &lines,
+            None,
+        )
+        .unwrap();
+        let shown: Vec<String> = texts
+            .iter()
+            .zip(&applied.edits)
+            .map(|(text, edits)| {
+                let mut out = String::new();
+                let mut last = 0;
+                for edit in edits {
+                    out.push_str(&text[last..edit.start]);
+                    out.push_str(&edit.text);
+                    last = edit.end;
+                }
+                out.push_str(&text[last..]);
+                out
+            })
+            .collect();
+        assert_eq!(
+            shown[1..],
+            [
+                "    c->state = 2;",
+                "    c->fd = 3;",
+                "    v1 = c->next;",
+                "    v2 = *(float*)(c + 1);",
+                "    uint32_t *v3 = c;",
+                "    v3->fd = 5;",
+                "    v3[2] = 6;",
+                "}",
+            ]
+        );
+        // `v1` holds `c->next`, `v3` a copy of `c`.
+        let variables = applied.summary["propagated"]["variables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["variable"].as_str().unwrap(),
+                    row["type"].as_str().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            variables,
+            [("v1", "struct conn *"), ("v3", "struct conn *")]
         );
     }
 

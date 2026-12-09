@@ -1709,12 +1709,28 @@ fn decompile(session: &Session<'_>, answer: &Value) -> Option<Addition> {
         value["parameters"] = parameters;
     }
     // The fields the function uses through `this`, as members of its
-    // class's structure: only for the whole function.
+    // class's structure: only for the whole function, and not where the
+    // types layer carried a type to the register (its members are shown).
+    let typed: Vec<&str> = answer["types"]["propagated"]["variables"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| row["variable"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
     if offset == 0
         && !texts.is_empty()
         && answer["next_offset"].is_null()
-        && let Some(fields) =
-            super::fields::apply(session, entry, &lines, &mut texts, &mut changed, !evidence)
+        && let Some(fields) = super::fields::apply(
+            session,
+            entry,
+            &lines,
+            &mut texts,
+            &mut changed,
+            !evidence,
+            &typed,
+        )
     {
         let value = value.get_or_insert_with(|| json!({"applied": true, "substitutions": 0}));
         value["fields"] = fields;

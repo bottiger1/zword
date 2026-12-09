@@ -328,7 +328,7 @@ fn occurrences(text: &str, name: &str) -> usize {
 /// The end of the bracketed group that opens at `open` (`(`, `[` or `{`),
 /// skipping literals and comments, with the ranges of its top-level parts
 /// split at `separator`.
-fn group(text: &str, open: usize, separator: u8) -> Option<(usize, Vec<Range<usize>>)> {
+pub(crate) fn group(text: &str, open: usize, separator: u8) -> Option<(usize, Vec<Range<usize>>)> {
     let bytes = text.as_bytes();
     let mut depth = 0usize;
     let mut at = open;
@@ -368,7 +368,7 @@ fn group(text: &str, open: usize, separator: u8) -> Option<(usize, Vec<Range<usi
 /// `text` without leading and trailing blanks and `/*...*/` comments; the
 /// flag says whether a comment was `/*?*/` (an argument the call may not
 /// take).
-fn bare(text: &str, range: Range<usize>) -> (Range<usize>, bool) {
+pub(crate) fn bare(text: &str, range: Range<usize>) -> (Range<usize>, bool) {
     let (mut start, mut end) = (range.start, range.end);
     let mut doubtful = false;
     loop {
@@ -465,7 +465,7 @@ fn integer_type(text: &str) -> bool {
 /// or written as a further call result (`&rdx=v3`). `declared` says a
 /// type token stands right before it. A store through it (`*v1 = 0`,
 /// `*(T*)v1 = 0`, `v1[2] = 0`) is not a write of it.
-fn written(text: &str, start: usize, end: usize, declared: bool) -> bool {
+pub(crate) fn written(text: &str, start: usize, end: usize, declared: bool) -> bool {
     let before = &text[..start];
     let trimmed = before.trim_end();
     if trimmed.ends_with("++") || trimmed.ends_with("--") {
@@ -503,7 +503,7 @@ fn written(text: &str, start: usize, end: usize, declared: bool) -> bool {
 /// Whether a statement (or a `for` header's part) may start after
 /// `before`: at the line's start, after `{ } ; ( ,`, after `else` or
 /// `do`, or after the condition of an `if`, `while` or `for`.
-fn statement_start(before: &str) -> bool {
+pub(crate) fn statement_start(before: &str) -> bool {
     let Some(&last) = before.as_bytes().last() else {
         return true;
     };

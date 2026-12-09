@@ -128,7 +128,7 @@ pub(crate) struct Layout {
 }
 
 /// The size in bytes of an access spelled `spelling`.
-fn spelling_bytes(spelling: &str) -> Option<u64> {
+pub(crate) fn spelling_bytes(spelling: &str) -> Option<u64> {
     if spelling.ends_with('*') {
         return pointer_spelling(spelling).then_some(8);
     }
@@ -159,7 +159,7 @@ fn ident_byte(byte: u8) -> bool {
 
 /// The canonical spelling of a cast's type (`uint64_t*` and `uint64_t *`
 /// both read `uint64_t *`).
-fn canonical(spelling: &str) -> Option<String> {
+pub(crate) fn canonical(spelling: &str) -> Option<String> {
     let spelling = spelling.trim();
     let base = spelling.trim_end_matches(['*', ' ']);
     let stars = spelling[base.len()..]
@@ -197,7 +197,7 @@ pub(crate) enum Declared {
 }
 
 impl Declared {
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
         if matches!(text, "uint64_t" | "int64_t") {
             return Some(Declared::Integer(text.to_owned()));
@@ -229,7 +229,7 @@ impl Declared {
     }
 
     /// Bytes `p + 1` steps.
-    fn step(&self) -> Option<u64> {
+    pub(crate) fn step(&self) -> Option<u64> {
         match self {
             Declared::Integer(_) => Some(1),
             Declared::Pointer { bytes, .. } => Some(*bytes),
@@ -239,10 +239,10 @@ impl Declared {
 }
 
 /// Fields of the struct-types layer's structures: name -> offset -> type.
-type LocalStructs = HashMap<String, BTreeMap<i64, String>>;
+pub(crate) type LocalStructs = HashMap<String, BTreeMap<i64, String>>;
 
 /// The structures a function's text defines before its declaration.
-fn local_structs<'l>(lines: impl Iterator<Item = &'l str>) -> LocalStructs {
+pub(crate) fn local_structs<'l>(lines: impl Iterator<Item = &'l str>) -> LocalStructs {
     let mut structs = LocalStructs::new();
     let mut current: Option<String> = None;
     for line in lines {
@@ -279,7 +279,7 @@ fn local_structs<'l>(lines: impl Iterator<Item = &'l str>) -> LocalStructs {
 
 /// How an occurrence of the parameter is shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Use {
+pub(crate) enum Use {
     /// An access (or with `address`, the address of one) spanning the
     /// occurrence's range.
     Access { access: Access, address: bool },
@@ -296,10 +296,10 @@ enum Use {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Occurrence {
-    start: usize,
-    end: usize,
-    shown: Use,
+pub(crate) struct Occurrence {
+    pub start: usize,
+    pub end: usize,
+    pub shown: Use,
 }
 
 /// Where the identifier `name` occurs in `text` as a parameter: outside
@@ -405,7 +405,7 @@ fn last_byte(text: &str) -> Option<u8> {
 
 /// How the occurrence of the parameter at `start` (`len` bytes) in `text`
 /// is used.
-fn occurrence(
+pub(crate) fn occurrence(
     text: &str,
     start: usize,
     len: usize,
@@ -681,7 +681,7 @@ struct Header {
 
 /// Each parameter of the declaration of the function at `entry` and where
 /// it ends, when `line` is that declaration (comments may lead it).
-pub(super) fn parameter_ends(line: &SourceLine, entry: u64) -> Option<Vec<(&str, usize)>> {
+pub(crate) fn parameter_ends(line: &SourceLine, entry: u64) -> Option<Vec<(&str, usize)>> {
     use crate::decompile::tokens::EntityRef;
     // Comments before the type (`/*?*/ /*float*/ uint32_t f(...)`) hold
     // tokens of their own: the type is the last token before the name.
@@ -1703,6 +1703,7 @@ pub(super) fn apply(
     texts: &mut [String],
     changed: &mut BTreeSet<usize>,
     hide_unused: bool,
+    typed: &[&str],
 ) -> Option<Value> {
     if texts.len() != lines.len() {
         return None;
@@ -1726,6 +1727,9 @@ pub(super) fn apply(
     }
     let family = family(session, index, model)?;
     let register = family.register;
+    if typed.contains(&register) {
+        return None;
+    }
     let header = header(lines, entry, register)?;
     let shown: Vec<&str> = texts.iter().map(String::as_str).collect();
     let found = body_occurrences(lines, &shown, &header, register)?;

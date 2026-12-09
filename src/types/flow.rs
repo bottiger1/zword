@@ -1,0 +1,1229 @@
+//! Types that travel: from the types a set states to the variables that
+//! hold the same values, inside a function and across direct calls (read
+//! time; nothing is stored).
+//!
+//! The stored text of a function is read for what moves a value from one
+//! place to another ([`Body`]):
+//!
+//! - `v = w;` (a copy), `v = <access through w>;` (a load of a pointer
+//!   member, in any form the printer writes: `*(T*)(w + N)`, `w[k]`,
+//!   `*w`, `w->field_N`), `v = f(...);` (a call's result), `v = 0;`;
+//! - `f(..., v, ...)`: `v` passed whole as an argument of a direct call;
+//! - `return v;`.
+//!
+//! [`solve`] gives each variable of a function the one type all of that
+//! evidence agrees on: the type of the variable copied, of the member
+//! loaded, of the callee's result, of the callee's parameter it is passed
+//! as, of the function's own result it returns. A variable the set types
+//! keeps its stated type. Two evidences that disagree cancel (the variable
+//! stays untyped and the conflict is listed). A variable written more than
+//! once is typed only when every write it is given is of that type (or a
+//! null constant); one written by `++`, `+=` or through its address never.
+//!
+//! Only pointers to structures and unions travel (the types that change
+//! how the text reads: `p->member`); integers do not.
+//!
+//! [`Propagator`] joins functions: a callee's parameter and result types
+//! come from what the set states for the callee or, a level down, from the
+//! callee's own body (never from another caller: a helper that returns
+//! different types to different callers is not typed by one of them); a
+//! function's parameter takes the type every direct caller passes in it,
+//! and its result the type every caller that keeps it gives the variable
+//! it lands in, when the image enters the function only through those
+//! calls. Each function is read at most [`MAX_DEPTH`] calls away from the
+//! one shown, and at most [`MAX_BODIES`] functions per answer.
+
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
+use std::sync::Arc;
+
+use super::model::Ty;
+use crate::{
+    annotations::inferred_names::{bare, group, identifiers, statement_start, written},
+    classes::fields::{self, Declared, LocalStructs, Use},
+    decompile::{
+        SourceLine,
+        tokens::{EntityRef, Token, TokenKind},
+    },
+};
+
+/// Calls away from the function shown that a type travels.
+pub const MAX_DEPTH: usize = 3;
+/// Functions whose text one answer reads besides its own.
+pub const MAX_BODIES: usize = 64;
+/// Direct callers of one function read; more leave its parameters and
+/// result untyped.
+pub const MAX_CALLERS: usize = 32;
+/// Stored lines of one function read for its evidence.
+pub const MAX_LINES: usize = 20_000;
+/// Rounds of the growing pass over one function.
+const MAX_ROUNDS: usize = 16;
+/// Steps kept in a fact's chain.
+const MAX_CHAIN: usize = 8;
+
+/// How the stored text declares a variable.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Decl {
+    /// The declared type can hold a pointer (a pointer, or an integer of
+    /// the pointer's width).
+    pub pointer_wide: bool,
+    /// The declared type as the access forms read it.
+    pub declared: Option<Declared>,
+}
+
+/// One write of a variable.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Write {
+    /// `v = w;`
+    Copy(String),
+    /// `v = <access through base at offset, pointer-wide>;`
+    Load { base: String, offset: i64 },
+    /// `v = f(...);`: the call's index in [`Body::calls`].
+    Result(usize),
+    /// `v = 0;`
+    Null,
+    /// Any other value.
+    Value,
+    /// `v++`, `v += n`, `&v`: changed in place or through its address.
+    Modified,
+}
+
+/// One place a variable's value goes to whole.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Sink {
+    /// Argument `index` (from 0) of call `call`.
+    Argument { call: usize, index: usize },
+    /// `return v;`
+    Returned,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Evidence {
+    /// Position in the declaration's parameters.
+    pub param: Option<usize>,
+    pub writes: Vec<Write>,
+    pub sinks: Vec<Sink>,
+    /// Spelled by tokens of different kinds or entities, by text no token
+    /// marks, or declared twice: two variables printed alike.
+    pub mixed: bool,
+    /// The bytes accessed through the variable, from the lowest offset to
+    /// the highest end (addresses taken count as accesses of no bytes).
+    pub reach: Option<(i64, i64)>,
+    kind: Option<TokenKind>,
+    entity: Option<EntityRef>,
+}
+
+/// What a call's result is used for.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Kept {
+    /// A statement of its own.
+    Discarded,
+    /// The whole value of an assignment to this variable.
+    Assigned(String),
+    /// Anything else.
+    Used,
+}
+
+/// One direct call printed in the text.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Call {
+    pub callee: u64,
+    /// Each argument that is one variable (with at most a cast to a
+    /// pointer-wide type), in printed order.
+    pub args: Vec<Option<String>>,
+    /// An argument is `?` or marked `/*?*/`: the callee may take fewer.
+    pub doubtful: bool,
+    /// The call instructions the line cites, when the line holds no other
+    /// call.
+    pub sites: Vec<u64>,
+    pub kept: Kept,
+}
+
+/// One `return` with a value.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Returned {
+    Var(String),
+    Null,
+    Other,
+}
+
+/// The evidence a function's stored lines give.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Body {
+    /// The declaration's parameters, in order.
+    pub params: Vec<String>,
+    pub decls: HashMap<String, Decl>,
+    pub structs: LocalStructs,
+    pub vars: BTreeMap<String, Evidence>,
+    pub calls: Vec<Call>,
+    pub returns: Vec<Returned>,
+}
+
+fn ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// A declaration's type: words of a type name and trailing `*`s, not a
+/// statement's keyword.
+fn type_spelling(text: &str) -> bool {
+    let base = text.trim_end_matches(['*', ' ']);
+    let mut words = base.split(' ');
+    let first = words.next().unwrap_or("");
+    !base.is_empty()
+        && base.split(' ').all(|word| {
+            !word.is_empty() && word.bytes().all(ident_byte) && !word.as_bytes()[0].is_ascii_digit()
+        })
+        && !matches!(
+            first,
+            "return"
+                | "if"
+                | "else"
+                | "do"
+                | "while"
+                | "for"
+                | "switch"
+                | "case"
+                | "goto"
+                | "sizeof"
+                | "break"
+                | "continue"
+                | "default"
+        )
+}
+
+fn decl_of(spelling: &str, pointer_bytes: u64) -> Decl {
+    let spelling = spelling.trim();
+    let integer = match pointer_bytes {
+        4 => matches!(spelling, "uint32_t" | "int32_t"),
+        _ => matches!(spelling, "uint64_t" | "int64_t"),
+    };
+    Decl {
+        pointer_wide: integer || spelling.ends_with('*'),
+        declared: Declared::parse(spelling),
+    }
+}
+
+/// The end of the expression that starts at `start`: the first `;` or
+/// `,` outside brackets, or the bracket that closes around it.
+fn expression_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut at = start;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' | b'\'' => {
+                let quote = bytes[at];
+                at += 1;
+                while at < bytes.len() && bytes[at] != quote {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => match text[at + 2..].find("*/") {
+                Some(end) => at += 2 + end + 1,
+                None => return bytes.len(),
+            },
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => match depth.checked_sub(1) {
+                Some(less) => depth = less,
+                None => return at,
+            },
+            b';' | b',' if depth == 0 => return at,
+            _ => {}
+        }
+        at += 1;
+    }
+    bytes.len()
+}
+
+struct Line<'l> {
+    text: &'l str,
+    tokens: Vec<&'l Token>,
+}
+
+impl<'l> Line<'l> {
+    fn span(&self, index: usize) -> Range<usize> {
+        let token = self.tokens[index];
+        let start = token.start as usize;
+        start..start + usize::from(token.len)
+    }
+
+    /// The one token spanning exactly `range`.
+    fn lone(&self, range: &Range<usize>) -> Option<usize> {
+        let mut found = (0..self.tokens.len()).filter(|&index| {
+            let span = self.span(index);
+            span.start >= range.start && span.end <= range.end
+        });
+        let first = found.next()?;
+        (found.next().is_none() && self.span(first) == *range).then_some(first)
+    }
+
+    /// `range` without a leading cast to a pointer-wide type, which keeps
+    /// the value.
+    fn uncast(&self, range: Range<usize>, pointer_bytes: u64) -> Range<usize> {
+        if !self.text[range.clone()].starts_with('(') {
+            return range;
+        }
+        let Some((close, parts)) = group(self.text, range.start, b',') else {
+            return range;
+        };
+        if parts.len() != 1 || close + 1 >= range.end {
+            return range;
+        }
+        let content = self.text[range.start + 1..close].trim();
+        let wide = content.ends_with('*')
+            && (fields::canonical(content).is_some()
+                || content.starts_with("struct ") && type_spelling(content))
+            || fields::canonical(content)
+                .and_then(|spelling| fields::spelling_bytes(&spelling))
+                .is_some_and(|bytes| bytes == pointer_bytes && !content.contains("double"));
+        if !wide {
+            return range;
+        }
+        let rest = close + 1;
+        let text = &self.text[rest..range.end];
+        rest + (text.len() - text.trim_start().len())..range.end
+    }
+
+    fn variable(&self, index: usize) -> bool {
+        matches!(self.tokens[index].kind, TokenKind::Local | TokenKind::Param)
+    }
+}
+
+impl Body {
+    /// The evidence in `lines`, the stored lines of the function at
+    /// `entry`. `pointer_bytes` is the ABI's pointer size.
+    pub(crate) fn read(lines: &[SourceLine], entry: u64, pointer_bytes: u64) -> Body {
+        let mut body = Body {
+            structs: fields::local_structs(lines.iter().map(|line| line.text.as_str())),
+            ..Body::default()
+        };
+        let mut header = false;
+        for line in lines.iter().take(MAX_LINES) {
+            if !header && let Some(ends) = fields::parameter_ends(line, entry) {
+                header = true;
+                body.header(line, &ends, pointer_bytes);
+                continue;
+            }
+            body.line(line, pointer_bytes);
+        }
+        body
+    }
+
+    fn var(&mut self, name: &str) -> &mut Evidence {
+        self.vars.entry(name.to_owned()).or_default()
+    }
+
+    fn header(&mut self, line: &SourceLine, ends: &[(&str, usize)], pointer_bytes: u64) {
+        let text = line.text.as_str();
+        for (position, &(name, end)) in ends.iter().enumerate() {
+            let start = end - name.len();
+            let before = &text[..start];
+            let from = before.rfind(['(', ',']).map_or(0, |at| at + 1);
+            self.decls
+                .insert(name.to_owned(), decl_of(&before[from..], pointer_bytes));
+            self.params.push(name.to_owned());
+            let var = self.var(name);
+            var.param = Some(position);
+            var.kind = Some(TokenKind::Param);
+        }
+    }
+
+    fn line(&mut self, source: &SourceLine, pointer_bytes: u64) {
+        let text = source.text.as_str();
+        let mut tokens: Vec<&Token> = source
+            .tokens
+            .iter()
+            .filter(|token| {
+                let start = token.start as usize;
+                token.len > 0 && text.get(start..start + usize::from(token.len)).is_some()
+            })
+            .collect();
+        tokens.sort_by_key(|token| token.start);
+        let line = Line { text, tokens };
+        // Every identifier of the code must be a token of one kind.
+        let mut spelled: HashMap<&str, usize> = HashMap::new();
+        for range in identifiers(text) {
+            *spelled.entry(&text[range]).or_default() += 1;
+        }
+        let mut marked: HashMap<&str, usize> = HashMap::new();
+        for index in 0..line.tokens.len() {
+            *marked.entry(&text[line.span(index)]).or_default() += 1;
+        }
+        for index in 0..line.tokens.len() {
+            if !line.variable(index) {
+                continue;
+            }
+            let word = &text[line.span(index)];
+            let token = line.tokens[index];
+            let differs = spelled.get(word) != marked.get(word);
+            let var = self.var(word);
+            var.mixed |= differs;
+            match var.kind {
+                None => var.kind = Some(token.kind),
+                Some(kind) if kind != token.kind => var.mixed = true,
+                Some(_) => {}
+            }
+            match (var.entity, token.entity) {
+                (None, entity) => var.entity = entity,
+                (Some(known), Some(entity)) if known != entity => var.mixed = true,
+                _ => {}
+            }
+        }
+        // A declaration: `T a;`, `T a, b;`, `T *a = ...;`.
+        let indent = text.len() - text.trim_start().len();
+        let mut declared: Vec<usize> = Vec::new();
+        if let Some(first) = (0..line.tokens.len()).find(|&index| line.variable(index)) {
+            let lead = &text[indent..line.span(first).start];
+            if lead.ends_with([' ', '*']) && type_spelling(lead.trim()) {
+                let decl = decl_of(lead, pointer_bytes);
+                declared.push(first);
+                let mut previous = line.span(first).end;
+                for next in first + 1..line.tokens.len() {
+                    let range = line.span(next);
+                    if !line.variable(next) || &text[previous..range.start] != ", " {
+                        break;
+                    }
+                    declared.push(next);
+                    previous = range.end;
+                }
+                for &index in &declared {
+                    let name = &text[line.span(index)];
+                    match self.decls.get(name) {
+                        Some(known) if *known != decl => self.var(name).mixed = true,
+                        Some(_) => {}
+                        None => {
+                            self.decls.insert(name.to_owned(), decl.clone());
+                        }
+                    }
+                }
+            }
+        }
+        // Calls, by the start of their callee token.
+        let mut calls: Vec<(usize, usize, usize)> = Vec::new();
+        for index in 0..line.tokens.len() {
+            let token = line.tokens[index];
+            let range = line.span(index);
+            let (TokenKind::Function | TokenKind::Import, Some(EntityRef::Address { address })) =
+                (token.kind, token.entity)
+            else {
+                continue;
+            };
+            if !text[range.end..].starts_with('(') {
+                continue;
+            }
+            let Some((close, parts)) = group(text, range.end, b',') else {
+                continue;
+            };
+            let empty = parts.len() == 1 && text[parts[0].clone()].trim().is_empty();
+            let mut doubtful = false;
+            let mut args = Vec::new();
+            for part in parts.iter().filter(|_| !empty) {
+                let (range, unsure) = bare(text, part.clone());
+                doubtful |= unsure || &text[range.clone()] == "?";
+                let range = line.uncast(range, pointer_bytes);
+                args.push(
+                    line.lone(&range)
+                        .filter(|&found| line.variable(found))
+                        .map(|found| text[line.span(found)].to_owned()),
+                );
+            }
+            let statement = text[close + 1..].trim_start().starts_with(';')
+                && statement_start(text[..range.start].trim_end());
+            calls.push((range.start, close, self.calls.len()));
+            self.calls.push(Call {
+                callee: address,
+                args,
+                doubtful,
+                sites: Vec::new(),
+                kept: if statement {
+                    Kept::Discarded
+                } else {
+                    Kept::Used
+                },
+            });
+        }
+        let direct: Vec<u64> = source
+            .call_sites
+            .iter()
+            .filter(|site| !site.indirect)
+            .map(|site| site.source.address)
+            .collect();
+        if calls.len() == 1 && source.call_sites.len() == direct.len() && !direct.is_empty() {
+            self.calls[calls[0].2].sites = direct;
+        }
+        for &(_, _, call) in &calls {
+            for (index, arg) in self.calls[call].args.clone().into_iter().enumerate() {
+                if let Some(name) = arg {
+                    self.var(&name).sinks.push(Sink::Argument { call, index });
+                }
+            }
+        }
+        // Writes.
+        for index in 0..line.tokens.len() {
+            if !line.variable(index) {
+                continue;
+            }
+            let range = line.span(index);
+            let is_declared = declared.contains(&index);
+            if !written(text, range.start, range.end, is_declared) {
+                continue;
+            }
+            let after = &text[range.end..];
+            let trimmed = after.trim_start();
+            let write = if trimmed.starts_with('=') && !trimmed.starts_with("==") {
+                let start = range.end + (after.len() - trimmed.len()) + 1;
+                let end = expression_end(text, start);
+                self.value(&line, start..end, &calls, pointer_bytes)
+            } else {
+                Write::Modified
+            };
+            let name = text[range].to_owned();
+            if let Write::Result(call) = write {
+                self.calls[call].kept = Kept::Assigned(name.clone());
+            }
+            self.var(&name).writes.push(write);
+        }
+        // What is accessed through each variable.
+        for index in 0..line.tokens.len() {
+            if !line.variable(index) || declared.contains(&index) {
+                continue;
+            }
+            let range = line.span(index);
+            let name = &text[range.clone()];
+            let declared = match self.decls.get(name) {
+                Some(decl) => match &decl.declared {
+                    Some(declared) => declared.clone(),
+                    None => continue,
+                },
+                None => Declared::Integer("uint64_t".into()),
+            };
+            let found =
+                fields::occurrence(text, range.start, range.len(), &declared, &self.structs);
+            let (offset, bytes) = match &found.shown {
+                Use::Access {
+                    access,
+                    address: false,
+                } => match fields::spelling_bytes(&access.spelling) {
+                    Some(bytes) => (access.offset, bytes as i64),
+                    None => continue,
+                },
+                Use::Access {
+                    access,
+                    address: true,
+                }
+                | Use::Address(access) => (access.offset, 0),
+                _ => continue,
+            };
+            let var = self.var(name);
+            let end = offset.saturating_add(bytes);
+            var.reach = Some(match var.reach {
+                Some((low, high)) => (low.min(offset), high.max(end)),
+                None => (offset, end),
+            });
+        }
+        // `return v;`
+        for index in 0..line.tokens.len() {
+            let range = line.span(index);
+            if line.tokens[index].kind != TokenKind::Keyword || &text[range.clone()] != "return" {
+                continue;
+            }
+            let start = range.end;
+            let end = expression_end(text, start);
+            let (value, _) = bare(text, start..end);
+            if value.is_empty() {
+                continue;
+            }
+            let value = line.uncast(value, pointer_bytes);
+            let returned = if &text[value.clone()] == "0" {
+                Returned::Null
+            } else if let Some(found) = line.lone(&value).filter(|&found| line.variable(found)) {
+                let name = text[line.span(found)].to_owned();
+                self.var(&name).sinks.push(Sink::Returned);
+                Returned::Var(name)
+            } else {
+                Returned::Other
+            };
+            self.returns.push(returned);
+        }
+    }
+
+    /// The value written by `v = <range>`.
+    fn value(
+        &self,
+        line: &Line<'_>,
+        range: Range<usize>,
+        calls: &[(usize, usize, usize)],
+        pointer_bytes: u64,
+    ) -> Write {
+        let text = line.text;
+        let (range, doubtful) = bare(text, range);
+        if doubtful || range.is_empty() {
+            return Write::Value;
+        }
+        let range = line.uncast(range, pointer_bytes);
+        let value = &text[range.clone()];
+        if value == "0" {
+            return Write::Null;
+        }
+        if let Some(found) = line.lone(&range).filter(|&found| line.variable(found)) {
+            return Write::Copy(text[line.span(found)].to_owned());
+        }
+        if let Some(&(_, _, call)) = calls
+            .iter()
+            .find(|&&(start, close, _)| start == range.start && close + 1 == range.end)
+        {
+            return Write::Result(call);
+        }
+        // One variable, accessed: the whole value.
+        let mut inside = (0..line.tokens.len())
+            .filter(|&index| line.variable(index) && range.contains(&line.span(index).start));
+        let (Some(base), None) = (inside.next(), inside.next()) else {
+            return Write::Value;
+        };
+        let span = line.span(base);
+        let name = &text[span.clone()];
+        let Some(declared) = self.decls.get(name).and_then(|decl| decl.declared.clone()) else {
+            return Write::Value;
+        };
+        let found = fields::occurrence(text, span.start, span.len(), &declared, &self.structs);
+        match found.shown {
+            Use::Access {
+                access,
+                address: false,
+            } if found.start == range.start
+                && found.end == range.end
+                && fields::spelling_bytes(&access.spelling) == Some(pointer_bytes)
+                && !access.spelling.contains("double") =>
+            {
+                Write::Load {
+                    base: name.to_owned(),
+                    offset: access.offset,
+                }
+            }
+            _ => Write::Value,
+        }
+    }
+
+    /// Whether `name` may hold a pointer.
+    fn holds_pointer(&self, name: &str) -> bool {
+        self.decls.get(name).is_none_or(|decl| decl.pointer_wide)
+    }
+}
+
+/// A type a variable or a parameter is found to have, with the steps that
+/// carried it there (the first step names where it came from).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fact {
+    pub ty: Ty,
+    pub chain: Vec<String>,
+}
+
+impl Fact {
+    pub(crate) fn then(&self, step: String) -> Fact {
+        let mut chain = self.chain.clone();
+        if chain.len() < MAX_CHAIN {
+            chain.push(step);
+        }
+        Fact {
+            ty: self.ty.clone(),
+            chain,
+        }
+    }
+}
+
+/// What [`solve`] asks about types and about other functions.
+pub(crate) trait Facts {
+    /// The type the set states for a variable of the function.
+    fn stated(&self, var: &str) -> Option<Ty>;
+    /// The result type the set states for the function.
+    fn stated_return(&self) -> Option<Ty>;
+    /// Parameter `index` (from 0) from the function's callers.
+    fn caller_param(&mut self, index: usize) -> Option<Fact>;
+    /// The result from the function's callers.
+    fn caller_return(&mut self) -> Option<Fact>;
+    /// Parameter `index` of `callee`, for a call printed with `count`
+    /// arguments.
+    fn callee_param(&mut self, callee: u64, index: usize, count: usize) -> Option<Fact>;
+    /// The result of `callee`.
+    fn callee_return(&mut self, callee: u64) -> Option<Fact>;
+    /// The member of `bytes` bytes at `offset` through a pointer of type
+    /// `pointer`: its type and its name.
+    fn member(&mut self, pointer: &Ty, offset: i64, bytes: u64) -> Option<(Ty, String)>;
+    /// Whether a type travels (a pointer to a structure or union).
+    fn travels(&self, ty: &Ty) -> bool;
+    /// Whether two types are the same type.
+    fn same(&self, a: &Ty, b: &Ty) -> bool;
+    /// The size of what a pointer of type `pointer` points to.
+    fn pointee_size(&self, pointer: &Ty) -> Option<u64>;
+}
+
+/// What [`solve`] finds for one function.
+#[derive(Debug, Clone, Default)]
+pub struct Solved {
+    /// Variables the set does not type, with the type found.
+    pub facts: BTreeMap<String, Fact>,
+    /// Variables whose evidence disagrees, with the types offered.
+    pub conflicts: BTreeMap<String, Vec<Ty>>,
+    /// The function's result, from its own `return` statements.
+    pub returned: Option<Fact>,
+}
+
+enum Evaluated {
+    Typed(Fact),
+    Null,
+    Unknown,
+    Modified,
+}
+
+struct Solver<'b, 'f> {
+    body: &'b Body,
+    facts: &'f mut dyn Facts,
+    pointer_bytes: u64,
+    /// Stated types that travel.
+    stated: HashMap<String, Fact>,
+    /// Every variable the set types.
+    typed: std::collections::BTreeSet<String>,
+    own_return: Option<Fact>,
+    seeds: HashMap<usize, Option<Fact>>,
+    callee_params: HashMap<(usize, usize), Option<Fact>>,
+    callee_returns: HashMap<usize, Option<Fact>>,
+}
+
+impl Solver<'_, '_> {
+    fn known(&self, var: &str, found: &BTreeMap<String, Fact>) -> Option<Fact> {
+        self.stated.get(var).or_else(|| found.get(var)).cloned()
+    }
+
+    fn seed(&mut self, index: usize) -> Option<Fact> {
+        if let Some(known) = self.seeds.get(&index) {
+            return known.clone();
+        }
+        let found = self
+            .facts
+            .caller_param(index)
+            .filter(|fact| self.facts.travels(&fact.ty));
+        self.seeds.insert(index, found.clone());
+        found
+    }
+
+    fn argument(&mut self, call: usize, index: usize) -> Option<Fact> {
+        if let Some(known) = self.callee_params.get(&(call, index)) {
+            return known.clone();
+        }
+        let site = &self.body.calls[call];
+        let found = (!site.doubtful)
+            .then(|| self.facts.callee_param(site.callee, index, site.args.len()))
+            .flatten()
+            .filter(|fact| self.facts.travels(&fact.ty))
+            .map(|fact| {
+                fact.then(format!(
+                    "passed as argument {} of 0x{:x}",
+                    index + 1,
+                    site.callee
+                ))
+            });
+        self.callee_params.insert((call, index), found.clone());
+        found
+    }
+
+    fn result(&mut self, call: usize) -> Option<Fact> {
+        if let Some(known) = self.callee_returns.get(&call) {
+            return known.clone();
+        }
+        let callee = self.body.calls[call].callee;
+        let found = self
+            .facts
+            .callee_return(callee)
+            .filter(|fact| self.facts.travels(&fact.ty))
+            .map(|fact| fact.then(format!("holds the result of 0x{callee:x}")));
+        self.callee_returns.insert(call, found.clone());
+        found
+    }
+
+    fn evaluate(&mut self, write: &Write, found: &BTreeMap<String, Fact>) -> Evaluated {
+        match write {
+            Write::Copy(source) => match self.known(source, found) {
+                Some(fact) => Evaluated::Typed(fact.then(format!("copy of {source}"))),
+                None => Evaluated::Unknown,
+            },
+            Write::Load { base, offset } => {
+                let Some(fact) = self.known(base, found) else {
+                    return Evaluated::Unknown;
+                };
+                match self.facts.member(&fact.ty, *offset, self.pointer_bytes) {
+                    Some((ty, name)) if self.facts.travels(&ty) => Evaluated::Typed(Fact {
+                        ty,
+                        chain: fact.then(format!("member {name} of {base}")).chain,
+                    }),
+                    _ => Evaluated::Unknown,
+                }
+            }
+            Write::Result(call) => match self.result(*call) {
+                Some(fact) => Evaluated::Typed(fact),
+                None => Evaluated::Unknown,
+            },
+            Write::Null => Evaluated::Null,
+            Write::Value => Evaluated::Unknown,
+            Write::Modified => Evaluated::Modified,
+        }
+    }
+
+    /// One pass: each variable's type from the types `found` so far. With
+    /// `strict`, a variable written by more than one value keeps a type
+    /// only when every write gives it.
+    fn pass(
+        &mut self,
+        found: &BTreeMap<String, Fact>,
+        strict: bool,
+    ) -> (BTreeMap<String, Fact>, BTreeMap<String, Vec<Ty>>) {
+        let mut next = BTreeMap::new();
+        let mut conflicts = BTreeMap::new();
+        let body = self.body;
+        for (name, var) in &body.vars {
+            if var.mixed || self.typed.contains(name) || !body.holds_pointer(name) {
+                continue;
+            }
+            let mut offered: Vec<Fact> = Vec::new();
+            let mut writes: Vec<Evaluated> = Vec::new();
+            // A parameter holds the value its callers pass before any
+            // write.
+            let seed = var.param.and_then(|index| self.seed(index));
+            if var.param.is_some() || var.kind == Some(TokenKind::Param) {
+                writes.push(match seed {
+                    Some(fact) => Evaluated::Typed(fact.then("passed by every caller".into())),
+                    None => Evaluated::Unknown,
+                });
+            }
+            for write in &var.writes {
+                writes.push(self.evaluate(write, found));
+            }
+            if writes
+                .iter()
+                .any(|write| matches!(write, Evaluated::Modified))
+            {
+                continue;
+            }
+            for write in &writes {
+                if let Evaluated::Typed(fact) = write {
+                    offered.push(fact.clone());
+                }
+            }
+            for sink in &var.sinks {
+                let fact = match sink {
+                    Sink::Argument { call, index } => self.argument(*call, *index),
+                    Sink::Returned => self
+                        .own_return
+                        .as_ref()
+                        .map(|fact| fact.then("returned".into())),
+                };
+                offered.extend(fact);
+            }
+            let mut types: Vec<&Fact> = Vec::new();
+            for fact in &offered {
+                if !types
+                    .iter()
+                    .any(|known| self.facts.same(&known.ty, &fact.ty))
+                {
+                    types.push(fact);
+                }
+            }
+            match types.as_slice() {
+                [] => {}
+                [one] => {
+                    let values = writes
+                        .iter()
+                        .filter(|write| !matches!(write, Evaluated::Null))
+                        .count();
+                    let every = writes.iter().all(|write| match write {
+                        Evaluated::Typed(fact) => self.facts.same(&fact.ty, &one.ty),
+                        Evaluated::Null => true,
+                        _ => false,
+                    });
+                    // A variable the text reads before the start or past
+                    // the end of what the type points to holds something
+                    // else (a larger structure that begins with it, say).
+                    let fits = var.reach.is_none_or(|(low, high)| {
+                        low >= 0
+                            && self.facts.pointee_size(&one.ty).is_none_or(|size| {
+                                u64::try_from(high).is_ok_and(|high| high <= size)
+                            })
+                    });
+                    if fits && (!strict || values <= 1 || every) {
+                        next.insert(name.clone(), (*one).clone());
+                    }
+                }
+                more => {
+                    conflicts.insert(
+                        name.clone(),
+                        more.iter().map(|fact| fact.ty.clone()).collect(),
+                    );
+                }
+            }
+        }
+        (next, conflicts)
+    }
+}
+
+/// The types of the variables of `body` (see the module documentation).
+pub(crate) fn solve(body: &Body, facts: &mut dyn Facts, pointer_bytes: u64) -> Solved {
+    let mut stated = HashMap::new();
+    let mut typed = std::collections::BTreeSet::new();
+    for name in body.vars.keys() {
+        let Some(ty) = facts.stated(name) else {
+            continue;
+        };
+        typed.insert(name.clone());
+        if facts.travels(&ty) {
+            stated.insert(
+                name.clone(),
+                Fact {
+                    ty,
+                    chain: vec![format!("{name} as the set types it")],
+                },
+            );
+        }
+    }
+    let own_return = match facts.stated_return() {
+        Some(ty) => facts.travels(&ty).then(|| Fact {
+            ty,
+            chain: vec!["the result type the set states".into()],
+        }),
+        None => facts.caller_return().filter(|fact| facts.travels(&fact.ty)),
+    };
+    let mut solver = Solver {
+        body,
+        facts,
+        pointer_bytes,
+        stated,
+        typed,
+        own_return,
+        seeds: HashMap::new(),
+        callee_params: HashMap::new(),
+        callee_returns: HashMap::new(),
+    };
+    // Grow from nothing, trusting writes not yet typed; then drop every
+    // type a write of its variable does not give, until none is dropped.
+    let mut found = BTreeMap::new();
+    for _ in 0..MAX_ROUNDS {
+        let (next, _) = solver.pass(&found, false);
+        let same = next.len() == found.len()
+            && next
+                .iter()
+                .zip(&found)
+                .all(|((a, x), (b, y))| a == b && solver.facts.same(&x.ty, &y.ty));
+        found = next;
+        if same {
+            break;
+        }
+    }
+    let mut conflicts;
+    loop {
+        let (next, offered) = solver.pass(&found, true);
+        conflicts = offered;
+        let kept: BTreeMap<String, Fact> = next
+            .into_iter()
+            .filter(|(name, fact)| {
+                found
+                    .get(name)
+                    .is_some_and(|known| solver.facts.same(&known.ty, &fact.ty))
+            })
+            .collect();
+        let done = kept.len() == found.len();
+        found = kept;
+        if done {
+            break;
+        }
+    }
+    // The result: every `return` gives a typed variable or a null.
+    let mut returned: Option<Fact> = None;
+    let mut every = !body.returns.is_empty();
+    for value in &body.returns {
+        match value {
+            Returned::Null => {}
+            Returned::Var(name) => match solver.known(name, &found) {
+                Some(fact) => match &returned {
+                    Some(known) if !solver.facts.same(&known.ty, &fact.ty) => every = false,
+                    Some(_) => {}
+                    None => returned = Some(fact.then(format!("returns {name}"))),
+                },
+                None => every = false,
+            },
+            Returned::Other => every = false,
+        }
+    }
+    Solved {
+        facts: found,
+        conflicts,
+        returned: returned.filter(|_| every),
+    }
+}
+
+/// A function's stored text, for [`Propagator`].
+pub(crate) struct Text {
+    pub artifact: String,
+    pub body: Arc<Body>,
+}
+
+/// What [`Propagator`] reads of the image and the store.
+pub(crate) trait World {
+    /// The evidence of the function at `entry`.
+    fn text(&self, entry: u64) -> Option<Text>;
+    /// The direct calls (and jumps) to `entry` as `(site, caller entry)`,
+    /// when they are the only way the image enters it.
+    fn callers(&self, entry: u64) -> Option<Vec<(u64, u64)>>;
+}
+
+/// What a solved function was solved with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Mode {
+    /// Its own body and what its callees state or show.
+    Body,
+    /// That and what its callers pass and keep.
+    Full,
+}
+
+/// The types one function's set gives, by the names its text uses.
+pub(crate) trait Stated {
+    /// The types of variables (parameters by register) the set states
+    /// for the function at `entry` whose text is decompilation `artifact`.
+    fn variables(&self, entry: u64, artifact: &str) -> HashMap<String, Ty>;
+    /// The signature the set states for the function at `entry`.
+    fn signature(&self, entry: u64) -> Option<super::model::Signature>;
+    /// The type of parameter `index` of `signature`, when a call printed
+    /// with `count` arguments passes it in that argument.
+    fn param(&self, signature: &super::model::Signature, index: usize, count: usize) -> Option<Ty>;
+    fn member(&mut self, pointer: &Ty, offset: i64, bytes: u64) -> Option<(Ty, String)>;
+    fn travels(&self, ty: &Ty) -> bool;
+    fn same(&self, a: &Ty, b: &Ty) -> bool;
+    fn pointee_size(&self, pointer: &Ty) -> Option<u64>;
+}
+
+/// Solves functions together (see the module documentation).
+pub(crate) struct Propagator<'w> {
+    pub world: &'w dyn World,
+    pub stated: &'w mut dyn Stated,
+    pub pointer_bytes: u64,
+    texts: HashMap<u64, Option<Arc<Text>>>,
+    solved: HashMap<(u64, Mode, usize), Arc<Solved>>,
+    /// Functions read besides the first.
+    pub read: usize,
+    /// Reads refused at [`MAX_BODIES`].
+    pub cut: usize,
+}
+
+impl<'w> Propagator<'w> {
+    pub(crate) fn new(
+        world: &'w dyn World,
+        stated: &'w mut dyn Stated,
+        pointer_bytes: u64,
+    ) -> Self {
+        Propagator {
+            world,
+            stated,
+            pointer_bytes,
+            texts: HashMap::new(),
+            solved: HashMap::new(),
+            read: 0,
+            cut: 0,
+        }
+    }
+
+    fn text(&mut self, entry: u64) -> Option<Arc<Text>> {
+        if let Some(known) = self.texts.get(&entry) {
+            return known.clone();
+        }
+        if !self.texts.is_empty() && self.read >= MAX_BODIES {
+            self.cut += 1;
+            return None;
+        }
+        if !self.texts.is_empty() {
+            self.read += 1;
+        }
+        let found = self.world.text(entry).map(Arc::new);
+        self.texts.insert(entry, found.clone());
+        found
+    }
+
+    /// The function at `entry` solved in `mode`, reading at most `depth`
+    /// calls further.
+    pub(crate) fn solve(&mut self, entry: u64, mode: Mode, depth: usize) -> Option<Arc<Solved>> {
+        if let Some(known) = self.solved.get(&(entry, mode, depth)) {
+            return Some(known.clone());
+        }
+        let text = self.text(entry)?;
+        let stated = self.stated.variables(entry, &text.artifact);
+        let signature = self.stated.signature(entry);
+        let pointer_bytes = self.pointer_bytes;
+        let mut facts = Function {
+            propagator: self,
+            entry,
+            mode,
+            depth,
+            stated,
+            signature,
+        };
+        let solved = Arc::new(solve(&text.body, &mut facts, pointer_bytes));
+        self.solved.insert((entry, mode, depth), solved.clone());
+        Some(solved)
+    }
+
+    /// The type of parameter `index` of the function at `entry` from what
+    /// every direct caller passes in it, solving callers at `depth`.
+    fn by_callers(&mut self, entry: u64, depth: usize, index: Option<usize>) -> Option<Fact> {
+        let callers = self.world.callers(entry)?;
+        if callers.is_empty() || callers.len() > MAX_CALLERS {
+            return None;
+        }
+        let count = self.text(entry)?.body.params.len();
+        let mut found: Option<Fact> = None;
+        for (site, caller) in callers {
+            let text = self.text(caller)?;
+            let mut calls = text
+                .body
+                .calls
+                .iter()
+                .filter(|call| call.callee == entry && call.sites.contains(&site));
+            let call = calls.next()?.clone();
+            // A call printed twice (a duplicated block) must say the same.
+            if calls.any(|other| *other != call) {
+                return None;
+            }
+            let var = match index {
+                Some(index) => {
+                    if call.doubtful || call.args.len() != count {
+                        return None;
+                    }
+                    call.args.get(index)?.clone()?
+                }
+                None => match &call.kept {
+                    Kept::Discarded => continue,
+                    Kept::Assigned(var) => var.clone(),
+                    Kept::Used => return None,
+                },
+            };
+            let solved = self.solve(caller, Mode::Full, depth)?;
+            let fact = match solved.facts.get(&var) {
+                Some(fact) => fact.clone(),
+                None => {
+                    let ty = self.stated.variables(caller, &text.artifact).remove(&var)?;
+                    Fact {
+                        ty,
+                        chain: vec![format!("{var} of 0x{caller:x} as the set types it")],
+                    }
+                }
+            };
+            if !self.stated.travels(&fact.ty) {
+                return None;
+            }
+            match &found {
+                Some(known) if !self.stated.same(&known.ty, &fact.ty) => return None,
+                Some(_) => {}
+                None => {
+                    found = Some(match index {
+                        Some(_) => fact.then(format!("{var} of 0x{caller:x} at 0x{site:x}")),
+                        None => fact.then(format!("kept in {var} of 0x{caller:x} at 0x{site:x}")),
+                    })
+                }
+            }
+        }
+        found
+    }
+}
+
+/// [`Facts`] of one function inside a [`Propagator`].
+struct Function<'p, 'w> {
+    propagator: &'p mut Propagator<'w>,
+    entry: u64,
+    mode: Mode,
+    depth: usize,
+    stated: HashMap<String, Ty>,
+    signature: Option<super::model::Signature>,
+}
+
+impl Facts for Function<'_, '_> {
+    fn stated(&self, var: &str) -> Option<Ty> {
+        self.stated.get(var).cloned()
+    }
+
+    fn stated_return(&self) -> Option<Ty> {
+        self.signature.as_ref().map(super::model::Signature::ret)
+    }
+
+    fn caller_param(&mut self, index: usize) -> Option<Fact> {
+        if self.mode != Mode::Full || self.depth == 0 {
+            return None;
+        }
+        self.propagator
+            .by_callers(self.entry, self.depth - 1, Some(index))
+    }
+
+    fn caller_return(&mut self) -> Option<Fact> {
+        if self.mode != Mode::Full || self.depth == 0 {
+            return None;
+        }
+        self.propagator.by_callers(self.entry, self.depth - 1, None)
+    }
+
+    fn callee_param(&mut self, callee: u64, index: usize, count: usize) -> Option<Fact> {
+        if let Some(signature) = self.propagator.stated.signature(callee) {
+            let ty = self.propagator.stated.param(&signature, index, count)?;
+            return Some(Fact {
+                ty,
+                chain: vec![format!(
+                    "parameter {} of 0x{callee:x} as the set types it",
+                    index + 1
+                )],
+            });
+        }
+        if self.depth == 0 || callee == self.entry {
+            return None;
+        }
+        let text = self.propagator.text(callee)?;
+        if text.body.params.len() != count {
+            return None;
+        }
+        let param = text.body.params.get(index)?.clone();
+        let solved = self.propagator.solve(callee, Mode::Body, self.depth - 1)?;
+        solved
+            .facts
+            .get(&param)
+            .map(|fact| fact.then(format!("parameter {} of 0x{callee:x}", index + 1)))
+    }
+
+    fn callee_return(&mut self, callee: u64) -> Option<Fact> {
+        if let Some(signature) = self.propagator.stated.signature(callee) {
+            return Some(Fact {
+                ty: signature.ret(),
+                chain: vec![format!("result of 0x{callee:x} as the set types it")],
+            });
+        }
+        if self.depth == 0 || callee == self.entry {
+            return None;
+        }
+        let solved = self.propagator.solve(callee, Mode::Body, self.depth - 1)?;
+        solved
+            .returned
+            .as_ref()
+            .map(|fact| fact.then(format!("result of 0x{callee:x}")))
+    }
+
+    fn member(&mut self, pointer: &Ty, offset: i64, bytes: u64) -> Option<(Ty, String)> {
+        self.propagator.stated.member(pointer, offset, bytes)
+    }
+
+    fn travels(&self, ty: &Ty) -> bool {
+        self.propagator.stated.travels(ty)
+    }
+
+    fn same(&self, a: &Ty, b: &Ty) -> bool {
+        self.propagator.stated.same(a, b)
+    }
+
+    fn pointee_size(&self, pointer: &Ty) -> Option<u64> {
+        self.propagator.stated.pointee_size(pointer)
+    }
+}
+
+#[cfg(test)]
+#[path = "flow_tests.rs"]
+pub(crate) mod tests;

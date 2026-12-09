@@ -24,6 +24,7 @@ pub mod c;
 pub mod cli;
 pub mod debug;
 pub mod dwarf;
+pub mod flow;
 pub mod layout;
 pub mod model;
 pub mod pdb;
