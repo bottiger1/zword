@@ -570,6 +570,7 @@ impl OneCallTarget {
                 view,
                 shape,
             );
+            zword::classes::present::show_definitions(&mut result);
             if self.verbose == Some(true) {
                 zword::annotations::present::continue_verbose(&mut result);
             }

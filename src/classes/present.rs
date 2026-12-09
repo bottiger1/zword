@@ -86,6 +86,44 @@ pub fn finish(
     shaped
 }
 
+/// Finish the text of a decompile answer for printing: drop the stored
+/// lines the class layer left out (structures of the function no
+/// expression uses any more) and print the definition of the class
+/// structure the function uses before it (after a `// partial:` line).
+/// Called last, after every other view.
+pub fn show_definitions(answer: &mut Value) {
+    let Some(text) = answer["pseudocode"].as_str() else {
+        return;
+    };
+    let definition: Vec<&str> = answer["classes"]["fields"]["definition"]
+        .as_array()
+        .map(|lines| lines.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if definition.is_empty() && !text.contains(super::fields::HIDDEN_LINE) {
+        return;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut lines = text.split_terminator('\n').peekable();
+    if let Some(first) = lines.peek()
+        && first.starts_with("// partial:")
+    {
+        out.push_str(first);
+        out.push('\n');
+        lines.next();
+    }
+    for line in definition {
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in lines {
+        if line != super::fields::HIDDEN_LINE {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    answer["pseudocode"] = json!(out);
+}
+
 /// What one answer gets.
 struct Addition {
     /// Rewritten pseudocode text, or per-line texts in evidence mode.
@@ -1670,6 +1708,17 @@ fn decompile(session: &Session<'_>, answer: &Value) -> Option<Addition> {
         let value = value.get_or_insert_with(|| json!({"applied": true, "substitutions": 0}));
         value["parameters"] = parameters;
     }
+    // The fields the function uses through `this`, as members of its
+    // class's structure: only for the whole function.
+    if offset == 0
+        && !texts.is_empty()
+        && answer["next_offset"].is_null()
+        && let Some(fields) =
+            super::fields::apply(session, entry, &lines, &mut texts, &mut changed, !evidence)
+    {
+        let value = value.get_or_insert_with(|| json!({"applied": true, "substitutions": 0}));
+        value["fields"] = fields;
+    }
     let mut addition = Addition {
         pseudocode: None,
         line_texts: Vec::new(),
@@ -1717,7 +1766,9 @@ fn declaration_classes(
         .iter()
         .enumerate()
         .take(512)
-        .find_map(|(position, line)| Some((position, parameter_ends(line, entry)?)))?;
+        .find_map(|(position, line)| {
+            Some((position, super::fields::parameter_ends(line, entry)?))
+        })?;
     if ends.is_empty() {
         return None;
     }
@@ -1873,33 +1924,6 @@ fn declaration_classes(
     *text = edited;
     changed.insert(position);
     Some(json!(rows))
-}
-
-/// Each parameter name of the declaration of the function at `entry` and
-/// where it ends, when `line` is that declaration.
-fn parameter_ends(line: &crate::decompile::SourceLine, entry: u64) -> Option<Vec<(&str, usize)>> {
-    let [first, function, params @ ..] = line.tokens.as_slice() else {
-        return None;
-    };
-    if first.kind != TokenKind::Type
-        || first.start != 0
-        || function.kind != TokenKind::Function
-        || function.entity != Some(EntityRef::Address { address: entry })
-        || !line.call_sites.is_empty()
-        || !line.text.ends_with(") {")
-    {
-        return None;
-    }
-    let mut ends = Vec::with_capacity(params.len());
-    for token in params {
-        if token.kind != TokenKind::Param {
-            return None;
-        }
-        let start = usize::try_from(token.start).ok()?;
-        let end = start + usize::from(token.len);
-        ends.push((line.text.get(start..end)?, end));
-    }
-    Some(ends)
 }
 
 /// The virtual calls and slot-function names of the returned lines, written

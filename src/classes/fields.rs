@@ -1,0 +1,2017 @@
+//! One structure per class, from the fields every method of the class
+//! reads and writes through `this` (read time; stored text is unchanged).
+//!
+//! A method is a function the class model places in a class at offset 0
+//! (`virtual_calls::method_class`: the class whose vtables hold it, the
+//! shared base of folded bodies, or the class its symbol names). Each
+//! method's stored text is scanned for the accesses made through its first
+//! parameter, in the forms the printer writes them:
+//!
+//! - `*(T*)(p + k /* N bytes */)`, `*(T*)((uint64_t)p + N)`, `*(T*)p`,
+//!   `*p`, `p[k]`, `p->field_N` (a structure of the struct-types layer,
+//!   with the width its definition gives), and `*(T*)&p[k]`;
+//!
+//! each an access of `sizeof(T)` bytes at byte offset `N`. A method that
+//! the tables place at a non-zero offset (a base subobject) adds its
+//! accesses at that offset. The accesses of a class are its methods',
+//! those its bases' methods make (at each non-virtual base's offset), and
+//! those its derived classes' methods make inside the bytes the class's
+//! own methods are seen to use (a derived class does not place its own
+//! members there).
+//!
+//! The layout: at each offset the narrowest access width, naturally
+//! aligned, not overlapping a field already placed; the class's vtable
+//! pointers first (`vftable`, `vftable_<offset>`). A field's type is the
+//! one type every access there spells, `void *` when they are all
+//! different pointers, otherwise the unsigned integer of the width, with
+//! the other spellings in a comment. Bytes no access reads are padding.
+//! The layout says nothing about bytes no method touches.
+//!
+//! The text of a method then names its fields: `this->field_10` where the
+//! access spells the field's type, `*(float *)&this->field_10` where it
+//! spells another, `*(T *)((uint8_t *)this + 0xN)` where no field starts
+//! at the offset, and the parameter itself `this` (in a call or a
+//! comparison with 0) or `(T)this` with its declared type elsewhere, so
+//! each expression keeps its value and type. The declaration becomes
+//! `struct Class_<name> *this`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use serde_json::{Value, json};
+
+use super::{ClassModel, virtual_calls};
+use crate::{
+    decompile::{SourceLine, tokens::TokenKind},
+    function_index::FunctionIndex,
+    onecall::Session,
+};
+
+/// Text of a stored line the layer leaves out (a per-function structure
+/// no expression uses any more). The views that print the text drop it.
+pub const HIDDEN_LINE: &str = "\u{0}";
+/// The end of the highest field (exclusive).
+const MAX_OFFSET: i64 = 0x10000;
+/// Fields of one class.
+const MAX_FIELDS: usize = 1024;
+/// Methods of one class whose text is read; a class with more gets no
+/// structure.
+const MAX_CLASS_FUNCTIONS: usize = 4096;
+/// Methods of the derived classes of one class read for its own bytes;
+/// past this a class's layout comes from its own and its bases' methods.
+const MAX_DERIVED_FUNCTIONS: usize = 1024;
+/// Derived classes of one class considered.
+const MAX_DERIVED: usize = 512;
+/// Bases of one class followed (all levels).
+const MAX_BASES: usize = 64;
+/// Inheritance depth followed.
+const MAX_DEPTH: usize = 32;
+/// Lines of a function searched for its declaration.
+const MAX_HEADER_LINE: usize = 4096;
+/// Models whose structures one process keeps.
+const MAX_FAMILIES: usize = 4;
+
+const NOTE: &str = "The structure of the class of `this` is inferred: each field is a load or \
+    store the methods of the class (and of its bases, and of derived classes inside the bytes \
+    the class itself uses) make at that offset through `this`, with the narrowest width seen \
+    there; bytes no method reads are padding, and a field's type is the one type its accesses \
+    spell (other spellings are in a comment). Every expression keeps its offset, width and \
+    type. Pass classes false for the text without it.";
+
+/// One load or store through `this`: `bytes` from [`spelling_bytes`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Access {
+    pub offset: i64,
+    pub spelling: String,
+}
+
+/// A field of a class structure: one member, or a union of the views of
+/// the same bytes the accesses there take (widths, or a float and an
+/// integer of one width), each in its own member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Field {
+    pub offset: i64,
+    /// The bytes of the widest member.
+    pub bytes: u64,
+    /// Widest first; the first has the field's plain name.
+    pub members: Vec<Member>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Member {
+    pub bytes: u64,
+    pub ty: String,
+    pub name: String,
+}
+
+impl Field {
+    fn name(&self) -> &str {
+        &self.members[0].name
+    }
+}
+
+/// The structure of one class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Layout {
+    pub struct_name: String,
+    pub class_name: String,
+    /// In offset order; none overlap.
+    pub fields: Vec<Field>,
+    /// Functions whose accesses the fields come from.
+    pub functions: usize,
+    /// Non-virtual bases at their offsets.
+    pub bases: Vec<(String, i64)>,
+    /// Virtual bases (their offset is not fixed; their fields are not
+    /// laid out).
+    pub virtual_bases: Vec<String>,
+}
+
+/// The size in bytes of an access spelled `spelling`.
+fn spelling_bytes(spelling: &str) -> Option<u64> {
+    if spelling.ends_with('*') {
+        return pointer_spelling(spelling).then_some(8);
+    }
+    Some(match spelling {
+        "uint8_t" | "int8_t" | "char" | "bool" => 1,
+        "uint16_t" | "int16_t" => 2,
+        "uint32_t" | "int32_t" | "float" => 4,
+        "uint64_t" | "int64_t" | "double" => 8,
+        "uint128_t" | "__m128" | "__m128d" | "__m128i" => 16,
+        _ => return None,
+    })
+}
+
+/// `T *`, `T **`, ... of a scalar, `void` or a struct-types structure.
+fn pointer_spelling(spelling: &str) -> bool {
+    let base = spelling.trim_end_matches(['*', ' ']);
+    base != spelling
+        && (base == "void"
+            || spelling_bytes(base).is_some()
+            || base
+                .strip_prefix("struct s_")
+                .is_some_and(|name| !name.is_empty() && name.bytes().all(ident_byte)))
+}
+
+fn ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// The canonical spelling of a cast's type (`uint64_t*` and `uint64_t *`
+/// both read `uint64_t *`).
+fn canonical(spelling: &str) -> Option<String> {
+    let spelling = spelling.trim();
+    let base = spelling.trim_end_matches(['*', ' ']);
+    let stars = spelling[base.len()..]
+        .bytes()
+        .filter(|&b| b == b'*')
+        .count();
+    if spelling[base.len()..]
+        .bytes()
+        .any(|b| b != b'*' && b != b' ')
+    {
+        return None;
+    }
+    let text = if stars == 0 {
+        base.to_owned()
+    } else {
+        format!("{base} {}", "*".repeat(stars))
+    };
+    spelling_bytes(&text).map(|_| text)
+}
+
+/// A pointer to a struct-types structure of one function.
+fn local_struct_pointer(spelling: &str) -> bool {
+    spelling.starts_with("struct s_") && spelling.ends_with('*')
+}
+
+/// The declared type of the parameter `this` is printed with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Declared {
+    /// `uint64_t p`: `p + N` is byte arithmetic.
+    Integer(String),
+    /// `uintN_t *p`: `p + k` and `p[k]` step by the element.
+    Pointer { element: String, bytes: u64 },
+    /// `struct s_<entry>_<n> *p`.
+    Struct(String),
+}
+
+impl Declared {
+    fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if matches!(text, "uint64_t" | "int64_t") {
+            return Some(Declared::Integer(text.to_owned()));
+        }
+        let element = text.strip_suffix('*')?.trim_end();
+        if let Some(name) = element.strip_prefix("struct ") {
+            return (name.starts_with("s_") && name.bytes().all(ident_byte))
+                .then(|| Declared::Struct(name.to_owned()));
+        }
+        let bytes = match element {
+            "uint8_t" | "int8_t" => 1,
+            "uint16_t" | "int16_t" => 2,
+            "uint32_t" | "int32_t" => 4,
+            "uint64_t" | "int64_t" => 8,
+            _ => return None,
+        };
+        Some(Declared::Pointer {
+            element: element.to_owned(),
+            bytes,
+        })
+    }
+
+    fn spelled(&self) -> String {
+        match self {
+            Declared::Integer(name) => name.clone(),
+            Declared::Pointer { element, .. } => format!("{element} *"),
+            Declared::Struct(name) => format!("struct {name} *"),
+        }
+    }
+
+    /// Bytes `p + 1` steps.
+    fn step(&self) -> Option<u64> {
+        match self {
+            Declared::Integer(_) => Some(1),
+            Declared::Pointer { bytes, .. } => Some(*bytes),
+            Declared::Struct(_) => None,
+        }
+    }
+}
+
+/// Fields of the struct-types layer's structures: name -> offset -> type.
+type LocalStructs = HashMap<String, BTreeMap<i64, String>>;
+
+/// The structures a function's text defines before its declaration.
+fn local_structs<'l>(lines: impl Iterator<Item = &'l str>) -> LocalStructs {
+    let mut structs = LocalStructs::new();
+    let mut current: Option<String> = None;
+    for line in lines {
+        if let Some(name) = line
+            .strip_prefix("struct ")
+            .and_then(|rest| rest.strip_suffix(" {"))
+            .filter(|name| name.starts_with("s_"))
+        {
+            current = Some(name.to_owned());
+            structs.entry(name.to_owned()).or_default();
+            continue;
+        }
+        let Some(name) = &current else { continue };
+        if line == "};" {
+            current = None;
+            continue;
+        }
+        let Some(rest) = line.trim().strip_suffix(';') else {
+            continue;
+        };
+        let Some(field) = rest.rfind("field_") else {
+            continue;
+        };
+        let Ok(offset) = i64::from_str_radix(&rest[field + 6..], 16) else {
+            continue;
+        };
+        let Some(ty) = canonical(&rest[..field]) else {
+            continue;
+        };
+        structs.entry(name.clone()).or_default().insert(offset, ty);
+    }
+    structs
+}
+
+/// How an occurrence of the parameter is shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Use {
+    /// An access (or with `address`, the address of one) spanning the
+    /// occurrence's range.
+    Access { access: Access, address: bool },
+    /// `p + k` (a pointer `p`) spanning the occurrence's range: the
+    /// address of an element at the access's offset.
+    Address(Access),
+    /// The parameter where its type does not matter (a call argument, a
+    /// comparison with 0, after a cast): `this`.
+    Plain,
+    /// The parameter where its type matters: `(T)this`.
+    Typed,
+    /// Followed by `[`, `->` or `(`: `((T)this)`.
+    Postfix,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Occurrence {
+    start: usize,
+    end: usize,
+    shown: Use,
+}
+
+/// Where the identifier `name` occurs in `text` as a parameter: outside
+/// comments and literals, not a member name, not a named argument
+/// (`rdi=v`).
+fn identifier_places(text: &str, name: &str) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let mut places = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let rest = &bytes[at..];
+        if rest.starts_with(b"/*") {
+            match text[at + 2..].find("*/") {
+                Some(end) => at += end + 4,
+                None => break,
+            }
+            continue;
+        }
+        if rest.starts_with(b"//") {
+            break;
+        }
+        if rest[0] == b'"' || rest[0] == b'\'' {
+            let quote = rest[0];
+            at += 1;
+            while at < bytes.len() && bytes[at] != quote {
+                at += if bytes[at] == b'\\' { 2 } else { 1 };
+            }
+            at += 1;
+            continue;
+        }
+        if ident_byte(rest[0]) {
+            let start = at;
+            while at < bytes.len() && ident_byte(bytes[at]) {
+                at += 1;
+            }
+            let member = text[..start].ends_with('.') || text[..start].ends_with("->");
+            let named_argument = bytes.get(at) == Some(&b'=') && bytes.get(at + 1) != Some(&b'=');
+            if &text[start..at] == name
+                && !bytes[start].is_ascii_digit()
+                && !member
+                && !named_argument
+            {
+                places.push(start);
+            }
+            continue;
+        }
+        at += 1;
+    }
+    places
+}
+
+/// A number the printer writes (`0x1c`, `28`) at the start of `text`, and
+/// its length.
+fn number(text: &str) -> Option<(u64, usize)> {
+    if let Some(hex) = text.strip_prefix("0x") {
+        let digits = hex.bytes().take_while(u8::is_ascii_hexdigit).count();
+        let value = u64::from_str_radix(&hex[..digits], 16).ok()?;
+        return (!hex[digits..].starts_with(|c: char| ident_byte(c as u8)))
+            .then_some((value, 2 + digits));
+    }
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let value = text[..digits].parse().ok()?;
+    (!text[digits..].starts_with(|c: char| ident_byte(c as u8))).then_some((value, digits))
+}
+
+/// `*(T*)` ending `before`: the start of the `*` and `T`'s canonical
+/// spelling.
+fn deref_cast_before(before: &str) -> Option<(usize, String)> {
+    let inner = before.strip_suffix(')')?;
+    let open = inner.rfind("*(")?;
+    let content = &inner[open + 2..];
+    if content.contains(['(', ')']) {
+        return None;
+    }
+    let ty = content.trim_end().strip_suffix('*')?;
+    // A multiplication `a *(T*)b` is not printed; a dereference `*(` is.
+    if open > 0 && ident_byte(inner.as_bytes()[open - 1]) {
+        return None;
+    }
+    Some((open, canonical(ty)?))
+}
+
+/// Whether `before` ends with a cast `(T)` (no space before the operand).
+fn ends_with_cast(before: &str) -> bool {
+    let Some(inner) = before.strip_suffix(')') else {
+        return false;
+    };
+    let Some(open) = inner.rfind('(') else {
+        return false;
+    };
+    let content = &inner[open + 1..];
+    canonical(content).is_some() || content.starts_with("struct s_") && content.ends_with('*')
+}
+
+/// The first byte after spaces.
+fn next_byte(text: &str) -> Option<u8> {
+    text.bytes().find(|&byte| byte != b' ')
+}
+
+fn last_byte(text: &str) -> Option<u8> {
+    text.bytes().rev().find(|&byte| byte != b' ')
+}
+
+/// How the occurrence of the parameter at `start` (`len` bytes) in `text`
+/// is used.
+fn occurrence(
+    text: &str,
+    start: usize,
+    len: usize,
+    declared: &Declared,
+    structs: &LocalStructs,
+) -> Occurrence {
+    let end = start + len;
+    let after = &text[end..];
+    let before = &text[..start];
+    let bare = |shown| Occurrence { start, end, shown };
+    // Postfix forms bind before any prefix.
+    let mut inner: Option<(Access, usize)> = None;
+    if let Some(subscript) = after.strip_prefix('[') {
+        if let Declared::Pointer { element, bytes } = declared
+            && let Some((index, digits)) = number(subscript)
+            && after[1 + digits..].starts_with(']')
+            && let Some(offset) = index
+                .checked_mul(*bytes)
+                .and_then(|o| i64::try_from(o).ok())
+        {
+            inner = Some((
+                Access {
+                    offset,
+                    spelling: element.clone(),
+                },
+                end + digits + 2,
+            ));
+        } else {
+            return bare(Use::Postfix);
+        }
+    } else if let Some(rest) = after.strip_prefix("->") {
+        if let Declared::Struct(name) = declared
+            && let Some(hex) = rest.strip_prefix("field_")
+        {
+            let digits = hex.bytes().take_while(u8::is_ascii_hexdigit).count();
+            if let Ok(offset) = i64::from_str_radix(&hex[..digits], 16)
+                && !hex[digits..].starts_with(|c: char| ident_byte(c as u8))
+                && let Some(ty) = structs.get(name).and_then(|fields| fields.get(&offset))
+            {
+                inner = Some((
+                    Access {
+                        offset,
+                        spelling: ty.clone(),
+                    },
+                    end + 2 + 6 + digits,
+                ));
+            }
+        }
+        if inner.is_none() {
+            return bare(Use::Postfix);
+        }
+    } else if after.starts_with('(') {
+        return bare(Use::Postfix);
+    }
+    if let Some((access, access_end)) = inner {
+        // `&p[k]`, then `*(T*)&p[k]`.
+        if let Some(before_and) = before.strip_suffix('&')
+            && !before_and.ends_with('&')
+        {
+            if let Some((cast, spelling)) = deref_cast_before(before_and) {
+                return Occurrence {
+                    start: cast,
+                    end: access_end,
+                    shown: Use::Access {
+                        access: Access {
+                            offset: access.offset,
+                            spelling,
+                        },
+                        address: false,
+                    },
+                };
+            }
+            return Occurrence {
+                start: start - 1,
+                end: access_end,
+                shown: Use::Access {
+                    access,
+                    address: true,
+                },
+            };
+        }
+        return Occurrence {
+            start,
+            end: access_end,
+            shown: Use::Access {
+                access,
+                address: false,
+            },
+        };
+    }
+    // `*(T*)(p + k /* N bytes */)` and `*(T*)(p)`.
+    if let Some(open) = before.strip_suffix('(')
+        && let Some((cast, spelling)) = deref_cast_before(open)
+        && let Some(step) = declared.step()
+    {
+        let mut rest = after;
+        let mut offset = 0i64;
+        let mut fits = true;
+        if let Some(sign) = [" + ", " - "].iter().find(|sign| rest.starts_with(**sign)) {
+            fits = false;
+            if let Some((value, digits)) = number(&rest[3..])
+                && let Some(bytes) = value.checked_mul(step).and_then(|b| i64::try_from(b).ok())
+            {
+                rest = &rest[3 + digits..];
+                fits = true;
+                if let Some(comment) = rest.strip_prefix(" /* ") {
+                    match number(comment) {
+                        Some((said, digits))
+                            if said == bytes as u64
+                                && comment[digits..].starts_with(" bytes */") =>
+                        {
+                            rest = &comment[digits + " bytes */".len()..];
+                        }
+                        _ => fits = false,
+                    }
+                }
+                offset = if *sign == " - " { -bytes } else { bytes };
+            }
+        }
+        if fits && rest.starts_with(')') {
+            let access_end = text.len() - rest.len() + 1;
+            return Occurrence {
+                start: cast,
+                end: access_end,
+                shown: Use::Access {
+                    access: Access { offset, spelling },
+                    address: false,
+                },
+            };
+        }
+    }
+    // `*(T*)((uint64_t)p + N)`.
+    if let Some(open) = before.strip_suffix("((uint64_t)")
+        && let Some((cast, spelling)) = deref_cast_before(open)
+        && let Some(rest) = after.strip_prefix(" + ")
+        && let Some((value, digits)) = number(rest)
+        && rest[digits..].starts_with(')')
+        && let Ok(offset) = i64::try_from(value)
+    {
+        return Occurrence {
+            start: cast,
+            end: end + 3 + digits + 1,
+            shown: Use::Access {
+                access: Access { offset, spelling },
+                address: false,
+            },
+        };
+    }
+    // `*(T*)p`.
+    if let Some((cast, spelling)) = deref_cast_before(before) {
+        return Occurrence {
+            start: cast,
+            end,
+            shown: Use::Access {
+                access: Access {
+                    offset: 0,
+                    spelling,
+                },
+                address: false,
+            },
+        };
+    }
+    // `*p`.
+    if let Declared::Pointer { element, .. } = declared
+        && let Some(star) = before.strip_suffix('*')
+        && !star
+            .bytes()
+            .next_back()
+            .is_some_and(|b| ident_byte(b) || b == b')' || b == b']')
+    {
+        return Occurrence {
+            start: start - 1,
+            end,
+            shown: Use::Access {
+                access: Access {
+                    offset: 0,
+                    spelling: element.clone(),
+                },
+                address: false,
+            },
+        };
+    }
+    // `p + k /* N bytes */` standing alone (an argument, an assignment's
+    // value, a return value).
+    if let Declared::Pointer { element, bytes } = declared
+        && let Some(rest) = after.strip_prefix(" + ")
+        && let Some((value, digits)) = number(rest)
+        && let Some(offset) = value
+            .checked_mul(*bytes)
+            .and_then(|o| i64::try_from(o).ok())
+        && matches!(last_byte(before), Some(b'(' | b',' | b'='))
+    {
+        let mut tail = Some(&rest[digits..]);
+        if let Some(comment) = rest[digits..].strip_prefix(" /* ") {
+            tail = match number(comment) {
+                Some((said, digits))
+                    if said == offset as u64 && comment[digits..].starts_with(" bytes */") =>
+                {
+                    Some(&comment[digits + " bytes */".len()..])
+                }
+                _ => None,
+            };
+        }
+        if let Some(tail) = tail
+            && tail.starts_with([')', ',', ';'])
+        {
+            return Occurrence {
+                start,
+                end: text.len() - tail.len(),
+                shown: Use::Address(Access {
+                    offset,
+                    spelling: element.clone(),
+                }),
+            };
+        }
+    }
+    if ends_with_cast(before) {
+        return bare(Use::Plain);
+    }
+    if (after.starts_with(" == 0") || after.starts_with(" != 0"))
+        && !after[5..].starts_with(|c: char| ident_byte(c as u8))
+    {
+        return bare(Use::Plain);
+    }
+    // A whole argument of a call.
+    let closes = matches!(next_byte(after), Some(b')' | b','));
+    let opens = match last_byte(before) {
+        Some(b',') => true,
+        Some(b'(') => {
+            let callee = before.trim_end().strip_suffix('(').unwrap_or_default();
+            callee.bytes().next_back().is_some_and(ident_byte)
+                && !callee.ends_with("if")
+                && !callee.ends_with("while")
+                && !callee.ends_with("return")
+                && !callee.ends_with("switch")
+                || callee.ends_with(')') && !ends_with_cast(callee)
+        }
+        _ => false,
+    };
+    if opens && closes {
+        return bare(Use::Plain);
+    }
+    bare(Use::Typed)
+}
+
+/// The occurrences of the parameter `name` in `text`; `None` when two
+/// overlap.
+fn occurrences(
+    text: &str,
+    name: &str,
+    declared: &Declared,
+    structs: &LocalStructs,
+) -> Option<Vec<Occurrence>> {
+    let mut found: Vec<Occurrence> = identifier_places(text, name)
+        .into_iter()
+        .map(|start| occurrence(text, start, name.len(), declared, structs))
+        .collect();
+    found.sort_by_key(|occurrence| occurrence.start);
+    found
+        .windows(2)
+        .all(|pair| pair[0].end <= pair[1].start)
+        .then_some(found)
+}
+
+/// The declaration of a function's text and the parts the layer reads.
+struct Header {
+    /// Line of the declaration.
+    line: usize,
+    /// The line after the body's closing brace (exclusive end).
+    end: usize,
+    declared: Declared,
+}
+
+/// Each parameter of the declaration of the function at `entry` and where
+/// it ends, when `line` is that declaration (comments may lead it).
+pub(super) fn parameter_ends(line: &SourceLine, entry: u64) -> Option<Vec<(&str, usize)>> {
+    use crate::decompile::tokens::EntityRef;
+    // Comments before the type (`/*?*/ /*float*/ uint32_t f(...)`) hold
+    // tokens of their own: the type is the last token before the name.
+    let at = line
+        .tokens
+        .iter()
+        .position(|token| token.kind == TokenKind::Function)?;
+    let first = &line.tokens[at.checked_sub(1)?];
+    let [function, params @ ..] = &line.tokens[at..] else {
+        return None;
+    };
+    let lead = line.text.get(..first.start as usize)?;
+    if first.kind != TokenKind::Type
+        || !only_comments(lead)
+        || function.kind != TokenKind::Function
+        || function.entity != Some(EntityRef::Address { address: entry })
+        || !line.call_sites.is_empty()
+        || !line.text.ends_with(") {")
+    {
+        return None;
+    }
+    let mut ends = Vec::with_capacity(params.len());
+    for token in params {
+        if token.kind != TokenKind::Param {
+            return None;
+        }
+        let start = usize::try_from(token.start).ok()?;
+        let end = start + usize::from(token.len);
+        ends.push((line.text.get(start..end)?, end));
+    }
+    Some(ends)
+}
+
+/// Whether `text` is nothing but `/* ... */` comments and spaces.
+fn only_comments(mut text: &str) -> bool {
+    loop {
+        text = text.trim_start();
+        if text.is_empty() {
+            return true;
+        }
+        let Some(rest) = text.strip_prefix("/*") else {
+            return false;
+        };
+        let Some(end) = rest.find("*/") else {
+            return false;
+        };
+        text = &rest[end + 2..];
+    }
+}
+
+/// The declaration of the function at `entry` whose first parameter is
+/// `register`, and the type it declares it with.
+fn header(lines: &[SourceLine], entry: u64, register: &str) -> Option<Header> {
+    let (line, start) =
+        lines
+            .iter()
+            .enumerate()
+            .take(MAX_HEADER_LINE)
+            .find_map(|(position, line)| {
+                let ends = parameter_ends(line, entry)?;
+                let &(name, end) = ends.first()?;
+                (name == register).then_some((position, end - name.len()))
+            })?;
+    let text = &lines[line].text;
+    let open = text[..start].rfind('(')?;
+    let declared = Declared::parse(&text[open + 1..start])?;
+    let end = line + 1 + lines[line + 1..].iter().position(|line| line.text == "}")? + 1;
+    Some(Header {
+        line,
+        end,
+        declared,
+    })
+}
+
+/// Stored Param tokens naming `register` on `line`.
+fn param_tokens(line: &SourceLine, register: &str) -> usize {
+    line.tokens
+        .iter()
+        .filter(|token| {
+            token.kind == TokenKind::Param
+                && line
+                    .text
+                    .get(token.start as usize..token.start as usize + usize::from(token.len))
+                    == Some(register)
+        })
+        .count()
+}
+
+/// The occurrences on each body line of a function's stored text, checked
+/// against the stored tokens: `None` when a line's parameter tokens and the
+/// places found differ.
+fn body_occurrences(
+    lines: &[SourceLine],
+    texts: &[&str],
+    header: &Header,
+    register: &str,
+) -> Option<Vec<Vec<Occurrence>>> {
+    let structs = local_structs(texts[..header.line].iter().copied());
+    let mut out = Vec::with_capacity(header.end - header.line);
+    for position in header.line + 1..header.end {
+        // The places found must be the stored parameter tokens; layers
+        // may have removed some from the shown text (a resolved virtual
+        // call), never added one.
+        let stored = identifier_places(&lines[position].text, register).len();
+        if stored != param_tokens(&lines[position], register) {
+            return None;
+        }
+        let found = occurrences(texts[position], register, &header.declared, &structs)?;
+        if found.len() > stored {
+            return None;
+        }
+        out.push(found);
+    }
+    Some(out)
+}
+
+/// The first integer argument register of the image's convention.
+fn this_register(model: &ClassModel) -> Option<&'static str> {
+    match (model.architecture.as_str(), model.format.as_str()) {
+        ("x86_64", "pe") => Some("rcx"),
+        ("x86_64", "elf") => Some("rdi"),
+        _ => None,
+    }
+}
+
+/// The accesses through `this` in the stored text of the function at
+/// `entry`.
+fn function_accesses(lines: &[SourceLine], entry: u64, register: &str) -> Option<Vec<Access>> {
+    let header = header(lines, entry, register)?;
+    let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+    let found = body_occurrences(lines, &texts, &header, register)?;
+    Some(
+        found
+            .into_iter()
+            .flatten()
+            .filter_map(|occurrence| match occurrence.shown {
+                Use::Access {
+                    access,
+                    address: false,
+                } => Some(access),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+/// The unsigned integer of `bytes`.
+fn integer(bytes: u64) -> &'static str {
+    match bytes {
+        1 => "uint8_t",
+        2 => "uint16_t",
+        4 => "uint32_t",
+        8 => "uint64_t",
+        _ => "uint128_t",
+    }
+}
+
+fn float_spelling(spelling: &str) -> bool {
+    matches!(spelling, "float" | "double")
+}
+
+/// The member types of one width from the spellings of its accesses: the
+/// one type they all spell; `void *` when they are all pointers;
+/// otherwise the unsigned integer, and the float type beside it when some
+/// accesses are of a float and others not.
+fn member_types(bytes: u64, spellings: &BTreeSet<&str>) -> Vec<String> {
+    let all: Vec<&str> = spellings.iter().copied().collect();
+    match all.as_slice() {
+        [] => vec!["void *".to_owned()],
+        [one] if !local_struct_pointer(one) => vec![(*one).to_owned()],
+        all if all.iter().all(|spelling| spelling.ends_with('*')) => vec!["void *".to_owned()],
+        all => {
+            let floats: Vec<&&str> = all.iter().filter(|s| float_spelling(s)).collect();
+            let mut types = vec![integer(bytes).to_owned()];
+            if let [float] = floats.as_slice() {
+                types.push((**float).to_owned());
+            }
+            types
+        }
+    }
+}
+
+/// The fields of a layout from the accesses its class's functions make
+/// and the offsets of the class's vtable pointers.
+pub(crate) fn select(accesses: &BTreeSet<Access>, vtables: &BTreeSet<i64>) -> Vec<Field> {
+    let mut by_offset: BTreeMap<i64, BTreeMap<u64, BTreeSet<&str>>> = BTreeMap::new();
+    for access in accesses {
+        if !(0..MAX_OFFSET).contains(&access.offset) {
+            continue;
+        }
+        let Some(bytes) = spelling_bytes(&access.spelling) else {
+            continue;
+        };
+        by_offset
+            .entry(access.offset)
+            .or_default()
+            .entry(bytes)
+            .or_default()
+            .insert(&access.spelling);
+    }
+    let empty = BTreeMap::new();
+    let aligned = |offset: i64, bytes: u64| {
+        offset % (if bytes == 16 { 16 } else { bytes.min(8) as i64 }) == 0
+    };
+    // A field at `offset` with members of `widths` (ascending), named
+    // `base` (the widest), `base_<bits>` (narrower), `base_f` (a float of
+    // the widest width).
+    let field = |offset: i64, widths: &[u64], base: String| {
+        let seen = by_offset.get(&offset).unwrap_or(&empty);
+        let widest = *widths.last().unwrap_or(&8);
+        let mut members = Vec::new();
+        for &bytes in widths.iter().rev() {
+            let spellings = seen.get(&bytes).cloned().unwrap_or_default();
+            for (number, ty) in member_types(bytes, &spellings).into_iter().enumerate() {
+                let mut name = base.clone();
+                if bytes != widest {
+                    name.push_str(&format!("_{}", bytes * 8));
+                }
+                if number > 0 {
+                    name.push('f');
+                    if bytes == widest {
+                        name.insert(name.len() - 1, '_');
+                    }
+                }
+                members.push(Member { bytes, ty, name });
+            }
+        }
+        let mut others: Vec<String> = Vec::new();
+        for (&width, set) in seen {
+            for &spelling in set {
+                let shown = if local_struct_pointer(spelling) {
+                    "a pointer".to_owned()
+                } else {
+                    spelling.to_owned()
+                };
+                let member = members
+                    .iter()
+                    .any(|member| member.bytes == width && member.ty == spelling);
+                if !member && !others.contains(&shown) {
+                    others.push(shown);
+                }
+            }
+        }
+        let note = (!others.is_empty()).then(|| format!("also accessed as {}", others.join(", ")));
+        Field {
+            offset,
+            bytes: widest,
+            members,
+            note,
+        }
+    };
+    let mut fields: Vec<Field> = vtables
+        .iter()
+        .filter(|&&offset| (0..MAX_OFFSET).contains(&offset) && offset % 8 == 0)
+        .map(|&offset| {
+            let name = if offset == 0 {
+                "vftable".to_owned()
+            } else {
+                format!("vftable_{offset:x}")
+            };
+            field(offset, &[8], name)
+        })
+        .collect();
+    let forced: Vec<(i64, i64)> = fields
+        .iter()
+        .map(|field| (field.offset, field.offset + 8))
+        .collect();
+    let overlaps = |offset: i64, bytes: u64| {
+        forced
+            .iter()
+            .any(|&(start, end)| offset < end && start < offset + bytes as i64)
+    };
+    let starts: Vec<i64> = by_offset
+        .keys()
+        .copied()
+        .chain(forced.iter().map(|&(start, _)| start))
+        .collect::<BTreeSet<i64>>()
+        .into_iter()
+        .collect();
+    let mut placed_end = 0i64;
+    for (&offset, widths) in &by_offset {
+        if fields.len() >= MAX_FIELDS {
+            break;
+        }
+        if vtables.contains(&offset) {
+            continue;
+        }
+        let Some((&narrowest, _)) = widths.iter().next() else {
+            continue;
+        };
+        if !aligned(offset, narrowest) || offset < placed_end || overlaps(offset, narrowest) {
+            continue;
+        }
+        // Wider views of the same bytes join a union while they reach no
+        // other accessed offset.
+        let next = starts
+            .iter()
+            .copied()
+            .find(|&start| start > offset)
+            .unwrap_or(MAX_OFFSET);
+        let kept: Vec<u64> = widths
+            .keys()
+            .copied()
+            .filter(|&bytes| {
+                bytes == narrowest
+                    || (aligned(offset, bytes)
+                        && offset + bytes as i64 <= next
+                        && !overlaps(offset, bytes))
+            })
+            .collect();
+        let widest = *kept.last().unwrap_or(&narrowest);
+        placed_end = offset + widest as i64;
+        fields.push(field(offset, &kept, format!("field_{offset:x}")));
+    }
+    fields.sort_by_key(|field| field.offset);
+    fields
+}
+
+/// A structure name for each class: `Class_` and the class's name spelled
+/// as an identifier, made unique within the model.
+fn struct_names(model: &ClassModel) -> Vec<String> {
+    let spelled: Vec<String> = model
+        .classes
+        .iter()
+        .map(|class| {
+            let mut out = String::from("Class_");
+            let mut gap = false;
+            for c in class.name.chars() {
+                if c.is_ascii_alphanumeric() {
+                    if gap && !out.ends_with('_') {
+                        out.push('_');
+                    }
+                    gap = false;
+                    out.push(c);
+                } else {
+                    gap = true;
+                }
+            }
+            if out.len() > 96 {
+                // Long template names: a prefix and a hash of the name.
+                let mut hash = 0xcbf29ce484222325u64;
+                for byte in class.name.bytes() {
+                    hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+                }
+                let mut cut = 64;
+                while !out.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                out.truncate(cut);
+                out.push_str(&format!("_{:08x}", hash as u32));
+            }
+            out
+        })
+        .collect();
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for name in &spelled {
+        *counts.entry(name.as_str()).or_default() += 1;
+    }
+    spelled
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            if counts[name.as_str()] > 1 {
+                format!("{name}_{index}")
+            } else {
+                name.clone()
+            }
+        })
+        .collect()
+}
+
+/// The accesses that place the fields of one class.
+#[derive(Debug, Default)]
+struct Accesses {
+    set: BTreeSet<Access>,
+    functions: BTreeSet<u64>,
+}
+
+impl Accesses {
+    fn add_shifted(&mut self, other: &Accesses, by: i64) {
+        self.functions.extend(other.functions.iter().copied());
+        self.set.extend(other.set.iter().map(|access| Access {
+            offset: access.offset + by,
+            spelling: access.spelling.clone(),
+        }));
+    }
+
+    fn end(&self) -> i64 {
+        self.set
+            .iter()
+            .filter(|access| access.offset >= 0)
+            .filter_map(|access| Some(access.offset + spelling_bytes(&access.spelling)? as i64))
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+type Slot<T> = Arc<OnceLock<T>>;
+
+/// The structures of one class model, built class by class as rows ask.
+struct Family {
+    binary_id: String,
+    model: Arc<ClassModel>,
+    register: &'static str,
+    /// Class -> its methods and the subobject offset the tables place
+    /// each at.
+    methods: HashMap<usize, Vec<(u64, i64)>>,
+    names: Vec<String>,
+    /// Accesses of each class's own methods.
+    own: Mutex<HashMap<usize, Slot<Arc<Accesses>>>>,
+    /// Own accesses plus those of derived classes inside its bytes.
+    owned: Mutex<HashMap<usize, Slot<Arc<Accesses>>>>,
+    layouts: Mutex<HashMap<usize, Slot<Option<Arc<Layout>>>>>,
+}
+
+fn slot<T>(map: &Mutex<HashMap<usize, Slot<T>>>, class: usize) -> Slot<T> {
+    map.lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entry(class)
+        .or_default()
+        .clone()
+}
+
+fn families() -> &'static Mutex<Vec<Arc<Family>>> {
+    static FAMILIES: OnceLock<Mutex<Vec<Arc<Family>>>> = OnceLock::new();
+    FAMILIES.get_or_init(Default::default)
+}
+
+fn family(
+    session: &Session<'_>,
+    index: &FunctionIndex,
+    model: &Arc<ClassModel>,
+) -> Option<Arc<Family>> {
+    let register = this_register(model)?;
+    let mut known = families().lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(family) = known
+        .iter()
+        .find(|family| family.binary_id == session.binary_id && Arc::ptr_eq(&family.model, model))
+    {
+        return Some(family.clone());
+    }
+    let mut entries: BTreeSet<u64> = model.slot_functions.keys().copied().collect();
+    for class in &model.classes {
+        entries.extend(class.methods.iter().map(|(address, _)| *address));
+    }
+    let mut methods: HashMap<usize, Vec<(u64, i64)>> = HashMap::new();
+    for entry in entries {
+        if let Some((class, offset)) = virtual_calls::method_class(model, index, entry) {
+            methods.entry(class).or_default().push((entry, offset));
+        }
+    }
+    let family = Arc::new(Family {
+        binary_id: session.binary_id.to_owned(),
+        model: model.clone(),
+        register,
+        methods,
+        names: struct_names(model),
+        own: Mutex::default(),
+        owned: Mutex::default(),
+        layouts: Mutex::default(),
+    });
+    if known.len() >= MAX_FAMILIES {
+        known.remove(0);
+    }
+    known.push(family.clone());
+    Some(family)
+}
+
+impl Family {
+    /// The non-virtual bases of `class` at all levels with their offsets
+    /// (a base placed twice is left out), and its virtual bases' names.
+    fn bases(&self, class: usize) -> (Vec<(usize, i64)>, Vec<String>) {
+        let model = &self.model;
+        let mut found: BTreeMap<usize, Option<i64>> = BTreeMap::new();
+        let mut virtuals = Vec::new();
+        let mut work = vec![(class, 0i64, 0usize)];
+        while let Some((current, at, depth)) = work.pop() {
+            if depth >= MAX_DEPTH || found.len() >= MAX_BASES {
+                break;
+            }
+            for base in model.classes[current]
+                .bases
+                .iter()
+                .filter(|base| base.direct)
+            {
+                if base.virtual_base {
+                    if !virtuals.contains(&base.name) {
+                        virtuals.push(base.name.clone());
+                    }
+                    continue;
+                }
+                let Some(base_class) = base.class.filter(|&b| b != class) else {
+                    continue;
+                };
+                let offset = at + base.offset;
+                match found.get(&base_class) {
+                    Some(Some(known)) if *known == offset => continue,
+                    Some(_) => {
+                        found.insert(base_class, None);
+                        continue;
+                    }
+                    None => {
+                        found.insert(base_class, Some(offset));
+                    }
+                }
+                work.push((base_class, offset, depth + 1));
+            }
+        }
+        let mut bases: Vec<(usize, i64)> = found
+            .into_iter()
+            .filter_map(|(base, offset)| Some((base, offset?)))
+            .collect();
+        bases.sort_by_key(|&(base, offset)| (offset, base));
+        (bases, virtuals)
+    }
+
+    /// Offsets of `class`'s subobjects that do not move in derived
+    /// classes: 0 and its non-virtual bases'.
+    fn fixed_offsets(&self, class: usize) -> BTreeSet<i64> {
+        std::iter::once(0)
+            .chain(self.bases(class).0.into_iter().map(|(_, offset)| offset))
+            .collect()
+    }
+
+    /// The accesses of the methods of `class`, each at its subobject
+    /// offset.
+    fn own(&self, session: &Session<'_>, class: usize) -> Arc<Accesses> {
+        slot(&self.own, class)
+            .get_or_init(|| {
+                let mut accesses = Accesses::default();
+                let Some(methods) = self.methods.get(&class) else {
+                    return Arc::new(accesses);
+                };
+                if methods.len() > MAX_CLASS_FUNCTIONS {
+                    return Arc::new(accesses);
+                }
+                // A method of a subobject a virtual base places is left
+                // out: that offset holds only in the complete object.
+                let fixed = self.fixed_offsets(class);
+                for &(entry, offset) in methods {
+                    if !fixed.contains(&offset) {
+                        continue;
+                    }
+                    let Some(lines) = stored_lines(session, entry) else {
+                        continue;
+                    };
+                    let Some(found) = function_accesses(&lines, entry, self.register) else {
+                        continue;
+                    };
+                    if !found.is_empty() {
+                        accesses.functions.insert(entry);
+                    }
+                    accesses.set.extend(found.into_iter().map(|access| Access {
+                        offset: access.offset + offset,
+                        spelling: access.spelling,
+                    }));
+                }
+                Arc::new(accesses)
+            })
+            .clone()
+    }
+
+    /// Where the bytes `class`'s own methods (and its bases') are seen to
+    /// use end.
+    fn extent(&self, session: &Session<'_>, class: usize, depth: usize) -> i64 {
+        let mut end = self.own(session, class).end();
+        let fixed = self.fixed_offsets(class);
+        for table in &self.model.classes[class].vtables {
+            let offset = self.model.vtables[*table].offset;
+            if fixed.contains(&offset) {
+                end = end.max(offset + 8);
+            }
+        }
+        if depth < MAX_DEPTH {
+            for (base, offset) in self.bases(class).0 {
+                end = end.max(offset + self.extent(session, base, depth + 1));
+            }
+        }
+        end
+    }
+
+    /// The accesses of `class`'s methods and those of its derived
+    /// classes' methods inside the bytes `class` uses.
+    fn owned(&self, session: &Session<'_>, class: usize) -> Arc<Accesses> {
+        slot(&self.owned, class)
+            .get_or_init(|| {
+                let own = self.own(session, class);
+                let derived = self.model.descendants(class, MAX_DERIVED + 1);
+                let functions: usize = derived
+                    .iter()
+                    .map(|d| self.methods.get(d).map_or(0, Vec::len))
+                    .sum();
+                if derived.is_empty()
+                    || derived.len() > MAX_DERIVED
+                    || functions > MAX_DERIVED_FUNCTIONS
+                {
+                    return own;
+                }
+                let extent = self.extent(session, class, 0);
+                let mut accesses = Accesses::default();
+                accesses.add_shifted(&own, 0);
+                for derived in derived {
+                    let Some(&(_, offset)) = self
+                        .bases(derived)
+                        .0
+                        .iter()
+                        .find(|(base, _)| *base == class)
+                    else {
+                        continue;
+                    };
+                    let theirs = self.own(session, derived);
+                    let mut inside = Accesses::default();
+                    for access in &theirs.set {
+                        let Some(bytes) = spelling_bytes(&access.spelling) else {
+                            continue;
+                        };
+                        let at = access.offset - offset;
+                        if at >= 0 && at + bytes as i64 <= extent {
+                            inside.set.insert(Access {
+                                offset: at,
+                                spelling: access.spelling.clone(),
+                            });
+                        }
+                    }
+                    if !inside.set.is_empty() {
+                        inside.functions = theirs.functions.clone();
+                        accesses.add_shifted(&inside, 0);
+                    }
+                }
+                Arc::new(accesses)
+            })
+            .clone()
+    }
+
+    /// The structure of `class`.
+    fn layout(&self, session: &Session<'_>, class: usize) -> Option<Arc<Layout>> {
+        slot(&self.layouts, class)
+            .get_or_init(|| {
+                if self
+                    .methods
+                    .get(&class)
+                    .is_some_and(|methods| methods.len() > MAX_CLASS_FUNCTIONS)
+                {
+                    return None;
+                }
+                let model = &self.model;
+                let (bases, virtual_bases) = self.bases(class);
+                let mut accesses = Accesses::default();
+                accesses.add_shifted(&self.owned(session, class), 0);
+                for &(base, offset) in &bases {
+                    accesses.add_shifted(&self.owned(session, base), offset);
+                }
+                let fixed = self.fixed_offsets(class);
+                let vtables: BTreeSet<i64> = model.classes[class]
+                    .vtables
+                    .iter()
+                    .map(|&table| model.vtables[table].offset)
+                    .filter(|offset| fixed.contains(offset))
+                    .collect();
+                Some(Arc::new(Layout {
+                    struct_name: self.names[class].clone(),
+                    class_name: model.classes[class].name.clone(),
+                    fields: select(&accesses.set, &vtables),
+                    functions: accesses.functions.len(),
+                    bases: bases
+                        .iter()
+                        .map(|&(base, offset)| (model.classes[base].name.clone(), offset))
+                        .collect(),
+                    virtual_bases,
+                }))
+            })
+            .clone()
+    }
+}
+
+/// Decompilation and graph artifacts of each function of a sweep, by
+/// binary: what an export shows for each row.
+type Pins = HashMap<u64, (String, String)>;
+type Pinned = Mutex<Option<(String, Arc<Pins>)>>;
+
+fn pins() -> &'static Pinned {
+    static PINS: OnceLock<Pinned> = OnceLock::new();
+    PINS.get_or_init(Default::default)
+}
+
+/// The artifacts a sweep export shows for each function of `binary_id`:
+/// methods' texts are then read from them, not looked up one by one.
+pub(crate) fn use_sweep_pins(binary_id: &str, pins_of: Pins) {
+    *pins().lock().unwrap_or_else(|error| error.into_inner()) =
+        Some((binary_id.to_owned(), Arc::new(pins_of)));
+}
+
+/// Drops what [`use_sweep_pins`] registered for `binary_id`.
+pub(crate) fn forget_sweep_pins(binary_id: &str) {
+    let mut pins = pins().lock().unwrap_or_else(|error| error.into_inner());
+    if pins.as_ref().is_some_and(|(pinned, _)| pinned == binary_id) {
+        *pins = None;
+    }
+}
+
+/// The stored lines of the current decompilation of the function at
+/// `entry`, when the store has one (the sweep's, during an export).
+fn stored_lines(session: &Session<'_>, entry: u64) -> Option<Vec<SourceLine>> {
+    let registered = pins()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        .filter(|(binary_id, _)| binary_id == session.binary_id)
+        .map(|(_, pins)| pins.clone());
+    let (artifact, graph) = match registered {
+        Some(pins) => pins.get(&entry)?.clone(),
+        None => crate::lookup::stored_current(session.root, session.binary_id, entry).ok()??,
+    };
+    let (_, _, lines) = crate::decomp_store::read_pseudocode_source_lines(
+        session.root,
+        session.binary_id,
+        entry,
+        &artifact,
+        Some(&graph),
+        false,
+    )
+    .ok()?;
+    Some(lines)
+}
+
+/// The text an access is shown as, and the field it names.
+fn access_text(layout: &Layout, access: &Access, address: bool) -> (String, Option<usize>) {
+    let spelling = &access.spelling;
+    let pointer = if spelling.ends_with('*') {
+        format!("{spelling}*")
+    } else {
+        format!("{spelling} *")
+    };
+    let star = if address { "" } else { "*" };
+    let exact = layout
+        .fields
+        .iter()
+        .position(|field| field.offset == access.offset);
+    if let Some(index) = exact {
+        let field = &layout.fields[index];
+        let bytes = spelling_bytes(spelling);
+        let text = match field.members.iter().find(|member| member.ty == *spelling) {
+            Some(member) => {
+                let amp = if address { "&" } else { "" };
+                format!("{amp}this->{}", member.name)
+            }
+            None => {
+                let member = field
+                    .members
+                    .iter()
+                    .find(|member| Some(member.bytes) == bytes)
+                    .unwrap_or(&field.members[0]);
+                format!("{star}({pointer})&this->{}", member.name)
+            }
+        };
+        return (text, Some(index));
+    }
+    let inside = layout.fields.iter().position(|field| {
+        field.offset < access.offset && access.offset < field.offset + field.bytes as i64
+    });
+    if let Some(index) = inside {
+        let field = &layout.fields[index];
+        let text = format!(
+            "{star}({pointer})((uint8_t *)&this->{} + {})",
+            field.name(),
+            access.offset - field.offset
+        );
+        return (text, Some(index));
+    }
+    let offset = if access.offset < 0 {
+        format!("- {:#x}", access.offset.unsigned_abs())
+    } else {
+        format!("+ {:#x}", access.offset)
+    };
+    (format!("{star}({pointer})((uint8_t *)this {offset})"), None)
+}
+
+/// Whether text that follows an expression applies a postfix operator to
+/// it.
+fn postfix_follows(after: &str) -> bool {
+    after.starts_with(['[', '(', '.'])
+        || after.starts_with("->")
+        || after.starts_with("++")
+        || after.starts_with("--")
+}
+
+/// The definition lines of `layout` showing the fields at `used`.
+fn definition(layout: &Layout, used: &BTreeSet<usize>) -> Vec<String> {
+    let mut about = format!(
+        "// {}: {} (inferred from the accesses through `this` of {} function{}; fields this \
+         function uses, {} known",
+        layout.struct_name,
+        layout.class_name,
+        layout.functions,
+        if layout.functions == 1 { "" } else { "s" },
+        layout.fields.len()
+    );
+    if !layout.bases.is_empty() {
+        let bases: Vec<String> = layout
+            .bases
+            .iter()
+            .map(|(name, offset)| format!("{name} at {offset:#x}"))
+            .collect();
+        about.push_str(&format!("; bases: {}", bases.join(", ")));
+    }
+    if !layout.virtual_bases.is_empty() {
+        about.push_str(&format!(
+            "; virtual bases not laid out: {}",
+            layout.virtual_bases.join(", ")
+        ));
+    }
+    about.push(')');
+    // No field of it used here: declared, not defined.
+    if used.is_empty() {
+        return vec![about, format!("struct {};", layout.struct_name)];
+    }
+    let mut lines = vec![about, format!("struct {} {{", layout.struct_name)];
+    let mut at = 0i64;
+    for &index in used {
+        let field = &layout.fields[index];
+        if field.offset > at {
+            let gap = (field.offset - at) as u64;
+            let size = if gap < 10 {
+                gap.to_string()
+            } else {
+                format!("{gap:#x}")
+            };
+            lines.push(format!("    uint8_t pad_{at:x}[{size}];"));
+        }
+        let declare = |member: &Member| {
+            let space = if member.ty.ends_with('*') { "" } else { " " };
+            format!("{}{space}{};", member.ty, member.name)
+        };
+        let note = field
+            .note
+            .as_ref()
+            .map(|note| format!("  // {note}"))
+            .unwrap_or_default();
+        if let [member] = field.members.as_slice() {
+            lines.push(format!("    {}{note}", declare(member)));
+        } else {
+            lines.push(format!("    union {{{note}"));
+            for member in &field.members {
+                lines.push(format!("        {}", declare(member)));
+            }
+            lines.push("    };".to_owned());
+        }
+        at = field.offset + field.bytes as i64;
+    }
+    lines.push("};".to_owned());
+    lines
+}
+
+/// The structure names the definitions of `texts[..end]` declare, and the
+/// lines of each definition.
+fn local_definitions(texts: &[String], end: usize) -> Vec<(String, std::ops::Range<usize>)> {
+    let mut out = Vec::new();
+    let mut position = 0;
+    while position < end {
+        if let Some(name) = texts[position]
+            .strip_prefix("struct ")
+            .and_then(|rest| rest.strip_suffix(" {"))
+            .filter(|name| name.starts_with("s_"))
+            && let Some(length) = texts[position..end].iter().position(|text| text == "};")
+        {
+            out.push((name.to_owned(), position..position + length + 1));
+            position += length + 1;
+            continue;
+        }
+        position += 1;
+    }
+    out
+}
+
+/// Whether `text` names the identifier `name`.
+fn names(text: &str, name: &str) -> bool {
+    text.match_indices(name).any(|(at, _)| {
+        !text[..at].bytes().next_back().is_some_and(ident_byte)
+            && !text[at + name.len()..]
+                .bytes()
+                .next()
+                .is_some_and(ident_byte)
+    })
+}
+
+/// Show the fields the function at `entry` uses through `this` as members
+/// of its class's structure, in `texts` (the shown text of the stored
+/// `lines`, the whole function). The rows of `classes.fields`, with the
+/// definition lines the text prints before the function.
+pub(super) fn apply(
+    session: &Session<'_>,
+    entry: u64,
+    lines: &[SourceLine],
+    texts: &mut [String],
+    changed: &mut BTreeSet<usize>,
+    hide_unused: bool,
+) -> Option<Value> {
+    if texts.len() != lines.len() {
+        return None;
+    }
+    // Only a function whose first parameter is the register of `this`
+    // needs the class model.
+    if ["rcx", "rdi"]
+        .iter()
+        .all(|register| header(lines, entry, register).is_none())
+    {
+        return None;
+    }
+    let (index, model) = super::tools::prepared(session, false).ok()?.ok()?;
+    if model.is_empty() {
+        return None;
+    }
+    let (index, model) = (index.as_ref(), &model);
+    let (class, offset) = virtual_calls::method_class(model, index, entry)?;
+    if offset != 0 {
+        return None;
+    }
+    let family = family(session, index, model)?;
+    let register = family.register;
+    let header = header(lines, entry, register)?;
+    let shown: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let found = body_occurrences(lines, &shown, &header, register)?;
+    let layout = family.layout(session, class)?;
+    // The declaration: `T p` becomes `struct Class_X *this`.
+    let declaration = &texts[header.line];
+    let place = *identifier_places(declaration, register).first()?;
+    let open = declaration[..place].rfind(['(', ',']).map(|at| at + 1)?;
+    if Declared::parse(&declaration[open..place]).as_ref() != Some(&header.declared) {
+        return None;
+    }
+    let lead = if declaration[open..].starts_with(' ') {
+        " "
+    } else {
+        ""
+    };
+    let mut new_declaration = declaration.clone();
+    new_declaration.replace_range(
+        open..place + register.len(),
+        &format!("{lead}struct {} *this", layout.struct_name),
+    );
+    let spelled = header.declared.spelled();
+    let mut used = BTreeSet::new();
+    let mut accesses = 0usize;
+    let mut rewritten = Vec::new();
+    for (position, occurrences) in (header.line + 1..header.end).zip(&found) {
+        if occurrences.is_empty() {
+            continue;
+        }
+        let mut text = texts[position].clone();
+        for occurrence in occurrences.iter().rev() {
+            let replacement = match &occurrence.shown {
+                Use::Access { access, address } => {
+                    let (shown, field) = access_text(&layout, access, *address);
+                    used.extend(field);
+                    accesses += 1;
+                    if shown.starts_with(['*', '(']) && postfix_follows(&text[occurrence.end..]) {
+                        format!("({shown})")
+                    } else {
+                        shown
+                    }
+                }
+                Use::Address(access) => {
+                    let exact = layout.fields.iter().position(|field| {
+                        field.offset == access.offset
+                            && field
+                                .members
+                                .iter()
+                                .any(|member| member.ty == access.spelling)
+                    });
+                    match exact {
+                        Some(index) => {
+                            used.insert(index);
+                            access_text(&layout, access, true).0
+                        }
+                        None => format!(
+                            "({spelled})this{}",
+                            &text[occurrence.start + register.len()..occurrence.end]
+                        ),
+                    }
+                }
+                Use::Plain => "this".to_owned(),
+                Use::Typed => format!("({spelled})this"),
+                Use::Postfix => format!("(({spelled})this)"),
+            };
+            text.replace_range(occurrence.start..occurrence.end, &replacement);
+        }
+        rewritten.push((position, text));
+    }
+    texts[header.line] = new_declaration;
+    changed.insert(header.line);
+    for (position, text) in rewritten {
+        texts[position] = text;
+        changed.insert(position);
+    }
+    // Structures of the function no expression names any more.
+    let mut hidden = 0usize;
+    if hide_unused {
+        let definitions = local_definitions(texts, header.line);
+        let mut unused: Vec<bool> = vec![true; definitions.len()];
+        // A structure is used by the text outside the definitions or by
+        // the definition of a used one.
+        let outside = |position: usize| {
+            !definitions
+                .iter()
+                .any(|(_, range)| range.contains(&position))
+        };
+        for (number, (name, _)) in definitions.iter().enumerate() {
+            if texts
+                .iter()
+                .enumerate()
+                .any(|(position, text)| outside(position) && names(text, name))
+            {
+                unused[number] = false;
+            }
+        }
+        loop {
+            let mut more = false;
+            for (number, (name, _)) in definitions.iter().enumerate() {
+                if !unused[number] {
+                    continue;
+                }
+                let needed = definitions.iter().enumerate().any(|(other, (_, range))| {
+                    !unused[other] && texts[range.clone()].iter().any(|text| names(text, name))
+                });
+                if needed {
+                    unused[number] = false;
+                    more = true;
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        for (number, (_, range)) in definitions.iter().enumerate() {
+            if unused[number] {
+                for position in range.clone() {
+                    texts[position] = HIDDEN_LINE.to_owned();
+                    changed.insert(position);
+                    hidden += 1;
+                }
+            }
+        }
+    }
+    let definition = definition(&layout, &used);
+    Some(json!({
+        "struct": layout.struct_name,
+        "class": layout.class_name,
+        "fields_known": layout.fields.len(),
+        "fields_used": used.len(),
+        "accesses": accesses,
+        "functions": layout.functions,
+        "hidden_lines": hidden,
+        "definition": definition,
+        "inferred": true,
+        "note": NOTE,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn declared(text: &str) -> Declared {
+        Declared::parse(text).expect("declared type")
+    }
+
+    fn shown(text: &str, declared: &Declared) -> Vec<(String, Use)> {
+        let structs = local_structs(
+            [
+                "struct s_1_1 {",
+                "    struct s_1_1 *field_0;",
+                "    uint8_t pad_8[8];",
+                "    uint32_t field_10;",
+                "};",
+            ]
+            .into_iter(),
+        );
+        occurrences(text, "rcx", declared, &structs)
+            .expect("no overlap")
+            .into_iter()
+            .map(|occurrence| {
+                (
+                    text[occurrence.start..occurrence.end].to_owned(),
+                    occurrence.shown,
+                )
+            })
+            .collect()
+    }
+
+    fn access(offset: i64, spelling: &str) -> Use {
+        Use::Access {
+            access: Access {
+                offset,
+                spelling: spelling.to_owned(),
+            },
+            address: false,
+        }
+    }
+
+    #[test]
+    fn the_printed_access_forms_are_read() {
+        let words = declared("uint32_t *");
+        assert_eq!(
+            shown(
+                "    v = rcx[4] + *(uint64_t*)(rcx + 6 /* 0x18 bytes */);",
+                &words
+            ),
+            vec![
+                ("rcx[4]".to_owned(), access(0x10, "uint32_t")),
+                (
+                    "*(uint64_t*)(rcx + 6 /* 0x18 bytes */)".to_owned(),
+                    access(0x18, "uint64_t")
+                ),
+            ]
+        );
+        assert_eq!(
+            shown(
+                "    x = *(float*)((uint64_t)rcx + 0x14) + *(float*)&rcx[2];",
+                &words
+            ),
+            vec![
+                (
+                    "*(float*)((uint64_t)rcx + 0x14)".to_owned(),
+                    access(0x14, "float")
+                ),
+                ("*(float*)&rcx[2]".to_owned(), access(8, "float")),
+            ]
+        );
+        assert_eq!(
+            shown("    p = *(uint64_t **)rcx; *rcx = 1;", &words),
+            vec![
+                ("*(uint64_t **)rcx".to_owned(), access(0, "uint64_t *")),
+                ("*rcx".to_owned(), access(0, "uint32_t")),
+            ]
+        );
+        let integer = declared("uint64_t");
+        assert_eq!(
+            shown("    *(uint8_t*)(rcx + 0x2c) = 0;", &integer),
+            vec![(
+                "*(uint8_t*)(rcx + 0x2c)".to_owned(),
+                access(0x2c, "uint8_t")
+            )]
+        );
+        let local = declared("struct s_1_1 *");
+        assert_eq!(
+            shown("    v = rcx->field_10 + rcx->field_0->field_10;", &local),
+            vec![
+                ("rcx->field_10".to_owned(), access(0x10, "uint32_t")),
+                ("rcx->field_0".to_owned(), access(0, "struct s_1_1 *")),
+            ]
+        );
+    }
+
+    #[test]
+    fn other_uses_keep_their_type() {
+        let words = declared("uint32_t *");
+        assert_eq!(
+            shown(
+                "    f(rcx, rdx); if (rcx == 0) return; g((uint64_t)rcx);",
+                &words
+            ),
+            vec![
+                ("rcx".to_owned(), Use::Plain),
+                ("rcx".to_owned(), Use::Plain),
+                ("rcx".to_owned(), Use::Plain),
+            ]
+        );
+        assert_eq!(
+            shown(
+                "    v = rcx + 2 /* 8 bytes */; w = rcx[v]; return rcx; x = rcx + 2 /* 8 bytes */ + v;",
+                &words
+            ),
+            vec![
+                (
+                    "rcx + 2 /* 8 bytes */".to_owned(),
+                    Use::Address(Access {
+                        offset: 8,
+                        spelling: "uint32_t".to_owned()
+                    })
+                ),
+                ("rcx".to_owned(), Use::Postfix),
+                ("rcx".to_owned(), Use::Typed),
+                ("rcx".to_owned(), Use::Typed),
+            ]
+        );
+        // A variable index, a negative step and a named argument.
+        assert_eq!(
+            shown("    *(uint32_t*)(rcx + v); __rep_movs(rcx=v);", &words),
+            vec![("rcx".to_owned(), Use::Typed)]
+        );
+        // A comment that disagrees with the step is not an access.
+        assert_eq!(
+            shown("    *(uint64_t*)(rcx + 6 /* 0x10 bytes */);", &words),
+            vec![("rcx".to_owned(), Use::Typed)]
+        );
+    }
+
+    fn set(accesses: &[(i64, &str)]) -> BTreeSet<Access> {
+        accesses
+            .iter()
+            .map(|&(offset, spelling)| Access {
+                offset,
+                spelling: spelling.to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn layouts_keep_the_narrowest_aligned_field() {
+        let fields = select(
+            &set(&[
+                (0, "uint64_t"),
+                (8, "uint32_t"),
+                (8, "uint64_t"),
+                (0xc, "uint32_t"),
+                (0x10, "float"),
+                (0x10, "uint32_t"),
+                (0x14, "float"),
+                (0x18, "uint32_t *"),
+                (0x20, "uint64_t *"),
+                (0x20, "struct s_1_1 *"),
+                (0x1a, "uint16_t"),
+                (0x28, "uint8_t"),
+                (0x28, "uint32_t"),
+                (0x35, "uint32_t"),
+            ]),
+            &BTreeSet::from([0]),
+        );
+        type Shown<'a> = (i64, Vec<(&'a str, &'a str)>, Option<&'a str>);
+        let shown: Vec<Shown<'_>> = fields
+            .iter()
+            .map(|field| {
+                (
+                    field.offset,
+                    field
+                        .members
+                        .iter()
+                        .map(|member| (member.ty.as_str(), member.name.as_str()))
+                        .collect(),
+                    field.note.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                (0, vec![("uint64_t", "vftable")], None),
+                (
+                    8,
+                    vec![("uint32_t", "field_8")],
+                    Some("also accessed as uint64_t")
+                ),
+                (0xc, vec![("uint32_t", "field_c")], None),
+                (
+                    0x10,
+                    vec![("uint32_t", "field_10"), ("float", "field_10_f")],
+                    None
+                ),
+                (0x14, vec![("float", "field_14")], None),
+                (0x18, vec![("uint32_t *", "field_18")], None),
+                (
+                    0x20,
+                    vec![("void *", "field_20")],
+                    Some("also accessed as a pointer, uint64_t *")
+                ),
+                (
+                    0x28,
+                    vec![("uint32_t", "field_28"), ("uint8_t", "field_28_8")],
+                    None
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn accesses_name_fields_with_their_own_type() {
+        let layout = Layout {
+            struct_name: "Class_Dog".to_owned(),
+            class_name: "Dog".to_owned(),
+            fields: select(
+                &set(&[(8, "uint32_t"), (8, "float"), (0x10, "uint64_t")]),
+                &BTreeSet::from([0]),
+            ),
+            functions: 2,
+            bases: vec![("Animal".to_owned(), 0)],
+            virtual_bases: Vec::new(),
+        };
+        let text = |offset: i64, spelling: &str, address: bool| {
+            access_text(
+                &layout,
+                &Access {
+                    offset,
+                    spelling: spelling.to_owned(),
+                },
+                address,
+            )
+            .0
+        };
+        assert_eq!(text(8, "uint32_t", false), "this->field_8");
+        assert_eq!(text(8, "float", false), "this->field_8_f");
+        assert_eq!(text(8, "int32_t", false), "*(int32_t *)&this->field_8");
+        assert_eq!(text(8, "uint32_t", true), "&this->field_8");
+        assert_eq!(
+            text(0x14, "uint32_t", false),
+            "*(uint32_t *)((uint8_t *)&this->field_10 + 4)"
+        );
+        assert_eq!(
+            text(0x20, "uint64_t *", false),
+            "*(uint64_t **)((uint8_t *)this + 0x20)"
+        );
+        assert_eq!(
+            text(-8, "uint64_t", false),
+            "*(uint64_t *)((uint8_t *)this - 0x8)"
+        );
+        let used = BTreeSet::from([0, 2]);
+        assert_eq!(
+            definition(&layout, &used),
+            vec![
+                "// Class_Dog: Dog (inferred from the accesses through `this` of 2 functions; \
+                 fields this function uses, 3 known; bases: Animal at 0x0)",
+                "struct Class_Dog {",
+                "    void *vftable;",
+                "    uint8_t pad_8[8];",
+                "    uint64_t field_10;",
+                "};",
+            ]
+        );
+        assert_eq!(
+            definition(&layout, &BTreeSet::new())[1..],
+            ["struct Class_Dog;"]
+        );
+    }
+}

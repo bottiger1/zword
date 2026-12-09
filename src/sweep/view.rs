@@ -88,12 +88,25 @@ impl<'a> Presenter<'a> {
     }
 
     /// The text of each stored line of a whole decompilation as `zword
-    /// decompile` shows it, one per line. `None` when no layer changed a
-    /// line or the layers' text does not line up with the stored lines.
+    /// decompile` shows it, one per line, and the lines the class layer
+    /// prints before the function (the definition of the structure of the
+    /// class of `this`). `None` when no layer changed a line or the
+    /// layers' text does not line up with the stored lines.
     pub(super) fn shown(
         &self,
         saved: &SavedDecompilation,
         lines: Arc<ReturnedLines>,
+    ) -> (Option<Vec<String>>, Vec<String>) {
+        let mut definition = Vec::new();
+        let texts = self.shown_lines(saved, lines, &mut definition);
+        (texts, definition)
+    }
+
+    fn shown_lines(
+        &self,
+        saved: &SavedDecompilation,
+        lines: Arc<ReturnedLines>,
+        definition: &mut Vec<String>,
     ) -> Option<Vec<String>> {
         if lines.lines.is_empty() {
             return None;
@@ -151,6 +164,9 @@ impl<'a> Presenter<'a> {
                 )
             });
         let text = shown["pseudocode"].as_str()?;
+        if let Some(lines) = shown["classes"]["fields"]["definition"].as_array() {
+            definition.extend(lines.iter().filter_map(Value::as_str).map(str::to_owned));
+        }
         if text == pseudocode {
             return None;
         }
@@ -160,23 +176,30 @@ impl<'a> Presenter<'a> {
 }
 
 /// The lines of a row: each stored line through the layers' text `shown`,
-/// then the quiet view when `quiet`, after the `// partial:` line.
+/// then the quiet view when `quiet`, after the `// partial:` line and the
+/// class layer's `definition` lines. Lines the class layer left out are
+/// dropped.
 pub(super) fn row_lines<'l>(
     lines: &'l [SourceLine],
     shown: Option<&'l [String]>,
     partial: Option<&'l str>,
+    definition: &'l [String],
     quiet: bool,
 ) -> impl Iterator<Item = std::borrow::Cow<'l, str>> + 'l {
     use std::borrow::Cow;
     partial
         .map(Cow::Borrowed)
         .into_iter()
+        .chain(definition.iter().map(|line| Cow::Borrowed(line.as_str())))
         .chain(
             lines
                 .iter()
                 .enumerate()
                 .filter_map(move |(position, line)| {
                     let text = shown.map_or(line.text.as_str(), |shown| shown[position].as_str());
+                    if text == crate::classes::fields::HIDDEN_LINE {
+                        return None;
+                    }
                     if !quiet {
                         Some(Cow::Borrowed(text))
                     } else if shown.is_none() {

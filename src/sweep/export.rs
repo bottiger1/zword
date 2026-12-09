@@ -1175,56 +1175,83 @@ fn write_sweep(
         .then(|| sweep_results::scan_for_store(root, &results, count))
         .transpose()?;
     let cache = crate::onecall::IndexCache::default();
-    std::thread::scope(|scope| {
-        let pool = match text {
-            ExportText::Read { quiet, layers } if layers.any() => Some(ReadPool::start(
-                scope, root, binary_id, &cache, layers, quiet,
-            )),
-            _ => None,
-        };
-        let mut previous = None;
+    // The class layer reads the methods of each class from the sweep's
+    // artifacts.
+    if let ExportText::Read { layers, .. } = text
+        && layers.classes
+    {
+        let mut pins = std::collections::HashMap::with_capacity(count);
         for offset in (0..count).step_by(MAX_SWEEP_PAGE_ENTRIES) {
             let end = (offset + MAX_SWEEP_PAGE_ENTRIES).min(count);
-            let entries = read_sweep_entries(
+            for entry in read_sweep_entries(
                 root,
                 &directory,
                 &manifest,
                 &results,
                 offset..end,
                 index.as_ref(),
-            )?;
-            let mut page = Vec::with_capacity(entries.len());
-            for entry in entries {
-                let address = entry.candidate.address;
-                ensure!(
-                    previous.is_none_or(|prior| prior < address),
-                    "sweep addresses are not unique and ordered at {address:#x}"
-                );
-                previous = Some(address);
-                page.push(
-                    entry.result.with_context(|| {
-                        format!("sweep result at {address:#x} is still pending")
-                    })?,
-                );
-            }
-            match &pool {
-                Some(pool) => {
-                    for row in pool.render(page)? {
-                        writer.write_all(&row)?;
-                    }
-                }
-                None => {
-                    for result in &page {
-                        write_row(writer, root, binary_id, result, text.without_layers())
-                            .with_context(|| {
-                                format!("exporting candidate {:#x}", result.address)
-                            })?;
-                    }
+            )? {
+                if let Some(result) = entry.result
+                    && let (Some(decompilation), Some(graph)) =
+                        (result.decompilation_artifact_id, result.graph_artifact_id)
+                {
+                    pins.insert(result.address, (decompilation, graph));
                 }
             }
         }
-        Ok(count)
-    })
+        crate::classes::fields::use_sweep_pins(binary_id, pins);
+    }
+    let written =
+        std::thread::scope(|scope| {
+            let pool = match text {
+                ExportText::Read { quiet, layers } if layers.any() => Some(ReadPool::start(
+                    scope, root, binary_id, &cache, layers, quiet,
+                )),
+                _ => None,
+            };
+            let mut previous = None;
+            for offset in (0..count).step_by(MAX_SWEEP_PAGE_ENTRIES) {
+                let end = (offset + MAX_SWEEP_PAGE_ENTRIES).min(count);
+                let entries = read_sweep_entries(
+                    root,
+                    &directory,
+                    &manifest,
+                    &results,
+                    offset..end,
+                    index.as_ref(),
+                )?;
+                let mut page = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let address = entry.candidate.address;
+                    ensure!(
+                        previous.is_none_or(|prior| prior < address),
+                        "sweep addresses are not unique and ordered at {address:#x}"
+                    );
+                    previous = Some(address);
+                    page.push(entry.result.with_context(|| {
+                        format!("sweep result at {address:#x} is still pending")
+                    })?);
+                }
+                match &pool {
+                    Some(pool) => {
+                        for row in pool.render(page)? {
+                            writer.write_all(&row)?;
+                        }
+                    }
+                    None => {
+                        for result in &page {
+                            write_row(writer, root, binary_id, result, text.without_layers())
+                                .with_context(|| {
+                                    format!("exporting candidate {:#x}", result.address)
+                                })?;
+                        }
+                    }
+                }
+            }
+            Ok(count)
+        });
+    crate::classes::fields::forget_sweep_pins(binary_id);
+    written
 }
 
 /// Threads that write rows through the read-time layers
@@ -1338,10 +1365,15 @@ fn write_read_row(
             offset: 0,
             lines,
         });
-        let shown = presenter.shown(&artifact, lines.clone());
+        let (shown, definition) = presenter.shown(&artifact, lines.clone());
         let mut encoded = EncoderWriter::new(writer, &STANDARD);
-        let rows =
-            super::view::row_lines(&lines.lines, shown.as_deref(), partial.as_deref(), quiet);
+        let rows = super::view::row_lines(
+            &lines.lines,
+            shown.as_deref(),
+            partial.as_deref(),
+            &definition,
+            quiet,
+        );
         for (position, line) in rows.enumerate() {
             if position != 0 {
                 encoded.write_all(b"\n")?;

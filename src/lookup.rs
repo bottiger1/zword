@@ -734,6 +734,23 @@ fn reusable_graph(
     }
 }
 
+/// The current stored decompilation of the function at `entry` and its
+/// graph, as `decompile_at` would reuse them, without decompiling anything:
+/// `(decompilation artifact, graph artifact)`, or `None` when either is
+/// not in the store.
+pub(crate) fn stored_current(
+    root: &Path,
+    binary_id: &str,
+    entry: u64,
+) -> Result<Option<(String, String)>> {
+    let Some(saved) = reusable_graph(root, binary_id, entry)? else {
+        return Ok(None);
+    };
+    let decompiled =
+        decompile::pipeline::cached_current_for_pin(root, binary_id, entry, &saved.artifact_id)?;
+    Ok(decompiled.map(|decompiled| (decompiled.artifact_id, saved.artifact_id)))
+}
+
 /// Check a single proposed owner without publishing graph or pseudocode.
 pub(crate) fn probe_function_body<'a>(
     root: &Path,

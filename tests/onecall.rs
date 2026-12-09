@@ -3352,6 +3352,189 @@ fn find_function_marks_a_data_symbol_as_not_code() {
     assert_eq!(inside["data_symbol"]["kind"], "data");
 }
 
+/// `tests/fixtures/class_fields` (see its README): one structure per
+/// class, from the fields all of its methods (and its bases' and derived
+/// classes') use through `this`, on ELF and on PE.
+#[test]
+fn fields_through_this_share_one_structure_per_class() {
+    for (
+        file,
+        [
+            area,
+            grow,
+            count,
+            box_count,
+            label,
+            sum,
+            second,
+            crate_area,
+            weigh,
+        ],
+    ) in [
+        (
+            "fields.so",
+            [
+                "0x2040", "0x2060", "0x2080", "0x20c0", "0x20d0", "0x20e0", "0x2100", "0x2140",
+                "0x2170",
+            ],
+        ),
+        (
+            "fields.dll",
+            [
+                "0x180001330",
+                "0x180001350",
+                "0x180001370",
+                "0x1800013b0",
+                "0x1800013c0",
+                "0x1800013d0",
+                "0x1800013f0",
+                "0x180001430",
+                "0x180001460",
+            ],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/class_fields")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-fields-{file}"), &bytes);
+        let rows = sweep_export_with(&cold, "store", "rows.tsv", &[]);
+        let text = |address: &str| {
+            let (_, status, text, _) = rows
+                .iter()
+                .find(|row| row.0 == address)
+                .unwrap_or_else(|| panic!("{file}: no row {address}"));
+            assert_eq!(status, "complete", "{file} {address}: {text}");
+            text.clone()
+        };
+        // Circle: radius is a float in one method's text and in another's.
+        let shown = text(area);
+        assert!(
+            shown.starts_with(
+                "// Class_Circle: Circle (inferred from the accesses through `this` of 3 functions"
+            ),
+            "{file}: {shown}"
+        );
+        assert!(shown.contains("struct Class_Circle {\n    uint8_t pad_0[8];\n    uint32_t field_8;\n    uint8_t pad_c[4];\n    float field_10;\n};"), "{file}: {shown}");
+        assert!(shown.contains("(struct Class_Circle *this /* this: Circle (inferred: Circle's vtable holds the function) */)"), "{file}: {shown}");
+        assert!(
+            shown.contains("this->field_10 * this->field_10"),
+            "{file}: {shown}"
+        );
+        assert!(shown.contains("+ this->field_8;"), "{file}: {shown}");
+        // Its per-function structure is no longer used, so not shown.
+        assert!(!shown.contains("struct s_"), "{file}: {shown}");
+        let shown = text(grow);
+        assert!(
+            shown.contains("(struct Class_Circle *this /* this: Circle"),
+            "{file}: {shown}"
+        );
+        assert!(
+            shown.contains("this->field_8 = this->field_8 + 1;"),
+            "{file}: {shown}"
+        );
+        assert!(shown.contains(" + this->field_10"), "{file}: {shown}");
+        let shown = text(count);
+        assert!(
+            shown.contains("    uint8_t field_c;\n};"),
+            "{file}: {shown}"
+        );
+        assert!(
+            shown.contains("this->field_c + this->field_8"),
+            "{file}: {shown}"
+        );
+        // Box: two bases; fields from all its methods, the second base's
+        // included (at its offset).
+        let shown = text(box_count);
+        assert!(
+            shown.contains("; bases: Shape at 0x0, Labelled at 0x10)"),
+            "{file}: {shown}"
+        );
+        assert!(
+            shown.contains("this->field_8 + this->field_30"),
+            "{file}: {shown}"
+        );
+        assert!(
+            text(label).contains("this->field_28 + this->field_18"),
+            "{file}"
+        );
+        let shown = text(sum);
+        assert!(
+            shown.contains("    uint64_t field_38;\n};"),
+            "{file}: {shown}"
+        );
+        assert!(shown.contains(" *)this->field_38;"), "{file}: {shown}");
+        // A method of the second base's table: `this` is not the Box.
+        let shown = text(second);
+        assert!(shown.contains("/* this: Box + 0x10 "), "{file}: {shown}");
+        assert!(!shown.contains("Class_"), "{file}: {shown}");
+        // Crate embeds Box.
+        let shown = text(crate_area);
+        assert!(
+            shown.contains("; bases: Shape at 0x0, Box at 0x0, Labelled at 0x10)"),
+            "{file}: {shown}"
+        );
+        assert!(
+            shown.contains("this->field_2c * this->field_28 * this->field_40"),
+            "{file}: {shown}"
+        );
+        // A virtual base's place is not fixed: not laid out.
+        let shown = text(weigh);
+        assert!(
+            shown.contains("; virtual bases not laid out: Tagged)"),
+            "{file}: {shown}"
+        );
+        assert!(shown.contains("this->field_8 + 1"), "{file}: {shown}");
+        // Every row declares the fields of a class the same way.
+        let mut declared: std::collections::BTreeMap<(String, String), String> = Default::default();
+        for (address, _, text, _) in &rows {
+            let mut class = None;
+            for line in text.lines() {
+                if let Some(name) = line
+                    .strip_prefix("struct Class_")
+                    .and_then(|rest| rest.strip_suffix(" {"))
+                {
+                    class = Some(name.to_owned());
+                } else if line == "};" {
+                    class = None;
+                } else if let Some(class) = &class
+                    && let Some(field) = line
+                        .trim()
+                        .strip_suffix(';')
+                        .and_then(|line| line.rsplit(' ').next())
+                    && !field.starts_with("pad_")
+                {
+                    let known = declared
+                        .entry((class.clone(), field.to_owned()))
+                        .or_insert_with(|| line.to_owned());
+                    assert_eq!(known, line, "{file} {address}");
+                }
+            }
+        }
+        assert!(declared.len() >= 10, "{file}: {declared:?}");
+        // decompile shows the same, the definition first.
+        let (_, answer) = zword_as(&cold.store("store"), &["decompile", &cold.path, area], true);
+        let pseudocode = answer["pseudocode"].as_str().unwrap_or_default();
+        assert!(
+            pseudocode.starts_with("// Class_Circle: Circle"),
+            "{file}: {answer}"
+        );
+        assert!(
+            !pseudocode.contains("struct s_") && !pseudocode.contains('\u{0}'),
+            "{file}: {pseudocode}"
+        );
+        assert_eq!(
+            answer["classes"]["fields"]["struct"], "Class_Circle",
+            "{file}: {answer}"
+        );
+        // Without the class layer, none of it.
+        let bare = sweep_export(&cold, "store", "bare.tsv", false);
+        assert!(bare.iter().all(|row| !row.2.contains("Class_")), "{file}");
+    }
+}
+
 /// `tests/fixtures/this_classes` (see its README): the class of `this` of
 /// the functions a vtable holds, and of the parameters of functions no
 /// vtable holds, from what every caller passes in them, on ELF and on PE.

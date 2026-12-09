@@ -5200,6 +5200,7 @@ impl Zword {
                     view,
                     shape_answer,
                 );
+                zword::classes::present::show_definitions(&mut value);
                 if verbose {
                     zword::annotations::present::continue_verbose(&mut value);
                 }
