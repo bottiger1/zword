@@ -2116,6 +2116,75 @@ fn sse_vectors_print_with_their_vector_types() {
     }
 }
 
+/// `tests/fixtures/simd_scalar` (see its README): an integer read from a
+/// vector prints through `_mm_cvtsi128_si32`/`_si64`, a byte mask through
+/// `_mm_movemask_epi8`, a Microsoft x64 XMM parameter is declared, a
+/// shuffle returned in XMM0 is the vector only where a caller reads more
+/// than its low lane, ST0 a call left is no x87 return, and a status word
+/// compare returned in AL is a `uint8_t`.
+#[test]
+fn simd_scalars_print_as_the_c_they_compile_from() {
+    for (file, expected) in [
+        (
+            "simd.so",
+            vec![
+                (
+                    "0x18a0",
+                    "return (uint32_t)_mm_cvtsi128_si32(_mm_add_epi32(xmm0, xmm1)) & 3;",
+                ),
+                ("0x18c0", "return (uint64_t)_mm_cvtsi128_si64(v1) & 3;"),
+                (
+                    "0x1950",
+                    "return (uint64_t)(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(xmm0, xmm1));",
+                ),
+                ("0x1990", "/*xmm0*/ __m128 sub_1990(__m128 xmm0) {"),
+                ("0x19a0", "/*?*/ /*float*/ uint32_t sub_19a0("),
+                ("0x19f0", "return 0;"),
+                ("0x1a20", "return 0;"),
+                ("0x1a50", "uint8_t rem_above("),
+                (
+                    "0x1a50",
+                    "return (uint8_t)(*(float*)rdi > _mm_cvtss_f32(xmm2));",
+                ),
+            ],
+        ),
+        (
+            "simd.dll",
+            vec![
+                ("0x180001020", "return (uint64_t)_mm_cvtsi128_si64(v1) & 3;"),
+                ("0x180001060", "uint64_t truncate_sse(uint128_t xmm0) {"),
+                ("0x180001070", "uint64_t truncate_vex(uint128_t xmm0) {"),
+                ("0x180001090", "uint64_t widen_vex(__m128 xmm0) {"),
+                (
+                    "0x1800010b0",
+                    "_mm_movemask_epi8(_mm_cmpeq_epi8(*(__m128i*)rcx, *(__m128i*)rdx))",
+                ),
+                (
+                    "0x180001130",
+                    "/*xmm0*/ __m128 sub_180001130(uint64_t rcx) {",
+                ),
+                ("0x180001140", "/*?*/ /*float*/ uint32_t sub_180001140("),
+                ("0x180001210", "uint8_t rem_above("),
+            ],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/simd_scalar")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-simd-scalar-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for (address, line) in expected {
+            let text = complete_row(&rows, file, address);
+            assert!(text.contains(line), "{file} {address}: {line}\n{text}");
+            assert!(!text.contains("x87 return"), "{file} {address}\n{text}");
+            assert!(!text.contains("unknown_"), "{file} {address}\n{text}");
+        }
+    }
+}
+
 /// `tests/fixtures/sse_vectors`: a Microsoft x64 function returning a packed
 /// conversion in XMM0 returns the low lane, marked as uncertain, unless a
 /// caller reads more of the register, and then the whole vector.
@@ -2169,28 +2238,31 @@ fn sse_shuffles_print_as_their_intrinsics() {
         (
             "vectors.so",
             vec![
-                // A System V return keeps the low lane: the register may hold a
-                // float result.
+                // A shuffle no caller reads beyond the low lane returns
+                // that lane, uncertain: the register may hold a float.
                 (
                     "0x27b0",
-                    "return /*float*/ __float_bits(_mm_cvtss_f32(_mm_shuffle_ps(xmm0, xmm1, _MM_SHUFFLE(1, 0, 3, 2))));",
+                    "return /*?*/ /*float*/ __float_bits(_mm_cvtss_f32(_mm_shuffle_ps(xmm0, xmm1, _MM_SHUFFLE(1, 0, 3, 2))));",
                 ),
                 (
                     "0x27c0",
-                    "return /*float*/ __float_bits(_mm_cvtss_f32(xmm0));",
+                    "return /*?*/ /*float*/ __float_bits(_mm_cvtss_f32(xmm0));",
                 ),
                 (
                     "0x27d0",
-                    "return /*float*/ __float_bits(_mm_cvtss_f32(_mm_unpackhi_ps(xmm0, xmm1)));",
+                    "return /*?*/ /*float*/ __float_bits(_mm_cvtss_f32(_mm_unpackhi_ps(xmm0, xmm1)));",
                 ),
-                ("0x27f0", "return /*xmm0*/ _mm_movelh_ps(xmm0, xmm1);"),
+                (
+                    "0x27f0",
+                    "/*?*/ /*float*/ uint32_t low_to_high(__m128 xmm0, __m128 xmm1) {",
+                ),
                 (
                     "0x2800",
-                    "return /*float*/ __float_bits(_mm_cvtss_f32(v1));",
+                    "return /*?*/ /*float*/ __float_bits(_mm_cvtss_f32(v1));",
                 ),
                 (
                     "0x2810",
-                    "return /*float*/ __float_bits(_mm_cvtss_f32(_mm_shuffle_ps(xmm0, xmm0, _MM_SHUFFLE(0, 3, 2, 1))));",
+                    "return /*?*/ /*float*/ __float_bits(_mm_cvtss_f32(_mm_shuffle_ps(xmm0, xmm0, _MM_SHUFFLE(0, 3, 2, 1))));",
                 ),
                 (
                     "0x2820",
@@ -2263,7 +2335,10 @@ fn sse2_integer_operations_print_as_their_intrinsics() {
                 ("0x29d0", "return /*xmm0*/ _mm_sad_epu8(xmm0, xmm1);"),
                 ("0x29e0", "return /*xmm0*/ _mm_add_epi8(xmm0, xmm1);"),
                 ("0x2a00", "return /*xmm0*/ _mm_mullo_epi16(xmm0, xmm1);"),
-                ("0x2a20", "__m128i v1 = _mm_cmpeq_epi8(xmm0, xmm1);"),
+                (
+                    "0x2a20",
+                    "return (uint64_t)(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(xmm0, xmm1));",
+                ),
             ],
         ),
         (

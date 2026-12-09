@@ -2187,7 +2187,7 @@ impl Printer<'_> {
                     self.call_like(line, id, &name, &[*v]);
                 }
             }
-            Op::Extract { lo: 0, .. } if self.vector_low_integer(line, id) => {}
+            Op::Extract { .. } if self.vector_low_integer(line, id) => {}
             Op::Extract { lo: 0, .. } if self.inferred() && self.inferred_cut(line, id, min) => {}
             Op::Extract { lo, v } => {
                 let from = self.bits(*v);
@@ -2384,6 +2384,7 @@ impl Printer<'_> {
                 }
             }
             Op::Intrinsic { .. } if self.float_operation(line, id, min) => {}
+            Op::Intrinsic { .. } if self.vector_move_mask(line, id) => {}
             Op::Intrinsic { name, .. } => {
                 // Big-endian code: a swapped little-endian load printed in
                 // place is a load in the target's byte order.
@@ -6307,11 +6308,16 @@ impl Printer<'_> {
             "uint64_t"
         };
         let typed_return = self.types.and_then(|types| types.return_type());
+        // A result narrower than the return register.
+        let narrow_return = function.integer_result_bits.map(type_name);
         let returns = match self.summary.returns {
             // The readable-declarations layer: every exit leaves no value
             // or what a `void` callee left.
             _ if self.void_return.is_some() => "void",
-            Returns::Value | Returns::Sometimes => typed_return.as_deref().unwrap_or(scalar_type),
+            Returns::Value | Returns::Sometimes => typed_return
+                .as_deref()
+                .or(narrow_return.as_deref())
+                .unwrap_or(scalar_type),
             Returns::Nothing | Returns::NoReturn => "void",
         };
         // Returns that show XMM0: the function returns its lane when every

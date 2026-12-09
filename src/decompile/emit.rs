@@ -696,6 +696,21 @@ fn shown_float_lane(
     function: &Function,
     value: ValueId,
 ) -> Option<(ValueId, super::calls::FloatLane)> {
+    // A shuffle's result: the vector where a caller reads more than its
+    // low lane, else that lane, uncertain (`float_return_uncertain`).
+    if shuffle_result(function, value) {
+        use super::calls::FloatLane;
+        if function.vector_result_read {
+            return Some((value, FloatLane::Register));
+        }
+        // A lane the operations do not tell is a `float`'s, marked
+        // uncertain like every shuffle's.
+        return Some(
+            super::calls::float_lane(function, value)
+                .filter(|(_, lane)| *lane != FloatLane::Register)
+                .unwrap_or((value, FloatLane::Float)),
+        );
+    }
     super::calls::float_lane(function, value).or_else(|| {
         let whole = function.value(value).bits == 128 && function.value(value).class == Class::Int;
         let vector = || {
@@ -708,6 +723,77 @@ fn shown_float_lane(
         let lane = conversion_return(function, value)?;
         Some((value, lane))
     })
+}
+
+/// Whether `value` is a vector whose lanes above the first were moved there
+/// from other values: the result of a shuffle, unpack or broadcast
+/// (SHUFPS, PSHUFD, UNPCKLPS, MOVLHPS, ...), as lane shifts and inserts.
+/// Compilers emit the same instruction for a `__m128` result and for the
+/// lane a scalar takes from a vector (`_mm_cvtss_f32(_mm_shuffle_ps(v, v,
+/// 0x55))`), so a returned one is the vector only where a caller reads more
+/// than its low lane (`Function::vector_result_read`), and otherwise the
+/// low lane, uncertain.
+pub(crate) fn shuffle_result(function: &Function, value: ValueId) -> bool {
+    fn moves_lanes(function: &Function, id: ValueId, depth: u8) -> bool {
+        let value = function.value(id);
+        if value.bits != 128 || value.class != Class::Int || depth > 8 {
+            return false;
+        }
+        match value.op {
+            Op::Bin(BinaryOp::ShiftLeft | BinaryOp::ShiftRight, _, count) => {
+                matches!(function.value(count).op, Op::Const(count)
+                    if (1..128).contains(&count.get()) && count.get() % 32 == 0)
+            }
+            Op::Bin(BinaryOp::Or, a, b) => {
+                moves_lanes(function, a, depth + 1) || moves_lanes(function, b, depth + 1)
+            }
+            Op::Insert { lo, .. } => lo >= 32 && lo % 32 == 0,
+            _ => false,
+        }
+    }
+    moves_lanes(function, value, 0)
+}
+
+/// The lane width a caller check asks about for the shuffle result a
+/// return of `values` shows in XMM0 ([`shuffle_result`]).
+pub(crate) fn shuffle_return_bits(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+) -> Option<u16> {
+    values.iter().find_map(|&(loc, value)| match loc {
+        RetLoc::Vector(var)
+            if function.var_name(var) == "xmm0" && shuffle_result(function, value) =>
+        {
+            match super::calls::float_lane(function, value).map(|(_, lane)| lane) {
+                Some(super::calls::FloatLane::Double) => Some(64),
+                _ => Some(32),
+            }
+        }
+        _ => None,
+    })
+}
+
+/// The values a sign-bit mask ([`super::hir::ValueOp::MoveMask`]) reads
+/// that no vector operation computes. Each gets a variable of its own:
+/// where the text has no vector type for it, the mask prints as the bits
+/// of each lane, reading it once per lane.
+pub(crate) fn move_mask_sources(function: &Function) -> Vec<bool> {
+    let mut sources = vec![false; function.values.len()];
+    for value in &function.values {
+        if let Op::Intrinsic { name, args } = &value.op
+            && let Some(IntrinsicDef::Value {
+                op: super::hir::ValueOp::MoveMask { .. },
+            }) = function.intrinsics.get(*name as usize)
+            && let [source] = **args
+            && !matches!(
+                function.value(source).op,
+                Op::Intrinsic { .. } | Op::Result { .. }
+            )
+        {
+            sources[source as usize] = true;
+        }
+    }
+    sources
 }
 
 /// The lane a Microsoft x64 function returns where XMM0 holds the result
@@ -800,6 +886,16 @@ pub(crate) fn conversion_return_bits(
 /// Whether the XMM0 value a System V return shows may be no result
 /// ([`FloatResult::Uncertain`]).
 pub fn float_return_uncertain(function: &Function, values: &[(RetLoc, ValueId)]) -> bool {
+    // A shuffle's low lane (`shuffle_result`).
+    if !function.vector_result_read
+        && matches!(returned_at(function, values), Some((RetLoc::Vector(_), _)))
+        && values.iter().any(|&(loc, value)| {
+            matches!(loc, RetLoc::Vector(var) if function.var_name(var) == "xmm0")
+                && shuffle_result(function, value)
+        })
+    {
+        return true;
+    }
     // Microsoft x64: a packed conversion's low lane (`conversion_return`).
     if !function.sysv_float_returns
         && let Some((RetLoc::Vector(_), shown)) = returned_at(function, values)
@@ -1512,6 +1608,7 @@ fn plan(
         }
     }
 
+    let mask_sources = move_mask_sources(function);
     let mut kind = vec![Kind::Skip; count];
     let mut var_of = vec![NONE; count];
     let mut vars: Vec<VarInfo> = Vec::new();
@@ -1545,6 +1642,7 @@ fn plan(
                 Op::Intrinsic { .. } if value.class == Class::Tuple => Kind::Effect,
                 Op::CallResult { .. } | Op::Result { .. } => Kind::Bound,
                 _ if is_trivial(function, id) => Kind::Trivial,
+                _ if mask_sources[slot] => Kind::Var,
                 _ if uses[slot] == 1 && use_block[slot] == positions.block[slot] => Kind::Fold,
                 _ => Kind::Var,
             };

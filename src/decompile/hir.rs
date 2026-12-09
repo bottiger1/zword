@@ -480,6 +480,10 @@ pub enum ValueOp {
     Arm32Select8,
     /// `Value::PackedBinary`.
     PackedBinary { op: PackedBinaryOp, lane_bits: u16 },
+    /// The sign bits of the lanes of `lane_bits` of a 128-bit value, lane
+    /// N's in bit N of the result and zeros above (x86 PMOVMSKB, MOVMSKPS,
+    /// MOVMSKPD). Argument: the 128-bit value.
+    MoveMask { lane_bits: u16 },
     /// Exactly 128 bits. Arguments are the old state and any round key.
     Aarch64Aes { op: Aarch64AesOp },
     /// `Value::Aarch64Intrinsic`: arguments are the operands in order.
@@ -1118,6 +1122,12 @@ pub struct Function {
     /// scalar. Not stored.
     #[serde(skip)]
     pub vector_result_read: bool,
+    /// The width of the integer result when it is narrower than the return
+    /// register: every return shows a `setcc` byte written over the x87
+    /// status word FNSTSW AX left there (`x87_results::narrow_status_returns`),
+    /// which no caller could use, so the function returns the byte alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integer_result_bits: Option<u16>,
 }
 
 fn is_zero(value: &usize) -> bool {

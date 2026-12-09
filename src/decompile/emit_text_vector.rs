@@ -273,6 +273,13 @@ fn demanded(function: &Function, id: ValueId, out: &mut Vec<(ValueId, Domain)>) 
                         .map(|&arg| (arg, Domain::Si)),
                 );
             }
+            Some(IntrinsicDef::Value {
+                op: ValueOp::MoveMask { lane_bits },
+            }) => {
+                if let (Some(domain), [arg]) = (move_mask_domain(*lane_bits), args.as_ref()) {
+                    out.push((*arg, domain));
+                }
+            }
             Some(IntrinsicDef::Effect { .. }) => {
                 if let Some((op, bits, Some(operand))) = packed_effect(function, id)
                     && let Some(domain) = conversion_source(op, bits)
@@ -730,29 +737,155 @@ impl Printer<'_> {
         }
     }
 
-    /// The low 32 or 64 bits of a vector read as an integer:
-    /// `(uint32_t)_mm_cvtsi128_si32(v)`. `false` for another value.
+    /// Bits of a vector read as an integer: the low 32 or 64 bits as
+    /// `(uint32_t)_mm_cvtsi128_si32(v)`, higher ones after a byte shift
+    /// (`_mm_cvtsi128_si64(_mm_srli_si128(v, 8))`) and a bit shift of the
+    /// unsigned integer. `false` for another value.
     pub(super) fn vector_low_integer(&mut self, line: &mut Line, id: ValueId) -> bool {
         if !self.floats {
             return false;
         }
         let function = self.function;
         let value = function.value(id);
-        let Op::Extract { lo: 0, v } = value.op else {
+        let Op::Extract { lo, v } = value.op else {
             return false;
         };
-        if self.vector_domain(v).is_none() {
+        // The bits a constant right shift brings down.
+        let (lo, v) = match function.value(v).op {
+            Op::Bin(BinaryOp::ShiftRight, source, count)
+                if lo == 0
+                    && self.tree.var(v).is_none()
+                    && self.vector_domain(source).is_some() =>
+            {
+                match self.constant(count) {
+                    Some(count) if count < 128 => (count as u8, source),
+                    _ => return false,
+                }
+            }
+            _ => (lo, v),
+        };
+        if self.vector_domain(v).is_none() || u16::from(lo) + value.bits > 128 {
             return false;
         }
-        let name = match value.bits {
-            32 => "_mm_cvtsi128_si32",
-            64 => "_mm_cvtsi128_si64",
+        let bits = value.bits;
+        let (bytes, shift) = (lo / 8, lo % 8);
+        let (name, width) = match u16::from(shift) + bits {
+            0..=32 => ("_mm_cvtsi128_si32", 32),
+            33..=64 => ("_mm_cvtsi128_si64", 64),
             _ => return false,
         };
-        self.cast(line, id, &type_name(value.bits));
+        let standard = is_standard(bits);
+        if !standard && bits != 1 {
+            return false;
+        }
+        // The intrinsics return signed integers: a shifted one is made
+        // unsigned first, so that the shift brings in zeros.
+        let parens = shift > 0 || !standard;
+        if standard && (bits != width || shift > 0) {
+            self.cast(line, id, &type_name(bits));
+        }
+        if parens {
+            line.text.push('(');
+        }
+        if shift > 0 || bits == width {
+            self.cast(line, id, &type_name(width));
+        }
         self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
         line.text.push('(');
-        self.vector_operand(line, v, Domain::Si, TOP);
+        if bytes > 0 {
+            self.token(
+                line,
+                "_mm_srli_si128",
+                TokenKind::Intrinsic,
+                value.origin,
+                value.basis,
+            );
+            line.text.push('(');
+            self.vector_operand(line, v, Domain::Si, TOP);
+            let _ = write!(line.text, ", {bytes})");
+        } else {
+            self.vector_operand(line, v, Domain::Si, TOP);
+        }
+        line.text.push(')');
+        if shift > 0 {
+            line.text.push(' ');
+            self.token(line, ">>", TokenKind::Operator, value.origin, value.basis);
+            let _ = write!(line.text, " {shift}");
+        }
+        if parens {
+            line.text.push(')');
+        }
+        if !standard {
+            line.text.push(' ');
+            self.token(line, "&", TokenKind::Operator, value.origin, value.basis);
+            line.text.push_str(" 1");
+        }
+        true
+    }
+}
+
+/// The vector type a move mask of lanes of `lane_bits` reads.
+fn move_mask_domain(lane_bits: u16) -> Option<Domain> {
+    match lane_bits {
+        8 => Some(Domain::Si),
+        32 => Some(Domain::Ps),
+        64 => Some(Domain::Pd),
+        _ => None,
+    }
+}
+
+impl Printer<'_> {
+    /// The sign bits of the lanes of a vector as the intrinsic that
+    /// gathers them: `(uint32_t)_mm_movemask_epi8(v)`, `_mm_movemask_ps`,
+    /// `_mm_movemask_pd`. `false` for another value.
+    pub(super) fn vector_move_mask(&mut self, line: &mut Line, id: ValueId) -> bool {
+        if !self.floats {
+            return false;
+        }
+        let function = self.function;
+        let value = function.value(id);
+        let Op::Intrinsic { name, args } = &value.op else {
+            return false;
+        };
+        let Some(IntrinsicDef::Value {
+            op: ValueOp::MoveMask { lane_bits },
+        }) = function.intrinsics.get(*name as usize)
+        else {
+            return false;
+        };
+        let (Some(domain), [source]) = (move_mask_domain(*lane_bits), args.as_ref()) else {
+            return false;
+        };
+        let text = match domain {
+            Domain::Si => "_mm_movemask_epi8",
+            Domain::Ps => "_mm_movemask_ps",
+            Domain::Pd => "_mm_movemask_pd",
+        };
+        if self.vector_domain(*source).is_none() {
+            // A value the text shows as an integer: its sign bits, one
+            // shifted bit per lane.
+            let lanes = 128 / lane_bits;
+            let unsigned = type_name(value.bits);
+            line.text.push('(');
+            for lane in 0..lanes {
+                if lane > 0 {
+                    line.text.push_str(" | ");
+                }
+                line.text.push_str(&format!("(({unsigned})("));
+                self.operand(line, *source, SHIFT);
+                let bit = lane * lane_bits + lane_bits - 1;
+                line.text.push_str(&format!(" >> {bit}) & 1)"));
+                if lane > 0 {
+                    line.text.push_str(&format!(" << {lane}"));
+                }
+            }
+            line.text.push(')');
+            return true;
+        }
+        self.cast(line, id, &type_name(value.bits));
+        self.token(line, text, TokenKind::Intrinsic, value.origin, value.basis);
+        line.text.push('(');
+        self.vector_operand(line, *source, domain, TOP);
         line.text.push(')');
         true
     }

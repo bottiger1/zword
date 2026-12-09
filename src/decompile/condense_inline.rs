@@ -59,6 +59,7 @@ pub(crate) fn inline_single_use(
     };
     // Nodes each expression printed in place prints.
     let mut size = vec![1u8; function.values.len()];
+    let mask_sources = super::emit::move_mask_sources(function);
     for &block in rpo {
         for &id in &function.blocks[block as usize].body {
             budget.spend(1)?;
@@ -70,6 +71,7 @@ pub(crate) fn inline_single_use(
                 || vars[var as usize].web
                 || uses[slot] != 1
                 || value.class != Class::Int
+                || mask_sources[slot]
             {
                 continue;
             }

@@ -330,6 +330,14 @@ impl Printer<'_> {
         if value.class != Class::Int || value.bits < m {
             return plain;
         }
+        // A vector is no integer: its bits are read through an intrinsic,
+        // also where a shift moves them down.
+        if value.bits == 128
+            && (self.vector_domain(id).is_some()
+                || matches!(value.op, Op::Bin(_, a, _) if self.vector_domain(a).is_some()))
+        {
+            return (Low::Plain, CTy::Other);
+        }
         if let Op::Const(_) = value.op
             && self.tree.var(id).is_none()
             && self.calls.constants.get(id).is_none()

@@ -3023,6 +3023,20 @@ fn value_op(
             Some(value) => Some(repeat_lane(value, bits, *lane_bits)?),
             None => None,
         },
+        ValueOp::MoveMask { lane_bits } => match operands {
+            [(Some(value), 128)] if matches!(lane_bits, 8 | 32 | 64) => {
+                let lanes = 128 / u32::from(*lane_bits);
+                let mut mask = 0u128;
+                for lane in 0..lanes {
+                    let sign =
+                        (value >> (lane * u32::from(*lane_bits) + u32::from(*lane_bits) - 1)) & 1;
+                    mask |= sign << lane;
+                }
+                Some(mask)
+            }
+            [(None, 128)] => None,
+            _ => return unmodeled("move mask operand width"),
+        },
         ValueOp::PackedShiftLeft { lane_bits, amount } => match one()? {
             Some(value) => Some(packed_shift_left(value, bits, *lane_bits, *amount)?),
             None => None,

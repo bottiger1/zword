@@ -191,8 +191,12 @@ pub const X87_COMPARE_VALUE: RuleId = 115;
 /// (`x87_remainder`).
 pub const X87_REMAINDER: RuleId = 116;
 
+/// The sign bits of the lanes of a vector gathered into an integer as one
+/// value (`x86_move_mask`).
+pub const X86_MOVE_MASK: RuleId = 117;
+
 /// One past the largest rule identifier.
-pub const RULE_ID_LIMIT: usize = 117;
+pub const RULE_ID_LIMIT: usize = 118;
 
 macro_rules! rule {
     ($id:ident, $kind:ident, $apply:ident) => {
@@ -300,6 +304,7 @@ pub static RULES: &[Rule] = &[
     rule!(SIGNED_CONSTANT_DIVISION, Bin, signed_constant_division),
     rule!(SIGNED_POWER_DIVISION, Bin, signed_power_division),
     rule!(CONSTANT_REMAINDER, Bin, constant_remainder),
+    rule!(X86_MOVE_MASK, Bin, x86_move_mask),
     rule!(X86_PACKED_LANE, Extract, x86_packed_lane, condition),
     rule!(
         X86_PACKED_ZERO_UPPER,
@@ -1946,6 +1951,107 @@ fn x86_fused_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
         into: whole,
         v: lane_value,
     }))
+}
+
+/// The sign bits of the lanes of a 128-bit value gathered into the low bits
+/// of a 32- or 64-bit integer, as the lifter writes PMOVMSKB, MOVMSKPS and
+/// MOVMSKPD (an or of each lane's top bit, zero-extended and shifted to the
+/// lane's number), as one value ([`ValueOp::MoveMask`]): every lane exactly
+/// once, all of one source.
+fn x86_move_mask(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let bits = cx.bits(v);
+    if !matches!(bits, 32 | 64) || cx.class(v) != Class::Int {
+        return None;
+    }
+    let Op::Bin(BinaryOp::Or, ..) = cx.op(v) else {
+        return None;
+    };
+    // (source, bit, position) of each lane's sign bit.
+    let mut signs: Vec<(ValueId, u16, u128)> = Vec::new();
+    let mut pending = vec![v];
+    while let Some(id) = pending.pop() {
+        if signs.len() + pending.len() > 16 {
+            return None;
+        }
+        match cx.op(id) {
+            Op::Bin(BinaryOp::Or, a, b) if cx.bits(id) == bits => {
+                pending.push(a);
+                pending.push(b);
+            }
+            Op::Bin(BinaryOp::ShiftLeft, a, count) => {
+                let count = cx.constant(count)?;
+                let (source, bit) = sign_bit(cx, a, bits)?;
+                signs.push((source, bit, count));
+            }
+            _ => {
+                let (source, bit) = sign_bit(cx, id, bits)?;
+                signs.push((source, bit, 0));
+            }
+        }
+    }
+    let lane_bits: u16 = match signs.len() {
+        16 => 8,
+        4 => 32,
+        2 => 64,
+        _ => return None,
+    };
+    let source = signs.first()?.0;
+    if cx.bits(source) != 128 || built_from_lanes(cx, source) {
+        return None;
+    }
+    let mut seen = 0u32;
+    for &(of, bit, position) in &signs {
+        let lane = u16::try_from(position).ok()?;
+        if of != source
+            || usize::from(lane) >= signs.len()
+            || bit != lane * lane_bits + lane_bits - 1
+        {
+            return None;
+        }
+        if seen & (1 << lane) != 0 {
+            return None;
+        }
+        seen |= 1 << lane;
+    }
+    let name = cx.value_intrinsic(ValueOp::MoveMask { lane_bits })?;
+    Some(Action::Rewrite(Op::Intrinsic {
+        name,
+        args: Box::new([source]),
+    }))
+}
+
+/// Whether the 128-bit `id` is put together from scalars (a zero-extended
+/// value, an insert, a shift, or an or with one of those as an operand):
+/// the text has no vector type for it, so the sign bits stay bits
+/// (`emit::built_from_lanes` on the function).
+fn built_from_lanes(cx: &mut Cx<'_>, id: ValueId) -> bool {
+    let scalar = |op: Op| {
+        matches!(
+            op,
+            Op::Ext { .. }
+                | Op::Insert { .. }
+                | Op::Bin(BinaryOp::ShiftLeft | BinaryOp::ShiftRight, ..)
+        )
+    };
+    match cx.op(id) {
+        Op::Bin(BinaryOp::Or, a, b) => scalar(cx.op(a)) || scalar(cx.op(b)),
+        op => scalar(op),
+    }
+}
+
+/// The source and bit of `id` when it is one bit of a value zero-extended
+/// to `bits`.
+fn sign_bit(cx: &mut Cx<'_>, id: ValueId, bits: u16) -> Option<(ValueId, u16)> {
+    let Op::Ext { signed: false, v } = cx.op(id) else {
+        return None;
+    };
+    if cx.bits(id) != bits || cx.bits(v) != 1 {
+        return None;
+    }
+    let Op::Extract { lo, v: source } = cx.op(v) else {
+        return None;
+    };
+    Some((source, u16::from(lo)))
 }
 
 /// The flags of an x87 FUCOMI or FCOMI (IR schema 64) as the comparison of

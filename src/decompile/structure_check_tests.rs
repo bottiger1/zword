@@ -539,6 +539,8 @@ fn the_text_of_built_sse_code_runs_as_its_ir_does() {
         "float_calls/calls.dll",
         "sse_vectors/vectors.so",
         "sse_vectors/vectors.dll",
+        "simd_scalar/simd.so",
+        "simd_scalar/simd.dll",
     ]);
     assert!(
         compared >= 50,

@@ -4008,6 +4008,7 @@ impl<'a> Builder<'a> {
                 read_only: Default::default(),
                 fast_math: false,
                 vector_result_read: false,
+                integer_result_bits: None,
             },
             block_phis: vec![Vec::new(); blocks],
             phi_inputs: HashMap::new(),

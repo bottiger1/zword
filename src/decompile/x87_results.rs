@@ -13,10 +13,13 @@
 //! register's entry value (a function that keeps the stack balanced
 //! leaves ST0 as it found it) or one a call left unknown. The rule errs
 //! toward reporting: a value left in ST0 by a function that returns
-//! nothing there is reported too.
+//! nothing there is reported too, except what a callee left there when
+//! the function made its own integer result for that return or returns
+//! ST0 as it received it on some path.
 //!
 //! The x87 status word FNSTSW AX leaves in the integer return register is
-//! no result either (`forget_returned_status`), under every convention.
+//! no result either (`forget_returned_status`), under every convention: a
+//! byte `setcc` wrote over it is returned alone (`narrow_status_returns`).
 
 use crate::ir::{BinaryOp, Effect};
 use crate::ssa::Variable;
@@ -31,14 +34,27 @@ use super::origin::Basis;
 /// and drop the observations of ST0 at the returns.
 pub(super) fn report(function: &mut Function) {
     let mut found = Vec::new();
+    // The register stack is empty when a function is entered (psABI
+    // 3.2.1), so a function some of whose returns may leave ST0 as it
+    // received it returns no `long double` at all.
+    let entry_returned = function.blocks.iter().any(|block| match &block.term {
+        Terminator::Return { values, .. } => values.iter().any(|&(loc, value)| {
+            matches!(loc, RetLoc::Live(var) if function.var_name(var) == "st0")
+                && reaches_entry(function, value)
+        }),
+        _ => false,
+    });
     for block in &function.blocks {
         let Terminator::Return { values, .. } = &block.term else {
             continue;
         };
+        let integer_made = values
+            .iter()
+            .any(|&(loc, value)| matches!(loc, RetLoc::Integer(_)) && made(function, value));
         for &(loc, value) in values {
             if let RetLoc::Live(var) = loc
                 && function.var_name(var) == "st0"
-                && defined(function, value)
+                && defined(function, value, integer_made || entry_returned)
             {
                 found.push(value);
             }
@@ -75,9 +91,56 @@ pub(super) fn report(function: &mut Function) {
     }
 }
 
+/// Whether some path gives `value` the entry value of its register, through
+/// joins.
+fn reaches_entry(function: &Function, value: ValueId) -> bool {
+    let mut seen = vec![false; function.values.len()];
+    let mut pending = vec![value];
+    while let Some(id) = pending.pop() {
+        let Some(slot) = seen.get_mut(id as usize) else {
+            continue;
+        };
+        if std::mem::replace(slot, true) {
+            continue;
+        }
+        match &function.value(id).op {
+            Op::LiveIn(_) => return true,
+            Op::Phi { inputs, .. } => pending.extend(inputs.iter().map(|&(_, input)| input)),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether every path gives `value` a value the function computed: not
+/// the entry value of a register, an unknown or what a call left, through
+/// joins.
+fn made(function: &Function, value: ValueId) -> bool {
+    let mut seen = vec![false; function.values.len()];
+    let mut pending = vec![value];
+    while let Some(id) = pending.pop() {
+        let Some(slot) = seen.get_mut(id as usize) else {
+            return false;
+        };
+        if std::mem::replace(slot, true) {
+            continue;
+        }
+        match &function.value(id).op {
+            Op::LiveIn(_) | Op::Unknown { .. } | Op::CallResult { .. } => return false,
+            Op::Phi { inputs, .. } => pending.extend(inputs.iter().map(|&(_, input)| input)),
+            _ => {}
+        }
+    }
+    true
+}
+
 /// Whether some path gives `value` a value the function computed: not the
-/// entry value of a register or an unknown, through joins.
-fn defined(function: &Function, value: ValueId) -> bool {
+/// entry value of a register or an unknown, through joins. With
+/// `no_long_double` what a call left is not either: a callee leaves a value
+/// in ST0 only when it returns a `long double`, which its caller then
+/// hands on (`return g();`), and a function that returns in RAX, or that
+/// may return ST0 as it received it, returns no `long double`.
+fn defined(function: &Function, value: ValueId, no_long_double: bool) -> bool {
     let mut seen = vec![false; function.values.len()];
     let mut pending = vec![value];
     while let Some(id) = pending.pop() {
@@ -90,6 +153,9 @@ fn defined(function: &Function, value: ValueId) -> bool {
         match &function.value(id).op {
             Op::LiveIn(_) | Op::Unknown { .. } => {}
             Op::Phi { inputs, .. } => pending.extend(inputs.iter().map(|&(_, input)| input)),
+            // What a callee left: a result handed on only where the
+            // function made no integer result for this return.
+            Op::CallResult { .. } if no_long_double => {}
             _ => return true,
         }
     }
@@ -108,6 +174,9 @@ pub(super) fn forget_returned_status(function: &mut Function) -> bool {
         matches!(def, IntrinsicDef::Effect { effect, .. } if matches!(effect.as_ref(), Effect::X87 { .. }))
     }) {
         return false;
+    }
+    if narrow_status_returns(function) {
+        return true;
     }
     // Values read other than as what a return observes.
     let mut read = vec![false; function.values.len()];
@@ -152,6 +221,71 @@ pub(super) fn forget_returned_status(function: &mut Function) -> bool {
         function.recount();
     }
     changed
+}
+
+/// Return the low byte or word alone where every return of the function
+/// shows a value written over the x87 status word FNSTSW AX left in the
+/// integer return register (`setcc al` after a compare). The bits above it
+/// are then status bits and what the register held before: no result a
+/// caller could use, so the source returned the narrow value (`bool`,
+/// `char`), which g++ and clang leave in AL with the rest unspecified.
+/// Records the width in `Function::integer_result_bits`.
+fn narrow_status_returns(function: &mut Function) -> bool {
+    let mut found: Vec<(usize, usize, ValueId)> = Vec::new();
+    let mut width = None;
+    for (block, data) in function.blocks.iter().enumerate() {
+        let Terminator::Return { values, .. } = &data.term else {
+            continue;
+        };
+        for (slot, &(loc, value)) in values.iter().enumerate() {
+            if !matches!(loc, RetLoc::Integer(_)) {
+                continue;
+            }
+            let Op::Insert { lo: 0, into, v } = function.value(value).op else {
+                return false;
+            };
+            let bits = function.value(v).bits;
+            if !matches!(bits, 8 | 16)
+                || width.is_some_and(|width| width != bits)
+                || !over_status(function, into, bits, 0)
+            {
+                return false;
+            }
+            width = Some(bits);
+            found.push((block, slot, v));
+        }
+    }
+    let Some(width) = width else {
+        return false;
+    };
+    for (block, slot, v) in found {
+        if let Terminator::Return { values, .. } = &mut function.blocks[block].term {
+            values[slot].1 = v;
+        }
+    }
+    function.integer_result_bits = Some(width);
+    function.recount();
+    true
+}
+
+/// Whether the register value `id` holds the x87 status word in bits from
+/// `above` up: FNSTSW AX wrote it at bit 0, under later writes of the low
+/// bits only.
+fn over_status(function: &Function, id: ValueId, above: u16, depth: u8) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match function.value(id).op {
+        Op::Insert { lo: 0, v, .. }
+            if status_word(function, v) && function.value(v).bits > above =>
+        {
+            true
+        }
+        Op::Insert { lo, into, v } if u16::from(lo) + function.value(v).bits <= above => {
+            over_status(function, into, above, depth + 1)
+        }
+        _ => false,
+    }
 }
 
 /// `value` of the register `var` with the x87 status word in it replaced

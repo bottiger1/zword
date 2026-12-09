@@ -58,6 +58,7 @@ impl Sketch {
                 read_only: Default::default(),
                 fast_math: false,
                 vector_result_read: false,
+                integer_result_bits: None,
             },
             block: 0,
             current: 0,
@@ -1503,7 +1504,57 @@ fn all_cases() -> Vec<Case> {
     cases.extend(width_cases());
     cases.extend(compare_cases());
     cases.extend(flag_cases());
+    cases.push(move_mask_case());
     cases
+}
+
+/// The sign bits of a vector's lanes gathered into an integer, one shifted
+/// bit per lane (PMOVMSKB, MOVMSKPS, MOVMSKPD as lifted): 16 byte lanes at
+/// 16 bits, 4 float lanes at 32 and 2 double lanes at 64. The source is
+/// 128 bits, so the rule has random vectors only.
+fn move_mask_case() -> Case {
+    Case {
+        rule: X86_MOVE_MASK,
+        name: "sign bits of the lanes of a vector".into(),
+        constants: 0,
+        widths: &[16, 32, 64],
+        build: Box::new(|s: &mut Sketch, bits, _: &[u128]| {
+            let (lane_bits, result) = match bits {
+                16 => (8u16, 32u16),
+                32 => (32, 32),
+                _ => (64, 64),
+            };
+            let source = s.int(128);
+            let mut terms = Vec::new();
+            for lane in 0..128 / lane_bits {
+                let sign = s.op(
+                    Op::Extract {
+                        lo: u8::try_from(lane * lane_bits + lane_bits - 1).ok()?,
+                        v: source,
+                    },
+                    1,
+                );
+                let wide = s.op(
+                    Op::Ext {
+                        signed: false,
+                        v: sign,
+                    },
+                    result,
+                );
+                terms.push(if lane == 0 {
+                    wide
+                } else {
+                    let count = s.k(u128::from(lane), result);
+                    s.bin(BinaryOp::ShiftLeft, wide, count, result)
+                });
+            }
+            let mut root = terms[0];
+            for &term in &terms[1..] {
+                root = s.bin(BinaryOp::Or, root, term, result);
+            }
+            Some(root)
+        }),
+    }
 }
 
 // The harness.
@@ -1856,10 +1907,12 @@ fn every_rule_keeps_the_value_on_all_8_bit_inputs() {
             continue;
         }
         // The division rules exist at 32 and 64 bits only; their bounds
-        // are checked on every 16-bit value in `rules::division`.
+        // are checked on every 16-bit value in `rules::division`. The move
+        // mask reads a 128-bit vector.
         if matches!(
             rule.id,
-            UNSIGNED_CONSTANT_DIVISION
+            X86_MOVE_MASK
+                | UNSIGNED_CONSTANT_DIVISION
                 | SIGNED_CONSTANT_DIVISION
                 | SIGNED_POWER_DIVISION
                 | CONSTANT_REMAINDER

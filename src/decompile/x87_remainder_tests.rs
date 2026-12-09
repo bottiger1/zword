@@ -237,11 +237,16 @@ fn a_byte_set_over_the_status_word_is_the_result() {
             &[],
         ),
     ]));
-    // Bits 8 to 15 of the result are what the status word left there:
-    // unknown to the text, which stays partial for them.
+    // Bits 8 to 15 of the register are what the status word left there:
+    // the function returns the byte.
     let text = run.text();
-    assert_eq!(run.status(), DecompilationStatus::Partial, "{text}");
-    assert!(text.contains("(uint32_t)rcx == 0"), "{text}");
+    assert_eq!(run.status(), DecompilationStatus::Complete, "{text}");
+    assert!(text.contains("uint8_t sub_401000("), "{text}");
+    assert!(
+        text.contains("return (uint8_t)((uint32_t)rcx == 0);"),
+        "{text}"
+    );
+    assert!(!text.contains("unknown_"), "{text}");
     assert!(!text.contains("__x8"), "{text}");
     assert!(!text.contains("x87_status"), "{text}");
     assert!(

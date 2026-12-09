@@ -1464,9 +1464,11 @@ pub(crate) fn native(
                 // Whether a Microsoft x64 packed conversion returned in
                 // XMM0 is read as a vector by some caller (asked only of a
                 // function that returns one).
+                // So is a shuffle's result, under both conventions.
                 if let Some(bits) = function.blocks.iter().find_map(|block| match &block.term {
                     super::hir::Terminator::Return { values, .. } => {
                         super::emit::conversion_return_bits(&function, values)
+                            .or_else(|| super::emit::shuffle_return_bits(&function, values))
                     }
                     _ => None,
                 }) {
@@ -1535,11 +1537,16 @@ pub(crate) fn native(
                     .then(|| super::return_uses::forget_unread_result(&ir, &mut function, callees))
                     .flatten();
                 let convention = calls::function_convention(&ir, side.as_ref());
+                // A Microsoft x64 function that reads an XMM argument
+                // register declares it whatever its profile renders: the
+                // text names the register either way.
                 let mut summary = summary::summarize(
                     &function,
                     &table,
                     convention,
-                    renders_xmm_values || sysv_float,
+                    renders_xmm_values
+                        || sysv_float
+                        || convention == Some(crate::ir::CallConvention::MicrosoftX64),
                 );
                 if unread.is_some() {
                     // Its tail calls hand on no result either.
