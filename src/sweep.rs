@@ -778,6 +778,12 @@ struct ProfileKey {
     /// sweep id and the discovery it was planned with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     discovery: Option<String>,
+    /// The digest of the binary's applied library signatures, when they
+    /// name call targets (`callees::library_signature_digest`): a plan of
+    /// a binary whose signatures name starts gets its own sweep id. Absent
+    /// otherwise, which keeps every earlier key and id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    library_signatures: Option<String>,
 }
 
 /// Sweep v125: the discovery marker new ELF x86-64 (v98) and PE32+ x64
@@ -1627,6 +1633,7 @@ fn profile(name: &str) -> ProfileKey {
         callee_sources: (!semantic.is_legacy())
             .then(|| crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned()),
         discovery: None,
+        library_signatures: None,
     }
 }
 
@@ -2418,17 +2425,14 @@ impl SweepPlanImage<'_> {
     }
 }
 
-/// A native key for one stored binary: its callee sources joined with the
-/// binary's applied library signatures, which name and type call targets
-/// (`callees::with_library_signatures`). A binary without them, and every
-/// key before v47, keeps its key.
+/// A native key for one stored binary: with the digest of the binary's
+/// applied library signatures, which name and type call targets. A binary
+/// without them, and every key before v47, keeps its key.
 fn with_library_signatures(root: &Path, binary_id: &str, mut key: ProfileKey) -> ProfileKey {
-    if let Some(sources) = &key.callee_sources {
-        key.callee_sources = Some(
-            crate::decompile::callees::with_library_signatures(sources, root, binary_id)
-                .into_owned(),
-        );
-    }
+    key.library_signatures = key
+        .callee_sources
+        .as_ref()
+        .and_then(|_| crate::decompile::callees::library_signature_digest(root, binary_id));
     key
 }
 
@@ -3422,120 +3426,120 @@ impl SweepRunner {
         batch_pack::forget_binary_listing(root, &manifest.binary_id)?;
         let summary = initial_progress(&manifest);
         let addresses = manifest.addresses(root, &directory, 0..manifest.candidate_count())?;
-        let writable = manifest.profile.as_ref() == Some(&current_profile())
-            || manifest.profile.as_ref() == Some(&profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(PE_X64_RESOURCE_CALLS_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(PE_X64_GUARD_DISPATCH_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(PE_X64_FLOAT_VALUES_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(PE_X64_CARRIED_LOAD_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(PE_I386_ABI_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(PE_AARCH64_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(PE_X64_PACKED_CONVERT_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(PE_X64_FH4_THROW_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(PE_X64_HANDLER_KIND_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(READABLE_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(ELF_AARCH64_SYSTEM_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(MACHO_READABLE_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(PE_X64_VEX_EXTRACT_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(AARCH64_AES_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(MACHO_AARCH64_AES_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(MACHO_ACTION_PAD_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(MACHO_AARCH64_SYSTEM_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(THIN_MACHO_AARCH64_SYSTEM_SWEEP_PROFILE))
-            || manifest.profile.as_ref()
-                == Some(&profile(MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE))
-            || manifest.profile.as_ref()
-                == Some(&profile(THIN_MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE))
-            || manifest.profile.as_ref()
-                == Some(&profile(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE))
-            || manifest.profile.as_ref()
-                == Some(&profile(MACHO_AARCH64_AES_ACTION_PAD_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(MACHO_SELECTOR_TAIL_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(MACHO_ARC_SWEEP_PROFILE))
-            || manifest.profile.as_ref()
-                == Some(&profile(AARCH64_VECTOR_COMPARE_ADD_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(MACHO_VECTOR_COMPARE_ADD_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(MACHO_DARWIN_STACK_CHECK_SWEEP_PROFILE))
-            || manifest.profile.as_ref()
-                == Some(&profile(MACHO_DARWIN_STACK_CHECK_X12_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(XBE_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(R5900_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(R5900_FRAME_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(R5900_CONDITIONAL_MOVE_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(R5900_FLOAT_MEMORY_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(R5900_QUADWORD_MEMORY_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(ORBIS_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(CELL_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(RISCV_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(POWER_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(MIPS_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(SPARC_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(AVR_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(XTENSA_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(PPU_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(SPU_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V71_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V69_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V68_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V67_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V66_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V65_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V64_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V63_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V62_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V61_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V60_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V59_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V58_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V57_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V56_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V55_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V54_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V53_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V52_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V51_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V50_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V49_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V48_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V47_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V46_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V45_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V44_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V43_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V42_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V41_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V40_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V39_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V38_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V37_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V36_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V35_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V34_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V33_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V32_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V31_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V30_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V29_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V28_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V27_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V26_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V25_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V24_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V23_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V22_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V21_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V20_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V19_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V18_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V17_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V16_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V15_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V14_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V13_SWEEP_PROFILE))
-            || manifest.profile.as_ref() == Some(&profile(LEGACY_V12_SWEEP_PROFILE))
-            || manifest.profile.as_ref().is_some_and(|key| {
+        // The binary's library signatures give a plan its own id, not
+        // another profile.
+        let planned = manifest.profile.clone().map(|mut key| {
+            key.library_signatures = None;
+            key
+        });
+        let writable = planned.as_ref() == Some(&current_profile())
+            || planned.as_ref() == Some(&profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(PE_X64_RESOURCE_CALLS_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(PE_X64_GUARD_DISPATCH_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(PE_X64_FLOAT_VALUES_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(PE_X64_CARRIED_LOAD_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(PE_I386_ABI_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(PE_AARCH64_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(PE_X64_PACKED_CONVERT_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(PE_X64_FH4_THROW_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(PE_X64_HANDLER_KIND_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(READABLE_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(ELF_AARCH64_SYSTEM_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(MACHO_READABLE_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(PE_X64_VEX_EXTRACT_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(AARCH64_AES_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(MACHO_AARCH64_AES_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(MACHO_ACTION_PAD_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(MACHO_AARCH64_SYSTEM_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(THIN_MACHO_AARCH64_SYSTEM_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(THIN_MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(MACHO_AARCH64_AES_ACTION_PAD_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(MACHO_SELECTOR_TAIL_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(MACHO_ARC_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(AARCH64_VECTOR_COMPARE_ADD_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(MACHO_VECTOR_COMPARE_ADD_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(MACHO_DARWIN_STACK_CHECK_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(MACHO_DARWIN_STACK_CHECK_X12_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(XBE_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(R5900_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(R5900_FRAME_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(R5900_CONDITIONAL_MOVE_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(R5900_FLOAT_MEMORY_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(R5900_QUADWORD_MEMORY_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(ORBIS_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(CELL_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(RISCV_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(POWER_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(MIPS_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(SPARC_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(AVR_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(XTENSA_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(PPU_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(SPU_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V71_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V69_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V68_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V67_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V66_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V65_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V64_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V63_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V62_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V61_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V60_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V59_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V58_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V57_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V56_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V55_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V54_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V53_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V52_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V51_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V50_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V49_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V48_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V47_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V46_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V45_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V44_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V43_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V42_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V41_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V40_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V39_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V38_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V37_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V36_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V35_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V34_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V33_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V32_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V31_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V30_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V29_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V28_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V27_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V26_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V25_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V24_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V23_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V22_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V21_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V20_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V19_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V18_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V17_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V16_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V15_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V14_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V13_SWEEP_PROFILE))
+            || planned.as_ref() == Some(&profile(LEGACY_V12_SWEEP_PROFILE))
+            || planned.as_ref().is_some_and(|key| {
                 is_sealed_profile(&key.name)
                     && (*key == with_explicit_call_arguments(profile(&key.name))
                         || *key == prior_semantic_key(profile(&key.name))
@@ -5078,7 +5082,14 @@ fn profile_id_for(limits: DiscoveryLimits, profile: &ProfileKey) -> Result<Strin
         profile.discovery.is_none() || profile.large_pe_x64_function_limits.is_some(),
         "a sweep profile with a discovery marker must have large PE x64 function limits"
     );
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+    let id = format!("{:x}", Sha256::digest(bytes));
+    Ok(match &profile.library_signatures {
+        None => id,
+        Some(signatures) => format!(
+            "{:x}",
+            Sha256::digest(format!("{id}\0library-signatures/{signatures}"))
+        ),
+    })
 }
 
 fn legacy_v2_profile_id(limits: DiscoveryLimits) -> Result<String> {
@@ -5094,6 +5105,7 @@ fn legacy_v2_profile_id(limits: DiscoveryLimits) -> Result<String> {
             decompilation_schema_version: 1,
             callee_sources: None,
             discovery: None,
+            library_signatures: None,
         },
     )
 }

@@ -68,6 +68,31 @@ fn set() -> SigSet {
     }
 }
 
+/// Standard base64 (the export's text column), decoded.
+fn decode_base64(text: &str) -> String {
+    let value = |byte: u8| -> u32 {
+        match byte {
+            b'A'..=b'Z' => u32::from(byte - b'A'),
+            b'a'..=b'z' => u32::from(byte - b'a') + 26,
+            b'0'..=b'9' => u32::from(byte - b'0') + 52,
+            b'+' => 62,
+            _ => 63,
+        }
+    };
+    let bytes: Vec<u8> = text.bytes().filter(|byte| *byte != b'=').collect();
+    let mut out = Vec::new();
+    for chunk in bytes.chunks(4) {
+        let mut acc = 0_u32;
+        for (index, byte) in chunk.iter().enumerate() {
+            acc |= value(*byte) << (18 - 6 * index);
+        }
+        for index in 0..chunk.len().saturating_sub(1) {
+            out.push((acc >> (16 - 8 * index)) as u8);
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn zword(store: &Path, args: &[&str]) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_zword"))
         .args(args)
@@ -175,6 +200,37 @@ fn applied_signatures_name_functions_in_later_answers() {
     );
     let at = zword(&store, &["function-at", &id, "0x1012"]);
     assert!(at.to_string().contains("\"library_match\""), "{at}");
+
+    // A sweep of the binary names it as well: its plan is keyed by the
+    // applied signatures.
+    let tsv = scratch.0.join("export.tsv");
+    let exported = Command::new(env!("CARGO_BIN_EXE_zword"))
+        .args(["sweep-export", "--store"])
+        .arg(&store)
+        .arg(&id)
+        .arg("--output")
+        .arg(&tsv)
+        .args([
+            "--workers",
+            "1",
+            "--verbose",
+            "--no-annotations",
+            "--no-classes",
+        ])
+        .output()
+        .expect("running zword");
+    assert!(
+        exported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    let rows = std::fs::read_to_string(&tsv).unwrap();
+    let main_row = rows
+        .lines()
+        .find(|line| line.starts_with("0x1000\t"))
+        .expect("a row for 0x1000");
+    let text = decode_base64(main_row.split('\t').nth(2).unwrap());
+    assert!(text.contains("return lib_mix("), "{main_row}: {text}");
 
     // Without annotations the answer is the stored text, which names it.
     let raw = zword(&store, &["decompile", &id, "0x1000", "--no-annotations"]);
