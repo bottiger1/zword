@@ -60,6 +60,8 @@ pub const MAX_LINES: usize = 20_000;
 const MAX_ROUNDS: usize = 16;
 /// Steps kept in a fact's chain.
 const MAX_CHAIN: usize = 8;
+/// Other functions' evidence kept for later answers in one process.
+const MAX_CACHED_BODIES: usize = 16_384;
 
 /// How the stored text declares a variable.
 #[derive(Debug, Clone, PartialEq)]
@@ -1251,14 +1253,39 @@ impl<'s> Stored<'s> {
 
 impl World for Stored<'_> {
     fn text(&self, entry: u64) -> Option<Text> {
-        let (artifact, lines) = fields::stored_text(self.session, entry)?;
-        if lines.len() > MAX_LINES {
-            return None;
-        }
-        Some(Text {
-            artifact,
-            body: Arc::new(Body::read(&lines, entry, self.pointer_bytes)),
-        })
+        // A text never changes under its artifact ID, so its evidence is
+        // read once per process for every answer that reaches it.
+        type Key = (String, u64, String, u64);
+        type Bodies = std::sync::Mutex<HashMap<Key, Option<Arc<Body>>>>;
+        static BODIES: std::sync::OnceLock<Bodies> = std::sync::OnceLock::new();
+        let (artifact, graph) = fields::stored_pin(self.session, entry)?;
+        let key = (
+            self.session.binary_id.to_owned(),
+            entry,
+            artifact.clone(),
+            self.pointer_bytes,
+        );
+        let bodies = BODIES.get_or_init(Default::default);
+        let known = bodies
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key)
+            .cloned();
+        let body = match known {
+            Some(body) => body,
+            None => {
+                let body = fields::pinned_lines(self.session, entry, &artifact, &graph)
+                    .filter(|lines| lines.len() <= MAX_LINES)
+                    .map(|lines| Arc::new(Body::read(&lines, entry, self.pointer_bytes)));
+                let mut bodies = bodies.lock().unwrap_or_else(|error| error.into_inner());
+                if bodies.len() >= MAX_CACHED_BODIES {
+                    bodies.clear();
+                }
+                bodies.insert(key, body.clone());
+                body
+            }
+        }?;
+        Some(Text { artifact, body })
     }
 
     fn callers(&self, entry: u64) -> Option<Vec<(u64, u64)>> {

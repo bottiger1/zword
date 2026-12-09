@@ -381,6 +381,7 @@ pub(crate) fn apply(
     definitions: &[SourceLine],
     function: &[SourceLine],
     neighbours: Option<&dyn flow::World>,
+    held: Option<&str>,
 ) -> Option<Applied> {
     if !has_types(set) {
         return None;
@@ -437,6 +438,11 @@ pub(crate) fn apply(
         .iter()
         .map(|(name, var)| (name.clone(), var.ty.clone()))
         .collect();
+    // A variable another layer types is not typed from elsewhere (nor
+    // carries a type).
+    if let Some(held) = held {
+        context.stated.entry(held.to_owned()).or_insert(Ty::Void);
+    }
     // The types the set states, carried to the variables that hold the
     // same values ([`flow`]).
     let body = Arc::new(flow::Body::read(function, entry, pointer_size));
@@ -447,9 +453,10 @@ pub(crate) fn apply(
         set.kind(store::SIGNATURE).next().is_some() || set.kind(store::VARIABLE).next().is_some();
     let travelled = set.memo(
         &format!(
-            "types.flow/{entry:x}/{artifact}/{}/{}",
+            "types.flow/{entry:x}/{artifact}/{}/{}/{}",
             function.len(),
-            neighbours.is_some()
+            neighbours.is_some(),
+            held.unwrap_or("")
         ),
         || {
             if !sources {
@@ -1997,6 +2004,7 @@ mod tests {
             &[],
             &lines,
             None,
+            None,
         )
         .unwrap();
         let mut out = String::new();
@@ -2096,6 +2104,7 @@ mod tests {
                 &definitions,
                 &lines,
                 None,
+                None,
             )
             .unwrap();
             let mut out = String::new();
@@ -2159,6 +2168,7 @@ mod tests {
             &lines,
             &[],
             &lines,
+            None,
             None,
         )
         .unwrap();

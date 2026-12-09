@@ -1492,6 +1492,13 @@ fn stored_lines(session: &Session<'_>, entry: u64) -> Option<Vec<SourceLine>> {
 
 /// [`stored_lines`] with the decompilation artifact they are read from.
 pub(crate) fn stored_text(session: &Session<'_>, entry: u64) -> Option<(String, Vec<SourceLine>)> {
+    let (artifact, graph) = stored_pin(session, entry)?;
+    let lines = pinned_lines(session, entry, &artifact, &graph)?;
+    Some((artifact, lines))
+}
+
+/// The decompilation and graph artifacts of the function's current text.
+pub(crate) fn stored_pin(session: &Session<'_>, entry: u64) -> Option<(String, String)> {
     let registered = pins()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -1499,20 +1506,29 @@ pub(crate) fn stored_text(session: &Session<'_>, entry: u64) -> Option<(String, 
         .filter(|(binary_id, _)| binary_id == session.binary_id)
         .map(|(_, pins)| pins.clone())
         .or_else(|| latest_sweep_pins(session));
-    let (artifact, graph) = match registered {
-        Some(pins) => pins.get(&entry)?.clone(),
-        None => crate::lookup::stored_current(session.root, session.binary_id, entry).ok()??,
-    };
+    match registered {
+        Some(pins) => pins.get(&entry).cloned(),
+        None => crate::lookup::stored_current(session.root, session.binary_id, entry).ok()?,
+    }
+}
+
+/// The lines of decompilation `artifact` of the function at `entry`.
+pub(crate) fn pinned_lines(
+    session: &Session<'_>,
+    entry: u64,
+    artifact: &str,
+    graph: &str,
+) -> Option<Vec<SourceLine>> {
     let (_, _, lines) = crate::decomp_store::read_pseudocode_source_lines(
         session.root,
         session.binary_id,
         entry,
-        &artifact,
-        Some(&graph),
+        artifact,
+        Some(graph),
         false,
     )
     .ok()?;
-    Some((artifact, lines))
+    Some(lines)
 }
 
 /// Whether the definition shown before a method holds every field of its
@@ -1701,6 +1717,32 @@ fn names(text: &str, name: &str) -> bool {
 /// of its class's structure, in `texts` (the shown text of the stored
 /// `lines`, the whole function). The rows of `classes.fields`, with the
 /// definition lines the text prints before the function.
+/// The register [`apply`] shows as `this` of a class in the function at
+/// `entry` whose whole text is `lines`.
+pub(crate) fn class_register(
+    session: &Session<'_>,
+    entry: u64,
+    lines: &[SourceLine],
+) -> Option<&'static str> {
+    if ["rcx", "rdi"]
+        .iter()
+        .all(|register| header(lines, entry, register).is_none())
+    {
+        return None;
+    }
+    let (index, model) = super::tools::prepared(session, false).ok()?.ok()?;
+    if model.is_empty() {
+        return None;
+    }
+    let (_, offset) = function_class(&model, &index, entry)?;
+    if offset != 0 {
+        return None;
+    }
+    let register = family(session, &index, &model)?.register;
+    header(lines, entry, register)?;
+    Some(register)
+}
+
 pub(super) fn apply(
     session: &Session<'_>,
     entry: u64,
@@ -1708,7 +1750,6 @@ pub(super) fn apply(
     texts: &mut [String],
     changed: &mut BTreeSet<usize>,
     hide_unused: bool,
-    typed: &[&str],
 ) -> Option<Value> {
     if texts.len() != lines.len() {
         return None;
@@ -1732,9 +1773,6 @@ pub(super) fn apply(
     }
     let family = family(session, index, model)?;
     let register = family.register;
-    if typed.contains(&register) {
-        return None;
-    }
     let header = header(lines, entry, register)?;
     let shown: Vec<&str> = texts.iter().map(String::as_str).collect();
     let found = body_occurrences(lines, &shown, &header, register)?;

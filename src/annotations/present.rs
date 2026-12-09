@@ -540,13 +540,6 @@ fn finish_inner(
     ) {
         summary.error = Some(format!("{error:#}"));
     }
-    // Layers that shape the answer next (classes) see what the types
-    // layer did.
-    if let Some(types) = &summary.types
-        && answer.is_object()
-    {
-        answer["types"] = types.clone();
-    }
     let subject = answer.get("address").and_then(parse_hex);
     let carried: Vec<(&str, Value)> = CARRIED
         .iter()
@@ -893,6 +886,12 @@ fn rewrite_decompilation(
             session.and_then(|session| crate::types::flow::Stored::new(session, pointer_bytes))
         })
         .flatten();
+    // The class layer's `this` keeps its class: a type carried to it
+    // from elsewhere is weaker evidence.
+    let held = match (typed && !function.is_empty(), session) {
+        (true, Some(session)) => crate::classes::fields::class_register(session, entry, function),
+        _ => None,
+    };
     let applied = if typed {
         crate::types::present::apply(
             set,
@@ -905,6 +904,7 @@ fn rewrite_decompilation(
             stored
                 .as_ref()
                 .map(|stored| stored as &dyn crate::types::flow::World),
+            held,
         )
     } else {
         None
