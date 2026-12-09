@@ -4426,13 +4426,19 @@ fn passing_blocks(function: &Function, plan: &Plan, graph: &Graph) -> Vec<Option
 /// return of a value the arms set. The entry is neither. A tail that no
 /// branch's arms meet at, and all of whose successors are tails, may be
 /// as long as `MAX_SHARED_TAIL_COST`: a chain of joins that ends in
-/// returns stays a nest of `if`s around them.
+/// returns stays a nest of `if`s around them. With `extended`, the arms
+/// of a branch also meet at its post-dominator when they branch again
+/// before it; `fired` is set when that keeps a tail where it would
+/// otherwise be copied.
+#[allow(clippy::too_many_arguments)]
 fn tails(
     function: &Function,
     plan: &Plan,
     graph: &Graph,
     joins: &[u32],
     readable: bool,
+    extended: bool,
+    fired: &mut bool,
     budget: &mut Budget,
 ) -> Result<(Vec<bool>, Vec<bool>), LimitHit> {
     const INFINITE: u32 = u32::MAX;
@@ -4537,18 +4543,37 @@ fn tails(
             .phis
             .iter()
             .any(|&phi| plan.kind[phi as usize] == Kind::Phi);
-        let diamond = source.preds.len() == 2
-            && joins.get(head as usize) == Some(&block)
+        // The arms of the branch that dominates the block meet here: its
+        // two predecessors are the arms, or (`extended`) every path from
+        // the branch reaches it, whatever branches the arms hold
+        // themselves.
+        let meets = joins.get(head as usize) == Some(&block);
+        let plain = meets
+            && source.preds.len() == 2
             && source
                 .preds
                 .iter()
                 .all(|&pred| pred == head || graph.dom.idom[pred as usize] == head);
+        let diamond = if extended {
+            meets && source.preds.len() >= 2
+        } else {
+            plain
+        };
+        let shares = |diamond: bool| total <= limit[slot] && ((total <= 1 && joined) || !diamond);
+        if diamond != plain
+            && block != 0
+            && finite
+            && source.preds.len() != 1
+            && shares(diamond) != shares(plain)
+        {
+            *fired = true;
+        }
         leaving[slot] = block != 0
             && finite
             && if source.preds.len() == 1 {
                 top == block
             } else {
-                total <= limit[slot] && ((total <= 1 && joined) || !diamond)
+                shares(diamond)
             };
     }
     let tail: Vec<bool> = (0..count)
@@ -4822,6 +4847,11 @@ pub fn build_declared(
     )
 }
 
+/// The tree with a short tail left where every path from a branch meets
+/// (`tails`, `extended`), when that layout needs no more `goto`s than the
+/// one that copies the tail into the arms; otherwise the copying one. A
+/// copied tail is exact C, and a join the structure can only reach by
+/// jumping is no likelier to be the source than the copies.
 #[allow(clippy::too_many_arguments)]
 fn build_inner(
     function: &Function,
@@ -4833,6 +4863,48 @@ fn build_inner(
     cycles: bool,
     structured: bool,
     declared: bool,
+) -> Result<Tree, EmitError> {
+    let mut fired = false;
+    let joined = build_layout(
+        function,
+        calls,
+        convention,
+        switches,
+        budget.clone(),
+        readable,
+        cycles,
+        structured,
+        declared,
+        true,
+        &mut fired,
+    );
+    if !fired && joined.is_ok() {
+        return joined;
+    }
+    let copied = build_layout(
+        function, calls, convention, switches, budget, readable, cycles, structured, declared,
+        false, &mut fired,
+    );
+    match (joined, copied) {
+        (Ok(joined), Ok(copied)) if copied.stats.gotos < joined.stats.gotos => Ok(copied),
+        (Ok(joined), _) => Ok(joined),
+        (Err(_), copied) => copied,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_layout(
+    function: &Function,
+    calls: &CallTable,
+    convention: Option<CallConvention>,
+    switches: &Switches,
+    budget: Budget,
+    readable: bool,
+    cycles: bool,
+    structured: bool,
+    declared: bool,
+    extended: bool,
+    fired: &mut bool,
 ) -> Result<Tree, EmitError> {
     let mut budget = budget;
     budget.enter(Stage::Emit);
@@ -4853,7 +4925,16 @@ fn build_inner(
     let blocks = function.blocks.len();
     let order = readable.then_some(graph.dom.rpo.as_slice());
     let joins = post_dominators(function, None, &[], &[], order, &mut budget)?;
-    let (tail, leaving) = tails(function, &plan, &graph, &joins, readable, &mut budget)?;
+    let (tail, leaving) = tails(
+        function,
+        &plan,
+        &graph,
+        &joins,
+        readable,
+        extended,
+        fired,
+        &mut budget,
+    )?;
     let passing = passing_blocks(function, &plan, &graph);
     // The innermost loop of each block.
     let mut innermost = vec![NONE; blocks];

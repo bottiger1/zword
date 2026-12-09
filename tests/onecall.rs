@@ -1541,6 +1541,36 @@ fn wide_stores_of_two_halves_print_as_two_stores() {
     }
 }
 
+/// `tests/fixtures/tails` (see its README): the code where the arms of
+/// an `if`/`else` meet prints once after it, also when an arm holds a
+/// branch of its own.
+#[test]
+fn a_tail_where_both_arms_meet_prints_once() {
+    for (file, [finish, both, diamond]) in [
+        ("tails.so", ["sub_14c0", "0x14e0", "0x1530"]),
+        ("tails.dll", ["sub_180001030", "0x180001040", "0x180001090"]),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/tails")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-tails-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for address in [both, diamond] {
+            let text = complete_row(&rows, file, address);
+            assert_eq!(
+                text.matches(&format!("{finish}(")).count(),
+                1,
+                "{file} {address}: {text}"
+            );
+            assert!(!text.contains("goto"), "{file} {address}: {text}");
+            assert!(text.contains("} else {"), "{file} {address}: {text}");
+        }
+    }
+}
+
 /// `tests/fixtures/sse_packed` (see its README): packed SSE arithmetic,
 /// compare masks, approximations and vectorised loops print as the
 /// intrinsics they compile from, with no opaque instruction left.
