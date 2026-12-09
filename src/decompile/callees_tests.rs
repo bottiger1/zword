@@ -22,6 +22,48 @@ fn printed_names_are_c_identifiers() {
     assert!(c_identifier(&"y".repeat(4000)).len() <= MAX_NAME_BYTES);
 }
 
+/// Operator functions keep which operator they are (the Itanium ABI's
+/// code), and a scope inside template arguments is no scope of the name.
+#[test]
+fn printed_names_keep_operators_and_template_arguments_apart() {
+    assert_eq!(
+        c_identifier("std::locale::operator=="),
+        "std::locale::operator_eq"
+    );
+    assert_eq!(
+        c_identifier("std::locale::operator!="),
+        "std::locale::operator_ne"
+    );
+    assert_eq!(c_identifier("operator delete[]"), "operator_da");
+    assert_eq!(c_identifier("operator new"), "operator_nw");
+    assert_eq!(
+        c_identifier("std::less<int>::operator()"),
+        "std::less_int::operator_cl"
+    );
+    assert_eq!(c_identifier("A::operator< <int>"), "A::operator_lt_int");
+    assert_eq!(c_identifier("operator int"), "operator_int");
+    assert_eq!(c_identifier("operatorX"), "operatorX");
+    assert_eq!(c_identifier("cooperator=="), "cooperator");
+    assert_eq!(
+        c_identifier("std::vector<int, std::allocator<int> >::push_back"),
+        "std::vector_int_std_allocator_int::push_back"
+    );
+    // A name the name-only decoder leaves alone is decoded in full.
+    assert_eq!(
+        display_name("_ZNKSt6localeeqERKS_", "elf"),
+        "std::locale::operator_eq"
+    );
+    assert_eq!(
+        display_name(
+            "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE10_M_disposeEv",
+            "elf"
+        ),
+        "std::__cxx11::basic_string_char_std_char_traits_char_std_allocator_char::_M_dispose"
+    );
+    // Special names name no function.
+    assert_eq!(display_name("_ZTV6Widget", "elf"), "_ZTV6Widget");
+}
+
 #[test]
 fn go_names_map_each_character_to_one_identifier_character() {
     // Spelled by hand, one `_` per character outside [A-Za-z0-9_].

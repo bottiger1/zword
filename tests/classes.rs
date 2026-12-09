@@ -320,8 +320,8 @@ fn declarations_take_parameter_types_from_the_own_symbol() {
         // void *operator new(zw_size n)
         (
             "_Znwm",
-            "uint64_t _Znwm(unsigned long rdi) {",
-            "uint64_t _Znwm(unsigned long x0) {",
+            "uint64_t operator_nw(unsigned long rdi) {",
+            "uint64_t operator_nw(unsigned long x0) {",
         ),
     ];
     for (fixture_name, column) in [("hier-gcc-O2", 0), ("hier-macho-O2.dylib", 1)] {

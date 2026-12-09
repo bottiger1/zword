@@ -77,7 +77,7 @@ const ARC_CONTRACT_NAMES_VERSION: &str = "callee-names-v11";
 /// graph artifacts and function indexes keep their identifiers. Bump it in
 /// every change that alters what a native profile prints, so results stored
 /// by an earlier build are recomputed instead of served.
-pub const FORK_REVISION: &str = "fork/51";
+pub const FORK_REVISION: &str = "fork/52";
 /// Symbol rows read in all.
 const MAX_SYMBOL_ROWS: usize = 1_000_000;
 /// Name text kept from the symbol tables in all.
@@ -869,24 +869,59 @@ pub fn c_identifier(name: &str) -> String {
     let mut out = String::new();
     let bytes = name.as_bytes();
     let mut index = 0;
+    // Template arguments open: their `::` is no scope of the name.
+    let mut angles = 0_usize;
+    // Characters that are not allowed were passed since the last one that
+    // was: one `_` stands for them before the next allowed character, and
+    // none before `::`.
+    let mut skipped = false;
     while index < bytes.len() && out.len() < MAX_NAME_BYTES {
         let byte = bytes[index];
+        // An operator function keeps which operator it is, as the ABI's
+        // code: `operator==` is `operator_eq`, never one `operator` for all.
+        if byte == b'o'
+            && name[index..].starts_with("operator")
+            && (index == 0
+                || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_'))
+            && let Some((code, length)) = operator_code(&name[index + "operator".len()..])
+        {
+            if std::mem::take(&mut skipped) && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push_str("operator_");
+            out.push_str(code);
+            index += "operator".len() + length;
+            continue;
+        }
+        if byte == b'<' {
+            angles += 1;
+        } else if byte == b'>' {
+            angles = angles.saturating_sub(1);
+        }
         if byte.is_ascii_alphanumeric() || byte == b'_' {
+            if std::mem::take(&mut skipped) && !out.ends_with('_') {
+                out.push('_');
+            }
             out.push(byte as char);
         } else if byte == b':'
+            && angles == 0
             && bytes.get(index + 1) == Some(&b':')
             && !out.is_empty()
             && !out.ends_with(':')
             && index + 2 < bytes.len()
         {
+            skipped = false;
             out.push_str("::");
             index += 1;
-        } else if byte == b'~' && (out.is_empty() || out.ends_with("::")) {
+        } else if byte == b'~' && !skipped && (out.is_empty() || out.ends_with("::")) {
             out.push('~');
-        } else if !out.ends_with('_') {
-            out.push('_');
+        } else {
+            skipped = true;
         }
         index += 1;
+    }
+    if skipped && out.is_empty() {
+        out.push('_');
     }
     while out.ends_with(':') {
         out.pop();
@@ -1009,7 +1044,74 @@ pub fn display_name(raw: &str, format: &str) -> String {
     {
         return c_identifier(&text);
     }
+    // Templates, substitutions, operators and ABI tags: the full Itanium
+    // decoder (`classes::demangle`, c++filt's text), the entity's qualified
+    // name. A special name (`vtable for X`) names no function.
+    if name.starts_with("_Z")
+        && let Some(symbol) = crate::classes::demangle::itanium_symbol(name)
+        && symbol.special.is_none()
+    {
+        return c_identifier(&symbol.qualified);
+    }
     c_identifier(name)
+}
+
+/// The Itanium C++ ABI's code of the operator spelled at the start of
+/// `rest` (the text after `operator`), and the bytes it takes: the longest
+/// spelling wins.
+fn operator_code(rest: &str) -> Option<(&'static str, usize)> {
+    const OPERATORS: &[(&str, &str)] = &[
+        (" delete[]", "da"),
+        (" new[]", "na"),
+        (" delete", "dl"),
+        (" new", "nw"),
+        ("->*", "pm"),
+        ("<=>", "ss"),
+        ("<<=", "lS"),
+        (">>=", "rS"),
+        ("()", "cl"),
+        ("[]", "ix"),
+        ("->", "pt"),
+        ("==", "eq"),
+        ("!=", "ne"),
+        ("<=", "le"),
+        (">=", "ge"),
+        ("<<", "ls"),
+        (">>", "rs"),
+        ("&&", "aa"),
+        ("||", "oo"),
+        ("++", "pp"),
+        ("--", "mm"),
+        ("+=", "pL"),
+        ("-=", "mI"),
+        ("*=", "mL"),
+        ("/=", "dV"),
+        ("%=", "rM"),
+        ("&=", "aN"),
+        ("|=", "oR"),
+        ("^=", "eO"),
+        ("+", "pl"),
+        ("-", "mi"),
+        ("*", "ml"),
+        ("/", "dv"),
+        ("%", "rm"),
+        ("&", "an"),
+        ("|", "or"),
+        ("^", "eo"),
+        ("=", "aS"),
+        ("<", "lt"),
+        (">", "gt"),
+        ("!", "nt"),
+        ("~", "co"),
+        (",", "cm"),
+    ];
+    OPERATORS.iter().find_map(|(spelling, code)| {
+        let after = rest.strip_prefix(spelling)?;
+        // `operator newline` is no operator new.
+        let word = spelling.ends_with(|c: char| c.is_ascii_alphabetic());
+        (!word || !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+            .then_some((*code, spelling.len()))
+    })
 }
 
 impl CalleeNames {
