@@ -107,6 +107,13 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
     {
         return exact(effects);
     }
+    // x87 loads, stores, register moves, sign operations, partial
+    // remainders and compares, from IR schema 64 only.
+    if schema_version >= super::X87_IR_SCHEMA_VERSION
+        && let Some(effects) = super::x86_x87::lift(instruction)
+    {
+        return exact(effects);
+    }
     // SSE lane rearrangements, from IR schema 33 only (native profiles).
     if schema_version >= super::NATIVE_COVERAGE_IR_SCHEMA_VERSION
         && let Some(effects) = super::x86_simd_shuffle::lift(instruction)
@@ -149,7 +156,22 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
                 [Effect::Opaque { reason }] => reason.as_str(),
                 _ => "instruction semantics are not implemented",
             };
-            bounded_opaque(instruction, reason)
+            let (status, mut effects) = bounded_opaque(instruction, reason);
+            // From IR schema 64 the x87 registers and words are state: an
+            // x87 or MMX instruction left opaque may change any of them.
+            if schema_version >= super::X87_IR_SCHEMA_VERSION
+                && super::x86_x87::touches_state(instruction)
+                && let [Effect::BoundedOpaque { registers, .. }] = effects.as_mut_slice()
+            {
+                registers.extend(
+                    super::x86_x87::STATE_ROOTS
+                        .iter()
+                        .map(|&root| root.to_owned()),
+                );
+                registers.sort();
+                registers.dedup();
+            }
+            (status, effects)
         }
         lifted => lifted,
     }

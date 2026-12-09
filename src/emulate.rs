@@ -1085,6 +1085,10 @@ impl<'e, 'a> Run<'e, 'a> {
             machine.fs_base = THREAD_BASE;
             machine.gs_base = THREAD_BASE;
             machine.set("mxcsr", 0x1f80);
+            // The x87 control word FNINIT sets and the System V and
+            // Microsoft x64 conventions keep: every exception masked,
+            // double extended precision, round to nearest.
+            machine.set("x87_control", 0x037f);
         } else {
             machine.set("tpidr_el0", u128::from(THREAD_BASE));
             machine.set("tpidrro_el0", u128::from(THREAD_BASE));
@@ -1198,9 +1202,9 @@ impl<'e, 'a> Run<'e, 'a> {
                 image,
                 // AArch64 code lifts with the newest A64 schema (system
                 // instructions, IR schema 47); x86-64 with the newest x86
-                // one (VEX.128 and FMA3, IR schema 63).
+                // one (x87, IR schema 64).
                 schema: if convention.x86() {
-                    crate::ir::X86_VEX_IR_SCHEMA_VERSION
+                    crate::ir::X87_IR_SCHEMA_VERSION
                 } else {
                     // Interleaved structures and signed register-offset
                     // loads (IR schema 60) over the system schema 47.

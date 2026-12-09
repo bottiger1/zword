@@ -933,6 +933,8 @@ fn effect_access(
                 Writes::Many(Box::new([root, status]))
             };
         }
+        // IR schema 64, which the legacy SSA never reads.
+        Effect::X87 { .. } => return Err(SsaIssue::SourceSchema),
         Effect::X86FusedMultiplyAdd {
             op,
             bits,
@@ -1510,8 +1512,10 @@ fn value_reads<'a>(
                 let variable = location_variable(location, reads);
                 reads.insert(variable);
             }
-            // IR schema 47, which the legacy SSA never reads.
-            Value::Aarch64Intrinsic { .. } => return Err(SsaIssue::SourceSchema),
+            // IR schemas 47 and 64, which the legacy SSA never reads.
+            Value::Aarch64Intrinsic { .. } | Value::X87 { .. } => {
+                return Err(SsaIssue::SourceSchema);
+            }
             Value::ReadMemoryLanes {
                 address,
                 bits,

@@ -6044,14 +6044,26 @@ impl Printer<'_> {
         }
         // Floating-point operators print the operation of the default
         // MXCSR state; NaN payloads are not part of what they say.
-        if self.floats && float::prints_float_operations(self.function, self.tree) {
+        // x87 operators print the operation of the default control word,
+        // on a register stack that never faults.
+        let sse = self.floats && float::prints_float_operations(self.function, self.tree);
+        let x87 = self.floats && float::prints_x87_operations(self.function, self.tree);
+        if sse {
             parts.push(
                 "default MXCSR (round to nearest, exceptions masked); NaN payloads unspecified"
                     .to_owned(),
             );
-            if float::prints_fast_math_equality(self.function, self.tree) {
-                parts.push("compares assume no NaN operands (fast floating-point)".to_owned());
+        }
+        if x87 {
+            if !sse {
+                parts.push("NaN payloads unspecified".to_owned());
             }
+            parts.push(
+                "default x87 control word; x87 stack neither overflows nor underflows".to_owned(),
+            );
+        }
+        if (sse || x87) && float::prints_fast_math_equality(self.function, self.tree) {
+            parts.push("compares assume no NaN operands (fast floating-point)".to_owned());
         }
         // System V passes integer and floating-point arguments in two
         // register sequences: without a prototype the order between them

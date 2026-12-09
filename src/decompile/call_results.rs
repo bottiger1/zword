@@ -44,13 +44,15 @@ use crate::ir::CallConvention;
 ///
 /// The floating-point and vector return registers count too: a result of
 /// class SSE is returned in XMM0 and XMM1 (System V psABI, "Returning of
-/// Values"), a floating-point one in XMM0 (Microsoft x64, "Return
+/// Values", an x87 one in ST0), a floating-point one in XMM0 (Microsoft x64, "Return
 /// values"), a floating-point or HFA/HVA result in V0 to V3 (AAPCS64,
 /// "Result Return"), and Go's register ABI assigns floating-point results
 /// to X0-X14 on amd64 and F0-F15 on arm64.
 pub fn extra_result_registers(convention: CallConvention) -> &'static [&'static str] {
     match convention {
-        CallConvention::SysvAmd64 => &["rdx", "xmm0", "xmm1"],
+        // System V returns a `long double` in ST0 (a complex one in ST0
+        // and ST1).
+        CallConvention::SysvAmd64 => &["rdx", "xmm0", "xmm1", "st0", "st1"],
         CallConvention::MicrosoftX64 => &["xmm0"],
         // i386: a 64-bit result in EDX:EAX.
         CallConvention::I386(_) => &["edx"],

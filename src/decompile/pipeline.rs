@@ -1397,6 +1397,12 @@ pub(crate) fn native(
             if profile.reports_unrendered_xmm_results() || sysv_float {
                 super::xmm_results::report(&ir, &mut function, float_abi);
             }
+            // So does a `long double` result left in ST0.
+            if sysv_float {
+                super::x87_results::report(&mut function);
+            }
+            // The x87 status word left in the return register is none.
+            super::x87_results::forget_returned_status(&mut function);
             // Simplification spends what construction left of the
             // function's budget. At a cap it stops with a valid, partially
             // simplified function and records the issue itself.

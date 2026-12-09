@@ -19,7 +19,7 @@ use crate::ir::{
     MIPS_O32_IR_SCHEMA_VERSION, NATIVE_COVERAGE_IR_SCHEMA_VERSION, PPU_CONDITION_IR_SCHEMA_VERSION,
     R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION, R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION,
     R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION, SPU_LOCAL_STORE_IR_SCHEMA_VERSION,
-    X86_VEX_IR_SCHEMA_VERSION, decode_hex_into, graph_has_aarch64_aes, graph_has_aarch64_pe_gaps,
+    X87_IR_SCHEMA_VERSION, decode_hex_into, graph_has_aarch64_aes, graph_has_aarch64_pe_gaps,
     graph_has_aarch64_system, graph_has_aarch64_vector_compare_add, graph_has_mips_hi_lo,
     graph_has_modeled_dit, graph_has_x86_packed_arithmetic, graph_has_x86_packed_convert,
     graph_has_x86_vex_extract, graph_has_x86_xmm_argument_write, supports_schema,
@@ -805,10 +805,10 @@ const fn native_row(id: ProfileId, ir_schema: u32) -> SemanticProfile {
     }
 }
 
-// The x86-64 rows lift with the newest x86 schema (VEX.128 and FMA3, IR
-// schema 63), which lifts everything schemas 46, 48, 61 and 62 do.
+// The x86-64 rows lift with the newest x86 schema (x87, IR schema 64),
+// which lifts everything schemas 46, 48, 61, 62 and 63 do.
 static X86_VEX_EXTRACT: SemanticProfile =
-    native_row(X86_VEX_EXTRACT_PROFILE, X86_VEX_IR_SCHEMA_VERSION);
+    native_row(X86_VEX_EXTRACT_PROFILE, X87_IR_SCHEMA_VERSION);
 
 /// Dispatch rows after the x86 VEX dispatcher, in id order.
 static SYSTEM_DISPATCH: [SemanticProfile; 2] = [
@@ -823,24 +823,24 @@ static SYSTEM_DISPATCH: [SemanticProfile; 2] = [
 ];
 
 static X86_PACKED_CONVERT: SemanticProfile =
-    native_row(X86_PACKED_CONVERT_PROFILE, X86_VEX_IR_SCHEMA_VERSION);
+    native_row(X86_PACKED_CONVERT_PROFILE, X87_IR_SCHEMA_VERSION);
 
 static PE_CATCH_CONTINUATION: SemanticProfile =
-    native_row(PE_CATCH_CONTINUATION_PROFILE, X86_VEX_IR_SCHEMA_VERSION);
+    native_row(PE_CATCH_CONTINUATION_PROFILE, X87_IR_SCHEMA_VERSION);
 
 static X86_FLOAT_VALUES: SemanticProfile =
-    native_row(X86_FLOAT_VALUES_PROFILE, X86_VEX_IR_SCHEMA_VERSION);
+    native_row(X86_FLOAT_VALUES_PROFILE, X87_IR_SCHEMA_VERSION);
 
 static X86_CARRIED_LOAD: SemanticProfile =
-    native_row(X86_CARRIED_LOAD_PROFILE, X86_VEX_IR_SCHEMA_VERSION);
+    native_row(X86_CARRIED_LOAD_PROFILE, X87_IR_SCHEMA_VERSION);
 
 static I386_ABI: SemanticProfile = native_row(I386_ABI_PROFILE, I386_ABI_IR_SCHEMA_VERSION);
 
 static X86_GUARD_DISPATCH: SemanticProfile =
-    native_row(X86_GUARD_DISPATCH_PROFILE, X86_VEX_IR_SCHEMA_VERSION);
+    native_row(X86_GUARD_DISPATCH_PROFILE, X87_IR_SCHEMA_VERSION);
 
 static PE_RESOURCE_CALLS: SemanticProfile =
-    native_row(PE_RESOURCE_CALLS_PROFILE, X86_VEX_IR_SCHEMA_VERSION);
+    native_row(PE_RESOURCE_CALLS_PROFILE, X87_IR_SCHEMA_VERSION);
 
 static AARCH64_PE_GAPS: SemanticProfile =
     native_row(AARCH64_PE_GAPS_PROFILE, AARCH64_PE_GAPS_IR_SCHEMA_VERSION);
@@ -2998,8 +2998,8 @@ mod tests {
         assert_eq!(macho_cleanup_branch_dit().ir_schema, 37);
         assert_eq!(macho_darwin_stack_check_x12_dispatch().ir_schema, 44);
         assert_eq!(aarch64_aes_dispatch().ir_schema, 45);
-        assert_eq!(before_readable().ir_schema, 63);
-        assert_eq!(current().ir_schema, 63);
+        assert_eq!(before_readable().ir_schema, 64);
+        assert_eq!(current().ir_schema, 64);
         assert_eq!(go_recovery().ir_schema, native.ir_schema);
         assert_eq!(before_readable().ssa_schema, native.ssa_schema);
         assert_eq!(
@@ -3055,7 +3055,7 @@ mod tests {
         for id in [0x3049, 0xb049, 0x1b049] {
             let row = profile(id).expect("published twin of row 73");
             assert_eq!(base_profile_id(row.id), PE_CATCH_CONTINUATION_PROFILE);
-            assert_eq!(row.ir_schema, 63);
+            assert_eq!(row.ir_schema, 64);
             assert!(row.renders_pe_catch_continuations());
             assert!(row.reports_unrendered_xmm_results());
             assert!(!row.carries_registers_through_loads());
@@ -3074,7 +3074,7 @@ mod tests {
         for id in [0x3048, 0xb048, 0x1b048] {
             let row = profile(id).expect("twin of row 72");
             assert_eq!(base_profile_id(row.id), X86_PACKED_CONVERT_PROFILE);
-            assert_eq!(row.ir_schema, 63);
+            assert_eq!(row.ir_schema, 64);
             assert!(!row.renders_pe_catch_continuations());
             assert!(!row.carries_registers_through_loads());
         }
@@ -3274,7 +3274,7 @@ mod tests {
 
         let row = x86_carried_load();
         assert_eq!(row.id, 75);
-        assert_eq!(row.ir_schema, 63);
+        assert_eq!(row.ir_schema, 64);
         assert!(row.carries_registers_through_loads());
         assert!(row.reports_unrendered_xmm_results());
         assert_eq!(profile(75), Some(row));
@@ -3849,7 +3849,7 @@ mod tests {
                 assert_eq!(slot.id, id);
                 assert_eq!(profile(id), Some(slot));
                 assert_eq!(base_profile_id(id), row);
-                assert_eq!(slot.ir_schema, 63);
+                assert_eq!(slot.ir_schema, 64);
                 assert_eq!(slot.renders_pe_catch_continuations(), catch, "{id:#x}");
                 assert_eq!(slot.renders_xmm_values(), xmm, "{id:#x}");
                 assert_eq!(slot.carries_registers_through_loads(), carried, "{id:#x}");
@@ -3896,12 +3896,12 @@ mod tests {
         // before.
         let row = x86_packed_convert();
         assert_eq!(row.id, 72);
-        assert_eq!(row.ir_schema, 63);
+        assert_eq!(row.ir_schema, 64);
         assert_eq!(profile(72), Some(row));
         assert_eq!(for_graph(row, &graph), row);
         let selected = for_graph(current(), &graph);
         assert_eq!(base_profile_id(selected.id), X86_FLOAT_VALUES_PROFILE);
-        assert_eq!(selected.ir_schema, 63);
+        assert_eq!(selected.ir_schema, 64);
         assert!(selected.is_readable() && selected.has_call_site_evidence());
         assert!(!selected.has_aarch64_signed_add());
         assert_eq!(profile(selected.id), Some(selected));

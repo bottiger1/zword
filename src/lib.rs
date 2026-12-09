@@ -217,6 +217,7 @@ pub mod wasm_sweep;
 #[cfg(windows)]
 pub mod windows_path_trust;
 pub mod x86_32_abi;
+pub(crate) mod x87_float;
 pub mod xbe;
 pub mod xdvdfs;
 pub mod xnu_plist;

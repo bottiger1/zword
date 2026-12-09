@@ -1355,6 +1355,9 @@ pub fn run(function: &mut Function, options: &Options) -> Stats {
         // the second a constant branch for constant propagation to fold.
         if options.conditions {
             super::float_branches::run(function);
+            // An x87 partial remainder loop leaves a constant branch the
+            // same way.
+            super::x87_remainder::run(function);
         }
         if !options.constants {
             break;

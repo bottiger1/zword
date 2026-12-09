@@ -19,9 +19,48 @@ use super::*;
 use crate::decompile::hir::{FloatPred, ValueOp};
 use crate::ir::X86FloatOp;
 
-/// The C type of a lane.
+/// The C type of a lane: an x87 register's 80 bits are `long double`.
 pub(super) fn float_type(bits: u16) -> &'static str {
-    if bits == 32 { "float" } else { "double" }
+    match bits {
+        32 => "float",
+        80 => "long double",
+        _ => "double",
+    }
+}
+
+/// The C name of a `<math.h>` function on a lane: `name` suffixed `f` for
+/// `float` and `l` for `long double`.
+fn math_name(name: &str, bits: u16) -> String {
+    match bits {
+        32 => format!("{name}f"),
+        80 => format!("{name}l"),
+        _ => name.to_owned(),
+    }
+}
+
+/// The name of the helper that gives a lane's bits as an integer.
+fn bits_helper(bits: u16) -> &'static str {
+    match bits {
+        32 => "__float_bits",
+        80 => "__long_double_bits",
+        _ => "__double_bits",
+    }
+}
+
+/// The name of the helper that reads an integer's bits as a lane.
+fn from_bits_helper(bits: u16) -> &'static str {
+    match bits {
+        32 => "__float_from_bits",
+        _ => "__double_from_bits",
+    }
+}
+
+/// Whether `id` is the function's entry value of the x87 control word:
+/// the default one the assumptions line states.
+fn entry_x87_control(function: &Function, id: ValueId) -> bool {
+    matches!(function.value(id).op, Op::LiveIn(var)
+        if matches!(&function.vars.get(usize::from(var)).map(|var| &var.variable),
+            Some(crate::ssa::Variable::Register { root }) if root.as_str() == "x87_control"))
 }
 
 /// The operation, lane width and integer width of a value intrinsic that is
@@ -46,9 +85,15 @@ pub(super) fn x86_float_op(
     }
 }
 
-/// The lane width of a value an x86 SSE scalar operation gives as a lane
-/// (not a comparison's flags or a conversion's integer).
+/// The lane width of a value an x86 SSE scalar or x87 operation gives as
+/// a lane (not a comparison's flags or a conversion's integer).
 pub(super) fn lane_bits(function: &Function, id: ValueId) -> Option<u16> {
+    // An x87 register's value, whatever gives it: the IR has no other
+    // 80-bit values.
+    let value = function.value(id);
+    if value.bits == 80 && value.class == Class::Int {
+        return Some(80);
+    }
     let (op, bits, _) = x86_float_op(function, id)?;
     (!op.is_comparison() && !op.to_integer() && !op.gives_mask() && !op.is_packed()).then_some(bits)
 }
@@ -105,7 +150,7 @@ pub(super) fn float_vars(function: &Function, tree: &Tree) -> Vec<Option<u16>> {
         .blocks
         .iter()
         .flat_map(|block| block.phis.iter().copied())
-        .filter(|&phi| matches!(function.value(phi).bits, 32 | 64))
+        .filter(|&phi| matches!(function.value(phi).bits, 32 | 64 | 80))
         .collect();
     for &phi in &phis {
         lane[phi as usize] = Some(function.value(phi).bits);
@@ -166,11 +211,14 @@ pub(super) fn prints_fast_math_equality(function: &Function, tree: &Tree) -> boo
 
 /// Whether the function prints an x86 SSE scalar operation as C.
 pub(super) fn prints_float_operations(function: &Function, tree: &Tree) -> bool {
+    let sse = |id: ValueId| {
+        x86_float_op(function, id).is_some_and(|(op, bits, _)| !op.is_x87() && bits != 80)
+    };
     (0..function.values.len() as ValueId).any(|id| {
         // A relation prints the compare's operands in place of the compare.
         let operation = match function.value(id).op {
-            Op::FloatCmp { compare, .. } => x86_float_op(function, compare).is_some(),
-            _ => x86_float_op(function, id).is_some(),
+            Op::FloatCmp { compare, .. } => sse(compare),
+            _ => sse(id),
         };
         operation
             && tree
@@ -180,9 +228,37 @@ pub(super) fn prints_float_operations(function: &Function, tree: &Tree) -> bool 
     })
 }
 
+/// Whether the function prints an x87 operation or compare as C: its
+/// values follow from the default x87 control word and a register stack
+/// that never overflows or underflows (the lifter's model of it).
+pub(super) fn prints_x87_operations(function: &Function, tree: &Tree) -> bool {
+    (0..function.values.len() as ValueId).any(|id| {
+        let compare = match function.value(id).op {
+            Op::FloatCmp { compare, .. } => compare,
+            _ => id,
+        };
+        x86_float_op(function, compare).is_some_and(|(op, bits, _)| op.is_x87() || bits == 80)
+            && tree
+                .kind
+                .get(id as usize)
+                .is_some_and(|kind| *kind != Kind::Skip)
+    })
+}
+
 /// A lane constant as a C literal that reads back to the same bits:
-/// `0.5f`, `-2.0`; `None` for a NaN, an infinity or a subnormal number.
+/// `0.5f`, `-2.0`, `1.0L`; `None` for a NaN, an infinity or a subnormal
+/// number, and for a double extended value no double holds.
 fn float_literal(value: u128, bits: u16) -> Option<String> {
+    if bits == 80 {
+        let (double, inexact, _) =
+            crate::x87_float::round(value, 64, crate::x87_float::Rounding::Nearest)?;
+        // The double must also widen back to the same bits (a
+        // pseudo-denormal or a NaN payload would not).
+        return (!inexact && crate::x87_float::extend(double, 64) == Some(value))
+            .then(|| float_literal(double, 64))
+            .flatten()
+            .map(|text| format!("{text}L"));
+    }
     if bits == 32 {
         let float = f32::from_bits(value as u32);
         (float.is_finite() && (float == 0.0 || float.is_normal())).then(|| format!("{float:?}f"))
@@ -197,6 +273,9 @@ fn float_literal(value: u128, bits: u16) -> Option<String> {
 pub(super) fn exact_float_literal(value: u128, bits: u16) -> Option<String> {
     if let Some(text) = float_literal(value, bits) {
         return Some(text);
+    }
+    if bits == 80 {
+        return None;
     }
     let (sign, mantissa, exponent, suffix) = if bits == 32 {
         let raw = value as u32;
@@ -264,11 +343,7 @@ impl Printer<'_> {
         operation: bool,
     ) {
         let value = self.function.value(id);
-        let name = if bits == 32 {
-            "__float_bits"
-        } else {
-            "__double_bits"
-        };
+        let name = bits_helper(bits);
         self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
         line.text.push('(');
         if operation {
@@ -283,16 +358,19 @@ impl Printer<'_> {
     /// The value assigned to a variable of lanes of `bits`, printed as its
     /// operation.
     pub(super) fn lane_value(&mut self, line: &mut Line, id: ValueId, bits: u16) {
+        // A double extended value that is no operation's (a load, an x87
+        // register the function received) is printed as an operand of
+        // that type.
+        if bits == 80 && x86_float_op(self.function, id).is_none() {
+            self.lane_operand(line, id, bits, TERNARY);
+            return;
+        }
         if lane_bits(self.function, id) == Some(bits) {
             self.operation(line, id, TERNARY);
             return;
         }
         let value = self.function.value(id);
-        let name = if bits == 32 {
-            "__float_from_bits"
-        } else {
-            "__double_from_bits"
-        };
+        let name = from_bits_helper(bits);
         self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
         line.text.push('(');
         self.operation(line, id, TOP);
@@ -302,6 +380,18 @@ impl Printer<'_> {
     /// A value read as a lane of `bits`, binding at least as tightly as
     /// `min`.
     pub(super) fn lane_operand(&mut self, line: &mut Line, id: ValueId, bits: u16, min: u8) {
+        // A double extended load: through a `long double *`.
+        if bits == 80
+            && self.tree.var(id).is_none()
+            && self.function.value(id).bits == 80
+            && let Op::Load { addr, .. } = self.function.value(id).op
+            && !self.decls.pointer_loads.contains_key(&id)
+        {
+            self.deref_float = Some(bits);
+            self.dereference(line, id, bits, addr);
+            self.deref_float = None;
+            return;
+        }
         if self.float_bits(id) == Some(bits) {
             self.float_ok = true;
             self.operand(line, id, min);
@@ -348,11 +438,13 @@ impl Printer<'_> {
                 _ => {}
             }
         }
-        let name = if bits == 32 {
-            "__float_from_bits"
-        } else {
-            "__double_from_bits"
-        };
+        // A double extended value that is no operation's prints as it is.
+        if bits == 80 {
+            self.float_ok = true;
+            self.operand(line, id, min);
+            return;
+        }
+        let name = from_bits_helper(bits);
         self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
         line.text.push('(');
         self.operand(line, id, TOP);
@@ -613,6 +705,12 @@ impl Printer<'_> {
         }
         if let Some((crate::decompile::calls::SignOp::Negate, ..)) =
             crate::decompile::calls::sign_idiom(function, id)
+        {
+            return true;
+        }
+        // `-x` of FCHS, and a literal a load of a constant prints as.
+        if let Some((X86FloatOp::X87ChangeSign | X86FloatOp::X87Extend, ..)) =
+            x86_float_op(function, id)
         {
             return true;
         }
@@ -903,6 +1001,90 @@ impl Printer<'_> {
                         self.lane_operand(line, operand, bits, TERNARY + 1);
                     }
                 }
+                line.text.push(')');
+            }
+            // FLD of a single or double, FLD1 and FLDZ: the value widened
+            // to `long double`, exactly; FLD of a double extended value is
+            // that value.
+            (X86FloatOp::X87Extend, &[a]) => {
+                let from = self.bits(a);
+                if from == 80 {
+                    self.lane_operand(line, a, 80, min);
+                    return true;
+                }
+                if self.tree.var(a).is_none()
+                    && let Some(constant) = self.constant(a)
+                    && let Some(text) = crate::x87_float::extend(constant, from)
+                        .and_then(|extended| float_literal(extended, 80))
+                {
+                    self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
+                    return true;
+                }
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.cast(line, id, float_type(80));
+                self.lane_operand(line, a, from, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            // FST of a double extended value: the value itself.
+            (X86FloatOp::X87Round, &[a]) => self.lane_operand(line, a, 80, min),
+            // FST to a single or double: C's conversion, which rounds by
+            // the control word, the default one when the function did not
+            // change it.
+            (X86FloatOp::X87Round, &[a, control]) => {
+                if !entry_x87_control(function, control) {
+                    return false;
+                }
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.cite(line, control);
+                self.cast(line, id, float_type(bits));
+                self.lane_operand(line, a, 80, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            // FCHS: `-x`, which flips the sign bit alone as FCHS does.
+            (X86FloatOp::X87ChangeSign, &[a]) => {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.token(line, "-", TokenKind::Operator, value.origin, value.basis);
+                let inner = if self.leads_with_minus(a, bits) {
+                    PRIMARY
+                } else {
+                    UNARY
+                };
+                self.lane_operand(line, a, bits, inner);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (X86FloatOp::X87Absolute, &[a]) => {
+                let name = math_name("fabs", bits);
+                self.token(line, &name, TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                self.lane_operand(line, a, bits, TOP);
+                line.text.push(')');
+            }
+            // A complete remainder (`x87_remainder`): C's `fmod` (quotient
+            // truncated) or `remainder` (quotient rounded to even) of the
+            // lane type, both exact: `fmodl`, or `fmodf` and `fmod` of
+            // values widened and rounded back.
+            (X86FloatOp::Remainder { ieee }, &[a, b]) => {
+                let name = math_name(if ieee { "remainder" } else { "fmod" }, bits);
+                self.token(line, &name, TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                self.lane_operand(line, a, bits, TERNARY + 1);
+                line.text.push_str(", ");
+                self.lane_operand(line, b, bits, TERNARY + 1);
                 line.text.push(')');
             }
             (X86FloatOp::CompareOrdered | X86FloatOp::CompareUnordered, &[a, b]) => {

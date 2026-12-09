@@ -329,7 +329,8 @@ impl Renames {
             | Value::Arm32Add8Ge { .. }
             | Value::Arm32Select8 { .. }
             | Value::Aarch64Aes { .. }
-            | Value::Aarch64Intrinsic { .. } => None,
+            | Value::Aarch64Intrinsic { .. }
+            | Value::X87 { .. } => None,
         }
     }
 }

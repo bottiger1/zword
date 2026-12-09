@@ -2382,6 +2382,81 @@ fn avx_and_fma_forms_print_as_c() {
     }
 }
 
+/// `tests/fixtures/x87` (see its README): the partial remainder loops of
+/// `fmodf`, `fmod`, `fmodl` and `remainderf` print as those functions, and
+/// `long double` values as C's.
+#[test]
+fn x87_code_prints_as_c() {
+    for (file, expected) in [
+        (
+            "x87.so",
+            vec![
+                (
+                    "0x1650",
+                    "*(float*)rdx = fmodf(*(float*)rdi, *(float*)rsi);",
+                ),
+                (
+                    "0x1670",
+                    "*(double*)rdx = fmod(*(double*)rdi, *(double*)rsi);",
+                ),
+                ("0x1690", "long double v3 = fmodl(v2, v1);"),
+                ("0x16b0", "*(float*)rdx = fmodf(*(float*)rdi, 1.0f);"),
+                (
+                    "0x16d0",
+                    "*(float*)rdx = remainderf(*(float*)rdi, *(float*)rsi);",
+                ),
+                ("0x16f0", "*(long double*)rsi = (long double)*(float*)rdi;"),
+                (
+                    "0x16f0",
+                    "// assumes: NaN payloads unspecified; default x87 control word; x87 stack neither overflows nor underflows",
+                ),
+                ("0x1700", "*(double*)rsi = (double)*(long double*)rdi;"),
+                ("0x1710", "*(long double*)rsi = -*(long double*)rdi;"),
+                ("0x1720", "*(long double*)rsi = fabsl(*(long double*)rdi);"),
+                (
+                    "0x1730",
+                    "return (uint8_t)(*(long double*)rdi > *(long double*)rsi);",
+                ),
+            ],
+        ),
+        (
+            "x87.dll",
+            vec![
+                (
+                    "0x180001000",
+                    "*(float*)r8 = fmodf(*(float*)rcx, *(float*)rdx);",
+                ),
+                ("0x1800010c0", "*(long double*)rdx = -*(long double*)rcx;"),
+                (
+                    "0x1800010e0",
+                    "return (uint8_t)(*(long double*)rcx > *(long double*)rdx);",
+                ),
+                ("0x180001100", "*(long double*)rcx = *(long double*)rdx;"),
+            ],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/x87")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-x87_code_prints_as_c-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for (address, line) in expected {
+            let text = complete_row(&rows, file, address);
+            assert!(text.contains(line), "{file} {address}: {line}\n{text}");
+            assert!(!text.contains("__x86"), "{file} {address}\n{text}");
+        }
+        // A `long double` result the text cannot show leaves the function
+        // partial.
+        if file == "x87.so" {
+            let row = rows.iter().find(|row| row.0 == "0x1750").unwrap();
+            assert_eq!(row.1, "partial", "{row:?}");
+        }
+    }
+}
+
 #[test]
 fn decompile_prints_the_quiet_view_unless_asked_for_the_verbose_text() {
     let bytes =

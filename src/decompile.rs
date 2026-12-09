@@ -101,6 +101,8 @@ pub mod tailcall;
 pub mod tokens;
 pub(crate) mod try_regions;
 mod wide_stores;
+mod x87_remainder;
+mod x87_results;
 mod xmm_results;
 #[cfg(test)]
 mod xmm_values_tests;
@@ -937,8 +939,10 @@ fn render_instructions(
                     destination,
                     source,
                 } => expression.x86_bit_count(*op, destination, source),
-                // IR schema 33 only, which no legacy profile lifts.
-                Effect::X86Float { .. } | Effect::X86FusedMultiplyAdd { .. } => {
+                // IR schemas 33 and later only, which no legacy profile lifts.
+                Effect::X86Float { .. }
+                | Effect::X86FusedMultiplyAdd { .. }
+                | Effect::X87 { .. } => {
                     output.result.unknown(
                         Some(instruction.address),
                         "x86 floating-point effects are outside the legacy renderer",
@@ -2054,6 +2058,11 @@ impl Expression<'_> {
                 let operands: Vec<String> =
                     operands.iter().map(|operand| self.value(operand)).collect();
                 format!("aarch64_{}({})", op.name(), operands.join(", "))
+            }
+            Value::X87 { op, bits, operands } => {
+                let operands: Vec<String> =
+                    operands.iter().map(|operand| self.value(operand)).collect();
+                format!("x87_{op:?}{bits}({})", operands.join(", "))
             }
             Value::Aarch64Aes {
                 op,

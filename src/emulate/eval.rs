@@ -12,7 +12,8 @@ use crate::ir::{
     Aarch64Condition, Aarch64FloatFixedOp, Aarch64FloatOp, Aarch64PacOp, Aarch64RoundingMode,
     Aarch64SystemOp, BinaryOp, ControlTarget, Effect, EffectiveAddress, FlagRule, Location,
     PackedBinaryOp, RegisterName, RegisterSlice, SelectCondition, Value, X86BitCountOp,
-    X86BitUpdate, X86Flag, X86FloatOp, X86Repeat, X86StringOp, X86SystemOp, register_root_bits,
+    X86BitUpdate, X86Flag, X86FloatOp, X86Repeat, X86StringOp, X86SystemOp, X87Op,
+    register_root_bits,
 };
 
 use super::memory::{Access, Memory, MemoryError};
@@ -492,6 +493,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             | Value::Select { bits, .. } => *bits,
             Value::MultiplyHigh { .. } => 64,
             Value::Aarch64Intrinsic { op, .. } => op.result_bits(),
+            Value::X87 { bits, .. } => *bits,
             other => {
                 return Err(Stop::Unmodeled(format!(
                     "value {} is not evaluated",
@@ -654,6 +656,21 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 }
                 crate::ir::aarch64_intrinsic::evaluate(*op, &values)
                     .ok_or_else(|| Stop::Unmodeled("malformed AArch64 intrinsic".to_owned()))?
+            }
+            Value::X87 { op, bits, operands } => {
+                self.notes.float = true;
+                let mut values = Vec::with_capacity(operands.len());
+                for operand in operands {
+                    let width = Self::width(operand)?;
+                    values.push((self.value(operand)? & mask(width), width));
+                }
+                crate::x87_float::evaluate(*op, *bits, &values).ok_or_else(|| {
+                    Stop::Unmodeled(
+                        "an x87 value its operands do not determine (an incomplete partial \
+                         remainder, an invalid operation or an invalid encoding)"
+                            .to_owned(),
+                    )
+                })?
             }
             other => {
                 return Err(Stop::Unmodeled(format!(
@@ -1200,6 +1217,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 register,
                 operands,
             } => self.x86_fused(*op, *bits, register, operands)?,
+            Effect::X87 { op, operands } => self.x87_status(*op, operands)?,
             Effect::Aarch64PointerAuth {
                 op,
                 pointer,
@@ -1846,6 +1864,85 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             }
             other => return Err(Stop::Unmodeled(format!("flag rule {other:?}"))),
         })
+    }
+
+    /// The x87 status word after an x87 instruction: TOP moved, the
+    /// condition codes set, and for a compare the arithmetic flags. The
+    /// exception flags are not tracked, as MXCSR's are not.
+    fn x87_status(&mut self, op: X87Op, operands: &[Value]) -> Result<(), Stop> {
+        self.notes.float = true;
+        let mut values = Vec::with_capacity(operands.len());
+        for operand in operands {
+            let width = Self::width(operand)?;
+            values.push(self.value(operand)? & mask(width));
+        }
+        let old = self.machine.register("x87_status");
+        let top = ((old >> 11) as i16 - i16::from(op.stack())).rem_euclid(8) as u128;
+        // C0 (bit 8), C1 (9), C2 (10) and C3 (14).
+        let codes: u128 = 1 << 8 | 1 << 9 | 1 << 10 | 1 << 14;
+        let condition = |c0: bool, c1: bool, c2: bool, c3: bool| {
+            u128::from(c0) << 8 | u128::from(c1) << 9 | u128::from(c2) << 10 | u128::from(c3) << 14
+        };
+        let undetermined = || {
+            Stop::Unmodeled(
+                "an x87 result its operands do not determine (an incomplete partial remainder, \
+                 an invalid operation or an invalid encoding)"
+                    .to_owned(),
+            )
+        };
+        let kept = old & codes & !(1 << 9);
+        let codes_after = match (op, values.as_slice()) {
+            (X87Op::PartialRemainder { ieee }, &[a, b]) | (X87Op::Remainder { ieee }, &[a, b]) => {
+                let (_, quotient) = if matches!(op, X87Op::Remainder { .. }) {
+                    crate::x87_float::remainder(a, b, ieee)
+                } else {
+                    crate::x87_float::partial_remainder(a, b, ieee)
+                }
+                .ok_or_else(undetermined)?;
+                condition(
+                    quotient & 4 != 0,
+                    quotient & 1 != 0,
+                    false,
+                    quotient & 2 != 0,
+                )
+            }
+            (X87Op::Store { bits, .. }, &[value, control]) if bits != 80 => {
+                let rounding = crate::x87_float::Rounding::of_control(control);
+                let (_, _, away) =
+                    crate::x87_float::round(value, bits, rounding).ok_or_else(undetermined)?;
+                kept | u128::from(away) << 9
+            }
+            (X87Op::Compare { .. }, &[a, b]) => {
+                let order = crate::x87_float::compare(a, b).ok_or_else(undetermined)?;
+                let (zf, pf, cf) = match order {
+                    None => (true, true, true),
+                    Some(std::cmp::Ordering::Less) => (false, false, true),
+                    Some(std::cmp::Ordering::Equal) => (true, false, false),
+                    Some(std::cmp::Ordering::Greater) => (false, false, false),
+                };
+                self.pending.push(Pending::Flags(X86Flags {
+                    cf: Some(cf),
+                    pf: Some(pf),
+                    af: Some(false),
+                    zf: Some(zf),
+                    sf: Some(false),
+                    of: Some(false),
+                    df: self.machine.flags.df,
+                }));
+                kept
+            }
+            _ => kept,
+        };
+        // FNCLEX clears the exception flags (bits 0 to 5), the stack fault
+        // (6), the summary (7) and busy (15).
+        let old = if op == X87Op::ClearExceptions {
+            old & !0x80ff
+        } else {
+            old
+        };
+        let status = (old & !codes & !(7 << 11)) | top << 11 | codes_after;
+        self.write_root("x87_status", status);
+        Ok(())
     }
 
     fn x86_float(
@@ -2667,6 +2764,7 @@ fn value_name(value: &Value) -> &'static str {
         Value::PackedBinary { .. } => "packed_binary",
         Value::Aarch64Aes { .. } => "aarch64_aes",
         Value::Aarch64Intrinsic { .. } => "aarch64_intrinsic",
+        Value::X87 { .. } => "x87",
         Value::Select { .. } => "select",
     }
 }

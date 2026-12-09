@@ -1660,6 +1660,24 @@ impl<S: Sink> Lower<'_, S> {
                 let ge = self.fit(ge, 32)?;
                 self.value_op(ValueOp::Arm32Select8, &[left, right, ge], 32)
             }
+            Value::X87 { op, bits, operands } => {
+                if !crate::ir::x87_value_valid(*op, *bits, operands) {
+                    return Err(Stop::Malformed);
+                }
+                let mut args = Vec::with_capacity(operands.len());
+                for operand in operands {
+                    args.push(self.value(operand, depth)?);
+                }
+                self.value_op(
+                    ValueOp::X86Float {
+                        op: *op,
+                        bits: *bits,
+                        integer_bits: None,
+                    },
+                    &args,
+                    *bits,
+                )
+            }
             Value::Aarch64Intrinsic { op, operands } => {
                 let widths = op.operand_bits();
                 if !op.valid() || operands.len() != widths.len() {
@@ -2709,6 +2727,12 @@ fn value_reads<'a>(
                 }
                 pending.extend(operands.iter());
             }
+            Value::X87 { op, bits, operands } => {
+                if !crate::ir::x87_value_valid(*op, *bits, operands) {
+                    return Err(Stop::Malformed);
+                }
+                pending.extend(operands.iter());
+            }
             Value::Aarch64Aes {
                 op,
                 state,
@@ -2822,7 +2846,8 @@ pub(crate) fn x86_float_valid(
     } else {
         slice.low_bit == 0 && slice.bits == 128 && slice.root.starts_with("xmm")
     };
-    widths && integer && register
+    // The x87 operations are values (`Value::X87`), never this effect.
+    widths && integer && register && !op.is_x87()
 }
 
 fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>), Stop> {
@@ -2927,6 +2952,18 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                 root
             });
             writes.push(register("mxcsr_status"));
+        }
+        Effect::X87 { op, operands } => {
+            if !op.valid(operands) {
+                return Err(Stop::Malformed);
+            }
+            value_reads(operands, &mut reads)?;
+            reads.insert(register("x87_status"));
+            if op.writes_flags() {
+                writes.push(Variable::Flags);
+            }
+            // Last, so that `condense_status` drops it when nothing reads it.
+            writes.push(register("x87_status"));
         }
         Effect::X86FusedMultiplyAdd {
             op,
@@ -4403,6 +4440,14 @@ impl<'a> Builder<'a> {
                     && let Some(var) = lookup("xmm0")
                 {
                     result.push((RetLoc::Vector(var), var));
+                }
+                // ST0 at every System V return, where a `long double`
+                // result is (`x87_results`).
+                if kind == ReturnKind::X86
+                    && self.float_sites.sysv
+                    && let Some(var) = lookup("st0")
+                {
+                    result.push((RetLoc::Live(var), var));
                 }
                 if let Some(var) = memory {
                     result.push((RetLoc::Memory(var), var));

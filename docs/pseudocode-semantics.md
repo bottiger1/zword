@@ -335,6 +335,17 @@ IR schema 63 lifts the VEX-encoded 128-bit forms (AVX) of the SSE instructions s
 
 - A fused multiply-add rounds once, so it prints as C's `fma(a, b, c)` (`fmaf` for single precision), never as `a * b + c`; the negated forms negate an operand exactly: `fma(a, b, -c)` (VFMSUB), `fma(-a, b, c)` (VFNMADD), `fma(-a, b, -c)` (VFNMSUB). The packed forms print as `_mm_fmadd_pd`, `_mm_fmsub_ps`, `_mm_fnmadd_pd`, `_mm_fnmsub_ps`.
 - The evaluators stop at a fused multiply-add of a NaN operand (which NaN the processor propagates is not modeled).
+
+## x87 (x86-64, IR schema 64)
+
+IR schema 64 lifts the x87 loads and stores (`FLD` of a single, double or double extended value, of a register, `FLD1`, `FLDZ`; `FST`/`FSTP` to memory and to a register), `FXCH`, `FCHS`, `FABS`, `FPREM`, `FPREM1`, `FUCOMI`/`FCOMI` and their popping forms, `FNSTSW` and `FNCLEX`. The register stack is the registers `st0` to `st7` counted from the top: a push moves every register down one place, a pop moves every register up one place and the old `st0` to `st7`. The model assumes the stack never overflows or underflows (no stack fault). Values are `Value::X87` operations on 80-bit double extended values; every instruction ends with `Effect::X87`, which updates the status word `x87_status` (TOP, condition codes, exception flags) and, for a compare, the arithmetic flags. The control word `x87_control` is callee-saved; the emulator starts it at 0x037F. The other x87 instructions stay opaque, with the x87 registers among what they may change. The x86-64 rows lift with schema 64.
+
+- A double extended value is `long double`: `(long double)x` widens exactly, `(float)x` and `(double)x` round under the default control word (round to nearest), `-x` is `FCHS`, `fabsl(x)` is `FABS`, and a compare's relations print as C's relations of the two registers, as for `UCOMISS`.
+- The loop compilers emit for `fmod` (`fprem; fnstsw ax; test ah, 4; jne` back to the `fprem`) is the complete remainder of the value it entered with: the branch is proved to test C2 alone over every status word. Of two singles or two doubles stored back to their format it prints as `fmodf(a, b)` or `fmod(a, b)` (`remainderf`/`remainder` for `FPREM1`), else `fmodl`. These are exact.
+- The evaluators compute these operations exactly in software (`src/x87_float.rs`, checked against the processor) and stop where the operands do not determine the result: a partial remainder whose reduction the processor cuts short, and the NaN of an invalid operation.
+- System V returns a `long double` in `st0`, which the text cannot show: a value the function computes and leaves in `st0` at a return makes it partial (`x87 return value is not rendered`). After a call, `st0` and `st1` are the callee's results (`__result_st0()`).
+- The status word `FNSTSW AX` leaves in the integer return register at a return is no result under any convention: compilers store it there only to test its bits. The return treats the register as unknown, so that the status updates feeding it are not shown either.
+
 ## Floating-point results (System V AMD64)
 
 A System V x86-64 function returns a `float` or `double` in `xmm0`, and nothing in the code says whether a value left there is one. Every return observes `xmm0` (`src/decompile/emit.rs` `sysv_float_result`):

@@ -18,7 +18,7 @@
 
 use crate::ir::{
     BinaryOp, Effect, EffectiveAddress, FlagRule, Location, Value as IrValue, X86BitUpdate,
-    X86FloatOp,
+    X86FloatOp, X87Op,
 };
 use crate::ssa::Variable;
 
@@ -183,8 +183,16 @@ pub const CONSTANT_REMAINDER: RuleId = 113;
 /// An FMA3 fused multiply-add as a value (`x86_fused_value`).
 pub const X86_FUSED_VALUE: RuleId = 114;
 
+/// An x87 FUCOMI or FCOMI's flags as the compare of its two registers
+/// (`x87_compare_value`).
+pub const X87_COMPARE_VALUE: RuleId = 115;
+
+/// An x87 partial remainder loop as the complete remainder
+/// (`x87_remainder`).
+pub const X87_REMAINDER: RuleId = 116;
+
 /// One past the largest rule identifier.
-pub const RULE_ID_LIMIT: usize = 115;
+pub const RULE_ID_LIMIT: usize = 117;
 
 macro_rules! rule {
     ($id:ident, $kind:ident, $apply:ident) => {
@@ -285,6 +293,7 @@ pub static RULES: &[Rule] = &[
     rule!(X86_FLOAT_VALUE, Result, x86_float_value, condition),
     rule!(X86_PACKED_VALUE, Result, x86_packed_value, condition),
     rule!(X86_FUSED_VALUE, Result, x86_fused_value, condition),
+    rule!(X87_COMPARE_VALUE, Result, x87_compare_value, condition),
     rule!(X86_DIVIDE_VALUE, Result, x86_divide_value),
     rule!(X86_WIDE_MULTIPLY_VALUE, Result, x86_wide_multiply_value),
     rule!(UNSIGNED_CONSTANT_DIVISION, Bin, unsigned_constant_division),
@@ -1936,6 +1945,46 @@ fn x86_fused_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
         lo: 0,
         into: whole,
         v: lane_value,
+    }))
+}
+
+/// The flags of an x87 FUCOMI or FCOMI (IR schema 64) as the comparison of
+/// its two double extended registers ([`ValueOp::X86Float`] of
+/// [`X86FloatOp::CompareUnordered`] or [`X86FloatOp::CompareOrdered`] on
+/// 80 bits): ZF, PF and CF as COMISS sets them, the others clear. Once
+/// nothing reads the status word it also writes.
+fn x87_compare_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let Op::Result { of, index: 0 } = cx.op(v) else {
+        return None;
+    };
+    let (effect, reads, writes, args) = effect_of(cx, of)?;
+    let Effect::X87 {
+        op: X87Op::Compare { ordered, .. },
+        operands,
+    } = effect
+    else {
+        return None;
+    };
+    if writes.len() != 1 || cx.class(v) != Class::Flags {
+        return None;
+    }
+    let mut values = Vec::with_capacity(2);
+    for operand in &operands {
+        values.push(x86_float_source(cx, operand, 80, &reads, &args)?);
+    }
+    let name = cx.value_intrinsic(ValueOp::X86Float {
+        op: if ordered {
+            X86FloatOp::CompareOrdered
+        } else {
+            X86FloatOp::CompareUnordered
+        },
+        bits: 80,
+        integer_bits: None,
+    })?;
+    cx.consume(of);
+    Some(Action::Rewrite(Op::Intrinsic {
+        name,
+        args: values.into_boxed_slice(),
     }))
 }
 

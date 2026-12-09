@@ -151,6 +151,10 @@ pub enum IssueKind {
     /// reaches a call or a jump out of the function and the pseudocode does
     /// not show it (`xmm_results`).
     FloatCallArgumentNotRendered,
+    /// A value the function computes reaches a System V return in ST0,
+    /// where a `long double` result is, and the pseudocode does not show
+    /// it (`x87_results`).
+    X87ReturnNotRendered,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

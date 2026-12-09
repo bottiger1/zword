@@ -1029,6 +1029,7 @@ impl Machine {
             Value::MipsDivide { .. } => 32,
             Value::Aarch64Aes { .. } => 128,
             Value::Aarch64Intrinsic { op, .. } => op.result_bits(),
+            Value::X87 { bits, .. } => *bits,
             Value::PackedBinary { op, bits, .. } if packed_modeled(*op) => *bits,
             other => return unmodeled(value_name(other)),
         })
@@ -1214,6 +1215,16 @@ impl Machine {
                     values.push((self.value_at(operand, depth + 1)?, width));
                 }
                 aarch64_intrinsic(*op, &values)?
+            }
+            Value::X87 { op, bits, operands } => {
+                let mut values = Vec::with_capacity(operands.len());
+                for operand in operands {
+                    values.push((
+                        self.value_at(operand, depth + 1)?,
+                        Self::value_bits(operand)?,
+                    ));
+                }
+                x87_value(*op, *bits, &values)?
             }
             Value::Aarch64Aes {
                 op,
@@ -2190,6 +2201,30 @@ impl Machine {
                 staged.registers.push(("mxcsr_status".to_owned(), None));
                 self.stage_register(staged, index, register, value, false)?;
             }
+            // The x87 status word: what it holds after the instruction is
+            // not determined here (its exception flags are not modeled).
+            // A compare's flags are.
+            Effect::X87 { op, operands } => {
+                if !op.valid(operands) {
+                    return unmodeled("malformed x87 effect");
+                }
+                if op.writes_flags() {
+                    let flags = match (self.value(&operands[0])?, self.value(&operands[1])?) {
+                        (Some(a), Some(b)) => match crate::x87_float::compare(a, b) {
+                            Some(order) => ScalarFloat::flags(
+                                order == Some(std::cmp::Ordering::Less),
+                                order == Some(std::cmp::Ordering::Equal),
+                                order.is_none(),
+                            ),
+                            None => return unmodeled("an x87 compare of an invalid encoding"),
+                        },
+                        _ => FlagsValue::default(),
+                    };
+                    self.stage_flags(staged, index, flags);
+                }
+                staged.mark(Key::Register("x87_status".to_owned()), index);
+                staged.registers.push(("x87_status".to_owned(), None));
+            }
             // A packed conversion: each lane as the scalar one.
             Effect::X86Float {
                 op,
@@ -2629,7 +2664,16 @@ pub(crate) fn x86_scalar_float(
     left: u128,
     source: u128,
 ) -> Option<ScalarFloat> {
-    if !matches!(bits, 32 | 64) || op.is_packed() {
+    // An x87 compare (FUCOMI, FCOMI) of two double extended values.
+    if bits == 80 && op.is_comparison() {
+        let order = crate::x87_float::compare(left, source)?;
+        return Some(ScalarFloat::Compare {
+            less: order == Some(std::cmp::Ordering::Less),
+            equal: order == Some(std::cmp::Ordering::Equal),
+            unordered: order.is_none(),
+        });
+    }
+    if !matches!(bits, 32 | 64) || op.is_packed() || op.is_x87() {
         return None;
     }
     let single = bits == 32;
@@ -2988,6 +3032,9 @@ fn value_op(
         ValueOp::PackedBinary { op, lane_bits } if packed_modeled(*op) => {
             packed_compare_add(*op, operands, bits, *lane_bits)?
         }
+        ValueOp::X86Float { op, bits: lane, .. } if op.is_x87() && *lane == bits => {
+            x87_value(*op, bits, operands)?
+        }
         ValueOp::X86Float { op, bits: lane, .. } if op.fused_signs().is_some() => match operands {
             [(Some(a), _), (Some(b), _), (Some(c), _)] => Some(
                 x86_fused(*op, *lane, *a, *b, *c)
@@ -3035,6 +3082,25 @@ fn value_op(
         }
         other => return unmodeled(format!("value intrinsic {other:?}")),
     })
+}
+
+/// An x87 operation (`Value::X87` or its value intrinsic) of operands of
+/// the given widths: unknown when an operand is, and not modeled where the
+/// operands do not determine the value (an incomplete partial remainder,
+/// whose reduction the processor chooses) or the text does not model it
+/// (the NaN of an invalid operation).
+fn x87_value(op: X86FloatOp, bits: u16, operands: &[(Scalar, u16)]) -> Result<Scalar, Unmodeled> {
+    let mut known = Vec::with_capacity(operands.len());
+    for &(value, width) in operands {
+        match value {
+            Some(value) => known.push((value & mask(width), width)),
+            None => return Ok(None),
+        }
+    }
+    match crate::x87_float::evaluate(op, bits, &known) {
+        Some(value) => Ok(Some(value)),
+        None => unmodeled("an x87 value its operands do not determine"),
+    }
 }
 
 fn aarch64_aes(

@@ -48,6 +48,8 @@ mod x86_simd;
 mod x86_simd_shuffle;
 #[path = "x86_vex.rs"]
 mod x86_vex;
+#[path = "x86_x87.rs"]
+mod x86_x87;
 
 pub(crate) const LEGACY_IR_SCHEMA_VERSION: u32 = 7;
 pub(crate) const PREVIOUS_IR_SCHEMA_VERSION: u32 = 8;
@@ -142,6 +144,12 @@ pub(crate) const X86_PACKED_INTEGER_IR_SCHEMA_VERSION: u32 = 62;
 /// fused multiply-adds on XMM registers ([`Effect::X86FusedMultiplyAdd`])
 /// (x86-64 ELF and PE32+ graphs).
 pub(crate) const X86_VEX_IR_SCHEMA_VERSION: u32 = 63;
+/// The x87 loads, stores, register moves, sign operations, partial
+/// remainders, compares into EFLAGS and status-word stores (`crate::x86_x87`):
+/// the register stack as the registers `st0`..`st7` relative to the top,
+/// values as [`Value::X87`] and the status word updates as [`Effect::X87`]
+/// (x86-64 ELF and PE32+ graphs).
+pub(crate) const X87_IR_SCHEMA_VERSION: u32 = 64;
 
 pub use crate::x86_32_abi::{I386Basis, I386Call, I386Kind};
 
@@ -195,6 +203,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | X86_PACKED_ARITHMETIC_IR_SCHEMA_VERSION
             | X86_PACKED_INTEGER_IR_SCHEMA_VERSION
             | X86_VEX_IR_SCHEMA_VERSION
+            | X87_IR_SCHEMA_VERSION
     )
 }
 
@@ -599,8 +608,11 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
     {
         return 1;
     }
-    if crate::avr_ir::is_word_root(root) {
+    if crate::avr_ir::is_word_root(root) || is_x87_word_root(root) {
         return 16;
+    }
+    if x87_stack_index(root).is_some() {
+        return 80;
     }
     if root.starts_with("xmm")
         || root.starts_with("r5900_r")
@@ -627,6 +639,21 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
     } else {
         64
     }
+}
+
+/// The x87 register `st0`..`st7` a root names: the register that many
+/// places below the top of the register stack (IR schema 64).
+pub(crate) fn x87_stack_index(root: &str) -> Option<u8> {
+    match *root.as_bytes() {
+        [b's', b't', index @ b'0'..=b'7'] => Some(index - b'0'),
+        _ => None,
+    }
+}
+
+/// The x87 status word (`x87_status`) and control word (`x87_control`),
+/// 16 bits each (IR schema 64).
+pub(crate) fn is_x87_word_root(root: &str) -> bool {
+    matches!(root, "x87_status" | "x87_control")
 }
 
 pub(crate) fn aarch64_vector_index(root: &str) -> Option<u8> {
@@ -852,6 +879,17 @@ pub enum Value {
     /// operation names for it, and the result has `op.result_bits()` bits.
     Aarch64Intrinsic {
         op: Aarch64IntrinsicOp,
+        operands: Vec<Value>,
+    },
+    /// An x87 value operation (IR schema 64): `op` is
+    /// [`X86FloatOp::X87Extend`], [`X86FloatOp::X87Round`],
+    /// [`X86FloatOp::X87ChangeSign`], [`X86FloatOp::X87Absolute`] or
+    /// [`X86FloatOp::X87PartialRemainder`], `bits` the width of its result
+    /// and `operands` the register, memory or constant values it reads,
+    /// as the operation names them ([`x87_value_valid`]).
+    X87 {
+        op: X86FloatOp,
+        bits: u16,
         operands: Vec<Value>,
     },
     /// Evaluate both inputs in the pre-instruction state, then return the
@@ -1636,17 +1674,19 @@ impl CallConvention {
             // The MXCSR control fields (the pseudo-register `mxcsr`) are
             // callee-saved in the System V psABI (§3.2.1) and nonvolatile in
             // the Microsoft x64 convention; its status flags
-            // (`mxcsr_status`) are neither.
+            // (`mxcsr_status`) are neither. The same holds for the x87
+            // control word (`x87_control`) and status word.
             Self::SysvAmd64 => {
                 matches!(
                     root,
-                    "rsp" | "rbx" | "rbp" | "r12" | "r13" | "r14" | "r15" | "mxcsr"
+                    "rsp" | "rbx" | "rbp" | "r12" | "r13" | "r14" | "r15" | "mxcsr" | "x87_control"
                 )
             }
             Self::MicrosoftX64 => matches!(
                 root,
                 "rsp"
                     | "mxcsr"
+                    | "x87_control"
                     | "rbx"
                     | "rbp"
                     | "rdi"
@@ -2018,6 +2058,147 @@ pub enum X86FloatOp {
         negate_product: bool,
         negate_addend: bool,
     },
+    /// An x87 load (IR schema 64, [`Value::X87`]): the one operand, a
+    /// single (32 bits), double (64) or double extended (80) value, as the
+    /// double extended value of `bits` = 80 that FLD pushes. Exact; a
+    /// signaling NaN of 32 or 64 bits becomes quiet (FLD m32fp/m64fp),
+    /// one of 80 bits is copied unchanged.
+    X87Extend,
+    /// An x87 store (IR schema 64, [`Value::X87`]): the double extended
+    /// operand rounded to `bits` (32, 64 or 80) by the rounding control of
+    /// the second operand, the x87 control word, as FST/FSTP to memory
+    /// stores it. A NaN keeps its sign and top fraction bits and becomes
+    /// quiet; 80 bits is a copy.
+    X87Round,
+    /// FCHS (IR schema 64): the double extended operand with its sign bit
+    /// complemented.
+    X87ChangeSign,
+    /// FABS (IR schema 64): the double extended operand with its sign bit
+    /// cleared.
+    X87Absolute,
+    /// FPREM (`ieee` false) or FPREM1 (IR schema 64): the partial
+    /// remainder of the first double extended operand by the second. When
+    /// their exponents differ by less than 64 it is the remainder of the
+    /// quotient truncated (FPREM) or rounded to nearest even (FPREM1);
+    /// otherwise the Intel SDM lets the processor choose how far it
+    /// reduces (a number N from 32 to 63), so the value is not determined
+    /// by the operands.
+    X87PartialRemainder { ieee: bool },
+    /// The complete remainder of two lanes of `bits` (32, 64 or 80): C's
+    /// `fmodf`/`fmod`/`fmodl` (`ieee` false, the quotient truncated) or
+    /// `remainderf`/`remainder`/`remainderl` (`ieee`, the quotient rounded
+    /// to nearest even). Exact. Not an IR operation: it is the value an
+    /// FPREM or FPREM1 retried until the reduction is complete leaves
+    /// (`decompile::x87_remainder`).
+    Remainder { ieee: bool },
+}
+
+/// The x87 instruction an [`Effect::X87`] updates the status word for
+/// (IR schema 64), and the operands it reads.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum X87Op {
+    /// FLD m32fp/m64fp/m80fp, FLD ST(i), FLD1 and FLDZ: one operand, the
+    /// value loaded. Pushes. C1 is cleared; a 32- or 64-bit signaling NaN
+    /// raises invalid, a 32- or 64-bit denormal the denormal exception.
+    Load,
+    /// FST/FSTP to memory or to ST(i): `bits` is the destination width (80
+    /// for ST(i) and m80fp); the operands are ST(0) and, for 32 and 64
+    /// bits, the control word whose rounding the value takes. Pops when
+    /// `pop`. C1 is set when the value was rounded up and cleared
+    /// otherwise; rounding raises the precision, overflow, underflow and
+    /// invalid (signaling NaN) exceptions.
+    Store { bits: u16, pop: bool },
+    /// FXCH ST(i): no operands. C1 is cleared.
+    Exchange,
+    /// FNCLEX: no operands. Clears the exception flags, the stack fault,
+    /// the exception summary and the busy bit; C0 to C3 are undefined.
+    ClearExceptions,
+    /// FCHS: operand ST(0). C1 is cleared.
+    ChangeSign,
+    /// FABS: operand ST(0). C1 is cleared.
+    Absolute,
+    /// FPREM (`ieee` false) or FPREM1: operands ST(0) and ST(1). C2 is set
+    /// when the reduction is incomplete and cleared when it is complete,
+    /// and then C0, C3 and C1 are bits 2, 1 and 0 of the quotient. Invalid
+    /// for an infinite dividend, a zero divisor or a signaling NaN;
+    /// denormal and underflow as the Intel SDM lists them.
+    PartialRemainder { ieee: bool },
+    /// Never lifted: the status word the loop compilers emit around FPREM
+    /// (FPREM1) leaves, repeating it while C2 is set (the decompiler's
+    /// `x87_remainder`). Operands ST(0) and ST(1) on entry to the loop.
+    /// C2 is cleared, C0, C3 and C1 are bits 2, 1 and 0 of the quotient of
+    /// the complete remainder, and the exceptions are those of the
+    /// repeated instruction.
+    Remainder { ieee: bool },
+    /// FUCOMI/FUCOMIP (`ordered` false) or FCOMI/FCOMIP: operands ST(0)
+    /// and ST(i). Pops when `pop`. C1 is cleared; invalid for a signaling
+    /// NaN (FUCOMI) or any NaN (FCOMI).
+    Compare { ordered: bool, pop: bool },
+}
+
+impl X87Op {
+    /// How far the instruction moves the register stack: 1 for a push,
+    /// -1 for a pop, 0 otherwise.
+    pub(crate) fn stack(self) -> i8 {
+        match self {
+            Self::Load => 1,
+            Self::Store { pop: true, .. } | Self::Compare { pop: true, .. } => -1,
+            _ => 0,
+        }
+    }
+
+    /// Whether the effect writes the arithmetic flags.
+    pub(crate) fn writes_flags(self) -> bool {
+        matches!(self, Self::Compare { .. })
+    }
+
+    /// Whether `operands` are the ones the instruction names: register,
+    /// memory or constant values of the widths documented above.
+    pub(crate) fn valid(self, operands: &[Value]) -> bool {
+        let widths: Vec<Option<u16>> = operands.iter().map(x87_operand_bits).collect();
+        match self {
+            Self::Load => matches!(widths.as_slice(), [Some(32 | 64 | 80)]),
+            Self::Store { bits: 80, .. } => widths == [Some(80)],
+            Self::Store { bits: 32 | 64, .. } => widths == [Some(80), Some(16)],
+            Self::Store { .. } => false,
+            Self::Exchange | Self::ClearExceptions => widths.is_empty(),
+            Self::ChangeSign | Self::Absolute => widths == [Some(80)],
+            Self::PartialRemainder { .. } | Self::Remainder { .. } | Self::Compare { .. } => {
+                widths == [Some(80), Some(80)]
+            }
+        }
+    }
+}
+
+/// The width of an x87 operand: a register, memory or constant value.
+fn x87_operand_bits(value: &Value) -> Option<u16> {
+    match value {
+        Value::Constant { bits, .. } => Some(*bits),
+        Value::Read { location } => match location.as_ref() {
+            Location::Register { slice } => Some(u16::from(slice.bits)),
+            Location::Memory { bits, .. } => Some(*bits),
+        },
+        _ => None,
+    }
+}
+
+/// Whether a [`Value::X87`] has a shape its documentation allows: an x87
+/// operation, the width of its result and operands of the widths it
+/// reads (each a register, memory or constant value).
+pub(crate) fn x87_value_valid(op: X86FloatOp, bits: u16, operands: &[Value]) -> bool {
+    let widths: Vec<Option<u16>> = operands.iter().map(x87_operand_bits).collect();
+    match op {
+        X86FloatOp::X87Extend => bits == 80 && matches!(widths.as_slice(), [Some(32 | 64 | 80)]),
+        X86FloatOp::X87Round => match bits {
+            80 => widths == [Some(80)],
+            32 | 64 => widths == [Some(80), Some(16)],
+            _ => false,
+        },
+        X86FloatOp::X87ChangeSign | X86FloatOp::X87Absolute => bits == 80 && widths == [Some(80)],
+        X86FloatOp::X87PartialRemainder { .. } => bits == 80 && widths == [Some(80), Some(80)],
+        _ => false,
+    }
 }
 
 /// The predicate of a CMPPS/CMPPD/CMPSS/CMPSD immediate (Intel SDM table
@@ -2094,6 +2275,19 @@ impl X86ComparePredicate {
 }
 
 impl X86FloatOp {
+    /// An x87 operation of IR schema 64 or the complete remainder.
+    pub(crate) fn is_x87(self) -> bool {
+        matches!(
+            self,
+            Self::X87Extend
+                | Self::X87Round
+                | Self::X87ChangeSign
+                | Self::X87Absolute
+                | Self::X87PartialRemainder { .. }
+                | Self::Remainder { .. }
+        )
+    }
+
     pub(crate) fn is_comparison(self) -> bool {
         matches!(self, Self::CompareOrdered | Self::CompareUnordered)
     }
@@ -2775,6 +2969,27 @@ pub enum Effect {
         op: X86FloatOp,
         bits: u16,
         register: RegisterSlice,
+        operands: Vec<Value>,
+    },
+    /// The x87 status word (the pseudo-register `x87_status`) after the
+    /// x87 instruction `op` (IR schema 64), whose register and memory
+    /// transfers are the instruction's other effects: `operands` are the
+    /// values `op` names, before the instruction. TOP moves down one for a
+    /// push and up one for a pop ([`X87Op::stack`]); C0 to C3 and the
+    /// exception flags change as the Intel SDM defines for the instruction,
+    /// with the exceptions masked. A compare also writes ZF, PF and CF as
+    /// UCOMISD does for its two operands (all three when unordered) and
+    /// clears OF, SF and AF.
+    ///
+    /// The register stack is the registers `st0`..`st7` counted from the
+    /// top. A push moves every register down one place (the old `st7` is
+    /// lost) and a pop up one place (the old `st0` becomes `st7`), as the
+    /// registers rotate when TOP moves; their tags are not modeled. The
+    /// effects describe executions without a stack fault: no push finds
+    /// the register below the stack in use and no instruction reads an
+    /// empty register.
+    X87 {
+        op: X87Op,
         operands: Vec<Value>,
     },
     /// Canonical ENDBR64 CET marker, with no ordinary register, memory,
@@ -4244,13 +4459,13 @@ fn vex_candidate(record: &InstructionRecord) -> bool {
             || record.bytes[..2].eq_ignore_ascii_case("c5"))
 }
 
-/// Whether IR schema 61, 62 or 63 lifts an instruction of this x86-64
+/// Whether IR schema 61, 62, 63 or 64 lifts an instruction of this x86-64
 /// graph (ELF or PE) that the native schema leaves opaque: a packed
 /// arithmetic operation, compare mask or approximation, a packed integer
-/// instruction of schema 62, a VEX.128 or FMA3 instruction of schema 63, or
-/// (for an ELF graph, which no earlier row lifts them for) a packed
-/// conversion. Such a graph selects the x86 rows, which lift with schema
-/// 63.
+/// instruction of schema 62, a VEX.128 or FMA3 instruction of schema 63, an
+/// x87 instruction of schema 64, or (for an ELF graph, which no earlier row
+/// lifts them for) a packed conversion. Such a graph selects the x86 rows,
+/// which lift with schema 64.
 pub(crate) fn graph_has_x86_packed_arithmetic(graph: &FunctionGraph) -> bool {
     graph.architecture == "x86_64"
         && matches!(graph.format.as_str(), "pe" | "elf")
@@ -4259,11 +4474,13 @@ pub(crate) fn graph_has_x86_packed_arithmetic(graph: &FunctionGraph) -> bool {
             .iter()
             .flat_map(|block| &block.instructions)
             .any(|record| {
-                // Every such instruction has the 0F escape and a ModRM byte.
-                if record.size < 3
-                    || record.flow != "next"
-                    || record.bytes.len() != record.size as usize * 2
-                {
+                if record.flow != "next" || record.bytes.len() != record.size as usize * 2 {
+                    return false;
+                }
+                // Every SSE or VEX instruction has the 0F escape (or a VEX
+                // prefix) and a ModRM byte; an x87 one may have two bytes.
+                let x87 = x86_x87::candidate(&record.bytes);
+                if record.size < 3 && !x87 {
                     return false;
                 }
                 let mut bytes = [0; 15];
@@ -4282,7 +4499,8 @@ pub(crate) fn graph_has_x86_packed_arithmetic(graph: &FunctionGraph) -> bool {
                         || x86_simd::lift_packed_integer(&instruction).is_some()
                         || x86_simd_shuffle::lift_duplicate(&instruction).is_some()
                         || x86_simd::lift_packed_convert(&instruction).is_some()
-                        || x86_vex::lifts(&instruction))
+                        || x86_vex::lifts(&instruction)
+                        || (x87 && x86_x87::lifts(&instruction)))
             })
 }
 

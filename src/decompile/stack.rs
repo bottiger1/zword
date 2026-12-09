@@ -151,7 +151,7 @@ impl<'a> Resolver<'a> {
             | Effect::X86Float { source, .. } => {
                 self.observe_value(source, binding, &mut accesses);
             }
-            Effect::X86FusedMultiplyAdd { operands, .. } => {
+            Effect::X86FusedMultiplyAdd { operands, .. } | Effect::X87 { operands, .. } => {
                 for operand in operands {
                     self.observe_value(operand, binding, &mut accesses);
                 }
@@ -248,7 +248,7 @@ impl<'a> Resolver<'a> {
                 self.observe_value(right, binding, accesses);
                 self.observe_value(ge, binding, accesses);
             }
-            Value::Aarch64Intrinsic { operands, .. } => {
+            Value::Aarch64Intrinsic { operands, .. } | Value::X87 { operands, .. } => {
                 for operand in operands {
                     self.observe_value(operand, binding, accesses);
                 }
