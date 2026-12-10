@@ -101,6 +101,11 @@ pub struct GraphSideInfo {
     /// `pe_catch::ROUTINE_EXIT_WARNING_PREFIX`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routine_exits: Vec<(u64, String)>,
+    /// Calls the graph ends only because a function the image declares
+    /// starts right after them (`analysis::NoReturnRules::deep`): no
+    /// evidence about the callee says it does not return.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumed_noreturn: Vec<u64>,
     /// Where the function needs a floating-point value its text would not
     /// show (semantic row 74). Derived from the IR by `xmm_results::sites`
     /// for the build at hand, and not stored.
@@ -243,6 +248,18 @@ impl GraphSideInfo {
                 })
                 .collect(),
             routine_exits: pe_catch::routine_exits(&graph.warnings),
+            assumed_noreturn: graph
+                .warnings
+                .iter()
+                .filter(|warning| warning.contains(crate::analysis::DECLARED_START_AFTER_CALL))
+                .filter_map(|warning| {
+                    let rest = warning
+                        .strip_prefix(crate::analysis::NORETURN_WARNING_PREFIX)?
+                        .strip_prefix("call at 0x")?;
+                    let end = rest.find(|c: char| !c.is_ascii_hexdigit())?;
+                    u64::from_str_radix(&rest[..end], 16).ok()
+                })
+                .collect(),
             tail_targets: Vec::new(),
             go_tail_targets: Vec::new(),
             darwin_stack_checks: Default::default(),
@@ -1407,6 +1424,7 @@ fn confidence(calls: &CallTable, stats: &EmitStats, hidden_saves: usize) -> Conf
     });
     ConfidenceSummary {
         abi_assumed_calls,
+        assumed_noreturn_calls: stats.assumed_noreturn,
         prototype_calls: count(|call| call.arity == Source::Prototype),
         documented_arc_signature_calls: count(|call| {
             call.signature_evidence == Some(calls::SignatureEvidence::ObjcArcRuntimeContract)
@@ -1420,7 +1438,7 @@ fn confidence(calls: &CallTable, stats: &EmitStats, hidden_saves: usize) -> Conf
         unstructured_edges: stats.tree.gotos,
         min: if stats.live_unknowns > 0 || low_argument {
             Confidence::Low
-        } else if abi_assumed_calls > 0 || hidden_saves > 0 {
+        } else if abi_assumed_calls > 0 || hidden_saves > 0 || stats.assumed_noreturn > 0 {
             Confidence::Medium
         } else {
             Confidence::High
@@ -1730,6 +1748,9 @@ pub(crate) fn native(
                     && let Some(side) = side.as_ref()
                 {
                     discharge_terminal_noreturn_abi(&mut function, side);
+                }
+                if let Some(side) = side.as_ref() {
+                    function.assumed_noreturn = side.assumed_noreturn.clone();
                 }
                 calls::keep_checked_results(&mut function);
                 // 128-bit stores of two 64-bit values as the two stores,

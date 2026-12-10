@@ -95,6 +95,9 @@ pub struct EmitStats {
     pub calls_with_arguments: u32,
     pub low_confidence_arguments: u32,
     pub tokens: u32,
+    /// Calls printed as ending their path only because a declared function
+    /// starts after them (`Function::assumed_noreturn`).
+    pub assumed_noreturn: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -1119,6 +1122,16 @@ impl Printer<'_> {
             op.for_each_operand(|operand| pending.push(operand));
         }
         true
+    }
+
+    /// Whether `block` ends in a call that ends its path only because a
+    /// function the image declares starts right after it.
+    fn assumed_noreturn(&self, block: BlockId) -> bool {
+        let block = &self.function.blocks[block as usize];
+        (block.first_insn + block.insn_count)
+            .checked_sub(1)
+            .and_then(|last| self.function.insns.get(last as usize))
+            .is_some_and(|insn| self.function.assumed_noreturn.contains(&insn.address))
     }
 
     fn ends_in_call(&self, block: BlockId) -> bool {
@@ -5360,7 +5373,14 @@ impl Printer<'_> {
                     EMPTY_ORIGIN,
                     Basis::Derived,
                 );
-                line.text.push_str("(); /* inferred after call */");
+                if self.assumed_noreturn(block) {
+                    // Only the layout says the call does not return.
+                    self.stats.assumed_noreturn += 1;
+                    line.text
+                        .push_str("(); /* assumed: a declared function starts after the call */");
+                } else {
+                    line.text.push_str("(); /* inferred after call */");
+                }
             }
             Terminator::NoReturn => {
                 self.token(line, "__trap", TokenKind::Keyword, origin, Basis::Derived);
@@ -6808,6 +6828,21 @@ impl Printer<'_> {
             parts.push(format!(
                 "the language handler sub_{handler:x} reads its data as {} does (the data of the functions that name it decodes as that runtime's; its code is not checked)",
                 runtime.name()
+            ));
+        }
+        let assumed_noreturn = (0..function.blocks.len() as BlockId)
+            .filter(|&block| {
+                matches!(function.blocks[block as usize].term, Terminator::NoReturn)
+                    && self.precise_noreturn
+                    && self.ends_in_call(block)
+                    && self.assumed_noreturn(block)
+            })
+            .count();
+        if assumed_noreturn > 0 {
+            parts.push(format!(
+                "{assumed_noreturn} call{} followed by the start of a function the image declares do{} not return",
+                if assumed_noreturn == 1 { "" } else { "s" },
+                if assumed_noreturn == 1 { "es" } else { "" },
             ));
         }
         if !self.tree.hidden_saves.is_empty() {

@@ -2933,6 +2933,8 @@ fn calls_that_never_return_through_deep_chains_end_their_paths() {
         let ends = |text: &str| text.matches("__no_fallthrough();").count();
         let text = complete_row(&rows, file, xallocate);
         assert_eq!(ends(&text), 1, "{file} {xallocate}: {text}");
+        // A proven call is not marked as assumed.
+        assert!(!text.contains("/* assumed:"), "{file} {xallocate}: {text}");
         assert!(!text.contains("report("), "{file} {xallocate}: {text}");
         let text = complete_row(&rows, file, escape);
         assert!(!text.contains("report("), "{file} {escape}: {text}");
@@ -2940,6 +2942,20 @@ fn calls_that_never_return_through_deep_chains_end_their_paths() {
         // may also be followed by: that path ends in the trap.
         if file == "chain.so" {
             assert_eq!(ends(&text), 1, "{file} {escape}: {text}");
+            // No evidence about the callee: only the layout ends the path,
+            // and the text says it assumes so.
+            assert!(
+                text.contains(
+                    "__no_fallthrough(); /* assumed: a declared function starts after the call */"
+                ),
+                "{file} {escape}: {text}"
+            );
+            assert!(
+                text.contains(
+                    "1 call followed by the start of a function the image declares does not return"
+                ),
+                "{file} {escape}: {text}"
+            );
         } else {
             assert!(text.contains("__trap();"), "{file} {escape}: {text}");
         }

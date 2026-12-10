@@ -25,6 +25,11 @@ const HARD_MAX_BLOCKS: usize = 20_000;
 const MAX_WARNINGS: usize = 128;
 /// Prefix of the warning that records why a call has no fallthrough edge.
 pub const NORETURN_WARNING_PREFIX: &str = "noreturn: ";
+/// The end of a no-return warning whose only evidence is the layout: a
+/// function the image declares starts right after the call
+/// (`NoReturnRules::deep`). The decompiler prints such a call as assumed.
+pub const DECLARED_START_AFTER_CALL: &str =
+    "starts right after it (inferred: nothing of the caller follows the call)";
 /// Prefix of the warning that records why a direct jump's target is not
 /// traversed: it is the start of another function.
 pub const TAIL_JUMP_WARNING_PREFIX: &str = "tail jump: ";
@@ -3176,7 +3181,7 @@ fn noreturn_calls_with_strength(
                                 .filter(|_| rules.deep)?;
                             return Some((
                                 format!(
-                                    "call at 0x{address:x} to 0x{target:x}: the function the image declares at 0x{start:x} starts right after it (inferred: nothing of the caller follows the call)"
+                                    "call at 0x{address:x} to 0x{target:x}: the function the image declares at 0x{start:x} {DECLARED_START_AFTER_CALL}"
                                 ),
                                 false,
                             ));

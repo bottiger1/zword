@@ -16,6 +16,11 @@ pub enum Confidence {
 pub struct ConfidenceSummary {
     /// Calls whose effect assumes the convention inferred from the image.
     pub abi_assumed_calls: u32,
+    /// Calls the text ends because a function the image declares starts
+    /// right after them, with no evidence that the callee does not return
+    /// (`__no_fallthrough(); /* assumed: ... */`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub assumed_noreturn_calls: u32,
     pub prototype_calls: u32,
     /// Prototype calls whose fixed arity follows an exact libobjc binding
     /// and the documented ARC runtime signature. Their ABI effects still

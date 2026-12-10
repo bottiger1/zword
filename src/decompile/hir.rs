@@ -1140,6 +1140,11 @@ pub struct Function {
     /// edge there ends a block as an `Unrecovered` exit to that start.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routine_exits: Vec<(u64, String)>,
+    /// Calls (by instruction address) that end their path only because a
+    /// function the image declares starts right after them
+    /// (`GraphSideInfo::assumed_noreturn`). Not stored.
+    #[serde(skip)]
+    pub assumed_noreturn: Vec<u64>,
     /// System V AMD64: every return observes XMM0, and one shows what XMM0
     /// holds wherever it may be a floating-point result (`emit::returned_at`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
