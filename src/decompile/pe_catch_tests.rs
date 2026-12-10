@@ -817,3 +817,65 @@ fn code_two_landing_pads_reach_is_shown_once() {
     assert_eq!(sections.len(), 1);
     assert!(!run(&graph).text().contains("__continue_in("));
 }
+
+/// Code that two landing pads go on in after each sets the first argument
+/// register calls with that register set: the call takes the argument
+/// they set, not a value the shared routine was entered with.
+#[test]
+fn an_argument_every_entering_pad_sets_is_set_in_the_shared_code() {
+    const PAD_A: u64 = ENTRY + 0x20;
+    const PAD_B: u64 = ENTRY + 0x30;
+    const SHARED: u64 = ENTRY + 0x40;
+    const CALLEE: u64 = 0x1_4000_2000;
+    let mut graph = elf_function(&MOV_EAX_1);
+    let cleanup = graph.exception_cleanup.as_mut().unwrap();
+    // `mov rdi, rax; jmp SHARED`
+    let pad = |start: u64| Block {
+        start,
+        instructions: vec![
+            record(start, &[0x48, 0x89, 0xc7], "next", &[start + 3]),
+            record(
+                start + 3,
+                &[0xeb, (SHARED - (start + 5)) as u8],
+                "branch",
+                &[SHARED],
+            ),
+        ],
+        successors: vec![SHARED],
+    };
+    let rel = (CALLEE.wrapping_sub(SHARED + 5) as u32).to_le_bytes();
+    cleanup.blocks = vec![
+        pad(PAD_A),
+        pad(PAD_B),
+        // `call CALLEE; jmp JOIN`
+        Block {
+            start: SHARED,
+            instructions: vec![
+                record(
+                    SHARED,
+                    &[0xe8, rel[0], rel[1], rel[2], rel[3]],
+                    "call",
+                    &[SHARED + 5],
+                ),
+                record(
+                    SHARED + 5,
+                    &[0xeb, (JOIN.wrapping_sub(SHARED + 7)) as u8],
+                    "branch",
+                    &[JOIN],
+                ),
+            ],
+            successors: vec![JOIN],
+        },
+    ];
+    cleanup.evidence.call_targets = vec![CALLEE];
+    let mut second = cleanup.evidence.call_sites[0].clone();
+    cleanup.evidence.call_sites[0].landing_pad = Some(PAD_A);
+    second.protected_start = ENTRY + 9;
+    second.protected_end = ENTRY + 0xa;
+    second.landing_pad = Some(PAD_B);
+    cleanup.evidence.call_sites.push(second);
+    let text = run(&graph).text();
+    let shared = &text[text.find("landing_pad_shared_140001040() {").expect(&text)..];
+    assert!(shared.contains("sub_140002000(rdi)"), "{text}");
+    assert!(!shared.contains("/*?*/"), "{text}");
+}

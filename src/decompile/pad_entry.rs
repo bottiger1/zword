@@ -43,6 +43,12 @@
 //! that go on in it agree on. A preserved register a routine never names
 //! holds its entry value throughout.
 //!
+//! An argument register is not preserved, so what a routine sets in it
+//! has no name in the function's text. When every routine that goes on in
+//! a shared one wrote it, the shared routine's calls that read it are
+//! given that value as an argument they were set ([`Held::Written`]), not
+//! the register's value at an entry that has no caller.
+//!
 //! A name the routine also prints for one of its own entry registers would
 //! be read as one variable: the pipeline renders such a routine again
 //! without that name (`clashes`).
@@ -54,7 +60,9 @@ use crate::ssa::Variable;
 
 use super::SourceLine;
 use super::emit::Tree;
-use super::hir::{Class, Const128, Function, Op, RetLoc, Terminator, Value, ValueId, VarId};
+use super::hir::{
+    ArgLoc, Class, Const128, Function, Op, RetLoc, Terminator, Value, ValueId, VarId,
+};
 use super::origin::{Basis, EMPTY_ORIGIN};
 use super::tokens::TokenKind;
 
@@ -74,7 +82,15 @@ pub(crate) enum Held {
         offset: i64,
         converted: bool,
     },
+    /// An argument register the code before wrote, with a value the
+    /// function's text does not name: a call that reads it is given what
+    /// was set for it, not the register's value at some entry.
+    Written,
 }
+
+/// The System V AMD64 integer argument registers, which a routine's code
+/// may set for a call made where it goes on.
+const ARGUMENT_REGISTERS: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
 
 /// What a pad's routine starts with: each register described, by name,
 /// and the number after which the text numbers its own variables.
@@ -371,6 +387,19 @@ pub(crate) fn apply(function: &mut Function, entry: &Entry) -> bool {
         let Some(own) = live_in(function, var).filter(|&own| (own as usize) < count) else {
             continue;
         };
+        if *held == Held::Written {
+            // The calls that read the register read what was set for them.
+            for value in function.values.iter_mut().take(count) {
+                if let Op::Call(site) = &mut value.op {
+                    for arg in &mut site.args {
+                        if arg.loc == ArgLoc::Register(var) && arg.value == own {
+                            arg.written = true;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         let replacement = match held {
             Held::Frame(offset) => {
                 if depth.is_none() {
@@ -391,6 +420,7 @@ pub(crate) fn apply(function: &mut Function, entry: &Entry) -> bool {
                 Op::Const(Const128::new(u128::from(*constant))),
                 false,
             ),
+            Held::Written => continue,
             Held::Named {
                 name,
                 offset,
@@ -471,7 +501,9 @@ pub(crate) fn exits(
                 else {
                     return None;
                 };
-                Some((root.clone(), left(function, value, placed, 0)?))
+                let held = left(function, value, placed, 0)
+                    .or_else(|| written(function, entry, root, var, value))?;
+                Some((root.clone(), held))
             })
             .chain(untouched(function, entry))
             .collect();
@@ -536,12 +568,40 @@ fn untouched(function: &Function, entry: Option<&Entry>) -> Vec<(String, Held)> 
     entry
         .registers
         .iter()
-        .filter(|(root, _)| {
-            super::ssa_build::OBSERVED_PRESERVED.contains(&root.as_str())
+        .filter(|(root, held)| {
+            (super::ssa_build::OBSERVED_PRESERVED.contains(&root.as_str())
+                || *held == Held::Written)
                 && register(function, root).is_none()
         })
         .cloned()
         .collect()
+}
+
+/// An argument register a routine leaves `value` in at an exit, when the
+/// routine wrote it, or left it as written by the code before
+/// (`Held::Written` in `entry`).
+fn written(
+    function: &Function,
+    entry: Option<&Entry>,
+    root: &str,
+    var: VarId,
+    value: ValueId,
+) -> Option<Held> {
+    if !ARGUMENT_REGISTERS.contains(&root) {
+        return None;
+    }
+    match &function.values.get(value as usize)?.op {
+        Op::Unknown { .. } => None,
+        Op::LiveIn(same) if *same == var => entry
+            .is_some_and(|entry| {
+                entry
+                    .registers
+                    .iter()
+                    .any(|(name, held)| name == root && *held == Held::Written)
+            })
+            .then_some(Held::Written),
+        _ => Some(Held::Written),
+    }
 }
 
 /// Whether `entry` places a routine's stack pointer in its function's
@@ -601,6 +661,7 @@ fn left(function: &Function, id: ValueId, placed: bool, depth: usize) -> Option<
                     offset: offset.wrapping_add(step),
                     converted,
                 },
+                Held::Written => return None,
             })
         }
         _ => None,
@@ -622,9 +683,12 @@ pub(crate) fn join_exits(left: &[Option<&Vec<(String, Held)>>]) -> Option<Vec<(S
 /// The note that says how a routine of an x86-64 ELF function, built with
 /// `entry`, shows the registers and frame it starts with.
 pub(crate) fn note(entry: Option<&Entry>) -> String {
-    let registers = if entry
-        .is_some_and(|entry| entry.registers.iter().any(|(root, _)| root != "rsp"))
-    {
+    let registers = if entry.is_some_and(|entry| {
+        entry
+            .registers
+            .iter()
+            .any(|(root, held)| root != "rsp" && *held != Held::Written)
+    }) {
         "registers it reads before writing hold what the code before it left: shown as the text above shows that value where all such code agrees, else by the register's name"
     } else {
         "registers it reads before writing hold what the code before it left, shown by their names"
