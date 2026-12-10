@@ -587,6 +587,13 @@ impl SweepRunner {
         text: super::export::ExportText,
     ) -> Result<(SweepRunReport, Option<StagedPseudocodeExport>)> {
         if text.reads() {
+            // The export reads virtual calls the workers resolve.
+            if let super::export::ExportText::Read { layers, .. } = text
+                && layers.classes
+            {
+                let open = super::view::opener(&self.root, &self.summary.binary_id);
+                crate::classes::sweep_time::begin(&self.root, &self.summary.binary_id, &open);
+            }
             return Ok((
                 self.run_to_completion_from_store(options, on_progress)?,
                 None,

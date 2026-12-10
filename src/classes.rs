@@ -43,6 +43,7 @@ mod msvc;
 pub mod persist;
 pub mod present;
 pub mod propagate;
+pub(crate) mod sweep_time;
 #[cfg(test)]
 mod tests;
 pub mod tools;

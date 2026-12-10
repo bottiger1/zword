@@ -371,6 +371,13 @@ fn summary_of(
     {
         return known.clone();
     }
+    // What a sweep worker of this process kept costs nothing to read.
+    if let Some(classes) = super::sweep_time::active(session.binary_id)
+        && classes.same_inputs(model, index)
+        && let Some(summary) = classes.summary(entry)
+    {
+        return Some(summary);
+    }
     *budget = budget.checked_sub(1)?;
     let found = super::virtual_calls::summary_of(session, model, entry)
         .ok()

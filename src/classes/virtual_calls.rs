@@ -238,6 +238,23 @@ pub fn resolve(
     {
         return Ok(Ok(hit.clone()));
     }
+    // What a sweep worker of this process kept for the function, unless a
+    // parameter it asked about has a class from its callers.
+    if applied.is_empty()
+        && let Some(classes) = super::sweep_time::active(session.binary_id)
+        && classes.same_inputs(model, index)
+        && let Some((resolution, asked)) = classes.resolution(entry, graph)
+        && asked
+            .iter()
+            .all(|&param| propagate::param_class(session, index, model, entry, param).is_none())
+    {
+        let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
+        if cache.len() >= MAX_CACHED {
+            cache.remove(0);
+        }
+        cache.push((key, resolution.clone()));
+        return Ok(Ok(resolution));
+    }
     let function = match ssa_of(session, entry, Some(graph))? {
         Ok(function) => function,
         Err(reason) => return Ok(Err(reason)),
@@ -267,6 +284,45 @@ pub fn resolve(
     Ok(Ok(resolution))
 }
 
+/// Keep what the export reads of the function at `entry` that a sweep
+/// worker just decompiled from `graph` ([`super::sweep_time`]): its
+/// summary, and its virtual calls resolved without parameter classes from
+/// callers, with the parameters it asked about.
+pub(crate) fn sweep_observe(
+    classes: &super::sweep_time::SweepClasses,
+    entry: u64,
+    graph: &str,
+    output: &pipeline::Output,
+    callees: &dyn CalleeSource,
+) {
+    let SsaDocument::Pruned(ssa) = &output.ssa else {
+        return;
+    };
+    let convention = calls::function_convention(&output.ir, output.side.as_ref());
+    let walk = Walk::new(&ssa.function, convention, &classes.model);
+    let summary = walk.summary(&classes.ctors);
+    let symbol = own_symbol(&classes.index, entry, classes.model.format == "macho");
+    let asked = std::cell::RefCell::new(BTreeSet::new());
+    let mut resolution = walk.resolve(
+        entry,
+        symbol.as_ref(),
+        &BTreeMap::new(),
+        callees,
+        &classes.ctors,
+        &|param| {
+            asked.borrow_mut().insert(param);
+            None
+        },
+    );
+    resolution.text = PrintedCalls::of(&output.decompilation.lines);
+    let kept = super::sweep_time::Kept {
+        graph: graph.to_owned(),
+        resolution: Arc::new(resolution),
+        asked: asked.into_inner(),
+    };
+    classes.keep(entry, graph, summary, Some(kept));
+}
+
 /// The direct calls of the function at `entry` and what it passes in them
 /// ([`propagate::Summary`]), from its stored graph; `None` when it has none
 /// that the decompiler reads into SSA values.
@@ -284,7 +340,7 @@ pub(crate) fn summary_of(
 
 /// Each constructor of the model and its class (`None` when it constructs
 /// several).
-fn constructors(model: &ClassModel) -> HashMap<u64, Option<usize>> {
+pub(crate) fn constructors(model: &ClassModel) -> HashMap<u64, Option<usize>> {
     let mut ctors = HashMap::new();
     for (class, entry) in model.classes.iter().enumerate() {
         for &(function, _) in &entry.constructors {

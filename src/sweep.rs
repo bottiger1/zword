@@ -4848,12 +4848,38 @@ fn analyze_candidate(
             Ok(None)
         };
         // The answers it gave are stored with the documents derived later.
+        let graph_id = artifact_id.clone();
         let render_graph = move || {
             let context = pipeline::Context::for_profile(semantic_profile);
             let (mut output, answers) = match callees {
                 Some(callees) => {
                     let recording = crate::decomp_store::Recording::new(callees.as_ref());
-                    let output = pipeline::run_owned_with(graph, &context, &recording);
+                    // An export of this process reads the function's
+                    // virtual calls from the output in hand, whose lines
+                    // record the calls they print for it (the text is the
+                    // same; a profile that does not store them gets its
+                    // lines without them).
+                    let output = match crate::classes::sweep_time::active(binary_id) {
+                        Some(classes) => {
+                            let mut output = crate::decompile::emit_text::with_call_sites(|| {
+                                pipeline::run_owned_with(graph, &context, &recording)
+                            });
+                            crate::classes::virtual_calls::sweep_observe(
+                                &classes,
+                                address,
+                                &graph_id,
+                                &output,
+                                callees.as_ref(),
+                            );
+                            if !semantic_profile.has_call_site_evidence() {
+                                for line in &mut output.decompilation.lines {
+                                    line.call_sites = Vec::new();
+                                }
+                            }
+                            output
+                        }
+                        None => pipeline::run_owned_with(graph, &context, &recording),
+                    };
                     (output, Some(recording.into_log()))
                 }
                 None => (pipeline::run_owned(graph, &context), None),
