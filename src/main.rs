@@ -1349,9 +1349,9 @@ enum Command {
         store: PathBuf,
         #[arg(long, default_value_t = store::default_max_input_bytes())]
         max_input_bytes: u64,
-        /// Do not apply library signatures (the sets zword ships and the
-        /// store's) to a binary that has none; also ZWORD_LIBRARY_SIGNATURES=0.
-        #[arg(long)]
+        /// Accepted for compatibility: importing never applies library
+        /// signatures (`zword libsig-apply` does).
+        #[arg(long, hide = true)]
         no_library_signatures: bool,
     },
     /// Analyze one x86-64 or AArch64 function and persist its disassembly graph.
@@ -3770,11 +3770,9 @@ fn run(command: Command) -> Result<()> {
             max_input_bytes,
             no_library_signatures,
         } => {
+            let _ = no_library_signatures;
             let snapshot =
                 store::snapshot_input_reusing_verified(&path, &store_path, max_input_bytes)?;
-            if !no_library_signatures {
-                zword::libsig::builtin::apply_on_import(&store_path, &snapshot.binary_id);
-            }
             println!("{}", serde_json::to_string(&snapshot)?);
         }
         Command::Analyze {
@@ -5306,13 +5304,7 @@ fn sweep_target(store_path: &Path, text: &str) -> Result<onecall::Target> {
         "{text:?} is neither a 64-digit binary ID nor an existing file; pass the binary_id \
          printed by `zword import`, or a file path to import"
     );
-    let target = onecall::resolve_cli_target(store_path, text, store::default_max_input_bytes())?;
-    // A sweep of a binary new to the store names its library code: the
-    // signatures are applied before the plan, whose key they enter.
-    if target.imported {
-        zword::libsig::builtin::apply_on_import(store_path, &target.binary_id);
-    }
-    Ok(target)
+    onecall::resolve_cli_target(store_path, text, store::default_max_input_bytes())
 }
 
 /// The binary ID a navigation command's first argument denotes: an ID as

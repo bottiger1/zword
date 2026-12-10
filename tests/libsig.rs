@@ -93,24 +93,9 @@ fn decode_base64(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Run `zword` with its JSON answer. These tests apply sets themselves,
-/// so a binary is imported without the sets applied on import, except by
-/// [`zword_importing`].
+/// Run `zword` with its JSON answer.
 fn zword(store: &Path, args: &[&str]) -> Value {
-    zword_with(store, args, false)
-}
-
-/// Run `zword` with library signatures applied on import.
-fn zword_importing(store: &Path, args: &[&str]) -> Value {
-    zword_with(store, args, true)
-}
-
-fn zword_with(store: &Path, args: &[&str], on_import: bool) -> Value {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_zword"));
-    if !on_import {
-        command.env("ZWORD_LIBRARY_SIGNATURES", "0");
-    }
-    let output = command
+    let output = Command::new(env!("CARGO_BIN_EXE_zword"))
         .args(args)
         .arg("--store")
         .arg(store)
@@ -345,19 +330,41 @@ fn exported_rows(store: &Path, id: &str, tsv: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The shipped sets are applied when a binary is imported: in a static
-/// musl program built by zig (tests/fixtures/libsig_musl) the C library
-/// functions are named, and their declarations give the calls their
-/// arguments. `ZWORD_LIBRARY_SIGNATURES=0` imports without them.
+/// The shipped sets, applied, name a static musl program built by zig
+/// (tests/fixtures/libsig_musl): the C library functions are named, and
+/// their declarations give the calls their arguments. Importing alone
+/// applies nothing, whichever command imports: a binary's text does not
+/// depend on how it entered the store.
 #[test]
-fn shipped_sets_name_a_static_musl_program_on_import() {
+fn shipped_sets_name_a_static_musl_program_once_applied() {
     let scratch = fixtures::Scratch::new("libsig-musl");
     let store = scratch.0.join("store");
     let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/libsig_musl/musl.elf");
     let binary = binary.to_str().unwrap();
 
-    let imported = zword_importing(&store, &["import", binary]);
+    let imported = zword(&store, &["import", binary]);
     let id = imported["binary_id"].as_str().unwrap().to_owned();
+    let plain = zword(&store, &["libsig-matches", &id]);
+    assert_eq!(plain["status"], "not_applied", "{plain}");
+    // The entry point decompiled after `import` and in a store a one-call
+    // command imported into: the same text.
+    let bytes = std::fs::read(binary).unwrap();
+    let entry = format!(
+        "0x{:x}",
+        u64::from_le_bytes(bytes[0x18..0x20].try_into().unwrap())
+    );
+    let imported_text = zword(&store, &["decompile", &id, &entry]);
+    let cold = zword(&scratch.0.join("cold"), &["decompile", binary, &entry]);
+    assert!(imported_text["pseudocode"].is_string(), "{imported_text}");
+    assert_eq!(imported_text["status"], cold["status"]);
+    assert_eq!(imported_text["pseudocode"], cold["pseudocode"]);
+    // A sweep given the path applies nothing either.
+    let swept = scratch.0.join("swept");
+    zword(&swept, &["sweep-prepare", binary]);
+    let plain = zword(&swept, &["libsig-matches", &id]);
+    assert_eq!(plain["status"], "not_applied", "{plain}");
+
+    zword(&store, &["libsig-apply", &id, "--no-build-system"]);
     let matches = zword(&store, &["libsig-matches", &id, "--shown-only", "--all"]);
     assert_eq!(matches["revision"], 1, "{matches}");
     let names: Vec<&str> = matches["rows"]
@@ -400,17 +407,6 @@ fn shipped_sets_name_a_static_musl_program_on_import() {
             "{name}: {texts:#?}"
         );
     }
-
-    let plain_store = scratch.0.join("plain");
-    let output = Command::new(env!("CARGO_BIN_EXE_zword"))
-        .args(["import", binary, "--store"])
-        .arg(&plain_store)
-        .env("ZWORD_LIBRARY_SIGNATURES", "0")
-        .output()
-        .expect("running zword");
-    assert!(output.status.success());
-    let plain = zword(&plain_store, &["libsig-matches", &id]);
-    assert_eq!(plain["status"], "not_applied", "{plain}");
 }
 
 #[test]
@@ -479,7 +475,6 @@ struct Server {
 impl Server {
     fn start(store: &Path, import_root: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_zword-mcp"))
-            .env("ZWORD_LIBRARY_SIGNATURES", "0")
             .args(
                 std::env::var("ZWORD_TEST_MCP_ARGS")
                     .unwrap_or_default()
@@ -625,7 +620,6 @@ fn a_sweep_planned_under_other_signatures_does_not_run() {
         ],
     );
     let output = Command::new(env!("CARGO_BIN_EXE_zword"))
-        .env("ZWORD_LIBRARY_SIGNATURES", "0")
         .args([
             "sweep-run",
             &id,

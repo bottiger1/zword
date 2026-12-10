@@ -8,7 +8,7 @@
 //! - [`matcher`]: match sets against a binary's function starts.
 //! - [`stored`]: sets and applied matches in the store.
 //! - [`present`]: library names in other answers, at read time.
-//! - [`builtin`]: the sets zword ships, applied on import.
+//! - [`builtin`]: the sets zword ships, applied with the store's when asked.
 //! - [`cli`]: the CLI commands.
 //!
 //! What is observed and what is inferred: the bytes compared at a start,

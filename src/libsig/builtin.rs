@@ -8,25 +8,19 @@
 //! the user (glibc, libgcc, libstdc++, the MSVC runtime) are not shipped:
 //! `zword libsig-build --system` builds them from the user's toolchain.
 //!
-//! A shipped set is used like a stored one: by `apply_signatures` unless
-//! the caller names sets, and when `zword import` or a sweep command given
-//! a path imports a binary, unless [`ENV`] is `0` (or `zword import
-//! --no-library-signatures`). One-call commands and MCP tools do not apply
-//! on import: matching needs the function index, which their time budget
-//! governs.
+//! A shipped set is used like a stored one: by `apply_signatures` and
+//! `zword libsig-apply` unless the caller names sets or leaves them out
+//! (`--no-builtin`). Nothing applies signatures as a side effect of
+//! importing a binary, so a binary's text never depends on the command
+//! that brought it into the store: names from signatures appear, on every
+//! route alike, once they were applied.
 
 use std::{
     io::Read,
-    path::Path,
     sync::{Arc, OnceLock},
 };
 
-use serde_json::Value;
-
-use super::{ApplyOptions, format::MAX_SET_BYTES, matcher::LoadedSet, stored};
-
-/// `0` turns off applying signatures when a binary is imported.
-pub const ENV: &str = "ZWORD_LIBRARY_SIGNATURES";
+use super::{format::MAX_SET_BYTES, matcher::LoadedSet, stored};
 
 /// The shipped sets, gzip compressed.
 const SETS: &[(&str, &[u8])] = &[
@@ -93,35 +87,6 @@ pub fn sets() -> &'static [Arc<LoadedSet>] {
             .filter_map(|(_, compressed)| decode(compressed).ok().map(Arc::new))
             .collect()
     })
-}
-
-/// Whether importing applies signatures (see [`ENV`]).
-pub fn enabled() -> bool {
-    std::env::var_os(ENV).is_none_or(|value| value != "0")
-}
-
-/// Apply the shipped sets and the store's sets that fit to a binary that
-/// has never had signatures applied (or cleared). Returns the apply
-/// answer, or `None` when turned off, already applied, or when matching
-/// failed (a failure leaves the binary as it was: a missing name is never
-/// evidence).
-pub fn apply_on_import(root: &Path, binary_id: &str) -> Option<Value> {
-    if !enabled() || stored::revision(root, binary_id).ok()? != 0 {
-        return None;
-    }
-    let open = || {
-        let snapshot = crate::store::open_snapshot(root, binary_id)?;
-        let image = crate::lookup::open_image(&snapshot, |path| {
-            crate::native_view::ImageSource::resolve_in_store(root, path)
-        })?;
-        Ok((snapshot, image))
-    };
-    let session = crate::onecall::Session::new(root, binary_id, &open);
-    let options = ApplyOptions {
-        limit: 1,
-        ..ApplyOptions::default()
-    };
-    super::apply(&session, &options).ok()
 }
 
 #[cfg(test)]
