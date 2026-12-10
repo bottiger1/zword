@@ -246,8 +246,9 @@ pub(super) fn prints_x87_operations(function: &Function, tree: &Tree) -> bool {
 }
 
 /// A lane constant as a C literal that reads back to the same bits:
-/// `0.5f`, `-2.0`, `1.0L`; `None` for a NaN, an infinity or a subnormal
-/// number, and for a double extended value no double holds.
+/// `0.5f`, `-2.0`, `1.0L`, `(long double)0.1`; `None` for a NaN, an
+/// infinity or a subnormal number, and for a double extended value no
+/// double holds.
 fn float_literal(value: u128, bits: u16) -> Option<String> {
     if bits == 80 {
         let (double, inexact, _) =
@@ -255,9 +256,8 @@ fn float_literal(value: u128, bits: u16) -> Option<String> {
         // The double must also widen back to the same bits (a
         // pseudo-denormal or a NaN payload would not).
         return (!inexact && crate::x87_float::extend(double, 64) == Some(value))
-            .then(|| float_literal(double, 64))
-            .flatten()
-            .map(|text| format!("{text}L"));
+            .then(|| long_double_literal(double, 64))
+            .flatten();
     }
     if bits == 32 {
         let float = f32::from_bits(value as u32);
@@ -266,6 +266,62 @@ fn float_literal(value: u128, bits: u16) -> Option<String> {
         let float = f64::from_bits(value as u64);
         (float.is_finite() && (float == 0.0 || float.is_normal())).then(|| format!("{float:?}"))
     }
+}
+
+/// The `long double` literal of the float or double `value` (`bits` 32 or
+/// 64), widened exactly: `0.5L` when its decimal digits are its exact
+/// value, else the float or double literal cast, `(long double)0.1`
+/// (`0.1L` is the double extended value nearest 0.1, not the double).
+fn long_double_literal(value: u128, bits: u16) -> Option<String> {
+    let text = float_literal(value, bits)?;
+    let (exact, digits) = if bits == 32 {
+        (f64::from(f32::from_bits(value as u32)), 6)
+    } else {
+        (f64::from_bits(value as u64), 15)
+    };
+    Some(
+        if decimal_digits(exact).is_some_and(|count| count <= digits) {
+            format!("{}L", text.trim_end_matches('f'))
+        } else {
+            format!("(long double){text}")
+        },
+    )
+}
+
+/// The significant decimal digits of the exact value of `value`, when
+/// there are at most 38. A float or double with at most `FLT_DIG` (6) or
+/// `DBL_DIG` (15) of them prints them all as its shortest literal: no
+/// other decimal of that many digits reads back to it.
+fn decimal_digits(value: f64) -> Option<u32> {
+    if value == 0.0 {
+        return Some(1);
+    }
+    let raw = value.to_bits();
+    let biased = ((raw >> 52) & 0x7ff) as i32;
+    let mut mantissa = raw & ((1 << 52) - 1);
+    let mut power = if biased == 0 {
+        -1074
+    } else {
+        mantissa |= 1 << 52;
+        biased - 1075
+    };
+    let zeros = mantissa.trailing_zeros();
+    mantissa >>= zeros;
+    power += zeros as i32;
+    // The value is mantissa * 2^power: an integer, or mantissa * 5^k over
+    // 10^k.
+    let mut number = if power >= 0 {
+        u128::from(mantissa).checked_shl(u32::try_from(power).ok()?)?
+    } else {
+        u128::from(mantissa).checked_mul(5u128.checked_pow(power.unsigned_abs())?)?
+    };
+    if power >= 0 && number >> power != u128::from(mantissa) {
+        return None;
+    }
+    while number % 10 == 0 {
+        number /= 10;
+    }
+    Some(number.ilog10() + 1)
 }
 
 /// [`float_literal`], and a subnormal number as the hexadecimal literal of
@@ -1022,8 +1078,8 @@ impl Printer<'_> {
                 }
                 if self.tree.var(a).is_none()
                     && let Some(constant) = self.constant(a)
-                    && let Some(text) = crate::x87_float::extend(constant, from)
-                        .and_then(|extended| float_literal(extended, 80))
+                    && crate::x87_float::extend(constant, from).is_some()
+                    && let Some(text) = long_double_literal(constant, from)
                 {
                     self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
                     return true;
@@ -1238,7 +1294,47 @@ fn round_function(control: u8) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::exact_float_literal;
+    use super::{exact_float_literal, float_literal, long_double_literal};
+
+    #[test]
+    fn long_double_literals_are_the_widened_values() {
+        // (long double)0.1 is 0x3ffb cccccccccccccd000; 0.1L is
+        // 0x3ffb cccccccccccccccd, another value.
+        assert_eq!(
+            float_literal(0x3ffb_cccc_cccc_cccc_d000, 80).as_deref(),
+            Some("(long double)0.1")
+        );
+        assert_eq!(
+            long_double_literal(0x3fb9_9999_9999_999a, 64).as_deref(),
+            Some("(long double)0.1")
+        );
+        assert_eq!(
+            long_double_literal(0x3dcc_cccd, 32).as_deref(),
+            Some("(long double)0.1f")
+        );
+        // A float whose exact value has more digits than its literal.
+        assert_eq!(
+            long_double_literal(0x3580_0000, 32).as_deref(),
+            Some("(long double)9.536743e-7f")
+        );
+        // Decimal digits that are the exact value read back the same.
+        assert_eq!(
+            float_literal(0x3ffe_8000_0000_0000_0000, 80).as_deref(),
+            Some("0.5L")
+        );
+        assert_eq!(
+            float_literal(0x4005_c800_0000_0000_0000, 80).as_deref(),
+            Some("100.0L")
+        );
+        assert_eq!(
+            long_double_literal(0x3fc0_0000, 32).as_deref(),
+            Some("1.5L")
+        );
+        assert_eq!(
+            long_double_literal(0x8000_0000_0000_0000, 64).as_deref(),
+            Some("-0.0L")
+        );
+    }
 
     #[test]
     fn literals_read_back_to_the_same_bits() {
