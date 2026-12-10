@@ -1142,12 +1142,32 @@ fn landing_pads_show_the_values_of_their_function() {
     };
     // `rbx` holds the second parameter at the call.
     let three = text("0x2090");
-    let pad = &three[three.find("uint64_t landing_pad_20c1() {").unwrap()..];
+    // The pad goes on in the body's code after the try, a call: it ends
+    // there and returns nothing of its own.
+    let pad = &three[three
+        .find("void landing_pad_20c1() {")
+        .unwrap_or_else(|| panic!("{three}"))..];
+    assert!(pad.contains("__continue_in_body(0x20b9);"), "{three}");
     assert!(
-        pad.contains("    note(rsi, (uint32_t)(int8_t)*(uint8_t*)v1)"),
+        pad.contains("    uint64_t v2 = __cxa_begin_catch(rax)")
+            && pad.contains("    note(rsi, (uint32_t)(int8_t)*(uint8_t*)v2)"),
         "{three}"
     );
-    assert!(!pad.contains("rbx"), "{three}");
+    // Each handler sets r14, which the body's code there returns, to its
+    // own value (`mov r14d, imm`).
+    for value in ["0xfffffffe", "0xfffffffd", "0xfffffffc"] {
+        assert!(
+            pad.contains(&format!("__continue_in_body(0x20b9); // r14 = {value}, ")),
+            "{three}"
+        );
+    }
+    // No code line reads rbx by its name: the register the routine hands
+    // back to the body may be named in the comment after the jump.
+    assert!(
+        !pad.lines()
+            .any(|line| line.split(" // ").next().unwrap().contains("rbx")),
+        "{three}"
+    );
     // The objects live at `rbp - 0x18` and `rbp - 0x20`, `rbp` being the
     // entry stack pointer minus 8: the function's `local_20` and
     // `local_28`, in the pads and in the code both go on in.
@@ -1175,8 +1195,20 @@ fn landing_pads_show_the_values_of_their_function() {
     // as one, element by element, as that text reads it.
     let reads = text("0x2380");
     assert!(reads.contains("    return v1 + v2 + rdi[1];\n"), "{reads}");
-    let pad = &reads[reads.find("uint64_t landing_pad_23ab() {").unwrap()..];
+    // The handler returns `values[2]`: it loads it into r14 before
+    // `__cxa_end_catch` and goes on in the body's epilogue, which returns
+    // r14. The load is shown where it is made, and the jump says r14 holds
+    // it.
+    let pad = &reads[reads
+        .find("void landing_pad_23ab() {")
+        .unwrap_or_else(|| panic!("{reads}"))..];
     assert!(pad.contains("    uint64_t v1 = rdi[2];\n"), "{reads}");
+    let end_catch = pad.find("__cxa_end_catch(").unwrap();
+    assert!(pad.find("rdi[2]").unwrap() < end_catch, "{reads}");
+    assert!(
+        pad.contains("    __continue_in_body(0x23a3); // ") && pad.contains(", r14 = v1\n"),
+        "{reads}"
+    );
 }
 
 /// `tests/fixtures/pushed_args` (see its README): the unwinder pops the

@@ -785,8 +785,9 @@ fn hoisted(lines: &[SourceLine], shape: &Shape, start: usize, end: usize) -> Opt
     Some(found)
 }
 
-/// Whether the handler the routine `name` begins can go on: a `return`
-/// or a rethrow in it or in the routines it continues in. A catch of any
+/// Whether the handler the routine `name` begins can go on: a `return`,
+/// a rethrow or a jump back into the function's body
+/// (`__continue_in_body`) in it or in the routines it continues in. A catch of any
 /// type whose handler cannot is also what a compiler makes to end an
 /// exception in std::terminate. `None` when the text does not show the
 /// routine.
@@ -807,7 +808,10 @@ fn handler_goes_on(lines: &[SourceLine], shape: &Shape, name: &str) -> Option<bo
     while let Some(lines_of) = pending.pop() {
         for line in lines_of {
             let text = lines[line].text.trim();
-            if text.starts_with("return") || text.contains("__cxa_rethrow(") {
+            if text.starts_with("return")
+                || text.contains("__cxa_rethrow(")
+                || text.starts_with("__continue_in_body(")
+            {
                 return Some(true);
             }
             if let Some(next) = text

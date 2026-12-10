@@ -11,13 +11,16 @@
 //! before semantic row 73.
 //!
 //! Row 73 renders each continuation as a routine of its own after the
-//! ordinary body: the detached blocks and every ordinary block reachable
-//! from them, decompiled from the continuation address with nothing known
+//! ordinary body: the detached blocks reachable from it, decompiled from
+//! the continuation address with nothing known
 //! about the registers or memory at that point. A register the code reads
 //! before writing it is a live-in of that routine and prints by its name
 //! (as a parameter if the convention passes arguments in it); a frame slot
-//! it reads prints as a load. Nothing of the
-//! ordinary body's state is carried over, so the text of the body is not
+//! it reads prints as a load. Where it goes on into an ordinary block, the
+//! body's own code, it ends with `__continue_in_body(0x...)`, followed by
+//! the registers it hands over there (`// rax = 1`, each register the
+//! routine changed): the text never shows an instruction twice. Nothing of
+//! the ordinary body's state is carried over, so the text of the body is not
 //! changed and the routine claims nothing about what the try region or the
 //! handler left behind.
 //!
@@ -58,8 +61,7 @@ const MAX_SECTIONS: usize = 64;
 /// still applies.
 const MAX_ELF_PADS: usize = 256;
 /// Instructions of all routines together, as a multiple of the function's
-/// own instruction count, and the least such bound. The routines repeat the
-/// ordinary blocks they reach.
+/// own instruction count, and the least such bound.
 const SECTION_INSTRUCTION_FACTOR: usize = 4;
 const MIN_SECTION_INSTRUCTIONS: usize = 8192;
 /// Guarded ranges and records named in one comment line.
@@ -337,9 +339,10 @@ pub(crate) fn elf_sections(graph: &FunctionGraph) -> Vec<Section> {
         .collect();
     // Code that several pads reach is a routine of its own, shown once,
     // unless that would make more routines than pads may be.
+    let body = body_instructions(graph);
     let shared = decode(graph, cleanup)
         .ok()
-        .and_then(|decoded| routine_starts(&decoded, &pads, MAX_ELF_PADS));
+        .and_then(|decoded| routine_starts(&decoded, &body, &pads, MAX_ELF_PADS));
     let starts = shared.clone().unwrap_or_else(|| pads.clone());
     let names: BTreeMap<u64, String> = starts
         .iter()
@@ -433,13 +436,8 @@ pub(crate) fn elf_sections(graph: &FunctionGraph) -> Vec<Section> {
             entered.entry(exit.0).or_default().push(section.address);
         }
     }
-    // Code of the function's own body, which its entry reaches.
-    let ordinary: BTreeSet<u64> = graph
-        .blocks
-        .iter()
-        .flat_map(|block| &block.instructions)
-        .map(|instruction| instruction.address)
-        .collect();
+    // A shared routine starts in code only exceptions reach: a routine
+    // ends where it goes on into the body (`routine_starts`).
     for section in sections
         .iter_mut()
         .filter(|section| !pads.contains(&section.address))
@@ -451,17 +449,10 @@ pub(crate) fn elf_sections(graph: &FunctionGraph) -> Vec<Section> {
                 .cloned()
                 .unwrap_or_else(|| format!("0x{start:x}"))
         });
-        let heading = if ordinary.contains(&section.address) {
-            format!(
-                "// landing pad code 0x{:x}: code of this function that {routines} continue in, and that its own body reaches too; shown as a routine of its own",
-                section.address
-            )
-        } else {
-            format!(
-                "// landing pad code 0x{:x}: code of this function that only an exception reaches, which {routines} continue in; shown once, as a routine of its own",
-                section.address
-            )
-        };
+        let heading = format!(
+            "// landing pad code 0x{:x}: code of this function that only an exception reaches, which {routines} continue in; shown once, as a routine of its own",
+            section.address
+        );
         section.notes = vec![
             heading,
             "// inferred: it runs in this function's frame after the code of those routines"
@@ -663,11 +654,16 @@ pub(crate) const ROUTINE_EXIT_WARNING_PREFIX: &str = "continues in the routine a
 /// code that more than one routine reaches, ascending. A routine stops
 /// where another starts, so that every instruction is shown once. `None`
 /// when more than `limit` routines or rounds would be needed.
-fn routine_starts(decoded: &Decoded, pads: &BTreeSet<u64>, limit: usize) -> Option<BTreeSet<u64>> {
+fn routine_starts(
+    decoded: &Decoded,
+    body: &BTreeSet<u64>,
+    pads: &BTreeSet<u64>,
+    limit: usize,
+) -> Option<BTreeSet<u64>> {
     let mut starts: BTreeSet<u64> = pads
         .iter()
         .copied()
-        .filter(|pad| decoded.contains_key(pad))
+        .filter(|pad| decoded.contains_key(pad) && !body.contains(pad))
         .collect();
     for _ in 0..limit {
         // The routines that reach each piece, and each piece's successors.
@@ -679,7 +675,7 @@ fn routine_starts(decoded: &Decoded, pads: &BTreeSet<u64>, limit: usize) -> Opti
             while let Some(piece) = pending.pop() {
                 let next = successors
                     .entry(piece)
-                    .or_insert_with(|| piece_successors(decoded, piece, &starts));
+                    .or_insert_with(|| piece_successors(decoded, body, piece, &starts));
                 for &successor in next.iter() {
                     if !starts.contains(&successor) && seen.insert(successor) {
                         if seen.len() > limit.saturating_mul(64) {
@@ -720,32 +716,65 @@ fn routine_starts(decoded: &Decoded, pads: &BTreeSet<u64>, limit: usize) -> Opti
 
 /// The successors of the piece of code that starts at `start` when
 /// routines start at `starts`: the next of them inside its block, or the
-/// decoded successors of its block.
-fn piece_successors(decoded: &Decoded, start: u64, starts: &BTreeSet<u64>) -> Vec<u64> {
+/// decoded successors of its block. Code of the function's body (`body`)
+/// belongs to no routine: a piece that goes on into it ends there.
+fn piece_successors(
+    decoded: &Decoded,
+    body: &BTreeSet<u64>,
+    start: u64,
+    starts: &BTreeSet<u64>,
+) -> Vec<u64> {
     let Some(&(block, index)) = decoded.get(&start) else {
         return Vec::new();
     };
-    if let Some(next) = block.instructions[index + 1..]
+    for address in block.instructions[index + 1..]
         .iter()
         .map(|instruction| instruction.address)
-        .find(|address| starts.contains(address))
     {
-        return vec![next];
+        if starts.contains(&address) {
+            return vec![address];
+        }
+        if body.contains(&address) {
+            return Vec::new();
+        }
     }
     block
         .successors
         .iter()
         .copied()
-        .filter(|successor| decoded.contains_key(successor))
+        .filter(|successor| decoded.contains_key(successor) && !body.contains(successor))
         .collect()
 }
 
+/// The instructions of the function's body: its ordinary blocks, which
+/// its own text shows. A routine of code only an exception reaches that
+/// goes on into one of them continues in the body there
+/// ([`BODY_EXIT_NAME`]); it never shows that code a second time.
+fn body_instructions(graph: &FunctionGraph) -> BTreeSet<u64> {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| {
+            block
+                .instructions
+                .iter()
+                .map(|instruction| instruction.address)
+        })
+        .collect()
+}
+
+/// The name a routine's exit warning ([`ROUTINE_EXIT_WARNING_PREFIX`])
+/// gives the function's body: the routine goes on in the function's own
+/// code at that address (`__continue_in_body(0x...)` in the text).
+pub(crate) const BODY_EXIT_NAME: &str = "body";
+
 /// The routine that starts at `address`: the block there, or the rest of
-/// the block that holds it, and every block of the function reachable from
-/// it, ordinary or detached, cut wherever another chosen piece starts so
-/// that no instruction is in two blocks. It stops at the starts of the
-/// other routines in `others` (start, name): an edge there leaves the
-/// routine, and a warning names it.
+/// the block that holds it, and every detached block of the function
+/// reachable from it, cut wherever another chosen piece starts so that no
+/// instruction is in two blocks. It stops at the starts of the other
+/// routines in `others` (start, name) and at the function's body (its
+/// ordinary blocks, [`BODY_EXIT_NAME`]): an edge there leaves the routine,
+/// and a warning names it.
 fn routine(
     graph: &FunctionGraph,
     cleanup: &ExceptionCleanup,
@@ -758,7 +787,8 @@ fn routine(
     if !by_instruction.contains_key(&address) {
         return Err(format!("no decoded instruction starts at 0x{address:x}"));
     }
-    let stops = |at: &u64| *at != address && others.contains_key(at);
+    let body = body_instructions(graph);
+    let stops = |at: &u64| *at != address && (others.contains_key(at) || body.contains(at));
 
     // The starts of the pieces: the continuation and what it reaches. A
     // successor that is not a decoded instruction stays an edge out of the
@@ -848,11 +878,10 @@ fn routine(
         warnings: warnings
             .iter()
             .cloned()
-            .chain(
-                exits.iter().map(|exit| {
-                    format!("{ROUTINE_EXIT_WARNING_PREFIX}0x{exit:x} {}", others[exit])
-                }),
-            )
+            .chain(exits.iter().map(|exit| {
+                let name = others.get(exit).map_or(BODY_EXIT_NAME, String::as_str);
+                format!("{ROUTINE_EXIT_WARNING_PREFIX}0x{exit:x} {name}")
+            }))
             .collect(),
     })
 }

@@ -77,6 +77,9 @@ const UNARY: u8 = 12;
 const PRIMARY: u8 = 13;
 /// Longest intrinsic name printed.
 const MAX_LABEL_BYTES: usize = 72;
+/// Registers listed after a `__continue_in_body` (`Printer::handed_over`).
+const MAX_HANDED_OVER: usize = 16;
+
 /// Stores one chained assignment holds (`store_chain`): a longer run is
 /// printed over several lines, and the search for a run stays linear.
 const MAX_CHAINED_STORES: usize = 8;
@@ -1045,6 +1048,79 @@ impl Printer<'_> {
 
     /// A recovered call can end a block without a recorded continuation.
     /// Its transfer bytes are evidence for the call, not a trap instruction.
+    /// The registers a routine hands over where it goes on in the body's
+    /// code (`__continue_in_body`), as `// rax = 1, rbx = v2`: each the
+    /// routine changed (its value is not the one it was entered with),
+    /// apart from the stack pointer. The body's code there may read any of
+    /// them: none is left out, up to [`MAX_HANDED_OVER`].
+    fn handed_over(&mut self, line: &mut Line, values: &[(RetLoc, ValueId)]) {
+        let mut shown = 0usize;
+        let mut more = 0usize;
+        let mut unnamed = 0usize;
+        let function = self.function;
+        for (root, value) in super::emit::handed_over(function, values) {
+            if !self.expressible(value) {
+                // Not expected: the tree gives every value the exit shows
+                // a variable where it is not an expression.
+                unnamed += 1;
+                continue;
+            }
+            if shown == MAX_HANDED_OVER {
+                more += 1;
+                continue;
+            }
+            line.text.push_str(if shown == 0 { " // " } else { ", " });
+            line.text.push_str(root);
+            line.text.push_str(" = ");
+            self.operand(line, value, TOP);
+            shown += 1;
+        }
+        if more > 0 {
+            let _ = write!(line.text, " and {more} more registers");
+        }
+        if unnamed > 0 {
+            line.text.push_str(if shown == 0 { " // " } else { "; " });
+            let _ = write!(
+                line.text,
+                "{unnamed} more register{} the text has no expression for",
+                if unnamed == 1 { "" } else { "s" }
+            );
+        }
+    }
+
+    /// Whether `value` prints as an expression: a variable, or an
+    /// operation whose operands do, down to leaves. Results of statements
+    /// (calls, merges, stores) print only as the variable that holds them.
+    fn expressible(&self, value: ValueId) -> bool {
+        const MAX_VALUES: usize = 64;
+        let mut pending = vec![value];
+        let mut seen = 0usize;
+        while let Some(id) = pending.pop() {
+            if self.tree.var(id).is_some() {
+                continue;
+            }
+            seen += 1;
+            if seen > MAX_VALUES {
+                return false;
+            }
+            let op = &self.function.value(id).op;
+            if matches!(
+                op,
+                Op::Phi { .. }
+                    | Op::Store { .. }
+                    | Op::Aarch64DitWrite { .. }
+                    | Op::Call(_)
+                    | Op::CallResult { .. }
+                    | Op::Result { .. }
+                    | Op::OpaqueEffect { .. }
+            ) {
+                return false;
+            }
+            op.for_each_operand(|operand| pending.push(operand));
+        }
+        true
+    }
+
     fn ends_in_call(&self, block: BlockId) -> bool {
         let block = &self.function.blocks[block as usize];
         block.insn_count > 0
@@ -5209,7 +5285,7 @@ impl Printer<'_> {
             Terminator::Unrecovered {
                 target: Some(target),
                 targets,
-                ..
+                values,
             } if targets.is_empty()
                 && self
                     .function
@@ -5218,16 +5294,25 @@ impl Printer<'_> {
                     .any(|(start, _)| start == target) =>
             {
                 // A landing pad going on in code shown once as another
-                // routine of this function, in this function's frame.
+                // routine of this function, or in the function's own body,
+                // in this function's frame.
                 let name = self
                     .function
                     .routine_exits
                     .iter()
                     .find(|(start, _)| start == target)
                     .map_or_else(String::new, |(_, name)| name.clone());
-                let text = format!("__continue_in({name})");
+                let body = super::emit::body_exit(self.function, *target);
+                let text = if body {
+                    format!("__continue_in_body(0x{target:x})")
+                } else {
+                    format!("__continue_in({name})")
+                };
                 self.token(line, &text, TokenKind::Keyword, origin, Basis::Derived);
                 line.text.push(';');
+                if body {
+                    self.handed_over(line, values);
+                }
                 self.notes(line, condense::NoteHost::Exit(block));
             }
             Terminator::Unrecovered {

@@ -214,7 +214,18 @@ fn a_catch_continuation_is_rendered_as_a_routine_after_the_body() {
         "{text}"
     );
     assert!(!notes.contains("sub_140001011"), "{text}");
-    assert!(notes.contains("return 1;"), "{text}");
+    // It goes on in the body's epilogue, shown once there, with the value
+    // it leaves in rax: the function returns 1 on that path.
+    assert!(
+        notes.contains("    __continue_in_body(0x14000100c); // rax = 1\n"),
+        "{text}"
+    );
+    assert!(
+        !notes
+            .lines()
+            .any(|line| line.trim_start().starts_with("return")),
+        "{text}"
+    );
     // A routine's lines cite their instructions and carry no tokens.
     assert!(now.lines[body..].iter().all(|line| line.tokens.is_empty()));
     assert!(
@@ -233,7 +244,7 @@ fn a_register_the_continuation_reads_first_is_named() {
     // A register the convention preserves is named, not listed.
     assert!(
         text.ends_with(
-            "uint64_t exception_continuation_140001011() {\n    return rbx + rbx + 1;\n}"
+            "void exception_continuation_140001011() {\n    __continue_in_body(0x14000100c); // rax = rbx + rbx + 1\n}"
         ),
         "{text}"
     );
@@ -353,14 +364,15 @@ fn routines_are_cut_so_that_no_instruction_is_in_two_blocks() {
             .iter()
             .any(|w| w == CONTINUATION_ENTRY_WARNING)
     );
-    // The rest of the ordinary block from the jump target, and the detached block.
+    // The detached block, which leaves for the body's code at the join:
+    // that code is the body's, not the routine's.
     let shape: Vec<(u64, usize, &[u64])> = routine
         .blocks
         .iter()
         .map(|block| (block.start, block.instructions.len(), &block.successors[..]))
         .collect();
-    assert_eq!(shape, [(JOIN, 2, &[][..]), (CONTINUATION, 2, &[JOIN][..])]);
-    assert_eq!(routine.instruction_count, 4);
+    assert_eq!(shape, [(CONTINUATION, 2, &[JOIN][..])]);
+    assert_eq!(routine.instruction_count, 2);
 
     // A second continuation inside the first one's blocks cuts them.
     let mut two = function(&MOV_EAX_1);
@@ -376,7 +388,9 @@ fn routines_are_cut_so_that_no_instruction_is_in_two_blocks() {
     assert_eq!(ret.blocks.len(), 1);
     assert_eq!(ret.blocks[0].instructions.len(), 1);
 
-    // A loop back into the block the continuation is cut from.
+    // A continuation inside the body's code (the body loops back into
+    // it): the routine is its first instruction, and the body's code after
+    // it is left to the body, not printed again.
     let mut looped = function(&MOV_EAX_1);
     let cleanup = looped.exception_cleanup.as_mut().unwrap();
     cleanup.evidence.pe_scope_table = Some(fh4(&[JOIN]));
@@ -388,20 +402,22 @@ fn routines_are_cut_so_that_no_instruction_is_in_two_blocks() {
         .iter()
         .map(|block| (block.start, block.instructions.len(), &block.successors[..]))
         .collect();
-    assert_eq!(
-        shape,
-        [(ENTRY + 9, 2, &[JOIN][..]), (JOIN, 2, &[ENTRY + 9][..])]
-    );
+    assert_eq!(shape, [(JOIN, 1, &[JOIN + 4][..])]);
 
-    // Reaching the entry again, a duplicated block and too many
-    // continuations are refused.
+    // A jump back to the entry is a jump into the body: the routine hands
+    // over there.
     let mut reenters = function(&MOV_EAX_1);
-    reenters.blocks[0].successors = vec![ENTRY];
+    let detached = &mut reenters.exception_cleanup.as_mut().unwrap().blocks[0];
+    detached.successors = vec![ENTRY];
+    detached.instructions[1].successors = vec![ENTRY];
+    detached.instructions[1].bytes =
+        format!("eb{:02x}", ENTRY.wrapping_sub(CONTINUATION + 7) as u8);
     let sections = super::sections(&reenters);
-    assert_eq!(
-        sections[0].graph.as_ref().unwrap_err(),
-        "the continuation reaches the function's entry again"
-    );
+    let routine = sections[0].graph.as_ref().unwrap();
+    assert_eq!(routine.blocks.len(), 1);
+    assert_eq!(routine.blocks[0].successors, [ENTRY]);
+
+    // A duplicated block and too many continuations are refused.
     let mut duplicated = function(&MOV_EAX_1);
     let copy = duplicated.blocks[0].clone();
     duplicated
@@ -553,7 +569,10 @@ fn a_continuation_with_a_call_selects_row_75_and_keeps_its_routine() {
     let text = now.text();
     assert_eq!(now.status, DecompilationStatus::Complete, "{text}");
     assert!(text.contains("exception_continuation_140001011("), "{text}");
-    assert!(text.contains("return 1;"), "{text}");
+    assert!(
+        text.contains("__continue_in_body(0x14000100c); // rax = 1"),
+        "{text}"
+    );
     // Row 73 (sweep v114) still selects and renders as it did: the saved
     // v114 text of this graph is what row 73 gives it today, and row 75
     // gives the same text where no load is carried to a call.
@@ -840,36 +859,88 @@ fn code_two_landing_pads_reach_is_shown_once() {
         "{text}"
     );
 
-    // Pads that go on in the body's own code: the body reaches it too.
-    let mut joined = graph.clone();
-    let cleanup = joined.exception_cleanup.as_mut().unwrap();
-    cleanup.blocks.pop();
-    for block in &mut cleanup.blocks {
-        let last = block.instructions.last_mut().unwrap();
-        last.bytes = format!("eb{:02x}", (JOIN.wrapping_sub(last.address + 2)) as u8);
-        last.successors = vec![JOIN];
-        block.successors = vec![JOIN];
-    }
+    // Pads that go on in the body's own code (a catch handler rejoining
+    // the code after its try): that code is the body's, shown once there,
+    // and each pad ends with a jump to it. Here they rejoin at the call.
+    const CALL: u64 = ENTRY + 4;
+    let rejoin = |at: u64| {
+        let mut joined = graph.clone();
+        let cleanup = joined.exception_cleanup.as_mut().unwrap();
+        cleanup.blocks.pop();
+        for block in &mut cleanup.blocks {
+            let last = block.instructions.last_mut().unwrap();
+            last.bytes = format!("eb{:02x}", (at.wrapping_sub(last.address + 2)) as u8);
+            last.successors = vec![at];
+            block.successors = vec![at];
+        }
+        joined
+    };
+    let joined = rejoin(CALL);
     let names: Vec<String> = elf_sections(&joined)
         .into_iter()
         .map(|section| section.name)
         .collect();
+    assert_eq!(names, ["landing_pad_140001020", "landing_pad_140001030"]);
+    let decompilation = run(&joined);
+    let text = decompilation.text();
     assert_eq!(
-        names,
-        [
-            "landing_pad_shared_14000100c",
-            "landing_pad_140001020",
-            "landing_pad_140001030"
-        ]
-    );
-    let text = run(&joined).text();
-    assert!(
-        text.contains(
-            "// landing pad code 0x14000100c: code of this function that landing_pad_140001020, landing_pad_140001030 continue in, and that its own body reaches too;"
-        ),
+        text.matches("__continue_in_body(0x140001004);").count(),
+        2,
         "{text}"
     );
-    assert!(!text.contains("only an exception reaches, which"), "{text}");
+    // Each hands over what it set.
+    assert!(
+        text.contains("__continue_in_body(0x140001004); // rax = 1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("__continue_in_body(0x140001004); // rax = 2\n"),
+        "{text}"
+    );
+    assert!(!text.contains("landing_pad_shared"), "{text}");
+    assert_eq!(
+        decompilation.status,
+        DecompilationStatus::Complete,
+        "{text}"
+    );
+    // No instruction of the body is in a routine.
+    let body: BTreeSet<u64> = joined
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .map(|instruction| instruction.address)
+        .collect();
+    for section in elf_sections(&joined) {
+        for block in &section.graph.expect("rendered").blocks {
+            for instruction in &block.instructions {
+                assert!(
+                    !body.contains(&instruction.address),
+                    "{:#x}",
+                    instruction.address
+                );
+            }
+        }
+    }
+    // Rejoining the body's epilogue: each pad hands over the value it
+    // leaves in rax, which the body's return gives back; the epilogue is
+    // shown once, in the body.
+    let joined = rejoin(JOIN);
+    let decompilation = run(&joined);
+    let text = decompilation.text();
+    assert!(
+        text.contains("    __continue_in_body(0x14000100c); // rax = 1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("    __continue_in_body(0x14000100c); // rax = 2\n"),
+        "{text}"
+    );
+    assert_eq!(text.matches("return").count(), 1, "{text}");
+    assert_eq!(
+        decompilation.status,
+        DecompilationStatus::Complete,
+        "{text}"
+    );
 
     // A single pad reaching the code keeps it in its own routine.
     graph

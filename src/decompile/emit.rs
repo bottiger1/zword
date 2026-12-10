@@ -503,6 +503,13 @@ pub fn terminator_operands(
 ) {
     out.clear();
     match &function.blocks[block as usize].term {
+        Terminator::Unrecovered {
+            target: Some(target),
+            targets,
+            values,
+        } if targets.is_empty() && body_exit(function, *target) => {
+            out.extend(handed_over(function, values).map(|(_, value)| value));
+        }
         Terminator::Jump(_) | Terminator::Unrecovered { .. } | Terminator::NoReturn => {}
         Terminator::Branch { cond, then_, else_ } => {
             if then_ != else_ {
@@ -559,6 +566,41 @@ pub(super) fn pac_lr_return_target(
 /// The value a return statement shows: what reaches the integer return
 /// register, when the function itself produced it, or what reaches XMM0
 /// where the return observes it (see [`returned_at`]).
+/// Whether an exit to `target` goes on in the function's own body: a
+/// routine (a landing pad or continuation) jumping back into the code the
+/// function's body shows (`__continue_in_body`).
+pub fn body_exit(function: &Function, target: u64) -> bool {
+    function
+        .routine_exits
+        .iter()
+        .any(|(start, name)| *start == target && name == super::pe_catch::BODY_EXIT_NAME)
+}
+
+/// The registers a routine hands over where it goes on in the body's code,
+/// with their values: each register the routine changed (its value is
+/// not the one it was entered with), apart from the stack pointer. The
+/// body's code there may read any of them.
+pub fn handed_over<'a>(
+    function: &'a Function,
+    values: &'a [(RetLoc, ValueId)],
+) -> impl Iterator<Item = (&'a str, ValueId)> + 'a {
+    values.iter().filter_map(move |&(loc, value)| {
+        let (RetLoc::Integer(var)
+        | RetLoc::Vector(var)
+        | RetLoc::Preserved(var)
+        | RetLoc::Live(var)) = loc
+        else {
+            return None;
+        };
+        let Variable::Register { root } = &function.vars.get(usize::from(var))?.variable else {
+            return None;
+        };
+        (!matches!(root.as_str(), "rsp" | "esp" | "sp")
+            && function.value(value).op != Op::LiveIn(var))
+        .then_some((root.as_str(), value))
+    })
+}
+
 pub fn returned(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<ValueId> {
     returned_at(function, values).map(|(_, value)| value)
 }
