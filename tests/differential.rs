@@ -14,7 +14,8 @@
 //! does on any of these inputs shows here, including inside a function that
 //! is already known to be wrong; inputs outside the list are not checked.
 //! `python3 -I tools/difftest/difftest.py fast --update --zword BIN`
-//! rewrites the list once each change is checked.
+//! rewrites the list once each change is checked. The `--readable` texts
+//! are checked the same way against known-readable.txt (`fast --readable`).
 //!
 //! Needs python3 >= 3.12 and zig 0.17 (the C compiler of the text and the
 //! runner; `ZIG` names another binary) on an x86-64 Linux host; elsewhere the
@@ -34,6 +35,18 @@ fn output(program: &str, args: &[&str]) -> Option<String> {
 
 #[test]
 fn decompiled_text_agrees_with_machine_code() {
+    run_fast(false);
+}
+
+/// The same check of the `--readable` texts against
+/// tests/fixtures/difftest/known-readable.txt: a guess picks among
+/// renderings, so it may change how a text reads but not what it computes.
+#[test]
+fn readable_text_agrees_with_machine_code() {
+    run_fast(true);
+}
+
+fn run_fast(readable: bool) {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         eprintln!("skipped: the harness runs x86-64 code natively on Linux");
         return;
@@ -55,8 +68,12 @@ fn decompiled_text_agrees_with_machine_code() {
     command
         .args(["-I", "tools/difftest/difftest.py", "fast", "--zword"])
         .arg(env!("CARGO_BIN_EXE_zword"))
+        .args(readable.then_some("--readable"))
         .current_dir(env!("CARGO_MANIFEST_DIR"));
-    let cache = std::env::temp_dir().join(format!("difftest-zig-cache-{}", std::process::id()));
+    let cache = std::env::temp_dir().join(format!(
+        "difftest-zig-cache-{}-{readable}",
+        std::process::id()
+    ));
     let no_home =
         std::env::var_os("HOME").is_none() && std::env::var_os("ZIG_GLOBAL_CACHE_DIR").is_none();
     if no_home {

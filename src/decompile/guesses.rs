@@ -34,10 +34,10 @@
 //!   `(int)x` would be sign-extended. Only `(unsigned)(int)x` given to a
 //!   64-bit parameter compiles to the same code.
 //!
-//! - stack object: frame bytes a callee may reach, which the default text
-//!   keeps as memory, as one structure local per object, its extent
-//!   guessed from the accesses of the function and of its callees
-//!   (`super::stack_objects`).
+//! - stack frame: a function that lets a frame address go keeps its frame
+//!   bytes as memory in the default text; this view declares the frame as
+//!   one structure local whose members are the objects and slots guessed
+//!   from the function's own accesses (`super::stack_objects`).
 //!
 //! Other layers make guesses of their own in this mode (the class layer
 //! types parameters and `this`, and names a virtual call by its object's
@@ -79,9 +79,9 @@ pub enum Candidate {
     /// A virtual call named by the slot function of its object's static
     /// type (no class known exactly).
     VirtualTarget,
-    /// Frame bytes a callee may reach, as one structure local
+    /// The function's frame as one structure local, its objects members
     /// (`stack_objects`).
-    StackObject,
+    StackFrame,
 }
 
 impl Candidate {
@@ -95,7 +95,7 @@ impl Candidate {
         Self::CountedLoop,
         Self::IntArgument,
         Self::VirtualTarget,
-        Self::StackObject,
+        Self::StackFrame,
     ];
 
     /// The key of the answer's `readable.candidates`.
@@ -110,7 +110,7 @@ impl Candidate {
             Self::CountedLoop => "counted_loop",
             Self::IntArgument => "int_argument",
             Self::VirtualTarget => "virtual_target",
-            Self::StackObject => "stack_object",
+            Self::StackFrame => "stack_frame",
         }
     }
 
@@ -126,7 +126,7 @@ impl Candidate {
             Self::CountedLoop => "counted loop",
             Self::IntArgument => "int argument",
             Self::VirtualTarget => "virtual call target",
-            Self::StackObject => "stack object",
+            Self::StackFrame => "stack frame",
         }
     }
 
@@ -206,23 +206,12 @@ impl Guesses {
 /// guesses are made only then. `prior` are the guesses other layers made
 /// in these lines. The count line goes before the declaration.
 pub fn apply(lines: &mut Vec<String>, whole: bool, prior: &Guesses) -> Guesses {
-    apply_with(lines, whole, prior, None)
-}
-
-/// [`apply`] with what callees are seen to touch through a pointer they
-/// are given (`stack_objects`).
-pub fn apply_with(
-    lines: &mut Vec<String>,
-    whole: bool,
-    prior: &Guesses,
-    callees: Option<super::stack_objects::CalleeExtent<'_>>,
-) -> Guesses {
     let mut guesses = prior.clone();
     if whole {
         if let Some(at) = declaration(lines) {
             guesses.add(
-                Candidate::StackObject,
-                super::stack_objects::apply(lines, at, callees),
+                Candidate::StackFrame,
+                super::stack_objects::apply(lines, at),
             );
         }
         let unordered = unordered_operands(lines);
@@ -256,15 +245,6 @@ pub fn apply_with(
 /// layer: the guesses of the class layer come from `classes.readable`.
 /// Adds the answer's `readable` object.
 pub fn apply_answer(answer: &mut Value) {
-    apply_answer_with(answer, None);
-}
-
-/// [`apply_answer`] with what callees are seen to touch through a pointer
-/// they are given (`stack_objects`).
-pub fn apply_answer_with(
-    answer: &mut Value,
-    callees: Option<super::stack_objects::CalleeExtent<'_>>,
-) {
     let Some(text) = answer["pseudocode"].as_str() else {
         return;
     };
@@ -273,7 +253,7 @@ pub fn apply_answer_with(
         && answer["complete_text"] != false;
     let prior = Guesses::from_json(&answer["classes"]["readable"]);
     let mut lines: Vec<String> = text.split_terminator('\n').map(str::to_owned).collect();
-    let guesses = apply_with(&mut lines, whole, &prior, callees);
+    let guesses = apply(&mut lines, whole, &prior);
     if guesses.total() > 0 {
         let mut out = String::with_capacity(text.len() + 64);
         for line in &lines {
