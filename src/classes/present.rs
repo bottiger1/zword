@@ -960,10 +960,53 @@ mod signature {
                     && line
                         .text
                         .get(token.start as usize + usize::from(token.len)..)
-                        .map(|rest| rest.split(';').next().unwrap_or(rest).trim())
+                        .map(|rest| uncast(rest.split(';').next().unwrap_or(rest).trim()))
                         .is_some_and(|expression| names.contains(&expression))
             })
         })
+    }
+
+    /// `expression` without the casts in front of it: `(uint64_t)rdi` is
+    /// `rdi`. A parenthesised group that is not a type is kept.
+    fn uncast(mut expression: &str) -> &str {
+        while let Some(rest) = expression.strip_prefix('(')
+            && let Some(close) = rest.find(')')
+            && rest[..close].bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b' ' | b'*' | b':')
+            })
+            && !rest[close + 1..].trim().is_empty()
+        {
+            expression = rest[close + 1..].trim_start();
+        }
+        expression
+    }
+
+    /// Whether the return-types layer declared the function `void` because
+    /// its callers ignore the result: what it left in RAX is then not in
+    /// the text.
+    fn result_unread_by_callers(
+        session: &Session<'_>,
+        answer: &Value,
+        entry: u64,
+        artifact: &str,
+    ) -> bool {
+        let types: Option<crate::decompile::library_types::LibraryTypes> =
+            match answer["decompilation"].get("library_types") {
+                Some(value) => serde_json::from_value(value.clone()).ok(),
+                None => crate::decomp_store::read_decompilation_page(
+                    session.root,
+                    session.binary_id,
+                    entry,
+                    artifact,
+                    0,
+                    1,
+                )
+                .ok()
+                .and_then(|page| page.artifact.library_types),
+            };
+        types
+            .and_then(|types| types.returns)
+            .is_some_and(|returns| returns.source == "callers")
     }
 
     /// Whether every return of the function leaves a 32-bit value extended
@@ -1249,6 +1292,16 @@ mod signature {
         // (`std::string::get_allocator() const` reads no object).
         if returns_location(&body, &header.names) {
             return Err("returns_a_parameter_location");
+        }
+        // The same holds for a function declared `void` because no caller
+        // reads its result: the return the text no longer shows may have
+        // been the location the class scope would make the object.
+        if typed
+            .first()
+            .is_some_and(|first| first.object_from_class_scope)
+            && result_unread_by_callers(session, answer, entry, artifact)
+        {
+            return Err("result_unread_by_callers");
         }
         let narrow = header.return_type == GENERIC && returns_zero_extended_32(&body);
         if typed.is_empty() && !narrow {

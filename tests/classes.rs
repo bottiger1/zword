@@ -728,3 +728,38 @@ fn a_stated_type_of_this_is_kept() {
     assert!(!text.contains("Class_Dog"), "{text}");
     assert!(!text.contains("this->"), "{text}");
 }
+
+/// Against `tests/fixtures/sret_static/sret.cpp`: a static member function
+/// that returns a class in memory has as many locations as its symbol has
+/// parameters plus one, as a member function does, and its first location
+/// is the result's address. Neither one whose returns show that location
+/// behind a cast nor one declared `void` because its caller ignores RAX
+/// gets the class as its object; member functions still do.
+#[test]
+fn a_static_member_returning_a_class_in_memory_has_no_object() {
+    let scratch = fixtures::Scratch::new("classes-sret-static");
+    let store = scratch.0.join("store");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sret_static/sret.so");
+    let path = path.to_str().unwrap();
+    // static Triple Box::make(int): `return (uint64_t)rdi;`
+    let (header, signature) = declaration(&store, path, "_ZN3Box4makeEi");
+    assert!(header.starts_with("uint64_t Box::make("), "{header}");
+    assert!(!header.contains("Box*"), "{header}");
+    assert!(signature.is_null(), "{signature}");
+    // static Triple Box::build(int), hidden: declared `void`.
+    let (header, signature) = declaration(&store, path, "0x1870");
+    assert!(header.starts_with("void Box::build("), "{header}");
+    assert!(!header.contains("Box*"), "{header}");
+    assert!(signature.is_null(), "{signature}");
+    for (name, expected) in [
+        ("_ZN3Box3getEv", "uint64_t Box::get(Box* rdi) {"),
+        ("_ZN3Box3addEl", "uint64_t Box::add(Box* rdi, long rsi) {"),
+    ] {
+        let (header, signature) = declaration(&store, path, name);
+        assert_eq!(header, expected);
+        assert_eq!(
+            signature["parameters"][0]["object_basis"], "scope_is_a_class_and_one_more_location",
+            "{signature}"
+        );
+    }
+}
