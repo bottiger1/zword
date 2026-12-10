@@ -1898,7 +1898,14 @@ fn unknown_float_returns(
         }
     }
     let mut open = |address: u64| answer(address).is_none_or(|results| results.kept & 1 == 0);
-    let forwarded = forwarded_returns(function, ir, table, &mut open);
+    let (forwarded, own) = forwarded_returns(function, ir, table, &mut open);
+    if !own.is_empty() {
+        // An exit whose callee keeps XMM0 leaves there what the function
+        // had, which may be its double, while another exit's callee may
+        // return one: the type is not the callees' alone.
+        not_rendered(function, IssueKind::FloatReturnNotRendered, own);
+        return;
+    }
     if !forwarded.is_empty() {
         function.forwarded_returns = forwarded;
         return;
@@ -1917,24 +1924,30 @@ fn unknown_float_returns(
 /// `function`, RAX holds what a call left (the last instruction to write it
 /// is a call) or a value the function set for the return alone: the last
 /// instruction to write RAX writes nothing else the function reads (no
-/// memory, no other register, no flag another instruction tests,
-/// [`flags_tested`]), and no instruction after it reads RAX (after a call,
-/// a test of its result does). A compiler
+/// memory, no other register, not the stack pointer, no flag another
+/// instruction tests, [`flags_tested`]), and no instruction after it reads
+/// RAX (after a call, a test of its result does). A compiler
 /// sets no register nothing reads, so such a write makes RAX the result:
 /// `xor eax, eax`, `lea eax, [rax+rax*2]` and `mov eax, r15d` before the
 /// return. `sub rax, [guard]; jne` is not one (the jump tests what the
-/// subtraction set), nor is `mov rax, [slot]; mov [rax], edx`. Past the
-/// bound, at an instruction not lifted exactly or at the entry: no.
-fn rax_set_for_the_return(function: &hir::Function, ir: &FunctionIr, block: &hir::Block) -> bool {
+/// subtraction set), nor is `mov rax, [slot]; mov [rax], edx`, nor `pop
+/// rax`, which compilers use to release a slot they pushed to align the
+/// stack. `None` where some path has no such write (past the bound, at an
+/// instruction not lifted exactly or at the entry too); otherwise whether
+/// every path has one, that is no path's RAX is what a call left.
+fn rax_set_for_the_return(
+    function: &hir::Function,
+    ir: &FunctionIr,
+    block: &hir::Block,
+) -> Option<bool> {
     const BOUND: usize = 256;
     let rax = Variable::Register { root: "rax".into() };
-    let rsp = Variable::Register { root: "rsp".into() };
     let Some(last) = block
         .insn_count
         .checked_sub(1)
         .and_then(|last| function.insns.get((block.first_insn + last) as usize))
     else {
-        return false;
+        return None;
     };
     let access = |instruction: &crate::ir::InstructionIr| {
         if instruction.status != LiftStatus::Exact {
@@ -1954,13 +1967,14 @@ fn rax_set_for_the_return(function: &hir::Function, ir: &FunctionIr, block: &hir
     let mut work = vec![(last.ir_block as usize, last.ir_index as usize, false)];
     let mut seen = Vec::new();
     let mut steps = 0;
+    let mut by_call = false;
     while let Some((at, before, mut read)) = work.pop() {
         if seen.contains(&(at, before, read)) {
             continue;
         }
         seen.push((at, before, read));
         let Some(this) = ir.blocks.get(at) else {
-            return false;
+            return None;
         };
         let mut found = false;
         for (index, instruction) in this.instructions[..before.min(this.instructions.len())]
@@ -1970,7 +1984,7 @@ fn rax_set_for_the_return(function: &hir::Function, ir: &FunctionIr, block: &hir
         {
             steps += 1;
             if steps > BOUND {
-                return false;
+                return None;
             }
             if instruction
                 .effects
@@ -1978,18 +1992,21 @@ fn rax_set_for_the_return(function: &hir::Function, ir: &FunctionIr, block: &hir
                 .any(|effect| matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }))
             {
                 found = true;
+                by_call = true;
                 break;
             }
             let Some((reads, writes)) = access(instruction) else {
-                return false;
+                return None;
             };
             if writes.contains(&rax) {
                 if read {
-                    return false;
+                    return None;
                 }
-                let alone = writes.iter().all(|written| {
-                    *written == rax || *written == rsp || *written == Variable::Flags
-                });
+                // A write of RSP as well (`pop rax`) moves the stack: a
+                // compiler uses it to adjust the frame whatever RAX holds.
+                let alone = writes
+                    .iter()
+                    .all(|written| *written == rax || *written == Variable::Flags);
                 let instruction = function.insns.iter().position(|insn| {
                     insn.ir_block as usize == at && insn.ir_index as usize == index
                 });
@@ -1998,7 +2015,7 @@ fn rax_set_for_the_return(function: &hir::Function, ir: &FunctionIr, block: &hir
                         flags_tested(function, ir, instruction as super::origin::InsnIx)
                     })
                 {
-                    return false;
+                    return None;
                 }
                 found = true;
                 break;
@@ -2017,11 +2034,11 @@ fn rax_set_for_the_return(function: &hir::Function, ir: &FunctionIr, block: &hir
             .map(|(index, _)| index)
             .collect();
         if preds.is_empty() {
-            return false;
+            return None;
         }
         work.extend(preds.into_iter().map(|pred| (pred, usize::MAX, read)));
     }
-    true
+    Some(!by_call)
 }
 
 /// Whether the x86 flags instruction `instruction` of `function` sets may be
@@ -2120,7 +2137,9 @@ fn flags_tested(
 /// call's result or unknown value the return names, or, where the return
 /// does not name XMM0, the last call on the path past calls that keep it.
 /// On that path RAX is neither what the last call left (that call's own
-/// result, or the result of a call after it) nor a value the function set
+/// result, or the result of a later call that may itself write XMM0: a
+/// later call that keeps XMM0 settles nothing, since GCC's `-fipa-ra` keeps
+/// a double there across it) nor a value the function set
 /// for the return alone ([`rax_set_for_the_return`]): it is a leftover of
 /// other work. `double f() { char b[16]; fill(b); return g(b[0]); }` built
 /// with a stack check leaves g's result in XMM0 and in RAX what the check
@@ -2357,14 +2376,14 @@ fn ambiguous_returns(
         }
         // Per path: the calls that may leave a double in XMM0, and whether
         // RAX is the result all the same. A call's own result is (a hand-on
-        // of the call that left XMM0, or the result of a call after it,
-        // which kept XMM0), and so is a value the function made for the
+        // of the call that left XMM0, or the result of a later call that
+        // may write XMM0 itself), and so is a value the function made for the
         // return alone (a compiler computes no value that nothing reads).
         // Anything else in RAX (what the function computed for other work,
         // or an earlier call's result it kept) may be a leftover.
         let mut rax_held: Vec<hir::ValueId> = Vec::new();
         let mut calls: Vec<hir::ValueId> = Vec::new();
-        let mut set: Option<bool> = None;
+        let mut set: Option<Option<bool>> = None;
         for (source, held) in pairs {
             let held: Vec<hir::ValueId> = held.into_iter().filter(|&call| may(call)).collect();
             if held.is_empty() {
@@ -2372,11 +2391,21 @@ fn ambiguous_returns(
             }
             let settled = match function.value(source).op {
                 Op::CallResult { call, .. } => {
-                    held.iter().all(|&left| left == call || after(call, left))
+                    let writes_xmm0 = may(call);
+                    held.iter()
+                        .all(|&left| left == call || (writes_xmm0 && after(call, left)))
                 }
                 _ => false,
-            } || (!whole
-                && *set.get_or_insert_with(|| rax_set_for_the_return(function, ir, block)));
+            } || (!whole && {
+                let set = *set.get_or_insert_with(|| rax_set_for_the_return(function, ir, block));
+                // A call's result kept across later calls is the result
+                // only where it was moved back into RAX on every path; a
+                // path on which RAX is what a call left is the call's.
+                match function.value(source).op {
+                    Op::CallResult { .. } => set == Some(true),
+                    _ => set.is_some(),
+                }
+            });
             if settled {
                 continue;
             }
@@ -2426,16 +2455,21 @@ fn ambiguous_returns(
 /// exit that shows a value does and some such call's result may be a
 /// double (`open`: a direct callee not shown to keep XMM0, or a call
 /// through a pointer); otherwise none. See [`unknown_float_returns`].
+/// Second, when there are such exits: the addresses of those among them
+/// whose direct callee is shown to keep XMM0, where XMM0 holds what the
+/// function had (its own double under GCC's `-fipa-ra`, say), not a
+/// result of the callee's; the function then forwards nothing.
 fn forwarded_returns(
     function: &hir::Function,
     ir: &FunctionIr,
     table: &CallTable,
     open: &mut dyn FnMut(u64) -> bool,
-) -> Vec<hir::BlockId> {
+) -> (Vec<hir::BlockId>, Vec<Option<u64>>) {
     let declared = |recovered: Option<&calls::RecoveredCall>| {
         recovered.is_some_and(|recovered| recovered.arity == Source::Prototype)
     };
     let mut forwarded = Vec::new();
+    let mut kept = Vec::new();
     let mut unknown = false;
     for (index, block) in function.blocks.iter().enumerate() {
         let (recovered, target) = match &block.term {
@@ -2448,19 +2482,19 @@ fn forwarded_returns(
                     .iter()
                     .find(|(loc, _)| matches!(loc, hir::RetLoc::Integer(_)))
                 else {
-                    return Vec::new();
+                    return (Vec::new(), Vec::new());
                 };
                 let Op::CallResult {
                     call,
                     loc: hir::RetLoc::Integer(_),
                 } = function.value(value).op
                 else {
-                    return Vec::new();
+                    return (Vec::new(), Vec::new());
                 };
                 let (Op::Call(site), Some(recovered)) =
                     (&function.value(call).op, table.of_value(call))
                 else {
-                    return Vec::new();
+                    return (Vec::new(), Vec::new());
                 };
                 // The call in the return's block, and nothing after it that
                 // may change what it left in the result registers.
@@ -2480,27 +2514,41 @@ fn forwarded_returns(
                             })
                     })
                 {
-                    return Vec::new();
+                    return (Vec::new(), Vec::new());
                 }
                 // An instruction that reads the call's RAX: the callee
                 // returns there, and so does the function, which then
                 // returns an integer on every exit.
                 if calls::read_by_an_instruction(function, value) {
-                    return Vec::new();
+                    return (Vec::new(), Vec::new());
                 }
                 (Some(recovered), site.target)
             }
             _ => continue,
         };
+        let may = match target {
+            Target::Direct { address } => open(address),
+            Target::Indirect { .. } => true,
+        };
         if !declared(recovered) {
-            unknown |= match target {
-                Target::Direct { address } => open(address),
-                Target::Indirect { .. } => true,
-            };
+            unknown |= may;
+        }
+        if !may {
+            kept.push(
+                block
+                    .insn_count
+                    .checked_sub(1)
+                    .and_then(|last| function.insns.get((block.first_insn + last) as usize))
+                    .map(|insn| insn.address),
+            );
         }
         forwarded.push(index as hir::BlockId);
     }
-    if unknown { forwarded } else { Vec::new() }
+    match (unknown, kept.is_empty()) {
+        (false, _) => (Vec::new(), Vec::new()),
+        (true, true) => (forwarded, Vec::new()),
+        (true, false) => (Vec::new(), kept),
+    }
 }
 
 /// A C function returns one type on every path: where one return shows a

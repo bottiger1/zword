@@ -1203,11 +1203,17 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         &["    return sub_14e0(1, /*xmm0*/ v1);\n"],
         &[],
     );
+    // sub_1530 keeps XMM0, so XMM0 at the return still holds what
+    // sub_1470 left (GCC's -fipa-ra keeps a double there across such a
+    // call): its result in RAX settles nothing.
     expect(
         &elf,
         "0x16a0",
-        "complete",
-        &["    return sub_1530(1, 7);\n"],
+        "partial",
+        &[
+            "// partial: return register is ambiguous: RAX from sub_1530(), or XMM0 from sub_1470() (at 0x",
+            "    return /*?*/ sub_1530(1, 7);\n",
+        ],
         &[],
     );
     // A float join read as a double has no width; read as a float, it is
@@ -1567,6 +1573,17 @@ fn calls_hand_on_results_through_chains_tail_calls_and_return_thunks() {
     ] {
         expect(function, "complete", &[line], &["uint64_t k_"]);
     }
+    // h1 itself: note's result in RAX settles nothing, since note keeps
+    // the double w1 left in XMM0.
+    expect(
+        "0x1c20",
+        "partial",
+        &[
+            "// partial: return register is ambiguous: RAX from sub_1b90(), or XMM0 from sub_1c10() (at 0x1c30)\n",
+            "/*?*/ uint64_t sub_1c20(",
+        ],
+        &[],
+    );
     // i3 to i8 use no XMM register: what reaches the return in XMM0 is the
     // caller's own, and RAX is the result.
     expect(
@@ -1684,6 +1701,70 @@ fn a_return_whose_rax_and_xmm0_may_each_be_the_result_is_partial() {
             "uint64_t k_int_arr_ext(uint32_t rdi) {\n",
             "    return (uint32_t)(v1 + v1 * 2);\n",
         ],
+    );
+}
+
+/// `tests/fixtures/float_result_proofs/pops.so` and `mixed.so` (see their
+/// README): a `pop rax` that releases a slot pushed to align the stack does
+/// not set RAX for the return, so a double from a callee with no answer
+/// leaves the return unclaimed; an exit handing on a callee that keeps
+/// XMM0 (where XMM0 holds what the function had) beside one handing on a
+/// callee that may return a double is no forwarding; a constant double
+/// written after the call is the result.
+#[test]
+fn stack_pops_and_kept_xmm0_exits_leave_the_return_unclaimed() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_result_proofs");
+    let pops = Cold::new(
+        "onecall-float-pops-elf",
+        &fs::read(fixture.join("pops.so")).unwrap(),
+    );
+    let mixed = Cold::new(
+        "onecall-float-mixed-elf",
+        &fs::read(fixture.join("mixed.so")).unwrap(),
+    );
+    let expect = |cold: &Cold, function: &str, status: &str, lines: &[&str], absent: &[&str]| {
+        let answer = cold.cold("decompile", &[function, "--quiet"]);
+        settled(&answer);
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert_eq!(
+            answer["status"].as_str().unwrap(),
+            status,
+            "{function}: {text}"
+        );
+        for line in lines {
+            assert!(text.contains(line), "{function}: {line:?} in {text}");
+        }
+        for line in absent {
+            assert!(!text.contains(line), "{function}: no {line:?} in {text}");
+        }
+    };
+    for function in ["k_pop", "k_pop2"] {
+        expect(
+            &pops,
+            function,
+            "partial",
+            &[
+                "// partial: return register is ambiguous: RAX set by this function, or XMM0 from g() (at 0x",
+                "/*?*/ uint64_t ",
+            ],
+            &[],
+        );
+    }
+    for function in ["mix_entry", "mix_made"] {
+        expect(
+            &mixed,
+            function,
+            "partial",
+            &["// partial: floating-point return value is not rendered (at 0x"],
+            &["auto "],
+        );
+    }
+    expect(
+        &mixed,
+        "after_call2",
+        "complete",
+        &["/*double*/ uint64_t after_call2(uint64_t rdi) {\n"],
+        &["auto ", "/*?*/"],
     );
 }
 

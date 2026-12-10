@@ -7,7 +7,9 @@ from the hand-written `more_elf.s`, `returns.so` and `forwards.so` from the
 hand-written `returns_elf.s` and `forwards_elf.s`, `pads.so` from `pads_elf.s` (the
 assembly g++ 11.4 gives for the C++ in its header), `chains.so` from
 `chains_elf.s` (the assembly gcc 11.4 gives for the C in its header, and
-some hand-written code), `guards.so` from `guards_elf.s` (the same, with
+some hand-written code), `pops.so` from `pops_elf.s` (what clang 20.1
+gives), `mixed.so` from `mixed_elf.s` (gcc 11.4), `guards.so` from
+`guards_elf.s` (the same, with
 the stack protector on), `probe.exe` from `probe_pe.s` with an import
 library `build.sh` makes from `probe_ntdll.def`, and `slots.exe` from
 `slots_pe.s` with that library and one from `slots_other.def`. The builds
@@ -23,6 +25,8 @@ are reproducible:
 | `pads.so` | 3,200 | `8447d496226cdd6402762f3442aa16e665c7cd141e6ab24d62f83b0d168b9adc` |
 | `probe.exe` | 2,048 | `e966c5cada54197cf5206931ffe1ff5e5fece04e856d0d6933c53455c252a181` |
 | `chains.so` | 6,168 | `3171a21addaef89fa763acd889fbb46207379d7edf7c1b94021db08a709f54be` |
+| `mixed.so` | 2,848 | `5e8357d026a60749bf25d819354ddec504243919422d3df431826763d7393b74` |
+| `pops.so` | 2,456 | `30ee0bd7f87c902c440890f75048e40aedf34e43112576755c02d57d4614ee7f` |
 | `guards.so` | 4,024 | `c49642a0c4fc2a7835fd1998c13bdc5bd00c57e4a73c5cad064f63e87d867d76` |
 | `slots.exe` | 2,048 | `ecc47e6f46c456a4df47c219c3b712fb9f719b4be9711191d0d3319d4cfd2f9e` |
 
@@ -171,3 +175,16 @@ the function returns, which leaves RAX set:
 | `k_arr`, `k_arr_ext` | in XMM0 what `w1` (a chain past the depth limit) or the import `ext_d` left, in RAX what the check computed: either may be the result; partial |
 | `k_int_arr` | in RAX `note`'s result times 3, made for the return; `lfill` and `note` use no XMM register: `uint64_t` |
 | `k_int_arr_ext` | in RAX `ext_i`'s result times 3, made for the return, which is the result: `uint64_t` |
+
+`pops.so` (System V, clang; exported by name): `k_pop` keeps the stack
+aligned with `push rax` / `pop rax`, so RAX at the return is what the pop
+loads, and XMM0 what the import `g` left: either may be the result,
+partial. `k_pop2` is the same with a `sub rsp` frame.
+
+`mixed.so` (System V, gcc; exported by name):
+
+| Function | What reaches the return |
+| --- | --- |
+| `mix_entry`, `mix_made` | one exit hands on `ia`, which keeps XMM0 (so XMM0 holds the function's own double there), the other tail-calls `db`, a double: no forwarding, partial |
+| `after_call`, `after_call2` | a constant double written after the call: `/*double*/` |
+| `ld_after` | an x87 result after the call: partial |

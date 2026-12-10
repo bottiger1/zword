@@ -8,3 +8,5 @@ forwards.so binary
 chains.so binary
 slots.exe binary
 guards.so binary
+pops.so binary
+mixed.so binary
