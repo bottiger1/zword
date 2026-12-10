@@ -1824,15 +1824,14 @@ pub(crate) fn visit_pseudocode_lines(
 }
 
 /// The verified stored lines of a whole decompilation, for an export that
-/// shows them through the read-time layers, with the `// partial:` line of
-/// its quiet view when `quiet` asks for it.
+/// shows them through the read-time layers, with the `// partial:` line
+/// every view of it starts with when it is partial.
 pub(crate) fn read_pseudocode_source_lines(
     root: &Path,
     binary_id: &str,
     address: u64,
     artifact_id: &str,
     graph_artifact_id: Option<&str>,
-    quiet: bool,
 ) -> Result<(SavedDecompilation, Option<String>, Vec<SourceLine>)> {
     let (mut storage, manifest) = read_manifest(root, binary_id, address, artifact_id)?;
     ensure!(
@@ -1840,11 +1839,7 @@ pub(crate) fn read_pseudocode_source_lines(
         "decompilation graph does not match the sweep result"
     );
     let summary = manifest.summary(artifact_id);
-    let partial = if quiet {
-        quiet_partial_line(&summary, || read_diagnostics(&mut storage, &manifest))?
-    } else {
-        None
-    };
+    let partial = quiet_partial_line(&summary, || read_diagnostics(&mut storage, &manifest))?;
     let mut lines = Vec::with_capacity(manifest.line_count.min(1 << 16));
     for chunk in &manifest.chunks {
         let decoded = storage.read_line_chunk(&chunk.blob, manifest.line_encoding)?;

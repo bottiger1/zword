@@ -241,7 +241,13 @@ fn six_tasks_answer_in_one_call_from_a_cold_store_on_elf() {
     let text = by_name["pseudocode"].as_str().unwrap();
     let line_count = by_name["decompilation"]["line_count"].as_u64().unwrap();
     assert!(line_count > 0);
-    assert_eq!(text.lines().count() as u64, line_count);
+    // The stored lines, after the `// partial:` line a partial function's
+    // text starts with.
+    let stored = text
+        .lines()
+        .filter(|line| !line.starts_with("// partial:"))
+        .count();
+    assert_eq!(stored as u64, line_count);
     assert_eq!(by_name["lines_returned"], line_count);
     let interior = cold.cold("decompile", &["0x400116"]);
     assert_eq!(interior["address"], "0x400110");
@@ -5240,7 +5246,13 @@ fn the_mcp_server_sends_each_result_once_and_lists_the_one_call_tools() {
         let arguments = &page["next_call"]["arguments"];
         assert_eq!(arguments["offset"], next, "{page}");
         assert_eq!(arguments["max_bytes"], 1, "{page}");
-        assert_eq!(next as usize, continued.lines().count(), "{page}");
+        // Paging counts stored lines: the first page's `// partial:` line
+        // is not one.
+        let stored = continued
+            .lines()
+            .filter(|line| !line.starts_with("// partial:"))
+            .count();
+        assert_eq!(next as usize, stored, "{page}");
         page = text_payload(&server.call("decompile", arguments.clone()));
     }
     assert_eq!(continued, decompiled["pseudocode"]);
@@ -6545,5 +6557,33 @@ fn overriders_are_listed_through_classes_without_tables_and_say_what_is_not_foll
             "{file}: {text}"
         );
     }
+}
+
+/// Every text view of a partial function says why it is partial, first:
+/// the default `decompile --text` and a default sweep row as the quiet
+/// view does. A complete function has no such line.
+#[test]
+fn the_default_text_of_a_partial_function_starts_with_its_reason() {
+    let cold = Cold::new("r3fix-partial-line", &r3fix("layout_chain.so"));
+    let text = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+            .args(["decompile", "--text", "--store"])
+            .arg(cold.store("store"))
+            .arg(cold.path.as_str())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let default = text(&["0x1110"]);
+    let quiet = text(&["0x1110", "--quiet"]);
+    let first = quiet.lines().next().unwrap();
+    assert!(first.starts_with("// partial: "), "{quiet}");
+    assert_eq!(default.lines().next(), Some(first), "{default}");
+    assert!(!text(&["0x1150"]).contains("// partial:"));
+    let rows = sweep_export_with(&cold, "export", "rows.tsv", &[]);
+    let row = row_text(&rows, "layout_chain.so", "0x1110");
+    assert_eq!(row.lines().next(), Some(first), "{row}");
 }
 

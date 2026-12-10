@@ -1532,7 +1532,6 @@ pub(crate) fn pinned_lines(
         entry,
         artifact,
         Some(graph),
-        false,
     )
     .ok()?;
     Some(lines)

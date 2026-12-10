@@ -173,6 +173,8 @@ impl<'a> Presenter<'a> {
             names: self.layers.names,
             // Applied to the row, after its quiet view.
             readable: false,
+            // `row_lines` prints it.
+            partial_line: false,
         };
         let shown =
             crate::annotations::present::finish_view(session, answer, None, view, |answer| {
@@ -199,9 +201,9 @@ impl<'a> Presenter<'a> {
 }
 
 /// The lines of a row: each stored line through the layers' text `shown`,
-/// then the quiet view when `quiet`, after the `// partial:` line and the
-/// class layer's `definition` lines. Lines the class layer left out are
-/// dropped.
+/// then the quiet view when `quiet`, after the `// partial:` line (every
+/// view of a partial decompilation starts with it) and the class layer's
+/// `definition` lines. Lines the class layer left out are dropped.
 pub(super) fn row_lines<'l>(
     lines: &'l [SourceLine],
     shown: Option<&'l [String]>,

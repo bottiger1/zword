@@ -255,6 +255,10 @@ pub struct View {
     /// The `--readable` view (`crate::decompile::guesses`), applied after
     /// the quiet view: the likelier renderings, each marked as a guess.
     pub readable: bool,
+    /// Start the text of a partial decompilation with its `// partial:`
+    /// line where the quiet view does not (it always does): off where the
+    /// caller prints that line itself (a sweep row).
+    pub partial_line: bool,
 }
 
 /// [`finish_in`] with the layers of `view`.
@@ -265,11 +269,7 @@ pub fn finish_view(
     view: View,
     shape: impl FnOnce(Value) -> Value,
 ) -> Value {
-    let page = if view.quiet {
-        QuietPage::of(&answer)
-    } else {
-        None
-    };
+    let page = QuietPage::of(&answer);
     let named = if view.annotations && view.names {
         NamesPage::of(&answer)
     } else {
@@ -284,7 +284,11 @@ pub fn finish_view(
         named.apply(session, &mut shaped);
     }
     if let Some(page) = page {
-        page.apply(session, &mut shaped);
+        if view.quiet {
+            page.apply(session, &mut shaped);
+        } else if view.partial_line {
+            page.head(session, &mut shaped);
+        }
     }
     if view.readable {
         crate::decompile::guesses::apply_answer(&mut shaped);
@@ -302,7 +306,8 @@ pub fn continue_verbose(answer: &mut Value) {
     }
 }
 
-/// The stored page a decompile answer's text shows, for its quiet view.
+/// The stored page a decompile answer's text shows, for its quiet view and
+/// the `// partial:` line every view starts with.
 struct QuietPage {
     entry: u64,
     artifact: String,
@@ -319,6 +324,38 @@ impl QuietPage {
             offset: answer["offset"].as_u64().unwrap_or(0) as usize,
             partial: answer["decompilation"]["status"] == "partial",
         })
+    }
+
+    /// The `// partial:` line of the first page of a partial
+    /// decompilation: its first reason, where it is, and how many more.
+    fn partial_line(&self, session: &Session<'_>) -> Option<String> {
+        if !self.partial || self.offset != 0 {
+            return None;
+        }
+        let page = crate::decomp_store::read_diagnostic_page(
+            session.root,
+            session.binary_id,
+            self.entry,
+            &self.artifact,
+            0,
+            1,
+        )
+        .ok()?;
+        let first = page.unknowns.first()?;
+        let more = (page.unknown_count + page.omitted_unknowns).saturating_sub(1);
+        Some(quiet::partial_line(first, more))
+    }
+
+    /// Start the shaped answer's text (every comment kept) with the
+    /// `// partial:` line, as the quiet view does: the text says why it is
+    /// partial in every view.
+    fn head(self, session: &Session<'_>, shaped: &mut Value) {
+        let Some(text) = shaped["pseudocode"].as_str() else {
+            return;
+        };
+        if let Some(line) = self.partial_line(session) {
+            shaped["pseudocode"] = json!(format!("{line}\n{text}"));
+        }
     }
 
     /// Replace the shaped answer's text by its quiet view: line by line
@@ -349,20 +386,8 @@ impl QuietPage {
             return;
         }
         let mut out = String::with_capacity(text.len());
-        if self.partial
-            && self.offset == 0
-            && let Ok(page) = crate::decomp_store::read_diagnostic_page(
-                session.root,
-                session.binary_id,
-                self.entry,
-                &self.artifact,
-                0,
-                1,
-            )
-            && let Some(first) = page.unknowns.first()
-        {
-            let more = (page.unknown_count + page.omitted_unknowns).saturating_sub(1);
-            out.push_str(&quiet::partial_line(first, more));
+        if let Some(line) = self.partial_line(session) {
+            out.push_str(&line);
             out.push('\n');
         }
         for (line, shown) in lines.iter().zip(shown) {

@@ -1397,7 +1397,6 @@ fn write_read_row(
             result.address,
             pin,
             result.graph_artifact_id.as_deref(),
-            quiet,
         )?;
         let lines = std::sync::Arc::new(crate::onecall::ReturnedLines {
             entry: result.address,

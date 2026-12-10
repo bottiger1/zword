@@ -608,6 +608,7 @@ impl OneCallTarget {
                 quiet: self.readable || self.quiet,
                 names: !self.no_names,
                 readable: self.readable,
+                partial_line: true,
             };
             result = zword::annotations::present::finish_view(
                 &session,

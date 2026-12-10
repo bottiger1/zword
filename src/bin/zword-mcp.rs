@@ -5205,6 +5205,7 @@ impl Zword {
                     quiet: quiet && shape.is_some(),
                     names: true,
                     readable: readable && shape.is_some(),
+                    partial_line: shape.is_some(),
                 };
                 value = zword::annotations::present::finish_view(
                     &session,
@@ -20420,14 +20421,16 @@ mod tests {
         assert_eq!(first["lines"].as_array().unwrap().len(), 1);
         assert_eq!(first["next_offset"], 1);
         assert_eq!(cached(), 1);
-        // The first line of the page is the first line of the whole text.
+        // The first line of the page is the first stored line of the whole
+        // text (after the `// partial:` line every view of a partial
+        // function starts with).
         assert_eq!(
             first["lines"][0]["text"].as_str().unwrap(),
             whole["pseudocode"]
                 .as_str()
                 .unwrap()
                 .lines()
-                .next()
+                .find(|line| !line.starts_with("// partial:"))
                 .unwrap()
         );
 

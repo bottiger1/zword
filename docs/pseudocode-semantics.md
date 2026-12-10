@@ -267,7 +267,7 @@ From the constant-literal twin of every native profile (id offset 0x200000, `Pas
 - ` /* 0x<address> */` after a string literal. A truncated literal keeps its comment.
 - The standard clauses of `// assumes:`: the convention of calls with inferred arguments, saves not shown, stores of stack arguments shown as call arguments, stores overwritten before a read, and an intact stack cookie or canary. Any other clause stays on the line; the line is left out when none is left.
 
-A partial decompilation's first page (an export row's text) starts with one line that is not stored, `// partial: <reason> (at 0x...); N more`, from the artifact's first diagnostic. Everything this section lists is still in the default text, in the tokens and in `decompilation.confidence`; evidence checks read the default text.
+A partial decompilation's first page (an export row's text) starts with one line that is not stored, `// partial: <reason> (at 0x...); N more`, from the artifact's first diagnostic; the default text starts with it too. Everything this section lists is still in the default text, in the tokens and in `decompilation.confidence`; evidence checks read the default text.
 
 ## The readable view (`--readable`)
 

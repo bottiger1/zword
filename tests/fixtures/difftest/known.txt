@@ -46,7 +46,7 @@ outcome fast.c linux O0 fx_rotl8 complete inputs=38 all-ok ce8f896109c4
 outcome fast.c linux O0 fx_sar8 complete inputs=38 all-ok ce8f896109c4
 outcome fast.c linux O0 fx_sum_to complete inputs=38 all-ok ce8f896109c4
 outcome fast.c linux O0 fx_swap complete inputs=16 all-ok ce8f896109c4
-outcome fast.c linux O0 fx_switch partial inputs=38 stop=26 496d49dbbc24
+outcome fast.c linux O0 fx_switch partial/partial inputs=38 stop=26 496d49dbbc24
 outcome fast.c linux O0 fx_to_i32_f complete inputs=28 all-ok ce8f896109c4
 outcome fast.c linux O1 fx_add8 complete inputs=30 all-ok ce8f896109c4
 outcome fast.c linux O1 fx_bits_write complete inputs=38 all-ok ce8f896109c4
@@ -121,7 +121,7 @@ outcome fast.c windows O0 fx_rotl8 complete inputs=38 all-ok ce8f896109c4
 outcome fast.c windows O0 fx_sar8 complete inputs=38 all-ok ce8f896109c4
 outcome fast.c windows O0 fx_sum_to complete inputs=38 all-ok ce8f896109c4
 outcome fast.c windows O0 fx_swap complete inputs=16 all-ok ce8f896109c4
-outcome fast.c windows O0 fx_switch partial inputs=38 stop=26 496d49dbbc24
+outcome fast.c windows O0 fx_switch partial/partial inputs=38 stop=26 496d49dbbc24
 outcome fast.c windows O0 fx_to_i32_f complete inputs=28 all-ok ce8f896109c4
 outcome fast.c windows O1 fx_add8 complete inputs=30 all-ok ce8f896109c4
 outcome fast.c windows O1 fx_bits_write complete inputs=38 all-ok ce8f896109c4
@@ -252,7 +252,7 @@ outcome repro.c windows O0 rp_identity complete inputs=28 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_mul_u32_and complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_neg_index complete inputs=42 return=9 8753e304d78d
 outcome repro.c windows O0 rp_sum4_unaligned complete inputs=16 all-ok ce8f896109c4
-outcome repro.c windows O0 rp_unused_stack_double partial inputs=42 emulator_stopped=2 62a869268ed8
+outcome repro.c windows O0 rp_unused_stack_double partial/partial inputs=42 emulator_stopped=2 62a869268ed8
 outcome repro.c windows O1 rp_bits_set complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_div_mem complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_eq_or_unordered complete inputs=28 all-ok ce8f896109c4
