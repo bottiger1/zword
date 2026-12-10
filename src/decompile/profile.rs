@@ -1957,27 +1957,6 @@ pub(crate) const fn keeps_darwin_stack_check_x12(id: ProfileId) -> bool {
     )
 }
 
-pub(crate) const fn uses_darwin_stack_check_sources(id: ProfileId) -> bool {
-    has_darwin_stack_check(id)
-        || matches!(
-            base_profile_id(id),
-            MACHO_DARWIN_STACK_CHECK_DISPATCH_PROFILE
-                | MACHO_DARWIN_STACK_CHECK_X12_DISPATCH_PROFILE
-                | AARCH64_AES_DISPATCH_PROFILE
-                | X86_VEX_EXTRACT_PROFILE
-                | AARCH64_SYSTEM_DISPATCH_PROFILE
-                | MACHO_AARCH64_SYSTEM_DISPATCH_PROFILE
-                | X86_PACKED_CONVERT_PROFILE
-                | PE_CATCH_CONTINUATION_PROFILE
-                | X86_FLOAT_VALUES_PROFILE
-                | X86_CARRIED_LOAD_PROFILE
-                | AARCH64_PE_GAPS_PROFILE
-                | I386_ABI_PROFILE
-                | X86_GUARD_DISPATCH_PROFILE
-                | PE_RESOURCE_CALLS_PROFILE
-        )
-}
-
 pub(crate) fn darwin_stack_check_variant(
     requested: &'static SemanticProfile,
     base: &'static SemanticProfile,
@@ -3883,7 +3862,6 @@ mod tests {
                 assert_eq!(slot.renders_xmm_values(), xmm, "{id:#x}");
                 assert_eq!(slot.carries_registers_through_loads(), carried, "{id:#x}");
                 assert!(slot.reports_unrendered_xmm_results());
-                assert!(uses_darwin_stack_check_sources(id));
             }
         }
         // The predicates that held for rows 72 and 73 hold for 74 and 75.

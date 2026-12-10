@@ -29,9 +29,9 @@
 //! Prototypes come from the embedded prototype database and are only used
 //! for library calls: imports, their stubs, and the exports of a PE image.
 //!
-//! The answers are a function of the binary and of this module's version
-//! and the prototype database alone, so [`source_digest`] names them for a
-//! cache key.
+//! The answers are a function of the binary, the fork revision and the
+//! prototype database alone, so [`source_digest`] names them for a cache
+//! key.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -52,24 +52,6 @@ use super::calls::{self, Callee, CalleeSource, ObjcArcRegister, Prototype};
 use super::darwin_stack_check;
 use super::protos::{self, Family};
 
-/// Names the name sources and their rules. A change to either is a new
-/// version, and a new digest. v4 was taken by three separate batch 5
-/// tracks (RTTI vtable names, argument reads, Go names and Mach-O stubs);
-/// v5 is their combination, so a store written by any one track's build
-/// is not served as the combined build's output. v6 (unreleased with
-/// profile 36): a CFG dispatch is named by the target its register holds
-/// when a table names it, an ordinal import of a dotted library is one
-/// identifier, a function's own name is printed above its definition, and
-/// Mach-O thread-local variable descriptors name their thunk slot. v7
-/// (unreleased with profile 36): chains of jumps to import thunks and
-/// exports, MSVC delay-load thunks, run-time routines identified from
-/// their code (`crate::libid`, inferred), calls through an imported
-/// function-pointer variable, and a function's own table name in its
-/// definition. Archived profiles keep this v7 digest; an opt-in semantic
-/// profile uses v11 for fixed signatures and their explicit evidence labels
-/// on observed libobjc ARC and Darwin libSystem imports.
-pub const CALLEE_NAMES_VERSION: &str = "callee-names-v7";
-const ARC_CONTRACT_NAMES_VERSION: &str = "callee-names-v11";
 /// The fork revision (`crate::revision`), mixed into [`source_digest`].
 pub use crate::revision::FORK_REVISION;
 /// Symbol rows read in all.
@@ -91,14 +73,12 @@ const MAX_CACHED_IMAGES: usize = 8;
 /// Longest printed name.
 const MAX_NAME_BYTES: usize = 160;
 
-/// Digest of everything that decides the answers besides the binary: this
-/// module's version, the prototype database and the fork's revision.
+/// Digest of everything that decides the answers besides the binary: the
+/// prototype database and the fork's revision.
 pub fn source_digest() -> &'static str {
     static DIGEST: OnceLock<String> = OnceLock::new();
     DIGEST.get_or_init(|| {
         let mut hasher = Sha256::new();
-        hasher.update(CALLEE_NAMES_VERSION.as_bytes());
-        hasher.update([0]);
         hasher.update(protos::PROTO_DB_DIGEST.as_bytes());
         hasher.update([0]);
         hasher.update(FORK_REVISION.as_bytes());
@@ -252,210 +232,21 @@ pub fn with_library_signatures<'a>(
     }
 }
 
-fn arc_contract_source_digest() -> &'static str {
-    static DIGEST: OnceLock<String> = OnceLock::new();
-    DIGEST.get_or_init(|| {
-        let mut hasher = Sha256::new();
-        hasher.update(ARC_CONTRACT_NAMES_VERSION.as_bytes());
-        hasher.update([0]);
-        hasher.update(protos::PROTO_DB_DIGEST.as_bytes());
-        hasher.update([0]);
-        hasher.update(FORK_REVISION.as_bytes());
-        format!("sha256:{:x}", hasher.finalize())
-    })
-}
-
-/// The names a library-types profile reads add the image's entry signature
-/// (`entry_signature`) and the built-in rows of `library_types::known`;
-/// bump the suffix when either changes.
+/// The callee-source digest of a semantic profile: [`source_digest`] and
+/// the profile, whose layers decide which questions its text asks.
 pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &'static str {
-    let digest = source_digest_before_return_types(profile);
-    if !super::profile::profile(profile)
-        .is_some_and(super::profile::SemanticProfile::has_return_types)
-    {
-        return digest;
-    }
-    // The return-types layer also reads the image's callers
-    // (`CalleeSource::unread_result`).
-    static RETURN_TYPES_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> =
+    static DIGESTS: OnceLock<Mutex<HashMap<super::profile::ProfileId, &'static str>>> =
         OnceLock::new();
-    let mut digests = RETURN_TYPES_DIGESTS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    digests.entry(digest).or_insert_with(|| {
-        let mut hasher = Sha256::new();
-        hasher.update(digest.as_bytes());
-        hasher.update(b"\0return-types/v2");
-        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
-    })
-}
-
-/// The digest before the return-types layer: the names layer's sources and
-/// those before it.
-fn source_digest_before_return_types(profile: super::profile::ProfileId) -> &'static str {
-    let digest = source_digest_before_names(profile);
-    if !super::profile::profile(profile).is_some_and(super::profile::SemanticProfile::has_names) {
-        return digest;
-    }
-    // The names layer also asks what the image holds at an address
-    // (`CalleeSource::address_name`, `super::names`).
-    static NAMES_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> = OnceLock::new();
-    let mut digests = NAMES_DIGESTS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    digests.entry(digest).or_insert_with(|| {
-        let mut hasher = Sha256::new();
-        hasher.update(digest.as_bytes());
-        hasher.update(b"\0names/v1");
-        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
-    })
-}
-
-/// The digest before the names layer: the callee-types layer's and those
-/// before it.
-fn source_digest_before_names(profile: super::profile::ProfileId) -> &'static str {
-    let digest = source_digest_before_callee_types(profile);
-    if !super::profile::profile(profile)
-        .is_some_and(super::profile::SemanticProfile::has_callee_types)
-    {
-        return digest;
-    }
-    // The callee-types layer also reads the text of the image's own
-    // callees (`CalleeSource::body_signature`).
-    static CALLEE_TYPES_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> =
-        OnceLock::new();
-    let mut digests = CALLEE_TYPES_DIGESTS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    digests.entry(digest).or_insert_with(|| {
-        let mut hasher = Sha256::new();
-        hasher.update(digest.as_bytes());
-        hasher.update(b"\0callee-types/v1");
-        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
-    })
-}
-
-/// The digest before the callee-types layer: the sources of the
-/// readable-structure layer and those before it.
-fn source_digest_before_callee_types(profile: super::profile::ProfileId) -> &'static str {
-    let digest = source_digest_before_structure(profile);
-    if !super::profile::profile(profile)
-        .is_some_and(super::profile::SemanticProfile::has_readable_structure)
-    {
-        return digest;
-    }
-    // The readable-structure layer also reads the image's function starts
-    // (`CalleeSource::function_start`) and its log-format strings.
-    static STRUCTURE_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> =
-        OnceLock::new();
-    let mut digests = STRUCTURE_DIGESTS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    digests.entry(digest).or_insert_with(|| {
-        let mut hasher = Sha256::new();
-        hasher.update(digest.as_bytes());
-        hasher.update(b"\0readable-structure/v1");
-        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
-    })
-}
-
-/// The digest before the readable-structure layer: the names, strings,
-/// data names, library types and resource notes of the profiles that read
-/// them.
-fn source_digest_before_structure(profile: super::profile::ProfileId) -> &'static str {
-    let digest = source_digest_before_resources(profile);
-    if super::profile::base_profile_id(profile) != super::profile::PE_RESOURCE_CALLS_PROFILE {
-        return digest;
-    }
-    // Row 82 also asks for the image's resources (`resource_calls`).
-    static RESOURCE_DIGESTS: Mutex<Vec<(&'static str, &'static str)>> = Mutex::new(Vec::new());
-    let mut digests = RESOURCE_DIGESTS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if let Some((_, derived)) = digests.iter().find(|(base, _)| *base == digest) {
-        return derived;
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(digest.as_bytes());
-    hasher.update(b"\0pe-resource-calls/v1");
-    // At most one per base digest, of which there are four.
-    let derived: &'static str = Box::leak(format!("sha256:{:x}", hasher.finalize()).into());
-    digests.push((digest, derived));
-    derived
-}
-
-/// The digest before resource notes: the names, and the strings,
-/// data names and library types of the profiles that read them.
-fn source_digest_before_resources(profile: super::profile::ProfileId) -> &'static str {
-    let base = literal_source_digest_for_profile(profile);
-    if !super::profile::profile(profile)
-        .is_some_and(super::profile::SemanticProfile::has_library_types)
-    {
-        return base;
-    }
-    static DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> = OnceLock::new();
     let mut digests = DIGESTS
         .get_or_init(Default::default)
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    digests.entry(base).or_insert_with(|| {
-        let mut hasher = Sha256::new();
-        hasher.update(base.as_bytes());
-        hasher.update(b"\0library-types/v1");
-        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
-    })
-}
-
-/// The digest before library types: the names, and for a constant-literal
-/// profile the strings and data names `literals` reads.
-fn literal_source_digest_for_profile(profile: super::profile::ProfileId) -> &'static str {
-    let digest = names_digest_for_profile(profile);
-    if !super::profile::profile(profile)
-        .is_some_and(super::profile::SemanticProfile::renders_constant_literals)
-    {
-        return digest;
-    }
-    // The strings and data names `literals` reads decide its text too.
-    static LITERAL_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> = OnceLock::new();
-    let mut digests = LITERAL_DIGESTS
-        .get_or_init(Mutex::default)
-        .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *digests.entry(digest).or_insert_with(|| {
+    digests.entry(profile).or_insert_with(|| {
         let mut hasher = Sha256::new();
-        hasher.update(digest.as_bytes());
-        hasher.update(b"\0constant-literals/v1");
+        hasher.update(source_digest().as_bytes());
+        hasher.update(b"\0profile/");
+        hasher.update(profile.to_le_bytes());
         Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
-    })
-}
-
-fn names_digest_for_profile(profile: super::profile::ProfileId) -> &'static str {
-    let base = if super::profile::profile(profile)
-        .is_some_and(super::profile::SemanticProfile::has_objc_arc_contracts)
-    {
-        arc_contract_source_digest()
-    } else {
-        source_digest()
-    };
-    if !super::profile::uses_darwin_stack_check_sources(profile) {
-        return base;
-    }
-    static LEGACY_DIGEST: OnceLock<String> = OnceLock::new();
-    static ARC_DIGEST: OnceLock<String> = OnceLock::new();
-    let slot = if base == source_digest() {
-        &LEGACY_DIGEST
-    } else {
-        &ARC_DIGEST
-    };
-    slot.get_or_init(|| {
-        let mut hasher = Sha256::new();
-        hasher.update(base.as_bytes());
-        hasher.update(b"\0darwin-arm64-stack-check/v2");
-        format!("sha256:{:x}", hasher.finalize())
     })
 }
 

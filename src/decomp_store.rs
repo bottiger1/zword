@@ -6391,7 +6391,8 @@ mod tests {
             Some(
                 format!(
                     "semantic-cache-1-{PACKAGE_VERSION}-39-36-9-11-{GRAPH_ID}-{}.ref",
-                    &crate::decompile::callees::source_digest()["sha256:".len()..][..16]
+                    &crate::decompile::callees::source_digest_for_profile(native.id)
+                        ["sha256:".len()..][..16]
                 )
                 .as_str()
             )
@@ -6405,7 +6406,9 @@ mod tests {
                 .as_ref()
                 .and_then(|dependencies| dependencies.get("callee_sources"))
                 .map(String::as_str),
-            Some(crate::decompile::callees::source_digest())
+            Some(crate::decompile::callees::source_digest_for_profile(
+                native.id
+            ))
         );
         assert!(manifest.matches_profile(native));
         let mut other = serde_json::from_value::<Manifest>(serde_json::to_value(&*manifest)?)?;
@@ -6543,7 +6546,7 @@ mod tests {
         for manifest in [&plain_manifest, &extended_manifest] {
             assert!(manifest.contains(&format!(
                 "\"dependencies\":{{\"callee_sources\":\"{}\"}}",
-                crate::decompile::callees::source_digest()
+                crate::decompile::callees::source_digest_for_profile(profile::native().id)
             )));
         }
         // The second status axis is in every manifest of the profile: the

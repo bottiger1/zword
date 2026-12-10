@@ -508,8 +508,8 @@ units; `--reuse` reads them back instead of running the compilers.
 
 After a regeneration that changes the tables, the pinned digests and row count in
 `tests/prototypes.rs` (`database_digest_is_stable_and_covers_every_table_byte`)
-must be updated on purpose, and any semantic profile that pins `PROTO_DB_DIGEST`
-gets a new version.
+must be updated on purpose. `PROTO_DB_DIGEST` is part of every callee-source
+digest, so results stored before the change are not served after it.
 
 ### Re-pinned identifiers after the 2026-12-06 database change
 

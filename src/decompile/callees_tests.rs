@@ -361,35 +361,22 @@ fn observed_libobjc_arc_imports_have_fixed_signatures_only_at_their_binding() {
 }
 
 #[test]
-fn the_fork_revision_salts_every_callee_source_digest() {
-    let digest = |version: &str| {
-        let mut hasher = Sha256::new();
-        hasher.update(version.as_bytes());
-        hasher.update([0]);
-        hasher.update(protos::PROTO_DB_DIGEST.as_bytes());
-        hasher.update([0]);
-        hasher.update(FORK_REVISION.as_bytes());
-        format!("sha256:{:x}", hasher.finalize())
-    };
-    assert_eq!(source_digest(), digest(CALLEE_NAMES_VERSION));
+fn the_fork_revision_and_the_profile_salt_every_callee_source_digest() {
+    let mut hasher = Sha256::new();
+    hasher.update(protos::PROTO_DB_DIGEST.as_bytes());
+    hasher.update([0]);
+    hasher.update(FORK_REVISION.as_bytes());
+    assert_eq!(source_digest(), format!("sha256:{:x}", hasher.finalize()));
+    let current = super::super::profile::current().id;
     assert_eq!(
-        arc_contract_source_digest(),
-        digest(ARC_CONTRACT_NAMES_VERSION)
+        source_digest_for_profile(current),
+        source_digest_for_profile(current)
     );
-}
-
-#[test]
-fn arc_contract_digest_changes_only_for_opted_in_profiles() {
-    use super::super::profile;
-    for historical in [36, 54, 57] {
-        assert_eq!(source_digest_for_profile(historical), source_digest());
-        let upgraded = profile::with_objc_arc_contracts(profile::profile(historical).unwrap());
-        assert_ne!(source_digest_for_profile(upgraded.id), source_digest());
-    }
-    // The existing stack-check salt remains stable for archived profiles.
-    let archived = source_digest_for_profile(60);
-    let upgraded = profile::with_objc_arc_contracts(profile::profile(60).unwrap());
-    assert_ne!(source_digest_for_profile(upgraded.id), archived);
+    assert_ne!(source_digest_for_profile(current), source_digest());
+    assert_ne!(
+        source_digest_for_profile(current),
+        source_digest_for_profile(36)
+    );
 }
 
 #[test]
