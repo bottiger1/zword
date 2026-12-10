@@ -1986,13 +1986,16 @@ fn bytes_of_strings_compare_with_character_literals() {
 /// `tests/fixtures/wide_stores` (see its README): a 128-bit store of two
 /// 64-bit values joined in an XMM register prints as the two stores, so
 /// each half prints as what it is; a zero, a vector result, a 32-bit value
-/// and a 16-byte copy stay one store.
+/// and a 16-byte copy stay one store. A 16-byte load read a half at a time
+/// is the loads of the halves.
 #[test]
 fn wide_stores_of_two_halves_print_as_two_stores() {
-    for (file, [named, pair, global, vector, narrow, copy], p1, p2, names) in [
+    for (file, [named, pair, global, vector, narrow, copy, swap], p1, p2, names) in [
         (
             "wide.so",
-            ["0x1360", "0x1390", "0x13b0", "0x13d0", "0x13f0", "0x1400"],
+            [
+                "0x1360", "0x1390", "0x13b0", "0x13d0", "0x13f0", "0x1400", "0x1420",
+            ],
             "rsi",
             "rdx",
             false,
@@ -2006,6 +2009,7 @@ fn wide_stores_of_two_halves_print_as_two_stores() {
                 "0x180001090",
                 "0x1800010b0",
                 "0x1800010d0",
+                "0x180001110",
             ],
             "rdx",
             "r8",
@@ -2030,7 +2034,7 @@ fn wide_stores_of_two_halves_print_as_two_stores() {
         );
         if names {
             assert!(
-                text.contains("\"rex\"") && text.contains("sub_180001110;"),
+                text.contains("\"rex\"") && text.contains("sub_180001130;"),
                 "{file} {named}: {text}"
             );
         }
@@ -2054,6 +2058,13 @@ fn wide_stores_of_two_halves_print_as_two_stores() {
             text.contains("*(uint128_t*)rcx = *(uint128_t*)")
                 || text.contains("*(uint128_t*)rdi = *(uint128_t*)"),
             "{file} {copy}: {text}"
+        );
+        // A 16-byte load read one half at a time: the loads of the halves.
+        let text = complete_row(&rows, file, swap);
+        assert!(!text.contains("*(uint128_t*)"), "{file} {swap}: {text}");
+        assert!(
+            text.contains(&format!("{p1}->field_8")) && text.contains(&format!("{p1}->field_0")),
+            "{file} {swap}: {text}"
         );
     }
 }

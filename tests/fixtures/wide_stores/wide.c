@@ -29,6 +29,7 @@ void vector_add(int *p, const int *q);
 void narrow_store(int *p, int x);
 void copy16(struct dog *d, const struct dog *s);
 void pointer_pair(struct dog *d);
+void swap_halves(long *p, const long *q);
 
 long counter;
 static const char rex[] = "rex";
@@ -59,6 +60,10 @@ FUNCTION(narrow_store, "  movd %esi, %xmm0\n  movups %xmm0, (%rdi)\n")
 FUNCTION(copy16, "  movups (%rsi), %xmm0\n  movups %xmm0, (%rdi)\n")
 /* Two pointers of writable data, loaded and stored as 16 bytes. */
 FUNCTION(pointer_pair, "  movaps pointers(%rip), %xmm0\n  movups %xmm0, (%rdi)\n")
+/* p[1] = q[0]; p[0] = q[1]; from one 16-byte load read a lane at a time
+   (XMM0 is cleared before the return, so nothing reads the load whole). */
+FUNCTION(swap_halves, "  movups (%rsi), %xmm0\n  movq %xmm0, 8(%rdi)\n  movhps %xmm0, (%rdi)\n"
+                      "  xorps %xmm0, %xmm0\n")
 
 #if defined(_WIN32)
 #define EXPORT __declspec(dllexport)
@@ -77,5 +82,6 @@ EXPORT int entry(void) {
     narrow_store(ints, 5);
     copy16(&dogs[2], &dogs[1]);
     pointer_pair(&dogs[3]);
+    swap_halves(longs, longs + 2);
     return ints[1] + (int)longs[2] + (int)dogs[2].a;
 }

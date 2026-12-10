@@ -5,7 +5,7 @@ from `wide.c` with zig 0.17.1 (`zig cc -O2 -fvisibility=hidden`, no runtime
 libraries, stripped). Every function but `entry` and `bark_impl` is written
 in assembly: 16-byte SSE stores the way compilers merge two adjacent 8-byte
 stores. On PE each function first saves rdi and rsi and moves its arguments
-into the System V registers. SHA-256 `1ea2423040828c2f000b51d0c7780cf8fd38dbb1ee8868c06a2c61301807ddd4` (`wide.so`) and `7fe654383f319f52d60059532bef721a1d9ed22361a5116543f6380674d928a4`
+into the System V registers. SHA-256 `90d6a1f58691b0cebe008b6ba02d0dd129a77009091dcd08244940416788ad91` (`wide.so`) and `dd189645c0c743c2a0656a44240b72f8f804760c1a05f2df9adc5e11b2d8229a`
 (`wide.dll`). Neither is ever run.
 
 | Function | ELF | PE | Code |
@@ -17,3 +17,4 @@ into the System V registers. SHA-256 `1ea2423040828c2f000b51d0c7780cf8fd38dbb1ee
 | `narrow_store` | 0x13f0 | 0x1800010b0 | `movd` of a 32-bit argument stored (stays whole) |
 | `copy16` | 0x1400 | 0x1800010d0 | a 16-byte load stored (a copy: stays whole) |
 | `pointer_pair` | 0x1410 | 0x1800010f0 | 16 bytes of writable data stored (stays whole) |
+| `swap_halves` | 0x1420 | 0x180001110 | a 16-byte load whose halves are stored apart (`movq`, `movhps`), XMM0 then cleared: loaded one half at a time |

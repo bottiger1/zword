@@ -1439,7 +1439,11 @@ pub(crate) fn native(
                 calls::keep_checked_results(&mut function);
                 // 128-bit stores of two 64-bit values as the two stores,
                 // so that each half prints as what it is.
-                if simplify.is_some() && super::wide_stores::split(&mut function, &ir) > 0 {
+                if simplify.is_some()
+                    && super::wide_stores::split(&mut function, &ir)
+                        + super::wide_stores::split_loads(&mut function)
+                        > 0
+                {
                     let records = simplify::records_of(&function);
                     super::dce::run(&mut function, &records);
                 }

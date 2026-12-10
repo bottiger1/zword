@@ -25,6 +25,9 @@
 //!
 //! The new stores carry the origins of the store and of every value the
 //! joined form consisted of, so each instruction stays cited.
+//!
+//! The other way round, a 128-bit load read only one lane at a time is the
+//! loads of those lanes (`split_loads`).
 
 use std::collections::HashSet;
 
@@ -319,4 +322,142 @@ impl Added {
         let eight = self.constant(function, 8);
         self.push(function, Op::Bin(BinaryOp::Add, address, eight), 64)
     }
+}
+
+/// Split the 128-bit loads whose every reader takes one aligned lane of
+/// 8 to 64 bits (`(uint64_t)(*(uint128_t*)p >> 64)`): each lane read
+/// becomes a load of that lane at the address plus the lane's byte offset,
+/// on the same memory state, placed where the wide load was. Memory is
+/// little-endian, so each load reads the bytes the lane held. The bytes of
+/// lanes nothing reads are no longer loaded; the text describes accesses
+/// that succeed, so a load that could fault on them says no less. A load a
+/// terminator or any other operation reads whole stays one load, and so
+/// does one with a lane that goes into a wider value again (a vector
+/// shuffle spelled as lanes) or that more than one operation reads (the
+/// rewrites after this one would give each its own load). Returns how
+/// many loads were split.
+pub(crate) fn split_loads(function: &mut Function) -> usize {
+    let mut readers: Vec<Vec<ValueId>> = vec![Vec::new(); function.values.len()];
+    for (index, value) in function.values.iter().enumerate() {
+        value
+            .op
+            .for_each_operand(|operand| readers[operand as usize].push(index as ValueId));
+    }
+    let mut whole = vec![false; function.values.len()];
+    for block in &function.blocks {
+        block
+            .term
+            .for_each_operand(|operand| whole[operand as usize] = true);
+    }
+    // The replacement of each lane read.
+    let mut replaced: Vec<(ValueId, ValueId)> = Vec::new();
+    let mut split = 0;
+    for block in 0..function.blocks.len() {
+        let mut index = 0;
+        while index < function.blocks[block].body.len() {
+            let id = function.blocks[block].body[index];
+            index += 1;
+            let load = &function.values[id as usize];
+            let Op::Load { mem, addr } = load.op else {
+                continue;
+            };
+            if load.bits != 128
+                || load.class != Class::Int
+                || whole[id as usize]
+                || function.values[addr as usize].bits != 64
+                || readers[id as usize].is_empty()
+            {
+                continue;
+            }
+            let lanes: Option<Vec<(ValueId, u8, u16)>> = readers[id as usize]
+                .iter()
+                .map(|&reader| {
+                    let value = &function.values[reader as usize];
+                    match value.op {
+                        // A lane that goes into a vector again (a shuffle
+                        // spelled as lanes) or is read twice keeps the load
+                        // whole.
+                        Op::Extract { lo, v } if v == id => {
+                            let bits = value.bits;
+                            (matches!(bits, 8 | 16 | 32 | 64)
+                                && value.class == Class::Int
+                                && u16::from(lo) % bits == 0
+                                && readers[reader as usize].len() == 1
+                                && readers[reader as usize]
+                                    .iter()
+                                    .all(|&user| function.values[user as usize].bits <= 64))
+                            .then_some((reader, lo, bits))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect();
+            let Some(lanes) = lanes else {
+                continue;
+            };
+            let load = function.values[id as usize].clone();
+            let mut new = Added {
+                values: Vec::new(),
+                origin: load.origin,
+                basis: load.basis,
+            };
+            // One load per lane, however many reads take it.
+            let mut loaded: Vec<(u8, u16, ValueId)> = Vec::new();
+            for &(reader, lo, bits) in &lanes {
+                if let Some(&(.., lane)) = loaded
+                    .iter()
+                    .find(|&&(at, width, _)| at == lo && width == bits)
+                {
+                    replaced.push((reader, lane));
+                    continue;
+                }
+                let offset = u64::from(lo / 8);
+                // A constant offset folds into the address's own.
+                let constant = |id: ValueId| match function.values[id as usize].op {
+                    Op::Const(constant) => Some(constant.get() as u64),
+                    _ => None,
+                };
+                let based = match function.values[addr as usize].op {
+                    Op::Bin(BinaryOp::Add, base, step) => constant(step).map(|step| (base, step)),
+                    _ => None,
+                };
+                let address = match (offset, constant(addr), based) {
+                    (0, ..) => addr,
+                    (_, Some(address), _) => new.constant(function, address.wrapping_add(offset)),
+                    (_, None, Some((base, step))) => {
+                        let sum = new.constant(function, step.wrapping_add(offset));
+                        new.push(function, Op::Bin(BinaryOp::Add, base, sum), 64)
+                    }
+                    (_, None, None) => {
+                        let offset = new.constant(function, offset);
+                        new.push(function, Op::Bin(BinaryOp::Add, addr, offset), 64)
+                    }
+                };
+                let lane = new.push(function, Op::Load { mem, addr: address }, bits);
+                function.values[lane as usize].class = Class::Int;
+                loaded.push((lo, bits, lane));
+                replaced.push((reader, lane));
+            }
+            let added = new.values;
+            let at = index - 1;
+            function.blocks[block]
+                .body
+                .splice(at..at, added.iter().copied());
+            index += added.len();
+            split += 1;
+        }
+    }
+    if split == 0 {
+        return 0;
+    }
+    let map: std::collections::HashMap<ValueId, ValueId> = replaced.into_iter().collect();
+    let substitute = |value: ValueId| map.get(&value).copied().unwrap_or(value);
+    for value in &mut function.values {
+        value.op.map_operands(substitute);
+    }
+    for block in &mut function.blocks {
+        block.term.map_operands(substitute);
+    }
+    function.recount();
+    split
 }
