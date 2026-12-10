@@ -48,6 +48,33 @@ fn printed_names_keep_operators_and_template_arguments_apart() {
         c_identifier("std::vector<int, std::allocator<int> >::push_back"),
         "std::vector_int_std_allocator_int::push_back"
     );
+    // Pointers and references in template arguments are words: distinct
+    // instantiations print distinct names.
+    let spelled: Vec<String> = [
+        "foo<int>",
+        "foo<int*>",
+        "foo<int const>",
+        "foo<int const*>",
+        "foo<int&>",
+        "foo<int&&>",
+        "foo<int* const*>",
+    ]
+    .iter()
+    .map(|name| c_identifier(name))
+    .collect();
+    assert_eq!(
+        spelled,
+        [
+            "foo_int",
+            "foo_int_ptr",
+            "foo_int_const",
+            "foo_int_const_ptr",
+            "foo_int_ref",
+            "foo_int_rref",
+            "foo_int_ptr_const_ptr",
+        ]
+    );
+    assert!(c_identifier(&format!("f<{}>", "*".repeat(4000))).len() <= MAX_NAME_BYTES);
     // A name the name-only decoder leaves alone is decoded in full.
     assert_eq!(
         display_name("_ZNKSt6localeeqERKS_", "elf"),

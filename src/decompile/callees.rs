@@ -955,6 +955,25 @@ pub fn c_identifier(name: &str) -> String {
         } else if byte == b'>' {
             angles = angles.saturating_sub(1);
         }
+        // In template arguments a pointer or reference is a word of its
+        // own: `f<int*>` is not `f<int>`.
+        if angles > 0 && matches!(byte, b'*' | b'&') {
+            let (word, length) = match (byte, bytes.get(index + 1)) {
+                (b'*', _) => ("ptr", 1),
+                (_, Some(b'&')) => ("rref", 2),
+                _ => ("ref", 1),
+            };
+            if out.len() + word.len() + 1 > MAX_NAME_BYTES {
+                break;
+            }
+            skipped = false;
+            if !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push_str(word);
+            index += length;
+            continue;
+        }
         if byte.is_ascii_alphanumeric() || byte == b'_' {
             if std::mem::take(&mut skipped) && !out.ends_with('_') {
                 out.push('_');
