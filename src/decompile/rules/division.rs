@@ -512,7 +512,7 @@ fn signed_scaled(cx: &mut Cx<'_>, v: ValueId, bits: u16, depth: u8) -> Option<Si
             }
             (is_arithmetic_shift(op) && width == bits && count < u32::from(bits)).then_some(())?;
             let scaled = signed_scaled(cx, a, bits, depth - 1)?;
-            Some(SignedScaled {
+            exact(SignedScaled {
                 shift: scaled.shift + count,
                 ..scaled
             })

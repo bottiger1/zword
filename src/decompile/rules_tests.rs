@@ -2054,6 +2054,30 @@ fn every_rule_keeps_the_value_on_100_000_random_inputs_per_width() {
 
 // Rules that must not fire.
 
+/// The high half of a 128-bit product shifted right by 63 and added to the
+/// dividend: a multiple of it scaled by 2^-127, past the 126 bits the
+/// signed-division rules reason in. They leave it alone, without
+/// overflowing on the way.
+#[test]
+fn a_scaled_product_past_the_rules_width_is_left_alone() {
+    let (after, stats) = fired_on(|s| {
+        let x = s.int(64);
+        let wide = s.op(Op::Ext { signed: true, v: x }, 128);
+        let m = s.k(0xffff_ffff_ffff_ffff_8000_0000_0000_0001, 128);
+        let product = s.bin(BinaryOp::Multiply, wide, m, 128);
+        let high = s.op(Op::Extract { lo: 64, v: product }, 64);
+        let k63 = s.k(63, 64);
+        let shifted = s.bin(BinaryOp::ShiftArithmeticRight, high, k63, 64);
+        let sum = s.bin(BinaryOp::Add, shifted, x, 64);
+        let five = s.k(5, 64);
+        let q = s.bin(BinaryOp::ShiftArithmeticRight, sum, five, 64);
+        let sign = s.bin(BinaryOp::ShiftRight, sum, k63, 64);
+        s.bin(BinaryOp::Add, q, sign, 64)
+    });
+    assert_eq!(stats.fired(SIGNED_CONSTANT_DIVISION), 0, "{after:?}");
+    assert_eq!(stats.fired(SIGNED_POWER_DIVISION), 0, "{after:?}");
+}
+
 fn fired_on(root_of: impl FnOnce(&mut Sketch) -> ValueId) -> (Function, Stats) {
     let mut sketch = Sketch::new();
     let root = root_of(&mut sketch);

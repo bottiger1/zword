@@ -136,7 +136,10 @@ pub(crate) fn call_site_tables(image: &Image) -> BTreeMap<u64, crate::lsda::Call
     let starts: BTreeSet<u64> = facts.lsda.values().map(|&(_, lsda)| lsda).collect();
     let mut tables = BTreeMap::new();
     for (&owner, &(_, lsda)) in &facts.lsda {
-        let next = starts.range(lsda + 1..).next().copied();
+        let next = starts
+            .range((std::ops::Bound::Excluded(lsda), std::ops::Bound::Unbounded))
+            .next()
+            .copied();
         let Some((bytes, file_offset)) = lsda_bytes(image, lsda, next) else {
             continue;
         };
