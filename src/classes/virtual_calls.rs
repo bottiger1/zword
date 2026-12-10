@@ -144,6 +144,9 @@ pub struct VirtualCall {
     pub basis: Basis,
     /// Other functions the slot holds in classes derived from a static type.
     pub overriders: Vec<(usize, u64)>,
+    /// Whether each of `overriders` is proven to override the static
+    /// type's entry (see `Walk::overriders`).
+    pub overriders_proven: bool,
 }
 
 /// The virtual calls of one function.
@@ -997,6 +1000,7 @@ impl<'a> Walk<'a> {
                     target: entry_table.slots.get(slot).cloned(),
                     basis,
                     overriders: Vec::new(),
+                    overriders_proven: true,
                 });
                 continue;
             }
@@ -1025,6 +1029,7 @@ impl<'a> Walk<'a> {
                     target: self.model.vtables[table].slots.get(slot).cloned(),
                     basis: Basis::ThisOfMethod,
                     overriders: Vec::new(),
+                    overriders_proven: true,
                 });
                 continue;
             }
@@ -1119,7 +1124,7 @@ impl<'a> Walk<'a> {
                 out.unresolved.push((site, slot));
                 continue;
             }
-            let overriders = self.overriders(class, subobject, slot, target.as_ref());
+            let (overriders, overriders_proven) = self.overriders(class, subobject, slot);
             if table.is_none() && overriders.is_empty() {
                 out.unresolved.push((site, slot));
                 continue;
@@ -1133,6 +1138,7 @@ impl<'a> Walk<'a> {
                 target,
                 basis,
                 overriders,
+                overriders_proven,
             });
         }
         out
@@ -1301,36 +1307,101 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// Functions other classes derived from `class` put in the same slot.
-    fn overriders(
-        &self,
-        class: usize,
-        offset: i64,
-        slot: usize,
-        base: Option<&SlotTarget>,
-    ) -> Vec<(usize, u64)> {
+    /// The classes derived from `class` whose entry in `slot` the call may
+    /// run instead of `class`'s, and whether each is proven to override
+    /// it. An entry is inherited, and left out, when it is the entry of the
+    /// nearest class above on the primary path up to `class` whose table is
+    /// in the image, or a function a class on that path names as its own
+    /// member by its symbol. It overrides when it differs from such a
+    /// table's entry, or when its symbol names it a member of the derived
+    /// class itself. Otherwise (no table above, `class`'s own not in the
+    /// image, no symbol) whether it overrides is not known: it is listed,
+    /// once per function, and the answer is not proven.
+    fn overriders(&self, class: usize, offset: i64, slot: usize) -> (Vec<(usize, u64)>, bool) {
         let mut out = Vec::new();
-        let mut seen = BTreeSet::new();
-        if let Some(SlotTarget::Code(function)) = base {
-            seen.insert(*function);
-        }
+        let mut proven = true;
         // Only the primary path (offset 0 in derived classes too) is
         // followed: other subobject offsets depend on the derived layout.
         if offset != 0 {
-            return out;
+            return (out, proven);
         }
+        let entry = |class: usize| match self.model.vtable_of(class, 0)?.slots.get(slot) {
+            Some(SlotTarget::Code(function)) => Some(Some(*function)),
+            // A table without that entry as code: not comparable.
+            _ => Some(None),
+        };
+        let member = |class: usize, function: u64| {
+            self.model.classes[class]
+                .methods
+                .iter()
+                .any(|&(address, _)| address == function)
+        };
+        // Entries listed whose overriding is not known: one class each.
+        let mut unknown = BTreeSet::new();
         for derived in self.model.descendants(class, 256) {
-            if let Some(table) = self.model.vtable_of(derived, 0)
-                && let Some(SlotTarget::Code(function)) = table.slots.get(slot)
-                && seen.insert(*function)
-            {
-                out.push((derived, *function));
-                if out.len() == MAX_OVERRIDERS {
-                    break;
+            let Some(Some(function)) = entry(derived) else {
+                continue;
+            };
+            // A class that derives from `class` other than through its
+            // primary bases holds `class`'s slots in another table.
+            let path = self.primary_path(derived, class);
+            if path.is_empty() || path.iter().any(|&above| member(above, function)) {
+                continue;
+            }
+            match self.inherited_entry(&path, &entry) {
+                Some(Some(inherited)) if inherited == function => {}
+                // Another function than the table above holds, or the
+                // class above has the slot as something else (pure, an
+                // import): the function is the derived class's own.
+                Some(_) => out.push((derived, function)),
+                None if member(derived, function) => out.push((derived, function)),
+                None if unknown.insert(function) => {
+                    proven = false;
+                    out.push((derived, function));
                 }
+                None => {}
+            }
+            if out.len() == MAX_OVERRIDERS {
+                break;
             }
         }
-        out
+        (out, proven)
+    }
+
+    /// The classes above `derived` on its primary path (the direct
+    /// non-virtual base at offset 0), nearest first, up to and including
+    /// `top`; empty when the path does not reach `top`.
+    fn primary_path(&self, derived: usize, top: usize) -> Vec<usize> {
+        const MAX_PATH: usize = 64;
+        let mut path = Vec::new();
+        let mut at = derived;
+        while at != top {
+            let Some(base) = self.model.classes[at]
+                .bases
+                .iter()
+                .find(|base| base.direct && !base.virtual_base && base.offset == 0)
+                .and_then(|base| base.class)
+            else {
+                return Vec::new();
+            };
+            if path.len() == MAX_PATH {
+                return Vec::new();
+            }
+            path.push(base);
+            at = base;
+        }
+        path
+    }
+
+    /// The entry a class inherits for a slot: that of the nearest class
+    /// on its primary `path` whose table is in the image (`entry`). `None`
+    /// when no class on the path has one.
+    fn inherited_entry(
+        &self,
+        path: &[usize],
+        entry: &impl Fn(usize) -> Option<Option<u64>>,
+    ) -> Option<Option<u64>> {
+        path.iter().find_map(|&above| entry(above))
     }
 
     /// The target a verified CFG dispatch call carries in rax.

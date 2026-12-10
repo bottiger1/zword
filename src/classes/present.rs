@@ -275,6 +275,11 @@ fn call_row(model: &ClassModel, index: &FunctionIndex, call: &VirtualCall) -> Va
                 })
                 .collect::<Vec<_>>()
         );
+        if !call.overriders_proven {
+            // Some are listed because their class's table holds them, not
+            // because they are proven to differ from the static type's.
+            row["overriders_proven"] = json!(false);
+        }
     }
     row
 }
@@ -284,7 +289,11 @@ const MAX_NOTED_OVERRIDERS: usize = 3;
 
 /// The comment for a virtual call printed with its static type's slot
 /// function when the object's class is not known exactly and a derived
-/// class overrides the slot: `virtual, overridden in Dog, Cat`.
+/// class overrides the slot: `virtual, overridden in Dog, Cat`. When that
+/// is not proven for each (the static type's own table is not in the
+/// image, and no symbol says whose member an entry is), the note lists a
+/// class for each other entry the call may run, `virtual, entries of Dog,
+/// Cat (whether each overrides Animal's is not known)`.
 fn overridden_note(row: &Value) -> Option<String> {
     if row["dynamic"] == true {
         return None;
@@ -299,13 +308,21 @@ fn overridden_note(row: &Value) -> Option<String> {
     if classes.is_empty() {
         return None;
     }
-    let mut note = String::from("virtual, overridden in ");
+    let own_unknown = row["overriders_proven"] == false;
+    let mut note = String::from(if own_unknown {
+        "virtual, entries of "
+    } else {
+        "virtual, overridden in "
+    });
     note.push_str(&classes[..classes.len().min(MAX_NOTED_OVERRIDERS)].join(", "));
     if classes.len() > MAX_NOTED_OVERRIDERS {
         note.push_str(&format!(
             " and {} more",
             classes.len() - MAX_NOTED_OVERRIDERS
         ));
+    }
+    if own_unknown && let Some(class) = row["class"].as_str() {
+        note.push_str(&format!(" (whether each overrides {class}'s is not known)"));
     }
     Some(note)
 }

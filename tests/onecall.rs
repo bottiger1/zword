@@ -5676,14 +5676,30 @@ fn parameter_classes_come_from_vtables_and_callers() {
             "{file}: {shown}"
         );
         assert!(shown.contains("struct Class_Animal;"), "{file}: {shown}");
+        // Animal's table is not in the image (it is abstract). Its pure
+        // `sound` (slot 2): Dog and Cat each define one; Puppy inherits
+        // Dog's. Its `weight` (slot 3): Dog and Puppy override it, and Cat
+        // inherits Animal's, which is not an overrider.
+        // Both images are stripped: no symbol says whose member an entry
+        // is, and without Animal's table nothing shows which of Dog's and
+        // Cat's entries are Animal's own. Each is listed as an entry the
+        // call may run, never as an overrider; Puppy's `weight` differs
+        // from Dog's, the table it inherits, and is listed too.
         assert!(
-            shown.contains(" + 0x10))(?);  // virtual: Animal::slot_2, overridden in Dog, Cat"),
+            shown.contains(
+                " + 0x10))(?);  // virtual: Animal::slot_2, entries of Dog, Cat (whether each \
+                 overrides Animal's is not known)\n"
+            ),
             "{file}: {shown}"
         );
         assert!(
-            shown.contains("// virtual: Animal::slot_3, overridden in Dog, Cat, Puppy"),
+            shown.contains(
+                "// virtual: Animal::slot_3, entries of Dog, Cat, Puppy (whether each overrides \
+                 Animal's is not known)\n"
+            ),
             "{file}: {shown}"
         );
+        assert!(!shown.contains("overridden in"), "{file}: {shown}");
         // No indirect call: its parameter is not looked up.
         assert!(!text(relay).contains("/* points to"), "{file}");
         // The Dog entry made, called after other calls.
