@@ -3521,6 +3521,19 @@ impl Image {
         pe_eh::handler_owner(self, address, unwind_in_code)
     }
 
+    /// Whether `address` starts a row of the AMD64 PE exception directory
+    /// that is not chained to another and whose unwind information declares
+    /// no handler: no exception handler or termination handler covers the
+    /// function, so nothing it calls raises into code of its own. `false`
+    /// when the directory is not indexed. Observed: the image states it.
+    pub(crate) fn pe_x64_handler_free(&self, address: u64) -> bool {
+        self.info.format == "pe"
+            && self.info.architecture == "x86_64"
+            && self.function_extents().contains_key(&address)
+            && self.pe_x64_chained_owner(address).is_none()
+            && pe_eh::handler_free(self, address)
+    }
+
     /// The end of the `.pdata` row that starts exactly at `address`, chained
     /// rows included: the address has unwind information of its own.
     pub(crate) fn pe_x64_unwind_row_end(&self, address: u64) -> Option<u64> {

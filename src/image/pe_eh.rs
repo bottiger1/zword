@@ -146,6 +146,16 @@ pub(super) fn handler_owner(image: &Image, address: u64, unwind_in_code: bool) -
     kinds::covering_owner(index, address)
 }
 
+/// Whether no row that declares a language handler, or that the index
+/// could not read, covers `address`. Read with unwind records also in
+/// read-only code (`Current`). `false` when the exception directory is not
+/// indexed.
+pub(super) fn handler_free(image: &Image, address: u64) -> bool {
+    kind_index(image, true)
+        .as_ref()
+        .is_ok_and(|index| !kinds::covered(index, address))
+}
+
 /// The by-kind index of the image, with unwind records read only from
 /// read-only data (the rule of every saved plan before sweep v124) or also
 /// from read-only code (`kinds::Reader::unwind_data`). Each has its own

@@ -767,9 +767,10 @@ fn noreturn_evidence_does_not_depend_on_analysis_order() -> Result<()> {
     assert_eq!(graph(0x20), &[0x20], "{forward:?}");
     assert_eq!(graph(0x10), &[0x10]);
     assert_eq!(graph(0x08), &[0x08]);
-    // From `f` the proof would have to look three calls deep. It does not,
-    // so `f` runs on into `r1`, whichever function was analyzed first.
-    assert_eq!(graph(0x00), &[0x00, 0x05]);
+    // From `f` the proof looks three calls deep, within the bound of the
+    // x86-64 ELF rules, and `r1` starts right after the call anyway: `f`
+    // ends at its call too, whichever function was analyzed first.
+    assert_eq!(graph(0x00), &[0x00]);
     for order in [
         [0x20, 0x18, 0x10, 0x08, 0x00],
         [0x08, 0x20, 0x00, 0x10, 0x18],

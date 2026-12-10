@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AnalysisProfile, AnalysisStatus, Block, CodeSource, FunctionGraph, Image, InstructionSet,
-    Limits, analyze_seeded, hex, noreturn_calls, push_warning,
+    Limits, NoReturnRules, analyze_seeded, hex, noreturn_calls, push_warning,
 };
 
 pub(crate) const MAX_CLEANUP_ROWS: usize = 128;
@@ -485,10 +485,14 @@ pub(super) fn append(
             };
             match decode(&BTreeMap::new()) {
                 Ok(initial) => {
-                    let stops: BTreeMap<_, _> =
-                        noreturn_calls(image, &initial, InstructionSet::Aarch64, 1)
-                            .into_iter()
-                            .collect();
+                    let stops: BTreeMap<_, _> = noreturn_calls(
+                        image,
+                        &initial,
+                        InstructionSet::Aarch64,
+                        NoReturnRules::shallow(1),
+                    )
+                    .into_iter()
+                    .collect();
                     let detached = if stops.is_empty() {
                         initial
                     } else {

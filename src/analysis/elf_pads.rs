@@ -23,7 +23,7 @@ use anyhow::Result;
 use super::{
     AnalysisProfile, AnalysisStatus, CodeSource, ExceptionCallSite, ExceptionClause,
     ExceptionCleanup, ExceptionCleanupEvidence, FunctionGraph, Image, InstructionSet, Limits,
-    analyze_seeded, hex, noreturn_calls, push_warning, resume_calls,
+    NoReturnRules, analyze_seeded, hex, noreturn_calls, push_warning, resume_calls,
 };
 
 /// Starts a warning of the detached traversal of a function's landing
@@ -325,7 +325,12 @@ pub(super) fn append(image: &Image, graph: &mut FunctionGraph, profile: Analysis
                     let stops: BTreeMap<u64, String> =
                         resume_calls(image, &initial, InstructionSet::X86)
                             .into_iter()
-                            .chain(noreturn_calls(image, &initial, InstructionSet::X86, 1))
+                            .chain(noreturn_calls(
+                                image,
+                                &initial,
+                                InstructionSet::X86,
+                                NoReturnRules::shallow(1),
+                            ))
                             .collect();
                     let detached = if stops.is_empty() {
                         initial

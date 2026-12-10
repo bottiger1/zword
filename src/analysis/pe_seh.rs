@@ -12,10 +12,10 @@ use iced_x86::{
 
 use super::{
     AnalysisProfile, AnalysisStatus, CodeSource, ExceptionCallSite, ExceptionCleanup,
-    ExceptionCleanupEvidence, FunctionGraph, Image, InstructionSet, Limits, PeCatchClause,
-    PeExceptionScopeEvidence, PeExceptionScopeWitness, PeExceptionTermination, PeFh4Catch,
-    PeFh4Evidence, PeFh4UnwindAction, analyze_seeded, annotate_pe_imports, hex, noreturn_calls,
-    push_warning,
+    ExceptionCleanupEvidence, FunctionGraph, Image, InstructionSet, Limits, NoReturnRules,
+    PeCatchClause, PeExceptionScopeEvidence, PeExceptionScopeWitness, PeExceptionTermination,
+    PeFh4Catch, PeFh4Evidence, PeFh4UnwindAction, analyze_seeded, annotate_pe_imports, hex,
+    noreturn_calls, push_warning,
 };
 
 struct ExceptionSource<'a> {
@@ -272,9 +272,14 @@ pub(super) fn append(
             };
             match decode(&BTreeMap::new()) {
                 Ok(initial) => {
-                    let stops = noreturn_calls(image, &initial, InstructionSet::X86, 1)
-                        .into_iter()
-                        .collect::<BTreeMap<_, _>>();
+                    let stops = noreturn_calls(
+                        image,
+                        &initial,
+                        InstructionSet::X86,
+                        NoReturnRules::shallow(1),
+                    )
+                    .into_iter()
+                    .collect::<BTreeMap<_, _>>();
                     let mut detached = if stops.is_empty() {
                         initial
                     } else {
@@ -615,9 +620,14 @@ pub(super) fn append_by_kind(
                 };
                 match decode(&BTreeMap::new()) {
                     Ok(initial) => {
-                        let stops = noreturn_calls(image, &initial, InstructionSet::X86, 1)
-                            .into_iter()
-                            .collect::<BTreeMap<_, _>>();
+                        let stops = noreturn_calls(
+                            image,
+                            &initial,
+                            InstructionSet::X86,
+                            NoReturnRules::shallow(1),
+                        )
+                        .into_iter()
+                        .collect::<BTreeMap<_, _>>();
                         let mut detached = if stops.is_empty() {
                             initial
                         } else {

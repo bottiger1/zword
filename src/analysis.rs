@@ -35,6 +35,13 @@ const NORETURN_PROOF_LIMITS: Limits = Limits {
 };
 /// Callees examined below the analyzed function for a return path.
 const MAX_NORETURN_DEPTH: u32 = 2;
+/// [`MAX_NORETURN_DEPTH`] for the x86-64 ELF and PE graphs of the current
+/// analyzers (`store::deep_noreturn_proofs`). Error paths commonly reach
+/// the process exit through a chain of reporting routines four or five
+/// calls deep (`die_oom` -> `die` -> `report_and_exit` -> `exit`); two
+/// levels left the call to the top of such a chain returning, and the text
+/// ran on into the code placed after it.
+const MAX_DEEP_NORETURN_DEPTH: u32 = 8;
 /// Rounds of refinement by noreturn calls and recovered tables.
 const MAX_REFINEMENTS: usize = 8;
 /// Dispatch tables recovered in one function.
@@ -1710,6 +1717,10 @@ pub(crate) fn analyze_function_with_profile(
     let elf_eh = crate::store::elf_x64_exception_entries(profile)
         && image.info.format == "elf"
         && image.info.architecture == "x86_64";
+    // The same analyzers, and the PE x64 one of `Current`, prove calls do
+    // not return through deeper chains (`NoReturnRules::deep`).
+    let deep_noreturn = crate::store::deep_noreturn_proofs(profile, &image.info.format)
+        && image.info.architecture == "x86_64";
     let profile = match profile {
         AnalysisProfile::PrePeUnwindInCode => AnalysisProfile::Current,
         profile => profile,
@@ -1731,6 +1742,7 @@ pub(crate) fn analyze_function_with_profile(
         matches!(profile, AnalysisProfile::Current),
         unwind_in_code,
         elf_eh,
+        deep_noreturn,
     )
 }
 
@@ -1752,6 +1764,7 @@ pub(crate) fn analyze_function_by_handler_kind(
         false,
         false,
         false,
+        false,
     )
 }
 
@@ -1766,6 +1779,7 @@ fn analyze_function_as(
     prove_fh4_rethrows: bool,
     unwind_in_code: bool,
     elf_eh: bool,
+    deep_noreturn: bool,
 ) -> Result<FunctionGraph> {
     if matches!(profile, AnalysisProfile::I386Abi) {
         let mut graph = analyze_function_as(
@@ -1777,6 +1791,7 @@ fn analyze_function_as(
             pe_handler_kinds,
             prove_fh4_rethrows,
             unwind_in_code,
+            false,
             false,
         )?;
         crate::x86_32_abi::annotate(image, &mut graph);
@@ -1991,7 +2006,7 @@ fn analyze_function_as(
                 go,
                 analysis_profile,
                 graph,
-                MAX_NORETURN_DEPTH,
+                NoReturnRules::new(deep_noreturn),
                 defer_x86_text,
                 early_stack_failure,
                 elf_eh,
@@ -2828,7 +2843,7 @@ fn refine(
     go: Option<&GoImageFunctions>,
     analysis_profile: AnalysisProfile,
     mut graph: FunctionGraph,
-    depth: u32,
+    rules: NoReturnRules,
     defer_x86_text: bool,
     early_stack_failure: Option<&BTreeMap<u64, u64>>,
     elf_eh: bool,
@@ -2867,11 +2882,14 @@ fn refine(
         } else {
             Vec::new()
         };
-        // Other evidence for the same call, inserted last, is kept.
-        for (address, evidence) in resumes
-            .into_iter()
-            .chain(noreturn_calls(image, &graph, isa, depth))
-        {
+        // Other evidence for the same call, inserted last, is kept; a
+        // call that resumes unwinding keeps that evidence.
+        let resumed: BTreeSet<u64> = resumes.iter().map(|(address, _)| *address).collect();
+        for (address, evidence) in resumes.into_iter().chain(
+            noreturn_calls(image, &graph, isa, rules)
+                .into_iter()
+                .filter(|(address, _)| !resumed.contains(address)),
+        ) {
             changed |= noreturn.insert(address, evidence).is_none();
         }
         if changed {
@@ -3460,9 +3478,9 @@ fn noreturn_calls(
     image: &Image,
     graph: &FunctionGraph,
     isa: InstructionSet,
-    depth: u32,
+    rules: NoReturnRules,
 ) -> Vec<(u64, String)> {
-    noreturn_calls_with_strength(image, graph, isa, depth)
+    noreturn_calls_with_strength(image, graph, isa, rules)
         .into_iter()
         .map(|(address, evidence, _)| (address, evidence))
         .collect()
@@ -3475,7 +3493,7 @@ fn noreturn_calls_with_strength(
     image: &Image,
     graph: &FunctionGraph,
     isa: InstructionSet,
-    depth: u32,
+    rules: NoReturnRules,
 ) -> Vec<(u64, String, bool)> {
     let mut found = Vec::new();
     for block in &graph.blocks {
@@ -3494,10 +3512,20 @@ fn noreturn_calls_with_strength(
                                 true,
                             ));
                         }
-                        let (mut reason, needs_call_site) =
-                            noreturn_target(image, target, isa, depth)?;
+                        let next = address.checked_add(u64::from(record.size))?;
+                        let Some((mut reason, needs_call_site)) =
+                            noreturn_target(image, target, isa, rules)
+                        else {
+                            let start = declared_function_after(image, isa, next)
+                                .filter(|_| rules.deep)?;
+                            return Some((
+                                format!(
+                                    "call at 0x{address:x} to 0x{target:x}: the function the image declares at 0x{start:x} starts right after it (inferred: nothing of the caller follows the call)"
+                                ),
+                                false,
+                            ));
+                        };
                         if needs_call_site {
-                            let next = address.checked_add(u64::from(record.size))?;
                             reason = format!("{reason}, and {}", dead_fallthrough(image, isa, next)?);
                         }
                         Some((
@@ -3524,8 +3552,10 @@ fn noreturn_calls_with_strength(
             if let Some((evidence, strong)) = evidence {
                 // A callee that throws or unwinds may be caught in the very
                 // function that calls it, which then returns: such evidence
-                // never stands for that function on its own.
-                let strong = strong && !raises_catchable(&evidence);
+                // never stands for that function on its own. The deep rules
+                // ground a proof only in a function that no handler covers
+                // (see `proves_no_return`), where nothing raised is caught.
+                let strong = strong && (rules.deep || !raises_catchable(&evidence));
                 found.push((
                     address,
                     format!("{NORETURN_WARNING_PREFIX}{evidence}"),
@@ -3565,7 +3595,7 @@ fn noreturn_target(
     image: &Image,
     target: u64,
     isa: InstructionSet,
-    depth: u32,
+    rules: NoReturnRules,
 ) -> Option<(String, bool)> {
     if let Some(name) = image.noreturn_names().entries.get(&target) {
         return Some((format!("{name} does not return"), false));
@@ -3573,10 +3603,10 @@ fn noreturn_target(
     if let Some((slot, name)) = import_stub(image, target, isa) {
         return Some((noreturn_import_reason(slot, &name), false));
     }
-    if depth == 0 {
+    if rules.depth == 0 {
         return None;
     }
-    proves_no_return(image, target, isa, depth - 1).map(|proof| {
+    proves_no_return(image, target, isa, rules.below()).map(|proof| {
         let reason = if !proof.call_free && proof.grounded {
             format!(
                 "every path of the {} instructions reachable from it ends in a call that does not return",
@@ -3594,6 +3624,166 @@ fn noreturn_target(
 
 fn noreturn_import_reason(slot: u64, name: &str) -> String {
     format!("it is the import stub of slot 0x{slot:x}, and {name} does not return")
+}
+
+/// How many calls deep, and on what evidence, calls are shown not to
+/// return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NoReturnRules {
+    /// How many calls below the analyzed function may be examined in turn.
+    pub depth: u32,
+    /// The rules of the analyzers `store::deep_noreturn_proofs` names:
+    /// examine [`MAX_DEEP_NORETURN_DEPTH`] calls deep; stop examining a
+    /// callee that reaches a return without passing a call; let a PE x64
+    /// callee whose unwind row declares no handler, and an ELF one whose
+    /// landing pads are all cleanups, be grounded as an ELF one without a
+    /// language-specific data area is, with calls that raise counted as
+    /// ending their paths (nothing there catches); and end a call that
+    /// no evidence covers when a function the image declares starts right
+    /// after it.
+    pub deep: bool,
+}
+
+impl NoReturnRules {
+    pub(crate) fn new(deep: bool) -> Self {
+        Self {
+            depth: if deep {
+                MAX_DEEP_NORETURN_DEPTH
+            } else {
+                MAX_NORETURN_DEPTH
+            },
+            deep,
+        }
+    }
+
+    /// The original rules, `depth` calls deep.
+    pub(crate) fn shallow(depth: u32) -> Self {
+        Self { depth, deep: false }
+    }
+
+    /// The rules for a callee: one call less deep.
+    fn below(self) -> Self {
+        Self {
+            depth: self.depth.saturating_sub(1),
+            ..self
+        }
+    }
+}
+
+/// The start of a function the image declares at `next`, the address after
+/// an x86 call, or after NOP padding there, when it is a function of its
+/// own: not a part that runs in another's frame (a chained PE x64 row, an
+/// ELF cold part). A compiler places nothing after a call that does not
+/// return, and the next function follows; code after a call that returns
+/// is the caller's own and starts no table row.
+fn declared_function_after(image: &Image, isa: InstructionSet, next: u64) -> Option<u64> {
+    /// Padding skipped: one alignment unit.
+    const MAX_PADDING: u64 = 16;
+    if !matches!(isa, InstructionSet::X86) || !image.is_executable_address(next) {
+        return None;
+    }
+    let extents = image.function_extents();
+    let bytes = image.read_code(next, MAX_PADDING as usize + 15).ok()?;
+    let mut offset = 0_u64;
+    while offset <= MAX_PADDING {
+        let cursor = next.checked_add(offset)?;
+        if extents.contains_key(&cursor) {
+            let facts = image.unwind_facts();
+            let part = image.pe_x64_chained_owner(cursor).is_some()
+                || facts.fragments.contains_key(&cursor)
+                || facts.cold_parts.contains_key(&cursor);
+            return (!part).then_some(cursor);
+        }
+        let DecodedInstruction::X86(instruction) =
+            InstructionDecoder::new(isa, bytes.get(offset as usize..)?, cursor).decode()
+        else {
+            return None;
+        };
+        if instruction.mnemonic() != Mnemonic::Nop || instruction.len() == 0 {
+            return None;
+        }
+        offset += instruction.len() as u64;
+    }
+    None
+}
+
+/// Whether `record` may stand in a callee shown not to return: it passes
+/// control on, makes a call, or always faults. UD2 and INT 29h
+/// (__fastfail) on x86; UDF and BRK #1 on AArch64. A breakpoint can be
+/// continued and proves nothing.
+fn closes_proof(record: &InstructionRecord, isa: InstructionSet) -> bool {
+    match record.flow.as_str() {
+        "next" | "call" | "indirect_call" | "conditional_branch" | "branch" => true,
+        "trap" => match isa {
+            InstructionSet::X86 | InstructionSet::X86_32 => {
+                matches!(record.bytes.as_str(), "0f0b" | "cd29")
+            }
+            InstructionSet::Aarch64 => record.bytes == "200020d4" || record.bytes.ends_with("0000"),
+            // A MIPS `break` can be continued by its handler.
+            InstructionSet::Arm32(_)
+            | InstructionSet::MipsI
+            | InstructionSet::R5900
+            | InstructionSet::Cell(_)
+            | InstructionSet::Sparc(_) => false,
+            // `break` stops the core only under a debugger.
+            InstructionSet::Avr => false,
+            // `ill` and `ill.n` (illegal by definition).
+            InstructionSet::Xtensa => matches!(record.bytes.as_str(), "000000" | "6df0"),
+            InstructionSet::Mips(_) => false,
+            // UNIMP (C.UNIMP, or CSRRW zero, cycle, zero) is illegal by
+            // definition; EBREAK can be continued.
+            InstructionSet::Riscv(_) => matches!(record.bytes.as_str(), "0000" | "731000c0"),
+            // `trap` (tw 31,0,0) in either byte order.
+            InstructionSet::Power(_) => matches!(record.bytes.as_str(), "7fe00008" | "0800e07f"),
+        },
+        _ => false,
+    }
+}
+
+/// Whether a record that cannot stand in a proof ([`closes_proof`]) is
+/// reachable from the entry of `graph` along a path that passes no call.
+/// Evidence about callees removes only edges after calls, so no such
+/// evidence can then show that the function does not return.
+fn open_before_any_call(graph: &FunctionGraph, isa: InstructionSet) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut work = vec![graph.entry];
+    while let Some(start) = work.pop() {
+        if !seen.insert(start) {
+            continue;
+        }
+        let Ok(at) = graph
+            .blocks
+            .binary_search_by_key(&start, |block| block.start)
+        else {
+            continue;
+        };
+        let block = &graph.blocks[at];
+        let mut passes_call = false;
+        for record in &block.instructions {
+            if !closes_proof(record, isa) {
+                return true;
+            }
+            if matches!(record.flow.as_str(), "call" | "indirect_call") {
+                passes_call = true;
+                break;
+            }
+        }
+        if !passes_call {
+            work.extend(block.successors.iter().copied());
+        }
+    }
+    false
+}
+
+/// Whether every row of the x86-64 ELF call-site table of the function at
+/// `entry` is a cleanup or names no landing pad: its pads run destructors
+/// and resume unwinding, so nothing raised in it is caught there and it
+/// does not return after a raise.
+fn only_cleanups(image: &Image, entry: u64) -> bool {
+    image
+        .elf_x64_call_site_tables()
+        .get(&entry)
+        .is_some_and(|table| table.rows.iter().all(|row| row.action == 0))
 }
 
 /// A traversal of a callee that found no path to a return.
@@ -3852,14 +4042,16 @@ fn proves_no_return(
     image: &Image,
     target: u64,
     isa: InstructionSet,
-    depth: u32,
+    rules: NoReturnRules,
 ) -> Option<NoReturnProof> {
     // Under an ARM64X scope the answer also depends on the code map and the
-    // instruction set, which the remembered key then carries.
+    // instruction set, which the remembered key then carries. The deep
+    // rules have their own answers.
+    let key = rules.depth | u32::from(rules.deep) << 29;
     let key = if hybrid_scope::active() {
-        depth | 1 << 31 | u32::from(isa == InstructionSet::X86) << 30
+        key | 1 << 31 | u32::from(isa == InstructionSet::X86) << 30
     } else {
-        depth
+        key
     };
     if let Some(known) = image.noreturn_proof(target, key) {
         return known;
@@ -3885,8 +4077,15 @@ fn proves_no_return(
             )
         };
         let mut graph = analyze(&BTreeMap::new()).ok()?;
-        let strengths = noreturn_calls_with_strength(image, &graph, isa, depth);
-        let all_strong = strengths.iter().all(|(_, _, strong)| *strong);
+        if rules.deep && open_before_any_call(&graph, isa) {
+            return None;
+        }
+        let strengths = noreturn_calls_with_strength(image, &graph, isa, rules);
+        let weak: BTreeSet<u64> = strengths
+            .iter()
+            .filter(|(_, _, strong)| !strong)
+            .map(|(address, _, _)| *address)
+            .collect();
         let noreturn: BTreeMap<u64, String> = strengths
             .into_iter()
             .map(|(address, evidence, _)| (address, evidence))
@@ -3894,6 +4093,24 @@ fn proves_no_return(
         if !noreturn.is_empty() {
             graph = analyze(&noreturn).ok()?;
         }
+        // The deep rules weigh only the calls that stay reachable once the
+        // evidence has ended paths: code past a call that does not return
+        // (the next function, say) is not the callee's.
+        let (all_strong, ends_somewhere) = if rules.deep {
+            let ended: Vec<u64> = graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .map(|record| record.address)
+                .filter(|address| noreturn.contains_key(address))
+                .collect();
+            (
+                ended.iter().all(|address| !weak.contains(address)),
+                !ended.is_empty(),
+            )
+        } else {
+            (weak.is_empty(), !noreturn.is_empty())
+        };
         let explained = graph.warnings.iter().all(|warning| {
             warning.starts_with(NORETURN_WARNING_PREFIX)
                 || warning.starts_with("unresolved indirect call at")
@@ -3905,44 +4122,10 @@ fn proves_no_return(
                     .blocks
                     .binary_search_by_key(successor, |block| block.start)
                     .is_ok()
-            }) && block.instructions.iter().all(|record| {
-                match record.flow.as_str() {
-                    "next" | "call" | "indirect_call" | "conditional_branch" | "branch" => true,
-                    // UD2 and INT 29h (__fastfail) on x86; UDF and BRK #1 on
-                    // AArch64. A breakpoint can be continued and proves nothing.
-                    "trap" => match isa {
-                        InstructionSet::X86 | InstructionSet::X86_32 => {
-                            matches!(record.bytes.as_str(), "0f0b" | "cd29")
-                        }
-                        InstructionSet::Aarch64 => {
-                            record.bytes == "200020d4" || record.bytes.ends_with("0000")
-                        }
-                        // A MIPS `break` can be continued by its handler.
-                        InstructionSet::Arm32(_)
-                        | InstructionSet::MipsI
-                        | InstructionSet::R5900
-                        | InstructionSet::Cell(_)
-                        | InstructionSet::Sparc(_) => false,
-                        // `break` stops the core only under a debugger.
-                        InstructionSet::Avr => false,
-                        // `ill` and `ill.n` (illegal by definition).
-                        InstructionSet::Xtensa => {
-                            matches!(record.bytes.as_str(), "000000" | "6df0")
-                        }
-                        InstructionSet::Mips(_) => false,
-                        // UNIMP (C.UNIMP, or CSRRW zero, cycle, zero) is
-                        // illegal by definition; EBREAK can be continued.
-                        InstructionSet::Riscv(_) => {
-                            matches!(record.bytes.as_str(), "0000" | "731000c0")
-                        }
-                        // `trap` (tw 31,0,0) in either byte order.
-                        InstructionSet::Power(_) => {
-                            matches!(record.bytes.as_str(), "7fe00008" | "0800e07f")
-                        }
-                    },
-                    _ => false,
-                }
-            })
+            }) && block
+                .instructions
+                .iter()
+                .all(|record| closes_proof(record, isa))
         });
         let call_free = graph
             .blocks
@@ -3959,9 +4142,11 @@ fn proves_no_return(
         // that defers a recovering function returns after a panic through
         // its own deferred return. None of that is in the graph.
         let grounded = all_strong
-            && !noreturn.is_empty()
+            && ends_somewhere
             && image.go_call_index().is_none()
-            && image.unwind_facts().without_handlers.contains(&target)
+            && (image.unwind_facts().without_handlers.contains(&target)
+                || (rules.deep
+                    && (image.pe_x64_handler_free(target) || only_cleanups(image, target))))
             && graph
                 .blocks
                 .iter()

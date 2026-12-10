@@ -2203,6 +2203,86 @@ fn a_tail_where_both_arms_meet_prints_once() {
     }
 }
 
+/// `tests/fixtures/noreturn_chain` (see its README): a call to a routine
+/// that reaches the process exit only several calls deeper ends its path,
+/// so the text stops after it instead of running on into the next function
+/// or into the code another branch jumps to. A call with no proof ends
+/// where a function the image declares starts right after it.
+#[test]
+fn calls_that_never_return_through_deep_chains_end_their_paths() {
+    for (file, [xallocate, escape, configure, check_twice]) in [
+        ("chain.so", ["0x1b70", "0x1bd0", "0x1c10", "0x1c50"]),
+        (
+            "chain.dll",
+            ["0x180001150", "0x1800011c0", "0x180001200", "0x180001250"],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/noreturn_chain")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-noreturn-chain-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        let ends = |text: &str| text.matches("__no_fallthrough();").count();
+        let text = complete_row(&rows, file, xallocate);
+        assert_eq!(ends(&text), 1, "{file} {xallocate}: {text}");
+        assert!(!text.contains("report("), "{file} {xallocate}: {text}");
+        let text = complete_row(&rows, file, escape);
+        assert!(!text.contains("report("), "{file} {escape}: {text}");
+        // The PE call is followed by an `int3`, which a call that returns
+        // may also be followed by: that path ends in the trap.
+        if file == "chain.so" {
+            assert_eq!(ends(&text), 1, "{file} {escape}: {text}");
+        } else {
+            assert!(text.contains("__trap();"), "{file} {escape}: {text}");
+        }
+        // The report of the failed first probe is reached only from its own
+        // test.
+        let text = complete_row(&rows, file, configure);
+        assert_eq!(ends(&text), 1, "{file} {configure}: {text}");
+        let failed = text
+            .find("report(")
+            .unwrap_or_else(|| panic!("{file} {configure}: {text}"));
+        let end = text.find("__no_fallthrough").unwrap();
+        assert!(failed < end, "{file} {configure}: {text}");
+        assert!(text[..failed].contains("< 0"), "{file} {configure}: {text}");
+        let text = complete_row(&rows, file, check_twice);
+        assert_eq!(ends(&text), 2, "{file} {check_twice}: {text}");
+        assert!(!text.contains("configure("), "{file} {check_twice}: {text}");
+    }
+}
+
+/// `tests/fixtures/noreturn_chain/throw.so` (see the README): a call to a
+/// routine of the image that only throws ends its path, so the landing pad
+/// placed after it is not shown as code of the function's body.
+#[test]
+fn calls_to_routines_that_only_throw_end_their_paths() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/noreturn_chain/throw.so"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-noreturn-throw", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    for address in ["0x16c0", "0x1700", "0x1740"] {
+        let text = complete_row(&rows, "throw.so", address);
+        let body = &text[..text.find("// landing pad").unwrap_or(text.len())];
+        assert_eq!(
+            body.matches("__no_fallthrough();").count(),
+            1,
+            "{address}: {text}"
+        );
+        // The destructor runs once on the path that returns.
+        assert_eq!(
+            body.lines().filter(|line| line.contains("Guard")).count(),
+            1,
+            "{address}: {text}"
+        );
+        assert!(!body.contains("_Unwind_Resume"), "{address}: {text}");
+    }
+}
+
 /// `tests/fixtures/inline_cmp` (see its README): `repz cmpsb` of a
 /// constant length whose flags are read only as the sign of the result
 /// prints as `memcmp`, as does `repz cmpsq` read only for equality; one

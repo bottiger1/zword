@@ -892,6 +892,21 @@ pub(super) fn covering_owner(index: &KindIndex, address: u64) -> Option<u64> {
         .then(|| index.base.wrapping_add(u64::from(covering.of)))
 }
 
+/// Whether a row of the index covers `address`: one that declares a
+/// handler, chains to one that does, or could not be read.
+pub(super) fn covered(index: &KindIndex, address: u64) -> bool {
+    let Some(rva) = address
+        .checked_sub(index.base)
+        .and_then(|rva| u32::try_from(rva).ok())
+    else {
+        return true;
+    };
+    let at = index.owners.partition_point(|owner| owner.start <= rva);
+    at.checked_sub(1)
+        .and_then(|at| index.owners.get(at))
+        .is_some_and(|owner| rva < owner.end)
+}
+
 /// Immutable code and unwind evidence for one exact runtime-function entry.
 fn handler_free_body<'a>(
     reader: &Reader<'a>,

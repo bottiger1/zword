@@ -149,12 +149,13 @@ const PE_I386_ABI_ANALYZER: &str = concat!(
 /// one-function commands): v112's rules, with unwind records also read from
 /// read-only code where no loader write reaches them; v2 reads the
 /// widened jump table forms (`jump_table::infer_all`); v3 records the type
-/// each FH4 catch clause names. Sweeps v112 to v123
+/// each FH4 catch clause names; v4 proves calls do not return through
+/// deeper chains (`analysis::NoReturnRules::deep`). Sweeps v112 to v123
 /// arrive as `AnalysisProfile::PrePeUnwindInCode` and keep
 /// `PE_FH4_RETHROW_ANALYZER`.
 const PE_UNWIND_IN_CODE_ANALYZER: &str = concat!(
     env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-pe-unwind-in-code-v3"
+    "+reachable-disassembly-pe-unwind-in-code-v4"
 );
 
 /// x86-64 ELF under `AnalysisProfile::Current` and `PreXbeKernelImports`
@@ -166,12 +167,13 @@ const PE_UNWIND_IN_CODE_ANALYZER: &str = concat!(
 /// (`jump_table::infer_all`, v4); each catch row's action chain and the
 /// types it catches are recorded (v5); a row from a cold part's own table
 /// records that table (v6); a part attributed by a jump found in the bytes
-/// adds its call-site table only when the ordinary graph enters it (v7).
-/// Earlier profiles keep
+/// adds its call-site table only when the ordinary graph enters it (v7);
+/// calls are proved not to return through deeper chains
+/// (`analysis::NoReturnRules::deep`, v8). Earlier profiles keep
 /// `EXTENDED_DISPATCH_ANALYZER`.
 const ELF_X64_EH_ANALYZER: &str = concat!(
     env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-elf-x64-eh-v7"
+    "+reachable-disassembly-elf-x64-eh-v8"
 );
 
 /// Whether a graph of an x86-64 ELF function analysed under `profile` has
@@ -186,6 +188,14 @@ pub(crate) fn elf_x64_exception_entries(profile: AnalysisProfile) -> bool {
 pub(crate) fn widened_x86_dispatch(profile: AnalysisProfile, format: &str) -> bool {
     let analyzer = analyzer_version(profile, format, "x86_64", None);
     analyzer == ELF_X64_EH_ANALYZER || analyzer == PE_UNWIND_IN_CODE_ANALYZER
+}
+
+/// Whether an x86-64 graph of a `format` image analysed under `profile`
+/// proves calls do not return under the deep rules
+/// (`analysis::NoReturnRules::deep`): the analyzers
+/// [`ELF_X64_EH_ANALYZER`] and [`PE_UNWIND_IN_CODE_ANALYZER`].
+pub(crate) fn deep_noreturn_proofs(profile: AnalysisProfile, format: &str) -> bool {
+    widened_x86_dispatch(profile, format)
 }
 
 fn analyzer_version(
