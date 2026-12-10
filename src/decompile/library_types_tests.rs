@@ -877,10 +877,16 @@ fn readable_text_joins_a_parameter_to_the_typed_value_a_phi_makes_of_it() {
     let returns = report.returns.as_ref().expect("the return type");
     assert_eq!(returns.ty, "size_t");
     assert_eq!(returns.via, ["strlen"]);
-    // Only the header differs.
+    // Only the header differs: below, where `rdi` is an integer, the text
+    // converts what it gives the pointer variable.
+    assert!(old.contains("v1 = (const char *)rdi;"), "{old}");
+    assert!(text.contains("v1 = (const char *)0x5000;"), "{text}");
     assert_eq!(
         text.lines().skip(2).collect::<Vec<_>>(),
-        old.lines().skip(2).collect::<Vec<_>>()
+        old.lines()
+            .skip(2)
+            .map(|line| line.replace("(const char *)rdi", "rdi"))
+            .collect::<Vec<_>>()
     );
 }
 
@@ -1587,4 +1593,50 @@ fn a_frame_buffer_given_as_a_wide_string_is_no_scalar_slot() {
     assert!(text.contains("wcsncpy("), "{text}");
     assert!(!text.contains("uint32_t local_48;"), "{text}");
     assert!(!text.contains("&local_48"), "{text}");
+}
+
+#[test]
+fn a_pointer_variable_given_an_integer_says_the_conversion() {
+    let mut program = Program::new();
+    program
+        .push(Effect::Write {
+            destination: location("rbx", 0, 64),
+            value: Value::Read {
+                location: Box::new(memory(based("rdi", 8), 64)),
+            },
+            zero_extend_upper: false,
+        })
+        .copy("rdi", "rbx")
+        .direct_call(0x9000, CallConvention::SysvAmd64)
+        .copy("rdi", "rbx")
+        .direct_call(0x9000, CallConvention::SysvAmd64)
+        .set("rdi", 0x10)
+        .direct_call(0x9010, CallConvention::SysvAmd64)
+        .copy("rbx", "rax")
+        .copy("rdi", "rbx")
+        .direct_call(0x9000, CallConvention::SysvAmd64)
+        .copy("rdi", "rbx")
+        .direct_call(0x9000, CallConvention::SysvAmd64)
+        .direct_call(0x9020, CallConvention::SysvAmd64)
+        .copy("rbx", "rax")
+        .copy("rdi", "rbx")
+        .direct_call(0x9000, CallConvention::SysvAmd64)
+        .copy("rdi", "rbx")
+        .direct_call(0x9000, CallConvention::SysvAmd64)
+        .ret();
+    let ir = program.ir();
+    let mut source = Library::new("elf", "x86_64");
+    source.symbols = vec![(0x9000, "free", true), (0x9010, "malloc", true)];
+    let (typed, plain) = both("elf", &ir, &source);
+    let text = typed.decompilation.text();
+    // A load the text prints as an integer is converted to the pointer.
+    assert!(
+        text.contains("void *v1 = (void *)*(uint64_t*)(rdi + 8);"),
+        "{text}"
+    );
+    // A value whose type is a pointer already is not.
+    assert!(text.contains("void *v2 = malloc(0x10);"), "{text}");
+    // The result of a call no prototype types is an integer.
+    assert!(text.contains("void *v3 = (void *)sub_9020("), "{text}");
+    assert!(!plain.decompilation.text().contains("(void *)"));
 }

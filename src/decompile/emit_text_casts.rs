@@ -40,6 +40,23 @@ impl Printer<'_> {
         self.cast_types
     }
 
+    /// Whether `id`, as `operation` (its own operation) or as an operand
+    /// prints it, shows as an integer in C (`printed_type`): a load, a
+    /// register, an integer variable, arithmetic, a number other than 0.
+    /// A pointer, a library type, a call's result, a string or a data
+    /// name is not.
+    pub(super) fn shows_integer(&self, id: ValueId, operation: bool) -> bool {
+        if self.tree.var(id).is_none()
+            && matches!(self.function.value(id).op, Op::Const(constant) if constant.get() == 0)
+        {
+            return false;
+        }
+        matches!(
+            self.printed_type(id, operation),
+            CTy::U(_) | CTy::S(_) | CTy::I(_)
+        )
+    }
+
     /// The difference of two byte pointers given to a 64-bit unsigned
     /// destination: `p - q`, the bytes between them, which C converts to
     /// the destination by the same bits. False when `id` (printed in place,

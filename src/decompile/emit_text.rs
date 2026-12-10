@@ -1500,6 +1500,20 @@ impl Printer<'_> {
     /// than the variable's is converted to it, `(uint128_t)v`, `(__m128)x`
     /// or `_mm_castps_si128(v)`, which keep every bit.
     fn give_var(&mut self, line: &mut Line, var: VarIx, id: ValueId, dest: Dest, operation: bool) {
+        // A variable the library types declare a pointer, given a value
+        // that shows as an integer: the conversion C needs, spelled out.
+        if matches!(dest, Dest::Pointer | Dest::Other)
+            && let Some(ty) = self
+                .types
+                .and_then(|types| types.var_type(var))
+                .filter(|ty| ty.ends_with('*'))
+                .map(str::to_owned)
+            && self.shows_integer(id, operation)
+        {
+            self.cast(line, id, &ty);
+            self.give(line, id, Dest::Other, UNARY, operation);
+            return;
+        }
         let have = self.shown_vector(id, operation);
         let want = match self.vectors.vars.get(var as usize).copied().flatten() {
             Some(domain) => vector::Shown::Vector(domain),
@@ -4406,6 +4420,19 @@ impl Printer<'_> {
                     {
                         let spelling = self.decls.spelling(decl);
                         self.cast(&mut line, result, &spelling);
+                    } else if let Some(ty) = self
+                        .types
+                        .and_then(|types| types.var_type(var))
+                        .filter(|ty| ty.ends_with('*'))
+                        .map(str::to_owned)
+                        && let Some(call) = self.calls.of_value(id)
+                        && !self
+                            .types
+                            .is_some_and(|types| types.prototyped_call(call.instruction))
+                    {
+                        // A pointer the library types declare, from the
+                        // integer a call no prototype types returns.
+                        self.cast(&mut line, result, &ty);
                     }
                 }
                 match self.calls.of_value(id) {
