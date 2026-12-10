@@ -763,9 +763,29 @@ fn an_array_indexed_by_a_variable_leaves_a_slot_below_it_named() {
     assert!(after.contains("rsp - 0x48 + "), "{after}");
     assert!(after.contains("(rsp - 0x18)"), "{after}");
     assert!(
-        after.contains("a variable added to a frame address is never negative"),
+        after.contains("a pointer indexed from a frame address stays below the register saves"),
         "{after}"
     );
+}
+
+#[test]
+fn a_sign_extended_index_leaves_the_whole_frame_memory() {
+    // As above with movsxd rdx, edx for the mask: the index may be
+    // negative, and the store may reach the slot below the array.
+    let graph = block(&[
+        &[0x48, 0x83, 0xec, 0x48],
+        &[0x48, 0x89, 0x4c, 0x24, 0x28],
+        &[0x48, 0x8d, 0x4c, 0x24, 0x30],
+        CALL,
+        &[0x48, 0x63, 0xd2],
+        &[0x8b, 0x44, 0x94, 0x30],
+        &[0x48, 0x03, 0x44, 0x24, 0x28],
+        &[0x48, 0x83, 0xc4, 0x48],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(!after.contains("local_20"), "{after}");
+    assert!(after.contains("rsp - 0x20"), "{after}");
 }
 
 #[test]

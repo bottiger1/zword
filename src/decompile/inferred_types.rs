@@ -145,8 +145,9 @@ pub struct Inferred {
     /// structures, by address value, with the object (`named`) and the
     /// field's offset in it.
     pub frame_fields: HashMap<ValueId, (usize, u64)>,
-    /// Whether naming the frame rests on the assumption that a variable
-    /// the function adds to a frame address is never negative.
+    /// Whether naming the frame rests on the assumption that a pointer the
+    /// function indexes from a frame address (with an index proven never
+    /// negative) stays below the register saves.
     pub arithmetic_assumed: bool,
     /// The structures the struct-types layer declares (`struct_types`).
     pub structs: Vec<StructDef>,
@@ -1055,8 +1056,10 @@ impl Pass<'_> {
     /// variable to `frame` (a pointer to an element at a variable index),
     /// compares it or subtracts it from another value (no pointer); later
     /// steps add constants or further variables, and the pointers are
-    /// accessed, compared, passed or kept. A variable is taken as never
-    /// negative. None for any other use, which could make a pointer below
+    /// accessed, compared, passed or kept. Every variable added must be
+    /// proven never negative ([`never_negative`]): one that may be (a
+    /// sign-extended index, say) may point anywhere below the frame
+    /// address too. None for any other use, which could make a pointer below
     /// the frame address or one the function does not follow.
     fn derived(&self, reader: ValueId, frame: ValueId) -> Option<(i64, i64)> {
         const MAX_STEPS: usize = 64;
@@ -1068,7 +1071,11 @@ impl Pass<'_> {
         match function.value(reader).op {
             Op::Cmp { .. } => return Some((0, 0)),
             Op::Bin(BinaryOp::Subtract, a, b) if b == frame && a != frame => return Some((0, 0)),
-            Op::Bin(BinaryOp::Add, a, b) if constant(if a == frame { b } else { a }).is_none() => {}
+            Op::Bin(BinaryOp::Add, a, b) if constant(if a == frame { b } else { a }).is_none() => {
+                if !never_negative(function, if a == frame { b } else { a }) {
+                    return None;
+                }
+            }
             _ => return None,
         }
         let mut range: Option<(i64, i64)> = None;
@@ -1103,7 +1110,11 @@ impl Pass<'_> {
                 match function.value(reader).op {
                     Op::Bin(BinaryOp::Add, a, b) => {
                         let other = if a == id { b } else { a };
-                        let step = constant(other).unwrap_or(0);
+                        let step = match constant(other) {
+                            Some(step) => step,
+                            None if never_negative(function, other) => 0,
+                            None => return None,
+                        };
                         work.push((reader, at.checked_add(step)?));
                     }
                     Op::Bin(BinaryOp::Subtract, a, b) if a == id && b != id => {
@@ -1532,6 +1543,89 @@ impl Named {
 
 /// The prefix of a frame slot's name: `home` above the return address,
 /// `local` below the entry stack pointer.
+/// Whether `id`, read as a signed number of its width, is never negative:
+/// its value is below 2^(width - 1) ([`value_bound`]).
+pub(crate) fn never_negative(function: &Function, id: ValueId) -> bool {
+    value_bound(function, id, 0).is_some_and(|bits| bits < u32::from(function.value(id).bits))
+}
+
+/// Recursion depth of [`value_bound`].
+const MAX_BOUND_DEPTH: usize = 12;
+
+/// A number of low bits that hold every value `id` may take (its value is
+/// below 2^bits), from what computes it: a constant, a zero extension, a
+/// mask, a logical right shift, and sums, products and left shifts of
+/// such values. `None` where nothing bounds it: a parameter, a load, a
+/// sign extension of a value that may be negative, a join (a loop's
+/// counter may run on), or a computation too deep to follow.
+fn value_bound(function: &Function, id: ValueId, depth: usize) -> Option<u32> {
+    if depth > MAX_BOUND_DEPTH {
+        return None;
+    }
+    let value = function.value(id);
+    let width = u32::from(value.bits);
+    let constant = |id: ValueId| match function.value(id).op {
+        Op::Const(constant) => u64::try_from(constant.get()).ok(),
+        _ => None,
+    };
+    let bits = |n: u64| 64 - n.leading_zeros();
+    let bound = match value.op {
+        Op::Const(constant) => bits(u64::try_from(constant.get()).ok()?),
+        Op::Ext { signed: false, v } => value_bound(function, v, depth + 1)
+            .unwrap_or(u32::from(function.value(v).bits))
+            .min(u32::from(function.value(v).bits)),
+        // The sign bit of the narrower value is clear: extended, it stays
+        // the same number.
+        Op::Ext { signed: true, v } => value_bound(function, v, depth + 1)
+            .filter(|&bound| bound < u32::from(function.value(v).bits))?,
+        Op::Bin(BinaryOp::And, a, b) => match (
+            value_bound(function, a, depth + 1),
+            value_bound(function, b, depth + 1),
+        ) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(known), None) | (None, Some(known)) => known,
+            (None, None) => return None,
+        },
+        Op::Bin(op @ (BinaryOp::ShiftRight | BinaryOp::X86ShiftRight), a, b) => {
+            let shift = x86_count(op, constant(b)?, width).min(width);
+            value_bound(function, a, depth + 1)
+                .unwrap_or(width)
+                .saturating_sub(shift)
+        }
+        Op::Bin(op @ (BinaryOp::ShiftLeft | BinaryOp::X86ShiftLeft), a, b) => {
+            let shift = x86_count(op, constant(b)?, width);
+            value_bound(function, a, depth + 1)?.checked_add(shift)?
+        }
+        Op::Bin(BinaryOp::Multiply, a, b) => value_bound(function, a, depth + 1)?
+            .checked_add(value_bound(function, b, depth + 1)?)?,
+        Op::Bin(BinaryOp::Add | BinaryOp::Or | BinaryOp::Xor, a, b) => {
+            let (a, b) = (
+                value_bound(function, a, depth + 1)?,
+                value_bound(function, b, depth + 1)?,
+            );
+            if matches!(value.op, Op::Bin(BinaryOp::Add, ..)) {
+                a.max(b) + 1
+            } else {
+                a.max(b)
+            }
+        }
+        _ => return None,
+    };
+    // A bound above the width says nothing: the value may have wrapped.
+    (bound <= width).then_some(bound)
+}
+
+/// The count a shift by `count` shifts by: an x86 shift masks it to 6
+/// bits for a 64-bit operand and 5 bits otherwise.
+fn x86_count(op: BinaryOp, count: u64, width: u32) -> u32 {
+    match op {
+        BinaryOp::X86ShiftLeft | BinaryOp::X86ShiftRight => {
+            (count & if width == 64 { 63 } else { 31 }) as u32
+        }
+        _ => u32::try_from(count).unwrap_or(u32::MAX),
+    }
+}
+
 fn frame_prefix(offset: i64) -> &'static str {
     if offset > 0 { "home" } else { "local" }
 }

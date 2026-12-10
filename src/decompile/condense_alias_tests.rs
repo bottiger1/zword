@@ -314,3 +314,43 @@ fn a_store_above_the_home_space_is_not_private() {
         );
     }
 }
+
+#[test]
+fn an_index_that_may_be_negative_reaches_below_its_frame_address() {
+    // `rsp -= 0x38; r8 = rsp + 0x20 + index; rax = *(r8 + displacement);
+    // *(rsp + 8) = 1; rsp += 0x38; return rax;` The store writes entry
+    // offsets -0x30..-0x28, below the frame address rsp + 0x20 (entry -
+    // 0x18) the load indexes from. An index of -0x28 reads the stored
+    // bytes: unless the index is proven never negative, the load is read
+    // before the store.
+    let frame = |index: crate::ir::Value, displacement: i64| {
+        function(vec![block(
+            0,
+            &[],
+            vec![
+                write("rsp", add(read("rsp"), constant((-0x38i64) as u64))),
+                write("r8", add(add(read("rsp"), constant(0x20)), index)),
+                write("rax", load(based("r8", displacement))),
+                store(based("rsp", 8), constant(1)),
+                write("rsp", add(read("rsp"), constant(0x38))),
+                ret(),
+            ],
+        )])
+    };
+    let masked = || binary(crate::ir::BinaryOp::And, read("rdx"), constant(0xff));
+    let (_, printed) = checked("signed index", &frame(read("rdx"), 0));
+    assert!(
+        !printed.contains("return *(uint64_t*)"),
+        "the load must be read before the store: {printed}"
+    );
+    // The same index masked to its low byte is never negative: the load
+    // reads at or above entry - 0x18, and the store misses it.
+    let (_, printed) = checked("masked index", &frame(masked(), 0));
+    assert!(printed.contains("return *(uint64_t*)"), "{printed}");
+    // An index address read below itself reaches below too.
+    let (_, printed) = checked("lowered index", &frame(masked(), -0x18));
+    assert!(
+        !printed.contains("return *(uint64_t*)"),
+        "the load must be read before the store: {printed}"
+    );
+}

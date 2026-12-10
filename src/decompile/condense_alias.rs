@@ -17,7 +17,8 @@
 //!   the rule `condense::quiet_argument_stores` uses too, with the entry
 //!   stack pointer itself counted at offset 0); the other is not computed
 //!   from the stack pointer, other than as an escaped frame address plus
-//!   an index (`stack_derived`): a realigned (`and rsp, -16`), variably
+//!   an index proven never negative (`stack_derived`): a negative index, a
+//!   realigned (`and rsp, -16`), variably
 //!   lowered (`sub rsp, rax`) or merged stack pointer may reach any byte
 //!   of the frame. No pointer the function was given or
 //!   loads can then reach those bytes, and a constant address is in the
@@ -136,9 +137,12 @@ pub(crate) struct Aliasing {
 enum Derivation {
     /// Not from the stack pointer.
     None,
-    /// An entry-relative frame address plus a value that is not: an index
-    /// into the object at that address, which `lowest_escape` counts as
-    /// used at that offset and which reaches only upward from it.
+    /// An entry-relative frame address plus a value that is not, proven
+    /// never negative (`inferred_types::never_negative`): an index into
+    /// the object at that address, which `lowest_escape` counts as used at
+    /// that offset and which reaches only upward from it. An index that
+    /// may be negative, or a constant that moves the address down, makes
+    /// the address [`Derivation::Stack`].
     Indexed,
     /// Anything else computed from the stack pointer: realigned (`and`),
     /// lowered by a variable amount (`sub rsp, rax`), merged at a join.
@@ -189,17 +193,43 @@ fn stack_derived(function: &Function, sp: VarId) -> Vec<Derivation> {
                 | Op::Call(_)
                 | Op::CallResult { .. }
                 | Op::OpaqueEffect { .. } => Derivation::None,
+                // An index address moved down by a constant may reach
+                // below the frame address it was made from.
                 Op::Bin(BinaryOp::Add, a, b)
                     if constant(function, a).is_some() || constant(function, b).is_some() =>
                 {
-                    get(a).max(get(b))
+                    let step = constant(function, a).or(constant(function, b));
+                    match get(a).max(get(b)) {
+                        Derivation::Indexed if step.is_some_and(|step| step < 0) => {
+                            Derivation::Stack
+                        }
+                        other => other,
+                    }
                 }
-                Op::Bin(BinaryOp::Subtract, a, b) if constant(function, b).is_some() => get(a),
+                Op::Bin(BinaryOp::Subtract, a, b) if constant(function, b).is_some() => {
+                    match get(a) {
+                        Derivation::Indexed
+                            if constant(function, b).is_some_and(|step| step > 0) =>
+                        {
+                            Derivation::Stack
+                        }
+                        other => other,
+                    }
+                }
+                // An index reaches only upward when it is proven never
+                // negative; one that may be negative reaches below.
                 Op::Bin(BinaryOp::Add, a, b) => match (get(a), get(b)) {
                     (Derivation::None, Derivation::None) => Derivation::None,
                     (Derivation::None, other) | (other, Derivation::None)
-                        if other == Derivation::Indexed
-                            || entry_based(if get(a) == Derivation::None { b } else { a }) =>
+                        if {
+                            let (stack, index) = if get(a) == Derivation::None {
+                                (b, a)
+                            } else {
+                                (a, b)
+                            };
+                            (other == Derivation::Indexed || entry_based(stack))
+                                && super::inferred_types::never_negative(function, index)
+                        } =>
                     {
                         Derivation::Indexed
                     }
@@ -276,15 +306,15 @@ impl Aliasing {
 
     /// Whether an address of `base` plus a constant may point into this
     /// function's frame by more than an index upward from an escaped
-    /// frame address.
-    fn may_be_stack(&self, base: Base) -> bool {
+    /// frame address. An index address accessed at a negative offset `at`
+    /// reaches below the frame address it was made from.
+    fn may_be_stack(&self, base: Base, at: i128) -> bool {
         match base {
             Base::Absolute => false,
             Base::Entry(var) => Some(var) == self.sp,
-            Base::Value(id) => self
-                .derived
-                .get(id as usize)
-                .is_none_or(|&state| state == Derivation::Stack),
+            Base::Value(id) => self.derived.get(id as usize).is_none_or(|&state| {
+                state == Derivation::Stack || (state == Derivation::Indexed && at < 0)
+            }),
         }
     }
 
@@ -349,9 +379,10 @@ impl Aliasing {
         }
         // Not the stack pointer plus a constant, nor anything else computed
         // from it that may reach below an escaped frame address.
-        let unrelated = |base: Base| !self.may_be_stack(base);
-        (self.private_frame(store_base, store_at, store_bytes) && unrelated(load_base))
-            || (self.private_frame(load_base, load_at, load_bytes) && unrelated(store_base))
+        let unrelated = |base: Base, at: i128| !self.may_be_stack(base, at);
+        (self.private_frame(store_base, store_at, store_bytes) && unrelated(load_base, load_at))
+            || (self.private_frame(load_base, load_at, load_bytes)
+                && unrelated(store_base, store_at))
     }
 }
 

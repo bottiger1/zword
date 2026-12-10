@@ -6518,7 +6518,9 @@ impl Printer<'_> {
         }
         if self.inferred() && self.decls.arithmetic_assumed && frame_named {
             frame_parts.push((parts.len(), FrameAssumption::Slots));
-            parts.push("a variable added to a frame address is never negative".to_owned());
+            parts.push(
+                "a pointer indexed from a frame address stays below the register saves".to_owned(),
+            );
         }
         // Floating-point operators print the operation of the default
         // MXCSR state; NaN payloads are not part of what they say.
