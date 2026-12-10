@@ -372,13 +372,6 @@ pub trait CalleeSource {
         None
     }
 
-    /// Whether the image's floating-point equality compares never test
-    /// for unordered operands (`CallerIndex::fast_math_compares`): it was
-    /// compiled to assume no NaNs. A function of the image alone.
-    fn fast_math_compares(&self) -> bool {
-        false
-    }
-
     /// Whether some direct caller of the function at `address` reads more
     /// of what it leaves in XMM0 than the low lane of `lane_bits`
     /// (`CallerIndex::xmm0_vector_read`). A function of the image, the

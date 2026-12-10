@@ -1750,19 +1750,6 @@ pub(crate) fn native(
                 if profile.has_readable_declarations() {
                     super::loop_steps::sink_steps(&mut function);
                 }
-                // Whether an equality compare that does not test for NaNs
-                // is `==` (asked only of a function that has one).
-                if function.values.iter().any(|value| {
-                    matches!(
-                        value.op,
-                        Op::FloatCmp {
-                            pred: super::hir::FloatPred::Ueq | super::hir::FloatPred::One,
-                            ..
-                        }
-                    )
-                }) {
-                    function.fast_math = callees.fast_math_compares();
-                }
                 // Whether a Microsoft x64 packed conversion returned in
                 // XMM0 is read as a vector by some caller (asked only of a
                 // function that returns one).

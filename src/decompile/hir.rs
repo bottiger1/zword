@@ -1154,12 +1154,6 @@ pub struct Function {
     /// before the text is made; not stored.
     #[serde(skip)]
     pub read_only: std::collections::BTreeMap<ValueId, u128>,
-    /// The image's floating-point equality compares never test for
-    /// unordered operands (`CalleeSource::fast_math_compares`): a relation
-    /// that is true for unordered operands or false for them prints as
-    /// `==` or `!=` under the assumption that there are none. Not stored.
-    #[serde(skip)]
-    pub fast_math: bool,
     /// Some direct caller reads more of the vector a Microsoft x64 packed
     /// conversion leaves in XMM0 than its low lane
     /// (`CalleeSource::xmm0_vector_read`): the result is a `__m128`, not a

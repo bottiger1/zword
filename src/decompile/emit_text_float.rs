@@ -191,24 +191,6 @@ pub(super) fn float_vars(function: &Function, tree: &Tree) -> Vec<Option<u16>> {
     vars.into_iter().map(Option::flatten).collect()
 }
 
-/// Whether the function prints an equality of an x86 compare as `==` or
-/// `!=` under the image's no-NaN assumption (`Function::fast_math`).
-pub(super) fn prints_fast_math_equality(function: &Function, tree: &Tree) -> bool {
-    function.fast_math
-        && (0..function.values.len() as ValueId).any(|id| {
-            matches!(
-                function.value(id).op,
-                Op::FloatCmp {
-                    pred: FloatPred::Ueq | FloatPred::One,
-                    compare,
-                } if x86_float_op(function, compare).is_some()
-            ) && tree
-                .kind
-                .get(id as usize)
-                .is_some_and(|kind| *kind != Kind::Skip)
-        })
-}
-
 /// Whether the function prints an x86 SSE scalar operation as C.
 pub(super) fn prints_float_operations(function: &Function, tree: &Tree) -> bool {
     let sse = |id: ValueId| {
@@ -1239,11 +1221,6 @@ impl Printer<'_> {
             FloatPred::Ugt => (true, "<=", RELATION),
             FloatPred::Ule => (true, ">", RELATION),
             FloatPred::Ult => (true, ">=", RELATION),
-            // An image compiled to assume no NaNs (`Function::fast_math`)
-            // compares for equality without the parity test: the
-            // relation is `==` or `!=` under that assumption.
-            FloatPred::Ueq if self.function.fast_math => (false, "==", EQUAL),
-            FloatPred::One if self.function.fast_math => (false, "!=", EQUAL),
             FloatPred::Uno | FloatPred::Ord | FloatPred::One | FloatPred::Ueq => {
                 let negate = matches!(pred, FloatPred::Ord | FloatPred::Ueq);
                 let name = if matches!(pred, FloatPred::Uno | FloatPred::Ord) {

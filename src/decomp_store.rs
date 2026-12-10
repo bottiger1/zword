@@ -4124,12 +4124,6 @@ mod callee_log {
             self.inner.constant_literals()
         }
 
-        /// Not recorded, for the same reason: the answer decides only how
-        /// an equality compare prints.
-        fn fast_math_compares(&self) -> bool {
-            self.inner.fast_math_compares()
-        }
-
         /// Not recorded either: it decides only the type a Microsoft x64
         /// packed conversion's result is shown as.
         fn xmm0_vector_read(&self, address: u64, lane_bits: u16) -> bool {

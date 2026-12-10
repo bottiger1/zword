@@ -9,8 +9,10 @@ SHA-256 `669f5f1842361011cfd18d781920b70fe28c4bcbf187afc585284833b80a05f9`
 `0e7856d9c6578d024dfd4f5034f6c52e4cbab4c5f6105ad30f30c31d93f70755`
 (`idioms.dll`). Neither is ever run.
 
-The image has no floating-point compare followed by a parity test, so its
-equality compares read as fast floating-point code. The ELF read-only
+The image has no floating-point compare followed by a parity test. Its
+equality compare is still printed as what the code computes, true for
+unordered operands too (`!islessgreater`); only `--readable` guesses `==`.
+The ELF read-only
 data starts at 0x1000: smaller constants are not taken for addresses. The
 ELF x86 rows lift the packed conversions since IR schema 61.
 

@@ -1799,12 +1799,6 @@ impl CalleeSource for CalleeNames {
         self.reads.as_ref()?.part_owner(entry)
     }
 
-    fn fast_math_compares(&self) -> bool {
-        self.reads
-            .as_ref()
-            .is_some_and(|reads| reads.fast_math_compares())
-    }
-
     fn xmm0_vector_read(&self, address: u64, lane_bits: u16) -> bool {
         self.reads
             .as_ref()

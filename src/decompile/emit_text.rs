@@ -6540,9 +6540,6 @@ impl Printer<'_> {
                 "default x87 control word; x87 stack neither overflows nor underflows".to_owned(),
             );
         }
-        if (sse || x87) && float::prints_fast_math_equality(self.function, self.tree) {
-            parts.push("compares assume no NaN operands (fast floating-point)".to_owned());
-        }
         // System V passes integer and floating-point arguments in two
         // register sequences: without a prototype the order between them
         // is not known.

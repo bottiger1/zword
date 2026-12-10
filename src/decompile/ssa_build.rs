@@ -4044,7 +4044,6 @@ impl<'a> Builder<'a> {
                 sysv_float_returns: false,
                 sysv_float_shared: false,
                 read_only: Default::default(),
-                fast_math: false,
                 vector_result_read: false,
                 integer_result_bits: None,
                 entry_names: Vec::new(),

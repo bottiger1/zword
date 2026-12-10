@@ -2295,7 +2295,7 @@ fn float_idioms_print_as_the_c_they_compile_from() {
                 ("0x20b0", "return /*float*/ __float_bits(-xmm0);"),
                 ("0x20c0", "return /*double*/ __double_bits(fabs(xmm0));"),
                 ("0x20d0", "xmm0 * 0.1f /* 0x1020 */"),
-                ("0x20e0", "(xmm0 == xmm1)"),
+                ("0x20e0", "!islessgreater(xmm0, xmm1)"),
                 ("0x20f0", "*(uint32_t*)rdi = (int32_t)xmm0;"),
             ],
         ),
@@ -2314,7 +2314,7 @@ fn float_idioms_print_as_the_c_they_compile_from() {
                     "return /*double*/ __double_bits(fabs(xmm0));",
                 ),
                 ("0x180001050", "xmm0 * 0.1f /* 0x180002020 */"),
-                ("0x180001060", "(xmm0 == xmm1)"),
+                ("0x180001060", "!islessgreater(xmm0, xmm1)"),
                 ("0x180001070", "*rdx = (int32_t)xmm0;"),
             ],
         ),
@@ -2331,12 +2331,13 @@ fn float_idioms_print_as_the_c_they_compile_from() {
             let text = complete_row(&rows, file, address);
             assert!(text.contains(line), "{file} {address}: {text}");
             assert!(!text.contains("__x86_float_"), "{file} {address}: {text}");
-            if text.contains(" == ") {
-                assert!(
-                    text.contains("compares assume no NaN operands (fast floating-point)"),
-                    "{file} {address}: {text}"
-                );
-            }
+            // An equality compare without a parity test is true for
+            // unordered operands: the default text never assumes there
+            // are none, whatever the rest of the image does.
+            assert!(
+                !text.contains("fast floating-point"),
+                "{file} {address}: {text}"
+            );
         }
     }
 }
