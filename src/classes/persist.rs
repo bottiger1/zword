@@ -49,7 +49,7 @@ use crate::store;
 pub const MODEL_VERSION: u32 = 1;
 /// Version of a function's virtual-call record: bump when
 /// [`super::virtual_calls`] or the rows `present` renders change.
-pub const CALLS_VERSION: u32 = 4;
+pub const CALLS_VERSION: u32 = 5;
 const MODEL_FORMAT: &str = "zword-classes-model";
 const CALLS_FORMAT: &str = "zword-classes-calls";
 /// A model file larger than this is not written (the model is rebuilt).
@@ -224,12 +224,6 @@ fn publish(directory: &Path, target: &Path, body: &[u8], sync: bool) -> Result<(
         store::sync_directory(parent)?;
     }
     Ok(())
-}
-
-/// The state of the binary's stored reference index as a cache key: the
-/// model reads it when it is stored. `absent`, or its length and time.
-pub fn refs_state(root: &Path, binary_id: &str) -> String {
-    file_state(root, binary_id, crate::quick_refs::FILE_NAME)
 }
 
 /// The state of the binary's stored function index file, as a cache key
@@ -712,6 +706,8 @@ pub struct CallsKey<'a> {
     pub binary_id: &'a str,
     /// [`index_state`]: the function index the model was built from.
     pub index_id: &'a str,
+    /// The reference index the model reads: its profile, since the model
+    /// is always built with it ([`super::tools::prepared`]).
     pub refs_state: &'a str,
     pub entry: u64,
     pub decompilation: &'a str,

@@ -32,9 +32,9 @@ const NO_RTTI: &str = "No RTTI was found. Images built without RTTI (-fno-rtti, 
     image has none.";
 
 /// The function index and the class model for a session. The reference
-/// index adds constructors and tables without RTTI; it is built when
-/// `with_refs` (and may answer `preparing`), otherwise used only when
-/// already stored. The model is read from the store when a process built
+/// index adds constructors and tables without RTTI; it is built within the
+/// session's budget when `with_refs` (and may answer `preparing`),
+/// otherwise without a deadline. The model is read from the store when a process built
 /// it before for the same inputs ([`super::persist`]), and built (and
 /// stored) otherwise.
 pub(crate) fn prepared(
@@ -52,21 +52,51 @@ pub(crate) fn prepared(
         };
         return Ok(obtain(session, &index, Some(&refs))?.map(|model| (index, model)));
     }
-    if let Some(model) = super::cached_model(session.binary_id, index.index_id()) {
+    // The model is always the one built with the reference index, which
+    // is built here when the store has none (a decode-only scan, whatever
+    // the session's budget): what the class layer shows must not depend on
+    // whether something stored the index before. Only an image whose
+    // index cannot be built gets the model without it.
+    if let Some(model) = super::cached_exact(session.binary_id, index.index_id(), true) {
         return Ok(Ok((index, model)));
     }
-    // A stored reference index is used when it is there.
-    if super::persist::refs_state(session.root, session.binary_id) != "absent" {
-        if let Some(model) = stored(session, &index, true) {
-            return Ok(Ok((index, model)));
-        }
-        if let Ok(crate::quick_refs::Stored::Ready(refs)) =
-            crate::quick_refs::load(session.root, session.binary_id, index.index_id())
-        {
-            return Ok(obtain(session, &index, Some(&refs))?.map(|model| (index, model)));
-        }
+    if let Some(model) = stored(session, &index, true) {
+        return Ok(Ok((index, model)));
     }
-    Ok(obtain(session, &index, None)?.map(|model| (index, model)))
+    let refs = match references(session, &index)? {
+        Ok(refs) => refs,
+        Err(response) => return Ok(Err(response)),
+    };
+    Ok(obtain(session, &index, refs.as_ref())?.map(|model| (index, model)))
+}
+
+/// The binary's reference index: stored, or built now without a deadline.
+/// `Ok(Ok(None))` when it cannot be built.
+fn references(
+    session: &Session<'_>,
+    index: &FunctionIndex,
+) -> Result<std::result::Result<Option<crate::quick_refs::QuickRefs>, Value>> {
+    if let Ok(crate::quick_refs::Stored::Ready(refs)) =
+        crate::quick_refs::load(session.root, session.binary_id, index.index_id())
+    {
+        return Ok(Ok(Some(refs)));
+    }
+    let (snapshot, image) = match session.image()? {
+        Ok((snapshot, image)) => (snapshot.clone(), image.clone()),
+        Err(message) => return Ok(Err(unsupported(session, message))),
+    };
+    match crate::quick_refs::build(
+        session.root,
+        session.binary_id,
+        &snapshot,
+        &image,
+        index,
+        None,
+        &|_| {},
+    ) {
+        Ok(crate::quick_refs::BuildOutcome::Ready(refs)) => Ok(Ok(Some(refs))),
+        _ => Ok(Ok(None)),
+    }
 }
 
 /// The model the store holds for these inputs, kept by this process.

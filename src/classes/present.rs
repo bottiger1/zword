@@ -1418,11 +1418,11 @@ fn calls_record(
     };
     let applied = virtual_calls::applied_parameter_types(session, entry);
     let applied_text = serde_json::to_string(&applied).ok()?;
-    let refs_state = persist::refs_state(session.root, session.binary_id);
     let key = CallsKey {
         binary_id: session.binary_id,
         index_id: &index_state,
-        refs_state: &refs_state,
+        // The model is always built with the reference index.
+        refs_state: crate::quick_refs::QUICK_REFS_PROFILE,
         entry,
         decompilation: &decompilation,
         graph: &graph,

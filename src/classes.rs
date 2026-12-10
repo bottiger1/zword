@@ -1122,13 +1122,3 @@ pub fn latest_model(binary_id: &str) -> Option<Arc<ClassModel>> {
         .find(|(known, _)| known.0 == binary_id)
         .map(|(_, model)| model.clone())
 }
-
-/// The model already built in this process for the binary, if any.
-pub fn cached_model(binary_id: &str, index_id: &str) -> Option<Arc<ClassModel>> {
-    let cache = cache().lock().unwrap_or_else(|error| error.into_inner());
-    cache
-        .iter()
-        .rev()
-        .find(|(known, _)| known.0 == binary_id && known.1 == index_id)
-        .map(|(_, model)| model.clone())
-}
