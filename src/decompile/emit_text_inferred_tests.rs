@@ -308,11 +308,10 @@ fn a_home_slot_holding_another_value_is_a_local() {
 }
 
 #[test]
-fn a_home_slot_whose_address_is_passed_keeps_its_store() {
+fn a_home_slot_whose_address_is_passed_stays_memory() {
     // mov [rsp+0x10], rcx; lea rcx, [rsp+0x10]; lea rdx, [rsp+0x18]; call;
-    // mov rax, [rsp+0x10]; ret: the callee may change the slot, so it is no
-    // parameter. The object at 0x18 reaches the end of the home space and
-    // may go on into the stack arguments (`va_start`): it stays memory.
+    // mov rax, [rsp+0x10]; ret: the callee may read and change any byte of
+    // the frame, so the slot is neither a parameter nor a local.
     let graph = block(&[
         &[0x48, 0x89, 0x4c, 0x24, 0x10],
         &[0x48, 0x8d, 0x4c, 0x24, 0x10],
@@ -322,10 +321,9 @@ fn a_home_slot_whose_address_is_passed_keeps_its_store() {
         RET,
     ]);
     let after = run_with(&graph, profile::current()).decompilation.text();
-    assert!(!after.contains("rsp + 0x10"), "{after}");
-    has(&after, "home_10 = rcx;");
-    assert!(after.contains("(&home_10, rsp + 0x18"), "{after}");
-    has(&after, "return home_10;");
+    assert!(!after.contains("home_10"), "{after}");
+    has(&after, "*(uint64_t*)(rsp + 0x10) = rcx;");
+    has(&after, "return *(uint64_t*)(rsp + 0x10);");
     assert!(!after.contains("spills of"), "{after}");
 }
 
@@ -381,49 +379,170 @@ fn an_xmm6_save_read_back_into_another_register_stays() {
     assert!(!after.contains("saves of xmm6"), "{after}");
 }
 
-#[test]
-fn a_narrow_slot_passed_by_address_is_laid_out_to_its_extent() {
-    // lea rcx, [rsp-0x10]; lea rdx, [rsp-8]; call; mov eax, [rsp-0x10];
-    // ret: the object at -0x10 reaches the next address passed, -8; the
-    // function uses its first four bytes only, and the callee may fill
-    // all eight: a structure of the eight bytes, never a `uint32_t`. The
-    // object at -8 reaches the entry stack pointer untouched: a byte array.
-    let graph = block(&[
-        &[0x48, 0x8d, 0x4c, 0x24, 0xf0],
-        &[0x48, 0x8d, 0x54, 0x24, 0xf8],
-        CALL,
-        &[0x8b, 0x44, 0x24, 0xf0],
-        RET,
-    ]);
-    let after = run_with(&graph, profile::current()).decompilation.text();
-    assert!(!after.contains("uint32_t local_10;"), "{after}");
-    has(&after, "uint32_t field_0;");
-    has(&after, "uint8_t pad_4[4];");
-    let name = after
-        .lines()
-        .find_map(|line| line.strip_prefix("struct ")?.strip_suffix(" {"))
-        .unwrap_or_else(|| panic!("{after}"));
-    has(&after, &format!("struct {name} local_10;"));
-    assert!(after.contains("(&local_10, local_8)"), "{after}");
-    has(&after, "uint8_t local_8[0x8];");
-    has(&after, "return local_10.field_0;");
+/// sub rsp, 0x38; <before>; lea rcx, [rsp+0x28]; call; <after>;
+/// add rsp, 0x38; ret: a call given the frame address entry RSP - 0x10.
+fn around_a_frame_call(before: &[&[u8]], after: &[&[u8]]) -> String {
+    let mut code: Vec<&[u8]> = vec![&[0x48, 0x83, 0xec, 0x38]];
+    code.extend_from_slice(before);
+    code.extend_from_slice(&[&[0x48, 0x8d, 0x4c, 0x24, 0x28], CALL]);
+    code.extend_from_slice(after);
+    code.extend_from_slice(&[&[0x48, 0x83, 0xc4, 0x38], RET]);
+    run_with(&block(&code), profile::current())
+        .decompilation
+        .text()
 }
 
 #[test]
-fn an_untouched_eight_byte_object_passed_by_address_is_a_local() {
-    // lea rcx, [rsp-0x18]; lea rdx, [rsp-0x10]; call; ret: the object at
-    // -0x18 is the eight bytes up to the next address passed; the one at
-    // -0x10 reaches the entry stack pointer untouched: a byte array.
+fn a_slot_live_across_a_call_given_a_frame_address_stays_memory() {
+    // mov dword [rsp+0x20], edx before the call, mov eax, [rsp+0x20]
+    // after: the callee may reach entry RSP - 0x18 from the address it is
+    // given and change it.
+    let after = around_a_frame_call(&[&[0x89, 0x54, 0x24, 0x20]], &[&[0x8b, 0x44, 0x24, 0x20]]);
+    assert!(!after.contains("local_18"), "{after}");
+    assert!(!after.contains("&local_10"), "{after}");
+    assert!(after.contains("rsp - 0x18"), "{after}");
+    assert!(!after.contains("touches only the object"), "{after}");
+    // Stored before the call and never read: the callee may read it.
+    let after = around_a_frame_call(&[&[0x89, 0x54, 0x24, 0x20]], &[]);
+    assert!(!after.contains("local_18"), "{after}");
+    // Stored and read after the call only: no call sees its value.
+    let after = around_a_frame_call(&[], &[&[0x89, 0x54, 0x24, 0x20], &[0x8b, 0x44, 0x24, 0x20]]);
+    has(&after, "uint32_t local_18;");
+}
+
+#[test]
+fn the_one_object_holding_all_the_locals_is_a_structure() {
+    // sub rsp, 0x38; lea rcx, [rsp+0x20]; call; mov eax, [rsp+0x24];
+    // add eax, [rsp+0x20]; add rax, [rsp+0x28]; add rsp, 0x38; ret: the
+    // object reaches from entry RSP - 0x18, right above the home space the
+    // call is given, to the return address: a callee given it reaches no
+    // other byte of the frame.
     let graph = block(&[
-        &[0x48, 0x8d, 0x4c, 0x24, 0xe8],
-        &[0x48, 0x8d, 0x54, 0x24, 0xf0],
+        &[0x48, 0x83, 0xec, 0x38],
+        &[0x48, 0x8d, 0x4c, 0x24, 0x20],
         CALL,
+        &[0x8b, 0x44, 0x24, 0x24],
+        &[0x03, 0x44, 0x24, 0x20],
+        &[0x48, 0x03, 0x44, 0x24, 0x28],
+        &[0x48, 0x83, 0xc4, 0x38],
         RET,
     ]);
     let after = run_with(&graph, profile::current()).decompilation.text();
-    has(&after, "uint64_t local_18;");
-    assert!(after.contains("(&local_18, local_10)"), "{after}");
-    has(&after, "uint8_t local_10[0x10];");
+    for line in [
+        "uint32_t field_0;",
+        "uint32_t field_4;",
+        "uint64_t field_8;",
+        "uint8_t pad_10[8];",
+    ] {
+        has(&after, line);
+    }
+    assert!(after.contains("(&local_18)"), "{after}");
+    assert!(after.contains("local_18.field_4"), "{after}");
+    assert!(!after.contains("rsp - "), "{after}");
+}
+
+#[test]
+fn a_frame_address_kept_in_a_slot_nothing_loads_is_given_to_no_callee() {
+    // sub rsp, 0x38; mov [rsp+0x20], rcx; lea rax, [rsp+0x20];
+    // mov [rsp+0x28], rax; xor ecx, ecx; call; mov rax, [rsp+0x20];
+    // add rsp, 0x38; ret: a dead pointer variable; the call is given no
+    // frame address, so the slot read across it keeps its name.
+    let graph = block(&[
+        &[0x48, 0x83, 0xec, 0x38],
+        &[0x48, 0x89, 0x4c, 0x24, 0x20],
+        &[0x48, 0x8d, 0x44, 0x24, 0x20],
+        &[0x48, 0x89, 0x44, 0x24, 0x28],
+        &[0x31, 0xc9],
+        CALL,
+        &[0x48, 0x8b, 0x44, 0x24, 0x20],
+        &[0x48, 0x83, 0xc4, 0x38],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(after.contains("local_18"), "{after}");
+    assert!(!after.contains("rsp - 0x18"), "{after}");
+}
+
+#[test]
+fn a_pointer_a_callee_hands_back_may_reach_any_frame_slot() {
+    // sub rsp, 0x38; lea rcx, [rsp+0x28]; call; mov [rsp+0x20], rbx;
+    // mov qword [rax], 0; mov rax, [rsp+0x20]; add rsp, 0x38; ret: the
+    // callee may return the frame address it was given, or one below it,
+    // so the store through its result may write the slot between the
+    // slot's store and load.
+    let graph = block(&[
+        &[0x48, 0x83, 0xec, 0x38],
+        &[0x48, 0x8d, 0x4c, 0x24, 0x28],
+        CALL,
+        &[0x48, 0x89, 0x5c, 0x24, 0x20],
+        &[0x48, 0xc7, 0x00, 0x00, 0x00, 0x00, 0x00],
+        &[0x48, 0x8b, 0x44, 0x24, 0x20],
+        &[0x48, 0x83, 0xc4, 0x38],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(after.contains("rsp - 0x18"), "{after}");
+    assert!(!after.contains("local_18"), "{after}");
+}
+
+#[test]
+fn objects_passed_by_address_to_a_call_stay_memory() {
+    // Nothing bounds what a callee given a frame address reads and
+    // writes: no object it may reach is laid out as a local, a structure
+    // or a byte array.
+    let graphs = [
+        // lea rcx, [rsp-0x10]; lea rdx, [rsp-8]; call; mov eax, [rsp-0x10];
+        // ret: a narrow slot.
+        block(&[
+            &[0x48, 0x8d, 0x4c, 0x24, 0xf0],
+            &[0x48, 0x8d, 0x54, 0x24, 0xf8],
+            CALL,
+            &[0x8b, 0x44, 0x24, 0xf0],
+            RET,
+        ]),
+        // push rbx; sub rsp, 0x20; lea rcx, [rsp+0x18]; call;
+        // mov eax, [rsp+0x18]; add rsp, 0x20; pop rbx; ret: an object up to
+        // a register save.
+        block(&[
+            &[0x53],
+            &[0x48, 0x83, 0xec, 0x20],
+            &[0x48, 0x8d, 0x4c, 0x24, 0x18],
+            CALL,
+            &[0x8b, 0x44, 0x24, 0x18],
+            &[0x48, 0x83, 0xc4, 0x20],
+            &[0x5b],
+            RET,
+        ]),
+        // sub rsp, 0x38; lea rcx, [rsp+0x18]; call; mov eax, [rsp+0x24];
+        // add eax, [rsp+0x20]; add rax, [rsp+0x28]; add rsp, 0x38; ret: an
+        // object read at several offsets, 8 bytes above the home space the
+        // call is given: the callee may reach the 8 bytes below it.
+        block(&[
+            &[0x48, 0x83, 0xec, 0x38],
+            &[0x48, 0x8d, 0x4c, 0x24, 0x28],
+            CALL,
+            &[0x8b, 0x44, 0x24, 0x2c],
+            &[0x03, 0x44, 0x24, 0x28],
+            &[0x48, 0x03, 0x44, 0x24, 0x20],
+            &[0x48, 0x83, 0xc4, 0x38],
+            RET,
+        ]),
+        // lea rcx, [rsp-0x18]; lea rdx, [rsp-0x10]; call; ret: objects
+        // nothing accesses.
+        block(&[
+            &[0x48, 0x8d, 0x4c, 0x24, 0xe8],
+            &[0x48, 0x8d, 0x54, 0x24, 0xf0],
+            CALL,
+            RET,
+        ]),
+    ];
+    for graph in &graphs {
+        let after = run_with(graph, profile::current()).decompilation.text();
+        assert!(!after.contains("local_"), "{after}");
+        assert!(!after.contains("struct "), "{after}");
+        assert!(after.contains("(rsp - 0x"), "{after}");
+        assert!(!after.contains("bounded by the frame layout"), "{after}");
+    }
 }
 
 // The struct-types layer (`PassSet::STRUCT_TYPES`).
@@ -630,51 +749,6 @@ fn a_system_v_stack_parameter_is_the_parameter() {
 // Frame objects whose extent only the frame layout bounds.
 
 #[test]
-fn an_untouched_object_passed_by_address_is_a_byte_array() {
-    // sub rsp, 0x38; lea rcx, [rsp+0x20]; call; add rsp, 0x38; ret: the
-    // object reaches from entry RSP - 0x18 to the return address.
-    let graph = block(&[
-        &[0x48, 0x83, 0xec, 0x38],
-        &[0x48, 0x8d, 0x4c, 0x24, 0x20],
-        CALL,
-        &[0x48, 0x83, 0xc4, 0x38],
-        RET,
-    ]);
-    let after = run_with(&graph, profile::current()).decompilation.text();
-    has(&after, "uint8_t local_18[0x18];");
-    assert!(after.contains("(local_18)"), "{after}");
-    assert!(!after.contains("rsp - "), "{after}");
-    assert!(
-        after.contains("the size of an object passed by address is bounded by the frame layout"),
-        "{after}"
-    );
-}
-
-#[test]
-fn a_saved_register_bounds_an_object_passed_by_address() {
-    // push rbx; sub rsp, 0x20; lea rcx, [rsp+0x18]; call;
-    // mov eax, [rsp+0x18]; add rsp, 0x20; pop rbx; ret: the object at
-    // entry RSP - 0x10 ends at RBX's save; its 4 bytes past the slot are
-    // padding.
-    let graph = block(&[
-        &[0x53],
-        &[0x48, 0x83, 0xec, 0x20],
-        &[0x48, 0x8d, 0x4c, 0x24, 0x18],
-        CALL,
-        &[0x8b, 0x44, 0x24, 0x18],
-        &[0x48, 0x83, 0xc4, 0x20],
-        &[0x5b],
-        RET,
-    ]);
-    let after = run_with(&graph, profile::current()).decompilation.text();
-    has(&after, "uint32_t field_0;");
-    has(&after, "uint8_t pad_4[4];");
-    assert!(after.contains("(&local_10)"), "{after}");
-    assert!(after.contains("local_10.field_0"), "{after}");
-    assert!(!after.contains("rsp - "), "{after}");
-}
-
-#[test]
 fn no_frame_assumption_is_stated_when_no_frame_name_is_printed() {
     // push rbx; mov dword [rsp+0x10], 7; lea rcx, [rsp+0x10]; call;
     // pop rbx; ret: the home object reaches the end of the home space and
@@ -740,15 +814,13 @@ fn a_stack_argument_stored_before_a_tail_call_stays_memory() {
 
 #[test]
 fn an_array_indexed_by_a_variable_leaves_a_slot_below_it_named() {
-    // sub rsp, 0x48; mov [rsp+0x28], rcx; lea rcx, [rsp+0x30]; call;
-    // and edx, 3; mov eax, [rsp+rdx*4+0x30]; add rax, [rsp+0x28];
-    // add rsp, 0x48; ret: the array at entry RSP - 0x18 is read at a
-    // variable index; the slot at - 0x20 lies below it.
+    // sub rsp, 0x48; mov [rsp+0x28], rcx; and edx, 3;
+    // mov eax, [rsp+rdx*4+0x30]; add rax, [rsp+0x28]; add rsp, 0x48; ret:
+    // the array at entry RSP - 0x18 is read at a variable index; the slot
+    // at - 0x20 lies below it.
     let graph = block(&[
         &[0x48, 0x83, 0xec, 0x48],
         &[0x48, 0x89, 0x4c, 0x24, 0x28],
-        &[0x48, 0x8d, 0x4c, 0x24, 0x30],
-        CALL,
         &[0x83, 0xe2, 0x03],
         &[0x8b, 0x44, 0x94, 0x30],
         &[0x48, 0x03, 0x44, 0x24, 0x28],
@@ -761,7 +833,6 @@ fn an_array_indexed_by_a_variable_leaves_a_slot_below_it_named() {
     assert!(!after.contains("rsp - 0x20"), "{after}");
     // The array stays memory.
     assert!(after.contains("rsp - 0x48 + "), "{after}");
-    assert!(after.contains("(rsp - 0x18)"), "{after}");
     assert!(
         after.contains("a pointer indexed from a frame address stays below the register saves"),
         "{after}"
@@ -922,41 +993,6 @@ fn an_unmodelled_instruction_without_memory_effects_keeps_the_frame_named() {
 }
 
 // Frame objects accessed at several offsets (the struct-types layer).
-
-#[test]
-fn an_object_passed_by_address_and_read_at_several_offsets_is_a_structure() {
-    // sub rsp, 0x38; lea rcx, [rsp+0x20]; call; mov eax, [rsp+0x24];
-    // add eax, [rsp+0x20]; add rax, [rsp+0x28]; add rsp, 0x38; ret: the
-    // object reaches from entry RSP - 0x18 to the return address.
-    let graph = block(&[
-        &[0x48, 0x83, 0xec, 0x38],
-        &[0x48, 0x8d, 0x4c, 0x24, 0x20],
-        CALL,
-        &[0x8b, 0x44, 0x24, 0x24],
-        &[0x03, 0x44, 0x24, 0x20],
-        &[0x48, 0x03, 0x44, 0x24, 0x28],
-        &[0x48, 0x83, 0xc4, 0x38],
-        RET,
-    ]);
-    let after = run_with(&graph, profile::current()).decompilation.text();
-    for line in [
-        "uint32_t field_0;",
-        "uint32_t field_4;",
-        "uint64_t field_8;",
-        "uint8_t pad_10[8];",
-    ] {
-        has(&after, line);
-    }
-    let name = after
-        .lines()
-        .find_map(|line| line.strip_prefix("struct ")?.strip_suffix(" {"))
-        .unwrap_or_else(|| panic!("{after}"));
-    has(&after, &format!("struct {name} local_18;"));
-    assert!(after.contains("(&local_18)"), "{after}");
-    assert!(after.contains("local_18.field_4"), "{after}");
-    assert!(after.contains("local_18.field_8"), "{after}");
-    assert!(!after.contains("rsp - "), "{after}");
-}
 
 #[test]
 fn overlapping_accesses_of_an_object_passed_by_address_stay_memory() {

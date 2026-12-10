@@ -1534,11 +1534,12 @@ fn landing_pads_show_the_values_of_their_function() {
         "{three}"
     );
     // The objects live at `rbp - 0x18` and `rbp - 0x20`, `rbp` being the
-    // entry stack pointer minus 8: the function's `local_20` and
-    // `local_28`, in the pads and in the code both go on in.
+    // entry stack pointer minus 8: the function's `rsp - 0x20` and
+    // `rsp - 0x28` (callees are given them: memory), in the pads and in the
+    // code both go on in.
     let guarded = text("0x2210");
     for line in [
-        "    Guard::~Guard(&local_20);\n",
+        "    Guard::~Guard(rsp - 0x20);\n",
         "void landing_pad_2272() {\n",
         "void landing_pad_2280() {\n    __continue_in(landing_pad_shared_2283); // rbx = rax\n}\n",
         "void landing_pad_shared_2283() {\n",
@@ -1548,8 +1549,8 @@ fn landing_pads_show_the_values_of_their_function() {
     }
     let pad = &guarded[guarded.find("void landing_pad_2272() {").unwrap()..];
     let (inner, shared) = pad.split_at(pad.find("void landing_pad_2280()").unwrap());
-    assert!(inner.contains("Guard::~Guard(local_20)"), "{guarded}");
-    assert!(shared.contains("Guard::~Guard(local_28)"), "{guarded}");
+    assert!(inner.contains("Guard::~Guard(rsp - 0x20)"), "{guarded}");
+    assert!(shared.contains("Guard::~Guard(rsp - 0x28)"), "{guarded}");
     assert!(!pad.contains("rbp"), "{guarded}");
     // A routine lists no register parameters.
     assert!(
@@ -1594,26 +1595,27 @@ fn landing_pads_are_entered_with_pushed_arguments_popped() {
         answer["pseudocode"].as_str().unwrap().to_owned()
     };
     // The guard is at `rsp + 8` in the body and in the pad: the body's
-    // `local_10`. The call pushed 16 bytes the pad does not see.
+    // `rsp - 0x10`. The call pushed 16 bytes the pad does not see.
     let pushed = text("0x18e0");
     assert!(
-        pushed.contains("    Guard::~Guard(&local_10);\n"),
+        pushed.contains("    Guard::~Guard(rsp - 0x10);\n"),
         "{pushed}"
     );
     let pad = &pushed[pushed.find("void landing_pad_193d() {").unwrap()..];
-    assert!(pad.contains("    Guard::~Guard(local_10);\n"), "{pushed}");
+    assert!(pad.contains("    Guard::~Guard(rsp - 0x10);\n"), "{pushed}");
     // A shared pad entered from a call with pushed arguments and from one
     // without: both give it the same stack pointer.
     let mixed = text("0x1960");
     let pad = &mixed[mixed.find("void landing_pad_19ca() {").unwrap()..];
-    assert!(pad.contains("    Guard::~Guard(local_18);\n"), "{mixed}");
-    assert!(!pad.contains("rsp"), "{mixed}");
+    assert!(pad.contains("    Guard::~Guard(rsp - 0x18);\n"), "{mixed}");
     // A pad entered only from an indirect call, which pushed 24 bytes
     // after aligning the stack by 8.
     let indirect = text("0x19e0");
     let pad = &indirect[indirect.find("void landing_pad_1a45() {").unwrap()..];
-    assert!(pad.contains("    Guard::~Guard(local_18);\n"), "{indirect}");
-    assert!(!pad.contains("rsp"), "{indirect}");
+    assert!(
+        pad.contains("    Guard::~Guard(rsp - 0x18);\n"),
+        "{indirect}"
+    );
 }
 
 /// `tests/fixtures/cxx_calls` (see its README): calls through PLT entries
@@ -1641,14 +1643,14 @@ fn calls_through_plt_entries_print_the_cxx_names_they_bind() {
                 "zoo::Animal::count((uint32_t)rdi, 9)",
             ][..],
         ),
-        ("0x1bd0", &["    zoo::make_trio(&local_20, rdi);\n"]),
+        ("0x1bd0", &["    zoo::make_trio(rsp - 0x20, rdi);\n"]),
         ("0x1c40", &["pick_long(rdi, 5);\n", "pick_long(rdi, 6)"]),
         (
             "0x1c70",
             &[
-                "    zoo::Animal::Animal(&local_20, rsi);\n",
-                "    zoo::Animal::operator_aS(rdi, &local_20);\n",
-                "zoo::Animal::~Animal(&local_20);\n",
+                "    zoo::Animal::Animal(rsp - 0x20, rsi);\n",
+                "    zoo::Animal::operator_aS(rdi, rsp - 0x20);\n",
+                "zoo::Animal::~Animal(rsp - 0x20);\n",
             ],
         ),
         (
@@ -2073,16 +2075,13 @@ fn frame_objects_of_built_code_are_named() {
         let eight = text(eight);
         assert!(eight.contains(params), "{file}: {eight}");
         assert!(!eight.contains("rsp + "), "{file}: {eight}");
-        // A buffer only callees touch: 24 bytes padded to 0x20 below the
-        // saved registers.
+        // A buffer only callees touch stays memory: nothing bounds what
+        // they reach from its address.
         let buffer = text(buffer);
+        assert!(!buffer.contains("local_"), "{file}: {buffer}");
+        assert!(buffer.contains("(rsp - 0x38, "), "{file}: {buffer}");
         assert!(
-            buffer.contains("uint8_t local_38[0x20];"),
-            "{file}: {buffer}"
-        );
-        assert!(buffer.contains("(local_38, "), "{file}: {buffer}");
-        assert!(
-            buffer
+            !buffer
                 .contains("the size of an object passed by address is bounded by the frame layout"),
             "{file}: {buffer}"
         );
@@ -2091,21 +2090,11 @@ fn frame_objects_of_built_code_are_named() {
         let indexed = text(indexed);
         assert!(indexed.contains("(rsp - 0x14, 4)"), "{file}: {indexed}");
         assert!(indexed.contains("(rsp - 0x38, 0x20)"), "{file}: {indexed}");
-        // The structure a callee fills, read member by member.
+        // The structure a callee fills, read member by member: memory, as
+        // the callee may reach beyond it.
         let dog = text(dog);
-        for line in [
-            "    uint32_t field_0;",
-            "    uint32_t field_4;",
-            "    uint32_t field_8;",
-            "    uint8_t pad_c[4];",
-        ] {
-            assert!(dog.lines().any(|known| known == line), "{file}: {dog}");
-        }
-        assert!(dog.contains("(&local_18)"), "{file}: {dog}");
-        assert!(
-            dog.contains("local_18.field_4 + local_18.field_0 + local_18.field_8"),
-            "{file}: {dog}"
-        );
+        assert!(!dog.contains("field_"), "{file}: {dog}");
+        assert!(dog.contains("(rsp - 0x18)"), "{file}: {dog}");
         // alloca and a realigned frame leave every frame address raw.
         for address in [dynamic, aligned] {
             let text = text(address);

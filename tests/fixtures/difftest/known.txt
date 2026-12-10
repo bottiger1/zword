@@ -1,16 +1,39 @@
 # What the harness sees on the fixture images (difftest.py fast --update):
 # finding|limit unit target opt function category, and per function and image
 # outcome unit target opt function status inputs=N <non-ok outcome counts> <digest>
-finding repro.c linux O1 rp_callee_neg return
 finding repro.c linux O1 rp_identity return_void
-finding repro.c linux O2 rp_callee_neg return
 finding repro.c linux O2 rp_identity return_void
-finding repro.c windows O1 rp_callee_neg return
 finding repro.c windows O1 rp_identity return_void
-finding repro.c windows O2 rp_callee_neg return
 finding repro.c windows O2 rp_identity return_void
+limit repro.c linux O0 rp_cmpistri stop_every_input
+limit repro.c linux O0 rp_lddqu stop_every_input
+limit repro.c linux O0 rp_maskmov stop_every_input
+limit repro.c linux O0 rp_stack_arg stop_every_input
+limit repro.c linux O0 rp_stream_load stop_every_input
 limit repro.c linux O0 rp_vector_result stop_every_input
+limit repro.c linux O1 rp_cmpistri stop_every_input
+limit repro.c linux O1 rp_lddqu compile_error
+limit repro.c linux O1 rp_maskmov stop_every_input
+limit repro.c linux O1 rp_stack_arg stop_every_input
+limit repro.c linux O1 rp_stream_load compile_error
+limit repro.c linux O2 rp_cmpistri stop_every_input
+limit repro.c linux O2 rp_lddqu compile_error
+limit repro.c linux O2 rp_maskmov stop_every_input
+limit repro.c linux O2 rp_stack_arg stop_every_input
+limit repro.c linux O2 rp_stream_load compile_error
+limit repro.c windows O0 rp_cmpistri stop_every_input
+limit repro.c windows O0 rp_lddqu stop_every_input
+limit repro.c windows O0 rp_maskmov stop_every_input
+limit repro.c windows O0 rp_stream_load stop_every_input
 limit repro.c windows O0 rp_vector_result stop_every_input
+limit repro.c windows O1 rp_cmpistri stop_every_input
+limit repro.c windows O1 rp_lddqu compile_error
+limit repro.c windows O1 rp_maskmov stop_every_input
+limit repro.c windows O1 rp_stream_load compile_error
+limit repro.c windows O2 rp_cmpistri stop_every_input
+limit repro.c windows O2 rp_lddqu compile_error
+limit repro.c windows O2 rp_maskmov stop_every_input
+limit repro.c windows O2 rp_stream_load compile_error
 outcome fast.c linux O0 fx_add8 complete inputs=30 all-ok ce8f896109c4
 outcome fast.c linux O0 fx_bits_write complete inputs=38 all-ok ce8f896109c4
 outcome fast.c linux O0 fx_bool_xor complete inputs=16 all-ok ce8f896109c4
@@ -229,7 +252,10 @@ outcome ordered.c windows O2 fo_not_lt_not_gt complete inputs=28 all-ok ce8f8961
 outcome ordered.c windows O2 fo_not_lt_not_gt_d complete inputs=28 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_bits_set complete inputs=38 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_callee_neg complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_clear_prev complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_cmpistri partial/partial inputs=38 emulator_stopped=2,stop=38 21f31a849dbe
 outcome repro.c linux O0 rp_copy16 complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_dead_ptr complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_div16_mem complete inputs=34 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_div8_high complete inputs=38 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_div_hilo_mem complete inputs=38 all-ok ce8f896109c4
@@ -240,9 +266,16 @@ outcome repro.c linux O0 rp_frame_holder complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_frame_ptr_array complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_frame_ptrptr complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_frame_var_store complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_ident complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_identity complete inputs=28 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_imul64_flags complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_imul8_flags complete inputs=30 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_lddqu partial/partial inputs=16 emulator_stopped=2,stop=16 c013b042899e
+outcome repro.c linux O0 rp_load_kept complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_maskmov partial/partial inputs=38 emulator_stopped=2,stop=38 d0919049a66f
+outcome repro.c linux O0 rp_memcpy_copy complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_memset_init complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_movaps_frame complete inputs=28 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_mul32_flags complete inputs=38 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_mul8_mem complete inputs=30 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_mul_u32_and complete inputs=38 all-ok ce8f896109c4
@@ -250,13 +283,41 @@ outcome repro.c linux O0 rp_mulov_u16 complete inputs=34 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_mulov_u8 complete inputs=30 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_neg_index complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_neg_store complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_out complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_out_param complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_pass_mid complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_pass_slot complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_poke complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_pshufd_mem complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_ret_ptr complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_same complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_seven complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome repro.c linux O0 rp_stack_arg complete inputs=42 stop=42 e69a7085b793
+outcome repro.c linux O0 rp_stash complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_step_back complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_stream_load partial/partial inputs=16 emulator_stopped=2,stop=16 2e6f9ffeb665
 outcome repro.c linux O0 rp_sum4_unaligned complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_two_calls complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_unused_stack_double complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_vaddps_mem complete inputs=28 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_vector_result partial/partial inputs=28 stop=28 113cd1635fe4
+outcome repro.c linux O0 rp_vmovaps complete inputs=28 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_walk_cmp complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_walk_down complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_walk_member complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_walk_nested complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_walk_slot complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_walk_stride complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_walk_two complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_walk_up complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_walk_zigzag complete inputs=38 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_widen_pair complete inputs=16 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_bits_set complete inputs=38 all-ok ce8f896109c4
-outcome repro.c linux O1 rp_callee_neg complete inputs=42 return=42 23a61e69962c
+outcome repro.c linux O1 rp_callee_neg complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_clear_prev complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_cmpistri partial/partial inputs=38 emulator_stopped=2,stop=38 afe6004ec94b
 outcome repro.c linux O1 rp_copy16 complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_dead_ptr complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_div16_mem complete inputs=34 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_div8_high complete inputs=38 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_div_hilo_mem complete inputs=38 all-ok ce8f896109c4
@@ -267,9 +328,16 @@ outcome repro.c linux O1 rp_frame_holder complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_frame_ptr_array complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_frame_ptrptr complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_frame_var_store complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_ident complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_identity complete/not-run inputs=28 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_imul64_flags complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_imul8_flags complete inputs=30 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_lddqu partial/partial/not-run inputs=16 emulator_stopped=2 8ff36a22ea43
+outcome repro.c linux O1 rp_load_kept complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_maskmov partial/partial inputs=38 emulator_stopped=2,stop=38 e9127f83e122
+outcome repro.c linux O1 rp_memcpy_copy complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_memset_init complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_movaps_frame complete inputs=28 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_mul32_flags complete inputs=38 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_mul8_mem complete inputs=30 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_mul_u32_and complete inputs=38 all-ok ce8f896109c4
@@ -277,13 +345,41 @@ outcome repro.c linux O1 rp_mulov_u16 complete inputs=34 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_mulov_u8 complete inputs=30 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_neg_index complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_neg_store complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_out complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_out_param complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_pass_mid complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_pass_slot complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_poke complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_pshufd_mem complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_ret_ptr complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_same complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_seven complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome repro.c linux O1 rp_stack_arg complete inputs=42 stop=42 e69a7085b793
+outcome repro.c linux O1 rp_stash complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_step_back complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_stream_load partial/partial/not-run inputs=16 emulator_stopped=2 17e2afc1529f
 outcome repro.c linux O1 rp_sum4_unaligned complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_two_calls complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_unused_stack_double complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_vaddps_mem complete inputs=28 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_vector_result complete inputs=28 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_vmovaps complete inputs=28 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_walk_cmp complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_walk_down complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_walk_member complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_walk_nested complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_walk_slot complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_walk_stride complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_walk_two complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_walk_up complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_walk_zigzag complete inputs=38 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_widen_pair complete inputs=16 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_bits_set complete inputs=38 all-ok ce8f896109c4
-outcome repro.c linux O2 rp_callee_neg complete inputs=42 return=42 23a61e69962c
+outcome repro.c linux O2 rp_callee_neg complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_clear_prev complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_cmpistri partial/partial inputs=38 emulator_stopped=2,stop=38 afe6004ec94b
 outcome repro.c linux O2 rp_copy16 complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_dead_ptr complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_div16_mem complete inputs=34 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_div8_high complete inputs=38 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_div_hilo_mem complete inputs=38 all-ok ce8f896109c4
@@ -294,9 +390,16 @@ outcome repro.c linux O2 rp_frame_holder complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_frame_ptr_array complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_frame_ptrptr complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_frame_var_store complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_ident complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_identity complete/not-run inputs=28 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_imul64_flags complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_imul8_flags complete inputs=30 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_lddqu partial/partial/not-run inputs=16 emulator_stopped=2 8ff36a22ea43
+outcome repro.c linux O2 rp_load_kept complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_maskmov partial/partial inputs=38 emulator_stopped=2,stop=38 e9127f83e122
+outcome repro.c linux O2 rp_memcpy_copy complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_memset_init complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_movaps_frame complete inputs=28 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_mul32_flags complete inputs=38 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_mul8_mem complete inputs=30 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_mul_u32_and complete inputs=38 all-ok ce8f896109c4
@@ -304,13 +407,41 @@ outcome repro.c linux O2 rp_mulov_u16 complete inputs=34 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_mulov_u8 complete inputs=30 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_neg_index complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_neg_store complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_out complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_out_param complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_pass_mid complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_pass_slot complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_poke complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_pshufd_mem complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_ret_ptr complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_same complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_seven complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome repro.c linux O2 rp_stack_arg complete inputs=42 stop=42 e69a7085b793
+outcome repro.c linux O2 rp_stash complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_step_back complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_stream_load partial/partial/not-run inputs=16 emulator_stopped=2 17e2afc1529f
 outcome repro.c linux O2 rp_sum4_unaligned complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_two_calls complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_unused_stack_double complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_vaddps_mem complete inputs=28 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_vector_result complete inputs=28 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_vmovaps complete inputs=28 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_walk_cmp complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_walk_down complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_walk_member complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_walk_nested complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_walk_slot complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_walk_stride complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_walk_two complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_walk_up complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_walk_zigzag complete inputs=38 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_widen_pair complete inputs=16 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_bits_set complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_callee_neg complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_clear_prev complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_cmpistri partial/partial inputs=38 emulator_stopped=2,stop=38 b312d9cbc544
 outcome repro.c windows O0 rp_copy16 complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_dead_ptr complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_div16_mem complete inputs=34 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_div8_high complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_div_hilo_mem complete inputs=38 all-ok ce8f896109c4
@@ -321,9 +452,16 @@ outcome repro.c windows O0 rp_frame_holder complete inputs=42 all-ok ce8f896109c
 outcome repro.c windows O0 rp_frame_ptr_array complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_frame_ptrptr complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_frame_var_store complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_ident complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_identity complete inputs=28 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_imul64_flags complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_imul8_flags complete inputs=30 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_lddqu partial/partial inputs=16 emulator_stopped=2,stop=16 8db90d088f40
+outcome repro.c windows O0 rp_load_kept complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_maskmov partial/partial inputs=38 emulator_stopped=2,stop=38 68f4e148afc6
+outcome repro.c windows O0 rp_memcpy_copy complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_memset_init complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_movaps_frame complete inputs=28 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_mul32_flags complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_mul8_mem complete inputs=30 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_mul_u32_and complete inputs=38 all-ok ce8f896109c4
@@ -331,13 +469,41 @@ outcome repro.c windows O0 rp_mulov_u16 complete inputs=34 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_mulov_u8 complete inputs=30 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_neg_index complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_neg_store complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_out complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_out_param complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_pass_mid complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_pass_slot complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_poke complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_pshufd_mem complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_ret_ptr complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_same complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_seven complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome repro.c windows O0 rp_stack_arg complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_stash complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_step_back complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_stream_load partial/partial inputs=16 emulator_stopped=2,stop=16 0e778b9ebcf1
 outcome repro.c windows O0 rp_sum4_unaligned complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_two_calls complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_unused_stack_double partial/partial inputs=42 emulator_stopped=2 62a869268ed8
+outcome repro.c windows O0 rp_vaddps_mem complete inputs=28 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_vector_result partial/partial inputs=28 emulator_stopped=2,stop=28 f410ec500d2c
+outcome repro.c windows O0 rp_vmovaps complete inputs=28 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_walk_cmp complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_walk_down complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_walk_member complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_walk_nested complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_walk_slot complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_walk_stride complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_walk_two complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_walk_up complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_walk_zigzag complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_widen_pair complete inputs=16 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_bits_set complete inputs=38 all-ok ce8f896109c4
-outcome repro.c windows O1 rp_callee_neg complete inputs=42 return=42 23a61e69962c
+outcome repro.c windows O1 rp_callee_neg complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_clear_prev complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_cmpistri partial/partial inputs=38 emulator_stopped=2,stop=38 6701f07f97fd
 outcome repro.c windows O1 rp_copy16 complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_dead_ptr complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_div16_mem complete inputs=34 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_div8_high complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_div_hilo_mem complete inputs=38 all-ok ce8f896109c4
@@ -348,9 +514,16 @@ outcome repro.c windows O1 rp_frame_holder complete inputs=42 all-ok ce8f896109c
 outcome repro.c windows O1 rp_frame_ptr_array complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_frame_ptrptr complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_frame_var_store complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_ident complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_identity complete/not-run inputs=28 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_imul64_flags complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_imul8_flags complete inputs=30 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_lddqu partial/partial/not-run inputs=16 emulator_stopped=2 cd7187c540ab
+outcome repro.c windows O1 rp_load_kept complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_maskmov partial/partial inputs=38 emulator_stopped=2,stop=38 bb5762ea2b7d
+outcome repro.c windows O1 rp_memcpy_copy complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_memset_init complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_movaps_frame complete inputs=28 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_mul32_flags complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_mul8_mem complete inputs=30 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_mul_u32_and complete inputs=38 all-ok ce8f896109c4
@@ -358,13 +531,41 @@ outcome repro.c windows O1 rp_mulov_u16 complete inputs=34 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_mulov_u8 complete inputs=30 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_neg_index complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_neg_store complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_out complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_out_param complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_pass_mid complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_pass_slot complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_poke complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_pshufd_mem complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_ret_ptr complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_same complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_seven complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome repro.c windows O1 rp_stack_arg complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_stash complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_step_back complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_stream_load partial/partial/not-run inputs=16 emulator_stopped=2 d71cd3e8b577
 outcome repro.c windows O1 rp_sum4_unaligned complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_two_calls complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_unused_stack_double complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome repro.c windows O1 rp_vaddps_mem complete inputs=28 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_vector_result complete inputs=28 emulator_stopped=2 62a869268ed8
+outcome repro.c windows O1 rp_vmovaps complete inputs=28 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_walk_cmp complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_walk_down complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_walk_member complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_walk_nested complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_walk_slot complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_walk_stride complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_walk_two complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_walk_up complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_walk_zigzag complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_widen_pair complete inputs=16 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_bits_set complete inputs=38 all-ok ce8f896109c4
-outcome repro.c windows O2 rp_callee_neg complete inputs=42 return=42 23a61e69962c
+outcome repro.c windows O2 rp_callee_neg complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_clear_prev complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_cmpistri partial/partial inputs=38 emulator_stopped=2,stop=38 6701f07f97fd
 outcome repro.c windows O2 rp_copy16 complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_dead_ptr complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_div16_mem complete inputs=34 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_div8_high complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_div_hilo_mem complete inputs=38 all-ok ce8f896109c4
@@ -375,9 +576,16 @@ outcome repro.c windows O2 rp_frame_holder complete inputs=42 all-ok ce8f896109c
 outcome repro.c windows O2 rp_frame_ptr_array complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_frame_ptrptr complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_frame_var_store complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_ident complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_identity complete/not-run inputs=28 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_imul64_flags complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_imul8_flags complete inputs=30 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_lddqu partial/partial/not-run inputs=16 emulator_stopped=2 cd7187c540ab
+outcome repro.c windows O2 rp_load_kept complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_maskmov partial/partial inputs=38 emulator_stopped=2,stop=38 bb5762ea2b7d
+outcome repro.c windows O2 rp_memcpy_copy complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_memset_init complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_movaps_frame complete inputs=28 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_mul32_flags complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_mul8_mem complete inputs=30 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_mul_u32_and complete inputs=38 all-ok ce8f896109c4
@@ -385,7 +593,32 @@ outcome repro.c windows O2 rp_mulov_u16 complete inputs=34 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_mulov_u8 complete inputs=30 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_neg_index complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_neg_store complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_out complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_out_param complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_pass_mid complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_pass_slot complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_poke complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_pshufd_mem complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_ret_ptr complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_same complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_seven complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome repro.c windows O2 rp_stack_arg complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_stash complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_step_back complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_stream_load partial/partial/not-run inputs=16 emulator_stopped=2 d71cd3e8b577
 outcome repro.c windows O2 rp_sum4_unaligned complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_two_calls complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_unused_stack_double complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome repro.c windows O2 rp_vaddps_mem complete inputs=28 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_vector_result complete inputs=28 emulator_stopped=2 62a869268ed8
+outcome repro.c windows O2 rp_vmovaps complete inputs=28 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_walk_cmp complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_walk_down complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_walk_member complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_walk_nested complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_walk_slot complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_walk_stride complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_walk_two complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_walk_up complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_walk_zigzag complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_widen_pair complete inputs=16 all-ok ce8f896109c4

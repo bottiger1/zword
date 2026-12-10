@@ -6820,8 +6820,7 @@ impl Printer<'_> {
                     .to_owned(),
             );
         }
-        // The inferred-types layer names frame slots although frame
-        // addresses are passed to calls: what that rests on. Only while
+        // What the inferred-types layer's frame names rest on. Only while
         // the body prints such a name (`settle_assumptions`).
         let mut frame_parts: Vec<(usize, FrameAssumption)> = Vec::new();
         let frame_named = self
@@ -6829,10 +6828,6 @@ impl Printer<'_> {
             .named
             .iter()
             .any(|named| matches!(named.place, super::inferred_types::Place::Frame(_)));
-        if self.inferred() && self.decls.escapes_assumed && frame_named {
-            frame_parts.push((parts.len(), FrameAssumption::Slots));
-            parts.push("a callee given a frame address touches only the object there".to_owned());
-        }
         if self.inferred() && self.decls.arithmetic_assumed && frame_named {
             frame_parts.push((parts.len(), FrameAssumption::Slots));
             parts.push(

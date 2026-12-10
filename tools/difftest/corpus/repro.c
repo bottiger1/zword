@@ -208,3 +208,300 @@ T1 int64_t rp_callee_neg(int64_t v) {
     rp_neg_store(&a[3], v);
     return RP_SUM(a);
 }
+
+/* Pointers to frame array elements kept in frame slots (-O0) and walked
+   below where they start, and element addresses handed to callees that
+   step below them. */
+T1 int32_t rp_walk_down(uint32_t n) {
+    int a[8];
+    a[0] = 7;
+    a[4] = 1;
+    int *p = &a[4];
+    n %= 6;
+    while (n--) {
+        *p = (int)n + 2;
+        p--;
+    }
+    return a[0];
+}
+T1 int32_t rp_walk_two(uint32_t n) {
+    int a[8];
+    a[0] = 7;
+    a[7] = 1;
+    int *p = &a[5], *q = &a[4];
+    n %= 5;
+    while (n--) {
+        *q = (int)n + 2;
+        q = p - 2;
+        p = p - 1;
+    }
+    return a[0];
+}
+T1 int32_t rp_walk_nested(uint32_t o, uint32_t i) {
+    int a[8];
+    a[0] = 7;
+    a[7] = 1;
+    int *row = &a[4];
+    o %= 6;
+    i %= 4;
+    while (o--) {
+        int *p = row;
+        for (uint32_t k = 0; k < i; k++) *p++ = (int)(k + o) + 2;
+        row--;
+    }
+    return a[0];
+}
+T1 int32_t rp_walk_cmp(uint32_t lim) {
+    int a[8];
+    a[0] = 7;
+    a[7] = 1;
+    int *p = &a[6];
+    while (p >= &a[lim & 7]) {
+        *p = (int)(p - a) + 2;
+        p--;
+    }
+    return a[0];
+}
+T1 int32_t rp_walk_zigzag(uint32_t n) {
+    int a[8];
+    a[0] = 7;
+    a[7] = 1;
+    int *p = &a[4];
+    n %= 5;
+    while (n--) {
+        p[1] = (int)n + 2;
+        p = p + 1;
+        p = p - 2;
+        *p = (int)n + 3;
+    }
+    return a[0];
+}
+T1 int32_t rp_walk_stride(uint32_t n, uint32_t k) {
+    int a[8];
+    a[0] = 7;
+    a[7] = 1;
+    int *p = &a[4 + (k & 2)];
+    n %= 4;
+    while (n--) {
+        *p = (int)n + 2;
+        p -= 2;
+    }
+    return a[0];
+}
+T1 int32_t rp_walk_up(uint32_t n) {
+    int a[8];
+    a[0] = 7;
+    a[7] = 1;
+    int *p = &a[1];
+    while (n-- && p < &a[8]) {
+        *p = (int)n + 2;
+        p++;
+    }
+    return a[0];
+}
+struct rp_walk_s {
+    int x;
+    int y[6];
+    int z;
+};
+T1 int32_t rp_walk_member(uint32_t n) {
+    struct rp_walk_s s;
+    s.x = 7;
+    s.z = 1;
+    s.y[0] = 3;
+    int *p = &s.y[3];
+    n %= 5;
+    while (n--) {
+        *p = (int)n + 2;
+        p--;
+    }
+    return s.x + s.y[0];
+}
+T1 int32_t rp_walk_slot(uint32_t n) {
+    int a[8];
+    int *pp[2];
+    a[0] = 7;
+    a[7] = 1;
+    pp[0] = &a[4];
+    pp[1] = 0;
+    n %= 6;
+    while (n--) {
+        *pp[0] = (int)n + 2;
+        pp[0]--;
+    }
+    return a[0];
+}
+T1_NOINLINE T1 void rp_clear_prev(int *p) { p[-1] = 0; }
+/* Steps the pointer kept at `slot` back one int. */
+T1_NOINLINE T1 void rp_step_back(int64_t *slot) { *slot -= 4; }
+T1 int32_t rp_pass_mid(uint32_t v) {
+    int a[8];
+    a[3] = (int)v;
+    a[4] = 1;
+    rp_clear_prev(&a[4]);
+    return a[3] + a[4];
+}
+T1 int32_t rp_pass_slot(uint32_t v) {
+    int a[8];
+    int *p;
+    a[3] = (int)v;
+    a[4] = 1;
+    p = &a[4];
+    rp_step_back((int64_t *)&p);
+    *p = 0;
+    return a[3] + a[4];
+}
+
+/* Routes by which a callee hands a frame address back, and calls that
+   reach no more of the frame than C says. */
+T1_NOINLINE T1 int64_t *rp_same(int64_t *p) {
+    __asm__("" : "+r"(p));
+    return p;
+}
+T1_NOINLINE T1 int64_t rp_ident(int64_t x) {
+    __asm__("" : "+r"(x));
+    return x;
+}
+T1 int64_t rp_ret_ptr(int64_t v) {
+    int64_t a[6];
+    int64_t *q = rp_same(&a[3]);
+    a[0] = 11;
+    a[1] = 12;
+    a[2] = 13;
+    a[3] = 14;
+    a[4] = 15;
+    a[5] = 16;
+    q[-2] = v;
+    return RP_SUM(a);
+}
+int64_t *rp_kept;
+T1_NOINLINE T1 void rp_stash(int64_t *p) { rp_kept = p; }
+T1_NOINLINE T1 void rp_poke(int64_t v) {
+    if (rp_kept) rp_kept[-2] = v;
+    rp_kept = 0;
+}
+T1 int64_t rp_two_calls(int64_t v) {
+    int64_t a[6];
+    rp_stash(&a[3]);
+    a[0] = 11;
+    a[1] = 12;
+    a[2] = 13;
+    a[3] = 14;
+    a[4] = 15;
+    a[5] = 16;
+    rp_poke(v);
+    return RP_SUM(a);
+}
+T1 int64_t rp_load_kept(int64_t v) {
+    int64_t a[6];
+    rp_stash(&a[3]);
+    a[0] = 11;
+    a[1] = 12;
+    a[2] = 13;
+    a[3] = 14;
+    a[4] = 15;
+    a[5] = 16;
+    int64_t *p = rp_kept;
+    rp_kept = 0;
+    p[-2] = v;
+    return RP_SUM(a);
+}
+T1_NOINLINE T1 void rp_out(int64_t **out, int64_t *p) {
+    __asm__("" : "+r"(p));
+    *out = p;
+}
+T1 int64_t rp_out_param(int64_t v) {
+    int64_t a[6];
+    int64_t *q = 0;
+    rp_out(&q, &a[3]);
+    a[0] = 11;
+    a[1] = 12;
+    a[2] = 13;
+    a[3] = 14;
+    a[4] = 15;
+    a[5] = 16;
+    q[-2] = v;
+    return RP_SUM(a);
+}
+T1 int64_t rp_dead_ptr(int64_t x, int64_t y) {
+    int64_t z = x * 3;
+    int64_t *unused = &z;
+    (void)unused;
+    int64_t w = rp_ident(y);
+    return z + w + x;
+}
+T1 int64_t rp_memset_init(int64_t x, int64_t y) {
+    int64_t a[16] = {0};
+    a[3] = x;
+    int64_t w = rp_ident(y);
+    return a[3] + a[5] + w + x + y;
+}
+struct rp_big {
+    int64_t v[12];
+};
+T1 int64_t rp_memcpy_copy(const struct rp_big *s, int64_t x) {
+    struct rp_big t = *s;
+    int64_t w = rp_ident(x);
+    return t.v[1] + t.v[11] + w + x;
+}
+T1_NOINLINE T1 void rp_seven(int64_t a, int64_t b, int64_t c, int64_t d, int64_t *p, int64_t e, int64_t *q) {
+    p[-2] = a + b + c + d + e;
+    if (q) q[-1] = 1;
+}
+T1 int64_t rp_stack_arg(int64_t v) {
+    int64_t a[6] = {11, 12, 13, 14, 15, 16};
+    rp_seven(v, 1, 2, 3, &a[3], 4, &a[5]);
+    return RP_SUM(a);
+}
+
+/* The alignment each vector instruction requires of its memory operand:
+ * p + 4 (int32) is 16-aligned in the harness buffers, p + 1 and p + 3 are
+ * not. */
+typedef int32_t rp_v4i __attribute__((vector_size(16)));
+typedef float rp_v4f __attribute__((vector_size(16)));
+typedef float rp_v4f_u __attribute__((vector_size(16), aligned(1)));
+T1 int32_t rp_cmpistri(const int8_t *p, int32_t a) {
+    rp_v4i n = {a & 0x7f, a & 0x7f, a & 0x7f, a & 0x7f};
+    int32_t r;
+    __asm__("pcmpistri $0, %2, %1" : "=c"(r) : "x"(n), "m"(*(const rp_v4i *)(p + 3)) : "cc");
+    return r;
+}
+T1 int32_t rp_lddqu(const int32_t *p) {
+    rp_v4i v;
+    __asm__("lddqu %1, %0" : "=x"(v) : "m"(*(const rp_v4i *)(p + 1)));
+    return v[0] + v[1] + v[2] + v[3];
+}
+T1 int32_t rp_stream_load(int32_t *p) {
+    rp_v4i v;
+    __asm__("movntdqa %1, %0" : "=x"(v) : "m"(*(const rp_v4i *)(p + 4)));
+    return v[0] + v[1] + v[2] + v[3];
+}
+T1 void rp_maskmov(int8_t *p, int32_t a) {
+    rp_v4i v = {a, a, a, a};
+    rp_v4i m = {0xff00ff, 0xff00ff, 0xff00ff, 0xff00ff};
+    __asm__("maskmovdqu %1, %0" : : "x"(v), "x"(m), "D"(p + 3) : "memory");
+}
+T1 int32_t rp_pshufd_mem(const int32_t *p) {
+    rp_v4i v;
+    __asm__("pshufd $0x1b, %1, %0" : "=x"(v) : "m"(*(const rp_v4i *)(p + 4)));
+    return v[0] + 2 * v[1] + 3 * v[2] + 4 * v[3];
+}
+T1 float rp_vaddps_mem(const float *p, float a) {
+    rp_v4f s = {a, a, a, a};
+    rp_v4f v;
+    __asm__("vaddps %2, %1, %0" : "=x"(v) : "x"(s), "m"(*(const rp_v4f_u *)(p + 1)));
+    return v[0] + v[2];
+}
+T1 float rp_vmovaps(const float *p, float a) {
+    rp_v4f v;
+    __asm__("vmovaps %1, %0" : "=x"(v) : "m"(*(const rp_v4f *)(p + 4)));
+    return v[0] + v[3] + a;
+}
+T1 float rp_movaps_frame(float a, float b) {
+    float buf[8] __attribute__((aligned(16))) = {a, b, a, b, 1, 2, 3, 4};
+    rp_v4f v, w;
+    __asm__("movaps %1, %0" : "=x"(v) : "m"(*(const rp_v4f *)buf));
+    __asm__("movups %1, %0" : "=x"(w) : "m"(*(const rp_v4f_u *)(buf + 1)));
+    v += w;
+    return v[0] + v[2];
+}

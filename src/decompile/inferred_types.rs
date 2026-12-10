@@ -135,9 +135,6 @@ pub struct Inferred {
     pub split_at: HashMap<(ValueId, u16), usize>,
     /// Address values of slots passed to a call (`&local_20`).
     pub taken: std::collections::HashSet<ValueId>,
-    /// Whether naming the frame rests on the assumption that a callee
-    /// given a frame address touches only the object there.
-    pub escapes_assumed: bool,
     /// Whether a frame object passed by address is declared as a byte
     /// array or a structure whose size only the frame layout bounds.
     pub layout_sized: bool,
@@ -1167,7 +1164,10 @@ impl Pass<'_> {
     /// a frame address stored anywhere but the frame (a global, a caller's
     /// object), when the function makes any 64-bit load that may read it
     /// back (one not at a frame address, nor at another constant address).
-    fn reloaded(&self, sp: VarId) -> Option<Reloaded> {
+    ///
+    /// Also whether a callee may be given a frame address (passed to a call
+    /// other than a bounded copy, or stored anywhere but the frame).
+    fn reloaded(&self, calls: &CallTable, sp: VarId) -> Option<Reloaded> {
         const MAX_RELOADS: usize = 256;
         let function = self.function;
         let offset = |id: ValueId| super::calls::entry_stack_offset(function, id, sp);
@@ -1344,7 +1344,26 @@ impl Pass<'_> {
                 return None;
             }
         }
-        Some((reached, indexed))
+        // A callee may be given a frame address: one passed to a call (a
+        // stack argument is one of its arguments) other than a bounded
+        // copy, or stored anywhere but the frame.
+        let handed = !escaped.is_empty()
+            || function.values.iter().enumerate().any(|(id, value)| {
+                matches!(value.op, Op::Call(_))
+                    && self.given_frame(calls, id as ValueId, sp, &known)
+            })
+            || function.blocks.iter().enumerate().any(|(index, block)| {
+                matches!(block.term, Terminator::TailCall { .. })
+                    && calls
+                        .of_block(index as u32)
+                        .is_none_or(|call| call.args.iter().any(|arg| frame_related(arg.value)))
+            });
+        Some(Reloaded {
+            reached,
+            indexed,
+            handed,
+            loaded: known,
+        })
     }
 
     /// Whether `id` is computed from the stack pointer or from a loaded
@@ -1399,6 +1418,172 @@ impl Pass<'_> {
                     | Op::Neg(_)
                     | Op::Insert { .. }
             )
+    }
+
+    /// The frame bytes a call of the compiler's `memset`, `memcpy` or
+    /// `memmove` reaches, where that is all it does: a constant size, a
+    /// result nothing reads, and every frame address among its arguments a
+    /// constant offset from the entry stack pointer given as one of its
+    /// pointers. C defines these to touch exactly the bytes their size
+    /// gives and to keep no pointer. None for any other call.
+    fn bounded_copy(
+        &self,
+        calls: &CallTable,
+        call: ValueId,
+        sp: VarId,
+        loaded: &HashMap<ValueId, Vec<(i64, i64)>>,
+    ) -> Option<Vec<(ValueId, i64, i64)>> {
+        const MAX_COPY: u128 = 1 << 20;
+        let function = self.function;
+        let recovered = calls.of_value(call)?;
+        let pointers: &[usize] = match recovered.name.as_deref()? {
+            "memset" => &[0],
+            "memcpy" | "memmove" => &[0, 1],
+            _ => return None,
+        };
+        if recovered.args.len() != 3 {
+            return None;
+        }
+        let Op::Const(size) = function.value(recovered.args[2].value).op else {
+            return None;
+        };
+        let size = size.get();
+        if size == 0 || size > MAX_COPY {
+            return None;
+        }
+        let read = function.values.iter().enumerate().any(|(id, value)| {
+            matches!(value.op, Op::CallResult { call: of, .. } if of == call)
+                && self
+                    .printed
+                    .get(&(id as ValueId))
+                    .is_some_and(|users| !users.is_empty())
+        });
+        if read {
+            return None;
+        }
+        let mut reached = Vec::new();
+        for (index, arg) in recovered.args.iter().enumerate() {
+            if !self.frame_related(arg.value, sp, loaded) {
+                continue;
+            }
+            let offset = super::calls::entry_stack_offset(function, arg.value, sp)
+                .filter(|_| pointers.contains(&index))?;
+            reached.push((arg.value, offset, offset + size as i64));
+        }
+        Some(reached)
+    }
+
+    /// Whether a call may be given a frame address: one of its arguments is
+    /// computed from the stack pointer or a loaded frame address (the stack
+    /// pointer it is made with aside), and it is no [`Self::bounded_copy`].
+    fn given_frame(
+        &self,
+        calls: &CallTable,
+        call: ValueId,
+        sp: VarId,
+        loaded: &HashMap<ValueId, Vec<(i64, i64)>>,
+    ) -> bool {
+        if self.bounded_copy(calls, call, sp, loaded).is_some() {
+            return false;
+        }
+        let Op::Call(site) = &self.function.value(call).op else {
+            return false;
+        };
+        let shown = calls.of_value(call).map(|recovered| {
+            recovered
+                .args
+                .iter()
+                .map(|arg| arg.value)
+                .collect::<Vec<_>>()
+        });
+        let args = shown.unwrap_or_else(|| {
+            site.args
+                .iter()
+                .filter(|arg| arg.loc != super::hir::ArgLoc::Register(sp))
+                .map(|arg| arg.value)
+                .collect()
+        });
+        args.into_iter()
+            .any(|arg| self.frame_related(arg, sp, loaded))
+    }
+
+    /// Whether an address may hold a pointer the function got from memory
+    /// or a call (neither a constant nor computed from entry values alone):
+    /// once a callee was given a frame address, such a pointer may point
+    /// into the frame. True too where the computation is too large to
+    /// follow.
+    fn foreign(&self, id: ValueId) -> bool {
+        const MAX_VALUES: usize = 64;
+        let mut seen: Vec<ValueId> = Vec::new();
+        let mut work = vec![id];
+        while let Some(id) = work.pop() {
+            if seen.contains(&id) {
+                continue;
+            }
+            if seen.len() >= MAX_VALUES {
+                return true;
+            }
+            seen.push(id);
+            match &self.function.value(id).op {
+                Op::Const(_) | Op::LiveIn(_) => {}
+                Op::Bin(_, a, b) => work.extend([*a, *b]),
+                Op::Ext { v, .. } | Op::Extract { v, .. } | Op::Not(v) | Op::Neg(v) => {
+                    work.push(*v)
+                }
+                Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+                Op::Select { t, f, .. } => work.extend([*t, *f]),
+                _ => return true,
+            }
+        }
+        false
+    }
+
+    /// The entry offset of the lowest byte above the outgoing arguments of
+    /// every call (the stack arguments it is given, and the 32-byte home
+    /// space under Microsoft x64), where every call's stack pointer is
+    /// known and the function returns: a routine that never does (a
+    /// landing pad) runs in a frame another routine laid out.
+    fn locals_bottom(&self, calls: &CallTable, sp: VarId) -> Option<i64> {
+        let function = self.function;
+        if !function
+            .blocks
+            .iter()
+            .any(|block| matches!(block.term, Terminator::Return { .. }))
+        {
+            return None;
+        }
+        let mut bottom: Option<i64> = None;
+        for (index, value) in function.values.iter().enumerate() {
+            let Op::Call(site) = &value.op else {
+                continue;
+            };
+            let at = site
+                .args
+                .iter()
+                .find(|arg| arg.loc == super::hir::ArgLoc::Register(sp))
+                .and_then(|arg| super::calls::entry_stack_offset(function, arg.value, sp))?;
+            let recovered = calls.of_value(index as ValueId);
+            let convention = recovered
+                .and_then(|call| call.convention)
+                .or(site.convention);
+            let home = if convention == Some(crate::ir::CallConvention::MicrosoftX64) {
+                0x20
+            } else {
+                0
+            };
+            let stack = recovered
+                .into_iter()
+                .flat_map(|call| &call.args)
+                .filter_map(|arg| match arg.place {
+                    super::calls::ArgPlace::Stack { offset } => Some(i64::from(offset) + 8),
+                    super::calls::ArgPlace::Register(_) => None,
+                })
+                .max()
+                .unwrap_or(0);
+            let top = at + stack.max(home);
+            bottom = Some(bottom.map_or(top, |bottom| bottom.max(top)));
+        }
+        bottom
     }
 
     /// Whether `reader` passes `value` to a call, other than as the target.
@@ -1800,9 +1985,19 @@ pub(crate) fn never_negative(function: &Function, id: ValueId) -> bool {
     value_bound(function, id, 0).is_some_and(|bits| bits < u32::from(function.value(id).bits))
 }
 
-/// What [`Pass::reloaded`] finds: the bytes reached through loaded frame
-/// addresses (offset stored, low, high) and the ranges indexed from them.
-type Reloaded = (Vec<(i64, i64, i64)>, Vec<(i64, i64)>);
+/// What [`Pass::reloaded`] finds.
+struct Reloaded {
+    /// The bytes reached through loaded frame addresses: offset stored,
+    /// low, high.
+    reached: Vec<(i64, i64, i64)>,
+    /// The ranges indexed from loaded frame addresses.
+    indexed: Vec<(i64, i64)>,
+    /// A callee may be given a frame address.
+    handed: bool,
+    /// The loaded values that are frame addresses, with the (offset
+    /// stored, step) each may be.
+    loaded: HashMap<ValueId, Vec<(i64, i64)>>,
+}
 
 /// Recursion depth of [`value_bound`].
 const MAX_BOUND_DEPTH: usize = 12;
@@ -2013,6 +2208,13 @@ impl Pass<'_> {
         // Bytes reached through frame addresses loaded back from the frame:
         // the offset let go of and the range reached from it.
         let mut reloads: Vec<(i64, i64, i64)> = Vec::new();
+        // A callee may be given a frame address: it may write any byte of
+        // the frame, as nothing bounds the object it is given.
+        let mut handed = false;
+        // The bytes bounded copies reach: memory.
+        let mut copied: Vec<(i64, i64)> = Vec::new();
+        // The loaded values that are frame addresses.
+        let mut loaded: HashMap<ValueId, Vec<(i64, i64)>> = HashMap::new();
         let mut seen: HashMap<ValueId, ()> = HashMap::new();
         for block in &function.blocks {
             for &id in block.phis.iter().chain(&block.body) {
@@ -2038,6 +2240,45 @@ impl Pass<'_> {
         }
         // Every frame address and how it is used.
         if let (Some(sp), Some(frame)) = (sp, frame) {
+            // A frame address kept in a frame slot and loaded back (a pointer
+            // variable at -O0): what is reached through the loaded value
+            // must stay inside the object the address was let go of as, or
+            // be the memory from it up.
+            match self.reloaded(calls, sp) {
+                Some(found) => {
+                    reloads = found.reached;
+                    arith.extend(found.indexed);
+                    handed = found.handed;
+                    loaded = found.loaded;
+                }
+                None => frame_ok = false,
+            }
+            // Frame addresses given only to bounded copies: the bytes each
+            // reaches stay memory, and no object is let go of.
+            let mut copies: HashMap<ValueId, Option<i64>> = HashMap::new();
+            for (index, value) in function.values.iter().enumerate() {
+                let id = index as ValueId;
+                if !matches!(value.op, Op::Call(_)) {
+                    continue;
+                }
+                let Some(recovered) = calls.of_value(id) else {
+                    continue;
+                };
+                let bounded = self.bounded_copy(calls, id, sp, &loaded);
+                for arg in &recovered.args {
+                    let size = bounded.as_ref().and_then(|reached| {
+                        reached
+                            .iter()
+                            .find(|&&(value, ..)| value == arg.value)
+                            .map(|&(_, low, high)| high - low)
+                    });
+                    let entry = copies.entry(arg.value).or_insert(size);
+                    *entry = match (*entry, size) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        _ => None,
+                    };
+                }
+            }
             for (index, _) in function.values.iter().enumerate() {
                 let id = index as ValueId;
                 let Some(offset) = super::calls::entry_stack_offset(function, id, sp) else {
@@ -2084,7 +2325,10 @@ impl Pass<'_> {
                                 _ => self.passes(reader, id),
                             };
                             if kept {
-                                if !(frame.in_buffer)(id) {
+                                let stored = matches!(function.value(reader).op, Op::Store { .. });
+                                if let Some(&Some(size)) = copies.get(&id).filter(|_| !stored) {
+                                    copied.push((offset, offset + size));
+                                } else if !(frame.in_buffer)(id) {
                                     escapes.push((offset, id));
                                 }
                                 continue;
@@ -2098,24 +2342,15 @@ impl Pass<'_> {
                             }
                         }
                         User::Argument => {
-                            if !(frame.in_buffer)(id) {
+                            if let Some(&Some(size)) = copies.get(&id) {
+                                copied.push((offset, offset + size));
+                            } else if !(frame.in_buffer)(id) {
                                 escapes.push((offset, id));
                             }
                         }
                         User::Whole(_) => arith.push((offset, offset)),
                     }
                 }
-            }
-            // A frame address kept in a frame slot and loaded back (a pointer
-            // variable at -O0): what is reached through the loaded value
-            // must stay inside the object the address was let go of as, or
-            // be the memory from it up.
-            match self.reloaded(sp) {
-                Some((reached, indexed)) => {
-                    reloads = reached;
-                    arith.extend(indexed);
-                }
-                None => frame_ok = false,
             }
             // A slot promoted to a value of its own is no plain memory, and
             // an instruction whose effects on memory are not modeled may
@@ -2154,10 +2389,14 @@ impl Pass<'_> {
         // it, or padding up to it): that slot is the object, `&local_N`; or
         // nothing accesses it, and it is a byte array of its whole extent,
         // `uint8_t local_N[size]` (the size is bounded only by the frame
-        // layout, which the text's assumptions say). A callee is taken to
-        // write only the object it is given (`a callee given a frame address
-        // touches only the object there` in the text's assumptions).
-        let mut refused: Vec<(i128, i128)> = Vec::new();
+        // layout, which the text's assumptions say). Where a callee may be
+        // given a frame address, nothing bounds what it reads and writes:
+        // every object let go of stays memory, and so does every slot whose
+        // value may live across such a call (`read_across_call`).
+        let mut refused: Vec<(i128, i128)> = copied
+            .iter()
+            .map(|&(low, high)| (i128::from(low), i128::from(high)))
+            .collect();
         // The struct-types layer: frame objects passed by address and
         // accessed at several offsets, laid out as structures: start, end,
         // the address values passed and fields.
@@ -2204,6 +2443,7 @@ impl Pass<'_> {
                     _ => None,
                 })
                 .collect();
+            let bottom = sp.and_then(|sp| self.locals_bottom(calls, sp));
             for &(offset, address) in &escapes {
                 let typed = frame
                     .and_then(|frame| (frame.typed_slot)(offset))
@@ -2225,6 +2465,26 @@ impl Pass<'_> {
                 overrun |= reloads
                     .iter()
                     .any(|&(base, low, high)| base == offset && (low < offset || high > end));
+                // An object a callee may be given stays memory: the callee
+                // may reach beyond it. Unless it is all of the function's
+                // locals: the only object let go of, from the lowest byte
+                // above the outgoing arguments of every call (which hold no
+                // object) up to a save or the top of its frame part, with
+                // every access to the frame inside it. A callee can then
+                // reach no byte the text keeps elsewhere.
+                let sole = typed.is_none()
+                    && offset < 0
+                    && arith.is_empty()
+                    && reloads.is_empty()
+                    && escapes.iter().all(|&(other, _)| other == offset)
+                    && bottom == Some(offset)
+                    && frame_accesses
+                        .iter()
+                        .all(|&(at, bits)| at >= offset && at + i64::from(bits / 8) <= end);
+                if handed && !sole {
+                    refused.push((i128::from(offset), i128::from(end.max(offset + 1))));
+                    continue;
+                }
                 let mut widths: Vec<u16> = Vec::new();
                 let mut elsewhere = false;
                 for &(at, bits) in &frame_accesses {
@@ -2321,7 +2581,6 @@ impl Pass<'_> {
                 taken.clear();
                 objects.clear();
             } else {
-                inferred.escapes_assumed |= !escapes.is_empty();
                 inferred.arithmetic_assumed = !arith.is_empty();
             }
         }
@@ -2457,6 +2716,17 @@ impl Pass<'_> {
             self.read_before_written(&named, sp)
         };
         named.retain(|candidate| candidate.taken || !uninitialised.contains(&candidate.place));
+        // A callee given a frame address may read and write any byte of the
+        // frame: a slot whose value may live across such a call stays
+        // memory.
+        if handed {
+            let clobbered = self.read_across_call(calls, &named, sp, &loaded);
+            named.retain(|candidate| {
+                candidate.taken
+                    || candidate.structure.is_some()
+                    || !clobbered.contains(&candidate.place)
+            });
+        }
         // The structure objects kept: their definitions and field accesses.
         for (index, candidate) in named.iter_mut().enumerate() {
             let (Some(object), Some(entry)) = (candidate.structure, structs) else {
@@ -2619,6 +2889,169 @@ impl Pass<'_> {
 
     /// The frame slots among `named` some load reads on a path that has
     /// not stored them.
+    /// The frame slots of `named` a call that may reach the frame may read
+    /// or write: a slot a store may reach such a call with, or a load may
+    /// read after one with no store to the whole slot since. A call may
+    /// reach the frame when it is given a frame address (other than a
+    /// bounded copy, [`Self::bounded_copy`]), or once a frame address was
+    /// passed to a call or stored outside the frame on a path to it. From
+    /// then on an access through a pointer the function got from memory or
+    /// a call ([`Self::foreign`]) may be one into the frame a callee handed
+    /// back: a load counts as a call reading every slot, a store as one
+    /// writing every slot.
+    fn read_across_call(
+        &self,
+        calls: &CallTable,
+        named: &[Named],
+        sp: Option<VarId>,
+        loaded: &HashMap<ValueId, Vec<(i64, i64)>>,
+    ) -> Vec<Place> {
+        let Some(sp) = sp else {
+            return Vec::new();
+        };
+        let function = self.function;
+        let slots: Vec<(i64, i64)> = named
+            .iter()
+            .filter_map(|candidate| match candidate.place {
+                Place::Frame(offset) => Some((offset, offset + i64::from(candidate.bits / 8))),
+                Place::Global(_) => None,
+            })
+            .collect();
+        if slots.is_empty() {
+            return Vec::new();
+        }
+        let frame_address = |id: ValueId| self.frame_related(id, sp, loaded);
+        let overlaps = |address: ValueId, bits: u16| {
+            let at = super::calls::entry_stack_offset(function, address, sp);
+            slots.iter().map(move |&(low, high)| {
+                at.map(|at| {
+                    let last = at + i64::from(bits / 8);
+                    (at < high && last > low, at <= low && last >= high)
+                })
+                .unwrap_or((false, false))
+            })
+        };
+        // Per slot: a store since the last call that may reach the frame
+        // (`stored`), and such a call since the last store to the whole
+        // slot (`called`).
+        #[derive(Clone, PartialEq)]
+        struct State {
+            gone: bool,
+            stored: Vec<bool>,
+            called: Vec<bool>,
+        }
+        let blocks = &function.blocks;
+        let mut out: Vec<Option<State>> = vec![None; blocks.len()];
+        let mut bad = vec![false; slots.len()];
+        for _ in 0..=blocks.len() + 1 {
+            let mut changed = false;
+            for (index, block) in blocks.iter().enumerate() {
+                let mut state = if index == 0 {
+                    State {
+                        gone: false,
+                        stored: vec![false; slots.len()],
+                        called: vec![false; slots.len()],
+                    }
+                } else {
+                    let mut meet: Option<State> = None;
+                    for &pred in &block.preds {
+                        if let Some(Some(set)) = out.get(pred as usize) {
+                            meet = Some(match meet {
+                                None => set.clone(),
+                                Some(known) => State {
+                                    gone: known.gone || set.gone,
+                                    stored: known
+                                        .stored
+                                        .iter()
+                                        .zip(&set.stored)
+                                        .map(|(a, b)| *a || *b)
+                                        .collect(),
+                                    called: known
+                                        .called
+                                        .iter()
+                                        .zip(&set.called)
+                                        .map(|(a, b)| *a || *b)
+                                        .collect(),
+                                },
+                            });
+                        }
+                    }
+                    match meet {
+                        Some(meet) => meet,
+                        None => continue,
+                    }
+                };
+                for &id in &block.body {
+                    let value = function.value(id);
+                    match &value.op {
+                        Op::Store { addr, v, .. } => {
+                            for (slot, (touches, covers)) in
+                                overlaps(*addr, function.value(*v).bits).enumerate()
+                            {
+                                state.stored[slot] |= touches;
+                                if covers {
+                                    state.called[slot] = false;
+                                }
+                            }
+                            // Kept in the frame, a frame address reaches a
+                            // callee only when the function passes it on.
+                            let in_frame = super::calls::entry_stack_offset(function, *addr, sp)
+                                .is_some()
+                                || frame_address(*addr);
+                            state.gone |= frame_address(*v) && !in_frame;
+                            // A write through a pointer a callee may have
+                            // handed back may change any slot.
+                            if state.gone && !in_frame && self.foreign(*addr) {
+                                state.called.fill(true);
+                            }
+                        }
+                        Op::Load { addr, .. } => {
+                            for (slot, (touches, _)) in overlaps(*addr, value.bits).enumerate() {
+                                bad[slot] |= touches && state.called[slot];
+                            }
+                            // A read through such a pointer may read any.
+                            let in_frame = super::calls::entry_stack_offset(function, *addr, sp)
+                                .is_some()
+                                || frame_address(*addr);
+                            if state.gone && !in_frame && self.foreign(*addr) {
+                                for (bad, &stored) in bad.iter_mut().zip(&state.stored) {
+                                    *bad |= stored;
+                                }
+                            }
+                        }
+                        Op::Call(_) => {
+                            if self.bounded_copy(calls, id, sp, loaded).is_some() {
+                                continue;
+                            }
+                            state.gone |= self.given_frame(calls, id, sp, loaded);
+                            if state.gone {
+                                for (bad, stored) in bad.iter_mut().zip(&mut state.stored) {
+                                    *bad |= std::mem::take(stored);
+                                }
+                                state.called.fill(true);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let state = Some(state);
+                if out[index] != state {
+                    out[index] = state;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        slots
+            .iter()
+            .zip(bad)
+            .filter(|(_, bad)| *bad)
+            .map(|(&(offset, _), _)| Place::Frame(offset))
+            .collect()
+    }
+
     fn read_before_written(&self, named: &[Named], sp: Option<VarId>) -> Vec<Place> {
         let Some(sp) = sp else {
             return Vec::new();

@@ -19,9 +19,11 @@
 //!   from the stack pointer, other than as an escaped frame address plus
 //!   an index proven never negative (`stack_derived`): a negative index, a
 //!   realigned (`and rsp, -16`), variably
-//!   lowered (`sub rsp, rax`) or merged stack pointer, or a load that may
+//!   lowered (`sub rsp, rax`) or merged stack pointer, a load that may
 //!   read back such a value stored in memory (a pointer variable at -O0, a
-//!   pointer to it, one kept in a global), may reach any byte of the frame.
+//!   pointer to it, one kept in a global), or, once one is passed to a
+//!   call, any load and any call's result (a callee may keep it and hand
+//!   it back), may reach any byte of the frame.
 //!   No pointer the function was given or
 //!   loads can then reach those bytes, and a constant address is in the
 //!   image, not on the stack. This rests on the assumption the stack-save
@@ -46,7 +48,7 @@
 
 use std::collections::HashMap;
 
-use super::hir::{Function, Op, ValueId, VarId};
+use super::hir::{ArgLoc, Function, Op, ValueId, VarId};
 use crate::ir::{BinaryOp, CallConvention};
 use crate::ssa::Variable;
 
@@ -185,7 +187,8 @@ fn stack_derived(function: &Function, sp: VarId) -> Vec<Derivation> {
     // slot such a value is stored in, any load through an address computed
     // from the stack pointer while one is, and any load at all once one is
     // stored at another address (a global, a caller's object, a variable
-    // frame index).
+    // frame index). Once one is passed to a call, a callee may keep it and
+    // hand it back: then any load and any call's result may be one.
     let slot = |id: ValueId| match split(function, id) {
         Some((Base::Entry(var), offset)) if var == sp => Some(offset),
         _ => None,
@@ -196,6 +199,13 @@ fn stack_derived(function: &Function, sp: VarId) -> Vec<Derivation> {
         propagate(function, &users, &mut state, &mut work, entry_based);
         let mut changed = false;
         for value in &function.values {
+            if let Op::Call(site) = &value.op
+                && site.args.iter().any(|arg| {
+                    arg.loc != ArgLoc::Register(sp) && state[arg.value as usize] != Derivation::None
+                })
+            {
+                anywhere = true;
+            }
             if let Op::Store { addr, v, .. } = value.op
                 && state[v as usize] != Derivation::None
             {
@@ -207,8 +217,17 @@ fn stack_derived(function: &Function, sp: VarId) -> Vec<Derivation> {
             }
         }
         for (id, value) in function.values.iter().enumerate() {
-            let Op::Load { addr, .. } = value.op else {
-                continue;
+            let addr = match value.op {
+                Op::Load { addr, .. } => addr,
+                Op::CallResult { .. } if anywhere => {
+                    if state[id] != Derivation::Stack {
+                        state[id] = Derivation::Stack;
+                        work.push(id as ValueId);
+                        changed = true;
+                    }
+                    continue;
+                }
+                _ => continue,
             };
             let reads = anywhere
                 || match slot(addr) {
