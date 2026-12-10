@@ -1841,7 +1841,7 @@ pub(super) fn apply(
             Some(_) => {}
             None if readable.is_some() => {
                 if let Some((class, guess)) =
-                    guessed_this(session, &family, model, entry, lines, register)
+                    guessed_this(session, &family, model, index, entry, lines, register)
                 {
                     typings.push(Typing {
                         register,
@@ -2018,6 +2018,7 @@ fn guessed_this(
     session: &Session<'_>,
     family: &Family,
     model: &ClassModel,
+    index: &FunctionIndex,
     entry: u64,
     lines: &[SourceLine],
     register: &str,
@@ -2025,7 +2026,11 @@ fn guessed_this(
     if let Some(class) = stored_class(family, model, lines, register) {
         return Some((class, Candidate::ConstructorClass));
     }
-    let candidates = virtual_calls::holder_classes(model, entry)?;
+    let Some(candidates) = virtual_calls::holder_classes(model, entry) else {
+        // A member of the class the symbol names, unless it is static.
+        return virtual_calls::symbol_scope_class(model, index, entry)
+            .map(|class| (class, Candidate::MemberSymbol));
+    };
     let accesses = function_accesses(lines, entry, register)?;
     // The class with the most fitting accesses, and the most any other
     // candidate has.

@@ -1843,7 +1843,7 @@ fn declaration_classes(
         let (basis, reason) = if by_symbol {
             (
                 "symbol_scope",
-                format!("its symbol names it a member of {class_name}"),
+                format!("its symbol names it a const member of {class_name}"),
             )
         } else if let Some(count) = shared {
             (

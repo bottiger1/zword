@@ -49,7 +49,7 @@ use crate::store;
 pub const MODEL_VERSION: u32 = 1;
 /// Version of a function's virtual-call record: bump when
 /// [`super::virtual_calls`] or the rows `present` renders change.
-pub const CALLS_VERSION: u32 = 5;
+pub const CALLS_VERSION: u32 = 6;
 const MODEL_FORMAT: &str = "zword-classes-model";
 const CALLS_FORMAT: &str = "zword-classes-calls";
 /// A model file larger than this is not written (the model is rebuilt).

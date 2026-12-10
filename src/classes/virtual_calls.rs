@@ -15,10 +15,11 @@
 //! 2. `constructor`: the vtable-pointer load reads memory from a known
 //!    constructor called with the object as its first argument.
 //! 3. `this_of_method`: the object is the first parameter of a function that
-//!    a class's vtable holds or whose symbol names it a member: a static
-//!    type.
+//!    a class's vtable holds or whose symbol names it a const member (an
+//!    unqualified member may be static): a static type.
 //! 4. `parameter_type`: the object is a parameter whose type the function's
-//!    mangled name states (`use(Animal const*)`): a static type.
+//!    mangled name states (`use(Animal const*)`): a static type. A member
+//!    that may be static leaves the parameters' positions open.
 //! 5. `applied_type`: a parameter type applied through the annotation layer
 //!    (`type.function_signature` entries, read by their C spelling): a static
 //!    type.
@@ -998,14 +999,21 @@ impl<'a> Walk<'a> {
             if found.is_none()
                 && let (Some(index), Some(symbol)) = (param, symbol)
             {
-                let member = symbol
+                // A member of a class takes `this` before the parameters
+                // its symbol lists unless it is static, which only a
+                // structor, a cv-qualifier or a vtable holding the
+                // function rules out; otherwise the position is unknown.
+                let in_class = symbol
                     .scope
                     .as_deref()
                     .is_some_and(|scope| self.model.class(scope).is_some());
+                let member = symbol.structor.is_some() || symbol.is_const || method_class.is_some();
                 let position = if member {
                     index.checked_sub(2)
-                } else {
+                } else if !in_class {
                     index.checked_sub(1)
+                } else {
+                    None
                 };
                 if let Some(spelled) = position.and_then(|p| symbol.params.get(p as usize))
                     && let Some(class) = pointee_class(spelled, self.model)
@@ -1351,8 +1359,14 @@ pub(crate) fn method_class_of(
     entry: u64,
     symbol: Option<&super::demangle::ItaniumSymbol>,
 ) -> Option<(usize, i64)> {
+    // A member's symbol proves a `this` only when it is cv-qualified: a
+    // static member mangles like a non-static one. A thunk's `this` points
+    // to a subobject its symbol's scope does not place: the vtables that
+    // hold it do.
     if let Some(symbol) = symbol
         && symbol.structor.is_none()
+        && symbol.special.is_none()
+        && symbol.is_const
         && let Some(scope) = &symbol.scope
         && let Some(class) = model.class(scope)
     {
@@ -1410,6 +1424,21 @@ pub(crate) fn is_shared_base(model: &ClassModel, entry: u64, class: usize) -> Op
         .filter_map(|&(table, _)| model.vtables[table].class)
         .collect();
     (!classes.contains(&class)).then_some(classes.len())
+}
+
+/// The class whose member the symbol of the function at `entry` names,
+/// when nothing else places it: the function may be a static member, so
+/// its first parameter is `this` only as a guess.
+pub(crate) fn symbol_scope_class(
+    model: &ClassModel,
+    index: &FunctionIndex,
+    entry: u64,
+) -> Option<usize> {
+    let symbol = own_symbol(index, entry, model.format == "macho")?;
+    if symbol.structor.is_some() || symbol.special.is_some() {
+        return None;
+    }
+    model.class(symbol.scope.as_ref()?)
 }
 
 /// The classes of the vtables that hold the function at `entry` when no

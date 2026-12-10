@@ -4973,3 +4973,51 @@ fn parameter_classes_come_from_vtables_and_callers() {
         );
     }
 }
+
+/// `tests/fixtures/member_symbols` (see its README): a symbol that names a
+/// member of a class does not prove a `this` (a static member mangles
+/// like a non-static one), so the default text does not type the first
+/// parameter with the class; `--readable` does, marked. A thunk's `this`
+/// points to the base subobject the vtable that holds it places.
+#[test]
+fn a_member_symbol_alone_does_not_type_this() {
+    for (file, from_handle, thunk, base) in [
+        ("members.so", "0x1be0", "0x1c50", "0x18"),
+        ("members.dll", "0x180001070", "0x1800010c0", "0x10"),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/member_symbols")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-member-symbols-{file}"), &bytes);
+        let text = |rows: &[ExportRow], address: &str| {
+            let (_, status, text, _) = rows
+                .iter()
+                .find(|row| row.0 == address)
+                .unwrap_or_else(|| panic!("{file}: no row {address}"));
+            assert_eq!(status, "complete", "{file} {address}: {text}");
+            text.clone()
+        };
+        let rows = sweep_export_with(&cold, "store", "rows.tsv", &[]);
+        let shown = text(&rows, from_handle);
+        assert!(!shown.contains("Class_Widget"), "{file}: {shown}");
+        assert!(!shown.contains("this"), "{file}: {shown}");
+        let shown = text(&rows, thunk);
+        assert!(!shown.contains("Class_Both *this"), "{file}: {shown}");
+        assert!(
+            shown.contains(&format!(
+                "/* this: Both + {base} (inferred: Both's vtable for its base at {base} holds the function) */"
+            )),
+            "{file}: {shown}"
+        );
+        let rows = sweep_export_with(&cold, "store-readable", "readable.tsv", &["--readable"]);
+        let shown = text(&rows, from_handle);
+        assert!(
+            shown.contains("Widget::from_handle(struct Class_Widget *this /*~*/)"),
+            "{file}: {shown}"
+        );
+        assert!(shown.contains("(member symbol 1)"), "{file}: {shown}");
+    }
+}

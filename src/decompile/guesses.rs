@@ -57,17 +57,21 @@ pub enum Candidate {
     ConstructorClass,
     /// The first of several classes whose vtables hold the function.
     ClassCandidate,
+    /// `this` of a function whose symbol names a member of the class (it
+    /// may be a static member).
+    MemberSymbol,
     /// `if (v == C) break; v = v + 1;` at the end of a loop as a `for`.
     CountedLoop,
 }
 
 impl Candidate {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::LikelyVoid,
         Self::NoNanCompare,
         Self::ParameterClass,
         Self::ConstructorClass,
         Self::ClassCandidate,
+        Self::MemberSymbol,
         Self::CountedLoop,
     ];
 
@@ -79,6 +83,7 @@ impl Candidate {
             Self::ParameterClass => "parameter_class",
             Self::ConstructorClass => "constructor_class",
             Self::ClassCandidate => "class_candidate",
+            Self::MemberSymbol => "member_symbol",
             Self::CountedLoop => "counted_loop",
         }
     }
@@ -91,6 +96,7 @@ impl Candidate {
             Self::ParameterClass => "parameter class",
             Self::ConstructorClass => "constructor class",
             Self::ClassCandidate => "one of several classes",
+            Self::MemberSymbol => "member symbol",
             Self::CountedLoop => "counted loop",
         }
     }
