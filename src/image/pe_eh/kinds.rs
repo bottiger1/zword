@@ -501,7 +501,9 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
             .pe_x64_unwind_owner_extent(address)
             .map(|range| range.end - range.start)
     };
-    let identify = |rva: u64| -> Result<Proof, String> {
+    let identify = |rva: u64,
+                    by_data: &BTreeMap<u64, (ScopeKind, String)>|
+     -> Result<Proof, String> {
         let unidentified = |detail: &str| {
             format!(
                 "language handler at 0x{:x} is not identified ({detail}); expected an import or export named __C_specific_handler, __CxxFrameHandler3 or __CxxFrameHandler4, or a stack-cookie check",
@@ -521,6 +523,7 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
             imports,
             exports: &exports,
             module: module.as_ref(),
+            by_data,
         };
         let reason = match handler_kind::identify(rva, &lookup) {
             Ok(found) => {
@@ -682,6 +685,7 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
         Err("PE x64 unwind information chain is too long")
     };
 
+    let no_data = BTreeMap::new();
     let mut handler_slots: BTreeMap<u64, u32> = BTreeMap::new();
     let mut handlers = Vec::new();
     let mut owners = Vec::new();
@@ -733,7 +737,7 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
                 Some((_, word)) => {
                     let rva = dword(word, 0);
                     let slot = *handler_slots.entry(rva).or_insert_with(|| {
-                        handlers.push((rva, identify(rva)));
+                        handlers.push((rva, identify(rva, &no_data)));
                         handlers.len() as u32 - 1
                     });
                     OwnerState::Handler(slot)
@@ -754,16 +758,177 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
     }
     owners.shrink_to_fit();
     handlers.shrink_to_fit();
-    Ok(KindIndex {
+    let mut index = KindIndex {
         base,
         directory: directory_rva..directory_rva + length,
         runtime_offset,
         runtime_is_read_only,
         owners,
         handlers,
-        writes,
+        writes: writes.clone(),
         unwind_in_code,
-    })
+    };
+    // A routine identified by its owners' data must at least be what the
+    // file has at its address: its whole unwind row is original code.
+    let original_routine = |rva: u64| {
+        rows.get(&rva).is_some_and(|&end| {
+            end.checked_sub(rva)
+                .is_some_and(|length| length > 0 && reader.original_code(rva, length).is_some())
+        })
+    };
+    identify_by_owner_data(&reader, &mut index, original_routine, identify);
+    Ok(index)
+}
+
+/// Whether decoded handler data names code the handler runs or resumes:
+/// a callback, a catch funclet or a continuation.
+fn names_code(table: &ScopeTable) -> bool {
+    !table.targets.is_empty()
+        || !table.terminations.is_empty()
+        || table
+            .fh3
+            .as_ref()
+            .is_some_and(|fh3| !fh3.unwind_actions.is_empty() || !fh3.catch_functions.is_empty())
+        || table.fh4.as_ref().is_some_and(|fh4| {
+            !fh4.unwind_actions.is_empty()
+                || !fh4.catch_functions.is_empty()
+                || !fh4.catch_continuations.is_empty()
+        })
+}
+
+/// The runtime handler that reads a kind's data, and that data, for the
+/// text.
+fn reader_of(kind: ScopeKind) -> (&'static str, &'static str) {
+    match kind {
+        ScopeKind::Fh3 => ("__CxxFrameHandler3", "an FH3 FuncInfo"),
+        ScopeKind::Fh4 => ("__CxxFrameHandler4", "an FH4 FuncInfo4"),
+        _ => ("__C_specific_handler", "a C scope table"),
+    }
+}
+
+/// Identify the handlers that no name or code check identifies by the
+/// handler data of the owners that name them.
+///
+/// A statically linked runtime handler has no import or export name, and
+/// its code does more than a check can follow (it reads per-thread state,
+/// unwinds and calls back). Its owners' data is what the compiler emitted
+/// for it: when the data of every owner that names a routine decodes as
+/// exactly one kind's (an FH3 FuncInfo with its magic number, an FH4
+/// FuncInfo4 or a C scope table, each checked against its owner as for a
+/// named handler; FH3 data, which carries a magic number, decides over FH4
+/// data), and some of it names code the handler runs, the routine is taken
+/// to be that kind's runtime handler. The routine must have an unwind row
+/// whose bytes are the file's.
+/// That it reads the data as the runtime does is an assumption, and the text
+/// says so. A cookie wrapper whose delegate is such a routine is then
+/// identified by its code as before, with its cookie record; a wrapper that
+/// its code does not identify is taken by its owners' data like any other
+/// routine.
+fn identify_by_owner_data(
+    reader: &Reader<'_>,
+    index: &mut KindIndex,
+    original_routine: impl Fn(u64) -> bool,
+    identify: impl Fn(u64, &BTreeMap<u64, (ScopeKind, String)>) -> Result<Proof, String>,
+) {
+    let mut owners_of = BTreeMap::<u32, Vec<usize>>::new();
+    for (at, owner) in index.owners.iter().enumerate() {
+        if let OwnerState::Handler(slot) = owner.state
+            && index.handlers[slot as usize].1.is_err()
+        {
+            owners_of.entry(slot).or_default().push(at);
+        }
+    }
+    let mut by_data = BTreeMap::new();
+    for (slot, owners) in &owners_of {
+        let rva = index.handlers[*slot as usize].0;
+        if !original_routine(rva) {
+            continue;
+        }
+        let fits: Vec<ScopeKind> = [ScopeKind::Fh3, ScopeKind::Fh4, ScopeKind::C]
+            .into_iter()
+            .filter(|&kind| {
+                let trial = Proof {
+                    kind,
+                    cookie: CookieRecord::None,
+                    provenance: String::new(),
+                    slot: None,
+                    witnesses: Vec::new(),
+                };
+                // Every owner's data decodes, and some owner's data names
+                // code the handler runs: an empty table is no evidence.
+                let mut named = false;
+                owners.iter().all(|&at| {
+                    decode_with(reader, index, &index.owners[at], rva, &trial, None).is_ok_and(
+                        |table| {
+                            named |= names_code(&table);
+                            true
+                        },
+                    )
+                }) && named
+            })
+            .collect();
+        // An FH3 FuncInfo starts with a magic number. An FH4 FuncInfo4 has
+        // none, and the bytes of an FH3 FuncInfo can decode as one too, so
+        // FH3 data in every owner decides.
+        let kind = match fits[..] {
+            [kind] => Some(kind),
+            [ScopeKind::Fh3, ..] => Some(ScopeKind::Fh3),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            let (name, data) = reader_of(kind);
+            by_data.insert(
+                rva,
+                (
+                    kind,
+                    format!(
+                        "identified by its owners' data: the handler data of the {} owners that name it decodes as {data}{alone}, so it is taken to be {name} or a routine that reads the data as it does (assumed; its code is not checked)",
+                        owners.len(),
+                        alone = if kind == ScopeKind::Fh3 {
+                            " with its magic number"
+                        } else {
+                            " and as no other kind's"
+                        },
+                    ),
+                ),
+            );
+        }
+    }
+    if by_data.is_empty() {
+        return;
+    }
+    let delegates: BTreeMap<u64, (ScopeKind, String)> = by_data
+        .iter()
+        .map(|(rva, (kind, evidence))| {
+            (
+                *rva,
+                (
+                    *kind,
+                    format!("the routine at 0x{:x}, {evidence}", index.base + rva),
+                ),
+            )
+        })
+        .collect();
+    for slot in owners_of.keys() {
+        let (rva, found) = &mut index.handlers[*slot as usize];
+        // Its own code first, with every other routine its owners' data
+        // identifies as a possible delegate: a cookie wrapper is then
+        // identified with its record.
+        let mut others = delegates.clone();
+        others.remove(rva);
+        let by_code = identify(*rva, &others);
+        *found = match (by_code, by_data.remove(rva)) {
+            (Ok(proof), _) => Ok(proof),
+            (Err(_), Some((kind, provenance))) => Ok(Proof {
+                kind,
+                cookie: CookieRecord::None,
+                provenance,
+                slot: None,
+                witnesses: Vec::new(),
+            }),
+            (Err(reason), None) => Err(reason),
+        };
+    }
 }
 
 fn limit(count: usize, what: &'static str) -> Result<(), String> {
@@ -1087,15 +1252,52 @@ fn decode_owner(
         .try_clone()
         .map_err(|_| "PE exception metadata file failed to open")?;
     let file = ReadCache::new(file);
-    let base = index.base;
     let reader = Reader {
         file: &file,
         segments: &image.info.segments,
-        base,
+        base: index.base,
         directory: index.directory.clone(),
         writes: index.writes.as_deref(),
         unwind_in_code: index.unwind_in_code,
     };
+    match decode_with(&reader, index, owner, language_rva, proof, imports) {
+        Ok(table) => Ok(OwnerEvidence::Table { table, provenance }),
+        Err(Decoded::Note) => Ok(OwnerEvidence::Note(provenance)),
+        Err(Decoded::Error(error)) => Err(error),
+    }
+}
+
+/// What decoding an owner's handler data gives besides a table.
+enum Decoded {
+    /// The handler adds nothing to its owner: the function gets a note.
+    Note,
+    Error(String),
+}
+
+impl From<String> for Decoded {
+    fn from(error: String) -> Self {
+        Self::Error(error)
+    }
+}
+
+impl From<&str> for Decoded {
+    fn from(error: &str) -> Self {
+        Self::Error(error.to_owned())
+    }
+}
+
+/// Decode the handler data of `owner` as the data of `proof`'s handler,
+/// which starts at `language_rva`.
+fn decode_with(
+    reader: &Reader<'_>,
+    index: &KindIndex,
+    owner: &Owner,
+    language_rva: u64,
+    proof: &Proof,
+    imports: Option<&PeImportIndex>,
+) -> Result<ScopeTable, Decoded> {
+    let file = reader.file;
+    let base = index.base;
     let (start, end, unwind) = (
         u64::from(owner.start),
         u64::from(owner.end),
@@ -1139,11 +1341,11 @@ fn decode_owner(
         || !reader.immutable(runtime_rva, 12)
         || !reader.immutable(unwind, table_rva - unwind)
     {
-        return Err(format!(
+        return Err(Decoded::Error(format!(
             "the unwind row at 0x{:x} or the unwind information at 0x{:x} is writable or is written by the loader",
             base + runtime_rva,
             base + unwind
-        ));
+        )));
     }
     let mut witnesses = proof.witnesses.clone();
     let mut targets = Vec::new();
@@ -1168,7 +1370,7 @@ fn decode_owner(
         // fast-fails on every path, reads no handler data and checks no
         // cookie. It adds nothing to its owner. The stored evidence kinds
         // have no name for it, so the function gets the note and no record.
-        ScopeKind::ContinueSearch => return Ok(OwnerEvidence::Note(provenance)),
+        ScopeKind::ContinueSearch => return Err(Decoded::Note),
         ScopeKind::GsCheck => {
             let evidence = gs_check::verify_owner_data(table_rva, base, read_xdata)
                 .ok_or_else(|| {
@@ -1191,7 +1393,7 @@ fn decode_owner(
             });
             let count = dword(count, 0) as usize;
             if count > MAX_SCOPE_ROWS {
-                return Err("PE C scope table exceeds its row limit".to_owned());
+                return Err("PE C scope table exceeds its row limit".into());
             }
             let scope_size = 4 + count as u64 * 16;
             let (_, scope) = read_xdata(table_rva, scope_size)
@@ -1223,7 +1425,7 @@ fn decode_owner(
             let (offset, _) = read_xdata(table_rva, 4)
                 .ok_or_else(|| unreadable("the FuncInfo reference", table_rva))?;
             if flags & (EXCEPTION_HANDLER | UNWIND_HANDLER) == 0 {
-                return Err("PE FH3 record lacks a handler flag".to_owned());
+                return Err("PE FH3 record lacks a handler flag".into());
             }
             if proof.cookie == CookieRecord::AfterWord {
                 witnesses.push(cookie_record(table_rva + 4)?);
@@ -1277,7 +1479,7 @@ fn decode_owner(
                 bytes: pointer.to_vec(),
             });
             if flags & (EXCEPTION_HANDLER | UNWIND_HANDLER) == 0 {
-                return Err("PE FH4 record lacks a handler flag".to_owned());
+                return Err("PE FH4 record lacks a handler flag".into());
             }
             if proof.cookie == CookieRecord::AfterWord {
                 witnesses.push(cookie_record(table_rva + 4)?);
@@ -1324,7 +1526,7 @@ fn decode_owner(
         fh4: fh4_data,
         fh3: fh3_data,
     };
-    Ok(OwnerEvidence::Table { table, provenance })
+    Ok(table)
 }
 
 /// Counts for measurement: (owners, per-handler `(rva, kind or reason, owners)`).
@@ -1554,6 +1756,67 @@ mod measure {
                 });
             }
             writeln!(out, "{row}").unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod owner_data {
+    use super::*;
+
+    /// `tests/fixtures/pe_static_handlers/handlers.exe` (see `handlers.s`):
+    /// three handlers that no import or export names and whose code stores
+    /// through its arguments. The two whose owners agree are identified by
+    /// that data, the FH3 one by its magic number; the one whose owners
+    /// disagree is not.
+    #[test]
+    fn handlers_no_name_identifies_are_identified_by_their_owners_data() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/pe_static_handlers/handlers.exe");
+        let image = Image::open(&path).unwrap();
+        let index = build(&image, true).unwrap();
+        let census: BTreeMap<u64, (String, usize)> = handler_census(&index)
+            .into_iter()
+            .map(|(address, what, owners)| (address, (what, owners)))
+            .collect();
+        let found = |address: u64| census[&address].clone();
+        let assumed = "so it is taken to be";
+        assert_eq!(census.len(), 3, "{census:?}");
+        let (fh3, owners) = found(0x1_4000_1030);
+        assert_eq!(owners, 2);
+        assert_eq!(
+            fh3,
+            format!(
+                "fh3_catch: identified by its owners' data: the handler data of the 2 owners that name it decodes as an FH3 FuncInfo with its magic number, {assumed} __CxxFrameHandler3 or a routine that reads the data as it does (assumed; its code is not checked)"
+            )
+        );
+        let (c, owners) = found(0x1_4000_1040);
+        assert_eq!(owners, 2);
+        assert_eq!(
+            c,
+            format!(
+                "c_scope: identified by its owners' data: the handler data of the 2 owners that name it decodes as a C scope table and as no other kind's, {assumed} __C_specific_handler or a routine that reads the data as it does (assumed; its code is not checked)"
+            )
+        );
+        let (mixed, owners) = found(0x1_4000_1050);
+        assert_eq!(owners, 2);
+        assert!(
+            mixed.starts_with(
+                "language handler at 0x140001050 is not identified (the routine writes memory outside its own frame)"
+            ),
+            "{mixed}"
+        );
+        // An owner's evidence carries the text, as for a named handler.
+        match owner_table(&image, &index, 0x1_4000_10a0, false) {
+            Ok(OwnerEvidence::Table { table, provenance }) => {
+                assert_eq!(table.kind, ScopeKind::Fh3);
+                assert_eq!(table.fh3.as_ref().unwrap().unwind_actions, [0x1_4000_1070]);
+                assert!(
+                    provenance.starts_with("0x140001030 is identified by its owners' data: "),
+                    "{provenance}"
+                );
+            }
+            other => panic!("{other:?}"),
         }
     }
 }

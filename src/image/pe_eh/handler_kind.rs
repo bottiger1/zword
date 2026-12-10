@@ -93,6 +93,10 @@ pub(super) struct Lookup<'e, 'data> {
     /// Empty unless that name is a runtime module.
     pub exports: &'e BTreeMap<u64, PeExport>,
     pub module: Option<&'e crate::pe_metadata::PeString>,
+    /// Routines that neither a name nor their code identifies, identified
+    /// by the handler data of the owners that name them (`kinds`), with the
+    /// text that says so. A cookie wrapper may delegate to one.
+    pub by_data: &'e BTreeMap<u64, (ScopeKind, String)>,
 }
 
 /// The documented x64 runtime handlers and the data layout each defines.
@@ -189,7 +193,8 @@ pub(super) fn is_report_name(name: &str) -> bool {
 
 struct Named {
     kind: ScopeKind,
-    name: HandlerName,
+    /// `None` for a routine identified by its owners' data.
+    name: Option<HandlerName>,
     /// The provenance text of this name.
     described: String,
     witnesses: Vec<ScopeEvidence>,
@@ -441,7 +446,7 @@ impl<'data> Roles<'_, '_, 'data> {
                 "the import {}!{}, slot 0x{slot:x} (observed metadata; its code is in that module and is not examined)",
                 import.library.text, name.text
             ),
-            name: HandlerName {
+            name: Some(HandlerName {
                 source: "import",
                 library: import.library.text.clone(),
                 library_file_offset: import.library.file_offset,
@@ -451,7 +456,7 @@ impl<'data> Roles<'_, '_, 'data> {
                 slot_file_offset: Some(file_offset),
                 ordinal: None,
                 address_table_file_offset: None,
-            },
+            }),
             witnesses: vec![
                 witness(self.lookup.base, slot_rva, file_offset, bytes)?,
                 self.string_witness(name)?,
@@ -601,6 +606,14 @@ impl<'data> Roles<'_, '_, 'data> {
             named.witnesses.insert(0, thunk);
             return Ok(Some(named));
         }
+        if let Some((kind, described)) = lookup.by_data.get(&rva) {
+            return Ok(Some(Named {
+                kind: *kind,
+                name: None,
+                described: described.clone(),
+                witnesses: Vec::new(),
+            }));
+        }
         let (Some(export), Some(module)) = (lookup.exports.get(&rva), lookup.module) else {
             return Ok(None);
         };
@@ -646,7 +659,7 @@ impl<'data> Roles<'_, '_, 'data> {
             described: format!(
                 "{own}, whose code has the dispatcher's shape, which is not a proof ({shape})"
             ),
-            name: HandlerName {
+            name: Some(HandlerName {
                 source: "export",
                 library: module.text.clone(),
                 library_file_offset: module.file_offset,
@@ -656,7 +669,7 @@ impl<'data> Roles<'_, '_, 'data> {
                 slot_file_offset: None,
                 ordinal: Some(export.ordinal),
                 address_table_file_offset: Some(export.address_table_file_offset),
-            },
+            }),
             witnesses: vec![entry, name_bytes, module_bytes],
         }))
     }
@@ -1019,7 +1032,7 @@ impl<'data> Roles<'_, '_, 'data> {
                 kind: named.kind,
                 cookie: CookieRecord::None,
                 provenance: format!("named by {}", named.described),
-                name: Some(named.name),
+                name: named.name,
                 witnesses: named.witnesses,
             });
         }
@@ -1204,7 +1217,7 @@ impl<'data> Roles<'_, '_, 'data> {
                 "a cookie wrapper, by its code, in front of {}{checks}",
                 named.described
             ),
-            name: Some(named.name),
+            name: named.name,
             witnesses,
         })
     }
@@ -1240,6 +1253,7 @@ mod tests {
         imports: PeImportIndex,
         exports: BTreeMap<u64, PeExport>,
         module: Option<PeString>,
+        by_data: BTreeMap<u64, (ScopeKind, String)>,
     }
 
     fn load(fixture: &Fixture) -> Loaded {
@@ -1312,6 +1326,7 @@ mod tests {
             imports,
             exports,
             module,
+            by_data: BTreeMap::new(),
         }
     }
 
@@ -1333,6 +1348,7 @@ mod tests {
             imports: PeImportIndex::new(),
             exports: BTreeMap::new(),
             module: None,
+            by_data: BTreeMap::new(),
         }
     }
 
@@ -1370,6 +1386,7 @@ mod tests {
                 imports: &image.imports,
                 exports: &image.exports,
                 module: image.module.as_ref(),
+                by_data: &image.by_data,
             },
         )
     }
@@ -1964,6 +1981,44 @@ mod tests {
                 (kind, record, Some(("import", RUNTIME, name)))
             );
         }
+    }
+
+    /// A cookie wrapper in front of a routine that no name identifies is
+    /// identified once the routine is identified by its owners' data, and
+    /// says so; before that it is not.
+    #[test]
+    fn cookie_wrapper_in_front_of_a_routine_identified_by_owner_data() {
+        let mut image = load(&import_handlers());
+        let refused = identify_in(&image, LOCAL_WRAPPER).unwrap_err();
+        assert!(
+            refused.contains(&format!(
+                "it transfers to 0x{:x}, which is neither a named runtime handler",
+                IMAGE_BASE + LOCAL_HANDLER
+            )),
+            "{refused}"
+        );
+        image.by_data.insert(
+            LOCAL_HANDLER,
+            (
+                ScopeKind::Fh3,
+                "a routine its owners' data identifies".to_owned(),
+            ),
+        );
+        let found = identify_in(&image, LOCAL_WRAPPER).unwrap();
+        assert_eq!(
+            summary(&found),
+            (ScopeKind::Fh3, CookieRecord::AfterWord, None)
+        );
+        assert!(
+            found.provenance.starts_with(
+                "a cookie wrapper, by its code, in front of a routine its owners' data identifies; "
+            ),
+            "{}",
+            found.provenance
+        );
+        // The routine itself is answered from the same record.
+        let own = identify_in(&image, LOCAL_HANDLER).unwrap();
+        assert_eq!(summary(&own), (ScopeKind::Fh3, CookieRecord::None, None));
     }
 
     /// A stored graph warning holds at most 512 bytes, and the text is one.

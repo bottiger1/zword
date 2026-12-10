@@ -811,6 +811,54 @@ fn an_address_inside_a_chained_part_decompiles_its_owner() {
     assert!(start.get("unwind_fragment").is_none(), "{start}");
 }
 
+/// `tests/fixtures/pe_static_handlers/handlers.exe` (see its README): a
+/// language handler that the image links in itself, which no import or
+/// export names, is identified by the handler data of the functions that
+/// name it. Its owners then read as those of a named handler: a function
+/// with an FH3 cleanup state is complete, and a C scope table's `__except`
+/// shows its continuation. A handler whose owners' data disagree stays
+/// unidentified, and its owners partial.
+#[test]
+fn language_handlers_linked_in_are_identified_by_their_owners_data() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/pe_static_handlers/handlers.exe"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-pe-static-handlers", &bytes);
+    let answer = |address: &str| {
+        let answer = cold.cold("decompile", &[address]);
+        settled(&answer);
+        (
+            answer["status"].as_str().unwrap().to_owned(),
+            answer["pseudocode"].as_str().unwrap().to_owned(),
+        )
+    };
+    for owner in ["0x140001090", "0x1400010a0"] {
+        let (status, text) = answer(owner);
+        assert_eq!(status, "complete", "{owner}: {text}");
+    }
+    for (owner, continuation, value) in [
+        ("0x1400010c0", "0x1400010ce", "0xffffffff"),
+        ("0x1400010e0", "0x1400010f1", "0xfffffffe"),
+    ] {
+        let (status, text) = answer(owner);
+        assert_eq!(status, "complete", "{owner}: {text}");
+        assert!(
+            text.contains(&format!(
+                "__except (1) continues at exception_continuation_{}",
+                &continuation[2..]
+            )),
+            "{text}"
+        );
+        assert!(text.contains(&format!("    return {value};\n")), "{text}");
+    }
+    for owner in ["0x140001100", "0x140001110"] {
+        let (status, text) = answer(owner);
+        assert_eq!(status, "partial", "{owner}: {text}");
+    }
+}
+
 /// `tests/fixtures/elf_cold/cold.so` (see its README): a cold part its
 /// function jumps into prints as one line naming the function. So does a
 /// part entered only from the function's landing pads: the function's text

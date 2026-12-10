@@ -51,6 +51,9 @@ pub(super) const QUIET: u64 = 0x1f2250;
 pub(super) const FH4_WRAPPER: u64 = 0x5d6100;
 pub(super) const C_WRAPPER: u64 = 0x5d6190;
 pub(super) const FH3_WRAPPER: u64 = 0x5d6220;
+/// A cookie wrapper in front of a local routine that no name identifies.
+pub(super) const LOCAL_WRAPPER: u64 = 0x5d62b0;
+pub(super) const LOCAL_HANDLER: u64 = 0x5d6340;
 pub(super) const INLINE_HANDLER: u64 = 0x1f3380;
 pub(super) const CALL_HELPER_HANDLER: u64 = 0x1f33c0;
 pub(super) const CALL_HELPER: u64 = 0x1f3420;
@@ -261,6 +264,13 @@ pub(super) fn import_handlers() -> Fixture {
             true,
         ),
         wrapper(FH3_WRAPPER, COMMON, Delegate::Call(FH3_THUNK), false),
+        wrapper(LOCAL_WRAPPER, COMMON, Delegate::Call(LOCAL_HANDLER), false),
+        // mov [rcx+8],rdx; mov eax,1; ret: it stores through a pointer, so
+        // its code does not identify it.
+        bytes(
+            LOCAL_HANDLER,
+            &[0x48, 0x89, 0x51, 8, 0xb8, 1, 0, 0, 0, 0xc3],
+        ),
         thunk(C_THUNK, HANDLER_SLOTS[0]),
         thunk(FH4_THUNK, HANDLER_SLOTS[1]),
         thunk(FH3_THUNK, HANDLER_SLOTS[2]),
