@@ -859,6 +859,49 @@ fn language_handlers_linked_in_are_identified_by_their_owners_data() {
     }
 }
 
+/// Microsoft x64 passes the Nth argument in the Nth integer register or in
+/// XMM N. When a caller sets both registers of a position, the code of a
+/// direct callee decides which one it takes: the one it reads at entry.
+/// Through a pointer nothing decides, and the function stays partial.
+#[test]
+fn a_direct_callee_decides_a_position_both_its_registers_claim() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/pe_float_positions/positions.exe"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-pe-float-positions", &bytes);
+    let answer = |address: &str| {
+        let answer = cold.cold("decompile", &[address]);
+        settled(&answer);
+        (
+            answer["status"].as_str().unwrap().to_owned(),
+            answer["pseudocode"].as_str().unwrap().to_owned(),
+        )
+    };
+    for (caller, call) in [
+        (
+            "0x140001080",
+            "    sub_140001030(2, /*float*/ rcx->field_20, v1);\n",
+        ),
+        ("0x1400010c0", "    sub_140001050(2, v1, v1);\n"),
+        (
+            "0x140001150",
+            "    sub_140001070(rcx, /*float*/ __float_bits(",
+        ),
+    ] {
+        let (status, text) = answer(caller);
+        assert_eq!(status, "complete", "{caller}: {text}");
+        assert!(text.contains(call), "{caller}: {text}");
+    }
+    let (status, text) = answer("0x140001110");
+    assert_eq!(status, "partial", "{text}");
+    assert!(
+        text.contains("floating-point call argument is not rendered"),
+        "{text}"
+    );
+}
+
 /// `tests/fixtures/elf_cold/cold.so` (see its README): a cold part its
 /// function jumps into prints as one line naming the function. So does a
 /// part entered only from the function's landing pads: the function's text
@@ -1704,15 +1747,15 @@ fn variables_read_only_as_one_vector_type_are_declared_with_it() {
     let text = &row.2;
     for expected in [
         "    __m128d v44;",
-        "    __m128d v87;",
+        "    __m128d v89;",
         "        v44 = _mm_setzero_pd();",
-        "v87 = (__m128d)v91;",
-        "if (_mm_cvtsd_f64(v87) != 0.0) {",
+        "v89 = (__m128d)v93;",
+        "if (_mm_cvtsd_f64(v89) != 0.0) {",
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
     assert!(!text.contains("(__m128d)0;"), "{text}");
-    assert!(!text.contains("_mm_cvtsd_f64((__m128d)v87)"), "{text}");
+    assert!(!text.contains("_mm_cvtsd_f64((__m128d)v89)"), "{text}");
 }
 
 /// The text of the row at `address`, which must be complete.

@@ -1502,8 +1502,15 @@ fn float_held(function: &Function, arg: &Arg) -> Held {
 /// temporary of that computation or the argument. Either may be the
 /// argument; [`float_arguments`] shows the integer register, and the
 /// function keeps its floating-point issue. A position past the list
-/// needs no argument, and its XMM register is a temporary.
-pub(super) fn ambiguous_floats(function: &Function, site: &CallSite, args: &[RecoveredArg]) -> u8 {
+/// needs no argument, and its XMM register is a temporary, as it is when
+/// the callee's own code reads the integer register of the position and
+/// not the XMM register (`reads`, from [`positional_reads`]).
+pub(super) fn ambiguous_floats(
+    function: &Function,
+    site: &CallSite,
+    args: &[RecoveredArg],
+    reads: u32,
+) -> u8 {
     if site.convention != Some(CallConvention::MicrosoftX64) {
         return 0;
     }
@@ -1531,7 +1538,10 @@ pub(super) fn ambiguous_floats(function: &Function, site: &CallSite, args: &[Rec
                 && matches!(shown.place, ArgPlace::Register(var)
                     if function.var_name(var) == *integer_root)
         });
+        let integer_read = reads & (1 << index) != 0
+            && reads >> super::callee_reads::FLOAT_READS_SHIFT & (1 << index) == 0;
         if !shown
+            || integer_read
             || !arg.spare
             || float_held(function, arg) != Held::Set
             || float_lane(function, arg.value).is_none()
@@ -1549,6 +1559,30 @@ pub(super) fn ambiguous_floats(function: &Function, site: &CallSite, args: &[Rec
         }
     }
     mask
+}
+
+/// Microsoft x64: what the direct callee of `site` reads at entry
+/// ([`CalleeSource::argument_reads`], XMM N at bit
+/// `callee_reads::FLOAT_READS_SHIFT + N`), asked when the call has an XMM
+/// argument register. The callee's own code settles a position its XMM
+/// register and its integer register both claim: compiled code reads
+/// only the register its parameter of that position is passed in. Zero
+/// for any other call.
+fn positional_reads(function: &Function, site: &CallSite, callees: &dyn CalleeSource) -> u32 {
+    let Target::Direct { address } = site.target else {
+        return 0;
+    };
+    if site.convention != Some(CallConvention::MicrosoftX64)
+        || !super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS
+            .iter()
+            .filter_map(|root| register(function, root))
+            .any(|var| site.args.iter().any(|arg| arg.loc == ArgLoc::Register(var)))
+    {
+        return 0;
+    }
+    callees
+        .argument_reads(address, CallConvention::MicrosoftX64)
+        .unwrap_or(0)
 }
 
 /// Whether an instruction of the function reads `value` as an operand:
@@ -1636,6 +1670,11 @@ pub(super) fn leftover(function: &Function, value: ValueId, at_return: bool) -> 
 /// `this` on in RCX) or a leftover, it is shown instead and the position
 /// is ambiguous ([`ambiguous_floats`]).
 ///
+/// A direct callee of the image decides a position its own code settles:
+/// one whose body reads XMM N as a number and not the integer register of
+/// that position takes the floating-point argument there (`reads`, from
+/// `callee_reads`), whatever the integer register holds.
+///
 /// Each entry is the register's argument record, the value shown, its
 /// lane, and whether it is uncertain.
 fn float_arguments<'a>(
@@ -1643,6 +1682,7 @@ fn float_arguments<'a>(
     site: &'a CallSite,
     convention: CallConvention,
     state: &[Option<(&Arg, Held)>],
+    reads: u32,
 ) -> Vec<Option<(&'a Arg, ValueId, FloatLane, bool)>> {
     if convention != CallConvention::MicrosoftX64 {
         return Vec::new();
@@ -1660,6 +1700,11 @@ fn float_arguments<'a>(
                 return None;
             }
             let (value, lane) = float_lane(function, arg.value)?;
+            if reads >> super::callee_reads::FLOAT_READS_SHIFT & (1 << index) != 0
+                && reads & (1 << index) == 0
+            {
+                return Some((arg, value, lane, false));
+            }
             // A register that may be a temporary gives way to an integer
             // register the position has at all, also one that still holds
             // the function's entry value (`this` handed on to a method).
@@ -3306,7 +3351,8 @@ fn ordered_arguments(
             (held != Held::Unknown).then_some((arg, held))
         })
         .collect();
-    let floats = float_arguments(function, site, convention, &state);
+    let reads = positional_reads(function, site, callees);
+    let floats = float_arguments(function, site, convention, &state, reads);
     // A C++ symbol that leaves a `this` or a hidden result pointer open
     // bounds what the caller's registers show: positions below the least
     // count are arguments, and none past the most. A call that sets no
@@ -3866,7 +3912,12 @@ fn describe(
         arity = Source::Summary;
     }
     let (arg_strings, arg_symbols) = constant_arguments(&args, function, callees, &selector);
-    let float_withheld = ambiguous_floats(function, site, &args);
+    let float_withheld = ambiguous_floats(
+        function,
+        site,
+        &args,
+        positional_reads(function, site, callees),
+    );
     RecoveredCall {
         float_withheld,
         instruction,

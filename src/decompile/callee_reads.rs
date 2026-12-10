@@ -93,10 +93,11 @@ pub struct BodyReads {
     pub stack_forwarded: Vec<u64>,
 }
 
-/// System V: the bit of [`BodyReads::direct`] for XMM0. XMM N is bit
-/// `FLOAT_READS_SHIFT + N`, set when the body reads that register's entry
-/// value as a number (`float_reads`). Floating-point registers are not
-/// followed into forwarded functions.
+/// System V and Microsoft x64: the bit of [`BodyReads::direct`] for XMM0.
+/// XMM N is bit `FLOAT_READS_SHIFT + N`, set when the body reads that
+/// register's entry value as a number (`float_reads`): XMM0 to XMM7 under
+/// System V, XMM0 to XMM3 (the argument registers) under Microsoft x64.
+/// Floating-point registers are not followed into forwarded functions.
 pub const FLOAT_READS_SHIFT: u32 = 16;
 
 impl BodyReads {
@@ -320,8 +321,14 @@ pub fn body_reads(
     result.forwarded = forwarded;
     (result.stack, result.stack_stored) = stack_reads(function, convention);
     result.stack_forwarded = stack_forwarded(function, convention, tail_jumps);
-    if convention == CallConvention::SysvAmd64 {
-        result.direct |= u32::from(float_reads(function, &used)) << FLOAT_READS_SHIFT;
+    match convention {
+        CallConvention::SysvAmd64 => {
+            result.direct |= u32::from(float_reads(function, &used)) << FLOAT_READS_SHIFT;
+        }
+        CallConvention::MicrosoftX64 => {
+            result.direct |= u32::from(float_reads(function, &used) & 0xf) << FLOAT_READS_SHIFT;
+        }
+        _ => {}
     }
     result
 }

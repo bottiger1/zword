@@ -488,7 +488,7 @@ fn a_body_read_while_the_capture_failed_is_not_remembered() {
 }
 
 #[test]
-fn system_v_floating_point_registers_read_at_entry_are_read() {
+fn floating_point_argument_registers_read_at_entry_are_read() {
     // rax = low half of XMM1 + 1 reads XMM1. Writing XMM0's low half over
     // its upper lanes and reading the result back reads none of XMM0's
     // entry value as a number.
@@ -501,9 +501,23 @@ fn system_v_floating_point_registers_read_at_entry_are_read() {
     let found = reads(&ir, CallConvention::SysvAmd64);
     assert_eq!(found.direct >> FLOAT_READS_SHIFT, 0b10);
     assert_eq!(found.direct & ((1 << FLOAT_READS_SHIFT) - 1), 0);
-    // Microsoft x64 bodies answer for their integer registers only.
+    // Microsoft x64 bodies answer for XMM0 to XMM3, its argument
+    // registers: a read of XMM5 is none.
     assert_eq!(
         reads(&ir, CallConvention::MicrosoftX64).direct >> FLOAT_READS_SHIFT,
-        0
+        0b10
+    );
+    let ir = program(vec![
+        write("rax", add(read("xmm5"), constant(1))),
+        write("rcx", add(read("xmm3"), constant(1))),
+        ret(),
+    ]);
+    assert_eq!(
+        reads(&ir, CallConvention::MicrosoftX64).direct >> FLOAT_READS_SHIFT,
+        0b1000
+    );
+    assert_eq!(
+        reads(&ir, CallConvention::SysvAmd64).direct >> FLOAT_READS_SHIFT,
+        0b10_1000
     );
 }
