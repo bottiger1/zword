@@ -559,7 +559,21 @@ fn float_results_are_kept_only_where_nothing_uses_the_register() {
         slots: vec![slot],
         ..ResultPaths::default()
     };
+    // 0x50 to 0x53 return what the next one leaves, and 0x54 writes the
+    // register: five functions, the depth followed; 0x56 returns what
+    // 0x55 leaves, and 0x55 0x50's, two more.
     let table = |address: u64| match address {
+        0x50..=0x53 => Some(body(paths(
+            false,
+            false,
+            &[address + 1],
+            false,
+            false,
+            &[address + 1],
+        ))),
+        0x54 => Some(body(paths(true, false, &[], false, true, &[]))),
+        0x55 => Some(body(paths(false, false, &[0x50], false, false, &[0x50]))),
+        0x56 => Some(body(paths(false, false, &[0x55], false, false, &[0x55]))),
         0x28 => Some(body(through_slot(0x98))),
         0x29 => Some(body(through_slot(0x97))),
         0xa => Some(body(paths(true, false, &[], false, true, &[]))),
@@ -613,6 +627,9 @@ fn float_results_are_kept_only_where_nothing_uses_the_register() {
     assert_eq!(xmm0(0x27), Some((0, 1)));
     assert_eq!(xmm0(0x28), Some((0, 1)));
     assert_eq!(xmm0(0x29), Some((1, 0)));
+    assert_eq!(MAX_RESULT_DEPTH, 5);
+    assert_eq!(xmm0(0x50), Some((1, 0)));
+    assert_eq!(xmm0(0x56), Some((0, 0)));
     assert_eq!(xmm0(0x13), None);
 }
 
@@ -644,8 +661,8 @@ fn a_function_returns_an_integer_where_it_makes_rax_on_every_return() {
     // 0x30 makes RAX; 0x31 returns it as it came on one path; 0x32 hands
     // on 0x30's; 0x33 0x31's; 0x34 makes RAX and XMM0 on every return;
     // 0x35 hands on an import's; 0x36 has an instruction of unknown effect;
-    // 0x37 makes it or hands on its own; 0x38 never returns. 0x40 to 0x43
-    // hand on the next one's, and 0x43 makes it; 0x44 hands on 0x40's,
+    // 0x37 makes it or hands on its own; 0x38 never returns. 0x40 to 0x45
+    // hand on the next one's, and 0x45 makes it; 0x46 hands on 0x40's,
     // past the depth limit.
     let table = |address: u64| match address {
         0x30 => Some(body(&unknown, rax(true, false, &[], false))),
@@ -660,14 +677,16 @@ fn a_function_returns_an_integer_where_it_makes_rax_on_every_return() {
         0x40 => Some(body(&unknown, rax(false, false, &[0x41], false))),
         0x41 => Some(body(&unknown, rax(false, false, &[0x42], false))),
         0x42 => Some(body(&unknown, rax(false, false, &[0x43], false))),
-        0x43 => Some(body(&unknown, rax(true, false, &[], false))),
-        0x44 => Some(body(&unknown, rax(false, false, &[0x40], false))),
+        0x43 => Some(body(&unknown, rax(false, false, &[0x44], false))),
+        0x44 => Some(body(&unknown, rax(false, false, &[0x45], false))),
+        0x45 => Some(body(&unknown, rax(true, false, &[], false))),
+        0x46 => Some(body(&unknown, rax(false, false, &[0x40], false))),
         _ => None,
     };
     let import = |address: u64| (address == 0x99).then_some(super::Import::Convention);
     let integer =
         |address: u64| resolve_float_results(address, table, import).map(|found| found.integer);
-    assert_eq!(MAX_DEPTH, 3);
+    assert_eq!(MAX_RESULT_DEPTH, 5);
     for (address, expected) in [
         (0x30, true),
         (0x31, false),
@@ -679,7 +698,7 @@ fn a_function_returns_an_integer_where_it_makes_rax_on_every_return() {
         (0x37, true),
         (0x38, true),
         (0x40, true),
-        (0x44, false),
+        (0x46, false),
     ] {
         assert_eq!(integer(address), Some(expected), "{address:#x}");
     }

@@ -65,6 +65,10 @@ const LIMITS: Limits = Limits {
 const WORK_BUDGET: u64 = 500_000;
 /// Functions a chain of forwarding wrappers is followed through.
 pub const MAX_DEPTH: usize = 3;
+/// Functions a chain of callees is followed through for what they leave in
+/// the result registers ([`resolve_float_results`]): any function a callee
+/// calls decides that, so the chains are longer than wrapper chains.
+pub const MAX_RESULT_DEPTH: usize = 5;
 /// Function bodies one answer looks at, the queried one included: each
 /// body may forward to many functions, so the depth alone does not bound
 /// the work of one query.
@@ -117,7 +121,7 @@ pub struct FloatResults {
     /// written on every return: the function returns an integer (or
     /// nothing), not a double. False where that is not known: a path that
     /// returns RAX as it came, or what an import, a call through a pointer
-    /// or a function past [`MAX_DEPTH`] left there.
+    /// or a function past [`MAX_RESULT_DEPTH`] left there.
     pub integer: bool,
 }
 
@@ -1424,7 +1428,7 @@ pub fn is_stack_probe(name: &str) -> bool {
 /// that returns leaves the entry value or what a callee that keeps it
 /// left, and every function it calls keeps it. Otherwise it is unknown: an
 /// instruction of unknown effect, code not found, a callee without an
-/// answer, beyond [`MAX_DEPTH`] steps or [`MAX_BODIES`] bodies. `None`
+/// answer, beyond [`MAX_RESULT_DEPTH`] steps or [`MAX_BODIES`] bodies. `None`
 /// when `entry` has no answer.
 pub fn resolve_float_results(
     entry: u64,
@@ -1496,7 +1500,7 @@ pub fn resolve_float_results(
                 kept |= paths.via.contains(&destination);
                 continue;
             }
-            if chain.len() >= MAX_DEPTH {
+            if chain.len() >= MAX_RESULT_DEPTH {
                 unknown = true;
                 continue;
             }
@@ -1565,7 +1569,7 @@ pub fn resolve_float_results(
             if chain.contains(&destination) || destination == entry {
                 continue;
             }
-            if chain.len() >= MAX_DEPTH {
+            if chain.len() >= MAX_RESULT_DEPTH {
                 return false;
             }
             chain.push(entry);
