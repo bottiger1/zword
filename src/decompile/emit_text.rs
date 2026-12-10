@@ -8089,12 +8089,22 @@ fn emit_with(
     // A `uint128_t` variable or parameter that the text reads only as one
     // vector type is declared as that type: the text is printed again with
     // it (the reads lose their casts), which may let another one follow.
+    // Only one printing is held at a time: the one replaced is released
+    // first, and printed again from its inputs in the rare case that the
+    // new one is given up.
     for _ in 0..3 {
         let Some(retyped) = printer.retyped() else {
             break;
         };
-        let next = print(printer.hoisted.clone(), printer.condensed.clone(), retyped);
-        if next.fold_failed || next.escaped != printer.escaped {
+        let hoisted = printer.hoisted.clone();
+        let condensed = printer.condensed.clone();
+        let escaped = std::mem::take(&mut printer.escaped);
+        let kept = std::mem::replace(&mut printer.vectors, retyped.clone());
+        drop(printer);
+        let next = print(hoisted.clone(), condensed.clone(), retyped);
+        if next.fold_failed || next.escaped != escaped {
+            drop(next);
+            printer = print(hoisted, condensed, kept);
             break;
         }
         printer = next;
