@@ -19,8 +19,10 @@
 //!   from the stack pointer, other than as an escaped frame address plus
 //!   an index proven never negative (`stack_derived`): a negative index, a
 //!   realigned (`and rsp, -16`), variably
-//!   lowered (`sub rsp, rax`) or merged stack pointer may reach any byte
-//!   of the frame. No pointer the function was given or
+//!   lowered (`sub rsp, rax`) or merged stack pointer, or a load that may
+//!   read back such a value stored in memory (a pointer variable at -O0, a
+//!   pointer to it, one kept in a global), may reach any byte of the frame.
+//!   No pointer the function was given or
 //!   loads can then reach those bytes, and a constant address is in the
 //!   image, not on the stack. This rests on the assumption the stack-save
 //!   rules already count: nothing reaches a frame slot through a pointer
@@ -177,6 +179,64 @@ fn stack_derived(function: &Function, sp: VarId) -> Vec<Derivation> {
     }
     let entry_based =
         |id: ValueId| matches!(split(function, id), Some((Base::Entry(var), _)) if var == sp);
+    // A value computed from the stack pointer that is stored in memory and
+    // loaded back (a pointer variable at -O0, a spill, a pointer kept
+    // through another) may reach any byte of the frame: a load of a frame
+    // slot such a value is stored in, any load through an address computed
+    // from the stack pointer while one is, and any load at all once one is
+    // stored at another address (a global, a caller's object, a variable
+    // frame index).
+    let slot = |id: ValueId| match split(function, id) {
+        Some((Base::Entry(var), offset)) if var == sp => Some(offset),
+        _ => None,
+    };
+    let mut spilled: Vec<i128> = Vec::new();
+    let mut anywhere = false;
+    loop {
+        propagate(function, &users, &mut state, &mut work, entry_based);
+        let mut changed = false;
+        for value in &function.values {
+            if let Op::Store { addr, v, .. } = value.op
+                && state[v as usize] != Derivation::None
+            {
+                match slot(addr) {
+                    Some(offset) if !spilled.contains(&offset) => spilled.push(offset),
+                    Some(_) => {}
+                    None => anywhere = true,
+                }
+            }
+        }
+        for (id, value) in function.values.iter().enumerate() {
+            let Op::Load { addr, .. } = value.op else {
+                continue;
+            };
+            let reads = anywhere
+                || match slot(addr) {
+                    Some(offset) => spilled.contains(&offset),
+                    None => !spilled.is_empty() && state[addr as usize] != Derivation::None,
+                };
+            if reads && state[id] != Derivation::Stack {
+                state[id] = Derivation::Stack;
+                work.push(id as ValueId);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    state
+}
+
+/// Raise the `Derivation` of the users of every value in `work` to a fixed
+/// point.
+fn propagate(
+    function: &Function,
+    users: &[Vec<ValueId>],
+    state: &mut [Derivation],
+    work: &mut Vec<ValueId>,
+    entry_based: impl Fn(ValueId) -> bool,
+) {
     while let Some(id) = work.pop() {
         for &user in &users[id as usize] {
             let value = function.value(user);
@@ -251,7 +311,6 @@ fn stack_derived(function: &Function, sp: VarId) -> Vec<Derivation> {
             }
         }
     }
-    state
 }
 
 impl Aliasing {

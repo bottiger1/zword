@@ -1141,6 +1141,246 @@ impl Pass<'_> {
         Some(range.unwrap_or((0, 0)))
     }
 
+    /// What the function reaches through frame addresses it keeps in its
+    /// own frame and loads back (a pointer variable at -O0, a spill, a
+    /// pointer to a pointer, a pointer kept in a frame structure): for each
+    /// access through a loaded value, or a constant step of one, the entry
+    /// offset of the address stored and the bytes reached (`[low, high)`);
+    /// and for each variable index proven never negative
+    /// ([`Pass::derived`]) added to a loaded value, pointing at or above
+    /// the address stored, the range from that address to the highest
+    /// offset reached, which keeps the memory from there up.
+    ///
+    /// A frame slot holds the frame addresses stored in it, at a constant
+    /// frame address or through a loaded one; a 64-bit load of it, at a
+    /// constant frame address or through a loaded one, is each of them.
+    /// Joins and widenings of a loaded value are followed. Passing one to a
+    /// call, comparing it, subtracting it from another value, cutting it or
+    /// printing it whole reaches nothing more than the address let go of
+    /// already does.
+    ///
+    /// None where the function may reach a frame slot by a way not
+    /// followed: any other use of a loaded value (an index that may be
+    /// negative, a variable subtracted, a mask, an intrinsic); a frame
+    /// address stored at a variable frame address; a 64-bit load at a
+    /// variable frame address while a frame slot holds a frame address; or
+    /// a frame address stored anywhere but the frame (a global, a caller's
+    /// object), when the function makes any 64-bit load that may read it
+    /// back (one not at a frame address, nor at another constant address).
+    fn reloaded(&self, sp: VarId) -> Option<Reloaded> {
+        const MAX_RELOADS: usize = 256;
+        let function = self.function;
+        let offset = |id: ValueId| super::calls::entry_stack_offset(function, id, sp);
+        let constant = |id: ValueId| match function.value(id).op {
+            Op::Const(constant) => Some(constant.get() as u64 as i64),
+            _ => None,
+        };
+        // The frame addresses each slot holds (offset stored, step), and
+        // the 64-bit loads of each slot.
+        let mut contents: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
+        let mut loaders: HashMap<i64, Vec<ValueId>> = HashMap::new();
+        for (index, value) in function.values.iter().enumerate() {
+            if let Op::Load { addr, .. } = value.op
+                && value.bits == 64
+                && let Some(slot) = offset(addr)
+            {
+                loaders.entry(slot).or_default().push(index as ValueId);
+            }
+        }
+        // (loaded value, offset of the address stored, step from it).
+        let mut work: Vec<(ValueId, i64, i64)> = Vec::new();
+        let spill = |contents: &mut HashMap<i64, Vec<(i64, i64)>>,
+                     loaders: &HashMap<i64, Vec<ValueId>>,
+                     work: &mut Vec<(ValueId, i64, i64)>,
+                     slot: i64,
+                     kept: (i64, i64)| {
+            let held = contents.entry(slot).or_default();
+            if held.contains(&kept) {
+                return;
+            }
+            held.push(kept);
+            for &load in loaders.get(&slot).map_or(&[][..], Vec::as_slice) {
+                work.push((load, kept.0, kept.1));
+            }
+        };
+        for value in &function.values {
+            if let Op::Store { addr, v, .. } = value.op
+                && let (Some(slot), Some(base)) = (offset(addr), offset(v))
+            {
+                spill(&mut contents, &loaders, &mut work, slot, (base, 0));
+            }
+        }
+        // Where each loaded value may point.
+        let mut known: HashMap<ValueId, Vec<(i64, i64)>> = HashMap::new();
+        let mut reached: Vec<(i64, i64, i64)> = Vec::new();
+        let mut indexed: Vec<(i64, i64)> = Vec::new();
+        let mut steps = 0usize;
+        while let Some((id, base, step)) = work.pop() {
+            let at = known.entry(id).or_default();
+            if at.contains(&(base, step)) {
+                continue;
+            }
+            steps += 1;
+            if steps > MAX_RELOADS {
+                return None;
+            }
+            at.push((base, step));
+            for &user in self.printed.get(&id).map_or(&[][..], Vec::as_slice) {
+                let reader = match user {
+                    User::Value(reader) => reader,
+                    User::Argument | User::Whole(_) => continue,
+                };
+                if let Some(bits) = self.access_width(reader, id) {
+                    let low = base.checked_add(step)?;
+                    reached.push((base, low, low.checked_add(i64::from(bits.div_ceil(8)))?));
+                    match function.value(reader).op {
+                        // A load of the slot through its address.
+                        Op::Load { .. } if bits == 64 => {
+                            let list = loaders.entry(low).or_default();
+                            if !list.contains(&reader) {
+                                list.push(reader);
+                                for &kept in contents.get(&low).map_or(&[][..], Vec::as_slice) {
+                                    work.push((reader, kept.0, kept.1));
+                                }
+                            }
+                        }
+                        // A frame address stored through it.
+                        Op::Store { v, .. } => {
+                            let mut kept: Vec<(i64, i64)> =
+                                known.get(&v).cloned().unwrap_or_default();
+                            kept.extend(offset(v).map(|base| (base, 0)));
+                            for kept in kept {
+                                spill(&mut contents, &loaders, &mut work, low, kept);
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                match function.value(reader).op {
+                    Op::Bin(BinaryOp::Add, a, b) => {
+                        let other = if a == id { b } else { a };
+                        match constant(other) {
+                            Some(more) => work.push((reader, base, step.checked_add(more)?)),
+                            None => {
+                                let (low, high) = self.derived(reader, id)?;
+                                if step.checked_add(low)? < 0 {
+                                    return None;
+                                }
+                                indexed.push((base, base.checked_add(step)?.checked_add(high)?));
+                            }
+                        }
+                    }
+                    Op::Bin(BinaryOp::Subtract, a, b) if a == id && b != id => {
+                        work.push((reader, base, step.checked_sub(constant(b)?)?));
+                    }
+                    // Kept in a frame slot, at a constant frame address or
+                    // through a loaded one (the stores through one are
+                    // followed from its side).
+                    Op::Store { addr, v, .. } if v == id && addr != id => {
+                        if let Some(slot) = offset(addr) {
+                            spill(&mut contents, &loaders, &mut work, slot, (base, step));
+                        } else {
+                            let at: Vec<(i64, i64)> = known.get(&addr).cloned().unwrap_or_default();
+                            for (other, more) in at {
+                                let slot = other.checked_add(more)?;
+                                spill(&mut contents, &loaders, &mut work, slot, (base, step));
+                            }
+                        }
+                    }
+                    // A join may be the loaded value; a widening (a move to
+                    // a vector register) holds it in its low bits.
+                    Op::Phi { .. } | Op::Ext { signed: false, .. } => {
+                        work.push((reader, base, step))
+                    }
+                    // A distance from another pointer, a comparison, its low
+                    // bits: no address.
+                    Op::Bin(BinaryOp::Subtract, a, b) if b == id && a != id => {}
+                    Op::Cmp { .. } | Op::Extract { .. } => {}
+                    _ if self.passes(reader, id) => {}
+                    _ => return None,
+                }
+            }
+        }
+        // What is not followed: a frame address stored at an address that
+        // is neither a frame slot nor a loaded frame address.
+        let followed = |id: ValueId| offset(id).is_some() || known.contains_key(&id);
+        let frame_related = |id: ValueId| self.frame_related(id, sp, &known);
+        // The constant addresses frame addresses were stored at (None for
+        // another address).
+        let mut escaped: Vec<Option<u128>> = Vec::new();
+        for value in &function.values {
+            if let Op::Store { addr, v, .. } = value.op
+                && followed(v)
+                && !followed(addr)
+            {
+                if frame_related(addr) {
+                    return None;
+                }
+                escaped.push(match function.value(addr).op {
+                    Op::Const(constant) => Some(constant.get()),
+                    _ => None,
+                });
+            }
+        }
+        let held = contents.values().any(|kept| !kept.is_empty());
+        for value in &function.values {
+            let Op::Load { addr, .. } = value.op else {
+                continue;
+            };
+            if value.bits != 64 || followed(addr) {
+                continue;
+            }
+            if held && frame_related(addr) {
+                return None;
+            }
+            let other_constant = match function.value(addr).op {
+                Op::Const(constant) => escaped
+                    .iter()
+                    .all(|&at| at.is_some_and(|at| at != constant.get())),
+                _ => false,
+            };
+            if !escaped.is_empty() && !other_constant {
+                return None;
+            }
+        }
+        Some((reached, indexed))
+    }
+
+    /// Whether `id` is computed from the stack pointer or from a loaded
+    /// frame address: a frame address, a sum, step or join of one. True too
+    /// where the computation is too large to follow.
+    fn frame_related(
+        &self,
+        id: ValueId,
+        sp: VarId,
+        known: &HashMap<ValueId, Vec<(i64, i64)>>,
+    ) -> bool {
+        const MAX_VALUES: usize = 64;
+        let mut seen: Vec<ValueId> = Vec::new();
+        let mut work = vec![id];
+        while let Some(id) = work.pop() {
+            if seen.contains(&id) {
+                continue;
+            }
+            if seen.len() >= MAX_VALUES {
+                return true;
+            }
+            seen.push(id);
+            if known.contains_key(&id) {
+                return true;
+            }
+            match &self.function.value(id).op {
+                Op::LiveIn(var) if *var == sp => return true,
+                Op::Bin(_, a, b) => work.extend([*a, *b]),
+                Op::Ext { v, .. } | Op::Extract { v, .. } => work.push(*v),
+                Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Whether `id` is an integer operation the text prints as one: given to
     /// a pointer variable, it is converted by a cast.
     fn integer(&self, id: ValueId) -> bool {
@@ -1560,6 +1800,10 @@ pub(crate) fn never_negative(function: &Function, id: ValueId) -> bool {
     value_bound(function, id, 0).is_some_and(|bits| bits < u32::from(function.value(id).bits))
 }
 
+/// What [`Pass::reloaded`] finds: the bytes reached through loaded frame
+/// addresses (offset stored, low, high) and the ranges indexed from them.
+type Reloaded = (Vec<(i64, i64, i64)>, Vec<(i64, i64)>);
+
 /// Recursion depth of [`value_bound`].
 const MAX_BOUND_DEPTH: usize = 12;
 
@@ -1766,6 +2010,9 @@ impl Pass<'_> {
         // lowest and highest offset of the pointers computed from them.
         let mut arith: Vec<(i64, i64)> = Vec::new();
         let mut frame_ok = sp.is_some() && frame.is_some();
+        // Bytes reached through frame addresses loaded back from the frame:
+        // the offset let go of and the range reached from it.
+        let mut reloads: Vec<(i64, i64, i64)> = Vec::new();
         let mut seen: HashMap<ValueId, ()> = HashMap::new();
         for block in &function.blocks {
             for &id in block.phis.iter().chain(&block.body) {
@@ -1859,6 +2106,17 @@ impl Pass<'_> {
                     }
                 }
             }
+            // A frame address kept in a frame slot and loaded back (a pointer
+            // variable at -O0): what is reached through the loaded value
+            // must stay inside the object the address was let go of as, or
+            // be the memory from it up.
+            match self.reloaded(sp) {
+                Some((reached, indexed)) => {
+                    reloads = reached;
+                    arith.extend(indexed);
+                }
+                None => frame_ok = false,
+            }
             // A slot promoted to a value of its own is no plain memory, and
             // an instruction whose effects on memory are not modeled may
             // write any. One that changes registers only reaches no slot.
@@ -1871,10 +2129,19 @@ impl Pass<'_> {
                 frame_ok = false;
             }
         }
+        // A frame address loaded back reaches only an object the function
+        // let go of.
+        if reloads
+            .iter()
+            .any(|&(base, ..)| !escapes.iter().any(|&(offset, _)| offset == base))
+        {
+            frame_ok = false;
+        }
         if !frame_ok {
             accesses.retain(|(place, ..)| matches!(place, Place::Global(_)));
             escapes.clear();
             arith.clear();
+            reloads.clear();
         }
         // A frame address passed to a call, stored or kept in a variable is
         // the address of one object. Where a prototype gives the pointer a
@@ -1895,6 +2162,9 @@ impl Pass<'_> {
         // accessed at several offsets, laid out as structures: start, end,
         // the address values passed and fields.
         let mut objects: Vec<(i64, i64, Vec<ValueId>, Vec<StructField>)> = Vec::new();
+        // A frame address loaded back reaches bytes outside the object it
+        // was let go of as: the whole frame stays memory.
+        let mut overrun = false;
         if !escapes.is_empty() || !arith.is_empty() {
             let mut lets_go: Vec<i64> = escapes
                 .iter()
@@ -1952,6 +2222,9 @@ impl Pass<'_> {
                         .filter(|&save| save > offset)
                         .fold(reach, i64::min),
                 };
+                overrun |= reloads
+                    .iter()
+                    .any(|&(base, low, high)| base == offset && (low < offset || high > end));
                 let mut widths: Vec<u16> = Vec::new();
                 let mut elsewhere = false;
                 for &(at, bits) in &frame_accesses {
@@ -2043,8 +2316,14 @@ impl Pass<'_> {
                 let end = top(low).max(high + 16);
                 refused.push((i128::from(low), i128::from(end)));
             }
-            inferred.escapes_assumed |= !escapes.is_empty();
-            inferred.arithmetic_assumed = !arith.is_empty();
+            if overrun {
+                accesses.retain(|(place, ..)| matches!(place, Place::Global(_)));
+                taken.clear();
+                objects.clear();
+            } else {
+                inferred.escapes_assumed |= !escapes.is_empty();
+                inferred.arithmetic_assumed = !arith.is_empty();
+            }
         }
         // The candidate places, each with one width.
         let mut named: Vec<Named> = Vec::new();

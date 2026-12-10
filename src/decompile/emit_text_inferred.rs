@@ -1192,19 +1192,23 @@ impl Printer<'_> {
             return false;
         }
         let whole = |side: ValueId| self.printed_type(side, false) == CTy::U(bits);
-        let dropped = match (self.widened(left.0, bits), self.widened(right.0, bits)) {
-            (Some(inner), _) if whole(right.0) && !self.pointer_expression(right.0) => {
-                (left.0, inner)
-            }
-            (_, Some(inner)) if whole(left.0) && !self.pointer_expression(left.0) => {
-                (right.0, inner)
-            }
-            _ => return false,
-        };
+        // Which side's extension is not printed, by position: both sides
+        // may be the same value (`x * x`), and only one of them may drop
+        // its extension, or C computes the operation at the narrower width.
+        let (dropped_left, dropped) =
+            match (self.widened(left.0, bits), self.widened(right.0, bits)) {
+                (Some(inner), _) if whole(right.0) && !self.pointer_expression(right.0) => {
+                    (true, inner)
+                }
+                (_, Some(inner)) if whole(left.0) && !self.pointer_expression(left.0) => {
+                    (false, inner)
+                }
+                _ => return false,
+            };
         let value = self.function.value(id);
-        let side = |this: &mut Self, line: &mut Line, (operand, min): (ValueId, u8)| {
-            if operand == dropped.0 {
-                let (inner, signed) = dropped.1;
+        let side = |this: &mut Self, line: &mut Line, (operand, min): (ValueId, u8), drop: bool| {
+            if drop {
+                let (inner, signed) = dropped;
                 this.cite(line, operand);
                 if let Some((into, _)) = this.zero_insert(operand).filter(|_| this.casts()) {
                     this.cite(line, into);
@@ -1226,11 +1230,11 @@ impl Printer<'_> {
                 this.operand(line, operand, min);
             }
         };
-        side(self, line, left);
+        side(self, line, left, dropped_left);
         line.text.push(' ');
         self.token(line, symbol, TokenKind::Operator, value.origin, value.basis);
         line.text.push(' ');
-        side(self, line, right);
+        side(self, line, right, !dropped_left);
         true
     }
 

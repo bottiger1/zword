@@ -768,6 +768,104 @@ fn an_array_indexed_by_a_variable_leaves_a_slot_below_it_named() {
     );
 }
 
+/// sub rsp, 0x48; mov [rsp+0x28], rcx; lea rax, [rsp+0x30];
+/// mov [rsp+8], rax; mov rax, [rsp+8]; <index>; mov dword [rax+rdx*4], 0;
+/// mov rax, [rsp+0x28]; add rsp, 0x48; ret: the frame address entry RSP -
+/// 0x18 is kept in a slot and loaded back (a pointer variable at -O0),
+/// then indexed.
+fn reloaded_frame_address(index: &[u8]) -> String {
+    let graph = block(&[
+        &[0x48, 0x83, 0xec, 0x48],
+        &[0x48, 0x89, 0x4c, 0x24, 0x28],
+        &[0x48, 0x8d, 0x44, 0x24, 0x30],
+        &[0x48, 0x89, 0x44, 0x24, 0x08],
+        &[0x48, 0x8b, 0x44, 0x24, 0x08],
+        index,
+        &[0xc7, 0x04, 0x90, 0x00, 0x00, 0x00, 0x00],
+        &[0x48, 0x8b, 0x44, 0x24, 0x28],
+        &[0x48, 0x83, 0xc4, 0x48],
+        RET,
+    ]);
+    run_with(&graph, profile::current()).decompilation.text()
+}
+
+#[test]
+fn a_frame_address_loaded_back_and_indexed_below_leaves_the_whole_frame_memory() {
+    // movsxd rdx, edx: the index may be negative, and the store may reach
+    // the slot at - 0x20 below the address.
+    let after = reloaded_frame_address(&[0x48, 0x63, 0xd2]);
+    assert!(!after.contains("local_20"), "{after}");
+    assert!(after.contains("rsp - 0x20"), "{after}");
+    // and edx, 3: it reaches only upward, and the slot below is named.
+    let after = reloaded_frame_address(&[0x83, 0xe2, 0x03]);
+    has(&after, "local_20 = rcx;");
+}
+
+#[test]
+fn a_frame_address_read_through_a_pointer_to_it_is_followed() {
+    // sub rsp, 0x48; mov [rsp+0x28], rcx; lea rax, [rsp+0x30];
+    // mov [rsp+8], rax; lea rax, [rsp+8]; mov [rsp+0x10], rax;
+    // mov rax, [rsp+0x10]; mov rax, [rax]; movsxd rdx, edx;
+    // mov dword [rax+rdx*4], 0; mov rax, [rsp+0x28]; add rsp, 0x48; ret:
+    // `int **pp = &p; (*pp)[k] = 0;` with p the frame address entry RSP -
+    // 0x18. The index may be negative and reach the slot at - 0x20.
+    let graph = block(&[
+        &[0x48, 0x83, 0xec, 0x48],
+        &[0x48, 0x89, 0x4c, 0x24, 0x28],
+        &[0x48, 0x8d, 0x44, 0x24, 0x30],
+        &[0x48, 0x89, 0x44, 0x24, 0x08],
+        &[0x48, 0x8d, 0x44, 0x24, 0x08],
+        &[0x48, 0x89, 0x44, 0x24, 0x10],
+        &[0x48, 0x8b, 0x44, 0x24, 0x10],
+        &[0x48, 0x8b, 0x00],
+        &[0x48, 0x63, 0xd2],
+        &[0xc7, 0x04, 0x90, 0x00, 0x00, 0x00, 0x00],
+        &[0x48, 0x8b, 0x44, 0x24, 0x28],
+        &[0x48, 0x83, 0xc4, 0x48],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(!after.contains("local_20"), "{after}");
+    assert!(after.contains("rsp - 0x20"), "{after}");
+}
+
+/// sub rsp, 0x48; mov [rsp+0x28], rcx; lea rax, [rsp+0x30];
+/// mov [0x2000], rax; <rest>; mov rax, [rsp+0x28]; add rsp, 0x48; ret: the
+/// frame address entry RSP - 0x18 stored in a global.
+fn frame_address_in_a_global(rest: &[&[u8]]) -> String {
+    let mut code: Vec<&[u8]> = vec![
+        &[0x48, 0x83, 0xec, 0x48],
+        &[0x48, 0x89, 0x4c, 0x24, 0x28],
+        &[0x48, 0x8d, 0x44, 0x24, 0x30],
+        &[0x48, 0x89, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00],
+    ];
+    code.extend_from_slice(rest);
+    code.extend_from_slice(&[
+        &[0x48, 0x8b, 0x44, 0x24, 0x28],
+        &[0x48, 0x83, 0xc4, 0x48],
+        RET,
+    ]);
+    run_with(&block(&code), profile::current())
+        .decompilation
+        .text()
+}
+
+#[test]
+fn a_frame_address_kept_in_a_global_and_read_back_leaves_the_whole_frame_memory() {
+    // mov rax, [0x2000]; movsxd rdx, edx; mov dword [rax+rdx*4], 0: the
+    // function reads the address back from the global and writes below
+    // it.
+    let after = frame_address_in_a_global(&[
+        &[0x48, 0x8b, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00],
+        &[0x48, 0x63, 0xd2],
+        &[0xc7, 0x04, 0x90, 0x00, 0x00, 0x00, 0x00],
+    ]);
+    assert!(!after.contains("local_20"), "{after}");
+    // Never read back: the slot below stays named.
+    let after = frame_address_in_a_global(&[]);
+    has(&after, "local_20 = rcx;");
+}
+
 #[test]
 fn a_sign_extended_index_leaves_the_whole_frame_memory() {
     // As above with movsxd rdx, edx for the mask: the index may be
@@ -912,4 +1010,67 @@ fn an_index_with_a_constant_below_an_object_keeps_the_object_memory() {
     let after = run_with(&graph, profile::current()).decompilation.text();
     assert!(!after.contains("struct"), "{after}");
     assert!(after.contains("*(uint32_t*)(rsp - 0x30)"), "{after}");
+}
+
+/// The text under the current profile.
+fn current_text(instructions: &[&[u8]]) -> String {
+    run_with(&block(instructions), profile::current())
+        .decompilation
+        .text()
+}
+
+/// `<extend>; mov rcx, rax; <op> rcx, rax; and eax, 0x1f; movzx eax,
+/// byte [rdx+rax]; neg rax; and rax, rcx; ret`: the zero extension of ECX
+/// or CX is both operands of `op`, inline, and indexes a byte.
+fn both_sides(extend: &[u8], op: &[u8]) -> String {
+    current_text(&[
+        extend,
+        &[0x48, 0x89, 0xc1],
+        op,
+        &[0x83, 0xe0, 0x1f],
+        &[0x0f, 0xb6, 0x04, 0x02],
+        &[0x48, 0xf7, 0xd8],
+        &[0x48, 0x21, 0xc8],
+        RET,
+    ])
+}
+
+#[test]
+fn a_value_widened_on_both_sides_keeps_one_extension() {
+    // imul rcx, rax: the 64-bit square of the zero-extended ECX. Either
+    // operand may go without its cast (C widens it to the other's
+    // `uint64_t`), never both: `rcx * rcx` multiplies modulo 2^32.
+    let text = both_sides(&[0x89, 0xc8], &[0x48, 0x0f, 0xaf, 0xc8]);
+    assert!(!text.contains("rcx * rcx"), "{text}");
+    assert!(
+        text.contains("rcx * (uint64_t)rcx") || text.contains("(uint64_t)rcx * rcx"),
+        "{text}"
+    );
+    // add rcx, rax: the 64-bit sum, which carries into bit 32.
+    let text = both_sides(&[0x89, 0xc8], &[0x48, 0x01, 0xc1]);
+    assert!(!text.contains("rcx + rcx"), "{text}");
+    assert!(
+        text.contains("rcx + (uint64_t)rcx") || text.contains("(uint64_t)rcx + rcx"),
+        "{text}"
+    );
+    // Counter-case: a 64-bit other operand lets the extension go.
+    // mov eax, ecx; imul rax, rdx; ret
+    let text = current_text(&[&[0x89, 0xc8], &[0x48, 0x0f, 0xaf, 0xc2], RET]);
+    assert!(
+        text.contains("return rcx * rdx;") || text.contains("return rdx * rcx;"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_square_of_a_16_bit_value_is_not_an_int_product() {
+    // movzx eax, cx; ...; imul rcx, rax: the 64-bit square of the
+    // zero-extended CX. Both operands printed as the 16-bit value would be
+    // promoted to `int`, whose product overflows from 46341 on.
+    let text = both_sides(&[0x0f, 0xb7, 0xc1], &[0x48, 0x0f, 0xaf, 0xc8]);
+    assert!(!text.contains("rcx * rcx"), "{text}");
+    assert!(
+        text.contains("rcx * (uint64_t)rcx") || text.contains("(uint64_t)rcx * rcx"),
+        "{text}"
+    );
 }

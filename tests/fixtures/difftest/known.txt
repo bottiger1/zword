@@ -1,30 +1,18 @@
 # What the harness sees on the fixture images (difftest.py fast --update):
 # finding|limit unit target opt function category, and per function and image
 # outcome unit target opt function status inputs=N <non-ok outcome counts> <digest>
-finding fast.c linux O0 fx_bits_write crash
-finding fast.c linux O0 fx_neg_index_stack return
-finding fast.c windows O0 fx_bits_write crash
-finding fast.c windows O0 fx_neg_index_stack return
-finding repro.c linux O0 rp_bits_set crash
-finding repro.c linux O0 rp_div_mem return
-finding repro.c linux O0 rp_neg_index return
+finding repro.c linux O1 rp_callee_neg return
 finding repro.c linux O1 rp_identity return_void
-finding repro.c linux O1 rp_mul_u32_and return
-finding repro.c linux O1 rp_sum4_unaligned crash
+finding repro.c linux O2 rp_callee_neg return
 finding repro.c linux O2 rp_identity return_void
-finding repro.c linux O2 rp_mul_u32_and return
-finding repro.c linux O2 rp_sum4_unaligned crash
-finding repro.c windows O0 rp_bits_set crash
-finding repro.c windows O0 rp_div_mem return
-finding repro.c windows O0 rp_neg_index return
+finding repro.c windows O1 rp_callee_neg return
 finding repro.c windows O1 rp_identity return_void
-finding repro.c windows O1 rp_mul_u32_and return
-finding repro.c windows O1 rp_sum4_unaligned crash
+finding repro.c windows O2 rp_callee_neg return
 finding repro.c windows O2 rp_identity return_void
-finding repro.c windows O2 rp_mul_u32_and return
-finding repro.c windows O2 rp_sum4_unaligned crash
+limit repro.c linux O0 rp_vector_result stop_every_input
+limit repro.c windows O0 rp_vector_result stop_every_input
 outcome fast.c linux O0 fx_add8 complete inputs=30 all-ok ce8f896109c4
-outcome fast.c linux O0 fx_bits_write complete inputs=38 crash=38 7cb1288ae25f
+outcome fast.c linux O0 fx_bits_write complete inputs=38 all-ok ce8f896109c4
 outcome fast.c linux O0 fx_bool_xor complete inputs=16 all-ok ce8f896109c4
 outcome fast.c linux O0 fx_bump complete inputs=38 all-ok ce8f896109c4
 outcome fast.c linux O0 fx_call_mix complete inputs=38 all-ok ce8f896109c4
@@ -37,7 +25,7 @@ outcome fast.c linux O0 fx_from_u64_f complete inputs=42 all-ok ce8f896109c4
 outcome fast.c linux O0 fx_load_index_sext complete inputs=30 all-ok ce8f896109c4
 outcome fast.c linux O0 fx_mix complete inputs=42 all-ok ce8f896109c4
 outcome fast.c linux O0 fx_mulhi_s complete inputs=42 all-ok ce8f896109c4
-outcome fast.c linux O0 fx_neg_index_stack complete inputs=42 return=8 7a2d11691777
+outcome fast.c linux O0 fx_neg_index_stack complete inputs=42 all-ok ce8f896109c4
 outcome fast.c linux O0 fx_negate complete inputs=28 all-ok ce8f896109c4
 outcome fast.c linux O0 fx_nlt_d complete inputs=28 all-ok ce8f896109c4
 outcome fast.c linux O0 fx_ordered_f complete inputs=28 all-ok ce8f896109c4
@@ -99,7 +87,7 @@ outcome fast.c linux O2 fx_swap complete inputs=16 all-ok ce8f896109c4
 outcome fast.c linux O2 fx_switch complete inputs=38 all-ok ce8f896109c4
 outcome fast.c linux O2 fx_to_i32_f complete inputs=28 all-ok ce8f896109c4
 outcome fast.c windows O0 fx_add8 complete inputs=30 all-ok ce8f896109c4
-outcome fast.c windows O0 fx_bits_write complete inputs=38 crash=38 7cb1288ae25f
+outcome fast.c windows O0 fx_bits_write complete inputs=38 all-ok ce8f896109c4
 outcome fast.c windows O0 fx_bool_xor complete inputs=16 all-ok ce8f896109c4
 outcome fast.c windows O0 fx_bump complete inputs=38 all-ok ce8f896109c4
 outcome fast.c windows O0 fx_call_mix complete inputs=38 all-ok ce8f896109c4
@@ -112,7 +100,7 @@ outcome fast.c windows O0 fx_from_u64_f complete inputs=42 all-ok ce8f896109c4
 outcome fast.c windows O0 fx_load_index_sext complete inputs=30 all-ok ce8f896109c4
 outcome fast.c windows O0 fx_mix complete inputs=42 all-ok ce8f896109c4
 outcome fast.c windows O0 fx_mulhi_s complete inputs=42 all-ok ce8f896109c4
-outcome fast.c windows O0 fx_neg_index_stack complete inputs=42 return=8 7a2d11691777
+outcome fast.c windows O0 fx_neg_index_stack complete inputs=42 all-ok ce8f896109c4
 outcome fast.c windows O0 fx_negate complete inputs=28 all-ok ce8f896109c4
 outcome fast.c windows O0 fx_nlt_d complete inputs=28 all-ok ce8f896109c4
 outcome fast.c windows O0 fx_ordered_f complete inputs=28 all-ok ce8f896109c4
@@ -239,51 +227,165 @@ outcome ordered.c windows O2 fo_not_ge complete inputs=28 all-ok ce8f896109c4
 outcome ordered.c windows O2 fo_not_le_select complete inputs=38 all-ok ce8f896109c4
 outcome ordered.c windows O2 fo_not_lt_not_gt complete inputs=28 all-ok ce8f896109c4
 outcome ordered.c windows O2 fo_not_lt_not_gt_d complete inputs=28 all-ok ce8f896109c4
-outcome repro.c linux O0 rp_bits_set complete inputs=38 crash=38 7cb1288ae25f
-outcome repro.c linux O0 rp_div_mem complete inputs=38 return=11 c6c01f614114
+outcome repro.c linux O0 rp_bits_set complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_callee_neg complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_copy16 complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_div16_mem complete inputs=34 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_div8_high complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_div_hilo_mem complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_div_mem complete inputs=38 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_eq_or_unordered complete inputs=28 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_frame_global complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_frame_holder complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_frame_ptr_array complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_frame_ptrptr complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_frame_var_store complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_identity complete inputs=28 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_imul64_flags complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_imul8_flags complete inputs=30 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_mul32_flags complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_mul8_mem complete inputs=30 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_mul_u32_and complete inputs=38 all-ok ce8f896109c4
-outcome repro.c linux O0 rp_neg_index complete inputs=42 return=9 8753e304d78d
+outcome repro.c linux O0 rp_mulov_u16 complete inputs=34 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_mulov_u8 complete inputs=30 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_neg_index complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_neg_store complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_sum4_unaligned complete inputs=16 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_unused_stack_double complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O0 rp_vector_result partial/partial inputs=28 stop=28 113cd1635fe4
+outcome repro.c linux O0 rp_widen_pair complete inputs=16 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_bits_set complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_callee_neg complete inputs=42 return=42 23a61e69962c
+outcome repro.c linux O1 rp_copy16 complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_div16_mem complete inputs=34 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_div8_high complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_div_hilo_mem complete inputs=38 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_div_mem complete inputs=38 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_eq_or_unordered complete inputs=28 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_frame_global complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_frame_holder complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_frame_ptr_array complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_frame_ptrptr complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_frame_var_store complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_identity complete/not-run inputs=28 all-ok ce8f896109c4
-outcome repro.c linux O1 rp_mul_u32_and complete inputs=38 return=9 92f9c2e52a63
+outcome repro.c linux O1 rp_imul64_flags complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_imul8_flags complete inputs=30 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_mul32_flags complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_mul8_mem complete inputs=30 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_mul_u32_and complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_mulov_u16 complete inputs=34 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_mulov_u8 complete inputs=30 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_neg_index complete inputs=42 all-ok ce8f896109c4
-outcome repro.c linux O1 rp_sum4_unaligned complete inputs=16 crash=16 dfc69164712c
+outcome repro.c linux O1 rp_neg_store complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_sum4_unaligned complete inputs=16 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_unused_stack_double complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_vector_result complete inputs=28 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_widen_pair complete inputs=16 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_bits_set complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_callee_neg complete inputs=42 return=42 23a61e69962c
+outcome repro.c linux O2 rp_copy16 complete inputs=16 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_div16_mem complete inputs=34 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_div8_high complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_div_hilo_mem complete inputs=38 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_div_mem complete inputs=38 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_eq_or_unordered complete inputs=28 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_frame_global complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_frame_holder complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_frame_ptr_array complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_frame_ptrptr complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_frame_var_store complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_identity complete/not-run inputs=28 all-ok ce8f896109c4
-outcome repro.c linux O2 rp_mul_u32_and complete inputs=38 return=9 92f9c2e52a63
+outcome repro.c linux O2 rp_imul64_flags complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_imul8_flags complete inputs=30 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_mul32_flags complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_mul8_mem complete inputs=30 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_mul_u32_and complete inputs=38 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_mulov_u16 complete inputs=34 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_mulov_u8 complete inputs=30 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_neg_index complete inputs=42 all-ok ce8f896109c4
-outcome repro.c linux O2 rp_sum4_unaligned complete inputs=16 crash=16 dfc69164712c
+outcome repro.c linux O2 rp_neg_store complete inputs=42 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_sum4_unaligned complete inputs=16 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_unused_stack_double complete inputs=42 all-ok ce8f896109c4
-outcome repro.c windows O0 rp_bits_set complete inputs=38 crash=38 7cb1288ae25f
-outcome repro.c windows O0 rp_div_mem complete inputs=38 return=11 c6c01f614114
+outcome repro.c linux O2 rp_vector_result complete inputs=28 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_widen_pair complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_bits_set complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_callee_neg complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_copy16 complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_div16_mem complete inputs=34 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_div8_high complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_div_hilo_mem complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_div_mem complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_eq_or_unordered complete inputs=28 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_frame_global complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_frame_holder complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_frame_ptr_array complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_frame_ptrptr complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_frame_var_store complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_identity complete inputs=28 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_imul64_flags complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_imul8_flags complete inputs=30 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_mul32_flags complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_mul8_mem complete inputs=30 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_mul_u32_and complete inputs=38 all-ok ce8f896109c4
-outcome repro.c windows O0 rp_neg_index complete inputs=42 return=9 8753e304d78d
+outcome repro.c windows O0 rp_mulov_u16 complete inputs=34 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_mulov_u8 complete inputs=30 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_neg_index complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O0 rp_neg_store complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_sum4_unaligned complete inputs=16 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_unused_stack_double partial/partial inputs=42 emulator_stopped=2 62a869268ed8
+outcome repro.c windows O0 rp_vector_result partial/partial inputs=28 emulator_stopped=2,stop=28 f410ec500d2c
+outcome repro.c windows O0 rp_widen_pair complete inputs=16 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_bits_set complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_callee_neg complete inputs=42 return=42 23a61e69962c
+outcome repro.c windows O1 rp_copy16 complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_div16_mem complete inputs=34 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_div8_high complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_div_hilo_mem complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_div_mem complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_eq_or_unordered complete inputs=28 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_frame_global complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_frame_holder complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_frame_ptr_array complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_frame_ptrptr complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_frame_var_store complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_identity complete/not-run inputs=28 all-ok ce8f896109c4
-outcome repro.c windows O1 rp_mul_u32_and complete inputs=38 return=9 92f9c2e52a63
+outcome repro.c windows O1 rp_imul64_flags complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_imul8_flags complete inputs=30 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_mul32_flags complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_mul8_mem complete inputs=30 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_mul_u32_and complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_mulov_u16 complete inputs=34 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_mulov_u8 complete inputs=30 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_neg_index complete inputs=42 all-ok ce8f896109c4
-outcome repro.c windows O1 rp_sum4_unaligned complete inputs=16 crash=16 dfc69164712c
+outcome repro.c windows O1 rp_neg_store complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O1 rp_sum4_unaligned complete inputs=16 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_unused_stack_double complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome repro.c windows O1 rp_vector_result complete inputs=28 emulator_stopped=2 62a869268ed8
+outcome repro.c windows O1 rp_widen_pair complete inputs=16 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_bits_set complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_callee_neg complete inputs=42 return=42 23a61e69962c
+outcome repro.c windows O2 rp_copy16 complete inputs=16 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_div16_mem complete inputs=34 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_div8_high complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_div_hilo_mem complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_div_mem complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_eq_or_unordered complete inputs=28 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_frame_global complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_frame_holder complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_frame_ptr_array complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_frame_ptrptr complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_frame_var_store complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_identity complete/not-run inputs=28 all-ok ce8f896109c4
-outcome repro.c windows O2 rp_mul_u32_and complete inputs=38 return=9 92f9c2e52a63
+outcome repro.c windows O2 rp_imul64_flags complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_imul8_flags complete inputs=30 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_mul32_flags complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_mul8_mem complete inputs=30 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_mul_u32_and complete inputs=38 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_mulov_u16 complete inputs=34 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_mulov_u8 complete inputs=30 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_neg_index complete inputs=42 all-ok ce8f896109c4
-outcome repro.c windows O2 rp_sum4_unaligned complete inputs=16 crash=16 dfc69164712c
+outcome repro.c windows O2 rp_neg_store complete inputs=42 all-ok ce8f896109c4
+outcome repro.c windows O2 rp_sum4_unaligned complete inputs=16 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_unused_stack_double complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome repro.c windows O2 rp_vector_result complete inputs=28 emulator_stopped=2 62a869268ed8
+outcome repro.c windows O2 rp_widen_pair complete inputs=16 all-ok ce8f896109c4

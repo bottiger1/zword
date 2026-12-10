@@ -3471,8 +3471,8 @@ fn sse_packed_operations_print_as_their_intrinsics() {
                 ("0x19f0", "return /*xmm0*/ _mm_cmpnlt_ss(xmm0, xmm1);"),
                 ("0x1a00", "return /*xmm0*/ _mm_hadd_ps(xmm0, xmm1);"),
                 ("0x1a10", "return /*xmm0*/ _mm_addsub_pd(xmm0, xmm1);"),
-                ("0x1a40", "*(__m128*)v5 = _mm_mul_ps(*(__m128*)v5, v3);"),
-                ("0x1ac0", "_mm_add_pd(*(__m128d*)v5, _mm_mul_pd("),
+                ("0x1a40", "*(__m128_u*)v5 = _mm_mul_ps(*(__m128_u*)v5, v3);"),
+                ("0x1ac0", "_mm_add_pd(*(__m128d_u*)v5, _mm_mul_pd("),
                 ("0x1b70", "return /*xmm0*/ _mm_cvtepi32_ps(xmm0);"),
                 ("0x1b70", "/*xmm0*/ __m128 from_ints(__m128i xmm0) {"),
                 ("0x1b80", "return /*xmm0*/ _mm_cvttps_epi32(xmm0);"),
@@ -3496,9 +3496,9 @@ fn sse_packed_operations_print_as_their_intrinsics() {
                 ),
                 (
                     "0x1800010d0",
-                    "*(__m128*)rcx = _mm_add_ps(*(__m128*)r8, *(__m128*)rdx);",
+                    "*(__m128_u*)rcx = _mm_add_ps(*(__m128_u*)r8, *(__m128_u*)rdx);",
                 ),
-                ("0x180001170", "_mm_add_pd(*(__m128d*)v5, _mm_mul_pd("),
+                ("0x180001170", "_mm_add_pd(*(__m128d_u*)v5, _mm_mul_pd("),
             ],
         ),
     ] {
@@ -4002,7 +4002,7 @@ fn avx_and_fma_forms_print_as_c() {
                 ),
                 (
                     "0x180001130",
-                    "_mm_fmadd_pd(*(__m128d*)rcx, *(__m128d*)rdx, *(__m128d*)r8)",
+                    "_mm_fmadd_pd(*(__m128d*)rcx, *(__m128d*)rdx, *(__m128d_u*)r8)",
                 ),
                 (
                     "0x180001190",

@@ -141,7 +141,9 @@ pub(crate) fn spelling_bytes(spelling: &str) -> Option<u64> {
         "uint16_t" | "int16_t" => 2,
         "uint32_t" | "int32_t" | "float" => 4,
         "uint64_t" | "int64_t" | "double" => 8,
-        "uint128_t" | "__m128" | "__m128d" | "__m128i" => 16,
+        "uint128_t" | "__m128" | "__m128d" | "__m128i" | "__m128_u" | "__m128d_u" | "__m128i_u" => {
+            16
+        }
         _ => return None,
     })
 }
@@ -2328,6 +2330,9 @@ fn header_type(ty: &str, structs: &mut BTreeSet<String>) -> bool {
         "__m128",
         "__m128d",
         "__m128i",
+        "__m128_u",
+        "__m128d_u",
+        "__m128i_u",
     ];
     let mut tokens = ty
         .split(|c: char| c.is_ascii_whitespace() || c == '*')

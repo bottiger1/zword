@@ -17,7 +17,7 @@
 /* The stack the text's `rsp` names: zeroed before every run. */
 #define T1_STK_BASE 0x3e10000000ULL
 #define T1_STK_SIZE 0x10000ULL
-#define T1_STK_ENTRY (T1_STK_BASE + 0xc000ULL)
+#define T1_STK_ENTRY (T1_STK_BASE + 0xbff8ULL) /* 8 below a 16-byte boundary */
 
 typedef struct {
     const char *name;

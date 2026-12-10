@@ -15,6 +15,12 @@
  * also defines it agrees. */
 typedef __SIZE_TYPE__ size_t;
 
+/* An effect's `&reg=var` result: the register's bits given to the
+ * variable, which may be of a vector type (`&xmm3=v8` with `__m128d v8`). */
+#define T1_RESULT(var, bits) \
+    ((var) = _Generic((var), __m128d: (__m128d)(zw_u128)(bits), __m128: (__m128)(zw_u128)(bits), \
+                      __m128i: (__m128i)(zw_u128)(bits), default: (bits)))
+
 extern int t1_unclaimed;
 extern unsigned long long t1_last_rax;
 extern unsigned __int128 t1_last_xmm0;

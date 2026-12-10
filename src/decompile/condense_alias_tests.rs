@@ -354,3 +354,30 @@ fn an_index_that_may_be_negative_reaches_below_its_frame_address() {
         "the load must be read before the store: {printed}"
     );
 }
+
+#[test]
+fn a_frame_address_loaded_back_from_the_frame_may_reach_any_slot() {
+    // `rsp -= 0x38; *(rsp + 0x10) = rsp + 0x20; rax = *(rsp + 8);
+    // r8 = *(rsp + 0x10) + rdx; *r8 = 1; rsp += 0x38; return rax;` The
+    // frame address entry - 0x18 is kept in a slot and loaded back (a
+    // pointer variable at -O0); with rdx = -0x10 the store writes the
+    // loaded slot at entry - 0x30, below every address let go of.
+    let ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            write("rsp", add(read("rsp"), constant((-0x38i64) as u64))),
+            store(based("rsp", 0x10), add(read("rsp"), constant(0x20))),
+            write("rax", load(based("rsp", 8))),
+            write("r8", add(load(based("rsp", 0x10)), read("rdx"))),
+            store(based("r8", 0), constant(1)),
+            write("rsp", add(read("rsp"), constant(0x38))),
+            ret(),
+        ],
+    )]);
+    let (_, printed) = checked("reloaded frame address", &ir);
+    assert!(
+        !printed.contains("return *(uint64_t*)"),
+        "the load must be read before the store: {printed}"
+    );
+}

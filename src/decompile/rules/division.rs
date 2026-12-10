@@ -111,8 +111,10 @@ pub(super) fn x86_divide_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
                 x,
                 count,
             ) => {
-                matches!(cx.op(count), Op::Const(count) if count.get() == u128::from(bits - 1))
-                    && low_part(cx, x, bits) == low
+                matches!(cx.op(count), Op::Const(count) if count.get() == u128::from(bits - 1)) && {
+                    let shifted = low_part(cx, x, bits);
+                    same_low(cx, shifted, low, bits)
+                }
             }
             _ => false,
         },
@@ -125,6 +127,24 @@ pub(super) fn x86_divide_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let divisor = x86_float_source(cx, &divisor, bits, &reads, &args)?;
     cx.consume(of);
     divide(cx, signed, remainder, dividend, divisor, bits, result_bits)
+}
+
+/// Whether two low parts of `bits` are the same bits: the same part, or
+/// extensions of one narrower value of the same kind at any widths (the
+/// low 32 bits of `(uint64_t)x` and `(uint32_t)x` for a 16-bit `x`).
+fn same_low(cx: &mut Cx<'_>, a: Low, b: Low, bits: u16) -> bool {
+    if a == b {
+        return true;
+    }
+    let mut narrow = |low: Low| match low {
+        Low::Value(v) | Low::Part(v) => match cx.op(v) {
+            Op::Ext { signed, v: inner } if cx.bits(inner) < bits => Some((inner, signed)),
+            _ => None,
+        },
+        Low::Constant(_) => None,
+    };
+    let a = narrow(a);
+    a.is_some() && a == narrow(b)
 }
 
 /// The value `v` sign-extends and its width: an extension, or the

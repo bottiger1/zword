@@ -47,6 +47,20 @@ impl Domain {
         }
     }
 
+    /// The type's unaligned form, which g++ and clang declare beside it
+    /// (`<xmmintrin.h>`, `<emmintrin.h>`) and through which their
+    /// `_mm_loadu_ps`, `_mm_storeu_si128` and the like access memory: a
+    /// dereference of it is a 16-byte access at any alignment (MOVUPS,
+    /// MOVDQU), where one of the type itself states 16-byte alignment and
+    /// compiles to MOVAPS or MOVDQA.
+    pub(super) fn unaligned_name(self) -> &'static str {
+        match self {
+            Self::Ps => "__m128_u",
+            Self::Pd => "__m128d_u",
+            Self::Si => "__m128i_u",
+        }
+    }
+
     /// The suffix of the intrinsics of the type: `ps`, `pd`, `si128`.
     pub(super) fn suffix(self) -> &'static str {
         match self {
@@ -614,6 +628,78 @@ impl ReadLog {
 }
 
 impl Printer<'_> {
+    /// Whether a 16-byte vector access requires its address to be
+    /// 16-aligned: every instruction it comes from is a legacy SSE one with a
+    /// memory operand of 16 bytes or more other than MOVUPS, MOVUPD, MOVDQU,
+    /// LDDQU and the string compares, or one of the VEX and EVEX moves that
+    /// fault on a misaligned address (VMOVAPS, VMOVAPD, VMOVDQA, VMOVDQA32,
+    /// VMOVDQA64 and the non-temporal moves). Such an access is printed
+    /// through the vector type itself, whose dereference C takes as aligned
+    /// (`*(__m128*)p`); any other through its unaligned form.
+    pub(super) fn vector_access_aligned(&self, origin: OriginId) -> bool {
+        use iced_x86::{Decoder, DecoderOptions, EncodingKind, Mnemonic};
+        let bitness = match self
+            .summary
+            .convention
+            .and_then(crate::decompile::calls::stack_pointer)
+        {
+            Some("rsp") => 64,
+            Some("esp") => 32,
+            _ => return false,
+        };
+        let members = self.function.origins.members(origin);
+        !members.is_empty()
+            && members.iter().all(|&insn| {
+                let Some(original) =
+                    crate::decompile::original_instruction(self.ir, self.function, insn)
+                else {
+                    return false;
+                };
+                let text = original.bytes.as_str();
+                let Some(bytes) = (0..text.len())
+                    .step_by(2)
+                    .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
+                    .collect::<Option<Vec<u8>>>()
+                else {
+                    return false;
+                };
+                let instruction =
+                    Decoder::with_ip(bitness, &bytes, original.address, DecoderOptions::NONE)
+                        .decode();
+                if instruction.is_invalid() || instruction.memory_size().size() < 16 {
+                    return false;
+                }
+                match instruction.encoding() {
+                    EncodingKind::Legacy => !matches!(
+                        instruction.mnemonic(),
+                        Mnemonic::Movups
+                            | Mnemonic::Movupd
+                            | Mnemonic::Movdqu
+                            | Mnemonic::Lddqu
+                            | Mnemonic::Pcmpestri
+                            | Mnemonic::Pcmpestri64
+                            | Mnemonic::Pcmpestrm
+                            | Mnemonic::Pcmpestrm64
+                            | Mnemonic::Pcmpistri
+                            | Mnemonic::Pcmpistrm
+                    ),
+                    EncodingKind::VEX | EncodingKind::EVEX => matches!(
+                        instruction.mnemonic(),
+                        Mnemonic::Vmovaps
+                            | Mnemonic::Vmovapd
+                            | Mnemonic::Vmovdqa
+                            | Mnemonic::Vmovdqa32
+                            | Mnemonic::Vmovdqa64
+                            | Mnemonic::Vmovntps
+                            | Mnemonic::Vmovntpd
+                            | Mnemonic::Vmovntdq
+                            | Mnemonic::Vmovntdqa
+                    ),
+                    _ => false,
+                }
+            })
+    }
+
     /// The vector type of a value.
     pub(super) fn vector_domain(&self, id: ValueId) -> Option<Domain> {
         self.vectors.values.get(id as usize).copied().flatten()

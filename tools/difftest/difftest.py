@@ -538,7 +538,10 @@ def value_from_bits(ctype, bits):
     return f"(({ctype})({bits}))"
 
 
-STK_ENTRY = 0x3E10000000 + 0xC000
+# The text's entry stack pointer: 8 below a 16-byte boundary, as at the entry
+# of every function both ABIs call (the call pushed the return address), so
+# a frame slot the code accesses as aligned is aligned in the text too.
+STK_ENTRY = 0x3E10000000 + 0xBFF8
 
 
 def wrapper(proto, target, header, index, renames, forwards=False):
@@ -802,7 +805,7 @@ def translate(text, proto, target, index, protos, syms, renames=None):
         mask = " | ".join(f"ZW_HAS({r})" for r, _ in reads) or "0"
         state = f"zw_effect(\"{name[2:]}\", (zw_state){{{fields}{', ' if fields else ''}.set = {mask}}})"
         if outs:
-            assigns = "".join(f" {v} = zw_o_.{r};" for r, v in outs)
+            assigns = "".join(f" T1_RESULT({v}, zw_o_.{r});" for r, v in outs)
             return f"({{ zw_state zw_o_ = {state};{assigns} zw_o_; }})"
         return state
 

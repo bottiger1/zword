@@ -259,6 +259,39 @@ fn call_site_bytes(sites: &[CallSiteEvidence]) -> usize {
     sites.iter().map(CallSiteEvidence::encoded_size_hint).sum()
 }
 
+/// The explicit operand of an x86 DIV, IDIV or one-operand MUL, IMUL and
+/// its width, when the effect's register reads do not say it by themselves:
+/// a memory operand (whose address registers the effect also reads) or a
+/// high byte register (bits 15:8 of the register it reads).
+fn x86_wide_operand(effect: &Effect) -> Option<(&IrValue, u16)> {
+    let (operand, bits) = match effect {
+        Effect::X86Divide { divisor, bits, .. } => (divisor, *bits),
+        Effect::X86WideMultiply {
+            multiplier, bits, ..
+        } => (multiplier, *bits),
+        _ => return None,
+    };
+    let IrValue::Read { location } = operand else {
+        return None;
+    };
+    match location.as_ref() {
+        Location::Memory { .. } => Some((operand, bits)),
+        Location::Register { slice } if slice.low_bit == 8 && slice.bits == 8 => {
+            Some((operand, bits))
+        }
+        // `mul dx`, `mul rax`: the operand is a register the instruction
+        // also reads or writes by itself.
+        Location::Register { slice }
+            if slice.low_bit == 0
+                && (slice.root.as_str() == "rax"
+                    || (bits != 8 && slice.root.as_str() == "rdx")) =>
+        {
+            Some((operand, bits))
+        }
+        Location::Register { .. } => None,
+    }
+}
+
 fn type_name(bits: u16) -> String {
     match bits {
         1 => "bool".to_owned(),
@@ -725,8 +758,13 @@ struct Printer<'a> {
     /// How this printing read and wrote its variables and register
     /// parameters (`vector::Printer::retyped`).
     reads: vector::ReadLog,
-    /// A memory source operand is printed as a vector of this type.
-    vector_source: Option<vector::Domain>,
+    /// A memory source operand is printed as a vector of this type, and
+    /// whether its instruction requires the address to be aligned.
+    vector_source: Option<(vector::Domain, bool)>,
+    /// The one result of the effect about to be printed is given to a
+    /// variable of this vector type: an integer register result is
+    /// converted to it.
+    effect_vector: Option<vector::Domain>,
     /// A comment the statement being printed ends with, after its `;`.
     trailing: Option<String>,
     /// The flag results of `repz cmpsb` that print as `memcmp`, with their
@@ -2979,11 +3017,19 @@ impl Printer<'_> {
         // A lane read or written through a named object is that object's
         // bits read as the lane type (`*(float*)&local_18`); a lane
         // through any other address is a `float *` dereference.
-        let float = self
-            .deref_float
-            .take()
-            .map(float::float_type)
-            .or_else(|| self.deref_vector.take().map(vector::Domain::type_name));
+        // A vector is accessed as its type where the instruction requires
+        // an aligned address (MOVAPS, an SSE operand: `*(__m128*)rcx`), as
+        // the unaligned form of its type otherwise (MOVUPS, MOVDQU:
+        // `*(__m128_u*)rcx`).
+        let float = self.deref_float.take().map(float::float_type).or_else(|| {
+            self.deref_vector.take().map(|domain| {
+                if self.vector_access_aligned(value.origin) {
+                    domain.type_name()
+                } else {
+                    domain.unaligned_name()
+                }
+            })
+        });
         let float_prefix = |printer: &mut Self, line: &mut Line| {
             if let Some(float) = float {
                 let text = format!("*({float}*)&");
@@ -3111,10 +3157,11 @@ impl Printer<'_> {
             self.arrays_used[array] = true;
             return;
         }
-        // A frame slot or a global the inferred-types layer names.
+        // A frame slot or a global the inferred-types layer names. Every
+        // access of a named slot prints its name, or the text would read
+        // memory its own variable stands for: a load the layer types as a
+        // pointer's value converts the name to that pointer.
         if self.inferred()
-            && (!self.decls.pointer_loads.contains_key(&id)
-                || self.decls.named_pointers.contains(&id))
             && let Some((index, named)) = self.decls.named_access(address, bits)
         {
             let name = named.name();
@@ -3122,6 +3169,12 @@ impl Printer<'_> {
                 super::inferred_types::Place::Frame(_) => TokenKind::Local,
                 super::inferred_types::Place::Global(_) => TokenKind::Global,
             };
+            if float.is_none()
+                && !self.decls.named_pointers.contains(&id)
+                && let Some(&width) = self.decls.pointer_loads.get(&id)
+            {
+                self.cast(line, id, &format!("uint{width}_t *"));
+            }
             float_prefix(self, line);
             self.cite(line, address);
             self.token(line, &name, kind, value.origin, value.basis);
@@ -3647,6 +3700,14 @@ impl Printer<'_> {
                         Op::Result { index, .. } if writes.get(usize::from(index)) == Some(&var))
                 })
         };
+        let vector_result = self.effect_vector.take();
+        // A register's bits given to a variable of a vector type
+        // (`__m128d v7 = (__m128d)__x86_...(...).xmm1;`).
+        let vector_cast = |printer: &mut Self, line: &mut Line| {
+            if let (Some(domain), [(bind, _)]) = (vector_result, results) {
+                printer.cast(line, *bind, domain.type_name());
+            }
+        };
         if results.is_empty() && self.inline_memory(line, id, effect, reads, args) {
             return;
         }
@@ -3703,6 +3764,7 @@ impl Printer<'_> {
             if self.packed_conversion(line, id, effect.as_ref(), results) {
                 return;
             }
+            vector_cast(self, line);
             let text = format!("__{}", label(effect.as_ref()));
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
@@ -3730,7 +3792,60 @@ impl Printer<'_> {
             if self.source_operand(line, source, source_bits, reads, args, !first) {
                 first = false;
             }
+        } else if let Some((operand, bits)) = x86_wide_operand(effect.as_ref()) {
+            // DIV, IDIV and one-operand MUL, IMUL whose operand is memory, a
+            // high byte register or one of the accumulator registers: the
+            // accumulator registers by name and the operand's value as
+            // `src=`; the registers of its address are not operands.
+            vector_cast(self, line);
+            let text = format!("__{}", label(effect.as_ref()));
+            self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
+            line.text.push('(');
+            for (&var, &arg) in reads.iter().zip(args.iter()) {
+                let name = function.var_name(var);
+                if function.value(arg).class == Class::Mem
+                    || !(name == "rax" || (name == "rdx" && bits != 8))
+                {
+                    continue;
+                }
+                if !std::mem::replace(&mut first, false) {
+                    line.text.push_str(", ");
+                }
+                let _ = write!(line.text, "{name}=");
+                self.integer_operand(line, arg, TERNARY + 1);
+            }
+            if let IrValue::Read { location } = operand
+                && let Location::Register { slice } = location.as_ref()
+            {
+                // AH, CH, DH or BH: bits 15:8 of the register; AX, DX: the
+                // low bits.
+                let root = Variable::Register {
+                    root: slice.root.as_str().to_owned(),
+                };
+                if let Some(arg) = reads.iter().zip(args.iter()).find_map(|(&var, &arg)| {
+                    (function.vars.get(usize::from(var)).map(|v| &v.variable) == Some(&root))
+                        .then_some(arg)
+                }) {
+                    if !std::mem::replace(&mut first, false) {
+                        line.text.push_str(", ");
+                    }
+                    if slice.low_bit == 8 {
+                        line.text.push_str("src=(uint8_t)(");
+                        self.integer_operand(line, arg, SHIFT);
+                        line.text.push_str(" >> 8)");
+                    } else if bits < 64 {
+                        let _ = write!(line.text, "src=(uint{bits}_t)");
+                        self.integer_operand(line, arg, UNARY);
+                    } else {
+                        line.text.push_str("src=");
+                        self.integer_operand(line, arg, TERNARY + 1);
+                    }
+                }
+            } else if self.source_operand(line, operand, bits, reads, args, !first) {
+                first = false;
+            }
         } else {
+            vector_cast(self, line);
             let text = match effect.as_ref() {
                 Effect::Aarch64System {
                     op,
@@ -4219,7 +4334,7 @@ impl Printer<'_> {
             open(self, line);
             self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
-            self.vector_source = Some(domain);
+            self.vector_source = Some((domain, self.vector_access_aligned(value.origin)));
             let shown = self.source_operand(line, source, 128, reads, args, false);
             self.vector_source = None;
             if !shown {
@@ -4424,12 +4539,14 @@ impl Printer<'_> {
                         first = false;
                     }
                 }
-                Location::Memory { address, .. }
-                    if address.segment.is_none()
-                        && address.linear_bits.is_none()
-                        && address.address_bits == 64
-                        && address.base.as_ref().is_none_or(whole)
-                        && address.index.as_ref().is_none_or(whole) =>
+                Location::Memory {
+                    address,
+                    bits: width,
+                } if address.segment.is_none()
+                    && address.linear_bits.is_none()
+                    && address.address_bits == 64
+                    && address.base.as_ref().is_none_or(whole)
+                    && address.index.as_ref().is_none_or(whole) =>
                 {
                     let base = address.base.as_ref().map(|s| read_of(&register(s)));
                     let index = address.index.as_ref().map(|s| read_of(&register(s)));
@@ -4437,14 +4554,34 @@ impl Printer<'_> {
                         if separate {
                             line.text.push_str(", ");
                         }
-                        match self.vector_source {
-                            Some(domain) => {
-                                let _ = write!(line.text, "*({}*)", domain.type_name());
+                        // A vector source: 16 bytes through the type (an
+                        // instruction that requires alignment) or its
+                        // unaligned form, or the 64-bit load (MOVQ, the
+                        // upper half zero) of the 8 bytes CVTPS2PD and
+                        // CVTDQ2PD read.
+                        let closing = match self.vector_source {
+                            Some((domain, _)) if *width == 64 => {
+                                let cast = match domain {
+                                    vector::Domain::Si => String::new(),
+                                    other => format!("_mm_castsi128_{}(", other.suffix()),
+                                };
+                                let _ = write!(line.text, "{cast}_mm_loadl_epi64((__m128i*)");
+                                if cast.is_empty() { ")" } else { "))" }
+                            }
+                            Some((domain, aligned)) => {
+                                let name = if aligned {
+                                    domain.type_name()
+                                } else {
+                                    domain.unaligned_name()
+                                };
+                                let _ = write!(line.text, "*({name}*)");
+                                ""
                             }
                             None => {
                                 let _ = write!(line.text, "src=*({}*)", type_name(bits));
+                                ""
                             }
-                        }
+                        };
                         match address.absolute {
                             Some(absolute) => line.text.push_str(&literal(u128::from(absolute))),
                             None => {
@@ -4486,6 +4623,7 @@ impl Printer<'_> {
                                 line.text.push(')');
                             }
                         }
+                        line.text.push_str(closing);
                         first = false;
                     }
                 }
@@ -4561,7 +4699,7 @@ impl Printer<'_> {
                 } else if bits == 128
                     && let Some(domain) = self.vector_domain(*v)
                 {
-                    // A vector stored as its type.
+                    // A vector stored as its type, at any alignment.
                     self.deref_vector = Some(domain);
                     self.dereference(&mut line, id, bits, *addr);
                     self.deref_vector = None;
@@ -4822,6 +4960,9 @@ impl Printer<'_> {
                     let source = function.value(bind);
                     self.var_write(&mut line, var, source.origin, source.basis);
                     line.text.push_str(" = ");
+                    if self.floats && self.bits(bind) == 128 {
+                        self.effect_vector = self.vectors.vars.get(var as usize).copied().flatten();
+                    }
                 }
                 if let [(bind, _)] = results.as_slice()
                     && self.memcmp.contains_key(bind)
@@ -4830,6 +4971,7 @@ impl Printer<'_> {
                 } else {
                     self.intrinsic_effect(&mut line, id, &results);
                 }
+                self.effect_vector = None;
             }
             _ => self.token(
                 &mut line,
@@ -8097,6 +8239,7 @@ fn emit_with(
             lane_read: None,
             reads: vector::ReadLog::new(tree.vars.len()),
             vector_source: None,
+            effect_vector: None,
             trailing: None,
             memcmp_vars: {
                 let mut vars = vec![false; tree.vars.len()];

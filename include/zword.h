@@ -505,9 +505,12 @@ static int zw_bits_of(const char *s) {
         }
     return 0;
 }
-/* The one general register the text gave besides the implicit ones. */
+/* The operand the text gave besides the implicit registers: its value
+ * (`src=*(uint32_t*)(rbp - 0x10)`, `src=(uint8_t)(rcx >> 8)`), or the one
+ * general register it names. */
 static uint64_t zw_operand(zw_state s, zw_u128 implicit) {
     zw_u128 other = s.set & ~(zw_u128)implicit;
+    if (other == ZW_HAS(src)) return s.src;
     if (!other || (other & (other - 1))) zr_stop("effect operand is not one register");
     const uint64_t *regs = &s.rax;
     for (int i = 0; i < 17; i++)
@@ -784,7 +787,7 @@ static zw_state zw_x86_float(const char *name, zw_state s) {
 }
 #endif
 
-/* X86WideMultiply and X86Divide at 32 and 64 bits on a register operand,
+/* X86WideMultiply and X86Divide at 8 to 64 bits on a register or `src` operand,
  * x86 string stores and moves (direction flag clear), CPUID and RDTSC on an
  * x86-64 host, AArch64 RBIT and the x86 bit counts above. Everything else
  * stops: its operands are not all in the text. */
@@ -793,23 +796,51 @@ static zw_state zw_effect(const char *name, zw_state s) {
     int bits = zw_bits_of(name);
     if (zw_starts(name, "x86_bit_count_")) return zw_x86_bit_count(name, bits, s);
     if (zw_starts(name, "aarch64_reverse_bits_")) return zw_a64_reverse_bits(bits, s);
-    if (zw_starts(name, "x86_wide_multiply_") && (bits == 32 || bits == 64)) {
-        uint64_t m = zw_operand(s, ZW_HAS(rax) | ZW_HAS(rdx));
+    if (zw_starts(name, "x86_wide_multiply_") && (bits == 8 || bits == 16 || bits == 32 || bits == 64)) {
+        /* AL * src into AX; AX, EAX or RAX * src into DX:AX, EDX:EAX or
+         * RDX:RAX. A 32-bit half clears its register's upper half, an 8- or
+         * 16-bit one keeps the rest of the register. */
+        /* The 8-bit forms read no DX: there DL may be the operand. */
+        zw_u128 implicit = bits == 8 ? ZW_HAS(rax) : ZW_HAS(rax) | ZW_HAS(rdx);
+        uint64_t m = zw_operand(s, implicit), lo, hi;
+        int wide;
         if (zw_has(name, "signed")) {
             int128_t p = (int128_t)(int64_t)(uint64_t)zw_sign(bits, s.rax) * (int128_t)(int64_t)(uint64_t)zw_sign(bits, m);
-            o.rax = (uint64_t)((zw_u128)p & zw_mask(bits));
-            o.rdx = (uint64_t)(((zw_u128)p >> bits) & zw_mask(bits));
+            lo = (uint64_t)((zw_u128)p & zw_mask(bits));
+            hi = (uint64_t)(((zw_u128)p >> bits) & zw_mask(bits));
+            wide = (int128_t)zw_sign(bits, (zw_u128)p) != p;
         } else {
             zw_u128 p = (zw_u128)(s.rax & (uint64_t)zw_mask(bits)) * (m & (uint64_t)zw_mask(bits));
-            o.rax = (uint64_t)(p & zw_mask(bits));
-            o.rdx = (uint64_t)((p >> bits) & zw_mask(bits));
+            lo = (uint64_t)(p & zw_mask(bits));
+            hi = (uint64_t)((p >> bits) & zw_mask(bits));
+            wide = hi != 0;
+        }
+        /* CF and OF: the high half is significant (MUL: not zero; IMUL:
+         * not the sign extension of the low half). SF, ZF, AF and PF are
+         * undefined: 0. */
+        o.flags = wide ? (flags_t)(1 | (1 << 11)) : 0;
+        if (bits == 8) {
+            o.rax = (s.rax & ~(uint64_t)0xffff) | (hi << 8) | lo;
+        } else if (bits == 16) {
+            o.rax = (s.rax & ~(uint64_t)0xffff) | lo;
+            o.rdx = (s.rdx & ~(uint64_t)0xffff) | hi;
+        } else {
+            o.rax = lo;
+            o.rdx = hi;
         }
         return o;
     }
-    if (zw_starts(name, "x86_divide_") && (bits == 32 || bits == 64)) {
-        uint64_t d = zw_operand(s, ZW_HAS(rax) | ZW_HAS(rdx)) & (uint64_t)zw_mask(bits);
+    if (zw_starts(name, "x86_divide_") && (bits == 8 || bits == 16 || bits == 32 || bits == 64)) {
+        /* AX by an 8-bit divisor into AL (quotient) and AH (remainder);
+         * DX:AX, EDX:EAX or RDX:RAX into AX, EAX or RAX and DX, EDX or RDX.
+         * A 32-bit result clears its register's upper half, an 8- or 16-bit
+         * one keeps the rest of the register. */
+        zw_u128 implicit = bits == 8 ? ZW_HAS(rax) : ZW_HAS(rax) | ZW_HAS(rdx);
+        uint64_t d = zw_operand(s, implicit) & (uint64_t)zw_mask(bits);
         if (d == 0) zr_stop("divide by zero");
-        zw_u128 n = ((zw_u128)(s.rdx & (uint64_t)zw_mask(bits)) << bits) | (s.rax & (uint64_t)zw_mask(bits));
+        zw_u128 n = bits == 8 ? (zw_u128)(s.rax & 0xffff)
+                              : ((zw_u128)(s.rdx & (uint64_t)zw_mask(bits)) << bits) | (s.rax & (uint64_t)zw_mask(bits));
+        uint64_t q, r;
         if (zw_has(name, "signed")) {
             /* Truncating signed division of the 2*bits dividend. */
             int128_t sn = (int128_t)zw_sign(2 * bits, n);
@@ -817,16 +848,27 @@ static zw_state zw_effect(const char *name, zw_state s) {
             zw_u128 un = sn < 0 ? (zw_u128)0 - (zw_u128)sn : (zw_u128)sn;
             zw_u128 ud = sd < 0 ? (zw_u128)0 - (zw_u128)sd : (zw_u128)sd;
             zw_u128 ur, uq = zw_udivmod(un, ud, &ur);
-            int128_t q = ((sn < 0) != (sd < 0)) ? -(int128_t)uq : (int128_t)uq;
-            int128_t r = sn < 0 ? -(int128_t)ur : (int128_t)ur;
-            if ((int128_t)zw_sign(bits, (zw_u128)q) != q) zr_stop("divide overflow");
-            o.rax = (uint64_t)((zw_u128)q & zw_mask(bits));
-            o.rdx = (uint64_t)((zw_u128)r & zw_mask(bits));
+            int128_t sq = ((sn < 0) != (sd < 0)) ? -(int128_t)uq : (int128_t)uq;
+            int128_t sr = sn < 0 ? -(int128_t)ur : (int128_t)ur;
+            if ((int128_t)zw_sign(bits, (zw_u128)sq) != sq) zr_stop("divide overflow");
+            q = (uint64_t)((zw_u128)sq & zw_mask(bits));
+            r = (uint64_t)((zw_u128)sr & zw_mask(bits));
         } else {
-            zw_u128 r, q = zw_udivmod(n, d, &r);
-            if (q > zw_mask(bits)) zr_stop("divide overflow");
-            o.rax = (uint64_t)q;
-            o.rdx = (uint64_t)r;
+            zw_u128 ur, uq = zw_udivmod(n, d, &ur);
+            if (uq > zw_mask(bits)) zr_stop("divide overflow");
+            q = (uint64_t)uq;
+            r = (uint64_t)ur;
+        }
+        /* Every flag is undefined after a divide: 0. */
+        o.flags = 0;
+        if (bits == 8) {
+            o.rax = (s.rax & ~(uint64_t)0xffff) | (r << 8) | q;
+        } else if (bits == 16) {
+            o.rax = (s.rax & ~(uint64_t)0xffff) | q;
+            o.rdx = (s.rdx & ~(uint64_t)0xffff) | r;
+        } else {
+            o.rax = q;
+            o.rdx = r;
         }
         return o;
     }
