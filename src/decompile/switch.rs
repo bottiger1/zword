@@ -591,6 +591,117 @@ fn dominating_guard(function: &Function, dispatch: BlockId) -> Option<(BlockId, 
     None
 }
 
+/// The value `x & (n - 1)` the target expression of a dispatch with `n`
+/// rows and no guard indexes its table with: the one AND with that constant
+/// among the values the address is computed from (not through memory).
+fn masked_selector(function: &Function, target: ValueId, rows: u64) -> Option<ValueId> {
+    let mask = rows.checked_sub(1)?;
+    let constant = |id: ValueId| match function.values.get(id as usize)?.op {
+        Op::Const(constant) => Some(constant.get() == u128::from(mask)),
+        _ => None,
+    };
+    let mut found = None;
+    let mut work = vec![target];
+    let mut seen = 0;
+    while let Some(id) = work.pop() {
+        seen += 1;
+        if seen > MAX_EXPRESSION_NODES {
+            return None;
+        }
+        match &function.values.get(id as usize)?.op {
+            Op::Bin(BinaryOp::And, a, b)
+                if constant(*a) == Some(true) || constant(*b) == Some(true) =>
+            {
+                if found.is_some_and(|known| known != id) {
+                    return None;
+                }
+                found = Some(id);
+            }
+            Op::Bin(_, a, b) => work.extend([*a, *b]),
+            Op::Not(v) | Op::Neg(v) | Op::Ext { v, .. } | Op::Extract { v, .. } => work.push(*v),
+            Op::Load { addr, .. } => work.push(*addr),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The switch of a dispatch whose table index is bounded by a mask
+/// (`switch (x & 7)`): no guard, a case for every value the mask leaves,
+/// each evaluated to its row's destination.
+fn masked(
+    function: &Function,
+    dispatch: BlockId,
+    evidence: &JumpTableEvidence,
+    aliasing: &Aliasing,
+) -> Result<Switch, Refusal> {
+    if !evidence.encoding.starts_with("x86_64_")
+        || evidence.index_remap.is_some()
+        || evidence.selector_proof.is_some()
+    {
+        return Err(Refusal::NoGuard);
+    }
+    let block = function
+        .blocks
+        .get(dispatch as usize)
+        .ok_or(Refusal::NoEvidence)?;
+    let Terminator::IndirectJump {
+        target, targets, ..
+    } = &block.term
+    else {
+        return Err(Refusal::NoEvidence);
+    };
+    let rows = evidence.entries.len() as u64;
+    if rows > MAX_CASES {
+        return Err(Refusal::TooManyCases);
+    }
+    let sel = masked_selector(function, *target, rows).ok_or(Refusal::NoGuard)?;
+    let destination: HashMap<u64, u64> = evidence
+        .entries
+        .iter()
+        .map(|entry| (u64::from(entry.index), entry.target_address))
+        .collect();
+    let table = table_bytes(evidence).ok_or(Refusal::Table)?;
+    let mut read = BTreeMap::new();
+    let mut cases = Vec::new();
+    for value in 0..rows {
+        let expected = *destination.get(&value).ok_or(Refusal::Bound)?;
+        let mut evaluate = Evaluate {
+            function,
+            sel,
+            narrower: &[],
+            reloaded: false,
+            aliasing,
+            frame_reload: false,
+            value: u128::from(value),
+            table: &table,
+            read: std::mem::take(&mut read),
+            nodes: 0,
+            memo: HashMap::new(),
+        };
+        let address = evaluate.eval(*target).ok_or(Refusal::Destination)?;
+        read = evaluate.read;
+        if address != u128::from(expected) {
+            return Err(Refusal::Destination);
+        }
+        let next = targets
+            .iter()
+            .copied()
+            .find(|&next| function.blocks[next as usize].start == expected)
+            .ok_or(Refusal::Destination)?;
+        cases.push((value, next));
+    }
+    Ok(Switch {
+        sel,
+        // No guard: the dispatch stands for itself.
+        guard: dispatch,
+        cases,
+        image: read.into_iter().collect(),
+        assumed: evidence.assumes_beyond(true),
+        frame_reload: false,
+    })
+}
+
 /// The switch of one dispatch block, if it is shown as described above.
 fn recover_one(
     function: &Function,
@@ -599,8 +710,9 @@ fn recover_one(
     reloaded: bool,
     aliasing: &Aliasing,
 ) -> Result<Switch, Refusal> {
-    // The HIR rule below proves a condition on an incoming branch.
-    evidence.default_address.ok_or(Refusal::NoGuard)?;
+    if evidence.default_address.is_none() {
+        return masked(function, dispatch, evidence, aliasing);
+    }
     let block = function
         .blocks
         .get(dispatch as usize)

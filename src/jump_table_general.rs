@@ -855,6 +855,163 @@ pub(super) fn infer(
     })
 }
 
+/// A dispatch whose index is bounded by a mask rather than a guard:
+/// `and edi, 7; lea rcx, [rip + table]; movsxd rdx, [rcx + rdi*4];
+/// add rdx, rcx; jmp rdx`. An AND of a 32-bit register with 2^k - 1 leaves
+/// its 64-bit register at most 2^k - 1 (a 32-bit destination clears bits
+/// 63:32, Intel SDM volume 1, section 3.4.1.1), so the table has exactly
+/// 2^k rows and the dispatch has no out-of-range branch. The last such AND
+/// in the dispatch block is the selector extraction; the instructions after
+/// it are evaluated as a guarded dispatch's are, with that register as the
+/// index, and no transfer may enter between it and the jump.
+pub(super) fn infer_masked(
+    image: &Image,
+    graph: &FunctionGraph,
+    facts: &Facts,
+    block: &crate::analysis::Block,
+    pe_profile: PeSwitchProfile,
+) -> Option<Dispatch> {
+    let format = image.info.format.as_str();
+    if block.instructions.last()?.flow != "indirect_branch" {
+        return None;
+    }
+    let (position, mask, register) =
+        block
+            .instructions
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(position, record)| {
+                let instruction = decode_any(record)?;
+                let masked = matches!(
+                    instruction.code(),
+                    Code::And_rm32_imm8 | Code::And_rm32_imm32 | Code::And_EAX_imm32
+                ) && instruction.op0_kind() == OpKind::Register;
+                masked.then(|| {
+                    (
+                        position,
+                        u64::from(instruction.immediate32()),
+                        instruction.op0_register(),
+                    )
+                })
+            })?;
+    let count = mask.checked_add(1)?;
+    if mask == 0 || !count.is_power_of_two() || count > MAX_ENTRIES {
+        return None;
+    }
+    let and_record = &block.instructions[position];
+    if !plain(and_record) {
+        return None;
+    }
+    let and = decode_any(and_record)?;
+    let index = gpr(register)?;
+    let setup = &block.instructions[position + 1..];
+    if setup.len() > MAX_DISPATCH_INSTRUCTIONS || setup.len() < 2 {
+        return None;
+    }
+    let dispatch = crate::analysis::Block {
+        start: setup[0].address,
+        instructions: setup.to_vec(),
+        successors: block.successors.clone(),
+    };
+    let state = facts.at(format, block, position + 1)?;
+    let mut registers = [Abstract::Unknown; 16];
+    let mut assumptions = Vec::new();
+    for (at, fact) in state.iter().enumerate() {
+        if let Fact::Address { address, assumed } = fact {
+            registers[at] = Abstract::Constant(*address);
+            if *assumed {
+                assumptions.push(at);
+            }
+        }
+    }
+    registers[index] = Abstract::Index;
+    let selector = Selector::Register { index, bits: 64 };
+    let EvaluatedDispatch {
+        jump,
+        table_address,
+        row_bytes,
+        signed,
+        base,
+        remap_address,
+    } = evaluate_dispatch(
+        &dispatch, &and, selector, count, registers, pe_profile, true,
+    )?;
+    if remap_address.is_some() || table_address % u64::from(row_bytes) != 0 {
+        return None;
+    }
+    let protected_start = and.next_ip();
+    let dispatch_end = jump.next_ip();
+    let valid_destination = |address: u64| {
+        !(and.ip()..dispatch_end).contains(&address) && image.is_executable_address(address)
+    };
+    let width = usize::from(row_bytes);
+    let (table_file_offset, bytes) = image
+        .read_static_dispatch_table(table_address, count as usize * width)
+        .ok()?;
+    let mut entries = Vec::with_capacity(count as usize);
+    for row_index in 0..count as usize {
+        let row = bytes.get(row_index * width..(row_index + 1) * width)?;
+        let target_address = match (row_bytes, base) {
+            (4, Some(base)) => {
+                let word = u32::from_le_bytes(row.try_into().ok()?);
+                if signed {
+                    base.checked_add_signed(i64::from(word as i32))?
+                } else {
+                    base.checked_add(u64::from(word))?
+                }
+            }
+            (8, None) => u64::from_le_bytes(row.try_into().ok()?),
+            _ => return None,
+        };
+        if !valid_destination(target_address) {
+            return None;
+        }
+        let offset = (row_index * width) as u64;
+        entries.push(JumpTableEntry {
+            index: row_index as u32,
+            entry_address: table_address.checked_add(offset)?,
+            file_offset: table_file_offset.checked_add(offset)?,
+            bytes: row.iter().map(|byte| format!("{byte:02x}")).collect(),
+            target_address,
+        });
+    }
+    let mut notes = Vec::new();
+    assumptions.sort_unstable();
+    assumptions.dedup();
+    for at in assumptions {
+        notes.push(format!(
+            "{} keeps its value across a call, as the {} {CONVENTION_NOTE_END}",
+            REGISTER_NAMES[at],
+            if format == "pe" {
+                "Microsoft x64"
+            } else {
+                "System V AMD64"
+            }
+        ));
+    }
+    Some(Dispatch {
+        jump_address: jump.ip(),
+        protected_start,
+        compare_address: and.ip(),
+        evidence: JumpTableEvidence {
+            encoding: table_encoding(row_bytes, signed, base, table_address).to_owned(),
+            selector: format!("{register:?}").to_ascii_lowercase(),
+            guard_address: and.ip(),
+            alternate_guard_address: None,
+            reentry_guards: Vec::new(),
+            default_address: None,
+            table_address,
+            table_file_offset,
+            target_base: base.filter(|base| *base != table_address),
+            index_remap: None,
+            selector_proof: None,
+            entries,
+            assumptions: notes,
+        },
+    })
+}
+
 /// Most instructions between a guard's comparison and its branch.
 const MAX_GUARD_GAP: usize = 12;
 

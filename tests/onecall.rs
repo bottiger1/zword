@@ -7474,3 +7474,55 @@ fn a_pdb_typed_pointer_is_indexed_by_the_element_the_text_steps_by() {
     assert!(fill.contains("(uint64_t)r + "), "{fill}");
     assert!(!fill.contains("(r + "), "{fill}");
 }
+
+/// `tests/fixtures/difftest/masked.c`: a switch on `x & (2^k - 1)` that
+/// clang dispatches through a table with no range check prints as a switch
+/// on the masked value with a case for each value the mask leaves (here
+/// the same text on ELF and PE); a mask that leaves values the table does
+/// not cover keeps its guard.
+#[test]
+fn mask_bounded_dispatches_print_as_switches() {
+    for (file, x) in [("masked.O2.elf", "rdi"), ("masked.O2.dll", "rcx")] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/difftest")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-masked-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        let text = |name: &str| {
+            let row = rows
+                .iter()
+                .find(|row| row.2.contains(&format!(" {name}(")))
+                .unwrap_or_else(|| panic!("{file}: no {name}"));
+            assert_eq!(row.1, "complete", "{file} {name}: {}", row.2);
+            assert!(!row.2.contains("__jump"), "{file} {name}: {}", row.2);
+            row.2.clone()
+        };
+        let pick8 = text("ms_pick8");
+        assert!(
+            pick8.contains(&format!("switch ({x} & 7) {{")),
+            "{file}: {pick8}"
+        );
+        assert!(
+            pick8.contains("case 7:") && !pick8.contains("default:"),
+            "{file}: {pick8}"
+        );
+        let pick4 = text("ms_pick4");
+        assert!(
+            pick4.contains(&format!("switch ({x} & 3) {{")),
+            "{file}: {pick4}"
+        );
+        let shifted = text("ms_pick16_shifted");
+        assert!(
+            shifted.contains(&format!("switch (((uint32_t){x} >> 4) & 0xf) {{"))
+                && shifted.contains("case 0xf:"),
+            "{file}: {shifted}"
+        );
+        let looped = text("ms_loop");
+        assert_eq!(looped.matches("switch (").count(), 2, "{file}: {looped}");
+        let sparse = text("ms_sparse_mask");
+        assert!(sparse.contains("default:"), "{file}: {sparse}");
+    }
+}

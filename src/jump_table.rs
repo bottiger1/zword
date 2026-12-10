@@ -251,15 +251,19 @@ pub(crate) fn infer_all(
             }
             let facts = facts
                 .get_or_insert_with(|| general::Facts::compute(image, graph, prospero, pe_profile));
-            general::infer(image, graph, facts, block, prospero, pe_profile, widened).or_else(
-                || {
+            general::infer(image, graph, facts, block, prospero, pe_profile, widened)
+                .or_else(|| {
                     if pe_profile == PeSwitchProfile::Bounds {
                         bounds::infer(image, graph, block, &mut bounds_maps)
                     } else {
                         None
                     }
-                },
-            )
+                })
+                .or_else(|| {
+                    widened
+                        .then(|| general::infer_masked(image, graph, facts, block, pe_profile))
+                        .flatten()
+                })
         })
         .collect()
 }
