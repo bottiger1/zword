@@ -536,6 +536,7 @@ fn float_results_are_kept_only_where_nothing_uses_the_register() {
                 unknown,
                 writes,
                 callees: callees.to_vec(),
+                slots: Vec::new(),
             }
         };
     let body = |xmm0: ResultPaths| BodyReads {
@@ -550,8 +551,17 @@ fn float_results_are_kept_only_where_nothing_uses_the_register() {
     // elsewhere; 0x11 keeps or returns what it returns itself; 0x12
     // returns what an import leaves; 0x24 calls a function without an
     // answer; 0x25 calls 0xb and returns only through 0xc; 0x26 calls an
-    // imported stack probe; 0x27 jumps to one.
+    // imported stack probe; 0x27 jumps to one; 0x28 calls one through its
+    // import slot and returns what it leaves; 0x29 calls through a slot
+    // that is no stack probe's.
+    let through_slot = |slot: u64| ResultPaths {
+        via: vec![slot],
+        slots: vec![slot],
+        ..ResultPaths::default()
+    };
     let table = |address: u64| match address {
+        0x28 => Some(body(through_slot(0x98))),
+        0x29 => Some(body(through_slot(0x97))),
         0xa => Some(body(paths(true, false, &[], false, true, &[]))),
         0xb => Some(body(paths(false, true, &[], false, false, &[]))),
         0xc => Some(body(paths(false, false, &[], false, false, &[]))),
@@ -601,5 +611,77 @@ fn float_results_are_kept_only_where_nothing_uses_the_register() {
     assert_eq!(xmm0(0x25), Some((0, 0)));
     assert_eq!(xmm0(0x26), Some((0, 1)));
     assert_eq!(xmm0(0x27), Some((0, 1)));
+    assert_eq!(xmm0(0x28), Some((0, 1)));
+    assert_eq!(xmm0(0x29), Some((1, 0)));
     assert_eq!(xmm0(0x13), None);
+}
+
+#[test]
+fn a_function_returns_an_integer_where_it_makes_rax_on_every_return() {
+    use super::super::xmm_results::ResultPaths;
+    let rax = |written: bool, entry: bool, via: &[u64], unknown: bool| ResultPaths {
+        written,
+        entry,
+        via: via.to_vec(),
+        unknown,
+        ..ResultPaths::default()
+    };
+    // XMM0 not known (a function past the depth limit, say), or written
+    // on every return.
+    let unknown = ResultPaths {
+        unknown: true,
+        ..ResultPaths::default()
+    };
+    let written = ResultPaths {
+        written: true,
+        ..ResultPaths::default()
+    };
+    let body = |xmm0: &ResultPaths, rax: ResultPaths| BodyReads {
+        results: Some([xmm0.clone(), unknown.clone()]),
+        integer: Some(rax),
+        ..BodyReads::default()
+    };
+    // 0x30 makes RAX; 0x31 returns it as it came on one path; 0x32 hands
+    // on 0x30's; 0x33 0x31's; 0x34 makes RAX and XMM0 on every return;
+    // 0x35 hands on an import's; 0x36 has an instruction of unknown effect;
+    // 0x37 makes it or hands on its own; 0x38 never returns. 0x40 to 0x43
+    // hand on the next one's, and 0x43 makes it; 0x44 hands on 0x40's,
+    // past the depth limit.
+    let table = |address: u64| match address {
+        0x30 => Some(body(&unknown, rax(true, false, &[], false))),
+        0x31 => Some(body(&unknown, rax(true, true, &[], false))),
+        0x32 => Some(body(&unknown, rax(false, false, &[0x30], false))),
+        0x33 => Some(body(&unknown, rax(true, false, &[0x31], false))),
+        0x34 => Some(body(&written, rax(true, false, &[], false))),
+        0x35 => Some(body(&unknown, rax(false, false, &[0x99], false))),
+        0x36 => Some(body(&unknown, rax(true, false, &[], true))),
+        0x37 => Some(body(&unknown, rax(true, false, &[0x37], false))),
+        0x38 => Some(body(&unknown, rax(false, false, &[], false))),
+        0x40 => Some(body(&unknown, rax(false, false, &[0x41], false))),
+        0x41 => Some(body(&unknown, rax(false, false, &[0x42], false))),
+        0x42 => Some(body(&unknown, rax(false, false, &[0x43], false))),
+        0x43 => Some(body(&unknown, rax(true, false, &[], false))),
+        0x44 => Some(body(&unknown, rax(false, false, &[0x40], false))),
+        _ => None,
+    };
+    let import = |address: u64| (address == 0x99).then_some(super::Import::Convention);
+    let integer =
+        |address: u64| resolve_float_results(address, table, import).map(|found| found.integer);
+    assert_eq!(MAX_DEPTH, 3);
+    for (address, expected) in [
+        (0x30, true),
+        (0x31, false),
+        (0x32, true),
+        (0x33, false),
+        (0x34, false),
+        (0x35, false),
+        (0x36, false),
+        (0x37, true),
+        (0x38, true),
+        (0x40, true),
+        (0x44, false),
+    ] {
+        assert_eq!(integer(address), Some(expected), "{address:#x}");
+    }
+    assert_eq!(integer(0x13), None);
 }

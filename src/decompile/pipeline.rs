@@ -1680,21 +1680,26 @@ fn dropped_float_arguments(
     not_rendered(function, IssueKind::FloatCallArgumentNotRendered, flagged);
 }
 
-/// System V: a return of what a direct call left in RAX (`return f()`)
-/// where XMM0 also holds what that call left (some path takes the call's
-/// XMM0 to a return, `xmm_results::result_paths`), no declared prototype
-/// gives the callee's result, and nothing says whether the
-/// callee writes XMM0 (`CalleeSource::float_results` has no answer: an
-/// instruction of unknown effect, code not found). The callee may return a
-/// double there as well as an integer, so either may be the function's
-/// result: the return gets the unrendered floating-point result issue and
-/// the function is partial. Where the function names XMM0, the value the
-/// return observes there must be unknown too.
+/// System V: a return of what a call left in RAX (`return f()`), or a
+/// jump to f in tail position, where XMM0 also holds what f left, and
+/// nothing says which of the two f returns. f is decided where a declared
+/// prototype gives its result, or where `CalleeSource::float_results`
+/// answers: f writes XMM0 or keeps it, or f makes RAX on every return
+/// (`FloatResults::integer`: it returns an integer). Otherwise (an
+/// instruction of unknown effect, code not found or a function past the
+/// depth limit with no RAX made on its own returns) f may return a double
+/// there as well as an integer, so either may be the function's result: the
+/// return gets the unrendered floating-point result issue and the function
+/// is partial. After a call the call's XMM0 must reach the return
+/// (`xmm_results::result_paths`), and where the function names XMM0 the
+/// value the return observes there must be unknown, or the call's. f is a
+/// direct callee: a call through a pointer leaves the convention's.
 fn unknown_float_returns(
     function: &mut hir::Function,
     ir: &FunctionIr,
     table: &CallTable,
     callees: &dyn CalleeSource,
+    moved: &BTreeSet<u64>,
 ) {
     if !function.sysv_float_returns {
         return;
@@ -1722,67 +1727,87 @@ fn unknown_float_returns(
         }
         Some(found)
     };
+    // Whether a direct callee's result is undecided.
     let mut asked: BTreeMap<u64, bool> = BTreeMap::new();
+    let mut undecided = |address: u64| {
+        *asked.entry(address).or_insert_with(|| {
+            callees
+                .float_results(address, CallConvention::SysvAmd64)
+                .is_none_or(|results| (results.written | results.kept) & 1 == 0 && !results.integer)
+        })
+    };
+    let declared = |recovered: Option<&calls::RecoveredCall>| {
+        recovered.is_some_and(|recovered| recovered.arity == Source::Prototype)
+    };
     let mut flagged = Vec::new();
-    for block in &function.blocks {
-        let Terminator::Return { values, .. } = &block.term else {
-            continue;
-        };
-        let unanswered_call = values.iter().any(|&(loc, value)| {
-            matches!(loc, hir::RetLoc::Integer(_))
-                && sources(value).is_some_and(|found| {
-                    found.iter().any(|&id| {
-                        let Op::CallResult { call, .. } = function.value(id).op else {
-                            return false;
-                        };
-                        let Op::Call(site) = &function.value(call).op else {
-                            return false;
-                        };
-                        let Target::Direct { address } = site.target else {
-                            return false;
-                        };
-                        // A declared prototype says what the callee returns.
-                        if table
-                            .of_value(call)
-                            .is_some_and(|recovered| recovered.arity == Source::Prototype)
-                        {
-                            return false;
-                        }
-                        let reaching = reaching.get_or_insert_with(|| {
-                            let [paths, _] = super::xmm_results::result_paths(
-                                ir,
-                                true,
-                                None,
-                                super::xmm_results::Abi::SystemV,
-                            );
-                            paths.via
-                        });
-                        reaching.contains(&address)
-                            && *asked.entry(address).or_insert_with(|| {
-                                callees
-                                    .float_results(address, CallConvention::SysvAmd64)
-                                    .is_none_or(|results| (results.written | results.kept) & 1 == 0)
+    for (index, block) in function.blocks.iter().enumerate() {
+        let undecided_result = match &block.term {
+            Terminator::Return { values, .. } => {
+                // What the return observes in XMM0: `None` where the
+                // function does not name it (nothing after the call
+                // writes it).
+                let observed = xmm0.and_then(|xmm0| {
+                    values
+                        .iter()
+                        .find(|(loc, _)| *loc == hir::RetLoc::Vector(xmm0))
+                        .map(|&(_, value)| (xmm0, sources(value)))
+                });
+                let observes = |call: hir::ValueId| match &observed {
+                    None => true,
+                    Some((_, None)) => true,
+                    Some((xmm0, Some(found))) => {
+                        found.iter().any(|&id| match function.value(id).op {
+                            Op::Unknown { var, .. } => var == *xmm0,
+                            Op::CallResult { call: from, .. } => from == call,
+                            _ => false,
+                        })
+                    }
+                };
+                values.iter().any(|&(loc, value)| {
+                    matches!(loc, hir::RetLoc::Integer(_))
+                        && sources(value).is_some_and(|found| {
+                            found.iter().any(|&id| {
+                                let Op::CallResult { call, .. } = function.value(id).op else {
+                                    return false;
+                                };
+                                let Op::Call(site) = &function.value(call).op else {
+                                    return false;
+                                };
+                                let recovered = table.of_value(call);
+                                if declared(recovered) || !observes(call) {
+                                    return false;
+                                }
+                                match site.target {
+                                    Target::Direct { address } => {
+                                        let reaching = reaching.get_or_insert_with(|| {
+                                            let [paths, ..] = super::xmm_results::result_paths(
+                                                ir,
+                                                true,
+                                                None,
+                                                super::xmm_results::Abi::SystemV,
+                                                moved,
+                                            );
+                                            paths.via
+                                        });
+                                        reaching.contains(&address) && undecided(address)
+                                    }
+                                    Target::Indirect { .. } => false,
+                                }
                             })
-                    })
+                        })
                 })
-        });
-        if !unanswered_call {
-            continue;
-        }
-        let observed_unknown = match xmm0.and_then(|xmm0| {
-            values
-                .iter()
-                .find(|(loc, _)| *loc == hir::RetLoc::Vector(xmm0))
-                .map(|&(_, value)| (xmm0, value))
-        }) {
-            Some((xmm0, value)) => sources(value).is_none_or(|found| {
-                found.iter().any(
-                    |&id| matches!(function.value(id).op, Op::Unknown { var, .. } if var == xmm0),
-                )
-            }),
-            None => true,
+            }
+            Terminator::TailCall { site, .. } => {
+                let recovered = table.of_block(index as hir::BlockId);
+                !declared(recovered)
+                    && match site.target {
+                        Target::Direct { address } => undecided(address),
+                        Target::Indirect { .. } => false,
+                    }
+            }
+            _ => false,
         };
-        if observed_unknown {
+        if undecided_result {
             flagged.push(
                 block
                     .insn_count
@@ -1848,8 +1873,10 @@ fn mixed_float_returns(function: &mut hir::Function) {
 
 /// Add to `kept` the floating-point result registers (XMM0, and XMM1
 /// under System V) that the direct callees of `ir`'s System V and
-/// Microsoft x64 calls leave as they were (`CalleeSource::float_results`):
-/// after such a call the register still holds the caller's value.
+/// Microsoft x64 calls leave as they were (`CalleeSource::float_results`),
+/// and those of a call through the import slot of a stack probe
+/// (`callee_reads::is_stack_probe`), which keeps them all: after such a
+/// call the register still holds the caller's value.
 fn keep_floats_across_calls(
     ir: &FunctionIr,
     callees: &dyn CalleeSource,
@@ -1863,24 +1890,43 @@ fn keep_floats_across_calls(
     for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
         let [
             Effect::AbiCall {
-                target: ControlTarget::Direct { address },
-                convention,
-                ..
+                target, convention, ..
             },
         ] = instruction.effects.as_slice()
         else {
             continue;
         };
+        let (address, probe) = match target {
+            ControlTarget::Direct { address } => (*address, false),
+            _ => match super::xmm_results::call_slot(instruction) {
+                Some(slot) => (slot, true),
+                None => continue,
+            },
+        };
         if !matches!(
             convention,
             CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
-        ) || !read.contains_key(address)
-            || !asked.insert(*address)
+        ) || !read.contains_key(&address)
+            || !asked.insert(address)
         {
             continue;
         }
-        let Some(results) = callees.float_results(*address, *convention) else {
-            continue;
+        let results = if probe {
+            if !callees
+                .slot_name(address)
+                .is_some_and(|name| super::callee_reads::is_stack_probe(&name))
+            {
+                continue;
+            }
+            super::callee_reads::FloatResults {
+                kept: 0b11,
+                ..Default::default()
+            }
+        } else {
+            let Some(results) = callees.float_results(address, *convention) else {
+                continue;
+            };
+            results
         };
         let roots: Vec<String> = ["xmm0", "xmm1"]
             .iter()
@@ -1891,7 +1937,7 @@ fn keep_floats_across_calls(
         if roots.is_empty() {
             continue;
         }
-        match kept.iter_mut().find(|(callee, _)| callee == address) {
+        match kept.iter_mut().find(|(callee, _)| *callee == address) {
             Some((_, registers)) => {
                 for root in roots {
                     if !registers.contains(&root) {
@@ -1899,7 +1945,7 @@ fn keep_floats_across_calls(
                     }
                 }
             }
-            None => kept.push((*address, roots)),
+            None => kept.push((address, roots)),
         }
     }
 }
@@ -2155,6 +2201,19 @@ pub(crate) fn native(
     match built {
         Ok(build) => {
             let mut function = build.function;
+            // Read before any pass removes a store into the return address.
+            // A part of another function, or a landing pad's routine, starts
+            // in that function's frame: its entry stack pointer does not
+            // point at a return address.
+            let in_frame = side
+                .as_ref()
+                .is_some_and(|side| side.landing_pad || side.pad_entry.is_some())
+                || callees.part_owner(function.entry).is_some();
+            let moved = if in_frame {
+                BTreeSet::new()
+            } else {
+                super::xmm_results::moved_returns(&function)
+            };
             // A landing pad's routine starts in its function's frame, with
             // what the function's text names there (`pad_entry`).
             if let Some(entry) = side.as_ref().and_then(|side| side.pad_entry.as_ref()) {
@@ -2266,9 +2325,13 @@ pub(crate) fn native(
                     handed_and_kept_returns(&mut function, &table, &xmm0_kept);
                     mixed_float_returns(&mut function);
                     dropped_float_arguments(&mut function, &table, callees);
-                    unknown_float_returns(&mut function, &ir, &table, callees);
+                    unknown_float_returns(&mut function, &ir, &table, callees, &moved);
                     // A retpoline's return goes where the function sent it.
-                    let stored = super::xmm_results::returns_through_stored_addresses(&ir);
+                    let mut stored: BTreeSet<u64> =
+                        super::xmm_results::returns_through_stored_addresses(&ir)
+                            .into_iter()
+                            .collect();
+                    stored.extend(&moved);
                     not_rendered(
                         &mut function,
                         IssueKind::UnresolvedContinuation,

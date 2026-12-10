@@ -1346,6 +1346,106 @@ fn a_callee_s_whole_code_decides_what_its_result_registers_hold() {
     );
 }
 
+/// `tests/fixtures/float_result_proofs` (see its README): a return through
+/// a return address the function overwrote, however it reaches it, is a
+/// jump through a pointer; `return f()` is decided by what f leaves in RAX
+/// where nothing says what it leaves in XMM0; and a stack probe called
+/// through its import slot keeps XMM0 too.
+#[test]
+fn a_return_hands_on_what_its_callee_returns() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_result_proofs");
+    let image = |name: &str, file: &str| Cold::new(name, &fs::read(fixture.join(file)).unwrap());
+    let returns = image("onecall-float-returns-elf", "returns.so");
+    let probe = image("onecall-float-probe-slot-pe", "probe.exe");
+    let expect = |cold: &Cold, function: &str, status: &str, lines: &[&str]| {
+        let answer = cold.cold("decompile", &[function, "--quiet"]);
+        settled(&answer);
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert_eq!(
+            answer["status"].as_str().unwrap(),
+            status,
+            "{function}: {text}"
+        );
+        for line in lines {
+            assert!(text.contains(line), "{function}: {line:?} in {text}");
+        }
+    };
+    // The return address stored through an alias of the stack pointer,
+    // in an earlier block, or below it before the stack pointer moves: the
+    // caller's XMM0 is what get left.
+    for (function, callee) in [
+        ("k_alias", "sub_18d0(?)"),
+        ("k_earlier", "sub_18e0(rdi)"),
+        ("k_below", "sub_1900(?)"),
+    ] {
+        expect(
+            &returns,
+            function,
+            "complete",
+            &[&format!(
+                "    {callee};\n    uint128_t v1 = __result_xmm0();\n    sub_18b0(?, /*xmm0*/ v1);\n"
+            )],
+        );
+    }
+    for (function, at) in [
+        ("0x18d0", "0x18dd"),
+        ("0x18e0", "0x18ef"),
+        ("0x1900", "0x1910"),
+    ] {
+        expect(
+            &returns,
+            function,
+            "partial",
+            &[&format!(
+                "// partial: block continuation is unresolved (at {at})"
+            )],
+        );
+    }
+    // Stores to the caller's home space and the red zone: the parameter.
+    for (function, callee) in [("k_home", "sub_1920"), ("k_red", "sub_1930")] {
+        expect(
+            &returns,
+            function,
+            "complete",
+            &[&format!(
+                "    {callee}(rdi);\n    sub_18b0(?, /*xmm0*/ xmm0);\n"
+            )],
+        );
+    }
+    // i1 makes EAX on its return, past the depth limit too; opaque_int
+    // makes it after FXRSTOR: an integer, after a call or in tail position.
+    for (function, line) in [
+        ("k_int_ret", "    return sub_1a60(?);\n"),
+        ("k_int_tail", "    return sub_1a60(?); /* tail call */\n"),
+        ("k_opaque_int", "    return sub_19f0(?);\n"),
+    ] {
+        expect(&returns, function, "complete", &[line]);
+    }
+    // w1 hands on what w5 leaves past the depth limit, and opaque XMM0
+    // after FXRSTOR: either may be the result.
+    for (function, at) in [
+        ("k_dbl_ret", "0x1af7"),
+        ("k_dbl_tail", "0x1b20"),
+        ("k_opaque_tail", "0x1b30"),
+    ] {
+        expect(
+            &returns,
+            function,
+            "partial",
+            &[&format!(
+                "// partial: floating-point return value is not rendered (at {at})"
+            )],
+        );
+    }
+    // __chkstk through its import slot keeps the parameter in XMM0.
+    expect(
+        &probe,
+        "0x140001040",
+        "complete",
+        &["    sub_140001000(/*xmm0*/ xmm0, v1, rax=0);\n"],
+    );
+}
+
 /// `tests/fixtures/elf_cold/cold.so` (see its README): a cold part its
 /// function jumps into keeps its own text under a line naming the function.
 /// So does a part entered only from the function's landing pads: the function's text

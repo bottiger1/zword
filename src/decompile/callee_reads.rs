@@ -96,6 +96,8 @@ pub struct BodyReads {
     /// where it returns (`xmm_results::result_paths`); `None` when that is
     /// not known.
     pub results: Option<[super::xmm_results::ResultPaths; 2]>,
+    /// Likewise what it leaves in RAX.
+    pub integer: Option<super::xmm_results::ResultPaths>,
 }
 
 /// What a function leaves in the floating-point result registers where it
@@ -110,6 +112,13 @@ pub struct FloatResults {
     /// Registers every return holds unchanged from entry: after a call,
     /// the register holds what it held before.
     pub kept: u8,
+    /// Every return holds in RAX a value the function wrote, or one a
+    /// function it hands RAX on from made so in turn, and XMM0 is not
+    /// written on every return: the function returns an integer (or
+    /// nothing), not a double. False where that is not known: a path that
+    /// returns RAX as it came, or what an import, a call through a pointer
+    /// or a function past [`MAX_DEPTH`] left there.
+    pub integer: bool,
 }
 
 /// System V and Microsoft x64: the bit of [`BodyReads::direct`] for XMM0.
@@ -951,17 +960,29 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
         CallConvention::MicrosoftX64 => Some(super::xmm_results::Abi::Microsoft),
         _ => None,
     };
-    let results = abi.map(|abi| {
+    let build = ssa_build::build(&ir, &options).ok()?;
+    // A part of another function starts in that function's frame.
+    let moved = if image.pe_x64_chained_owner(entry).is_some()
+        || image.elf_x64_cold_part_owner(entry).is_some()
+    {
+        Default::default()
+    } else {
+        super::xmm_results::moved_returns(&build.function)
+    };
+    let paths = abi.map(|abi| {
         super::xmm_results::result_paths(
             &ir,
             graph_complete,
             pads.as_ref().map(|(pads, complete)| (pads, *complete)),
             abi,
+            &moved,
         )
     });
-    let build = ssa_build::build(&ir, &options).ok()?;
     let mut reads = body_reads(&build.function, convention, &tail_jumps);
-    reads.results = results;
+    if let Some([xmm0, xmm1, rax]) = paths {
+        reads.results = Some([xmm0, xmm1]);
+        reads.integer = Some(rax);
+    }
     Some(reads)
 }
 
@@ -1437,10 +1458,24 @@ pub fn resolve_float_results(
         }
         let mut unknown = paths.unknown;
         let mut kept = paths.entry;
+        // A call or jump through an import slot: the import's name says
+        // what it leaves (a stack probe keeps the register); any other
+        // slot's is the convention's.
+        for &slot in &paths.slots {
+            if !matches!(import(slot), Some(Import::StackProbe)) {
+                return Some(Fact::Written);
+            }
+            kept |= paths.via.contains(&slot);
+        }
         // Every function it calls or jumps to: one that uses the register
         // makes it use the register; where none does, what a path holds
         // after such a call is what it held before, the entry value.
-        let mut others: Vec<u64> = paths.via.clone();
+        let mut others: Vec<u64> = paths
+            .via
+            .iter()
+            .copied()
+            .filter(|address| !paths.slots.contains(address))
+            .collect();
         for &callee in &paths.callees {
             if !others.contains(&callee) {
                 others.push(callee);
@@ -1496,6 +1531,53 @@ pub fn resolve_float_results(
             Fact::NoReturn | Fact::Unknown => {}
         }
     }
+    // RAX: made on every return by the function, or by the functions whose
+    // RAX it hands on, each of which makes it so in turn.
+    let mut budget = MAX_BODIES;
+    let mut limited = |address: u64| {
+        budget = budget.checked_sub(1)?;
+        body(address)
+    };
+    fn made(
+        entry: u64,
+        chain: &mut Vec<u64>,
+        body: &mut dyn FnMut(u64) -> Option<BodyReads>,
+        import: &dyn Fn(u64) -> Option<Import>,
+    ) -> bool {
+        let Some(reads) = body(entry) else {
+            return false;
+        };
+        let (Some(paths), Some([xmm0, _])) = (&reads.integer, &reads.results) else {
+            return false;
+        };
+        if paths.unknown || paths.entry {
+            return false;
+        }
+        // XMM0 written on every return as well: either may be the result.
+        if xmm0.written && !xmm0.entry && !xmm0.unknown && xmm0.via.is_empty() {
+            return false;
+        }
+        for &destination in &paths.via {
+            // An import's or another slot's result is not known.
+            if paths.slots.contains(&destination) || import(destination).is_some() {
+                return false;
+            }
+            if chain.contains(&destination) || destination == entry {
+                continue;
+            }
+            if chain.len() >= MAX_DEPTH {
+                return false;
+            }
+            chain.push(entry);
+            let made = made(destination, chain, body, import);
+            chain.pop();
+            if !made {
+                return false;
+            }
+        }
+        true
+    }
+    results.integer = answered && made(entry, &mut Vec::new(), &mut limited, &import);
     answered.then_some(results)
 }
 
