@@ -653,6 +653,9 @@ struct Printer<'a> {
     refusals: std::collections::HashMap<BlockId, switch::Refusal>,
     /// What a return statement gives its value to (`Dest`).
     return_dest: Dest,
+    /// The XMM0 lane the header returns and, for the whole register, its
+    /// vector type (`None`: `uint128_t`); `None` when it returns no lane.
+    header_lane: Option<(FloatLane, Option<vector::Domain>)>,
     /// Which named frame slots and globals the text printed.
     named_used: Vec<bool>,
     /// Which arrays at fixed addresses the text printed (array-types).
@@ -693,6 +696,12 @@ struct Printer<'a> {
     vectors: vector::Vectors,
     /// The next dereference reads or writes a vector of this type.
     deref_vector: Option<vector::Domain>,
+    /// The variable or entry value about to be printed inside a vector
+    /// cast to this type (`vector::Printer::vector_read`).
+    vector_read: Option<(ValueId, vector::Domain)>,
+    /// How this printing read and wrote its variables and register
+    /// parameters (`vector::Printer::retyped`).
+    reads: vector::ReadLog,
     /// A memory source operand is printed as a vector of this type.
     vector_source: Option<vector::Domain>,
     /// A comment the statement being printed ends with, after its `;`.
@@ -896,6 +905,7 @@ impl Printer<'_> {
     fn var_read(&mut self, line: &mut Line, var: VarIx, value: ValueId) {
         if let Some(position) = self.folded.iter().position(|&(folded, ..)| folded == var) {
             // The call that put the value there, printed in its place.
+            self.note_other_read(var);
             let (_, effect, bind) = self.folded.remove(position);
             self.effect_expression(line, effect, bind);
             return;
@@ -904,6 +914,7 @@ impl Printer<'_> {
             && returned.var() == var
         {
             // The value just put into the variable, printed in its place.
+            self.note_other_read(var);
             self.substitute = None;
             match returned {
                 // A name or a constant needs no brackets.
@@ -931,6 +942,7 @@ impl Printer<'_> {
         if !self.declared[var as usize] {
             self.escaped[var as usize] = true;
         }
+        self.note_var_read(var, value);
         let name = self.var_name(var);
         let source = self.function.value(value);
         let number = self.names[var as usize];
@@ -948,6 +960,7 @@ impl Printer<'_> {
     /// A write of a variable, with its type the first time a variable
     /// that is not declared at the top is written.
     fn var_write(&mut self, line: &mut Line, var: VarIx, origin: OriginId, basis: Basis) {
+        self.note_untyped_write(var);
         let info = self.tree.vars[var as usize];
         // A variable declared once for the whole function is declared at
         // its first assignment when that is the first time the text names
@@ -1133,6 +1146,7 @@ impl Printer<'_> {
                     .iter()
                     .any(|param| param.place == ParamPlace::Register(*var));
                 let kind = if parameter {
+                    self.note_param_read(*var, id);
                     TokenKind::Param
                 } else {
                     TokenKind::Global
@@ -1380,7 +1394,11 @@ impl Printer<'_> {
             }
             return;
         }
-        if lane != FloatLane::Register && self.bits(id) == 128 && self.vector_domain(id).is_some() {
+        if lane != FloatLane::Register
+            && self.bits(id) == 128
+            && (self.vector_domain(id).is_some()
+                || matches!(self.shown_vector(id, false), vector::Shown::Vector(_)))
+        {
             // The low lane of a vector: `__float_bits(_mm_cvtss_f32(v))`.
             let value = self.function.value(id);
             let name = if lane == FloatLane::Float {
@@ -1580,9 +1598,15 @@ impl Printer<'_> {
                 self.cast(line, id, "uint128_t");
                 self.give(line, id, dest, UNARY, operation);
             }
+            (vector::Shown::Vector(domain), vector::Shown::Integer)
+                if self.vector_literal(line, id, domain) => {}
             (vector::Shown::Vector(domain), vector::Shown::Integer) => {
                 self.cast(line, id, domain.type_name());
+                if !operation {
+                    self.vector_read = self.tree.var(id).map(|_| (id, domain));
+                }
                 self.give(line, id, dest, UNARY, operation);
+                self.vector_read = None;
             }
             (vector::Shown::Vector(domain), vector::Shown::Vector(own)) if domain != own => {
                 let name = format!("_mm_cast{}_{}", own.suffix(), domain.suffix());
@@ -4633,6 +4657,7 @@ impl Printer<'_> {
             };
             let mut line = Line::new(indent);
             self.var_write(&mut line, var, source.origin, source.basis);
+            self.note_typed_write(var);
             line.text.push_str(" = ");
             // A register's bits given to a vector variable.
             if self.floats
@@ -4771,8 +4796,27 @@ impl Printer<'_> {
                 self.var_write(&mut line, *dst, EMPTY_ORIGIN, Basis::Derived);
                 line.text.push_str(" = ");
                 self.named(*src);
+                self.note_other_read(*src);
                 let name = self.var_name(*src);
+                // Between a vector and a `uint128_t` variable, or two
+                // vector types: the conversion that keeps every bit.
+                let close = match (self.var_vector(*dst), self.var_vector(*src)) {
+                    (Some(Some(to)), Some(None)) => {
+                        let _ = write!(line.text, "({})", to.type_name());
+                        ""
+                    }
+                    (Some(None), Some(Some(_))) => {
+                        line.text.push_str("(uint128_t)");
+                        ""
+                    }
+                    (Some(Some(to)), Some(Some(from))) if to != from => {
+                        let _ = write!(line.text, "_mm_cast{}_{}(", from.suffix(), to.suffix());
+                        ")"
+                    }
+                    _ => "",
+                };
                 line.text.push_str(&name);
+                line.text.push_str(close);
                 line.text.push(';');
                 self.push(line);
             }
@@ -4794,6 +4838,7 @@ impl Printer<'_> {
                     _ => {
                         let dest = self.var_dest(*var);
                         self.give_var(line, *var, *value, dest, true);
+                        self.note_typed_write(*var);
                     }
                 }
             }
@@ -4806,6 +4851,7 @@ impl Printer<'_> {
                     _ => {
                         let dest = self.var_dest(*var);
                         self.give_var(line, *var, *source, dest, false);
+                        self.note_typed_write(*var);
                     }
                 }
             }
@@ -4957,8 +5003,36 @@ impl Printer<'_> {
                     if emit::float_return_uncertain(function, values) {
                         line.text.push_str("/*?*/ ");
                     }
-                    self.float_label(line, lane, "xmm0", origin, None);
-                    self.float_operand(line, value, lane, TOP);
+                    let header = self.header_lane.filter(|_| self.floats);
+                    match header {
+                        // A vector where the header returns a lane: that
+                        // lane of it (C converts no vector to an integer).
+                        Some((scalar @ (FloatLane::Float | FloatLane::Double), _))
+                            if lane == FloatLane::Register
+                                && matches!(
+                                    self.shown_vector(value, false),
+                                    vector::Shown::Vector(_)
+                                ) =>
+                        {
+                            self.float_label(line, scalar, "xmm0", origin, None);
+                            self.float_operand(line, value, scalar, TOP);
+                        }
+                        // The whole register, as the header declares it.
+                        Some((FloatLane::Register, Some(domain)))
+                            if lane == FloatLane::Register =>
+                        {
+                            self.float_label(line, lane, "xmm0", origin, None);
+                            self.vector_operand(line, value, domain, TOP);
+                        }
+                        Some((FloatLane::Register, None)) if lane == FloatLane::Register => {
+                            self.float_label(line, lane, "xmm0", origin, None);
+                            self.integer_operand(line, value, TOP);
+                        }
+                        _ => {
+                            self.float_label(line, lane, "xmm0", origin, None);
+                            self.float_operand(line, value, lane, TOP);
+                        }
+                    }
                 } else if let Some(value) = emit::returned(function, values) {
                     line.text
                         .push_str(if target.is_some() { ", " } else { " " });
@@ -6640,8 +6714,15 @@ impl Printer<'_> {
                         float_lanes.push(lane);
                         uncertain |= emit::float_return_uncertain(function, values);
                         if lane == FloatLane::Register {
-                            let domain = emit::returned_at(function, values)
-                                .and_then(|(_, shown)| self.vector_domain(shown));
+                            // The type the return statement shows the
+                            // register with.
+                            let domain = emit::returned_at(function, values).and_then(
+                                |(_, shown)| match self.shown_vector(shown, false) {
+                                    vector::Shown::Vector(domain) => Some(domain),
+                                    vector::Shown::Other => self.vector_domain(shown),
+                                    vector::Shown::Integer => None,
+                                },
+                            );
                             vector_returns = match vector_returns {
                                 Some(known) if known != domain => Some(None),
                                 _ => Some(domain),
@@ -6671,6 +6752,7 @@ impl Printer<'_> {
                     line.text.push_str("/*?*/ ");
                 }
                 self.float_label(&mut line, lane, "xmm0", EMPTY_ORIGIN, None);
+                self.header_lane = Some((lane, vector_returns.flatten()));
                 match lane {
                     FloatLane::Float => "uint32_t",
                     FloatLane::Double => "uint64_t",
@@ -7586,7 +7668,16 @@ fn emit_with(
         decls.stack_params =
             super::home_space::stack_parameters(function, sp as super::hir::VarId, &declared);
     }
-    let print = |hoisted: Vec<bool>, condensed: condense::Plan| {
+    let vectors = if profile.has_readable_text()
+        && matches!(
+            summary.convention,
+            Some(crate::ir::CallConvention::SysvAmd64 | crate::ir::CallConvention::MicrosoftX64)
+        ) {
+        vector::vectors(function, &tree)
+    } else {
+        vector::Vectors::default()
+    };
+    let print = |hoisted: Vec<bool>, condensed: condense::Plan, vectors: vector::Vectors| {
         let memcmp = memcmp_compares(function, |result| tree.var(result).is_some());
         let mut printer = Printer {
             ir,
@@ -7647,6 +7738,7 @@ fn emit_with(
                 std::collections::HashMap::new()
             },
             return_dest: Dest::Other,
+            header_lane: None,
             pointer_ok: None,
             lane_form: false,
             propagated_types: profile.has_readable_text()
@@ -7666,19 +7758,10 @@ fn emit_with(
             float_ok: false,
             integer128: false,
             deref_float: None,
-            vectors: if profile.has_readable_text()
-                && matches!(
-                    summary.convention,
-                    Some(
-                        crate::ir::CallConvention::SysvAmd64
-                            | crate::ir::CallConvention::MicrosoftX64
-                    )
-                ) {
-                vector::vectors(function, &tree)
-            } else {
-                vector::Vectors::default()
-            },
+            vectors,
             deref_vector: None,
+            vector_read: None,
+            reads: vector::ReadLog::new(tree.vars.len()),
             vector_source: None,
             trailing: None,
             memcmp_vars: {
@@ -7719,13 +7802,17 @@ fn emit_with(
     // A printing that is given up is released before the next one starts:
     // its lines and tokens are as large as the ones that replace them, and
     // a large function would otherwise hold both at once.
-    let mut printer = print(vec![false; tree.vars.len()], condensed.clone());
+    let mut printer = print(
+        vec![false; tree.vars.len()],
+        condensed.clone(),
+        vectors.clone(),
+    );
     if printer.fold_failed {
         // A fold the plan made did not print: print without folds.
         drop(printer);
         let mut plain = condensed;
         plain.fold.iter_mut().for_each(|fold| *fold = false);
-        printer = print(vec![false; tree.vars.len()], plain);
+        printer = print(vec![false; tree.vars.len()], plain, vectors.clone());
     }
     if printer.escaped.contains(&true) {
         // The rest of the first printing ends with this block.
@@ -7733,7 +7820,20 @@ fn emit_with(
             let first = printer;
             (first.escaped, first.condensed)
         };
-        printer = print(hoisted, plan);
+        printer = print(hoisted, plan, vectors);
+    }
+    // A `uint128_t` variable or parameter that the text reads only as one
+    // vector type is declared as that type: the text is printed again with
+    // it (the reads lose their casts), which may let another one follow.
+    for _ in 0..3 {
+        let Some(retyped) = printer.retyped() else {
+            break;
+        };
+        let next = print(printer.hoisted.clone(), printer.condensed.clone(), retyped);
+        if next.fold_failed || next.escaped != printer.escaped {
+            break;
+        }
+        printer = next;
     }
     let Printer {
         mut lines,

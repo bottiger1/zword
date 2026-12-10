@@ -1203,7 +1203,7 @@ fn the_readable_view_marks_its_guesses_and_leaves_the_default_text_alone() {
             "{file}: {text}"
         );
         assert!(
-            text.contains("return (uint8_t)(_mm_cvtss_f32((__m128)xmm0) != _mm_cvtss_f32((__m128)xmm1)) /*~*/;"),
+            text.contains("return (uint8_t)(_mm_cvtss_f32(xmm0) != _mm_cvtss_f32(xmm1)) /*~*/;"),
             "{file}: {text}"
         );
         assert_eq!(guessed["readable"]["guesses"], 1, "{file}: {guessed}");
@@ -1329,45 +1329,41 @@ fn scalar_float_code_prints_as_c_operators() {
         // `x < 0.0f` is UCOMISS of the constant and x, then JA.
         let clamp = text(clamp);
         assert!(
-            clamp.contains("if (0.0f > _mm_cvtss_f32((__m128)xmm0))"),
+            clamp.contains("if (0.0f > _mm_cvtss_f32(xmm0))"),
             "{file}: {clamp}"
         );
         assert!(
-            clamp.contains("(uint32_t)(int32_t)_mm_cvtss_f32((__m128)xmm0)"),
+            clamp.contains("(uint32_t)(int32_t)_mm_cvtss_f32(xmm0)"),
             "{file}: {clamp}"
         );
         assert!(clamp.contains("default MXCSR"), "{file}: {clamp}");
         // SETA, and SETBE as the negation C's `!(a < b)` compiles to.
         let below = text(below);
         assert!(
-            below.contains("(_mm_cvtsd_f64((__m128d)xmm1) > _mm_cvtsd_f64((__m128d)xmm0))"),
+            below.contains("(_mm_cvtsd_f64(xmm1) > _mm_cvtsd_f64(xmm0))"),
             "{file}: {below}"
         );
         let not_below = text(not_below);
         assert!(
-            not_below.contains("!(_mm_cvtss_f32((__m128)xmm1) > _mm_cvtss_f32((__m128)xmm0))"),
+            not_below.contains("!(_mm_cvtss_f32(xmm1) > _mm_cvtss_f32(xmm0))"),
             "{file}: {not_below}"
         );
         // JNE and JP to one place is `!=`; JNE then JNP is `==`.
         let pick_equal = text(pick_equal);
         assert!(
-            pick_equal.contains(
-                "if (_mm_cvtss_f32((__m128)xmm0) != _mm_cvtss_f32((__m128)xmm1)) return 3;"
-            ),
+            pick_equal.contains("if (_mm_cvtss_f32(xmm0) != _mm_cvtss_f32(xmm1)) return 3;"),
             "{file}: {pick_equal}"
         );
         let pick_differ = text(pick_differ);
         assert!(
-            pick_differ.contains(
-                "if (_mm_cvtsd_f64((__m128d)xmm0) == _mm_cvtsd_f64((__m128d)xmm1)) return 4;"
-            ),
+            pick_differ.contains("if (_mm_cvtsd_f64(xmm0) == _mm_cvtsd_f64(xmm1)) return 4;"),
             "{file}: {pick_differ}"
         );
         // Lanes stored through a pointer are stored as their type.
         let scale = text(scale);
         assert!(scale.contains("*(float*)"), "{file}: {scale}");
         assert!(
-            scale.contains("+ 8) / (double)_mm_cvtss_f32((__m128)xmm"),
+            scale.contains("+ 8) / (double)_mm_cvtss_f32(xmm"),
             "{file}: {scale}"
         );
         // System V returns the result in XMM0 (`lerp`); XORPS leaves a
@@ -1379,6 +1375,36 @@ fn scalar_float_code_prints_as_c_operators() {
             assert!(negate.contains("/*xmm0*/ uint128_t negate("), "{negate}");
         }
     }
+}
+
+/// A `uint128_t` variable that the text reads only through vector casts to
+/// one type is declared with that type: its reads lose the cast, a zero
+/// given to it is `_mm_setzero_pd()`, a `uint128_t` variable copied into it
+/// is converted. The function is the runtime's large-argument `rem_pio2`,
+/// linked into `tests/fixtures/type_flow/dogs.dll`.
+#[test]
+fn variables_read_only_as_one_vector_type_are_declared_with_it() {
+    let bytes =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/type_flow/dogs.dll"))
+            .unwrap();
+    let cold = Cold::new("onecall-vector-variables", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    let row = rows
+        .iter()
+        .find(|row| row.0 == "0x180002730")
+        .expect("row 0x180002730");
+    let text = &row.2;
+    for expected in [
+        "    __m128d v44;",
+        "    __m128d v87;",
+        "        v44 = _mm_setzero_pd();",
+        "v87 = (__m128d)v91;",
+        "if (_mm_cvtsd_f64(v87) != 0.0) {",
+    ] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    assert!(!text.contains("(__m128d)0;"), "{text}");
+    assert!(!text.contains("_mm_cvtsd_f64((__m128d)v87)"), "{text}");
 }
 
 /// The text of the row at `address`, which must be complete.
@@ -1445,12 +1471,9 @@ fn system_v_calls_list_floating_point_arguments_after_integer_ones() {
         // mix(int, double, const char *, float)
         (
             "0x1530",
-            "uint64_t sub_1530(uint32_t rdi, uint64_t rsi, uint128_t xmm0, uint128_t xmm1)",
+            "uint64_t sub_1530(uint32_t rdi, uint64_t rsi, __m128d xmm0, __m128 xmm1)",
         ),
-        (
-            "0x1520",
-            "uint32_t sub_1520(uint128_t xmm0, uint128_t xmm1)",
-        ),
+        ("0x1520", "uint32_t sub_1520(__m128 xmm0, __m128 xmm1)"),
         // use_calls: two constants, then a constant and a conversion.
         (
             "0x1560",
@@ -1616,21 +1639,15 @@ fn float_idioms_print_as_the_c_they_compile_from() {
                 ("0x20a0", "__float_bits((float)*(double*)rdi)"),
                 (
                     "0x20b0",
-                    "return /*float*/ __float_bits(-_mm_cvtss_f32((__m128)xmm0));",
+                    "return /*float*/ __float_bits(-_mm_cvtss_f32(xmm0));",
                 ),
                 (
                     "0x20c0",
-                    "return /*double*/ __double_bits(fabs(_mm_cvtsd_f64((__m128d)xmm0)));",
+                    "return /*double*/ __double_bits(fabs(_mm_cvtsd_f64(xmm0)));",
                 ),
-                ("0x20d0", "_mm_cvtss_f32((__m128)xmm0) * 0.1f /* 0x1020 */"),
-                (
-                    "0x20e0",
-                    "(_mm_cvtss_f32((__m128)xmm0) == _mm_cvtss_f32((__m128)xmm1))",
-                ),
-                (
-                    "0x20f0",
-                    "*(uint32_t*)rdi = (int32_t)_mm_cvtss_f32((__m128)xmm0);",
-                ),
+                ("0x20d0", "_mm_cvtss_f32(xmm0) * 0.1f /* 0x1020 */"),
+                ("0x20e0", "(_mm_cvtss_f32(xmm0) == _mm_cvtss_f32(xmm1))"),
+                ("0x20f0", "*(uint32_t*)rdi = (int32_t)_mm_cvtss_f32(xmm0);"),
             ],
         ),
         (
@@ -1644,24 +1661,21 @@ fn float_idioms_print_as_the_c_they_compile_from() {
                 ("0x180001020", "__float_bits((float)*(double*)rcx)"),
                 (
                     "0x180001030",
-                    "return /*float*/ __float_bits(-_mm_cvtss_f32((__m128)xmm0));",
+                    "return /*float*/ __float_bits(-_mm_cvtss_f32(xmm0));",
                 ),
                 (
                     "0x180001040",
-                    "return /*double*/ __double_bits(fabs(_mm_cvtsd_f64((__m128d)xmm0)));",
+                    "return /*double*/ __double_bits(fabs(_mm_cvtsd_f64(xmm0)));",
                 ),
                 (
                     "0x180001050",
-                    "_mm_cvtss_f32((__m128)xmm0) * 0.1f /* 0x180002020 */",
+                    "_mm_cvtss_f32(xmm0) * 0.1f /* 0x180002020 */",
                 ),
                 (
                     "0x180001060",
-                    "(_mm_cvtss_f32((__m128)xmm0) == _mm_cvtss_f32((__m128)xmm1))",
+                    "(_mm_cvtss_f32(xmm0) == _mm_cvtss_f32(xmm1))",
                 ),
-                (
-                    "0x180001070",
-                    "*rdx = (int32_t)_mm_cvtss_f32((__m128)xmm0);",
-                ),
+                ("0x180001070", "*rdx = (int32_t)_mm_cvtss_f32(xmm0);"),
             ],
         ),
     ] {
@@ -2312,7 +2326,7 @@ fn sse_packed_operations_print_as_their_intrinsics() {
                 ("0x19b0", "return /*xmm0*/ _mm_rcp_ps(xmm0);"),
                 (
                     "0x19c0",
-                    "return /*float*/ __float_bits(_mm_cvtss_f32(_mm_rsqrt_ss((__m128)xmm0)));",
+                    "return /*float*/ __float_bits(_mm_cvtss_f32(_mm_rsqrt_ss(xmm0)));",
                 ),
                 ("0x19e0", "return /*xmm0*/ _mm_cmpunord_pd(xmm0, xmm1);"),
                 ("0x19f0", "return /*xmm0*/ _mm_cmpnlt_ss(xmm0, xmm1);"),
@@ -2409,7 +2423,7 @@ fn sse_vectors_print_with_their_vector_types() {
                 ),
                 (
                     "0x2780",
-                    "return /*xmm0*/ _mm_mul_ps(_mm_set_ss(_mm_cvtss_f32((__m128)xmm0)), xmm1);",
+                    "return /*xmm0*/ _mm_mul_ps(_mm_set_ss(_mm_cvtss_f32(xmm0)), xmm1);",
                 ),
                 (
                     "0x27a0",
@@ -2485,7 +2499,7 @@ fn simd_scalars_print_as_the_c_they_compile_from() {
                 ("0x1a50", "uint8_t rem_above("),
                 (
                     "0x1a50",
-                    "return (uint8_t)(*(float*)rdi > _mm_cvtss_f32((__m128)xmm2));",
+                    "return (uint8_t)(*(float*)rdi > _mm_cvtss_f32(xmm2));",
                 ),
             ],
         ),
@@ -2493,8 +2507,8 @@ fn simd_scalars_print_as_the_c_they_compile_from() {
             "simd.dll",
             vec![
                 ("0x180001020", "return (uint64_t)_mm_cvtsi128_si64(v1) & 3;"),
-                ("0x180001060", "uint64_t truncate_sse(uint128_t xmm0) {"),
-                ("0x180001070", "uint64_t truncate_vex(uint128_t xmm0) {"),
+                ("0x180001060", "uint64_t truncate_sse(__m128d xmm0) {"),
+                ("0x180001070", "uint64_t truncate_vex(__m128d xmm0) {"),
                 ("0x180001090", "uint64_t widen_vex(__m128 xmm0) {"),
                 (
                     "0x1800010b0",
@@ -2615,7 +2629,7 @@ fn sse_shuffles_print_as_their_intrinsics() {
                 ),
                 (
                     "0x2820",
-                    "return /*float*/ __float_bits(_mm_cvtss_f32(v2) + _mm_cvtss_f32((__m128)v3));",
+                    "return /*float*/ __float_bits(_mm_cvtss_f32(v2) + _mm_cvtss_f32(v3));",
                 ),
             ],
         ),
@@ -2734,31 +2748,28 @@ fn avx_and_fma_forms_print_as_c() {
             vec![
                 (
                     "0x19b0",
-                    "fma(_mm_cvtsd_f64((__m128d)xmm1), _mm_cvtsd_f64((__m128d)xmm0), _mm_cvtsd_f64((__m128d)xmm2))",
+                    "fma(_mm_cvtsd_f64(xmm1), _mm_cvtsd_f64(xmm0), _mm_cvtsd_f64(xmm2))",
                 ),
                 (
                     "0x19c0",
-                    "fmaf(_mm_cvtss_f32((__m128)xmm1), _mm_cvtss_f32((__m128)xmm0), _mm_cvtss_f32((__m128)xmm2))",
+                    "fmaf(_mm_cvtss_f32(xmm1), _mm_cvtss_f32(xmm0), _mm_cvtss_f32(xmm2))",
                 ),
                 (
                     "0x19d0",
-                    "fma(_mm_cvtsd_f64((__m128d)xmm1), _mm_cvtsd_f64((__m128d)xmm0), -_mm_cvtsd_f64((__m128d)xmm2))",
+                    "fma(_mm_cvtsd_f64(xmm1), _mm_cvtsd_f64(xmm0), -_mm_cvtsd_f64(xmm2))",
                 ),
                 (
                     "0x19f0",
-                    "fma(-_mm_cvtsd_f64((__m128d)xmm1), _mm_cvtsd_f64((__m128d)xmm0), -_mm_cvtsd_f64((__m128d)xmm2))",
+                    "fma(-_mm_cvtsd_f64(xmm1), _mm_cvtsd_f64(xmm0), -_mm_cvtsd_f64(xmm2))",
                 ),
                 (
                     "0x1a40",
-                    "(_mm_cvtsd_f64((__m128d)xmm0) - _mm_cvtsd_f64((__m128d)xmm2)) / (_mm_cvtsd_f64((__m128d)xmm1) - _mm_cvtsd_f64((__m128d)xmm2))",
+                    "(_mm_cvtsd_f64(xmm0) - _mm_cvtsd_f64(xmm2)) / (_mm_cvtsd_f64(xmm1) - _mm_cvtsd_f64(xmm2))",
                 ),
-                (
-                    "0x1a60",
-                    "_mm_cvtss_f32((__m128)xmm1) + (float)_mm_cvtsd_f64((__m128d)xmm0)",
-                ),
+                ("0x1a60", "_mm_cvtss_f32(xmm1) + (float)_mm_cvtsd_f64(xmm0)"),
                 (
                     "0x1a70",
-                    "/*double*/ uint64_t widen_sum(uint32_t rdi, uint128_t xmm0) {",
+                    "/*double*/ uint64_t widen_sum(uint32_t rdi, __m128 xmm0) {",
                 ),
                 ("0x1ae0", "return /*xmm0*/ _mm_fmadd_pd(xmm1, xmm0, xmm2);"),
                 ("0x1af0", "return /*xmm0*/ _mm_fnmsub_ps(xmm1, xmm0, xmm2);"),
@@ -2770,7 +2781,7 @@ fn avx_and_fma_forms_print_as_c() {
             vec![
                 (
                     "0x180001050",
-                    "fma(fma(_mm_cvtsd_f64((__m128d)xmm0), fma(_mm_cvtsd_f64((__m128d)xmm0), 2.0 /* 0x180002000 */, 3.0 /* 0x180002008 */), 4.0 /* 0x180002010 */), _mm_cvtsd_f64((__m128d)xmm0), 5.0 /* 0x180002018 */)",
+                    "fma(fma(_mm_cvtsd_f64(xmm0), fma(_mm_cvtsd_f64(xmm0), 2.0 /* 0x180002000 */, 3.0 /* 0x180002008 */), 4.0 /* 0x180002010 */), _mm_cvtsd_f64(xmm0), 5.0 /* 0x180002018 */)",
                 ),
                 (
                     "0x180001130",

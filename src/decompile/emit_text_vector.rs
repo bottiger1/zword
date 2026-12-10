@@ -78,10 +78,13 @@ pub(super) enum Shown {
 }
 
 /// The vector type of every value and every variable of the tree.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct Vectors {
     pub(super) values: Vec<Option<Domain>>,
     pub(super) vars: Vec<Option<Domain>>,
+    /// Register parameters declared with a vector type because the text
+    /// reads them only as that type ([`Printer::retyped`]).
+    pub(super) params: HashMap<VarId, Domain>,
     /// The values that move whole 32-bit lanes of others, with the lanes.
     pub(super) shuffles: HashMap<ValueId, [Lane; 4]>,
 }
@@ -528,7 +531,53 @@ pub(super) fn vectors(function: &Function, tree: &Tree) -> Vectors {
     Vectors {
         values,
         vars,
+        params: HashMap::new(),
         shuffles,
+    }
+}
+
+/// How a printing read a variable or a register parameter that it showed
+/// as `uint128_t`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Reads {
+    /// Not read.
+    #[default]
+    None,
+    /// Read only where a vector of this type is wanted, through the vector
+    /// cast `(__m128)v`.
+    Only(Domain),
+    /// Read in other ways too.
+    Mixed,
+}
+
+impl Reads {
+    fn add(&mut self, read: Option<Domain>) {
+        *self = match (*self, read) {
+            (Self::None, Some(domain)) => Self::Only(domain),
+            (Self::Only(own), Some(domain)) if own == domain => Self::Only(own),
+            _ => Self::Mixed,
+        };
+    }
+}
+
+/// The reads and writes of the variables and register parameters of one
+/// printing, for [`Printer::retyped`].
+#[derive(Debug, Default)]
+pub(super) struct ReadLog {
+    vars: Vec<Reads>,
+    params: HashMap<VarId, Reads>,
+    /// Writes of each variable that do not convert what they store to the
+    /// variable's type.
+    untyped_writes: Vec<u32>,
+}
+
+impl ReadLog {
+    pub(super) fn new(vars: usize) -> Self {
+        Self {
+            vars: vec![Reads::None; vars],
+            params: HashMap::new(),
+            untyped_writes: vec![0; vars],
+        }
     }
 }
 
@@ -553,8 +602,130 @@ impl Printer<'_> {
         let function = self.function;
         (0..function.values.len() as ValueId)
             .find(|&id| matches!(function.value(id).op, Op::LiveIn(v) if v == var))
-            .and_then(|id| self.vector_domain(id))
+            .and_then(|id| self.param_domain(id))
             .map(Domain::type_name)
+    }
+
+    /// The type the text declares a 128-bit variable with: a vector type,
+    /// `uint128_t` (`Some(None)`), or `None` for another variable or one
+    /// declared otherwise (lanes, a `memcmp` sign).
+    pub(super) fn var_vector(&self, var: VarIx) -> Option<Option<Domain>> {
+        let info = self.tree.vars.get(var as usize)?;
+        let other = !self.floats
+            || info.bits != 128
+            || info.class != Class::Int
+            || self
+                .float_vars
+                .get(var as usize)
+                .copied()
+                .flatten()
+                .is_some()
+            || self.memcmp_vars.get(var as usize) == Some(&true);
+        (!other).then(|| self.vectors.vars.get(var as usize).copied().flatten())
+    }
+
+    /// The vector type of the entry value `id` of a register parameter.
+    fn param_domain(&self, id: ValueId) -> Option<Domain> {
+        match self.function.value(id).op {
+            Op::LiveIn(var) => self
+                .vector_domain(id)
+                .or_else(|| self.vectors.params.get(&var).copied()),
+            _ => self.vector_domain(id),
+        }
+    }
+
+    /// Note a read of the variable `var` through the value `id`: a vector
+    /// cast of it ([`Self::vector_read`]) or any other read.
+    pub(super) fn note_var_read(&mut self, var: VarIx, id: ValueId) {
+        let read = self.take_vector_read(id);
+        if let Some(reads) = self.reads.vars.get_mut(var as usize) {
+            reads.add(read);
+        }
+    }
+
+    /// Note a read of the register parameter `var` through its entry value
+    /// `id`.
+    pub(super) fn note_param_read(&mut self, var: VarId, id: ValueId) {
+        let read = self.take_vector_read(id);
+        self.reads.params.entry(var).or_default().add(read);
+    }
+
+    /// A variable read where no vector is wanted.
+    pub(super) fn note_other_read(&mut self, var: VarIx) {
+        if let Some(reads) = self.reads.vars.get_mut(var as usize) {
+            *reads = Reads::Mixed;
+        }
+    }
+
+    /// A write of `var` that stores its value as it is printed.
+    pub(super) fn note_untyped_write(&mut self, var: VarIx) {
+        if let Some(count) = self.reads.untyped_writes.get_mut(var as usize) {
+            *count += 1;
+        }
+    }
+
+    /// The write just noted converts its value to the variable's type.
+    pub(super) fn note_typed_write(&mut self, var: VarIx) {
+        if let Some(count) = self.reads.untyped_writes.get_mut(var as usize) {
+            *count = count.saturating_sub(1);
+        }
+    }
+
+    fn take_vector_read(&mut self, id: ValueId) -> Option<Domain> {
+        match self.vector_read.take() {
+            Some((at, domain)) if at == id => Some(domain),
+            _ => None,
+        }
+    }
+
+    /// The operand `id` about to be printed with the vector cast to
+    /// `domain`: when it is a variable or an entry value, its read is
+    /// noted as one of that type.
+    fn vector_read(&mut self, id: ValueId, domain: Domain) {
+        if self.tree.var(id).is_some() || matches!(self.function.value(id).op, Op::LiveIn(_)) {
+            self.vector_read = Some((id, domain));
+        }
+    }
+
+    /// The vector types of this printing with every `uint128_t` variable
+    /// and register parameter that the text reads only through vector
+    /// casts to one type, `(__m128)v`, declared as that type instead, and
+    /// written only where the write converts to it. `None` when there is
+    /// none. Only declarations change: a read prints without the cast, and
+    /// a write converts as a write of a vector variable does.
+    pub(super) fn retyped(&self) -> Option<Vectors> {
+        if !self.floats {
+            return None;
+        }
+        let mut vectors = self.vectors.clone();
+        let mut changed = false;
+        for (var, reads) in self.reads.vars.iter().enumerate() {
+            let Reads::Only(domain) = *reads else {
+                continue;
+            };
+            let info = self.tree.vars[var];
+            let integer = info.bits == 128
+                && info.class == Class::Int
+                && vectors.vars.get(var).copied().flatten().is_none()
+                && self.float_vars.get(var).copied().flatten().is_none()
+                && self.memcmp_vars.get(var) != Some(&true);
+            if integer && self.reads.untyped_writes[var] == 0 {
+                vectors.vars[var] = Some(domain);
+                changed = true;
+            }
+        }
+        for (&var, reads) in &self.reads.params {
+            let Reads::Only(domain) = *reads else {
+                continue;
+            };
+            let entry = (0..self.function.values.len() as ValueId)
+                .find(|&id| matches!(self.function.value(id).op, Op::LiveIn(v) if v == var));
+            if entry.is_some_and(|id| self.bits(id) == 128 && self.param_domain(id).is_none()) {
+                vectors.params.insert(var, domain);
+                changed = true;
+            }
+        }
+        changed.then_some(vectors)
     }
 
     /// `id` read as a vector of type `want`: itself, or the cast intrinsic
@@ -577,19 +748,49 @@ impl Printer<'_> {
                 self.operand(line, id, TOP);
                 line.text.push(')');
             }
+            Shown::Integer if self.vector_literal(line, id, want) => {}
             Shown::Integer => {
                 let parens = UNARY < min;
                 if parens {
                     line.text.push('(');
                 }
                 self.cast(line, id, want.type_name());
+                self.vector_read(id, want);
                 self.operand(line, id, UNARY);
+                self.vector_read = None;
                 if parens {
                     line.text.push(')');
                 }
             }
             _ => self.operand(line, id, min),
         }
+    }
+
+    /// A constant read as a vector of type `want`: zero as
+    /// `_mm_setzero_ps()`, any other through its 128-bit integer,
+    /// `((__m128)(uint128_t)1)`, since C converts only an integer of the
+    /// vector's size. `false` for a value that is no constant or has a
+    /// variable.
+    pub(super) fn vector_literal(&mut self, line: &mut Line, id: ValueId, want: Domain) -> bool {
+        let value = self.function.value(id);
+        let Op::Const(constant) = value.op else {
+            return false;
+        };
+        if self.tree.var(id).is_some() || value.bits != 128 {
+            return false;
+        }
+        if constant == 0 {
+            let name = format!("_mm_setzero_{}", want.suffix());
+            self.token(line, &name, TokenKind::Intrinsic, value.origin, value.basis);
+            line.text.push_str("()");
+        } else {
+            line.text.push('(');
+            self.cast(line, id, want.type_name());
+            self.cast(line, id, "uint128_t");
+            self.leaf(line, id);
+            line.text.push(')');
+        }
+        true
     }
 
     /// The type the text gives a 128-bit value printed as an operand (its
@@ -605,6 +806,19 @@ impl Printer<'_> {
         }
         if !operation {
             if let Some(var) = self.tree.var(id) {
+                // The value just put into the variable, printed in its
+                // place: the type of what is printed.
+                match self.substitute {
+                    Some(Returned::Operand(of, source))
+                        if of == var && self.tree.var(source) != Some(var) =>
+                    {
+                        return self.shown_vector(source, false);
+                    }
+                    Some(Returned::Operation(of, source)) if of == var => {
+                        return self.shown_vector(source, true);
+                    }
+                    _ => {}
+                }
                 let elsewhere = self.folded.iter().any(|&(folded, ..)| folded == var)
                     || self
                         .substitute
@@ -636,7 +850,7 @@ impl Printer<'_> {
                 .params
                 .iter()
                 .any(|param| param.place == ParamPlace::Register(var));
-            return match self.vector_domain(id) {
+            return match self.param_domain(id) {
                 Some(domain) if param => Shown::Vector(domain),
                 _ => Shown::Integer,
             };

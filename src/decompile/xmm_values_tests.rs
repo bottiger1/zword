@@ -243,8 +243,8 @@ fn a_floating_point_return_is_shown_with_the_lane_its_writer_gives() {
     rendered(
         &block(&[&[0xf3, 0x0f, 0x10, 0x01], &[0xf3, 0x0f, 0x58, 0xc1], RET]),
         (Return, ENTRY + 4),
-        "/*float*/ uint32_t sub_140001000(uint64_t rcx, uint128_t xmm1)",
-        &["return /*float*/ __float_bits(*(float*)rcx + _mm_cvtss_f32((__m128)xmm1));"],
+        "/*float*/ uint32_t sub_140001000(uint64_t rcx, __m128 xmm1)",
+        &["return /*float*/ __float_bits(*(float*)rcx + _mm_cvtss_f32(xmm1));"],
     );
     // mov rax, [rcx]; movss xmm0, [rax+8]; ret: the load reads RAX, so
     // what RAX holds at the return is a leftover and XMM0 is the result.
@@ -328,9 +328,9 @@ fn a_float_widened_to_a_double_is_the_argument_of_the_call() {
     rendered(
         &block(&[&[0xf3, 0x0f, 0x5a, 0xc0], CALL, RET]),
         (Argument, ENTRY),
-        "uint64_t sub_140001000(uint128_t xmm0)",
+        "uint64_t sub_140001000(__m128 xmm0)",
         &[
-            "return sub_140002009(/*double*/ __double_bits((double)_mm_cvtss_f32((__m128)xmm0))) /* arguments inferred */;",
+            "return sub_140002009(/*double*/ __double_bits((double)_mm_cvtss_f32(xmm0))) /* arguments inferred */;",
         ],
     );
     // cvtss2sd xmm1, xmm0; call; ret: the double is the second argument.
