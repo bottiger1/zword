@@ -253,6 +253,7 @@ fn model_key(binary_id: &str, index_id: &str, with_refs: bool) -> String {
     hex_digest(&[
         MODEL_FORMAT,
         &MODEL_VERSION.to_string(),
+        crate::revision::FORK_REVISION,
         &binary_id.to_ascii_lowercase(),
         index_id,
         if with_refs {
@@ -740,6 +741,7 @@ impl CallsKey<'_> {
             CALLS_FORMAT,
             &CALLS_VERSION.to_string(),
             &MODEL_VERSION.to_string(),
+            crate::revision::FORK_REVISION,
             &self.binary_id.to_ascii_lowercase(),
             self.index_id,
             self.refs_state,

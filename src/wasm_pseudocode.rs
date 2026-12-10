@@ -21,17 +21,17 @@ impl Profile {
 
     pub(crate) fn plan_name(self) -> &'static str {
         match self {
-            Self::V1 => "wasm_pseudocode-v1",
-            Self::V2 => "wasm_pseudocode-v2",
-            Self::V3 => "wasm_pseudocode-v3",
+            Self::V1 => crate::with_fork_revision!("wasm_pseudocode-v1"),
+            Self::V2 => crate::with_fork_revision!("wasm_pseudocode-v2"),
+            Self::V3 => crate::with_fork_revision!("wasm_pseudocode-v3"),
         }
     }
 
     pub(crate) fn from_plan(name: &str) -> Option<Self> {
         match name {
-            "wasm_pseudocode-v1" => Some(Self::V1),
-            "wasm_pseudocode-v2" => Some(Self::V2),
-            "wasm_pseudocode-v3" => Some(Self::V3),
+            crate::with_fork_revision!("wasm_pseudocode-v1") => Some(Self::V1),
+            crate::with_fork_revision!("wasm_pseudocode-v2") => Some(Self::V2),
+            crate::with_fork_revision!("wasm_pseudocode-v3") => Some(Self::V3),
             _ => None,
         }
     }

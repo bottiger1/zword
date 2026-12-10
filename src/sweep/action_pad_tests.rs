@@ -32,8 +32,18 @@ const BOTH: u64 = 0x1_0000_05bc;
 const BOTH_PAD: u64 = 0x1_0000_05f8;
 const BOTH_CATCH_CALL: u64 = 0x1_0000_0614;
 const BOTH_CLEANUP_CALL: u64 = 0x1_0000_0628;
-const V27: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v27");
-const V32: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v32");
+const V27: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v27",
+    "+",
+    crate::fork_revision!()
+);
+const V32: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v32",
+    "+",
+    crate::fork_revision!()
+);
 
 struct Store {
     root: PathBuf,
@@ -396,7 +406,7 @@ fn desktop_macho_action_pads_are_decoded_from_v94_and_v90_stays_as_it_was() -> R
 fn v99_keeps_the_key_of_v94_but_its_semantics() {
     let v94 = profile(MACHO_AARCH64_AES_ACTION_PAD_SWEEP_PROFILE);
     let v99 = profile(MACHO_READABLE_SWEEP_PROFILE);
-    assert!(MACHO_READABLE_SWEEP_PROFILE.ends_with("+image-sweep-v99"));
+    assert!(MACHO_READABLE_SWEEP_PROFILE.contains("+image-sweep-v99+"));
     assert!(is_sealed_profile(MACHO_READABLE_SWEEP_PROFILE));
     let readable = semantic_profiles::profile(v99.semantic_profile).unwrap();
     assert!(readable.is_readable());
@@ -439,8 +449,8 @@ fn action_pad_profiles_keep_the_keys_of_the_profiles_they_follow() {
         assert_eq!(profile(action_pads), expected);
         assert!(is_sealed_profile(action_pads));
     }
-    assert!(MACHO_ACTION_PAD_SWEEP_PROFILE.ends_with("+image-sweep-v93"));
-    assert!(MACHO_AARCH64_AES_ACTION_PAD_SWEEP_PROFILE.ends_with("+image-sweep-v94"));
+    assert!(MACHO_ACTION_PAD_SWEEP_PROFILE.contains("+image-sweep-v93+"));
+    assert!(MACHO_AARCH64_AES_ACTION_PAD_SWEEP_PROFILE.contains("+image-sweep-v94+"));
 }
 
 #[test]
@@ -506,12 +516,17 @@ fn current_profiles_keep_system_semantics_and_use_new_analyzer_pins() -> Result<
         assert_eq!(store.graph(old_row)?.analyzer_version, V32);
         assert_eq!(
             store.graph(current_row)?.analyzer_version,
-            concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v43")
+            concat!(
+                env!("CARGO_PKG_VERSION"),
+                "+reachable-disassembly-v43",
+                "+",
+                crate::fork_revision!()
+            )
         );
         let offline = prepare_sweep(&store.root, &store.binary_id, limits)?;
         assert_eq!(offline.sweep_id, default.sweep_id);
     }
-    assert!(MACHO_AARCH64_SYSTEM_SWEEP_PROFILE.ends_with("+image-sweep-v96"));
-    assert!(THIN_MACHO_AARCH64_SYSTEM_SWEEP_PROFILE.ends_with("+image-sweep-v97"));
+    assert!(MACHO_AARCH64_SYSTEM_SWEEP_PROFILE.contains("+image-sweep-v96+"));
+    assert!(THIN_MACHO_AARCH64_SYSTEM_SWEEP_PROFILE.contains("+image-sweep-v97+"));
     Ok(())
 }

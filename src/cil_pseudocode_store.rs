@@ -36,9 +36,9 @@ impl Profile {
 
     pub(crate) const fn name(self) -> &'static str {
         match self {
-            Self::V1 => "cil_pseudocode-v1",
-            Self::V2 => "cil_pseudocode-v2",
-            Self::V3 => "cil_pseudocode-v3",
+            Self::V1 => crate::with_fork_revision!("cil_pseudocode-v1"),
+            Self::V2 => crate::with_fork_revision!("cil_pseudocode-v2"),
+            Self::V3 => crate::with_fork_revision!("cil_pseudocode-v3"),
         }
     }
 

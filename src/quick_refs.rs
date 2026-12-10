@@ -54,7 +54,7 @@ pub const QUICK_REFS_SCHEMA_VERSION: u32 = 1;
 ///
 /// v3 adds the table of [`QuickRefs::chained_parent`]: for each x86-64 PE
 /// unwind fragment, the function its chained unwind record names.
-pub const QUICK_REFS_PROFILE: &str = "quick-references-v4";
+pub const QUICK_REFS_PROFILE: &str = crate::with_fork_revision!("quick-references-v4");
 const MAGIC: &[u8; 8] = b"ZWQREF01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWQRPT01";
 pub(crate) const FILE_NAME: &str = "quick-references-v4.zwi";

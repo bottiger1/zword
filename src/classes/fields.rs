@@ -1475,6 +1475,9 @@ fn latest_sweep_pins(session: &Session<'_>) -> Option<Arc<Pins>> {
         sweeps.sort_by(|a, b| b.cmp(a));
         sweeps
             .into_iter()
+            .filter(|(_, sweep_id)| {
+                crate::sweep::is_current_sweep(session.root, session.binary_id, sweep_id)
+            })
             .take(MAX_SWEEPS_TRIED)
             .find_map(|(_, sweep_id)| {
                 crate::sweep::sweep_pins(session.root, session.binary_id, &sweep_id)

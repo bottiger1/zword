@@ -253,6 +253,10 @@ pub fn best_native_sweep(root: &Path, binary_id: &str) -> Result<Option<String>>
     validate_binary_id(binary_id)?;
     let mut best: Option<(usize, String)> = None;
     for sweep_id in native_sweep_ids(root, binary_id)? {
+        // A sweep another build made is not current.
+        if !sweep::is_current_sweep(root, binary_id, &sweep_id) {
+            continue;
+        }
         let Ok(progress) = sweep::sweep_status_progress(root, binary_id, &sweep_id) else {
             continue;
         };

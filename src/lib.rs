@@ -178,6 +178,7 @@ pub mod raw_firmware_cli;
 #[cfg(test)]
 mod recursion_probe;
 pub mod references;
+pub mod revision;
 mod riscv;
 mod riscv_ir;
 mod riscv_jump_table;

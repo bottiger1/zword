@@ -60,90 +60,271 @@ fn executable_loader_profile(format: &str) -> &'static str {
     }
 }
 
-const DIRECT_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v2");
-const X86_TABLE_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v3");
-const AARCH64_TABLE_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v4");
-const MACHO_TABLE_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v5");
-const PE_TABLE_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v6");
-const GO_CALL_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v7");
-const PE_GO_CALL_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v8");
-const PE_IMPORT_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v9");
-const I386_GO_CALL_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v10");
-const THUMB_IT_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v11");
-const ARM32_TRANSFERS_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v12");
-const ARM32_PARALLEL_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v13");
+const DIRECT_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v2",
+    "+",
+    crate::fork_revision!()
+);
+const X86_TABLE_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v3",
+    "+",
+    crate::fork_revision!()
+);
+const AARCH64_TABLE_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v4",
+    "+",
+    crate::fork_revision!()
+);
+const MACHO_TABLE_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v5",
+    "+",
+    crate::fork_revision!()
+);
+const PE_TABLE_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v6",
+    "+",
+    crate::fork_revision!()
+);
+const GO_CALL_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v7",
+    "+",
+    crate::fork_revision!()
+);
+const PE_GO_CALL_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v8",
+    "+",
+    crate::fork_revision!()
+);
+const PE_IMPORT_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v9",
+    "+",
+    crate::fork_revision!()
+);
+const I386_GO_CALL_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v10",
+    "+",
+    crate::fork_revision!()
+);
+const THUMB_IT_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v11",
+    "+",
+    crate::fork_revision!()
+);
+const ARM32_TRANSFERS_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v12",
+    "+",
+    crate::fork_revision!()
+);
+const ARM32_PARALLEL_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v13",
+    "+",
+    crate::fork_revision!()
+);
 /// Sweep profile v46: evidence-based noreturn calls, table guards outside
 /// the entry block, several tables per function, classified boundaries.
-const FUNCTION_BOUNDS_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v14");
-const BOUNDED_DISPATCH_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v15");
-const EXTENDED_DISPATCH_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v16");
-const MACHO_CLEANUP_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v17");
+const FUNCTION_BOUNDS_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v14",
+    "+",
+    crate::fork_revision!()
+);
+const BOUNDED_DISPATCH_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v15",
+    "+",
+    crate::fork_revision!()
+);
+const EXTENDED_DISPATCH_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v16",
+    "+",
+    crate::fork_revision!()
+);
+const MACHO_CLEANUP_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v17",
+    "+",
+    crate::fork_revision!()
+);
 
-const MIPS_DELAY_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v18");
+const MIPS_DELAY_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v18",
+    "+",
+    crate::fork_revision!()
+);
 
-const MIPS_O32_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v19");
-const PE_EXCEPTION_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v20");
-const VERIFIED_PE_HANDLER_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v21");
-const PE_DISPATCH_REENTRY_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v22");
-const PE_REMAPPED_SWITCH_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v23");
-const PE_SWITCH_BOUNDS_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v24");
-const PE_FH4_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v25");
-const GO_PANIC_RECOVERY_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v26");
-const MACHO_TYPED_LSDA_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v27");
+const MIPS_O32_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v19",
+    "+",
+    crate::fork_revision!()
+);
+const PE_EXCEPTION_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v20",
+    "+",
+    crate::fork_revision!()
+);
+const VERIFIED_PE_HANDLER_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v21",
+    "+",
+    crate::fork_revision!()
+);
+const PE_DISPATCH_REENTRY_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v22",
+    "+",
+    crate::fork_revision!()
+);
+const PE_REMAPPED_SWITCH_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v23",
+    "+",
+    crate::fork_revision!()
+);
+const PE_SWITCH_BOUNDS_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v24",
+    "+",
+    crate::fork_revision!()
+);
+const PE_FH4_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v25",
+    "+",
+    crate::fork_revision!()
+);
+const GO_PANIC_RECOVERY_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v26",
+    "+",
+    crate::fork_revision!()
+);
+const MACHO_TYPED_LSDA_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v27",
+    "+",
+    crate::fork_revision!()
+);
 /// Mach-O arm64 with the detached traversal also seeded by landing pads that
 /// have catch or filter actions (sweep profiles v93 and v94).
-const MACHO_ACTION_PAD_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v32");
+const MACHO_ACTION_PAD_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v32",
+    "+",
+    crate::fork_revision!()
+);
 /// Mach-O arm64 graphs include observed writes to preserved registers.
-const MACHO_CALLEE_WRITES_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v43");
-const XBE_KERNEL_IMPORT_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v28");
-const R5900_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v29");
+const MACHO_CALLEE_WRITES_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v43",
+    "+",
+    crate::fork_revision!()
+);
+const XBE_KERNEL_IMPORT_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v28",
+    "+",
+    crate::fork_revision!()
+);
+const R5900_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v29",
+    "+",
+    crate::fork_revision!()
+);
 /// Little-endian RISC-V ELF graphs (sweep profile v95).
-const RISCV_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v33");
+const RISCV_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v33",
+    "+",
+    crate::fork_revision!()
+);
 /// PowerPC ELF graphs (sweep profile v104).
-const POWER_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v38");
+const POWER_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v38",
+    "+",
+    crate::fork_revision!()
+);
 /// MIPS32/MIPS64 ELF graphs (sweep profile v105).
-const MIPS_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v39");
+const MIPS_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v39",
+    "+",
+    crate::fork_revision!()
+);
 /// SPARC ELF graphs (sweep profile v107).
-const SPARC_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v40");
+const SPARC_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v40",
+    "+",
+    crate::fork_revision!()
+);
 /// AVR ELF graphs (sweep profile v108).
-const AVR_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v41");
+const AVR_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v41",
+    "+",
+    crate::fork_revision!()
+);
 /// Xtensa ELF graphs (sweep profile v109).
-const XTENSA_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v42");
-const MACHO_EARLY_STACK_FAILURE_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v30");
+const XTENSA_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v42",
+    "+",
+    crate::fork_revision!()
+);
+const MACHO_EARLY_STACK_FAILURE_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v30",
+    "+",
+    crate::fork_revision!()
+);
 /// PE x64 with language handlers identified by kind (sweep profile v92).
-const PE_HANDLER_KIND_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v31");
+const PE_HANDLER_KIND_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v31",
+    "+",
+    crate::fork_revision!()
+);
 /// PE x64 with witnessed nonreturning FH4 rethrows (sweep profile v112).
-const PE_FH4_RETHROW_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v44");
+const PE_FH4_RETHROW_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v44",
+    "+",
+    crate::fork_revision!()
+);
 /// PE ARM64 graphs with A64 literal loads and, in an ARM64X image, the
 /// code map's instruction set per range (sweep profile v121). The x64
 /// functions of an ARM64X image are saved as PE x86-64 graphs.
-const PE_AARCH64_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v49");
+const PE_AARCH64_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-v49",
+    "+",
+    crate::fork_revision!()
+);
 /// PE i386 with 32-bit import slots and callee stack evidence (sweep
 /// profile v120, `AnalysisProfile::I386Abi`).
 const PE_I386_ABI_ANALYZER: &str = concat!(
     env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-i386-abi-v1"
+    "+reachable-disassembly-i386-abi-v1",
+    "+",
+    crate::fork_revision!()
 );
 /// PE x64 under `AnalysisProfile::Current` (sweep profile v124 and
 /// one-function commands): v112's rules, with unwind records also read from
@@ -155,7 +336,9 @@ const PE_I386_ABI_ANALYZER: &str = concat!(
 /// `PE_FH4_RETHROW_ANALYZER`.
 const PE_UNWIND_IN_CODE_ANALYZER: &str = concat!(
     env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-pe-unwind-in-code-v4"
+    "+reachable-disassembly-pe-unwind-in-code-v4",
+    "+",
+    crate::fork_revision!()
 );
 
 /// x86-64 ELF under `AnalysisProfile::Current` and `PreXbeKernelImports`
@@ -175,7 +358,9 @@ const PE_UNWIND_IN_CODE_ANALYZER: &str = concat!(
 /// `EXTENDED_DISPATCH_ANALYZER`.
 const ELF_X64_EH_ANALYZER: &str = concat!(
     env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-elf-x64-eh-v9"
+    "+reachable-disassembly-elf-x64-eh-v9",
+    "+",
+    crate::fork_revision!()
 );
 
 /// Whether a graph of an x86-64 ELF function analysed under `profile` has
@@ -3360,7 +3545,8 @@ fn best_function_dir_manifest(
         ) => MACHO_CLEANUP_ANALYZER,
         None => concat!(
             env!("CARGO_PKG_VERSION"),
-            "+reachable-disassembly-unpinned-v17"
+            "+reachable-disassembly-unpinned-v17",
+            crate::fork_revision!()
         ),
     };
     // Readers of legacy or read-only stores can still verify manifests directly.

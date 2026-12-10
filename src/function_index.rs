@@ -61,13 +61,18 @@ pub const FUNCTION_INDEX_SCHEMA_VERSION: u32 = 1;
 ///
 /// v6 uses discovery's inline data evidence to avoid indexing Mach-O data
 /// records as function entries.
-pub const FUNCTION_INDEX_PROFILE: &str = "function-index-v6";
-const XBE_FUNCTION_INDEX_PROFILE: &str = "function-index-v7-xbe-exports";
-const ORBIS_FUNCTION_INDEX_PROFILE: &str = "function-index-v8-orbis-plt";
-const CELL_FUNCTION_INDEX_PROFILE: &str = "function-index-v9-cell";
-const R5900_ABI2_FUNCTION_INDEX_PROFILE: &str = "function-index-v10-r5900-abi2-frames";
-const MACHO_SELECTOR_TAIL_FUNCTION_INDEX_PROFILE: &str = "function-index-v11-macho-selector-tails";
-const AARCH64_ELF_FUNCTION_INDEX_PROFILE: &str = "function-index-v12-aarch64-elf-names";
+pub const FUNCTION_INDEX_PROFILE: &str = crate::with_fork_revision!("function-index-v6");
+const XBE_FUNCTION_INDEX_PROFILE: &str =
+    crate::with_fork_revision!("function-index-v7-xbe-exports");
+const ORBIS_FUNCTION_INDEX_PROFILE: &str =
+    crate::with_fork_revision!("function-index-v8-orbis-plt");
+const CELL_FUNCTION_INDEX_PROFILE: &str = crate::with_fork_revision!("function-index-v9-cell");
+const R5900_ABI2_FUNCTION_INDEX_PROFILE: &str =
+    crate::with_fork_revision!("function-index-v10-r5900-abi2-frames");
+const MACHO_SELECTOR_TAIL_FUNCTION_INDEX_PROFILE: &str =
+    crate::with_fork_revision!("function-index-v11-macho-selector-tails");
+const AARCH64_ELF_FUNCTION_INDEX_PROFILE: &str =
+    crate::with_fork_revision!("function-index-v12-aarch64-elf-names");
 const MAGIC: &[u8; 8] = b"ZWFNIX01";
 /// The name under which a published index is attested (see `store::trust`).
 const TRUST_KIND: &str = "function-index";
@@ -735,6 +740,9 @@ fn open(
 ) -> Result<FunctionIndex> {
     let header: FunctionIndexHeader =
         serde_json::from_slice(loaded.section(0)).context("function index header")?;
+    if !crate::revision::is_current(&header.profile) {
+        return Err(crate::revision::OtherBuild.into());
+    }
     ensure!(
         header.schema_version == FUNCTION_INDEX_SCHEMA_VERSION
             && (header.profile == profile_for_format(&header.format)
@@ -850,6 +858,7 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Stored> {
         }) {
             Ok(index) if obsolete_native_index(&path, &index.header) => Stored::Absent,
             Ok(index) => Stored::Ready(index),
+            Err(error) if error.is::<crate::revision::OtherBuild>() => Stored::Absent,
             Err(error) => Stored::Damaged(format!("{error:#}")),
         },
     })

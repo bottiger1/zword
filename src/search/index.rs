@@ -125,7 +125,8 @@ pub fn fingerprint(
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(format!(
-        "zword-search-index-v{INDEX_VERSION}\0{binary_id}\0{}\0",
+        "zword-search-index-v{INDEX_VERSION}\0{}\0{binary_id}\0{}\0",
+        crate::revision::FORK_REVISION,
         arch.name()
     ));
     for range in ranges {

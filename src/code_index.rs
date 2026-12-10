@@ -283,6 +283,10 @@ struct Manifest {
     /// it is rebuilt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     x86_64_discovery_version: Option<u32>,
+    /// The fork revision of the build that made the index
+    /// (`crate::revision`); an index of another build is made again.
+    #[serde(default)]
+    fork_revision: String,
 }
 
 impl Manifest {
@@ -1021,8 +1025,9 @@ fn open_pointed(root: &Path, directory: &Path, binary_id: &str) -> Result<Option
     )
     .ok()
     .filter(|(_, manifest)| {
-        (manifest.metadata.format != crate::xbe::FORMAT
-            || manifest.xbe_discovery_version == Some(XBE_CODE_INDEX_DISCOVERY_VERSION))
+        manifest.fork_revision == crate::revision::FORK_REVISION
+            && (manifest.metadata.format != crate::xbe::FORMAT
+                || manifest.xbe_discovery_version == Some(XBE_CODE_INDEX_DISCOVERY_VERSION))
             && (!x86_64_stub_discovery(&manifest.metadata.format, &manifest.metadata.architecture)
                 || manifest.x86_64_discovery_version == Some(X86_64_CODE_INDEX_DISCOVERY_VERSION))
             && !(manifest.metadata.format == "elf"
@@ -1194,6 +1199,7 @@ fn build(root: &Path, directory: &Path, binary_id: &str, image: &Image) -> Resul
             &image.info.architecture,
         )
         .then_some(X86_64_CODE_INDEX_DISCOVERY_VERSION),
+        fork_revision: crate::revision::FORK_REVISION.to_owned(),
     };
     let encoded = serde_json::to_vec(&manifest)?;
     ensure!(

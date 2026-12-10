@@ -55,19 +55,19 @@ impl Profile {
 
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::V1 => "dalvik_pseudocode-v1",
-            Self::V2 => "dalvik_pseudocode-v2",
-            Self::V3 => "dalvik_pseudocode-v3",
-            Self::V4 => "dalvik_pseudocode-v4",
+            Self::V1 => crate::with_fork_revision!("dalvik_pseudocode-v1"),
+            Self::V2 => crate::with_fork_revision!("dalvik_pseudocode-v2"),
+            Self::V3 => crate::with_fork_revision!("dalvik_pseudocode-v3"),
+            Self::V4 => crate::with_fork_revision!("dalvik_pseudocode-v4"),
         }
     }
 
     pub(crate) fn from_name(name: &str) -> Result<Self> {
         match name {
-            "dalvik_pseudocode-v1" => Ok(Self::V1),
-            "dalvik_pseudocode-v2" => Ok(Self::V2),
-            "dalvik_pseudocode-v3" => Ok(Self::V3),
-            "dalvik_pseudocode-v4" => Ok(Self::V4),
+            crate::with_fork_revision!("dalvik_pseudocode-v1") => Ok(Self::V1),
+            crate::with_fork_revision!("dalvik_pseudocode-v2") => Ok(Self::V2),
+            crate::with_fork_revision!("dalvik_pseudocode-v3") => Ok(Self::V3),
+            crate::with_fork_revision!("dalvik_pseudocode-v4") => Ok(Self::V4),
             _ => anyhow::bail!("unsupported DEX sweep profile"),
         }
     }

@@ -70,14 +70,8 @@ use super::protos::{self, Family};
 /// on observed libobjc ARC and Darwin libSystem imports.
 pub const CALLEE_NAMES_VERSION: &str = "callee-names-v7";
 const ARC_CONTRACT_NAMES_VERSION: &str = "callee-names-v11";
-/// Revision of this fork's changes to decompiled output. It is mixed into
-/// [`source_digest`], and so into every native profile's callee-source
-/// digest: the semantic cache name, the `callee_sources` dependency of each
-/// artifact manifest and every non-legacy sweep key move with it, while
-/// graph artifacts and function indexes keep their identifiers. Bump it in
-/// every change that alters what a native profile prints, so results stored
-/// by an earlier build are recomputed instead of served.
-pub const FORK_REVISION: &str = "fork/87";
+/// The fork revision (`crate::revision`), mixed into [`source_digest`].
+pub use crate::revision::FORK_REVISION;
 /// Symbol rows read in all.
 const MAX_SYMBOL_ROWS: usize = 1_000_000;
 /// Name text kept from the symbol tables in all.

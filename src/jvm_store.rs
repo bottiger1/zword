@@ -52,8 +52,8 @@ impl Profile {
 
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::V1 => "jvm_pseudocode-v1",
-            Self::V2 => "jvm_pseudocode-v2",
+            Self::V1 => crate::with_fork_revision!("jvm_pseudocode-v1"),
+            Self::V2 => crate::with_fork_revision!("jvm_pseudocode-v2"),
         }
     }
 

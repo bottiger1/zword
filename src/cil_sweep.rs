@@ -443,10 +443,7 @@ fn bounded_message(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        cil_pseudocode_store,
-        store::{Materialization, default_max_input_bytes, snapshot_input},
-    };
+    use crate::store::Materialization;
 
     struct TestRoot {
         path: PathBuf,
@@ -566,64 +563,6 @@ mod tests {
                 || format!("{refused:#}").contains("access list"),
             "unexpected result-directory refusal: {refused:#}"
         );
-        Ok(())
-    }
-
-    #[test]
-    fn legacy_plan_resumes_with_legacy_artifacts() -> Result<()> {
-        let (_test_root, scratch) = test_materialization()?;
-        let root = scratch.directory();
-        let source = root.join("source");
-        fs::write(&source, b"not a PE")?;
-        let snapshot = snapshot_input(&source, root, default_max_input_bytes())?;
-        let binary_id = &snapshot.binary_id;
-        let plan = format!(
-            r#"{{"binary_id":"{binary_id}","profile":"cil_pseudocode-v1","method_count":2}}"#
-        );
-        let sweep_id = format!("{:x}", Sha256::digest(plan.as_bytes()));
-        let directory = sweep_directory(root, binary_id, &sweep_id, true)?;
-        checked_directory(&directory, "claims", true)?;
-        checked_directory(&directory, "results", true)?;
-        fs::write(directory.join("plan.json"), plan)?;
-
-        let runner = Runner::open(root, binary_id, &sweep_id)?;
-        assert_eq!(
-            runner
-                .run_with_snapshot(1, || Ok(snapshot.path.clone()))?
-                .pending,
-            1
-        );
-        let current = cil_pseudocode_store::build_with_snapshot(
-            root,
-            binary_id,
-            method_token(1),
-            &snapshot.path,
-        )?;
-        assert_eq!(current.metadata.schema_version, 3);
-        let runner = Runner::open(root, binary_id, &sweep_id)?;
-        let progress = runner.run_with_snapshot(1, || Ok(snapshot.path.clone()))?;
-        assert_eq!((progress.unsupported, progress.pending), (2, 0));
-        fs::remove_file(&snapshot.path)?;
-
-        let page = read_page(root, binary_id, &sweep_id, 0, 2)?;
-        for entry in page.entries {
-            let result = entry.result.unwrap();
-            assert_eq!(result.status, MethodStatus::Unsupported);
-            let artifact_id = result.artifact_id.unwrap();
-            assert_ne!(artifact_id, current.artifact_id);
-            let artifact =
-                cil_pseudocode_store::page(root, binary_id, entry.token, &artifact_id, 0, 1)?;
-            assert_eq!(artifact.artifact.metadata.schema_version, 1);
-        }
-        let artifact = cil_pseudocode_store::page(
-            root,
-            binary_id,
-            method_token(1),
-            &current.artifact_id,
-            0,
-            1,
-        )?;
-        assert_eq!(artifact.artifact.metadata.schema_version, 3);
         Ok(())
     }
 

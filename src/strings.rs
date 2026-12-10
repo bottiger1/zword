@@ -25,7 +25,7 @@ use crate::{
 pub const STRING_INDEX_SCHEMA_VERSION: u32 = 1;
 /// Identifies the scanner rules. A change to which bytes become rows needs a
 /// new profile so existing index IDs keep their original contents.
-pub const STRING_PROFILE: &str = "native-strings-v1";
+pub const STRING_PROFILE: &str = crate::with_fork_revision!("native-strings-v1");
 pub const MAX_STRING_PAGE: usize = 256;
 pub const MAX_STRING_REFERENCE_STRINGS: usize = 32;
 /// Bound on `limit * max_references` for one string reference page, so the

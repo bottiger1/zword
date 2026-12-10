@@ -2064,6 +2064,7 @@ pub fn file_key(cache: &Kernelcache) -> Result<String> {
     let mut hasher = Sha256::new();
     hasher.update(size.to_le_bytes());
     hasher.update(ANALYSIS_VERSION.to_le_bytes());
+    hasher.update(crate::revision::FORK_REVISION.as_bytes());
     let edge = size.min(1 << 20);
     let head = cache.source.read_vec(0, edge, 1 << 20)?;
     hasher.update(&head);

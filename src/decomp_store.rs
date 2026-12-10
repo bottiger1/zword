@@ -79,7 +79,12 @@ pub(crate) const fn semantic_profile_for_ir(ir_version: u32) -> ProfileId {
         _ => SEMANTIC_PROFILE,
     }
 }
-const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The build that wrote an artifact: the package version and the fork
+/// revision. An artifact of another is never current.
+const ANALYZER_VERSION: &str = crate::with_fork_revision!(env!("CARGO_PKG_VERSION"));
+/// The package version, as lookup hint names carry it (the graph id and
+/// the callee-source digest in the name carry the fork revision).
+const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MAX_DECOMPILATION_PAGE_LINES: usize = 128;
 const MAX_CHUNK_BYTES: usize = 256 * 1024;
 const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
@@ -1472,7 +1477,7 @@ fn cache_path_with(
         format!("-{}", &hex[..hex.len().min(16)])
     };
     directory.join(format!(
-        "semantic-cache-{STORE_VERSION}-{ANALYZER_VERSION}-{id}-{ir_version}-{ssa_version}-{schema_version}-{graph_artifact_id}{callees}.ref"
+        "semantic-cache-{STORE_VERSION}-{PACKAGE_VERSION}-{id}-{ir_version}-{ssa_version}-{schema_version}-{graph_artifact_id}{callees}.ref"
     ))
 }
 
@@ -2417,21 +2422,11 @@ pub(crate) fn read_provenance_for_evidence(
     Ok(provenance.map(|provenance| *provenance))
 }
 
-/// Semantic profiles whose output may still change in place before the
-/// first release (see CHANGELOG): a newer build cannot reproduce the
-/// derived documents an earlier build of them recorded.
-const UNFROZEN_PROFILES: [ProfileId; 4] = [
-    profile::NATIVE_HIR_PROFILE,
-    profile::AARCH64_PAC_LR_PROFILE,
-    profile::MIPS_I_PROFILE,
-    profile::MIPS_O32_PROFILE,
-];
-
-/// An artifact of a semantic profile that is not yet frozen, written by an
-/// earlier build of it: its derived IR, SSA and HIR documents cannot be
-/// reproduced by this build. Reported with status `stale`; sweeping or
-/// decompiling the function again rewrites it. Its printed text and stored
-/// documents are still served.
+/// An artifact whose derived IR, SSA and HIR documents this build cannot
+/// reproduce: it was written by another build (another fork revision, see
+/// `crate::revision`). Reported with status `stale`; sweeping or
+/// decompiling the function again writes a current one. Its printed text
+/// and stored documents are still served as that build's.
 #[derive(Debug)]
 pub struct StaleArtifact {
     pub semantic_profile: ProfileId,
@@ -2442,9 +2437,9 @@ impl std::fmt::Display for StaleArtifact {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             out,
-            "stale artifact: {}; semantic profile {} is not yet frozen and this artifact was \
-             written by an earlier build, so this build cannot derive its IR, SSA or HIR \
-             documents: run the sweep (or decompile) again to rewrite it",
+            "stale artifact: {}; this artifact (semantic profile {}) was written by another \
+             build, so this build cannot derive its IR, SSA or HIR documents: run the sweep \
+             (or decompile) again to rewrite it",
             self.reason, self.semantic_profile
         )
     }
@@ -2452,18 +2447,14 @@ impl std::fmt::Display for StaleArtifact {
 
 impl std::error::Error for StaleArtifact {}
 
-/// `error` as `StaleArtifact` when the artifact's profile is not frozen,
-/// otherwise unchanged: for a frozen profile a mismatch is a defect.
-fn stale_unless_frozen(semantic_profile: ProfileId, error: anyhow::Error) -> anyhow::Error {
-    if UNFROZEN_PROFILES.contains(&semantic_profile) {
-        StaleArtifact {
-            semantic_profile,
-            reason: format!("{error:#}"),
-        }
-        .into()
-    } else {
-        error
+/// `error` as `StaleArtifact`: a derived document that does not match what
+/// the artifact recorded comes from another build.
+fn stale(semantic_profile: ProfileId, error: anyhow::Error) -> anyhow::Error {
+    StaleArtifact {
+        semantic_profile,
+        reason: format!("{error:#}"),
     }
+    .into()
 }
 
 /// Derived documents kept for paged reads of the same artifact: the store
@@ -2566,7 +2557,7 @@ fn derive_document(
             let log = match CalleeLog::decode(&bytes, manifest.address) {
                 Ok(log) => log,
                 Err(error) if callee_log::other_version(&bytes) => {
-                    return Err(stale_unless_frozen(
+                    return Err(stale(
                         manifest.semantic_profile,
                         error.context("decoding the recorded callee answers"),
                     ));
@@ -2604,7 +2595,7 @@ fn derive_document(
             OutputParts::Pruned(parts) => bytes_of(parts, kind),
         })?;
         if bytes.len() as u64 != blob.bytes {
-            return Err(stale_unless_frozen(
+            return Err(stale(
                 manifest.semantic_profile,
                 anyhow::anyhow!(
                     "the derived {} document has {} bytes where {} are recorded: the store \
@@ -2619,7 +2610,7 @@ fn derive_document(
         documents.push((kind, bytes));
     }
     if format!("{:x}", hasher.finalize()) != digest {
-        return Err(stale_unless_frozen(
+        return Err(stale(
             manifest.semantic_profile,
             anyhow::anyhow!(
                 "the documents derived from graph {} do not match their recorded SHA-256 \
@@ -4925,12 +4916,10 @@ mod callee_log_tests {
         assert!(CalleeLog::decode(&[4, 0xff, 0xff, 0xff, 0xff, 0x0f], 0).is_err());
     }
 
-    /// A batch 4 build wrote version 3 logs (no argument reads); this build
-    /// refuses them, and a profile-36 artifact holding one is reported as
-    /// stale (re-run the sweep), not as a generic error. A frozen profile
-    /// would keep the error: there a mismatch is a defect.
+    /// A log another build wrote is refused, and the artifact holding it
+    /// is reported as stale (re-run the sweep), not as a generic error.
     #[test]
-    fn a_callee_log_of_another_build_makes_an_unfrozen_artifact_stale() {
+    fn a_callee_log_of_another_build_makes_the_artifact_stale() {
         let recording = Recording::new(&Table);
         ask(&recording);
         let mut bytes = recording.into_log().encode(0x1000).unwrap();
@@ -4938,7 +4927,7 @@ mod callee_log_tests {
         bytes[0] = 3;
         assert!(super::callee_log::other_version(&bytes));
         let error = CalleeLog::decode(&bytes, 0x1000).unwrap_err();
-        let stale = super::stale_unless_frozen(36, error);
+        let stale = super::stale(36, error);
         let stale = stale
             .downcast_ref::<super::StaleArtifact>()
             .expect("a stale artifact");
@@ -4948,12 +4937,6 @@ mod callee_log_tests {
                 .to_string()
                 .contains("run the sweep (or decompile) again"),
             "{stale}"
-        );
-        let error = CalleeLog::decode(&bytes, 0x1000).unwrap_err();
-        assert!(
-            super::stale_unless_frozen(35, error)
-                .downcast_ref::<super::StaleArtifact>()
-                .is_none()
         );
     }
 }
@@ -5909,21 +5892,6 @@ mod tests {
 
     // Recorded by saving `semantic_fixture` on commit eb1c2e4, the last tree
     // before the semantic profile table and the optional manifest blobs.
-    const GOLDEN_ARTIFACT: &str =
-        "28aa2fd2dd0d938278b75798185327c832bccc762cd22df6eb2b31b4f0024961";
-    const GOLDEN_PACK_SHA256: &str =
-        "1ff35da86a9c4df82a3af4e7b6a5c2037f1ffbc277d808ddd357d0526d01fba1";
-    const GOLDEN_PACK_BYTES: usize = 20_366;
-    /// Pack offset and length of the IR, SSA, diagnostics and line chunks.
-    const GOLDEN_BLOBS: [(u64, u64); 6] = [
-        (0, 178),
-        (178, 187),
-        (365, 84),
-        (449, 8979),
-        (9428, 9089),
-        (18517, 285),
-    ];
-    const GOLDEN_CACHE_NAME: &str = "semantic-cache-1-0.1.0-35-32-8-10-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.ref";
     const GOLDEN_MANIFEST: &str = r#"{"store_version":1,"analyzer_version":"0.1.0","semantic_profile":35,"binary_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","address":4198400,"graph_artifact_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","schema_version":10,"ir_schema_version":32,"ssa_schema_version":8,"status":"failed","ir_status":"partial","ssa_status":"failed","boundary_confidence":"inferred","coverage":{"blocks":0,"recorded_instructions":0,"rendered_instructions":0,"rendered_exact":0,"rendered_partial":0,"rendered_opaque":0,"structured_diamonds":0,"structured_loops":0,"stack_accesses":0,"output_limited":false},"line_count":260,"unknown_count":1,"omitted_unknowns":0,"ir":{"sha256":"b9b5d28e89fc79e0dc736e89ed73c665e936397c01f417921935dfd6960137dc","bytes":178,"page_hashes":["b9b5d28e89fc79e0dc736e89ed73c665e936397c01f417921935dfd6960137dc"]},"ssa":{"sha256":"3e270f584e18100e4e46a1006ee212640b0d388ced56eadac6ef6a9b183e8643","bytes":187,"page_hashes":["3e270f584e18100e4e46a1006ee212640b0d388ced56eadac6ef6a9b183e8643"]},"diagnostics":{"sha256":"ccb3cb187a84433eb7959a4714ccb043d0516e13f54d74a6a712f24d877a60cc","bytes":84},"chunks":[{"offset":0,"line_count":128,"blob":{"sha256":"41bb6be73a2a6e221297e7e795200c89815be8d33893e0a268ea6351cb15e496","bytes":8979}},{"offset":128,"line_count":128,"blob":{"sha256":"3f95385438cc61c6a4186caef8f3fdcad28298bb52d9c615f6b6ef8cae54a12b","bytes":9089}},{"offset":256,"line_count":4,"blob":{"sha256":"19ad0b222116adfb11f7299d26a01f4b1d9ee8c182374c15439f1f9a4346a2fc","bytes":285}}]}"#;
 
     fn pack_layout(root: &Path, artifact_id: &str) -> Result<(Vec<u8>, String, Vec<(u64, u64)>)> {
@@ -5935,74 +5903,6 @@ mod tests {
             .map(|blob| (blob.pack_offset, blob.bytes))
             .collect();
         Ok((pack, serde_json::to_string(&*manifest)?, blobs))
-    }
-
-    #[test]
-    fn legacy_manifest_pack_and_cache_name_match_the_recorded_baseline() -> Result<()> {
-        let root = TestStore::new()?;
-        let (ir, ssa, result) = semantic_fixture();
-        let saved = save_decompilation(&root.0, BINARY_ID, GRAPH_ID, &ir, &ssa, &result)?;
-        let (pack, manifest, blobs) = pack_layout(&root.0, &saved.artifact_id)?;
-        // Blob bytes and offsets do not depend on the package version.
-        assert_eq!(blobs, GOLDEN_BLOBS);
-        assert_eq!(pack.len(), GOLDEN_PACK_BYTES);
-        let versioned = |text: &str| text.replace("0.1.0", ANALYZER_VERSION);
-        assert_eq!(manifest, versioned(GOLDEN_MANIFEST));
-        let directory = function_dir(&root.0, BINARY_ID, ENTRY)?;
-        let cache_name = |profile: &SemanticProfile| {
-            cache_path(&directory, GRAPH_ID, profile)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_owned)
-        };
-        assert_eq!(
-            cache_name(profile::legacy_for_ir(IR_SCHEMA_VERSION)),
-            Some(versioned(GOLDEN_CACHE_NAME))
-        );
-        if ANALYZER_VERSION == "0.1.0" {
-            // The artifact ID is the SHA-256 of the manifest, which embeds
-            // the package version the baseline was recorded with.
-            assert_eq!(saved.artifact_id, GOLDEN_ARTIFACT);
-            assert_eq!(format!("{:x}", Sha256::digest(&pack)), GOLDEN_PACK_SHA256);
-        }
-        // The pipeline's entry point writes the same bytes for a legacy run.
-        let output = Output {
-            profile: profile::legacy_for_ir(IR_SCHEMA_VERSION),
-            ir,
-            ssa: SsaDocument::Legacy(ssa),
-            hir: None,
-            decompilation: result,
-            side: None,
-            fallback: None,
-            stats: None,
-            simplify: None,
-            emitted: None,
-            provenance: None,
-            go_recovery: None,
-            macho_cleanup: None,
-        };
-        let other = TestStore::new()?;
-        let through_pipeline = save_output(&other.0, BINARY_ID, GRAPH_ID, &output)?;
-        assert_eq!(through_pipeline.artifact_id, saved.artifact_id);
-        assert_eq!(pack_layout(&other.0, &saved.artifact_id)?.0, pack);
-        assert_eq!(
-            cached_decompilation(&other.0, BINARY_ID, ENTRY, GRAPH_ID)?
-                .context("expected a cache hit")?
-                .artifact_id,
-            saved.artifact_id
-        );
-        // Every legacy profile keeps the cache name of its IR schema: the
-        // profile is the IR schema plus three, with SSA 8 and pseudocode 10.
-        for ir_schema in 7..=32 {
-            assert_eq!(
-                cache_name(profile::legacy_for_ir(ir_schema)),
-                Some(format!(
-                    "semantic-cache-1-{ANALYZER_VERSION}-{}-{ir_schema}-8-10-{GRAPH_ID}.ref",
-                    ir_schema + 3
-                ))
-            );
-        }
-        Ok(())
     }
 
     /// A two-instruction function run through the native pipeline.
@@ -6399,7 +6299,7 @@ mod tests {
                 .and_then(|name| name.to_str()),
             Some(
                 format!(
-                    "semantic-cache-1-{ANALYZER_VERSION}-39-36-9-11-{GRAPH_ID}-{}.ref",
+                    "semantic-cache-1-{PACKAGE_VERSION}-39-36-9-11-{GRAPH_ID}-{}.ref",
                     &crate::decompile::callees::source_digest()["sha256:".len()..][..16]
                 )
                 .as_str()
@@ -6716,225 +6616,6 @@ mod tests {
                 .iter()
                 .any(|unknown| unknown.reason.starts_with("resource limit in "))
         );
-        Ok(())
-    }
-
-    /// Artifact IDs of semantic profile 36 for the fixture functions, as
-    /// a PE x86-64 image. A shipped profile's output is frozen: a change
-    /// that moves any of these belongs under a new profile. Each manifest
-    /// names the callee-source digest, so a new
-    /// `callees::FORK_REVISION` moves all of them (the test prints the new
-    /// list).
-    const PROFILE_36_PINS: &[(&str, &str)] = &[
-        (
-            "straight_line_read_uses_last_definition",
-            "a4470eb8fa729658ad802d9b986856ba8ba52b8b722b2bec6655d1c3bd65d0eb",
-        ),
-        (
-            "arm32_return_restores_r0_in_the_same_instruction",
-            "25082f9d3b28a24dd8c4987547d0ae10f3c73a78c926466ce60a32fcf45585d4",
-        ),
-        (
-            "xmm_writes_read_the_prior_root_only_when_preserving_lanes",
-            "c85eb3856ec9cbc67aa6c6a417e99f367333c61097b791ed5c71748929d626e4",
-        ),
-        (
-            "instruction_effects_read_pre_instruction_state",
-            "eb5600339eaa7e09d9a46292cbf880ca02e96e72894acd58c85fd98d25adcb63",
-        ),
-        (
-            "x86_bit_and_multiply_effects",
-            "a05580bc5a7ce3c226f2219026f16df85ba4d12deac2c8a75c8d04e00999a6d3",
-        ),
-        (
-            "diamond_uses_predecessor_specific_phi_inputs",
-            "e412c9ed4ae44dea541214e27dae45bde74722343f1b1c44679c6453c2c7b4f0",
-        ),
-        (
-            "opaque_barrier_clobbers_registers_and_memory",
-            "c3f30dc99a6e5b93d356b9e39ad69a9ff7ad85e7708c1833016198e708c8d6f6",
-        ),
-        (
-            "x86_call_clobbers_microsoft_x64_rdi",
-            "d759557cea62c38779b1c392135e232faf7895076a9609c40e036b6d60fda36f",
-        ),
-        (
-            "x86_call_clobbers_sysv_amd64_rdi",
-            "8d27bd7a292068ad1770147cfadd43e83b153fcd941683a9761cf9e6da0a21ad",
-        ),
-        (
-            "x86_call_clobbers_microsoft_x64_xmm6",
-            "3ec2ca9818c211523a6c39f6b64028a2644e4134d3c5ae469d872865256f3516",
-        ),
-        (
-            "x86_call_clobbers_sysv_amd64_xmm6",
-            "7001fe4fc32fee6dfa92d6379ef127b3d328f35214aa7248638e8f9a94f61874",
-        ),
-        (
-            "x86_call_clobbers_microsoft_x64_xmm5",
-            "8119bba3b8cc83aa25fb0f4cf6ab395997560ec6953697fcd6d98cd76e12b655",
-        ),
-        (
-            "aapcs64_call_and_vector_v7",
-            "5aafa5b3bfda304513e7e82be08fc44a87f4ddc47185613d245ead2399cb78c5",
-        ),
-        (
-            "aapcs64_call_and_vector_v8",
-            "35c116f5473611464cd2d52ef197cc6c1529624e5476a0a1e90640793cc67704",
-        ),
-        (
-            "aapcs64_call_and_vector_v15",
-            "d485c09b3be798b2fc0ce6c78e2be5277d299563563d88606f080e4720dfbf4e",
-        ),
-        (
-            "aapcs64_call_and_vector_v16",
-            "2ce6b50a409a9e88015ddb6c29768106cf645907fa1c92c18d9d8387aa66f233",
-        ),
-        (
-            "go_call_0_go_internal_amd64",
-            "a265029f24a5424c1d5093ba8614a5e9523f33086433696a6de1a58ee9e86b53",
-        ),
-        (
-            "go_call_1_go_internal_arm64",
-            "f3dafc2d3ac9f0d9f622941f6f2eea1c68d897fefeb49a97e5b1ef2657b6ae6c",
-        ),
-        (
-            "go_call_2_go_unresolved",
-            "7fc52d793c10549cd866efba893f48a594202fc6db891e69d938adfafe5862cb",
-        ),
-        (
-            "go_call_3_go_unresolved",
-            "3903e041f48ad75629310f5bc31dc3633d4347a7919166413797784afc58d242",
-        ),
-        (
-            "entry_loop_phi_includes_external_state_and_backedge",
-            "0c386bf0790142d57369e9039edc39b9a7e93621bd8422d9341e7301f6311b05",
-        ),
-        (
-            "bounded_opaque_clobbers_only_its_listed_state",
-            "241a170a7f593511ba27207770c80b93789e5afbf5e298634a890b26aa60b644",
-        ),
-        (
-            "bounded_opaque_with_an_unbounded_effect",
-            "578d8043d33594ff99760f99f3a9db175c2dac615494671883926d1bc79b777b",
-        ),
-        (
-            "bounded_instruction_keeps_its_modeled_writes",
-            "bc1a6b4f8da20ab801265f0c65cf7a4b095290ca370db9eea07668840efafb3b",
-        ),
-        (
-            "x86_core_effects_bind_reads_and_ordered_outputs",
-            "f7c29145f65a74bdd493c62a7290014c1b2f9d4651b2123717b894534c6353b8",
-        ),
-        (
-            "counted_loop_with_store",
-            "0b8ffa3e86f453c52dc1768c1aac9e5d5e91702828b9a8208651a92f4ef40a3e",
-        ),
-        (
-            "diamond_with_dead_variable_and_call",
-            "54f8064e55de005148e9997e9b63efa673857939e6aa83b8606817363b92b158",
-        ),
-        (
-            "nested_loops_and_leaving_edge",
-            "2fa41c22e83b478b78795ca7f406474635d232c5a55046aa930be6079ad71e4e",
-        ),
-        (
-            "emit_diamond",
-            "2676467ab10c2ab6b76c9e93b2e05df6db88e4cb43528d29e4436651853371d0",
-        ),
-        (
-            "emit_while",
-            "fd6dd5769fa3744ecbac60db3d89b20e99ca6665d52820c4c93c49a0da37968f",
-        ),
-        (
-            "emit_do_while",
-            "7da4f4747a55f3051cb2efb92d5cfdf58824792890fb190507a7ce7b5d57dd58",
-        ),
-    ];
-
-    #[test]
-    fn profile_36_pins_the_artifact_of_every_fixture() -> Result<()> {
-        use crate::decompile::emit::tests::{
-            diamond, latch_tested_loop, run_profile, side, while_loop,
-        };
-        use crate::decompile::ssa_build::tests::{
-            compare, constant, legacy_fixtures, read, shaped_fixtures,
-        };
-
-        let mut fixtures = legacy_fixtures();
-        fixtures.extend(shaped_fixtures());
-        fixtures.push(("emit_diamond".to_owned(), diamond()));
-        fixtures.push(("emit_while".to_owned(), while_loop()));
-        fixtures.push((
-            "emit_do_while".to_owned(),
-            latch_tested_loop(compare(read("rax"), constant(100)), "b"),
-        ));
-        let root = TestStore::new()?;
-        let profile = profile::profile(profile::NATIVE_HIR_PROFILE).expect("frozen native profile");
-        let compile =
-            |ir: &crate::ir::FunctionIr| run_profile(ir, Some(side("pe", "x86_64")), profile);
-        let mut actual = Vec::new();
-        for (index, (name, ir)) in fixtures.iter().enumerate() {
-            // Keep the fixtures on the historical profile and its IR schema.
-            let mut ir = ir.clone();
-            ir.schema_version = crate::ir::NATIVE_COVERAGE_IR_SCHEMA_VERSION;
-            let ir = &ir;
-            let output = compile(ir);
-            assert_eq!(output.profile.id, profile::NATIVE_HIR_PROFILE);
-            assert!(output.fallback.is_none(), "{name}: {:?}", output.fallback);
-            // One graph identifier per fixture keeps their cache entries
-            // apart; every fixture starts at address zero.
-            let graph_id = format!("{:064x}", index + 1);
-            let saved = save_output(&root.0, BINARY_ID, &graph_id, &output)?;
-            // The same input gives the same artifact, and the cache finds it.
-            let again = save_output(&root.0, BINARY_ID, &graph_id, &compile(ir))?;
-            assert_eq!(saved.artifact_id, again.artifact_id, "{name}");
-            let hit =
-                cached_decompilation_for_profile(&root.0, BINARY_ID, ir.entry, &graph_id, profile)?
-                    .with_context(|| format!("{name}: expected a cache hit"))?;
-            assert_eq!(hit.artifact_id, saved.artifact_id, "{name}");
-            actual.push((name.clone(), saved.artifact_id));
-        }
-        assert_eq!(actual.len(), 31);
-        // `ZWORD_ARTIFACT_DUMP=<file>` writes every artifact's contents for
-        // `scripts/prototypes/compare_artifacts.py`.
-        if let Some(dump) = std::env::var_os("ZWORD_ARTIFACT_DUMP") {
-            let mut artifacts = serde_json::Map::new();
-            for (index, (name, id)) in actual.iter().enumerate() {
-                let address = fixtures[index].1.entry;
-                artifacts.insert(
-                    name.clone(),
-                    artifact_contents(&root.0, BINARY_ID, address, id)?,
-                );
-            }
-            let report = serde_json::json!({
-                "proto_db_digest": crate::decompile::protos::PROTO_DB_DIGEST,
-                "callee_sources": crate::decompile::callees::source_digest_for_profile(profile.id),
-                "artifacts": artifacts,
-            });
-            fs::write(dump, serde_json::to_vec_pretty(&report)?)?;
-        }
-        if ANALYZER_VERSION == "0.1.0" {
-            // The artifact ID is the SHA-256 of the manifest, which embeds
-            // the package version the pins were recorded with.
-            let listing = actual
-                .iter()
-                .map(|(name, id)| format!("        (\"{name}\", \"{id}\"),"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert_eq!(
-                actual.len(),
-                PROFILE_36_PINS.len(),
-                "the artifacts are:\n{listing}"
-            );
-            for ((name, id), (pinned_name, pinned_id)) in actual.iter().zip(PROFILE_36_PINS) {
-                assert_eq!(
-                    (name.as_str(), id.as_str()),
-                    (*pinned_name, *pinned_id),
-                    "profile 36 output moved; the artifacts are now:\n{listing}"
-                );
-            }
-        }
         Ok(())
     }
 
