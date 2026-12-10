@@ -97,8 +97,10 @@ pub fn finish(
             "status": "preparing",
             "note": "The class layer (virtual calls, class-typed declarations) is left out: the \
                      reference index it needs was not built within the time budget. Ask again to \
-                     continue building it.",
-        });
+                     continue building it."
+                ),
+            );
+        }
     }
     shaped
 }
@@ -324,6 +326,12 @@ fn call_row(model: &ClassModel, index: &FunctionIndex, call: &VirtualCall) -> Va
         // Classes deriving other than through primary bases are not
         // followed: the list may leave some out.
         row["overriders_incomplete"] = json!(true);
+        row["overriders_not_followed"] = json!(true);
+    }
+    if call.overriders_capped {
+        // The list stopped at its bound: more classes may override.
+        row["overriders_incomplete"] = json!(true);
+        row["overriders_more"] = json!(true);
     }
     row
 }
@@ -341,13 +349,15 @@ const MAX_NOTED_OVERRIDERS: usize = 3;
 /// deriving other than through primary bases were not followed, it says
 /// so: `virtual, overridden in Dog; also classes deriving through other
 /// bases may override it (not followed)`, or alone `virtual, classes
-/// deriving through other bases may override it (not followed)`.
+/// deriving through other bases may override it (not followed)`. A list
+/// that stopped at its bound says `and at least N more`.
 fn overridden_note(row: &Value) -> Option<String> {
     const ELSEWHERE: &str = "classes deriving through other bases may override it (not followed)";
     if row["dynamic"] == true {
         return None;
     }
-    let incomplete = row["overriders_incomplete"] == true;
+    let more = row["overriders_more"] == true;
+    let incomplete = row["overriders_not_followed"] == true;
     let mut classes: Vec<&str> = Vec::new();
     for class in row["overriders"]
         .as_array()
@@ -369,7 +379,15 @@ fn overridden_note(row: &Value) -> Option<String> {
         "virtual, overridden in "
     });
     note.push_str(&classes[..classes.len().min(MAX_NOTED_OVERRIDERS)].join(", "));
-    if classes.len() > MAX_NOTED_OVERRIDERS {
+    if more {
+        // At least the listed ones: the list stopped at its bound.
+        let rest = classes.len().saturating_sub(MAX_NOTED_OVERRIDERS);
+        note.push_str(&if rest > 0 {
+            format!(" and at least {rest} more")
+        } else {
+            " and more not listed".to_owned()
+        });
+    } else if classes.len() > MAX_NOTED_OVERRIDERS {
         note.push_str(&format!(
             " and {} more",
             classes.len() - MAX_NOTED_OVERRIDERS

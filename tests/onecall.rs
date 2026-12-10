@@ -6754,3 +6754,23 @@ fn handover_lists_read_in_order_and_leave_out_void_results() {
     }
 }
 
+/// many.cpp: twenty classes override `Base::f`, more than the class layer
+/// lists for one call. The note says how many it lists at least, not an
+/// exact count, and the answer marks the list incomplete.
+#[test]
+fn a_cut_overrider_list_says_at_least_how_many_more() {
+    let cold = Cold::new("r3fix-many-overriders", &r3fix("many.so"));
+    let store = cold.store("store");
+    let answer = ok(&store, &["decompile", &cold.path, "0x3300"]);
+    let text = answer["pseudocode"].as_str().unwrap();
+    let line = text
+        .lines()
+        .find(|line| line.contains("// virtual"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(line.contains("overridden in D"), "{text}");
+    assert!(line.contains(" and at least 13 more"), "{text}");
+    let json = answer.to_string();
+    assert!(json.contains("\"overriders_more\":true"), "{answer}");
+    assert!(json.contains("\"overriders_incomplete\":true"), "{answer}");
+}
+

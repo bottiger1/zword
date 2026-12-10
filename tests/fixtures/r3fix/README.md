@@ -15,3 +15,4 @@ versions; the tests name addresses in these builds.
 | `over_gcc.so` | `over.cpp` | g++ -O2 | call_weight 0x2240, call_name 0x2260; every class's table in the image |
 | `shared_lsda.so` | `shared_lsda_gen.py 64` | gcc -nostdlib | 64 one-byte functions whose unwind rows name one call-site table of 4,095 rows |
 | `eh_result.so` | `eh_result.cpp` | clang++ -O2 | callres 0x1150: each handler's result goes on through the shared `__cxa_end_catch` block into the body |
+| `many.so` | `many.cpp` | g++ -O2 | call_f 0x3300: a virtual call that twenty classes override |

@@ -151,6 +151,10 @@ pub struct VirtualCall {
     /// bases: what it holds for the slot, in another of its tables, is not
     /// followed, so `overriders` may leave out classes.
     pub overriders_elsewhere: bool,
+    /// `overriders` stopped at [`MAX_OVERRIDERS`] (or the derived classes
+    /// looked at at their bound) with more classes left: more may
+    /// override.
+    pub overriders_capped: bool,
 }
 
 /// The virtual calls of one function.
@@ -1006,6 +1010,7 @@ impl<'a> Walk<'a> {
                     overriders: Vec::new(),
                     overriders_proven: true,
                     overriders_elsewhere: false,
+                    overriders_capped: false,
                 });
                 continue;
             }
@@ -1036,6 +1041,7 @@ impl<'a> Walk<'a> {
                     overriders: Vec::new(),
                     overriders_proven: true,
                     overriders_elsewhere: false,
+                    overriders_capped: false,
                 });
                 continue;
             }
@@ -1130,7 +1136,7 @@ impl<'a> Walk<'a> {
                 out.unresolved.push((site, slot));
                 continue;
             }
-            let (overriders, overriders_proven, overriders_elsewhere) =
+            let (overriders, overriders_proven, overriders_elsewhere, overriders_capped) =
                 self.overriders(class, subobject, slot);
             if table.is_none() && overriders.is_empty() {
                 out.unresolved.push((site, slot));
@@ -1147,6 +1153,7 @@ impl<'a> Walk<'a> {
                 overriders,
                 overriders_proven,
                 overriders_elsewhere,
+                overriders_capped,
             });
         }
         out
@@ -1328,20 +1335,22 @@ impl<'a> Walk<'a> {
     /// table's entry, or when its symbol names it a member of the derived
     /// class itself. Otherwise (no table above, `class`'s own not in the
     /// image, no symbol) whether it overrides is not known: it is listed,
-    /// once per function, and the answer is not proven.
+    /// once per function, and the answer is not proven. The last result
+    /// says the list stopped at [`MAX_OVERRIDERS`], or the derived classes
+    /// at their bound, before every class was looked at.
     fn overriders(
         &self,
         class: usize,
         offset: i64,
         slot: usize,
-    ) -> (Vec<(usize, u64)>, bool, bool) {
+    ) -> (Vec<(usize, u64)>, bool, bool, bool) {
         let mut out = Vec::new();
         let mut proven = true;
         // Only the primary path (offset 0 in derived classes too) is
         // followed: other subobject offsets depend on the derived layout.
         if offset != 0 {
             let derived = !self.model.descendants(class, 1).is_empty();
-            return (out, proven, derived);
+            return (out, proven, derived, false);
         }
         let mut elsewhere = false;
         let entry = |class: usize| match self.model.vtable_of(class, 0)?.slots.get(slot) {
@@ -1357,7 +1366,11 @@ impl<'a> Walk<'a> {
         };
         // Entries listed whose overriding is not known: one class each.
         let mut unknown = BTreeSet::new();
-        for derived in self.model.descendants(class, 256) {
+        const MAX_DESCENDANTS: usize = 256;
+        let descendants = self.model.descendants(class, MAX_DESCENDANTS);
+        // The classes past the bound are not looked at.
+        let mut capped = descendants.len() >= MAX_DESCENDANTS;
+        for derived in descendants {
             let Some(Some(function)) = entry(derived) else {
                 continue;
             };
@@ -1372,15 +1385,17 @@ impl<'a> Walk<'a> {
             if member(class, function) {
                 continue;
             }
+            // The list is full: this class may override it as well.
+            if out.len() == MAX_OVERRIDERS {
+                capped = true;
+                continue;
+            }
             // A member of a class between: that class's own entry, which it
             // overrides `class`'s with. Listed under it when its table is not
             // in the image (otherwise it is listed as a derived class).
             if let Some(&above) = path.iter().find(|&&above| member(above, function)) {
                 if entry(above).is_none() && !out.iter().any(|&(_, known)| known == function) {
                     out.push((above, function));
-                }
-                if out.len() == MAX_OVERRIDERS {
-                    break;
                 }
                 continue;
             }
@@ -1397,11 +1412,8 @@ impl<'a> Walk<'a> {
                 }
                 None => {}
             }
-            if out.len() == MAX_OVERRIDERS {
-                break;
-            }
         }
-        (out, proven, elsewhere)
+        (out, proven, elsewhere, capped)
     }
 
     /// The classes above `derived` on its primary path (the direct
