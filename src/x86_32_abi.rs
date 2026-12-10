@@ -216,26 +216,44 @@ const MAX_CACHED: usize = 1 << 16;
 /// Most stack argument words a call is shown with.
 const MAX_STACK_WORDS: u16 = 64;
 
+/// What the caches below are kept for: the bytes an image reads
+/// ([`Image::content_key`]) and its layout and entry bytes
+/// (`callee_effects::image_key`), which tell apart images read from one
+/// input. Layout and entry bytes alone are shared by a patched copy of a
+/// binary, whose callees may pop other byte counts. `None` (the input cannot
+/// be read whole) keeps nothing.
+type ImageKey = Option<([u8; 32], u64)>;
+
+fn image_key(image: &Image) -> ImageKey {
+    Some((
+        image.content_key()?,
+        crate::callee_effects::image_key(image),
+    ))
+}
+
+/// The summaries of one image, by callee and depth.
+type Summaries = (ImageKey, HashMap<(u64, u32), CalleeStack>);
+/// The import slots of one image.
+type KnownImports = Option<(ImageKey, Option<std::sync::Arc<PeImportIndex>>)>;
+
 thread_local! {
-    static CACHE: RefCell<(u64, HashMap<(u64, u32), CalleeStack>)> =
-        RefCell::new((0, HashMap::new()));
-    static IMPORTS: RefCell<Option<(u64, Option<std::sync::Arc<PeImportIndex>>)>> =
-        const { RefCell::new(None) };
+    static CACHE: RefCell<Summaries> = RefCell::new((None, HashMap::new()));
+    static IMPORTS: RefCell<KnownImports> = const { RefCell::new(None) };
 }
 
 use crate::pe_metadata::PeImportIndex;
 
 thread_local! {
-    static GUARD: RefCell<Option<(u64, Option<u64>)>> = const { RefCell::new(None) };
+    static GUARD: RefCell<Option<(ImageKey, Option<u64>)>> = const { RefCell::new(None) };
 }
 
 /// The guard check slot of a PE32 image's load configuration, read once
 /// per image and thread.
-fn pe32_guard_slot(image: &Image, key: u64) -> Option<u64> {
+fn pe32_guard_slot(image: &Image, key: ImageKey) -> Option<u64> {
     if let Some(known) = GUARD.with(|cache| {
         cache
             .borrow()
-            .filter(|(image, _)| *image == key)
+            .filter(|(image, _)| key.is_some() && *image == key)
             .map(|(_, slot)| slot)
     }) {
         return known;
@@ -246,12 +264,12 @@ fn pe32_guard_slot(image: &Image, key: u64) -> Option<u64> {
 }
 
 /// The import slots of a PE32 image, read once per image and thread.
-fn pe32_imports(image: &Image, key: u64) -> Option<std::sync::Arc<PeImportIndex>> {
+fn pe32_imports(image: &Image, key: ImageKey) -> Option<std::sync::Arc<PeImportIndex>> {
     if let Some(known) = IMPORTS.with(|cache| {
         cache
             .borrow()
             .as_ref()
-            .filter(|(image, _)| *image == key)
+            .filter(|(image, _)| key.is_some() && *image == key)
             .map(|(_, index)| index.clone())
     }) {
         return known;
@@ -388,7 +406,7 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph) {
     if graph.format != "pe" || graph.architecture != "i386" {
         return;
     }
-    let key = crate::callee_effects::image_key(image);
+    let key = image_key(image);
     if let Some(imports) = pe32_imports(image, key) {
         attribute_import_slots(graph, &imports);
     }
@@ -545,7 +563,10 @@ fn decode(record: &InstructionRecord) -> Option<Instruction> {
 
 /// The summary of the callee at `target`, `depth` levels into its own
 /// direct callees.
-pub(crate) fn summarize(image: &Image, key: u64, target: u64, depth: u32) -> CalleeStack {
+pub(crate) fn summarize(image: &Image, key: ImageKey, target: u64, depth: u32) -> CalleeStack {
+    if key.is_none() {
+        return summarize_uncached(image, key, target, depth);
+    }
     let cached = CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.0 != key {
@@ -578,7 +599,7 @@ pub(crate) fn summarize(image: &Image, key: u64, target: u64, depth: u32) -> Cal
     summary
 }
 
-fn summarize_uncached(image: &Image, key: u64, target: u64, depth: u32) -> CalleeStack {
+fn summarize_uncached(image: &Image, key: ImageKey, target: u64, depth: u32) -> CalleeStack {
     let unknown = |reason: &str| CalleeStack {
         pops: Err(reason.to_owned()),
         ..CalleeStack::default()

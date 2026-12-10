@@ -96,7 +96,10 @@ pub fn build_with_snapshot(
 ) -> Result<CilArtifact> {
     validate_binary_id(binary_id)?;
     let directory = object_directory(root, binary_id, false)?;
-    let stem = format!("cil-control-flow-v{SCHEMA_VERSION}-{token:08x}");
+    let stem = format!(
+        "cil-control-flow-v{SCHEMA_VERSION}-{}-{token:08x}",
+        crate::revision::file_tag()
+    );
     let lookup = directory.join(format!("{stem}.id"));
     let lock_path = directory.join(format!("{stem}.lock"));
     let lock = match OpenOptions::new()

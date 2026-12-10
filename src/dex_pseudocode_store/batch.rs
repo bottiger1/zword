@@ -8,8 +8,11 @@ const MAX_DATA_BYTES: u64 = 1024 * 1024 * 1024;
 // Deliberately reject a pathologically fragmented or hostile store.
 const MAX_SHARED_PACKS: usize = 65_536;
 
-fn shared_directory_name() -> String {
-    format!("dex-sweep-packs-v{SCHEMA_VERSION}")
+pub(super) fn shared_directory_name() -> String {
+    format!(
+        "dex-sweep-packs-v{SCHEMA_VERSION}-{}",
+        crate::revision::file_tag()
+    )
 }
 
 pub(super) fn shared_directory(directory: &Path, create: bool) -> Result<Option<PathBuf>> {

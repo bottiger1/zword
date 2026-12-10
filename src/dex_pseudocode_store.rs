@@ -518,17 +518,24 @@ struct MethodPaths {
 
 impl MethodPaths {
     fn new(directory: &Path, (class_index, method_index): (usize, u32)) -> Self {
-        let stem = format!("dex-pseudocode-v{SCHEMA_VERSION}-{class_index}-{method_index}");
+        let stem = Self::stem((class_index, method_index));
         Self {
             lookup: directory.join(format!("{stem}.id")),
             pack: directory.join(format!("{stem}.dexpack")),
         }
     }
 
-    fn lock_path(directory: &Path, (class_index, method_index): (usize, u32)) -> PathBuf {
-        directory.join(format!(
-            "dex-pseudocode-v{SCHEMA_VERSION}-{class_index}-{method_index}.lock"
-        ))
+    /// The name of a method's results; the revision is in it, since they
+    /// are found by name.
+    fn stem((class_index, method_index): (usize, u32)) -> String {
+        format!(
+            "dex-pseudocode-v{SCHEMA_VERSION}-{}-{class_index}-{method_index}",
+            crate::revision::file_tag()
+        )
+    }
+
+    fn lock_path(directory: &Path, method: (usize, u32)) -> PathBuf {
+        directory.join(format!("{}.lock", Self::stem(method)))
     }
 }
 
@@ -1152,6 +1159,21 @@ fn artifact_path(
 mod tests {
     use super::*;
     use crate::{dex_store::tests::fixture, store::snapshot_input};
+
+    #[test]
+    fn a_method_result_is_found_under_this_revision_only() {
+        let tag = crate::revision::file_tag();
+        let paths = MethodPaths::new(Path::new("d"), (2, 3));
+        assert_eq!(
+            paths.lookup,
+            Path::new("d").join(format!("dex-pseudocode-v{SCHEMA_VERSION}-{tag}-2-3.id"))
+        );
+        assert!(
+            batch::shared_directory_name().ends_with(tag),
+            "{}",
+            batch::shared_directory_name()
+        );
+    }
 
     #[test]
     fn concurrent_loads_share_only_verified_input_bytes() -> Result<()> {

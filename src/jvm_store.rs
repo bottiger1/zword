@@ -710,13 +710,31 @@ fn open_pack(
 }
 
 fn pack_path(directory: &Path, method_index: usize) -> PathBuf {
-    directory.join(format!("jvm-pseudocode-v{VERSION}-{method_index}.bin"))
+    directory.join(format!(
+        "jvm-pseudocode-v{VERSION}-{}-{method_index}.bin",
+        crate::revision::file_tag()
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{jvm::tests::class_with_method, store::snapshot_input};
+
+    #[test]
+    fn a_method_result_is_found_under_this_revision_only() {
+        // Found by name, not through a keyed manifest: another build's
+        // result for the method has another name.
+        let name = pack_path(Path::new("d"), 7);
+        let name = name.file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            name,
+            format!(
+                "jvm-pseudocode-v{VERSION}-{}-7.bin",
+                crate::revision::file_tag()
+            )
+        );
+    }
 
     /// The artifacts of a batch in which no member panicked.
     fn built(members: Vec<Isolated<JvmArtifact>>) -> Vec<JvmArtifact> {

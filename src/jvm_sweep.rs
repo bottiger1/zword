@@ -230,10 +230,19 @@ pub fn prepare_with_snapshot(
     path: &Path,
 ) -> Result<Progress> {
     let parent = plans_directory(root, binary_id, true)?;
-    let pointer = parent.join(format!("current-v{VERSION}.json"));
+    // The revision is in the pointer's name, and a pointer to a plan of
+    // another build is passed over: that plan is not current.
+    let pointer = parent.join(format!(
+        "current-v{VERSION}-{}.json",
+        crate::revision::file_tag()
+    ));
     let prepared = || -> Result<Option<Progress>> {
         match read_checked::<String>(root, &pointer, 1024) {
-            Ok(id) => Ok(Some(Runner::open(root, binary_id, &id)?.progress()?)),
+            Ok(id) => match Runner::open(root, binary_id, &id) {
+                Ok(runner) => Ok(Some(runner.progress()?)),
+                Err(error) if error.is::<crate::revision::OtherBuild>() => Ok(None),
+                Err(error) => Err(error),
+            },
             Err(error)
                 if error
                     .downcast_ref::<io::Error>()
@@ -275,6 +284,13 @@ pub fn prepare_with_snapshot(
             sweep_id: sweep_id.clone(),
         }
     };
+    // A pointer left here names a plan of another build (see `prepared`):
+    // replaced under the lock.
+    match std::fs::remove_file(&pointer) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     publish_json(&pointer, &sweep_id, 1024)?;
     runner.progress()
 }
@@ -347,7 +363,10 @@ impl Runner {
             plan.binary_id == binary_id && plan.id()? == sweep_id,
             "JVM sweep plan pin mismatch"
         );
-        ensure!(plan.profile == PLAN_NAME, "unrecognized JVM sweep profile");
+        if plan.profile != PLAN_NAME {
+            return Err(anyhow::Error::new(crate::revision::OtherBuild)
+                .context("this JVM sweep was planned by another build; prepare the sweep again"));
+        }
         let inventory = plan.inventory()?;
         Ok(Self {
             root: root.to_owned(),
@@ -768,6 +787,53 @@ mod tests {
                 .unwrap()
                 .to_string()
                 .contains("plan pin mismatch")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_plan_of_another_build_is_refused_and_prepared_again() -> Result<()> {
+        let (_test_root, staging) = test_materialization()?;
+        let root = staging.directory();
+        let input = root.join("Sample.class");
+        fs::write(&input, class_with_method(b"()I", &[3, 0xac], &[0, 0, 0, 0]))?;
+        let snapshot = store::snapshot_input(&input, root, 4096)?;
+        let id = &snapshot.binary_id;
+        let cache = JvmInputCache::default();
+        let current = prepare_with_snapshot(&cache, root, id, &snapshot.path)?;
+
+        // The plan another build made of the same input, and this build's
+        // pointer naming it.
+        let parent = plans_directory(root, id, false)?;
+        let current_plan: Plan = read_checked(
+            root,
+            &parent.join(&current.sweep_id).join("plan.json"),
+            MAX_PLAN_BYTES,
+        )?;
+        let other = Plan {
+            profile: "jvm_pseudocode-v2+fork/0".into(),
+            ..current_plan
+        };
+        let other_id = other.id()?;
+        let directory = checked_directory(&parent, &other_id, true)?;
+        checked_directory(&directory, "claims", true)?;
+        checked_directory(&directory, "results", true)?;
+        publish_json(&directory.join("plan.json"), &other, MAX_PLAN_BYTES)?;
+        let pointer = parent.join(format!(
+            "current-v{VERSION}-{}.json",
+            crate::revision::file_tag()
+        ));
+        fs::remove_file(&pointer)?;
+        publish_json(&pointer, &other_id, 1024)?;
+
+        let error = Runner::open(root, id, &other_id).err().unwrap();
+        assert!(error.is::<crate::revision::OtherBuild>(), "{error:#}");
+        assert!(error.to_string().contains("prepare the sweep again"));
+        let again = prepare_with_snapshot(&cache, root, id, &snapshot.path)?;
+        assert_eq!(again.sweep_id, current.sweep_id);
+        assert_eq!(
+            read_checked::<String>(root, &pointer, 1024)?,
+            current.sweep_id
         );
         Ok(())
     }

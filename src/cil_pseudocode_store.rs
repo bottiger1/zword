@@ -31,7 +31,10 @@ pub(crate) const SCHEMA_VERSION: u32 = 3;
 const COVERAGE: &str = "inferred instruction-level CIL pseudocode v3 with bounded stack analysis";
 
 fn stem(token: u32) -> String {
-    format!("cil-pseudocode-v{SCHEMA_VERSION}-{token:08x}")
+    format!(
+        "cil-pseudocode-v{SCHEMA_VERSION}-{}-{token:08x}",
+        crate::revision::file_tag()
+    )
 }
 
 const SEMANTIC_FORMAT: &str = "cil_pseudocode";
@@ -738,6 +741,17 @@ fn artifact_path(directory: &Path, token: u32, artifact_id: &str) -> PathBuf {
 mod tests {
     use super::*;
     use crate::store::snapshot_input;
+
+    #[test]
+    fn a_method_result_is_found_under_this_revision_only() {
+        assert_eq!(
+            stem(0x0600_0001),
+            format!(
+                "cil-pseudocode-v{SCHEMA_VERSION}-{}-06000001",
+                crate::revision::file_tag()
+            )
+        );
+    }
 
     #[test]
     fn batch_reuses_targeted_artifacts_and_only_reads_the_snapshot_for_misses() -> Result<()> {

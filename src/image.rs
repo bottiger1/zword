@@ -300,12 +300,17 @@ pub struct Image {
     open_warnings: Vec<String>,
     go_call_index: GoCallIndex,
     pe_import_index: PeImportCache,
+    /// [`Image::content_key`], computed once per handle.
+    content_key: OnceLock<Option<[u8; 32]>>,
     xbe_kernel_imports: Vec<xbe::XbeKernelImport>,
     macho_slice: Option<Range<u64>>,
     high_vm_segments: BTreeSet<usize>,
     fileset_header: Option<FilesetHeader>,
     dyld: Option<DyldImage>,
 }
+
+/// The largest input [`Image::content_key`] reads whole.
+const MAX_CONTENT_KEY_BYTES: u64 = 4 << 30;
 
 /// The already verified bytes of a single native snapshot: held whole, or
 /// paged from the file under the digests of its verification.
@@ -600,6 +605,39 @@ impl Image {
         self.file.lock().ok()?.capture_id()
     }
 
+    /// An identity of the bytes this handle reads, for caches kept across
+    /// the functions of an image: the identity of the verified capture it
+    /// reads, or else the SHA-256 of its whole input, read once per handle.
+    /// Handles with one key read the same input. `None` when the input
+    /// cannot be read whole (or holds more than [`MAX_CONTENT_KEY_BYTES`]).
+    pub(crate) fn content_key(&self) -> Option<[u8; 32]> {
+        *self.content_key.get_or_init(|| {
+            use sha2::{Digest, Sha256};
+            let mut file = self.file.lock().ok()?;
+            let mut hasher = Sha256::new();
+            if let Some(capture) = file.capture_id() {
+                hasher.update(b"capture\0");
+                hasher.update(capture.to_le_bytes());
+            } else {
+                let len = file.len().ok()?;
+                if len > MAX_CONTENT_KEY_BYTES {
+                    return None;
+                }
+                hasher.update(b"input\0");
+                hasher.update(len.to_le_bytes());
+                let mut buffer = vec![0_u8; 1 << 16];
+                let mut offset = 0;
+                while offset < len {
+                    let size = (len - offset).min(buffer.len() as u64) as usize;
+                    file.read_exact_at(offset, &mut buffer[..size]).ok()?;
+                    hasher.update(&buffer[..size]);
+                    offset += size as u64;
+                }
+            }
+            Some(hasher.finalize().into())
+        })
+    }
+
     /// Why the paged verified capture behind this handle can no longer be
     /// trusted, once a read of it failed or its file was found changed.
     ///
@@ -761,6 +799,7 @@ impl Image {
             open_warnings,
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
+            content_key: OnceLock::new(),
             xbe_kernel_imports,
             macho_slice: None,
             high_vm_segments,
@@ -868,6 +907,7 @@ impl Image {
                 open_warnings,
                 go_call_index: OnceLock::new(),
                 pe_import_index: OnceLock::new(),
+                content_key: OnceLock::new(),
                 xbe_kernel_imports: Vec::new(),
                 macho_slice: Some(range),
                 high_vm_segments,
@@ -961,6 +1001,7 @@ impl Image {
             open_warnings: Vec::new(),
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
+            content_key: OnceLock::new(),
             xbe_kernel_imports: Vec::new(),
             macho_slice: None,
             high_vm_segments,
@@ -1027,6 +1068,7 @@ impl Image {
             open_warnings: crate::raw_firmware::view_warnings(view),
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
+            content_key: OnceLock::new(),
             xbe_kernel_imports: Vec::new(),
             macho_slice: None,
             high_vm_segments: BTreeSet::new(),
@@ -1245,6 +1287,7 @@ impl Image {
             open_warnings: Vec::new(),
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
+            content_key: OnceLock::new(),
             xbe_kernel_imports: Vec::new(),
             macho_slice: None,
             high_vm_segments: BTreeSet::new(),

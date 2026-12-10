@@ -10,12 +10,19 @@
 //! change needs nothing else: no new profile, layer, analyzer version or
 //! sweep key. The input snapshots and user data (annotations, applied
 //! library signatures, stated types) are not keyed on it.
+//!
+//! A result found by name rather than through a keyed manifest (the
+//! managed-code per-method results and sweep pointers) carries the
+//! revision in its name ([`file_tag`]); renaming such a file is a change of
+//! what is stored, and bumps the revision too. Files of other revisions
+//! stay in the store unread; removing a binary's object directory or the
+//! store reclaims them.
 
 /// The revision as a string literal, for `concat!`.
 #[macro_export]
 macro_rules! fork_revision {
     () => {
-        "fork/117"
+        "fork/118"
     };
 }
 
@@ -34,6 +41,13 @@ macro_rules! with_fork_revision {
 /// revision ([`with_fork_revision!`]).
 pub fn is_current(name: &str) -> bool {
     name.ends_with(with_fork_revision!(""))
+}
+
+/// [`FORK_REVISION`] as file names carry it (`fork114` for `fork/114`), for
+/// results found by name rather than through a keyed manifest.
+pub fn file_tag() -> &'static str {
+    static TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TAG.get_or_init(|| FORK_REVISION.replace('/', ""))
 }
 
 /// A stored file or record that another build wrote: never current, so
@@ -56,12 +70,13 @@ mod tests {
     /// computed from the revision, not pinned.
     #[test]
     fn the_revision_and_its_key_form_are_pinned() {
-        assert_eq!(super::FORK_REVISION, "fork/117");
+        assert_eq!(super::FORK_REVISION, "fork/118");
         assert_eq!(
             with_fork_revision!("function-index-v6"),
-            "function-index-v6+fork/117"
+            "function-index-v6+fork/118"
         );
         assert!(super::is_current(with_fork_revision!("x")));
         assert!(!super::is_current("x+fork/0"));
+        assert_eq!(super::file_tag(), super::FORK_REVISION.replace('/', ""));
     }
 }

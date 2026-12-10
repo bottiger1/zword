@@ -1433,9 +1433,11 @@ mod tests {
         let plan = prepare_with_snapshot(&cache, root, id, &snapshot.path)?;
         let runner = Runner::open(root, id, &plan.sweep_id)?;
         let object = object_directory(root, id, false)?;
-        let artifact_lock = open_checked_lock(
-            &object.join(format!("dex-pseudocode-v{}-0-1.lock", SCHEMA_VERSION)),
-        )?;
+        let artifact_lock = open_checked_lock(&object.join(format!(
+            "dex-pseudocode-v{}-{}-0-1.lock",
+            SCHEMA_VERSION,
+            crate::revision::file_tag()
+        )))?;
         artifact_lock.lock()?;
 
         let bounded = runner.run_with_snapshot(&cache, 2, || Ok(snapshot.path.clone()))?;
@@ -1570,7 +1572,11 @@ mod tests {
         assert_eq!(
             barriers,
             Some(vec![
-                object.join(format!("dex-sweep-packs-v{}", SCHEMA_VERSION)),
+                object.join(format!(
+                    "dex-sweep-packs-v{}-{}",
+                    SCHEMA_VERSION,
+                    crate::revision::file_tag()
+                )),
                 object,
                 results,
             ])
@@ -1670,7 +1676,11 @@ mod tests {
         drop(locked);
 
         let object = object_directory(root, binary_id, false)?;
-        let blocked = object.join(format!("dex-pseudocode-v{}-0-1.lock", SCHEMA_VERSION));
+        let blocked = object.join(format!(
+            "dex-pseudocode-v{}-{}-0-1.lock",
+            SCHEMA_VERSION,
+            crate::revision::file_tag()
+        ));
         fs::create_dir(&blocked)?;
         let error = runner
             .run_with_snapshot(&cache, 2, || Ok(snapshot.path.clone()))

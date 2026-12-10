@@ -122,7 +122,10 @@ pub fn build_with_snapshot(
 ) -> Result<DexArtifact> {
     validate_binary_id(binary_id)?;
     let directory = object_directory(root, binary_id, false)?;
-    let stem = format!("dex-method-v{SCHEMA_VERSION}-{class_index}-{method_index}");
+    let stem = format!(
+        "dex-method-v{SCHEMA_VERSION}-{}-{class_index}-{method_index}",
+        crate::revision::file_tag()
+    );
     let lookup = directory.join(format!("{stem}.id"));
     let lock_path = directory.join(format!("{stem}.lock"));
     let lock = match OpenOptions::new()
@@ -638,7 +641,14 @@ pub(crate) mod tests {
         fs::write(&wrong, b"different input")?;
         let error = build_with_snapshot(root, &snapshot.binary_id, 0, 0, &wrong).unwrap_err();
         assert!(error.to_string().contains("digest or size mismatch"));
-        assert!(!directory.join("dex-method-v1-0-0.id").exists());
+        assert!(
+            !directory
+                .join(format!(
+                    "dex-method-v1-{}-0-0.id",
+                    crate::revision::file_tag()
+                ))
+                .exists()
+        );
         assert!(build_with_snapshot(root, &snapshot.binary_id, 0, 0, &snapshot.path).is_ok());
         Ok(())
     }

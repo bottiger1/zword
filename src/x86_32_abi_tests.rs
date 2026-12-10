@@ -465,3 +465,84 @@ fn a_modeled_caller_decompiles_with_its_arguments_and_a_known_stack() {
         output.decompilation.unknowns
     );
 }
+
+/// A PE32 i386 image (base 0x400000) whose `.text` (RVA 0x1000, file 0x200)
+/// holds `code`, entered at its start.
+fn pe32_image(code: &[u8]) -> (std::path::PathBuf, Image) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut b = vec![0_u8; 0x400];
+    let mut put = |at: usize, bytes: &[u8]| b[at..at + bytes.len()].copy_from_slice(bytes);
+    put(0, b"MZ");
+    put(0x3c, &0x80_u32.to_le_bytes()); // e_lfanew
+    put(0x80, b"PE\0\0");
+    put(0x84, &0x14c_u16.to_le_bytes()); // Machine
+    put(0x86, &1_u16.to_le_bytes()); // NumberOfSections
+    put(0x94, &0xe0_u16.to_le_bytes()); // SizeOfOptionalHeader
+    put(0x96, &0x102_u16.to_le_bytes()); // EXECUTABLE_IMAGE | 32BIT_MACHINE
+    let optional = 0x98;
+    put(optional, &0x10b_u16.to_le_bytes()); // PE32
+    put(optional + 16, &0x1000_u32.to_le_bytes()); // AddressOfEntryPoint
+    put(optional + 20, &0x1000_u32.to_le_bytes()); // BaseOfCode
+    put(optional + 28, &0x40_0000_u32.to_le_bytes()); // ImageBase
+    put(optional + 32, &0x1000_u32.to_le_bytes()); // SectionAlignment
+    put(optional + 36, &0x200_u32.to_le_bytes()); // FileAlignment
+    put(optional + 40, &6_u16.to_le_bytes()); // MajorOperatingSystemVersion
+    put(optional + 48, &6_u16.to_le_bytes()); // MajorSubsystemVersion
+    put(optional + 56, &0x2000_u32.to_le_bytes()); // SizeOfImage
+    put(optional + 60, &0x200_u32.to_le_bytes()); // SizeOfHeaders
+    put(optional + 68, &3_u16.to_le_bytes()); // WINDOWS_CUI
+    put(optional + 92, &16_u32.to_le_bytes()); // NumberOfRvaAndSizes
+    let section = optional + 0xe0;
+    put(section, b".text\0\0\0");
+    put(section + 8, &(code.len() as u32).to_le_bytes()); // VirtualSize
+    put(section + 12, &0x1000_u32.to_le_bytes()); // VirtualAddress
+    put(section + 16, &0x200_u32.to_le_bytes()); // SizeOfRawData
+    put(section + 20, &0x200_u32.to_le_bytes()); // PointerToRawData
+    put(section + 36, &0x6000_0020_u32.to_le_bytes()); // code, execute, read
+    put(0x200, code);
+    let path = std::env::temp_dir().join(format!(
+        "zword-x86-32-abi-{}-{}.exe",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&path, b).unwrap();
+    let image = Image::open(&path).unwrap();
+    (path, image)
+}
+
+#[test]
+fn a_cached_callee_stack_is_not_reused_for_a_patched_copy() {
+    // Two images with one layout and the same entry bytes. The entry pushes
+    // three arguments and calls 0x401100, which is `ret 0Ch` (stdcall: it
+    // pops the 12 bytes) in the first and `ret; nop; nop` (pops nothing) in
+    // the second.
+    let mut code = vec![0xcc_u8; 0x110];
+    code[..12].copy_from_slice(&[
+        0x6a, 0x01, 0x6a, 0x02, 0x6a, 0x03, // push 1; push 2; push 3
+        0xe8, 0xf5, 0x00, 0x00, 0x00, // call 0x401100
+        0xc3, // ret
+    ]);
+    let mut original = code.clone();
+    original[0x100..0x103].copy_from_slice(&[0xc2, 0x0c, 0x00]);
+    let mut patched = code;
+    patched[0x100..0x103].copy_from_slice(&[0xc3, 0x90, 0x90]);
+    let (first_path, first) = pe32_image(&original);
+    let (second_path, second) = pe32_image(&patched);
+    assert_eq!(
+        crate::callee_effects::image_key(&first),
+        crate::callee_effects::image_key(&second),
+        "the images share a layout key"
+    );
+    let pops = |image: &Image| summarize(image, image_key(image), 0x40_1100, NESTED_DEPTH).pops;
+    let first_pops = pops(&first);
+    let second_pops = pops(&second);
+    // And back: the first image's summary is its own again.
+    let first_again = pops(&first);
+    drop((first, second));
+    let _ = std::fs::remove_file(first_path);
+    let _ = std::fs::remove_file(second_path);
+    assert_eq!(first_pops, Ok(12));
+    assert_eq!(second_pops, Ok(0));
+    assert_eq!(first_again, Ok(12));
+}
