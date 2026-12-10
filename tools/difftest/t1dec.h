@@ -11,8 +11,8 @@
 #include <immintrin.h>
 
 extern int t1_unclaimed;
-extern unsigned long long t1_last_rax, t1_last_rdx;
-extern unsigned __int128 t1_last_xmm0, t1_last_xmm1;
+extern unsigned long long t1_last_rax;
+extern unsigned __int128 t1_last_xmm0;
 
 #define islessgreater __builtin_islessgreater
 #define isunordered __builtin_isunordered
@@ -72,9 +72,7 @@ static inline double __double_from_bits(uint64_t b) {
 }
 
 #define __result_rax() ((uint64_t)t1_last_rax)
-#define __result_rdx() ((uint64_t)t1_last_rdx)
 #define __result_xmm0() ((uint128_t)t1_last_xmm0)
-#define __result_xmm1() ((uint128_t)t1_last_xmm1)
 
 /* A value as the bits a register holds: its bytes, an integer of a signed
  * C type sign-extended (C's conversion to a wider argument). */

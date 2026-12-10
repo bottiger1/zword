@@ -5,7 +5,8 @@ Each corpus unit is a C file of small functions (hand-written edge-case
 families in corpus/, or programs from gen.py). The harness compiles it with
 zig cc (clang) for x86_64-linux and x86_64-windows at several optimisation
 levels, decompiles every function with zword, and runs, on the same inputs
-(edge values and seeded random ones):
+(an edge walk in which every parameter takes every value of its edge list,
+then --inputs seeded random ones):
 
   * the function's own machine code, natively (the PE image is mapped and
     called with the Microsoft x64 convention, so no Wine is needed);
@@ -18,9 +19,12 @@ levels, decompiles every function with zword, and runs, on the same inputs
 
 Every input on which the text's result (return value at the prototype's
 width, every byte of the argument buffers and of the image's writable
-memory) differs from the machine code's is a finding. Findings are written
-as JSON lines with the unit, target, function, the input, both results and
-the text, and summarised per category.
+memory) differs from the machine code's is a finding; so is a zword.h
+arithmetic stop (a zero or overflowing divisor the text computed) where the
+code ran. A text that cannot be run, stops on every input, or returns
+nothing on a path is a limit. Findings are written as JSON lines with the
+unit, target, function, the input, both results and the text, and
+summarised per category.
 
 Commands:
 
@@ -48,11 +52,13 @@ only. Run with `python3 -I`.
 import argparse
 import concurrent.futures as cf
 import glob
+import hashlib
 import json
 import os
 import random
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -63,13 +69,35 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 REPLAY = os.path.join(REPO, "benchmarks", "replay", "native-replay")
 sys.path.insert(0, REPLAY)
 sys.path.insert(0, HERE)
+if sys.version_info < (3, 12):
+    sys.exit("difftest.py needs python 3.12 or later (the replay's translate.py does)")
 import translate as zt  # noqa: E402  (the replay's zword dialect rules)
 
 FIXTURES = os.path.join(REPO, "tests", "fixtures", "difftest")
 INNER_JOBS = int(os.environ.get("T1_INNER_JOBS", "1"))
 KEEP = False
+# Seconds for one compile, link, import or decompile, and for one image's
+# runner (every function and input of the image).
+TOOL_TIMEOUT = 300
+RUNNER_TIMEOUT = int(os.environ.get("T1_RUNNER_TIMEOUT", "1800"))
 NO_NAN = "compares assume no NaN operands"
+# zword.h stops that a value the text computed causes.
+ARITHMETIC_STOPS = {"divide by zero", "divide overflow"}
 ELF_BASE = 0x30000000
+
+def run(cmd, timeout, **kw):
+    """subprocess.run with a timeout that also ends the process's children
+    (the runner forks one per function): the whole session is killed."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            start_new_session=True, **kw)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        out, err = proc.communicate()
+        return subprocess.CompletedProcess(cmd, -9, out or "", (err or "") + f"\ntimed out after {timeout} s")
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
 
 # ------------------------------------------------------------------ types
 INT_TYPES = {
@@ -264,30 +292,41 @@ def as_word(value, t):
     return value
 
 
+def edge_walk(proto):
+    """The number of edge vectors: enough for every parameter to take every
+    value of its edge list (and every pointer layout and fill kind)."""
+    lens = [len(edge_list(p)) for p in proto.params if p.kind != "p"]
+    return max(lens + [8])
+
+
+def edge_list(p):
+    if p.kind == "f":
+        return EDGE_FLOATS
+    if p.kind == "d":
+        return EDGE_DOUBLES
+    if p.kind == "b":
+        return [0, 1]
+    if p.kind == "p":
+        return None
+    return int_edges(p.bits, p.signed)
+
+
 def make_inputs(proto, count, seed, finite=False):
-    """Input vectors: edge values first (each parameter walks its edge list
-    at its own stride), then seeded random ones. Each vector is the argument
-    words, the fill kind and the fill seed of the buffers. Finite: no
-    infinity or NaN in a floating-point argument or fill (for a text that
-    assumes compares see no NaN)."""
+    """Input vectors: the edge walk, then `count` seeded random ones. In the
+    edge walk every parameter takes every value of its edge list (NaN, the
+    infinities, +-0, the integer limits, 0 as a divisor, ...), each list
+    started at its own offset so the parameters meet in different pairs.
+    Each vector is the argument words, the fill kind and the fill seed of the
+    buffers. Finite: no infinity or NaN in a floating-point argument or fill
+    (for a text that assumes compares see no NaN)."""
     rng = random.Random(f"t1:{seed}:{proto.name}")
-    edges = []
-    for p in proto.params:
-        if p.kind == "f":
-            edges.append(EDGE_FLOATS)
-        elif p.kind == "d":
-            edges.append(EDGE_DOUBLES)
-        elif p.kind == "b":
-            edges.append([0, 1])
-        elif p.kind == "p":
-            edges.append(None)
-        else:
-            edges.append(int_edges(p.bits, p.signed))
+    edges = [edge_list(p) for p in proto.params]
     pointers = [i for i, p in enumerate(proto.params) if p.kind == "p"]
+    nedge = edge_walk(proto)
     out = []
-    for k in range(count):
+    for k in range(nedge + count):
         args = []
-        edge = k < count // 2
+        edge = k < nedge
         # Pointer layout: distinct buffers, or all in one (aliasing), or
         # overlapping by a few bytes.
         layout = k % 4
@@ -303,7 +342,7 @@ def make_inputs(proto, count, seed, finite=False):
                 continue
             if edge:
                 lst = edges[i]
-                v = lst[(k * (2 * i + 1) + i) % len(lst)]
+                v = lst[(k + 7 * i) % len(lst)]
             elif p.kind == "f":
                 v = rng.choice(EDGE_FLOATS) if rng.random() < 0.3 else \
                     struct.unpack("<I", struct.pack("<f", rng.uniform(-1e4, 1e4)))[0] if rng.random() < 0.7 \
@@ -363,13 +402,13 @@ def build_image(unit, target, opt, out):
     else:
         obj = out + ".rt.obj"
     tgt = "x86_64-linux-gnu" if target == "linux" else "x86_64-windows-gnu"
-    r = subprocess.run([zig(), "cc", "-target", tgt, "-O1", "-g0", "-fno-sanitize=all", "-fno-stack-protector",
-                        "-ffreestanding", "-fno-builtin", "-c", "-o", obj, rt], capture_output=True, text=True)
+    r = run([zig(), "cc", "-target", tgt, "-O1", "-g0", "-fno-sanitize=all", "-fno-stack-protector",
+                        "-ffreestanding", "-fno-builtin", "-c", "-o", obj, rt], TOOL_TIMEOUT)
     if r.returncode:
         return None, r.stderr[-2000:]
     cmd = [c for c in cmd if c not in (rt, "-x", "c", "-ffreestanding", "-fno-builtin")]
     cmd.append(obj)
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = run(cmd, TOOL_TIMEOUT)
     for ext in (".lib", ".pdb"):
         try:
             os.remove(out + ext)
@@ -713,7 +752,8 @@ def translate(text, proto, target, index, protos, syms, renames=None):
             return effect(name, args)
         if name.startswith("__result_"):
             reg = name[len("__result_"):]
-            if reg not in ("rax", "rdx", "xmm0", "xmm1"):
+            # The callee shim records rax and xmm0 only.
+            if reg not in ("rax", "xmm0"):
                 return f"(zr_stop(\"result of {reg}\"), (uint128_t)0)"
             return None
         if zt.zword_is_intrinsic(name) or name.startswith("__"):
@@ -813,8 +853,8 @@ def translate(text, proto, target, index, protos, syms, renames=None):
 def zword_text(zword_bin, store, image, name):
     """zword's text of a function: {text, status, renames} or an error."""
     # A budget no run reaches: the answer never depends on the machine's speed.
-    r = subprocess.run([zword_bin, "decompile", "--store", store, image, name, "--no-pdb", "--budget-ms", "3600000"],
-                       capture_output=True, text=True, timeout=300)
+    r = run([zword_bin, "decompile", "--store", store, image, name, "--no-pdb", "--budget-ms", "3600000"],
+            TOOL_TIMEOUT)
     try:
         j = json.loads(r.stdout)
     except ValueError:
@@ -851,7 +891,7 @@ def emulate(zword_bin, store, image, proto, target, vector):
     kind, seed = vector[-2], vector[-1]
     for s in range(BUF_COUNT):
         cmd += ["--patch", f"{buf_addr(s, 0):#x}={fill(kind, seed, s, BUF_SIZE).hex()}"]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    r = run(cmd, TOOL_TIMEOUT)
     try:
         j = json.loads(r.stdout)
     except ValueError:
@@ -879,11 +919,14 @@ def cc_runner():
 
 
 def compile_unit(c_path, o_path):
+    # Pattern-initialised locals: a text that reads a variable it never set
+    # reads the same bytes on every run.
     cmd = [*cc_runner(), "-O0", "-fwrapv", "-fno-strict-aliasing", "-fno-sanitize=all", "-w", "-c",
+           "-ftrivial-auto-var-init=pattern",
            "-Wno-error=int-conversion", "-Wno-error=incompatible-pointer-types",
            "-I", HERE, "-I", os.path.join(REPO, "include"), "-I", os.path.join(REPLAY, "harness"),
            "-o", o_path, c_path]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = run(cmd, TOOL_TIMEOUT)
     if r.returncode:
         err = [l for l in r.stderr.splitlines() if "error:" in l]
         return (err[0] if err else r.stderr.strip()[:300]).split("error:", 1)[-1].strip()
@@ -950,7 +993,7 @@ def run_image(job):
     store = os.path.join(wd, "store")
     shutil.rmtree(store, ignore_errors=True)
     # Import once, then decompile each function.
-    subprocess.run([zword_bin, "import", "--store", store, image], capture_output=True, text=True)
+    run([zword_bin, "import", "--store", store, image], TOOL_TIMEOUT)
     units, info = {}, {}
 
     def prepare(k):
@@ -1022,17 +1065,17 @@ def run_image(job):
     cmd = [*cc_runner(), "-O1", "-fno-sanitize=all", "-w", "-I", HERE, "-I", os.path.join(REPLAY, "harness"),
            "-o", exe, os.path.join(HERE, "runner.c"), os.path.join(wd, "tests.c")] + \
           [os.path.join(wd, f"text{k}.o") for k in units]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = run(cmd, TOOL_TIMEOUT)
     if r.returncode:
         res["limits"].append({"function": "-", "category": "link_error", "detail": r.stderr[-1500:]})
         return res
-    r = subprocess.run([exe, image, "--native"] if nemu else [exe, image], capture_output=True, text=True,
-                       timeout=3600)
+    r = run([exe, image, "--native"] if nemu else [exe, image], RUNNER_TIMEOUT)
     if r.returncode:
         res["limits"].append({"function": "-", "category": "runner_error", "detail": (r.stderr or r.stdout)[-800:]})
     native = {}
     stats = res["stats"]
     empty = set()
+    outcomes, stopped = {}, {}
     for line in r.stdout.splitlines():
         f = line.split("\t")
         if f[0] == "B":
@@ -1050,37 +1093,56 @@ def run_image(job):
             res["inputs"] += sum(int(v) for v in f[2:8])
         elif f[0] == "D":
             fn, inp, status, detail = f[1], f[2], f[3], f[4] if len(f) > 4 else ""
+            outcomes.setdefault(fn, []).append(f"{inp} {status} {detail}")
+            p = protos[fn]
+            vec = vectors[fn][int(inp)] if inp.isdigit() else None
+            meta = info.get(tests.index(p), {})
+            where = {"function": fn, "detail": detail, "input": describe_input(p, vec) if vec else None,
+                     "text": meta.get("text"), "partial": meta.get("partial")}
             if status == "stop":
                 stats.setdefault("stops", {}).setdefault(detail, 0)
                 stats["stops"][detail] += 1
+                stopped.setdefault(fn, []).append(detail)
+                if detail in ARITHMETIC_STOPS:
+                    # zword.h stops on a value the text computed (a zero or
+                    # overflowing divisor) where the code ran normally: the
+                    # text computes another value.
+                    res["findings"].append({**where, "category": "stop_arithmetic"})
+                continue
+            if status == "unclaimed":
+                # A path that returns nothing in a function with a result.
+                res["limits"].append({**where, "category": "unclaimed"})
                 continue
             if status == "native_fault":
                 # The machine code itself faulted: the program broke the
                 # corpus contract (or the harness's setup), not the text.
-                vec = vectors[fn][int(inp)]
-                res["limits"].append({"function": fn, "category": "native_fault", "detail": detail,
-                                      "input": describe_input(protos[fn], vec)})
+                res["limits"].append({**where, "category": "native_fault", "text": None})
                 continue
-            p = protos[fn]
-            vec = vectors[fn][int(inp)] if inp.isdigit() else None
-            meta = info.get(tests.index(p), {})
-            res["findings"].append({"function": fn, "category": status, "detail": detail,
-                                    "input": describe_input(p, vec) if vec else None,
-                                    "text": meta.get("text"), "partial": meta.get("partial")})
+            res["findings"].append({**where, "category": status})
+    # A text that stops on every input it ran claims nothing at all.
+    for fn, reasons in stopped.items():
+        ran = len(vectors[fn]) - sum(1 for o in outcomes.get(fn, []) if " native_fault " in o)
+        if len(reasons) == ran:
+            meta = info.get(tests.index(protos[fn]), {})
+            res["limits"].append({"function": fn, "category": "stop_every_input",
+                                  "detail": "; ".join(sorted(set(reasons)))[:300], "text": meta.get("text"),
+                                  "partial": meta.get("partial")})
     # Emulator: the first nemu inputs of each function.
     if nemu:
         es = stats.setdefault("emulator", {"ok": 0, "mismatch": 0, "stopped": 0})
         for k, p in enumerate(tests):
-            for i in range(min(nemu, ninputs)):
+            for i in range(min(nemu, len(vectors[p.name]))):
                 if (p.name, i) not in native or native[(p.name, i)][0].startswith("fault"):
                     continue
                 out, err = emulate(zword_bin, store, image, p, target, vectors[p.name][i])
                 if out is None:
+                    outcomes.setdefault(p.name, []).append(f"emulator {i} stopped {err[:80]}")
                     es["stopped"] += 1
                     stats.setdefault("emu_stops", {}).setdefault(err[:80], 0)
                     stats["emu_stops"][err[:80]] += 1
                     continue
                 diff = compare_emulator(p, native[(p.name, i)], out, vectors[p.name][i])
+                outcomes.setdefault(p.name, []).append(f"emulator {i} {' '.join(diff) if diff else 'ok'}")
                 if diff:
                     es["mismatch"] += 1
                     res["findings"].append({"function": p.name, "category": "emulator_" + diff[0],
@@ -1089,6 +1151,10 @@ def run_image(job):
                                             "partial": info.get(k, {}).get("partial")})
                 else:
                     es["ok"] += 1
+    res["outcomes"] = {p.name: {"status": info.get(k, {}).get("status") or "no_text", "ran": k in units,
+                                "partial": bool(info.get(k, {}).get("partial")),
+                                "inputs": len(vectors[p.name]),
+                                "lines": sorted(outcomes.get(p.name, []))} for k, p in enumerate(tests)}
     # Under -ffast-math clang deletes a body whose result it may assume is
     # never computed (an infinity or NaN it was told cannot occur): the
     # program broke the fast-math contract; what the code "returns" is the
@@ -1112,6 +1178,15 @@ def run_image(job):
         seen[key] = f
         kept.append(f)
     res["findings"] = kept
+    seen, kept_l = {}, []
+    for f in res["limits"]:
+        key = (f["function"], f["category"])
+        if key in seen:
+            seen[key]["count"] = seen[key].get("count", 1) + 1
+            continue
+        seen[key] = f
+        kept_l.append(f)
+    res["limits"] = kept_l
     res["runs"] = res["inputs"]
     # The image, the texts and the runner stay where something was found.
     shutil.rmtree(store, ignore_errors=True)
@@ -1265,6 +1340,8 @@ def default_zword():
 def cmd_run(a):
     global KEEP
     KEEP = getattr(a, "keep", False)
+    # zword registers every store it opens under its state directory.
+    os.environ.setdefault("ZWORD_STATE_DIR", os.path.join(os.path.abspath(a.out), "state"))
     work = os.path.join(a.out, "work")
     jobs = [(os.path.abspath(u), t, o, work, a.zword, a.inputs, a.seed, a.emulate)
             for u in a.units for t in a.targets.split(",") for o in a.opts.split(",")]
@@ -1307,11 +1384,35 @@ def fast_key(rec):
     return " ".join([os.path.basename(rec["unit"]), rec["target"], rec["opt"], rec["function"], rec["category"]])
 
 
+def outcome_line(r, fn, o):
+    """One line per function and image: the text's status, how many inputs
+    ran, the count of each outcome other than `ok`, and a digest of every
+    outcome with its detail (input, both results, stop reason, emulator
+    result), so any change in what the text does on any input shows."""
+    counts = {}
+    for line in o["lines"]:
+        parts = line.split(" ")
+        kind = "emulator_" + parts[2] if parts[0] == "emulator" else parts[1]
+        if kind != "emulator_ok":
+            counts[kind] = counts.get(kind, 0) + 1
+    digest = hashlib.sha256("\n".join(o["lines"]).encode()).hexdigest()[:12]
+    status = o["status"] + ("/partial" if o["partial"] else "") + ("" if o["ran"] else "/not-run")
+    tally = ",".join(f"{k}={v}" for k, v in sorted(counts.items())) or "all-ok"
+    return " ".join(["outcome", os.path.basename(r["unit"]), r["target"], r["opt"], fn, status,
+                     f"inputs={o['inputs']}", tally, digest])
+
+
 def cmd_fast(a):
-    """The checked-in fixture images: every finding and every harness limit
-    must be one known.txt lists, and every listed one must still occur."""
+    """The checked-in fixture images: every finding, every harness limit and
+    every function's outcome line must be one known.txt lists, and every
+    listed one must still occur."""
     units = sorted(glob.glob(os.path.join(FIXTURES, "*.c")))
     work = tempfile.mkdtemp(prefix="difftest-fast-")
+    # zword registers every store it opens under its state directory: keep
+    # that inside the temporary directory too.
+    os.environ["ZWORD_STATE_DIR"] = os.path.join(work, "state")
+    global RUNNER_TIMEOUT
+    RUNNER_TIMEOUT = 120
     try:
         jobs = [(u, t, o, work, a.zword, a.inputs, 1, a.emulate) for u in units for t in ("linux", "windows")
                 for o in FAST_OPTS if job_image(u, t, o)]
@@ -1325,14 +1426,18 @@ def cmd_fast(a):
     runs = 0
     for r in results:
         runs += r["inputs"]
+        where = {k: r[k] for k in ("unit", "target", "opt")}
         for f in r["findings"]:
-            got.add("finding " + fast_key({**f, **{k: r[k] for k in ("unit", "target", "opt")}}))
+            got.add("finding " + fast_key({**f, **where}))
         for l in r["limits"]:
-            got.add("limit " + fast_key({**l, **{k: r[k] for k in ("unit", "target", "opt")}}))
+            got.add("limit " + fast_key({**l, **where}))
+        for fn, o in r.get("outcomes", {}).items():
+            got.add(outcome_line(r, fn, o))
     if a.update:
         with open(KNOWN, "w") as fh:
-            fh.write("# Findings and harness limits on the fixture images (difftest.py fast --update).\n")
-            fh.write("# kind unit target opt function category\n")
+            fh.write("# What the harness sees on the fixture images (difftest.py fast --update):\n")
+            fh.write("# finding|limit unit target opt function category, and per function and image\n")
+            fh.write("# outcome unit target opt function status inputs=N <non-ok outcome counts> <digest>\n")
             for line in sorted(got):
                 fh.write(line + "\n")
         print(f"{len(got)} entries written to {KNOWN}")
@@ -1341,21 +1446,27 @@ def cmd_fast(a):
     if os.path.exists(KNOWN):
         known = {l.strip() for l in open(KNOWN) if l.strip() and not l.startswith("#")}
     new, gone = sorted(got - known), sorted(known - got)
-    print(f"{len(jobs)} images, {runs} runs, {len(got)} known findings and limits")
+    print(f"{len(jobs)} images, {runs} runs, {len(got)} known entries")
     for line in new:
         print(f"new: {line}")
+        f_kind, unit, target, opt, fn = line.split(" ")[:5]
         for r in results:
+            if os.path.basename(r["unit"]) != unit or r["target"] != target or r["opt"] != opt:
+                continue
+            if f_kind == "outcome":
+                for o in r.get("outcomes", {}).get(fn, {}).get("lines", [])[:20]:
+                    print("    " + o[:300])
+                continue
             for f in r["findings"] + r["limits"]:
-                if line.endswith(f" {r['opt']} {f['function']} {f['category']}") and \
-                        f" {os.path.basename(r['unit'])} {r['target']} " in f" {line} ":
+                if f["function"] == fn and line.endswith(" " + f["category"]):
                     print("    " + json.dumps({k: v for k, v in f.items() if k != "text"})[:600])
                     print("    " + (f.get("text") or "").replace("\n", "\n    ")[:3000])
     for line in gone:
         print(f"no longer found: {line}")
     if new or gone:
-        print("A new entry is a wrong text (or a harness limit) the change introduced; an entry no longer found "
-              "is fixed. Check each, then `python3 -I tools/difftest/difftest.py fast --update --zword BIN` "
-              "rewrites tests/fixtures/difftest/known.txt.")
+        print("A new entry is a text that changed on some input (or a new harness limit); an entry no longer found "
+              "is the old behaviour. Check each, then `python3 -I tools/difftest/difftest.py fast --update "
+              "--zword BIN` rewrites tests/fixtures/difftest/known.txt.")
         return 1
     return 0
 
@@ -1384,7 +1495,8 @@ def main():
 
     def common(p, inputs, emulate, jobs, opts="O0,O1,O2"):
         p.add_argument("--zword", default=default_zword())
-        p.add_argument("--inputs", type=int, default=inputs)
+        p.add_argument("--inputs", type=int, default=inputs,
+                       help="seeded random inputs per function after the edge walk")
         p.add_argument("--emulate", type=int, default=emulate)
         p.add_argument("--jobs", type=int, default=jobs)
         if opts:
@@ -1396,7 +1508,7 @@ def main():
 
     r = sub.add_parser("run", help="run the harness on corpus units")
     r.add_argument("units", nargs="+")
-    common(r, 64, 0, 4)
+    common(r, 32, 0, int(os.environ.get("T1_JOBS", "4")))
     g = sub.add_parser("gen", help="write random programs")
     g.add_argument("--seed", type=int, default=1)
     g.add_argument("--count", type=int, default=1)
@@ -1404,10 +1516,10 @@ def main():
     lg = sub.add_parser("long", help="the corpus and generated programs, every level")
     lg.add_argument("--seeds", default="1-400")
     lg.add_argument("--no-corpus", action="store_true")
-    common(lg, 64, 4, os.cpu_count() or 4, "O0,O1,O2,O1fm,O2fm")
+    common(lg, 32, 4, int(os.environ.get("T1_JOBS", str(os.cpu_count() or 4))), "O0,O1,O2,O1fm,O2fm")
     f = sub.add_parser("fast", help="the checked-in fixtures against known.txt (cargo test)")
     f.add_argument("--update", action="store_true")
-    common(f, 16, 2, min(8, os.cpu_count() or 4), None)
+    common(f, 8, 2, int(os.environ.get("T1_JOBS", "2")), None)
     sub.add_parser("fixtures", help="rebuild the fixture images")
     a = ap.parse_args()
     return {"run": cmd_run, "gen": cmd_gen, "long": cmd_long, "fast": cmd_fast, "fixtures": cmd_fixtures}[a.cmd](a)

@@ -10,10 +10,12 @@ undefined behaviour for every argument value, which the harness requires:
   * signed arithmetic is done in an unsigned type and converted back (a
     conversion, not an overflow); narrow operands are widened to 32 bits
     first, so promotion to int never overflows;
-  * division and remainder exclude a zero divisor and MIN / -1;
+  * division and remainder exclude a zero divisor and MIN / -1, testing
+    the operands' values after evaluating each once;
   * shift counts are masked below the width of the promoted operand, and
     only unsigned values are shifted left;
-  * float-to-integer conversions are guarded by a range test that NaN fails;
+  * float-to-integer conversions are guarded by a range test that NaN fails
+    (on the value, evaluated once);
   * array and pointer indices are masked into range (argument pointers have
     4 KiB on either side; local arrays are indexed through a pointer to
     their middle with indices that may be negative);
@@ -60,6 +62,7 @@ class Gen:
         self.globals = []
         self.allow_calls = False
         self.mid_size = 0
+        self.temps = 0
 
     def pick(self, xs):
         return self.r.choice(xs)
@@ -89,11 +92,13 @@ class Gen:
             w = 31 if BITS[t] < 64 else 63
             return f"({t})(({a()}) >> (({a()}) & {min(w, BITS[t] - 1)}))"
         if k == 6:
+            # The operands are evaluated once (they may call functions that
+            # write memory), then the guard tests the values.
             x, y = a(), a()
-            if t in SIGNED:
-                return (f"({t})(({y}) == 0 || (({x}) == {MINS[t]} && ({y}) == -1) ? ({x}) : "
-                        f"({x}) {self.pick(['/', '%'])} ({y}))")
-            return f"({t})(({y}) == 0 ? ({x}) : ({x}) {self.pick(['/', '%'])} ({y}))"
+            tx, ty = self.temp(), self.temp()
+            op = self.pick(['/', '%'])
+            guard = f"{ty} == 0 || ({tx} == {MINS[t]} && {ty} == -1)" if t in SIGNED else f"{ty} == 0"
+            return f"({{ {t} {tx} = ({x}); {t} {ty} = ({y}); ({t})({guard} ? {tx} : {tx} {op} {ty}); }})"
         if k == 7:
             return f"({t})(0u - ({u})({a()}))"
         if k == 8:
@@ -107,7 +112,9 @@ class Gen:
             f = self.pick(FLOATS)
             x = self.float_expr(f, scope, depth - 1)
             lo, hi = self.int_range(t)
-            return f"({t})(({x}) > {lo} && ({x}) < {hi} ? ({t})({x}) : ({t}){self.pick(INT_CONSTS)})"
+            tx = self.temp()
+            return (f"({{ {f} {tx} = ({x}); ({t})({tx} > {lo} && {tx} < {hi} ? ({t}){tx} : "
+                    f"({t}){self.pick(INT_CONSTS)}); }})")
         if k == 12:
             o = self.pick(INTS)
             return f"({t})({self.int_expr(o, scope, depth - 1)})"
@@ -121,6 +128,10 @@ class Gen:
             if call:
                 return call
         return f"({t})(({u})({a()}) + ({u}){self.pick(INT_CONSTS)})"
+
+    def temp(self):
+        self.temps += 1
+        return f"t{self.temps}"
 
     def int_range(self, t):
         if t in SIGNED:

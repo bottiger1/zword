@@ -19,7 +19,9 @@
  *
  * Output, one line per item, tab-separated:
  *   N <test> <input> <ret-hex> <changes>   native outcome (with --native)
- *   D <test> <input> <status> <detail>     text outcome when not `ok`
+ *   D <test> <input> <status> <detail>     text outcome when not `ok`; an
+ *                                          `unclaimed` line precedes the
+ *                                          memory comparison of its run
  *   S <test> <ok> <mismatch> <crash> <stop> <timeout> <unclaimed> <native-fault>
  * <changes> lists changed byte runs against the initial state: `b<slot>+<hex
  * offset>=<hex bytes>` for buffers, `g<hex address>=<hex bytes>` for image
@@ -35,6 +37,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -48,8 +51,8 @@ int zr_abi;
 zr_u64 zr_call_return;
 int zr_result_unclaimed;
 int t1_unclaimed;
-uint64_t t1_last_rax, t1_last_rdx;
-unsigned __int128 t1_last_xmm0, t1_last_xmm1;
+uint64_t t1_last_rax;
+unsigned __int128 t1_last_xmm0;
 
 static sigjmp_buf t1_jump;
 static volatile int t1_armed;
@@ -278,9 +281,11 @@ static void on_signal(int sig) {
     _exit(128 + sig);
 }
 
+/* CPU time, not wall time: a loaded host must not turn a slow run into a
+ * timeout. */
 static void arm_timer(int ms) {
     struct itimerval t = {{0, 0}, {ms / 1000, (ms % 1000) * 1000}};
-    setitimer(ITIMER_REAL, &t, 0);
+    setitimer(ITIMER_PROF, &t, 0);
 }
 
 /* Runs one call; returns 0, a signal number, or 1000 for zr_stop. */
@@ -349,7 +354,7 @@ static void run_test(int index, int native_dump) {
             printf("D\t%s\t%d\tstop\t%s\n", t->name, i, t1_stop_reason);
             continue;
         }
-        if (r == SIGALRM) {
+        if (r == SIGPROF) {
             timeout++;
             printf("D\t%s\t%d\ttimeout\t-\n", t->name, i);
             continue;
@@ -361,7 +366,10 @@ static void run_test(int index, int native_dump) {
         }
         char where[160];
         int claimed = !(t1_unclaimed || zr_result_unclaimed);
-        if (!claimed) unclaimed++;
+        if (!claimed) {
+            unclaimed++;
+            printf("D\t%s\t%d\tunclaimed\t-\n", t->name, i);
+        }
         if (claimed && t->ret != 'v' && !same_result(t->ret, nret, dret)) {
             mismatch++;
             printf("D\t%s\t%d\treturn\tnative=%llx text=%llx\n", t->name, i, (unsigned long long)nret,
@@ -398,7 +406,7 @@ int main(int argc, char **argv) {
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_signal;
     sa.sa_flags = SA_ONSTACK | SA_NODEFER;
-    int sigs[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, SIGALRM};
+    int sigs[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, SIGPROF};
     for (unsigned i = 0; i < sizeof sigs / sizeof *sigs; i++) sigaction(sigs[i], &sa, 0);
     setvbuf(stdout, 0, _IOFBF, 1 << 16);
     for (int i = 0; i < t1_ntests; i++) {
@@ -408,6 +416,10 @@ int main(int argc, char **argv) {
         fflush(stdout);
         pid_t pid = fork();
         if (pid == 0) {
+            /* A bound on the whole function: SIGXCPU ends the child, which
+             * is reported as an abort. */
+            struct rlimit cpu = {120, 130};
+            setrlimit(RLIMIT_CPU, &cpu);
             run_test(i, native_dump);
             fflush(stdout);
             _exit(0);
