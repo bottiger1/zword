@@ -2795,37 +2795,174 @@ fn tail_jumps(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> Vec<
     if isa != InstructionSet::X86 {
         return Vec::new();
     }
-    select_tail_jumps(
+    // The function this graph's entry is a compiler-split part of: a jump
+    // from the part to its start is not shown as a call.
+    let owner = image.pe_x64_chained_owner(graph.entry).or_else(|| {
+        image
+            .elf_x64_cold_part_owner(graph.entry)
+            .map(|owner| owner.owner)
+    });
+    let mut found = select_conditional_tail_jumps(
+        graph,
+        image.function_extents(),
+        |target| {
+            (Some(target) != owner)
+                .then(|| image.function_start_proof(target))
+                .flatten()
+        },
+        isa,
+    );
+    let conditional = Leaving {
+        jumps: found.iter().map(|(address, _)| *address).collect(),
+        targets: found
+            .iter()
+            .map(|(_, warning)| warning_target(warning))
+            .collect(),
+    };
+    found.extend(select_tail_jumps(
         graph,
         image.function_extents(),
         image.info.format == "pe",
         |address| image.read_code(address, 1).ok(),
+        &conditional,
         isa,
-    )
+    ));
+    found
+}
+
+/// Conditional direct jumps of an x86-64 graph by which the function
+/// leaves for another function when the condition holds, with the evidence
+/// as the warning text: clang and MSVC end a path in a tail call that way
+/// (`jcc other`) when no argument needs setting up first. The graph keeps
+/// the target as the jump's successor and does not traverse it; the
+/// decompiler shows the taken arm as a tail call, as for an unconditional
+/// tail jump.
+///
+/// Only a proven start is taken: `proof` names what declares a function at
+/// the target (a symbol, an export, an exception-directory row of its own).
+/// An unwind row alone is not enough on ELF: GCC enters the cold part of a
+/// function (`f.cold`, whose row looks like a function's when nothing was
+/// pushed yet) by a conditional jump too. The jump must leave with the
+/// stack pointer as at entry, the target must lie outside this function's
+/// declared range, and every edge of the graph that reaches the target
+/// from outside the target's range must be such a direct jump (conditional
+/// or not) with the stack pointer as at entry: a target the function also
+/// reaches by falling through, by a call's return or with its frame
+/// allocated is code of this function, and is followed as before.
+fn select_conditional_tail_jumps(
+    graph: &FunctionGraph,
+    extents: &BTreeMap<u64, Option<u64>>,
+    proof: impl Fn(u64) -> Option<&'static str>,
+    isa: InstructionSet,
+) -> Vec<(u64, String)> {
+    let range_of = |start: u64| declared_range(extents, start);
+    let own = range_of(graph.entry);
+    let records = || graph.blocks.iter().flat_map(|block| &block.instructions);
+    let next_of = |record: &InstructionRecord| record.address.wrapping_add(u64::from(record.size));
+    let mut targets: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for record in records() {
+        if record.flow != "conditional_branch" || record.successors.len() != 2 {
+            continue;
+        }
+        let Some(target) = direct_record_target(isa, record) else {
+            continue;
+        };
+        if target == graph.entry
+            || target == next_of(record)
+            || own.contains(&target)
+            || !record.successors.contains(&target)
+        {
+            continue;
+        }
+        targets.entry(target).or_default().push(record.address);
+    }
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let offsets = x86_stack_offsets(graph);
+    let at_entry = |record: &InstructionRecord| offsets.get(&record.address) == Some(&0);
+    let mut found = Vec::new();
+    for (target, jumps) in targets {
+        let Some(evidence) = proof(target) else {
+            continue;
+        };
+        let range = range_of(target);
+        let only_jumps = records()
+            .filter(|record| {
+                !range.contains(&record.address) && record.successors.contains(&target)
+            })
+            .all(|record| {
+                matches!(record.flow.as_str(), "branch" | "conditional_branch")
+                    && direct_record_target(isa, record) == Some(target)
+                    && next_of(record) != target
+                    && at_entry(record)
+            });
+        if !only_jumps {
+            continue;
+        }
+        for jump in jumps {
+            found.push((
+                jump,
+                format!(
+                    "{TAIL_JUMP_WARNING_PREFIX}jump at 0x{jump:x} to 0x{target:x} when its condition holds, {evidence}"
+                ),
+            ));
+        }
+    }
+    found
+}
+
+/// The conditional tail jumps of a graph ([`select_conditional_tail_jumps`])
+/// and their proven targets.
+#[derive(Default)]
+struct Leaving {
+    jumps: BTreeSet<u64>,
+    targets: BTreeSet<u64>,
+}
+
+/// The target a tail jump warning names ("jump at 0x.. to 0x..").
+fn warning_target(warning: &str) -> u64 {
+    warning
+        .split_once(" to 0x")
+        .and_then(|(_, rest)| {
+            let end = rest
+                .find(|c: char| !c.is_ascii_hexdigit())
+                .unwrap_or(rest.len());
+            u64::from_str_radix(&rest[..end], 16).ok()
+        })
+        .unwrap_or(u64::MAX)
+}
+
+/// The range `extents` declares from `start`: to its declared end, or else
+/// to the next declared start.
+fn declared_range(extents: &BTreeMap<u64, Option<u64>>, start: u64) -> std::ops::Range<u64> {
+    let end = extents
+        .get(&start)
+        .copied()
+        .flatten()
+        .or_else(|| {
+            extents
+                .range(start.saturating_add(1)..)
+                .next()
+                .map(|(&next, _)| next)
+        })
+        .unwrap_or(u64::MAX);
+    start..end
 }
 
 /// `tail_jumps` over the image's declared extents and a byte reader.
+/// `conditional` are the conditional jumps already taken as tail jumps
+/// ([`select_conditional_tail_jumps`]): they do not enter their target,
+/// and the start each leaves for is proven.
 fn select_tail_jumps(
     graph: &FunctionGraph,
     extents: &BTreeMap<u64, Option<u64>>,
     pe: bool,
     read: impl Fn(u64) -> Option<Vec<u8>>,
+    conditional: &Leaving,
     isa: InstructionSet,
 ) -> Vec<(u64, String)> {
-    let range_of = |start: u64| {
-        let end = extents
-            .get(&start)
-            .copied()
-            .flatten()
-            .or_else(|| {
-                extents
-                    .range(start.saturating_add(1)..)
-                    .next()
-                    .map(|(&next, _)| next)
-            })
-            .unwrap_or(u64::MAX);
-        start..end
-    };
+    let range_of = |start: u64| declared_range(extents, start);
     let own = range_of(graph.entry);
     // A PE leaf function has no exception-directory row. When this
     // function has none either, a jump target that starts 16-byte aligned
@@ -2851,7 +2988,7 @@ fn select_tail_jumps(
         let [target] = record.successors[..] else {
             continue;
         };
-        let declared = extents.contains_key(&target);
+        let declared = extents.contains_key(&target) || conditional.targets.contains(&target);
         // A function whose first instruction jumps below its entry is a
         // jump thunk: its body is elsewhere, in another function.
         let thunk = record.address == graph.entry && target < graph.entry;
@@ -2870,6 +3007,7 @@ fn select_tail_jumps(
         let range = range_of(target);
         let entered_otherwise = records().any(|other| {
             other.flow != "branch"
+                && !conditional.jumps.contains(&other.address)
                 && !range.contains(&other.address)
                 && other.successors.contains(&target)
         });
@@ -4547,6 +4685,9 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
                 let mut jump_table = None;
                 let mut stop = false;
                 let mut leaves = false;
+                // The taken target of a conditional jump that leaves for
+                // another function: kept as a successor, not traversed.
+                let mut leaves_to = None;
                 let label = match flow {
                     Some(flow) => match flow {
                         FlowControl::Next => {
@@ -4631,6 +4772,12 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
                                 power_return_site(&instruction, &bytes[position..], current)
                             }) {
                                 successors.push(target);
+                                // A conditional tail jump: the other
+                                // function's code is not traversed.
+                                if let Some(evidence) = noreturn.get(&current) {
+                                    push_warning(&mut warnings, evidence.clone());
+                                    leaves_to = Some(target);
+                                }
                             } else {
                                 partial = true;
                                 push_warning(
@@ -4749,6 +4896,9 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
                 };
                 if stop && !leaves {
                     for &target in &successors {
+                        if leaves_to == Some(target) {
+                            continue;
+                        }
                         if let Some(warning) = outside_window_warning(target) {
                             partial = true;
                             push_warning(&mut warnings, warning);
@@ -5464,7 +5614,14 @@ mod tests {
                 .then(|| code.read_code(address, 1).ok())
                 .flatten()
         };
-        let found = select_tail_jumps(&inlined, &declared, false, read, InstructionSet::X86);
+        let found = select_tail_jumps(
+            &inlined,
+            &declared,
+            false,
+            read,
+            &Leaving::default(),
+            InstructionSet::X86,
+        );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, 0x1005);
         assert!(found[0].1.starts_with(TAIL_JUMP_WARNING_PREFIX));
@@ -5481,8 +5638,150 @@ mod tests {
                 .any(|w| w.starts_with(TAIL_JUMP_WARNING_PREFIX))
         );
         // Undeclared, the target is part of this function as before.
-        let none = select_tail_jumps(&inlined, &BTreeMap::new(), false, read, InstructionSet::X86);
+        let none = select_tail_jumps(
+            &inlined,
+            &BTreeMap::new(),
+            false,
+            read,
+            &Leaving::default(),
+            InstructionSet::X86,
+        );
         assert!(none.is_empty());
+    }
+
+    /// The conditional tail jumps of the graph from 0x1000 of `code`
+    /// (placed at 0x1000, int3 after it) when the start 0x1040 (`xor eax,
+    /// eax; ret`) is proven, with the graph after the cut.
+    fn conditional_tails(code: &[u8], proven: bool) -> (Vec<(u64, String)>, FunctionGraph) {
+        let mut bytes = vec![0xcc; 0x48];
+        bytes[..code.len()].copy_from_slice(code);
+        bytes[0x40..0x43].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+        let code = TestCode(bytes);
+        let graph = analyze_x64(&code, 0x1000, &BTreeMap::new());
+        let declared = BTreeMap::from([(0x1000, Some(0x1040)), (0x1040, Some(0x1043))]);
+        let found = select_conditional_tail_jumps(
+            &graph,
+            &declared,
+            |target| (proven && target == 0x1040).then_some("a test start"),
+            InstructionSet::X86,
+        );
+        let cut: BTreeMap<u64, String> = found.iter().cloned().collect();
+        (found, analyze_x64(&code, 0x1000, &cut))
+    }
+
+    #[test]
+    fn a_conditional_jump_to_a_proven_start_leaves_the_function() {
+        // test ecx, ecx; jne 0x1040 (0f 85 rel32: 0x1040 - 0x1008 = 0x38);
+        // mov eax, 1; ret
+        let (found, graph) = conditional_tails(
+            &[
+                0x85, 0xc9, 0x0f, 0x85, 0x38, 0, 0, 0, 0xb8, 1, 0, 0, 0, 0xc3,
+            ],
+            true,
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, 0x1002);
+        assert!(found[0].1.starts_with(TAIL_JUMP_WARNING_PREFIX));
+        assert!(
+            found[0]
+                .1
+                .contains("when its condition holds, a test start")
+        );
+        // The jump keeps both successors; the other function's code is not
+        // traversed, and the fall-through is.
+        assert!(graph.blocks.iter().all(|block| block.start != 0x1040));
+        let jump = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .find(|record| record.address == 0x1002)
+            .unwrap();
+        assert_eq!(jump.successors, [0x1040, 0x1008]);
+        assert!(graph.blocks.iter().any(|block| block.start == 0x1008));
+        assert_eq!(graph.status, AnalysisStatus::Complete);
+        // Without proof the target is followed as before.
+        let (none, graph) = conditional_tails(
+            &[
+                0x85, 0xc9, 0x0f, 0x85, 0x38, 0, 0, 0, 0xb8, 1, 0, 0, 0, 0xc3,
+            ],
+            false,
+        );
+        assert!(none.is_empty());
+        assert!(graph.blocks.iter().any(|block| block.start == 0x1040));
+    }
+
+    #[test]
+    fn a_conditional_jump_with_the_frame_allocated_or_into_fallen_code_stays() {
+        // push rbx; test ecx, ecx; jne 0x1040 (rel32 0x38 - 1 = 0x37);
+        // pop rbx; ret: a frame is allocated at the jump.
+        let (found, _) = conditional_tails(
+            &[0x53, 0x85, 0xc9, 0x0f, 0x85, 0x37, 0, 0, 0, 0x5b, 0xc3],
+            true,
+        );
+        assert!(found.is_empty(), "{found:?}");
+        // test ecx, ecx; jne 0x1040; then the code runs on into 0x1040
+        // (nops up to it): the function also falls through into it.
+        let mut code = vec![0x85, 0xc9, 0x0f, 0x85, 0x38, 0, 0, 0];
+        code.resize(0x40, 0x90);
+        let (found, _) = conditional_tails(&code, true);
+        assert!(found.is_empty(), "{found:?}");
+        // The jump into its own declared range is not a tail jump either:
+        // test ecx, ecx; jne 0x1010; ... 0x1010: ret
+        let mut code = vec![0x85, 0xc9, 0x0f, 0x85, 0x08, 0, 0, 0, 0x31, 0xc0, 0xc3];
+        code.resize(0x10, 0xcc);
+        code.push(0xc3);
+        let (found, _) = conditional_tails(&code, true);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn an_unconditional_jump_beside_a_conditional_tail_jump_leaves_too() {
+        // test ecx, ecx; jne 0x1040; dec ecx; jmp 0x1040 (e9 rel32: 0x1040 -
+        // 0x100f = 0x31): both leave for the proven start. Before, the
+        // conditional entry made the unconditional jump look like the entry
+        // of a cold part.
+        let code = [
+            0x85, 0xc9, 0x0f, 0x85, 0x38, 0, 0, 0, 0xff, 0xc9, 0xe9, 0x31, 0, 0, 0,
+        ];
+        let (found, graph) = conditional_tails(&code, true);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let conditional = Leaving {
+            jumps: found.iter().map(|(address, _)| *address).collect(),
+            targets: BTreeSet::from([0x1040]),
+        };
+        let declared = BTreeMap::from([(0x1000, Some(0x1040))]);
+        let unconditional = select_tail_jumps(
+            &graph,
+            &declared,
+            false,
+            |_| None,
+            &conditional,
+            InstructionSet::X86,
+        );
+        assert_eq!(unconditional.len(), 1, "{unconditional:?}");
+        assert_eq!(unconditional[0].0, 0x100a);
+        // Without the conditional one taken, the unconditional one stays.
+        let full = analyze_x64(
+            &TestCode({
+                let mut bytes = vec![0xcc; 0x48];
+                bytes[..code.len()].copy_from_slice(&code);
+                bytes[0x40..0x43].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+                bytes
+            }),
+            0x1000,
+            &BTreeMap::new(),
+        );
+        assert!(
+            select_tail_jumps(
+                &full,
+                &BTreeMap::from([(0x1000, Some(0x1040)), (0x1040, Some(0x1043))]),
+                false,
+                |_| None,
+                &Leaving::default(),
+                InstructionSet::X86,
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -5500,7 +5799,17 @@ mod tests {
                 .then(|| code.read_code(address, 1).ok())
                 .flatten()
         };
-        assert!(select_tail_jumps(&graph, &declared, false, read, InstructionSet::X86).is_empty());
+        assert!(
+            select_tail_jumps(
+                &graph,
+                &declared,
+                false,
+                read,
+                &Leaving::default(),
+                InstructionSet::X86
+            )
+            .is_empty()
+        );
     }
 
     /// Whether the jump that ends `code` (at 0x1000, entry) to the declared
@@ -5521,7 +5830,14 @@ mod tests {
                 .then(|| code.read_code(address, 1).ok())
                 .flatten()
         };
-        let found = select_tail_jumps(&graph, &declared, true, read, InstructionSet::X86);
+        let found = select_tail_jumps(
+            &graph,
+            &declared,
+            true,
+            read,
+            &Leaving::default(),
+            InstructionSet::X86,
+        );
         assert!(found.iter().all(|(address, _)| *address == jump));
         !found.is_empty()
     }
@@ -5576,7 +5892,14 @@ mod tests {
                 .flatten()
         };
         let thunk = analyze_x64(&code, 0x1010, &BTreeMap::new());
-        let found = select_tail_jumps(&thunk, &BTreeMap::new(), false, read, InstructionSet::X86);
+        let found = select_tail_jumps(
+            &thunk,
+            &BTreeMap::new(),
+            false,
+            read,
+            &Leaving::default(),
+            InstructionSet::X86,
+        );
         assert_eq!(found.len(), 1);
         assert!(
             found[0]
@@ -5585,13 +5908,28 @@ mod tests {
         );
         // A jump later in a PE leaf to a 16-byte aligned start after int3.
         let leaf = analyze_x64(&code, 0x1020, &BTreeMap::new());
-        let found = select_tail_jumps(&leaf, &BTreeMap::new(), true, read, InstructionSet::X86);
+        let found = select_tail_jumps(
+            &leaf,
+            &BTreeMap::new(),
+            true,
+            read,
+            &Leaving::default(),
+            InstructionSet::X86,
+        );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, 0x1025);
         assert!(found[0].1.contains("int3 padding"));
         // Not from an ELF function, and not when the target follows code.
         assert!(
-            select_tail_jumps(&leaf, &BTreeMap::new(), false, read, InstructionSet::X86).is_empty()
+            select_tail_jumps(
+                &leaf,
+                &BTreeMap::new(),
+                false,
+                read,
+                &Leaving::default(),
+                InstructionSet::X86
+            )
+            .is_empty()
         );
     }
 

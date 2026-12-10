@@ -3254,6 +3254,109 @@ fn a_tail_where_both_arms_meet_prints_once() {
     }
 }
 
+/// `tests/fixtures/cond_tails` (see its README): a conditional jump to the
+/// start of another function, taken with nothing on the stack, is a tail
+/// call when its condition holds. The function shows the call and not the
+/// other function's code, when a symbol, an export or an exception-directory
+/// row of its own proves that a function starts there.
+#[test]
+fn a_conditional_jump_to_another_function_is_a_tail_call() {
+    for (file, [pick, pick_leaf, pick_hidden]) in [
+        ("ctails.so", ["0x1570", "0x1590", "0x15a0"]),
+        ("ctails.dll", ["0x1800010c0", "0x1800010d0", "0x1800010e0"]),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/cond_tails")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-cond-tails-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        // `if (a > 10) return scale(a, b); return a + b;` and
+        // `if (a < 0) return twice(a, b); return b - a;`
+        for (address, callee, other) in [(pick, "scale", "+"), (pick_leaf, "twice", "-")] {
+            let text = complete_row(&rows, file, address);
+            assert!(
+                text.contains(&format!("return {callee}(")),
+                "{file} {address}: {text}"
+            );
+            assert!(text.contains("/* tail call */"), "{file} {address}: {text}");
+            // Both arms are there, and nothing of the callee's own code.
+            assert!(text.contains("if ("), "{file} {address}: {text}");
+            assert!(
+                text.lines()
+                    .any(|line| line.contains("return ") && line.contains(&format!(" {other} "))),
+                "{file} {address}: {text}"
+            );
+            assert!(!text.contains("while"), "{file} {address}: {text}");
+            assert!(!text.contains("g_"), "{file} {address}: {text}");
+            assert!(!text.contains("* 2"), "{file} {address}: {text}");
+        }
+        // `hidden` has no symbol and no export (and in the PE image no row):
+        // nothing proves a function starts there, so its code is shown as
+        // this function's, as before.
+        let text = complete_row(&rows, file, pick_hidden);
+        assert!(!text.contains("tail call"), "{file} {pick_hidden}: {text}");
+        assert!(text.contains("* 2"), "{file} {pick_hidden}: {text}");
+    }
+}
+
+/// `tests/fixtures/cond_tails` (see its README): conditional jumps that
+/// leave a function's range without leaving the function stay part of it:
+/// a GCC-style cold part entered before anything was pushed (its unwind row
+/// looks like a function's; its symbol, when there is one, names a part), a
+/// row chained to the function's own, a jump made with the frame allocated,
+/// code without a row of its own, and a start the function also falls into.
+#[test]
+fn conditional_jumps_into_parts_of_the_same_function_stay_inside() {
+    let fixture = |file: &str| {
+        fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/cond_tails")
+                .join(file),
+        )
+        .unwrap()
+    };
+    for file in ["parts.so", "parts_sym.so"] {
+        let cold = Cold::new(&format!("onecall-cond-parts-{file}"), &fixture(file));
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        // lookup: `ja lookup.cold`, a part that is only `ud2`.
+        let text = complete_row(&rows, file, "0x139c");
+        assert!(!text.contains("tail call"), "{file}: {text}");
+        assert!(text.contains("__trap()"), "{file}: {text}");
+        // fetch: `je fetch.cold`, a part that jumps back into fetch.
+        let text = complete_row(&rows, file, "0x13a7");
+        assert!(!text.contains("tail call"), "{file}: {text}");
+        assert!(text.contains("0xffffffffffffffff"), "{file}: {text}");
+        // wrap: `jne lookup`, an exported function: a tail call.
+        let text = complete_row(&rows, file, "0x13b0");
+        assert!(text.contains("return lookup("), "{file}: {text}");
+        assert!(text.contains("/* tail call */"), "{file}: {text}");
+        assert!(!text.contains("__trap()"), "{file}: {text}");
+    }
+    let file = "parts.exe";
+    let cold = Cold::new("onecall-cond-parts-pe", &fixture(file));
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    // near_part, framed, shared, falls: the code jumped to is shown inline.
+    for (address, shown) in [
+        ("0x140001030", "rcx + 2"),
+        ("0x140001040", "rcx + 7"),
+        ("0x140001060", "rcx + 1"),
+        ("0x140001080", "rcx + 7"),
+    ] {
+        let text = complete_row(&rows, file, address);
+        assert!(!text.contains("tail call"), "{address}: {text}");
+        assert!(text.contains(shown), "{address}: {text}");
+    }
+    // leaves: `jne target` with nothing allocated, and target has a row of
+    // its own.
+    let text = complete_row(&rows, file, "0x140001070");
+    assert!(text.contains("return sub_140001089("), "{text}");
+    assert!(text.contains("/* tail call */"), "{text}");
+    assert!(!text.contains("rcx + 7"), "{text}");
+}
+
 /// `tests/fixtures/noreturn_chain` (see its README): a call to a routine
 /// that reaches the process exit only several calls deeper ends its path,
 /// so the text stops after it instead of running on into the next function
