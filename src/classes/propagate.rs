@@ -18,6 +18,13 @@
 //! point: a cycle of functions passing the object round adds nothing), and
 //! any caller that passes something else, or that cannot be read, leaves
 //! the parameter without a class. Everything here is inferred.
+//!
+//! An answer reads at most [`MAX_SUMMARIES`] functions' summaries, counted
+//! the same whether this process has them already or not, so that it does
+//! not depend on what ran before. It is a function of the image, the class
+//! model and the stored graphs of the functions it read: [`Answer::inputs`]
+//! lists those, and a record kept beyond the process is checked against
+//! them before it is used again.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -32,8 +39,8 @@ use crate::onecall::Session;
 pub const MAX_SITES: usize = 32;
 /// Functions whose parameters one answer may depend on.
 const MAX_NODES: usize = 32;
-/// Callers one answer may read that this process has not read before.
-const MAX_NEW_SUMMARIES: usize = 24;
+/// Functions whose summaries one answer may read.
+const MAX_SUMMARIES: usize = 64;
 /// Classes a parameter may be found to point to before it has none.
 const MAX_CANDIDATES: usize = 8;
 /// Arguments described per call site.
@@ -97,16 +104,29 @@ pub struct ParamClass {
     pub sites: usize,
 }
 
+/// A function whose summary an answer read, and the stored graph it was
+/// read from (`None`: the store had none).
+pub type Input = (u64, Option<String>);
+
+/// The class of a parameter from its callers, and what it was read from.
+#[derive(Debug, Clone, Default)]
+pub struct Answer {
+    pub class: Option<ParamClass>,
+    pub inputs: Arc<BTreeSet<Input>>,
+}
+
 type SummaryKey = (String, String, u64);
 type AnswerKey = (String, String, u64, u32);
+/// A summary and the graph it was read from.
+type Read = (String, Option<Arc<Summary>>);
 
-fn summaries() -> &'static Mutex<HashMap<SummaryKey, Option<Arc<Summary>>>> {
-    static CACHE: OnceLock<Mutex<HashMap<SummaryKey, Option<Arc<Summary>>>>> = OnceLock::new();
+fn summaries() -> &'static Mutex<HashMap<SummaryKey, Read>> {
+    static CACHE: OnceLock<Mutex<HashMap<SummaryKey, Read>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
-fn answers() -> &'static Mutex<HashMap<AnswerKey, Option<ParamClass>>> {
-    static CACHE: OnceLock<Mutex<HashMap<AnswerKey, Option<ParamClass>>>> = OnceLock::new();
+fn answers() -> &'static Mutex<HashMap<AnswerKey, Answer>> {
+    static CACHE: OnceLock<Mutex<HashMap<AnswerKey, Answer>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
@@ -134,8 +154,15 @@ pub(crate) fn caller_index(session: &Session<'_>) -> Option<Arc<CallerIndex>> {
     index
 }
 
-/// Keep the summary of a function the caller computed anyway.
-pub(crate) fn remember(session: &Session<'_>, index: &FunctionIndex, entry: u64, summary: Summary) {
+/// Keep the summary of a function the caller computed anyway, from its
+/// stored graph `graph`.
+pub(crate) fn remember(
+    session: &Session<'_>,
+    index: &FunctionIndex,
+    entry: u64,
+    graph: &str,
+    summary: Summary,
+) {
     let key = (
         session.binary_id.to_owned(),
         index.index_id().to_owned(),
@@ -147,7 +174,7 @@ pub(crate) fn remember(session: &Session<'_>, index: &FunctionIndex, entry: u64,
     if cache.len() >= MAX_CACHED_SUMMARIES {
         cache.clear();
     }
-    cache.insert(key, Some(Arc::new(summary)));
+    cache.insert(key, (graph.to_owned(), Some(Arc::new(summary))));
 }
 
 /// What one parameter of a function rests on while the answer is solved.
@@ -169,7 +196,7 @@ pub fn param_class(
     model: &ClassModel,
     entry: u64,
     param: u32,
-) -> Option<ParamClass> {
+) -> Answer {
     let key = (
         session.binary_id.to_owned(),
         index.index_id().to_owned(),
@@ -181,15 +208,54 @@ pub fn param_class(
         .unwrap_or_else(|error| error.into_inner())
         .get(&key)
     {
-        return *known;
+        return known.clone();
     }
-    let found = solve(session, index, model, entry, param);
-    let mut cache = answers().lock().unwrap_or_else(|error| error.into_inner());
-    if cache.len() >= MAX_CACHED_ANSWERS {
-        cache.clear();
+    let mut reads = Reads::default();
+    let class = solve(session, index, model, entry, param, &mut reads);
+    let found = Answer {
+        class,
+        inputs: Arc::new(reads.inputs),
+    };
+    // A function the store has no graph for may get one later in this
+    // process: an answer that read none is computed again.
+    if found.inputs.iter().all(|(_, graph)| graph.is_some()) {
+        let mut cache = answers().lock().unwrap_or_else(|error| error.into_inner());
+        if cache.len() >= MAX_CACHED_ANSWERS {
+            cache.clear();
+        }
+        cache.insert(key, found.clone());
     }
-    cache.insert(key, found);
     found
+}
+
+/// The summaries one answer read, by function.
+#[derive(Default)]
+struct Reads {
+    seen: HashMap<u64, Option<Arc<Summary>>>,
+    inputs: BTreeSet<Input>,
+}
+
+impl Reads {
+    /// The summary of the function at `entry`: one already read, or else
+    /// one `read` gives with the graph it read (`None`: no graph), while
+    /// fewer than [`MAX_SUMMARIES`] are read. Where `read` finds it (this
+    /// process's caches or the store) does not change the count.
+    fn summary(
+        &mut self,
+        entry: u64,
+        read: impl FnOnce() -> (Option<String>, Option<Arc<Summary>>),
+    ) -> Option<Arc<Summary>> {
+        if let Some(known) = self.seen.get(&entry) {
+            return known.clone();
+        }
+        if self.seen.len() >= MAX_SUMMARIES {
+            return None;
+        }
+        let (graph, summary) = read();
+        self.inputs.insert((entry, graph));
+        self.seen.insert(entry, summary.clone());
+        summary
+    }
 }
 
 fn solve(
@@ -198,6 +264,7 @@ fn solve(
     model: &ClassModel,
     entry: u64,
     param: u32,
+    reads: &mut Reads,
 ) -> Option<ParamClass> {
     let callers = caller_index(session)?;
     let mut nodes: Vec<Node> = Vec::new();
@@ -210,7 +277,6 @@ fn solve(
         edges: Vec::new(),
         sites: 0,
     });
-    let mut budget = MAX_NEW_SUMMARIES;
     let mut next = 0;
     while next < nodes.len() {
         let (function, param) = (nodes[next].function, nodes[next].param);
@@ -251,8 +317,9 @@ fn solve(
                 unknown = true;
                 break;
             };
-            let Some(summary) = summary_of(session, index, model, holder.address, &mut budget)
-            else {
+            let Some(summary) = reads.summary(holder.address, || {
+                summary_of(session, index, model, holder.address)
+            }) else {
                 unknown = true;
                 break;
             };
@@ -350,47 +417,48 @@ fn solve(
     })
 }
 
-/// The summary of the function at `entry`, read from this process's cache
-/// or computed from its stored graph (at most `budget` more).
+/// The summary of the function at `entry` and the stored graph it is
+/// read from: from this process's cache, what a sweep worker of this
+/// process kept, or computed from the stored graph.
 fn summary_of(
     session: &Session<'_>,
     index: &FunctionIndex,
     model: &ClassModel,
     entry: u64,
-    budget: &mut usize,
-) -> Option<Arc<Summary>> {
+) -> (Option<String>, Option<Arc<Summary>>) {
     let key = (
         session.binary_id.to_owned(),
         index.index_id().to_owned(),
         entry,
     );
-    if let Some(known) = summaries()
+    if let Some((graph, known)) = summaries()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .get(&key)
     {
-        return known.clone();
+        return (Some(graph.clone()), known.clone());
     }
-    // What a sweep worker of this process kept costs nothing to read.
     if let Some(classes) = super::sweep_time::active(session.binary_id)
         && classes.same_inputs(model, index)
-        && let Some(summary) = classes.summary(entry)
+        && let Some((graph, summary)) = classes.summary(entry)
     {
-        return Some(summary);
+        return (Some(graph), Some(summary));
     }
-    *budget = budget.checked_sub(1)?;
-    let found = super::virtual_calls::summary_of(session, model, entry)
-        .ok()
-        .flatten()
-        .map(Arc::new);
-    let mut cache = summaries()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if cache.len() >= MAX_CACHED_SUMMARIES {
-        cache.clear();
+    let Ok((graph, found)) = super::virtual_calls::summary_of(session, model, entry) else {
+        return (None, None);
+    };
+    let found = found.map(Arc::new);
+    // No graph is not kept: the store may get one later.
+    if let Some(graph) = &graph {
+        let mut cache = summaries()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if cache.len() >= MAX_CACHED_SUMMARIES {
+            cache.clear();
+        }
+        cache.insert(key, (graph.clone(), found.clone()));
     }
-    cache.insert(key, found.clone());
-    found
+    (graph, found)
 }
 
 /// The classes whose subobject starts at offset 0 of `class`: itself and

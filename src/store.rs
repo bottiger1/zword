@@ -4366,6 +4366,18 @@ pub fn read_function_page_artifact(
 
 /// Load a pinned graph for deeper semantic analysis. Explicit caller caps keep
 /// whole-function work from materializing an unbounded artifact in memory.
+/// The artifact ID of the graph [`load_function_graph`] reads for the
+/// function at `address` when none is named; `None` when the store has
+/// none.
+pub fn best_function_graph_id(
+    root: &Path,
+    binary_id: &str,
+    address: u64,
+) -> Result<Option<String>> {
+    let dir = function_dir(root, binary_id, address)?;
+    Ok(best_manifest(&dir, binary_id, address)?.map(|found| found.artifact_id))
+}
+
 pub fn load_function_graph(
     root: &Path,
     binary_id: &str,

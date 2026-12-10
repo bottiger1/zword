@@ -5021,3 +5021,55 @@ fn a_member_symbol_alone_does_not_type_this() {
         assert!(shown.contains("(member symbol 1)"), "{file}: {shown}");
     }
 }
+
+/// `tests/fixtures/caller_budget` (see its README): the class of a
+/// parameter from its callers is the same whether this process read the
+/// callers' summaries already (an export that ran the sweep) or not (an
+/// export of the stored sweep once its records are gone).
+#[test]
+fn a_parameter_class_from_callers_does_not_depend_on_what_ran_before() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/caller_budget/budget.so"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-caller-budget", &bytes);
+    let warm = sweep_export_with(&cold, "store", "warm.tsv", &[]);
+    let binary = cold.binary_id.clone();
+    let calls = cold
+        .store("store")
+        .join("objects")
+        .join(&binary[..2])
+        .join(&binary)
+        .join("classes/v1/calls");
+    assert!(calls.is_dir(), "{}", calls.display());
+    fs::remove_dir_all(&calls).unwrap();
+    let again = sweep_export_with(&cold, "store", "again.tsv", &[]);
+    assert_eq!(warm, again);
+    let (_, _, poke, _) = warm.iter().find(|row| row.0 == "0x2750").unwrap();
+    assert!(
+        poke.contains("/* points to Dog (inferred: all 20 callers pass one) */"),
+        "{poke}"
+    );
+}
+
+/// A parameter class from callers that a decompilation read before the
+/// callers' graphs were stored is not kept once they are.
+#[test]
+fn a_parameter_class_record_follows_the_callers_graphs() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/this_classes/shapes.so");
+    let cold = Cold::new("onecall-caller-graphs", &fs::read(&path).unwrap());
+    let store = cold.store("store");
+    let groom = || {
+        let answer = ok(&store, &["decompile", cold.path.as_str(), "0x1b10"]);
+        answer["pseudocode"].as_str().unwrap().to_owned()
+    };
+    // Only `groom` is stored: its caller has no graph to read.
+    let before = groom();
+    assert!(!before.contains("points to Dog"), "{before}");
+    sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let after = groom();
+    assert!(
+        after.contains(" /* points to Dog (inferred: its caller passes one) */, "),
+        "{after}"
+    );
+}

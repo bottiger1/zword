@@ -132,12 +132,13 @@ impl SweepClasses {
         ))
     }
 
-    /// The kept summary of the function at `entry`.
-    pub(crate) fn summary(&self, entry: u64) -> Option<Arc<Summary>> {
+    /// The kept summary of the function at `entry`, and the graph it was
+    /// made from.
+    pub(crate) fn summary(&self, entry: u64) -> Option<(String, Arc<Summary>)> {
         self.summaries
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get(&entry)
-            .map(|(_, summary)| summary.clone())
+            .cloned()
     }
 }

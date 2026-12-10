@@ -49,7 +49,7 @@ use crate::store;
 pub const MODEL_VERSION: u32 = 1;
 /// Version of a function's virtual-call record: bump when
 /// [`super::virtual_calls`] or the rows `present` renders change.
-pub const CALLS_VERSION: u32 = 6;
+pub const CALLS_VERSION: u32 = 7;
 const MODEL_FORMAT: &str = "zword-classes-model";
 const CALLS_FORMAT: &str = "zword-classes-calls";
 /// A model file larger than this is not written (the model is rebuilt).
@@ -679,6 +679,23 @@ pub struct CallsRecord {
     /// gives (`virtual_calls::Basis::Callers`), by parameter.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parameters: Vec<RecordedParameter>,
+    /// The functions whose summaries the parameter classes were read
+    /// from, and the stored graph each was read from (`None`: the store
+    /// had none), by function: the record holds only while the store
+    /// still gives those graphs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<(u64, Option<String>)>,
+}
+
+impl CallsRecord {
+    /// Whether the store still gives every function the record read the
+    /// graph it read.
+    pub fn inputs_hold(&self, root: &Path, binary_id: &str) -> bool {
+        self.inputs.iter().all(|(entry, graph)| {
+            store::best_function_graph_id(root, binary_id, *entry)
+                .is_ok_and(|current| current == *graph)
+        })
+    }
 }
 
 /// A parameter whose class every caller gives.
@@ -761,6 +778,7 @@ pub fn load_calls(root: &Path, binary_id: &str, key: &str) -> Result<Option<Call
             .any(|call| call.copies.len() > super::virtual_calls::MAX_COPIES)
         || record.unresolved.len() > super::virtual_calls::MAX_SITES
         || record.slot_names.len() > MAX_LIST
+        || record.inputs.len() > MAX_LIST
     {
         return Ok(None);
     }
@@ -1116,6 +1134,7 @@ mod tests {
                 offset: 0,
                 sites: 3,
             }],
+            inputs: vec![(0x1040, None)],
         };
         assert!(load_calls(&root, &id, &first).unwrap().is_none());
         save_calls(&root, &id, &first, &record).unwrap();
@@ -1125,6 +1144,12 @@ mod tests {
             serde_json::to_value(&record).unwrap()
         );
         assert!(load_calls(&root, &id, &key("{}", "h")).unwrap().is_none());
+        // The store has no graph at 0x1040, as when it was read; one with
+        // a graph read there no longer holds.
+        assert!(read.inputs_hold(&root, &id));
+        let mut other = read.clone();
+        other.inputs = vec![(0x1040, Some("graph".into()))];
+        assert!(!other.inputs_hold(&root, &id));
         let _ = fs::remove_dir_all(&root);
     }
 }

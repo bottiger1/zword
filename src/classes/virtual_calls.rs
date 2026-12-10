@@ -161,6 +161,9 @@ pub struct Resolution {
     /// stored decompilation without call-site evidence (a sweep's) that
     /// prints the same text finds its calls' lines here.
     pub text: PrintedCalls,
+    /// The functions whose summaries the parameter classes from callers
+    /// were read from, with their stored graphs ([`propagate::Answer`]).
+    pub inputs: BTreeSet<propagate::Input>,
 }
 
 /// Lines of a decompilation and where its indirect calls are printed.
@@ -244,17 +247,22 @@ pub fn resolve(
     if applied.is_empty()
         && let Some(classes) = super::sweep_time::active(session.binary_id)
         && classes.same_inputs(model, index)
-        && let Some((resolution, asked)) = classes.resolution(entry, graph)
-        && asked
-            .iter()
-            .all(|&param| propagate::param_class(session, index, model, entry, param).is_none())
+        && let Some((kept, asked)) = classes.resolution(entry, graph)
     {
-        let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
-        if cache.len() >= MAX_CACHED {
-            cache.remove(0);
+        let mut inputs = BTreeSet::new();
+        let mut none = true;
+        for &param in &asked {
+            let answer = propagate::param_class(session, index, model, entry, param);
+            inputs.extend(answer.inputs.iter().cloned());
+            none &= answer.class.is_none();
         }
-        cache.push((key, resolution.clone()));
-        return Ok(Ok(resolution));
+        if none {
+            let mut resolution = (*kept).clone();
+            resolution.inputs = inputs;
+            let resolution = Arc::new(resolution);
+            remember_resolution(key, &resolution);
+            return Ok(Ok(resolution));
+        }
     }
     let function = match ssa_of(session, entry, Some(graph))? {
         Ok(function) => function,
@@ -265,8 +273,13 @@ pub fn resolve(
     let walk = Walk::new(&function, convention, model);
     let ctors = constructors(model);
     // What this function passes its callees, for their parameters' classes.
-    propagate::remember(session, index, entry, walk.summary(&ctors));
-    let from_callers = |param: u32| propagate::param_class(session, index, model, entry, param);
+    propagate::remember(session, index, entry, graph, walk.summary(&ctors));
+    let inputs = std::cell::RefCell::new(BTreeSet::new());
+    let from_callers = |param: u32| {
+        let answer = propagate::param_class(session, index, model, entry, param);
+        inputs.borrow_mut().extend(answer.inputs.iter().cloned());
+        answer.class
+    };
     let mut resolution = walk.resolve(
         entry,
         symbol.as_ref(),
@@ -276,13 +289,23 @@ pub fn resolve(
         &from_callers,
     );
     resolution.text = text;
+    resolution.inputs = inputs.into_inner();
     let resolution = Arc::new(resolution);
+    remember_resolution(key, &resolution);
+    Ok(Ok(resolution))
+}
+
+/// Keep a resolution for this process, unless it read a function the
+/// store had no graph for, which may get one later.
+fn remember_resolution(key: CacheKey, resolution: &Arc<Resolution>) {
+    if resolution.inputs.iter().any(|(_, graph)| graph.is_none()) {
+        return;
+    }
     let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
     if cache.len() >= MAX_CACHED {
         cache.remove(0);
     }
     cache.push((key, resolution.clone()));
-    Ok(Ok(resolution))
 }
 
 /// Keep what the export reads of the function at `entry` that a sweep
@@ -325,18 +348,23 @@ pub(crate) fn sweep_observe(
 }
 
 /// The direct calls of the function at `entry` and what it passes in them
-/// ([`propagate::Summary`]), from its stored graph; `None` when it has none
-/// that the decompiler reads into SSA values.
+/// ([`propagate::Summary`]), from its best stored graph, and that graph's
+/// artifact ID (`None`: the store has none); no summary when the
+/// decompiler does not read the graph into SSA values.
 pub(crate) fn summary_of(
     session: &Session<'_>,
     model: &ClassModel,
     entry: u64,
-) -> Result<Option<propagate::Summary>> {
-    let Ok((function, convention, _, _)) = ssa_of(session, entry, None)? else {
-        return Ok(None);
+) -> Result<(Option<String>, Option<propagate::Summary>)> {
+    let Some(graph) = crate::store::best_function_graph_id(session.root, session.binary_id, entry)?
+    else {
+        return Ok((None, None));
+    };
+    let Ok((function, convention, _, _)) = ssa_of(session, entry, Some(&graph))? else {
+        return Ok((Some(graph), None));
     };
     let walk = Walk::new(&function, convention, model);
-    Ok(Some(walk.summary(&constructors(model))))
+    Ok((Some(graph), Some(walk.summary(&constructors(model)))))
 }
 
 /// Each constructor of the model and its class (`None` when it constructs
@@ -395,7 +423,12 @@ fn ssa_of(
     };
     let names = callees::for_binary(session.root, session.binary_id, image.as_deref());
     let context = pipeline::Context::current();
-    let output = pipeline::run_owned_with(graph, &context, names.as_ref());
+    // Call sites are recorded whatever the profile stores, as a sweep
+    // worker records them ([`sweep_observe`]): the lines a record places
+    // calls on do not depend on which of the two resolved them.
+    let output = crate::decompile::emit_text::with_call_sites(|| {
+        pipeline::run_owned_with(graph, &context, names.as_ref())
+    });
     if context.is_cancelled() {
         bail!("the analysis was cancelled before it finished");
     }

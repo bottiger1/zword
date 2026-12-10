@@ -1429,16 +1429,21 @@ fn calls_record(
         applied: &applied_text,
     }
     .digest();
-    if let Some((_, record)) = records()
+    // A record holds while the store gives the graphs its parameter
+    // classes were read from.
+    let known = records()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .iter()
         .find(|(known, _)| *known == key)
+        .map(|(_, record)| record.clone());
+    if let Some(record) = known
+        && record.inputs_hold(session.root, session.binary_id)
     {
-        return Some(record.clone());
+        return Some(record);
     }
     let record = match persist::load_calls(session.root, session.binary_id, &key) {
-        Ok(Some(record)) => Arc::new(record),
+        Ok(Some(record)) if record.inputs_hold(session.root, session.binary_id) => Arc::new(record),
         _ => {
             let record = Arc::new(compute_record(session, entry, &decompilation, &graph)?);
             // A store that cannot be written still gets its answer.
@@ -1447,6 +1452,7 @@ fn calls_record(
         }
     };
     let mut cache = records().lock().unwrap_or_else(|error| error.into_inner());
+    cache.retain(|(known, _)| *known != key);
     if cache.len() >= MAX_CACHED_RECORDS {
         cache.remove(0);
     }
@@ -1616,6 +1622,7 @@ fn compute_record(
         truncated: resolution.truncated,
         slot_names: slot_names.into_iter().collect(),
         parameters,
+        inputs: resolution.inputs.iter().cloned().collect(),
     })
 }
 
