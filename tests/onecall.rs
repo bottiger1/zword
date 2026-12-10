@@ -6514,3 +6514,36 @@ fn landing_pads_hand_over_what_they_compute_to_the_routine_they_go_on_in() {
     assert!(!body.is_empty(), "{arms}");
     assert!(body.iter().all(|line| line.contains("rax = ")), "{arms}");
 }
+
+/// over.cpp: Dog overrides `weight`; Cat and Puppy derive from Dog and do
+/// not. A call through `Animal*` may run `Dog::weight`, through every Cat
+/// and Puppy, whether or not Dog's own table is in the image (clang++
+/// emits none, g++ does); Cat and Puppy override nothing. Robot overrides
+/// `Named::name` through its secondary base, which the class layer does
+/// not follow: the note on a call through `Named*` says so.
+#[test]
+fn overriders_are_listed_through_classes_without_tables_and_say_what_is_not_followed() {
+    for (file, weight, name) in [
+        ("over.so", "0x2190", "0x21a0"),
+        ("over_gcc.so", "0x2240", "0x2260"),
+    ] {
+        let cold = Cold::new(&format!("r3fix-{file}"), &r3fix(file));
+        let rows = sweep_export_with(&cold, "store", "rows.tsv", &[]);
+        let text = row_text(&rows, file, weight);
+        let line = text
+            .lines()
+            .find(|line| line.contains("// virtual"))
+            .unwrap_or_else(|| panic!("{file}: {text}"));
+        assert!(line.contains("overridden in Dog"), "{file}: {text}");
+        assert!(
+            !line.contains("Cat") && !line.contains("Puppy"),
+            "{file}: {text}"
+        );
+        let text = row_text(&rows, file, name);
+        assert!(
+            text.contains("classes deriving through other bases may override it (not followed)"),
+            "{file}: {text}"
+        );
+    }
+}
+

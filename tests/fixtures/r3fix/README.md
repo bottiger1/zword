@@ -11,4 +11,6 @@ versions; the tests name addresses in these builds.
 | `layout_chain.so` | `layout_chain.c` | clang -O2 | h 0x1100, g 0x1110, c 0x1120, c2 0x1130, d 0x1150: calls that only the layout ends (a declared function starts after them), through a chain |
 | `eh_arms.so` | `eh_arms.cpp` | clang++ -O2 | arms 0x1150, cleanup_only 0x11b0: a try/catch in each arm whose handlers go on in one shared routine |
 | `eh_arms_gcc.so` | `eh_arms.cpp` | g++ -O2 | arms 0x1230 and its cold part 0x1100 |
+| `over.so` | `over.cpp` | clang++ -O2 | call_weight 0x2190, call_name 0x21a0; no table of Dog in the image |
+| `over_gcc.so` | `over.cpp` | g++ -O2 | call_weight 0x2240, call_name 0x2260; every class's table in the image |
 | `shared_lsda.so` | `shared_lsda_gen.py 64` | gcc -nostdlib | 64 one-byte functions whose unwind rows name one call-site table of 4,095 rows |

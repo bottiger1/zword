@@ -293,6 +293,11 @@ fn call_row(model: &ClassModel, index: &FunctionIndex, call: &VirtualCall) -> Va
             row["overriders_proven"] = json!(false);
         }
     }
+    if call.overriders_elsewhere {
+        // Classes deriving other than through primary bases are not
+        // followed: the list may leave some out.
+        row["overriders_incomplete"] = json!(true);
+    }
     row
 }
 
@@ -305,20 +310,30 @@ const MAX_NOTED_OVERRIDERS: usize = 3;
 /// is not proven for each (the static type's own table is not in the
 /// image, and no symbol says whose member an entry is), the note lists a
 /// class for each other entry the call may run, `virtual, entries of Dog,
-/// Cat (whether each overrides Animal's is not known)`.
+/// Cat (whether each overrides Animal's is not known)`. When classes
+/// deriving other than through primary bases were not followed, it says
+/// so: `virtual, overridden in Dog; also classes deriving through other
+/// bases may override it (not followed)`, or alone `virtual, classes
+/// deriving through other bases may override it (not followed)`.
 fn overridden_note(row: &Value) -> Option<String> {
+    const ELSEWHERE: &str = "classes deriving through other bases may override it (not followed)";
     if row["dynamic"] == true {
         return None;
     }
-    let overriders = row["overriders"].as_array()?;
+    let incomplete = row["overriders_incomplete"] == true;
     let mut classes: Vec<&str> = Vec::new();
-    for class in overriders.iter().filter_map(|over| over["class"].as_str()) {
+    for class in row["overriders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|over| over["class"].as_str())
+    {
         if !classes.contains(&class) {
             classes.push(class);
         }
     }
     if classes.is_empty() {
-        return None;
+        return incomplete.then(|| format!("virtual, {ELSEWHERE}"));
     }
     let own_unknown = row["overriders_proven"] == false;
     let mut note = String::from(if own_unknown {
@@ -335,6 +350,10 @@ fn overridden_note(row: &Value) -> Option<String> {
     }
     if own_unknown && let Some(class) = row["class"].as_str() {
         note.push_str(&format!(" (whether each overrides {class}'s is not known)"));
+    }
+    if incomplete {
+        note.push_str("; also ");
+        note.push_str(ELSEWHERE);
     }
     Some(note)
 }

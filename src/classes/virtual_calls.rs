@@ -147,6 +147,10 @@ pub struct VirtualCall {
     /// Whether each of `overriders` is proven to override the static
     /// type's entry (see `Walk::overriders`).
     pub overriders_proven: bool,
+    /// Some class derives from the static type other than through primary
+    /// bases: what it holds for the slot, in another of its tables, is not
+    /// followed, so `overriders` may leave out classes.
+    pub overriders_elsewhere: bool,
 }
 
 /// The virtual calls of one function.
@@ -1001,6 +1005,7 @@ impl<'a> Walk<'a> {
                     basis,
                     overriders: Vec::new(),
                     overriders_proven: true,
+                    overriders_elsewhere: false,
                 });
                 continue;
             }
@@ -1030,6 +1035,7 @@ impl<'a> Walk<'a> {
                     basis: Basis::ThisOfMethod,
                     overriders: Vec::new(),
                     overriders_proven: true,
+                    overriders_elsewhere: false,
                 });
                 continue;
             }
@@ -1124,7 +1130,8 @@ impl<'a> Walk<'a> {
                 out.unresolved.push((site, slot));
                 continue;
             }
-            let (overriders, overriders_proven) = self.overriders(class, subobject, slot);
+            let (overriders, overriders_proven, overriders_elsewhere) =
+                self.overriders(class, subobject, slot);
             if table.is_none() && overriders.is_empty() {
                 out.unresolved.push((site, slot));
                 continue;
@@ -1139,6 +1146,7 @@ impl<'a> Walk<'a> {
                 basis,
                 overriders,
                 overriders_proven,
+                overriders_elsewhere,
             });
         }
         out
@@ -1308,23 +1316,34 @@ impl<'a> Walk<'a> {
     }
 
     /// The classes derived from `class` whose entry in `slot` the call may
-    /// run instead of `class`'s, and whether each is proven to override
-    /// it. An entry is inherited, and left out, when it is the entry of the
-    /// nearest class above on the primary path up to `class` whose table is
-    /// in the image, or a function a class on that path names as its own
-    /// member by its symbol. It overrides when it differs from such a
+    /// run instead of `class`'s, whether each is proven to override it, and
+    /// whether some derived class was not followed (it derives from `class`
+    /// other than through primary bases, or the call reads a subobject
+    /// other than the primary one). An entry is inherited, and left out,
+    /// when it is the entry of the nearest class above on the primary path
+    /// up to `class` whose table is in the image, or a member of `class`
+    /// itself by its symbol. A member by symbol of a class between, whose
+    /// own table is not in the image, overrides for that class (listed
+    /// under it, once). An entry overrides when it differs from such a
     /// table's entry, or when its symbol names it a member of the derived
     /// class itself. Otherwise (no table above, `class`'s own not in the
     /// image, no symbol) whether it overrides is not known: it is listed,
     /// once per function, and the answer is not proven.
-    fn overriders(&self, class: usize, offset: i64, slot: usize) -> (Vec<(usize, u64)>, bool) {
+    fn overriders(
+        &self,
+        class: usize,
+        offset: i64,
+        slot: usize,
+    ) -> (Vec<(usize, u64)>, bool, bool) {
         let mut out = Vec::new();
         let mut proven = true;
         // Only the primary path (offset 0 in derived classes too) is
         // followed: other subobject offsets depend on the derived layout.
         if offset != 0 {
-            return (out, proven);
+            let derived = !self.model.descendants(class, 1).is_empty();
+            return (out, proven, derived);
         }
+        let mut elsewhere = false;
         let entry = |class: usize| match self.model.vtable_of(class, 0)?.slots.get(slot) {
             Some(SlotTarget::Code(function)) => Some(Some(*function)),
             // A table without that entry as code: not comparable.
@@ -1343,9 +1362,26 @@ impl<'a> Walk<'a> {
                 continue;
             };
             // A class that derives from `class` other than through its
-            // primary bases holds `class`'s slots in another table.
+            // primary bases holds `class`'s slots in another table, which is
+            // not followed.
             let path = self.primary_path(derived, class);
-            if path.is_empty() || path.iter().any(|&above| member(above, function)) {
+            if path.is_empty() {
+                elsewhere = true;
+                continue;
+            }
+            if member(class, function) {
+                continue;
+            }
+            // A member of a class between: that class's own entry, which it
+            // overrides `class`'s with. Listed under it when its table is not
+            // in the image (otherwise it is listed as a derived class).
+            if let Some(&above) = path.iter().find(|&&above| member(above, function)) {
+                if entry(above).is_none() && !out.iter().any(|&(_, known)| known == function) {
+                    out.push((above, function));
+                }
+                if out.len() == MAX_OVERRIDERS {
+                    break;
+                }
                 continue;
             }
             match self.inherited_entry(&path, &entry) {
@@ -1365,7 +1401,7 @@ impl<'a> Walk<'a> {
                 break;
             }
         }
-        (out, proven)
+        (out, proven, elsewhere)
     }
 
     /// The classes above `derived` on its primary path (the direct
