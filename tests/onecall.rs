@@ -4621,6 +4621,59 @@ fn the_class_layer_builds_its_reference_index_within_the_budget() {
     assert_eq!(finished["pseudocode"], unbounded["pseudocode"]);
 }
 
+/// `--text` prints the pseudocode alone: while the class layer is left out
+/// for the budget, the text says so on its own line, so a text without the
+/// layer is not mistaken for one the layer has nothing to add to.
+#[test]
+fn the_text_says_when_the_class_layer_is_left_out_for_the_budget() {
+    let count = 600usize;
+    let first_target = 3 + 5 * count + 4;
+    let mut code = vec![0x48, 0x89, 0xfb];
+    for index in 0..count {
+        let next = 3 + 5 * (index + 1);
+        code.push(0xe8);
+        code.extend_from_slice(&((first_target + index - next) as u32).to_le_bytes());
+    }
+    code.extend_from_slice(&[0x48, 0x89, 0xd8, 0xc3]);
+    code.extend(std::iter::repeat_n(0xc3, count));
+    let cold = Cold::new("onecall-class-budget-text", &fixtures::elf64_code(&code));
+    let store = cold.store("store");
+    let notice = "// classes: left out (the reference index was not built within the time budget";
+    let mut rounds = 0;
+    let mut texts = Vec::new();
+    let finished = loop {
+        rounds += 1;
+        assert!(rounds < 12, "preparation must finish");
+        let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+            .args([
+                "decompile",
+                cold.path.as_str(),
+                "0x1000",
+                "--budget-ms",
+                "0",
+                "--text",
+                "--store",
+            ])
+            .arg(&store)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        if text.trim_start().starts_with('{') {
+            continue;
+        }
+        if !text.contains(notice) {
+            break text;
+        }
+        texts.push(text);
+    };
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    for text in &texts {
+        assert!(text.starts_with(notice), "{text}");
+        assert_eq!(text.split_once('\n').unwrap().1, finished, "{text}");
+    }
+}
+
 #[test]
 fn a_spent_budget_returns_preparing_and_repeating_the_call_completes() {
     // 600 calls to 600 one-byte functions. The reference scan decodes 256

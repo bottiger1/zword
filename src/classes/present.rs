@@ -103,6 +103,33 @@ pub fn finish(
     shaped
 }
 
+/// The line a printed text (`decompile --text`) starts with, after a
+/// `// partial:` line, when the class layer was left out for the budget:
+/// the JSON answer says so in `classes`, the text alone would not.
+pub const LEFT_OUT_LINE: &str =
+    "// classes: left out (the reference index was not built within the time budget; ask again)";
+
+/// The text of a decompile answer to print alone: `pseudocode`, with
+/// [`LEFT_OUT_LINE`] when the answer's class layer is preparing.
+pub fn text_with_notice(answer: &Value, pseudocode: &str) -> String {
+    if answer["classes"]["status"] != "preparing" {
+        return pseudocode.to_owned();
+    }
+    let mut out = String::with_capacity(pseudocode.len() + LEFT_OUT_LINE.len() + 1);
+    let rest = match pseudocode.split_once('\n') {
+        Some((first, rest)) if first.starts_with("// partial:") => {
+            out.push_str(first);
+            out.push('\n');
+            rest
+        }
+        _ => pseudocode,
+    };
+    out.push_str(LEFT_OUT_LINE);
+    out.push('\n');
+    out.push_str(rest);
+    out
+}
+
 /// Finish the text of a decompile answer for printing: drop the stored
 /// lines the class layer left out (structures of the function no
 /// expression uses any more) and print the definition of the class

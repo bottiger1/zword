@@ -641,7 +641,9 @@ impl OneCallTarget {
         let mut text = None;
         let shape = Some((onecall::Tool::Decompile, detail.detail()?));
         self.run_with(shape, task, |result| {
-            text = result["pseudocode"].as_str().map(str::to_owned);
+            text = result["pseudocode"]
+                .as_str()
+                .map(|pseudocode| zword::classes::present::text_with_notice(result, pseudocode));
             text.is_none()
         })?;
         if let Some(text) = text {
