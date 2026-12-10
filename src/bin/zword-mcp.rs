@@ -22005,13 +22005,23 @@ mod tests {
         request.0.max_bytes = Some(1 << 20);
         request.0.max_reply_bytes = Some(page_budget::MAX_REPLY_BYTES);
         let all = structured(service.decompile(request).await);
+        // The whole text of a partial function starts with its `// partial:`
+        // line, which the attached row (the stored text) leaves to its status.
+        let whole = all["pseudocode"].as_str().unwrap();
+        let whole = match whole.split_once('\n') {
+            Some((line, text)) if line.starts_with("// partial: ") => {
+                assert_eq!(all["status"], "partial", "{all}");
+                text
+            }
+            _ => whole,
+        };
         assert_eq!(
             format!(
                 "{}{}",
                 first["pseudocode"].as_str().unwrap(),
                 rest["pseudocode"].as_str().unwrap()
             ),
-            all["pseudocode"].as_str().unwrap()
+            whole
         );
 
         let mut request = references(by_path(), at(&hex(target)));

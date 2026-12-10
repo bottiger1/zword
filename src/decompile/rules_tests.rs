@@ -64,6 +64,7 @@ impl Sketch {
                 var_number_base: 0,
                 entry_held: None,
                 forwarded_returns: Vec::new(),
+                ambiguous_returns: Vec::new(),
             },
             block: 0,
             current: 0,

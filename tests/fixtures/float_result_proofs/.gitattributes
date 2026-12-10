@@ -7,3 +7,4 @@ returns.so binary
 forwards.so binary
 chains.so binary
 slots.exe binary
+guards.so binary

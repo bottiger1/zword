@@ -1630,6 +1630,63 @@ fn calls_hand_on_results_through_chains_tail_calls_and_return_thunks() {
     );
 }
 
+/// `tests/fixtures/float_result_proofs/guards.so` (see its README): a
+/// return whose RAX holds what a stack check computed while XMM0 holds what
+/// a callee that may return a double left claims neither register and
+/// leaves the function partial, with the evidence; a value made in RAX for
+/// the return alone is the result.
+#[test]
+fn a_return_whose_rax_and_xmm0_may_each_be_the_result_is_partial() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_result_proofs/guards.so");
+    let cold = Cold::new("onecall-float-guards-elf", &fs::read(path).unwrap());
+    let expect = |function: &str, status: &str, lines: &[&str]| {
+        let answer = cold.cold("decompile", &[function, "--quiet"]);
+        settled(&answer);
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert_eq!(
+            answer["status"].as_str().unwrap(),
+            status,
+            "{function}: {text}"
+        );
+        for line in lines {
+            assert!(text.contains(line), "{function}: {line:?} in {text}");
+        }
+    };
+    for (function, from, at) in [
+        ("k_arr", "sub_1750()", "0x17a0"),
+        ("k_arr_ext", "ext_d()", "0x17f0"),
+    ] {
+        expect(
+            function,
+            "partial",
+            &[
+                &format!(
+                    "// partial: return register is ambiguous: RAX = 0, or XMM0 from {from} (at {at})\n"
+                ),
+                &format!("/*?*/ uint64_t {function}(uint32_t rdi) {{\n"),
+                "    return /*?*/ 0;\n",
+            ],
+        );
+    }
+    expect(
+        "k_int_arr",
+        "complete",
+        &[
+            "uint64_t k_int_arr(uint32_t rdi) {\n",
+            "    return (uint32_t)(v2 + v2 * 2);\n",
+        ],
+    );
+    expect(
+        "k_int_arr_ext",
+        "complete",
+        &[
+            "uint64_t k_int_arr_ext(uint32_t rdi) {\n",
+            "    return (uint32_t)(v1 + v1 * 2);\n",
+        ],
+    );
+}
+
 /// `tests/fixtures/float_result_proofs/slots.exe` (see its README): a
 /// callee that calls or jumps to the imported stack probe through its
 /// import slot keeps the caller's XMM0; one that calls or jumps to another
@@ -4678,6 +4735,9 @@ fn sweep_export_rows_show_what_decompile_shows() {
     );
     // Display only: every row pins the same stored artifact and counts its
     // stored lines.
+    // The shown row of a partial function starts with its `// partial:`
+    // line, which the stored text and the quiet views already have or the
+    // status gives.
     let mut changed = 0;
     for (((shown, shown_quiet), stored), quiet) in
         shown.iter().zip(&shown_quiet).zip(&stored).zip(&quiet)
@@ -4687,8 +4747,16 @@ fn sweep_export_rows_show_what_decompile_shows() {
             (&stored.0, &stored.1, &stored.3)
         );
         assert_eq!((&shown_quiet.0, &shown_quiet.3), (&quiet.0, &quiet.3));
-        changed += usize::from(shown.2 != stored.2);
-        assert_eq!(shown.2 != stored.2, shown_quiet.2 != quiet.2, "{}", shown.0);
+        let text = match shown.2.split_once('\n') {
+            Some((line, text)) if line.starts_with("// partial: ") => {
+                assert_eq!(shown.1, "partial", "{}", shown.0);
+                assert!(quiet.2.starts_with(&format!("{line}\n")), "{}", shown.0);
+                text
+            }
+            _ => shown.2.as_str(),
+        };
+        changed += usize::from(text != stored.2);
+        assert_eq!(text != stored.2, shown_quiet.2 != quiet.2, "{}", shown.0);
     }
     assert!(changed > 10, "{changed}");
     // A row is the text `decompile` prints for the function in that store,

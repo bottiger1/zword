@@ -5388,6 +5388,14 @@ impl Printer<'_> {
                 } else if let Some(value) = emit::returned(function, values) {
                     line.text
                         .push_str(if target.is_some() { ", " } else { " " });
+                    // RAX may be no result: XMM0 may hold it instead.
+                    if function
+                        .ambiguous_returns
+                        .iter()
+                        .any(|&(ambiguous, _)| ambiguous == block)
+                    {
+                        line.text.push_str("/*?*/ ");
+                    }
                     // The exact-casts layer: a constant just put into the
                     // variable whose unsigned extension is returned is the
                     // constant, which C converts to the return type.
@@ -7201,6 +7209,13 @@ impl Printer<'_> {
                 }
             }
         }
+        // A return whose RAX and XMM0 may each be the result: the header
+        // claims neither (`Function::ambiguous_returns`).
+        if !function.ambiguous_returns.is_empty()
+            && (float_lanes.is_empty() || integer_returns || returns == "void")
+        {
+            line.text.push_str("/*?*/ ");
+        }
         let returns = match float_lanes.first() {
             Some(&first) if !integer_returns && returns != "void" => {
                 let scalar = float_lanes
@@ -8655,6 +8670,16 @@ fn emit_with(
             Some(address),
             issue_reason(IssueKind::FloatReturnNotRendered),
         );
+    }
+    for (block, evidence) in &function.ambiguous_returns {
+        let address = function.blocks.get(*block as usize).and_then(|block| {
+            block
+                .insn_count
+                .checked_sub(1)
+                .and_then(|last| function.insns.get((block.first_insn + last) as usize))
+                .map(|insn| insn.address)
+        });
+        result.unknown(address, format!("return register is ambiguous: {evidence}"));
     }
     for (index, block) in function.blocks.iter().enumerate() {
         // A dispatch laid out as a switch goes nowhere but its cases, unless

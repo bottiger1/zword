@@ -7,7 +7,8 @@ from the hand-written `more_elf.s`, `returns.so` and `forwards.so` from the
 hand-written `returns_elf.s` and `forwards_elf.s`, `pads.so` from `pads_elf.s` (the
 assembly g++ 11.4 gives for the C++ in its header), `chains.so` from
 `chains_elf.s` (the assembly gcc 11.4 gives for the C in its header, and
-some hand-written code), `probe.exe` from `probe_pe.s` with an import
+some hand-written code), `guards.so` from `guards_elf.s` (the same, with
+the stack protector on), `probe.exe` from `probe_pe.s` with an import
 library `build.sh` makes from `probe_ntdll.def`, and `slots.exe` from
 `slots_pe.s` with that library and one from `slots_other.def`. The builds
 are reproducible:
@@ -22,6 +23,7 @@ are reproducible:
 | `pads.so` | 3,200 | `8447d496226cdd6402762f3442aa16e665c7cd141e6ab24d62f83b0d168b9adc` |
 | `probe.exe` | 2,048 | `e966c5cada54197cf5206931ffe1ff5e5fece04e856d0d6933c53455c252a181` |
 | `chains.so` | 6,168 | `3171a21addaef89fa763acd889fbb46207379d7edf7c1b94021db08a709f54be` |
+| `guards.so` | 4,024 | `c49642a0c4fc2a7835fd1998c13bdc5bd00c57e4a73c5cad064f63e87d867d76` |
 | `slots.exe` | 2,048 | `ecc47e6f46c456a4df47c219c3b712fb9f719b4be9711191d0d3319d4cfd2f9e` |
 
 None of them is ever run.
@@ -159,3 +161,13 @@ callee):
 | `k_slot_fixed` `0x140001120` | calls `__chkstk` through its import slot and moves RSP by a constant: `d` |
 | `k_probe_jmp` `0x1400010c0` | jumps to `__chkstk` through its import slot: unknown, partial |
 | `k_other_slot` `0x1400010e0`, `k_other_jmp` `0x140001140` | calls or jumps to `Tick` through its import slot: the convention's, what the callee leaves |
+
+`guards.so` (System V; the `k_` functions are exported by these names).
+Each has a local array, so the stack protector checks its guard before
+the function returns, which leaves RAX set:
+
+| Function | What reaches the return |
+| --- | --- |
+| `k_arr`, `k_arr_ext` | in XMM0 what `w1` (a chain past the depth limit) or the import `ext_d` left, in RAX what the check computed: either may be the result; partial |
+| `k_int_arr` | in RAX `note`'s result times 3, made for the return; `lfill` and `note` use no XMM register: `uint64_t` |
+| `k_int_arr_ext` | in RAX `ext_i`'s result times 3, made for the return, which is the result: `uint64_t` |

@@ -17,9 +17,11 @@ use crate::analysis::{
     AnalysisStatus, BoundaryConfidence, FunctionGraph, TAIL_JUMP_WARNING_PREFIX,
 };
 use crate::arm32::ArmMode;
-use crate::ir::{CallConvention, Effect, FunctionIr, LiftStatus, lift_function_for_schema};
+use crate::ir::{
+    CallConvention, Effect, FlagRule, FunctionIr, LiftStatus, lift_function_for_schema,
+};
 use crate::jump_table::JumpTableEvidence;
-use crate::ssa::{FunctionSsa, SsaStatus, build_ssa};
+use crate::ssa::{FunctionSsa, SsaStatus, Variable, build_ssa, effect_variables};
 
 use super::calls::{self, CallTable, CalleeSource, NoCallees, Source};
 use super::confidence::{Confidence, ConfidenceSummary};
@@ -1897,11 +1899,527 @@ fn unknown_float_returns(
     }
     let mut open = |address: u64| answer(address).is_none_or(|results| results.kept & 1 == 0);
     let forwarded = forwarded_returns(function, ir, table, &mut open);
-    if forwarded.is_empty() {
-        not_rendered(function, IssueKind::FloatReturnNotRendered, flagged);
-    } else {
+    if !forwarded.is_empty() {
         function.forwarded_returns = forwarded;
+        return;
     }
+    let ambiguous = ambiguous_returns(function, ir, table, &flagged, &mut open);
+    not_rendered(function, IssueKind::FloatReturnNotRendered, flagged);
+    if !ambiguous.is_empty() {
+        function.ambiguous_returns = ambiguous;
+        if function.status == Status::Complete {
+            function.status = Status::Partial;
+        }
+    }
+}
+
+/// Whether, on every path to the return that ends block `block` of
+/// `function`, RAX holds what a call left (the last instruction to write it
+/// is a call) or a value the function set for the return alone: the last
+/// instruction to write RAX writes nothing else the function reads (no
+/// memory, no other register, no flag another instruction tests,
+/// [`flags_tested`]), and no instruction after it reads RAX (after a call,
+/// a test of its result does). A compiler
+/// sets no register nothing reads, so such a write makes RAX the result:
+/// `xor eax, eax`, `lea eax, [rax+rax*2]` and `mov eax, r15d` before the
+/// return. `sub rax, [guard]; jne` is not one (the jump tests what the
+/// subtraction set), nor is `mov rax, [slot]; mov [rax], edx`. Past the
+/// bound, at an instruction not lifted exactly or at the entry: no.
+fn rax_set_for_the_return(function: &hir::Function, ir: &FunctionIr, block: &hir::Block) -> bool {
+    const BOUND: usize = 256;
+    let rax = Variable::Register { root: "rax".into() };
+    let rsp = Variable::Register { root: "rsp".into() };
+    let Some(last) = block
+        .insn_count
+        .checked_sub(1)
+        .and_then(|last| function.insns.get((block.first_insn + last) as usize))
+    else {
+        return false;
+    };
+    let access = |instruction: &crate::ir::InstructionIr| {
+        if instruction.status != LiftStatus::Exact {
+            return None;
+        }
+        let mut reads = BTreeSet::new();
+        let mut writes = Vec::new();
+        for effect in &instruction.effects {
+            let (read, written) = effect_variables(effect, ir.schema_version)?;
+            reads.extend(read);
+            writes.extend(written);
+        }
+        Some((reads, writes))
+    };
+    // Each path back from the return, with whether an instruction on it
+    // read RAX.
+    let mut work = vec![(last.ir_block as usize, last.ir_index as usize, false)];
+    let mut seen = Vec::new();
+    let mut steps = 0;
+    while let Some((at, before, mut read)) = work.pop() {
+        if seen.contains(&(at, before, read)) {
+            continue;
+        }
+        seen.push((at, before, read));
+        let Some(this) = ir.blocks.get(at) else {
+            return false;
+        };
+        let mut found = false;
+        for (index, instruction) in this.instructions[..before.min(this.instructions.len())]
+            .iter()
+            .enumerate()
+            .rev()
+        {
+            steps += 1;
+            if steps > BOUND {
+                return false;
+            }
+            if instruction
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }))
+            {
+                found = true;
+                break;
+            }
+            let Some((reads, writes)) = access(instruction) else {
+                return false;
+            };
+            if writes.contains(&rax) {
+                if read {
+                    return false;
+                }
+                let alone = writes.iter().all(|written| {
+                    *written == rax || *written == rsp || *written == Variable::Flags
+                });
+                let instruction = function.insns.iter().position(|insn| {
+                    insn.ir_block as usize == at && insn.ir_index as usize == index
+                });
+                if !alone
+                    || instruction.is_none_or(|instruction| {
+                        flags_tested(function, ir, instruction as super::origin::InsnIx)
+                    })
+                {
+                    return false;
+                }
+                found = true;
+                break;
+            }
+            read |= reads.contains(&rax);
+        }
+        if found {
+            continue;
+        }
+        let start = this.start;
+        let preds: Vec<usize> = ir
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| block.successors.contains(&start))
+            .map(|(index, _)| index)
+            .collect();
+        if preds.is_empty() {
+            return false;
+        }
+        work.extend(preds.into_iter().map(|pred| (pred, usize::MAX, read)));
+    }
+    true
+}
+
+/// Whether the x86 flags instruction `instruction` of `function` sets may be
+/// tested before anything sets them again: on some path from it, an
+/// instruction that reads them (a conditional jump, `setcc`, `cmovcc`,
+/// `adc`) or that is not lifted exactly comes before one that sets every
+/// flag, a call (the convention keeps no flag across one) or the end of
+/// the function. Past the bound, yes.
+fn flags_tested(
+    function: &hir::Function,
+    ir: &FunctionIr,
+    instruction: super::origin::InsnIx,
+) -> bool {
+    const BOUND: usize = 64;
+    let Some(insn) = function.insns.get(instruction as usize) else {
+        return true;
+    };
+    let Some(first) = ir
+        .blocks
+        .get(insn.ir_block as usize)
+        .and_then(|block| block.instructions.get(insn.ir_index as usize))
+    else {
+        return true;
+    };
+    if !first
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Flags { .. }))
+    {
+        return first.status != LiftStatus::Exact;
+    }
+    let tests = |instruction: &crate::ir::InstructionIr| {
+        instruction.status != LiftStatus::Exact
+            || instruction.effects.iter().any(|effect| {
+                effect_variables(effect, ir.schema_version)
+                    .is_none_or(|(read, _)| read.contains(&Variable::Flags))
+            })
+    };
+    let sets_all = |instruction: &crate::ir::InstructionIr| {
+        instruction.effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::Call { .. }
+                    | Effect::AbiCall { .. }
+                    | Effect::Flags {
+                        rule: FlagRule::X86Add
+                            | FlagRule::X86Subtract
+                            | FlagRule::X86Logic
+                            | FlagRule::X86AddCarry
+                            | FlagRule::X86SubtractBorrow,
+                        ..
+                    }
+            )
+        })
+    };
+    let mut work = vec![(insn.ir_block as usize, insn.ir_index as usize + 1)];
+    let mut seen = Vec::new();
+    let mut steps = 0;
+    while let Some((at, from)) = work.pop() {
+        if seen.contains(&(at, from)) {
+            continue;
+        }
+        seen.push((at, from));
+        let block = &ir.blocks[at];
+        let mut ended = false;
+        for instruction in &block.instructions[from.min(block.instructions.len())..] {
+            steps += 1;
+            if steps > BOUND || tests(instruction) {
+                return true;
+            }
+            if sets_all(instruction) {
+                ended = true;
+                break;
+            }
+        }
+        if ended {
+            continue;
+        }
+        // A successor outside the function is another function, which the
+        // convention passes no flag to.
+        work.extend(
+            block
+                .successors
+                .iter()
+                .filter_map(|&next| ir.blocks.iter().position(|block| block.start == next))
+                .map(|next| (next, 0)),
+        );
+    }
+    false
+}
+
+/// System V: the returns of `function` whose RAX and XMM0 may each be the
+/// result. On some path to the return, XMM0 holds what a call left that
+/// may return a double (`open`: a direct callee not shown to keep XMM0, or
+/// a call through a pointer, neither with a declared prototype): the
+/// call's result or unknown value the return names, or, where the return
+/// does not name XMM0, the last call on the path past calls that keep it.
+/// On that path RAX is neither what the last call left (that call's own
+/// result, or the result of a call after it) nor a value the function set
+/// for the return alone ([`rax_set_for_the_return`]): it is a leftover of
+/// other work. `double f() { char b[16]; fill(b); return g(b[0]); }` built
+/// with a stack check leaves g's result in XMM0 and in RAX what the check
+/// subtracted, as a `long` function returning 0 would. Nothing in the code
+/// says which register the caller reads. A return the text already shows
+/// XMM0 at and one already `flagged` (its address) are left out. Each
+/// comes with the evidence the text states: what RAX holds and which calls
+/// left XMM0.
+fn ambiguous_returns(
+    function: &hir::Function,
+    ir: &FunctionIr,
+    table: &CallTable,
+    flagged: &[Option<u64>],
+    open: &mut dyn FnMut(u64) -> bool,
+) -> Vec<(hir::BlockId, String)> {
+    const NAMED: usize = 3;
+    const BOUND: usize = 256;
+    let xmm0 = register_var(function, "xmm0");
+    let name = |call: hir::ValueId| {
+        let recovered = table.of_value(call);
+        match (
+            &function.value(call).op,
+            recovered.and_then(|call| call.name.as_ref()),
+        ) {
+            (_, Some(name)) => format!("{name}()"),
+            (Op::Call(site), None) => match site.target {
+                Target::Direct { address } => format!("sub_{address:x}()"),
+                Target::Indirect { .. } => "a call through a pointer".to_owned(),
+            },
+            _ => "a call".to_owned(),
+        }
+    };
+    // Where each value is: its block and its place in the block's body
+    // (joins first).
+    let mut place: BTreeMap<hir::ValueId, (hir::BlockId, usize)> = BTreeMap::new();
+    for (index, block) in function.blocks.iter().enumerate() {
+        for &id in &block.phis {
+            place.insert(id, (index as hir::BlockId, 0));
+        }
+        for (at, &id) in block.body.iter().enumerate() {
+            place.insert(id, (index as hir::BlockId, at + 1));
+        }
+    }
+    // The calls by instruction.
+    let call_at: BTreeMap<super::origin::InsnIx, hir::ValueId> = place
+        .keys()
+        .copied()
+        .filter(|&id| matches!(function.value(id).op, Op::Call(_)))
+        .filter_map(|id| Some((table.of_value(id)?.instruction, id)))
+        .collect();
+    let declared = |call: hir::ValueId| {
+        table
+            .of_value(call)
+            .is_some_and(|recovered| recovered.arity == Source::Prototype)
+    };
+    // A call that may leave a double in XMM0: a direct callee not shown to
+    // keep XMM0, or a call through a pointer, neither declared.
+    let mut may = |call: hir::ValueId| match &function.value(call).op {
+        Op::Call(site) if !declared(call) => match site.target {
+            Target::Direct { address } => open(address),
+            Target::Indirect { .. } => true,
+        },
+        _ => false,
+    };
+    // Whether call `later` runs after call `earlier`: later in the same
+    // block, or in a block `earlier`'s block dominates.
+    let after = |later: hir::ValueId, earlier: hir::ValueId| {
+        let (Some(&(at, index)), Some(&(from, before))) = (place.get(&later), place.get(&earlier))
+        else {
+            return false;
+        };
+        if at == from {
+            return index > before;
+        }
+        let mut block = at;
+        for _ in 0..function.blocks.len() {
+            let up = function.blocks[block as usize].idom;
+            if up == block {
+                return false;
+            }
+            if up == from {
+                return true;
+            }
+            block = up;
+        }
+        false
+    };
+    let mut found = Vec::new();
+    for (index, block) in function.blocks.iter().enumerate() {
+        let Terminator::Return {
+            values,
+            target: None,
+            ..
+        } = &block.term
+        else {
+            continue;
+        };
+        let address = block
+            .insn_count
+            .checked_sub(1)
+            .and_then(|last| function.insns.get((block.first_insn + last) as usize))
+            .map(|insn| insn.address);
+        if flagged.contains(&address)
+            || super::emit::float_returned_lane(function, values).is_some()
+        {
+            continue;
+        }
+        let Some(&(_, rax)) = values
+            .iter()
+            .find(|(loc, _)| matches!(loc, hir::RetLoc::Integer(_)))
+        else {
+            continue;
+        };
+        let held = xmm0.and_then(|xmm0| {
+            values
+                .iter()
+                .find(|(loc, _)| *loc == hir::RetLoc::Vector(xmm0))
+                .map(|&(_, held)| (xmm0, held))
+        });
+        // What RAX and XMM0 hold together on each path to the return: RAX's
+        // source, and the calls that left XMM0 on that path. Past the bound
+        // every call that may leave a double.
+        let mut pairs: Vec<(hir::ValueId, Vec<hir::ValueId>)> = Vec::new();
+        let mut whole = false;
+        match held {
+            Some((xmm0, held)) => {
+                let mut work = vec![(rax, held)];
+                let mut seen = Vec::new();
+                while let Some((rax, held)) = work.pop() {
+                    if seen.contains(&(rax, held)) {
+                        continue;
+                    }
+                    if seen.len() >= BOUND {
+                        whole = true;
+                        break;
+                    }
+                    seen.push((rax, held));
+                    match (&function.value(rax).op, &function.value(held).op) {
+                        (Op::Phi { inputs: left, .. }, Op::Phi { inputs: right, .. })
+                            if place.get(&rax).map(|&(b, _)| b)
+                                == place.get(&held).map(|&(b, _)| b) =>
+                        {
+                            for &(from, input) in left {
+                                for &(other, kept) in right {
+                                    if other == from {
+                                        work.push((input, kept));
+                                    }
+                                }
+                            }
+                        }
+                        (Op::Phi { inputs, .. }, _) => {
+                            work.extend(inputs.iter().map(|&(_, input)| (input, held)));
+                        }
+                        (_, Op::Phi { inputs, .. }) => {
+                            work.extend(inputs.iter().map(|&(_, input)| (rax, input)));
+                        }
+                        (_, op) => {
+                            // What the call left, as its result or as the
+                            // register's unknown value after it.
+                            let call = match *op {
+                                Op::CallResult { call, .. } => Some(call),
+                                Op::Unknown { var, cause } if var == xmm0 => {
+                                    call_at.get(&cause).copied()
+                                }
+                                _ => None,
+                            };
+                            pairs.push((rax, call.into_iter().collect()));
+                        }
+                    }
+                }
+            }
+            None => {
+                // The function does not name XMM0 here: on each path the
+                // last call before the return, past calls that keep it.
+                let mut work = vec![(rax, index as hir::BlockId)];
+                let mut seen = Vec::new();
+                while let Some((rax, end)) = work.pop() {
+                    if seen.contains(&(rax, end)) {
+                        continue;
+                    }
+                    if seen.len() >= BOUND {
+                        whole = true;
+                        break;
+                    }
+                    seen.push((rax, end));
+                    if let Op::Phi { inputs, .. } = &function.value(rax).op
+                        && place.get(&rax).map(|&(b, _)| b) == Some(end)
+                    {
+                        work.extend(inputs.iter().map(|&(from, input)| (input, from)));
+                        continue;
+                    }
+                    let mut calls = Vec::new();
+                    let mut blocks = vec![(end, usize::MAX)];
+                    let mut visited = Vec::new();
+                    while let Some((at, upto)) = blocks.pop() {
+                        if visited.contains(&(at, upto)) {
+                            continue;
+                        }
+                        if visited.len() >= BOUND {
+                            whole = true;
+                            break;
+                        }
+                        visited.push((at, upto));
+                        let block = &function.blocks[at as usize];
+                        let last = block.body[..upto.min(block.body.len())]
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find(|&(_, &id)| matches!(function.value(id).op, Op::Call(_)));
+                        match last {
+                            Some((position, &call)) => {
+                                let kept = matches!(&function.value(call).op,
+                                    Op::Call(site) if !declared(call)
+                                        && matches!(site.target, Target::Direct { .. }))
+                                    && !may(call);
+                                if kept {
+                                    blocks.push((at, position));
+                                } else {
+                                    calls.push(call);
+                                }
+                            }
+                            None => {
+                                blocks.extend(block.preds.iter().map(|&pred| (pred, usize::MAX)))
+                            }
+                        }
+                    }
+                    pairs.push((rax, calls));
+                }
+            }
+        }
+        if whole {
+            let calls: Vec<hir::ValueId> = call_at.values().copied().collect();
+            pairs = vec![(rax, calls)];
+        }
+        // Per path: the calls that may leave a double in XMM0, and whether
+        // RAX is the result all the same. A call's own result is (a hand-on
+        // of the call that left XMM0, or the result of a call after it,
+        // which kept XMM0), and so is a value the function made for the
+        // return alone (a compiler computes no value that nothing reads).
+        // Anything else in RAX (what the function computed for other work,
+        // or an earlier call's result it kept) may be a leftover.
+        let mut rax_held: Vec<hir::ValueId> = Vec::new();
+        let mut calls: Vec<hir::ValueId> = Vec::new();
+        let mut set: Option<bool> = None;
+        for (source, held) in pairs {
+            let held: Vec<hir::ValueId> = held.into_iter().filter(|&call| may(call)).collect();
+            if held.is_empty() {
+                continue;
+            }
+            let settled = match function.value(source).op {
+                Op::CallResult { call, .. } => {
+                    held.iter().all(|&left| left == call || after(call, left))
+                }
+                _ => false,
+            } || (!whole
+                && *set.get_or_insert_with(|| rax_set_for_the_return(function, ir, block)));
+            if settled {
+                continue;
+            }
+            if !rax_held.contains(&source) {
+                rax_held.push(source);
+            }
+            for call in held {
+                if !calls.contains(&call) {
+                    calls.push(call);
+                }
+            }
+        }
+        if calls.is_empty() {
+            continue;
+        }
+        let set = match rax_held.as_slice() {
+            [id] => match function.value(*id).op {
+                Op::Const(c) if c.get() < 10 => format!("RAX = {}", c.get()),
+                Op::Const(c) => format!("RAX = {:#x}", c.get()),
+                Op::CallResult { call, .. } => format!("RAX from {}", name(call)),
+                _ => "RAX set by this function".to_owned(),
+            },
+            _ => "RAX set by this function".to_owned(),
+        };
+        let mut names: Vec<String> = Vec::new();
+        for &call in &calls {
+            let name = name(call);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        let more = names.len().saturating_sub(NAMED);
+        names.truncate(NAMED);
+        let mut from = names;
+        if more > 0 {
+            from.push(format!("{more} more callees"));
+        }
+        found.push((
+            index as hir::BlockId,
+            format!("{set}, or XMM0 from {}", from.join(" or ")),
+        ));
+    }
+    found
 }
 
 /// The exits of `function` that hand on a call's whole result, when every

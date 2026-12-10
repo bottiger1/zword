@@ -1191,14 +1191,20 @@ pub struct Function {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integer_result_bits: Option<u16>,
     /// System V: the exits that hand on what a call leaves in the result
-    /// registers, unchanged, where nothing says what that call returns (a
-    /// callee with no answer for XMM0 that is not shown to make RAX, a call
-    /// or jump through a pointer), when every exit with a value hands on a
-    /// call's result so. The function returns what those calls return,
-    /// whatever its type: the text declares the result `auto`
-    /// (`pipeline::unknown_float_returns`). Not stored.
+    /// registers, unchanged, where that call may return a double (a direct
+    /// callee not shown to keep XMM0, a call or jump through a pointer),
+    /// when every exit with a value hands on a call's result so. The
+    /// function returns what those calls return, whatever its type: the
+    /// text declares the result `auto` (`pipeline::unknown_float_returns`).
+    /// Not stored.
     #[serde(skip)]
     pub forwarded_returns: Vec<BlockId>,
+    /// System V: the returns whose RAX holds a leftover of the function's
+    /// other work while XMM0 holds what a call that may return a double
+    /// left: either register may be the result. Each with the evidence the text states
+    /// (`pipeline::unknown_float_returns`). Not stored.
+    #[serde(skip)]
+    pub ambiguous_returns: Vec<(BlockId, String)>,
 }
 
 fn is_zero(value: &usize) -> bool {
