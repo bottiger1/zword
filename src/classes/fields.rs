@@ -224,7 +224,7 @@ impl Declared {
         })
     }
 
-    fn spelled(&self) -> String {
+    pub(crate) fn spelled(&self) -> String {
         match self {
             Declared::Integer(name) => name.clone(),
             Declared::Pointer { element, .. } => format!("{element} *"),

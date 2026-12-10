@@ -1193,6 +1193,39 @@ impl Context<'_> {
                 // Only a typed variable gets a name here.
                 (TokenKind::Param | TokenKind::Local, _) if self.vars.contains_key(original) => {
                     let shown = self.display(original);
+                    // A pointer the text computes with (`p + k`): the
+                    // type it is shown with would scale the arithmetic, so
+                    // it is cast back to the type the text declares it with
+                    // (an integer, or a pointer of the element it steps by).
+                    if self
+                        .vars
+                        .get(original)
+                        .is_some_and(|var| matches!(var.ty, Ty::Pointer { .. }))
+                        && integer_operand(text, start, start + original.len())
+                    {
+                        let declared = self
+                            .decls
+                            .get(original)
+                            .and_then(|decl| decl.declared.as_ref())
+                            .map_or_else(
+                                || {
+                                    if self.abi.pointer_size == 4 {
+                                        "uint32_t".to_owned()
+                                    } else {
+                                        "uint64_t".to_owned()
+                                    }
+                                },
+                                |declared| declared.spelled(),
+                            );
+                        edits.push(LineEdit {
+                            start,
+                            end: start + original.len(),
+                            text: format!("({declared}){shown}"),
+                            kind: "parameter",
+                            was: original.to_owned(),
+                        });
+                        continue;
+                    }
                     if shown != original
                         && self
                             .vars
@@ -1564,6 +1597,30 @@ enum Node {
 struct Parser<'a> {
     text: &'a [u8],
     at: usize,
+}
+
+/// Whether the token at `start..end` of `text` is an operand of a binary
+/// arithmetic or bitwise operator, as the printer writes one (spaces on
+/// both sides; a unary operator has none after it).
+fn integer_operand(text: &str, start: usize, end: usize) -> bool {
+    const OPERATORS: [&str; 10] = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"];
+    let after = &text[end..];
+    let before = &text[..start];
+    OPERATORS.iter().any(|operator| {
+        after
+            .strip_prefix(' ')
+            .and_then(|rest| rest.strip_prefix(operator))
+            .is_some_and(|rest| rest.starts_with(' '))
+            || before
+                .strip_suffix(' ')
+                .and_then(|rest| rest.strip_suffix(operator))
+                .and_then(|rest| rest.strip_suffix(' '))
+                .is_some_and(|rest| {
+                    rest.ends_with(|last: char| {
+                        last.is_ascii_alphanumeric() || "_)]".contains(last)
+                    })
+                })
+    })
 }
 
 fn cast_size(name: &str) -> Option<u64> {
@@ -2238,19 +2295,32 @@ mod tests {
             shown(&set, "    v1 = *(uint16_t*)(rdi + 0x14);"),
             "    v1 = c->in.b[1];"
         );
-        // Inside a member, a size that differs, a bitfield: unchanged.
+        // Inside a member, a size that differs, a bitfield: unchanged,
+        // with the pointer shown as the integer the bytes are added to
+        // (C would scale `c + 0x5` by the structure's size).
         assert_eq!(
             shown(&set, "    v1 = *(uint16_t*)(rdi + 0x5);"),
-            "    v1 = *(uint16_t*)(c + 0x5);"
+            "    v1 = *(uint16_t*)((uint64_t)c + 0x5);"
         );
         assert_eq!(
             shown(&set, "    v1 = *(uint64_t*)(rdi + 0x4);"),
-            "    v1 = *(uint64_t*)(c + 0x4);"
+            "    v1 = *(uint64_t*)((uint64_t)c + 0x4);"
         );
         assert_eq!(
             shown(&set, "    v1 = *(uint32_t*)(rdi + 0x20);"),
-            "    v1 = *(uint32_t*)(c + 0x20);"
+            "    v1 = *(uint32_t*)((uint64_t)c + 0x20);"
         );
+        assert_eq!(
+            shown(&set, "    v2 = (uint32_t *)(rdi + 0x18);"),
+            "    v2 = (uint32_t *)((uint64_t)c + 0x18);"
+        );
+        assert_eq!(
+            shown(&set, "    v2 = rsi + (rdi << 4);"),
+            "    v2 = n + ((uint64_t)c << 4);"
+        );
+        // Not arithmetic: the pointer keeps its type.
+        assert_eq!(shown(&set, "    v2 = rdi;"), "    v2 = c;");
+        assert_eq!(shown(&set, "    f(rdi, -rsi);"), "    f(c, -n);");
         // An untyped register is left alone, a parameter is renamed.
         assert_eq!(
             shown(&set, "    v1 = *(uint32_t*)(rdx + 0x4) + rsi;"),
@@ -2272,7 +2342,7 @@ mod tests {
         // Index expressions are not guessed.
         assert_eq!(
             shown(&set, "    v1 = *(uint32_t*)(rdi + rsi * 8 + 0x4);"),
-            "    v1 = *(uint32_t*)(c + n * 8 + 0x4);"
+            "    v1 = *(uint32_t*)((uint64_t)c + n * 8 + 0x4);"
         );
     }
 
@@ -2394,7 +2464,7 @@ mod tests {
                 "    c->state = 2;",
                 "    c->fd = 3;",
                 "    v1 = c->next;",
-                "    v2 = *(float*)(c + 1);",
+                "    v2 = *(float*)((uint32_t *)c + 1);",
                 "    uint32_t *v3 = c;",
                 "    v3->fd = 5;",
                 "    v3[2] = 6;",
