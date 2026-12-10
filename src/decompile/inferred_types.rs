@@ -1854,17 +1854,30 @@ impl Pass<'_> {
                     }
                     // The slot is the whole object: C passes the address
                     // of an object of exactly the bytes the callee may use.
-                    // Bytes up to the next 8-byte boundary that nothing
-                    // accesses are the padding after a narrower slot.
-                    [bits]
-                        if !elsewhere
-                            && (offset + i64::from(bits / 8) == end
-                                || (typed.is_none()
-                                    && end.rem_euclid(8) == 0
-                                    && offset + i64::from(bits / 8) < end
-                                    && end - offset <= 8)) =>
-                    {
+                    [bits] if !elsewhere && offset + i64::from(bits / 8) == end => {
                         taken.push((offset, bits, address, 0));
+                    }
+                    // Bytes up to the next 8-byte boundary that nothing
+                    // accesses may be the padding after a narrower slot or
+                    // the rest of a wider object the callee fills: the
+                    // object is laid out to its whole extent, never
+                    // declared narrower than the callee may use.
+                    [_] if !elsewhere
+                        && typed.is_none()
+                        && end.rem_euclid(8) == 0
+                        && end - offset <= 8 =>
+                    {
+                        match structs.and_then(|_| frame_structure(&frame_accesses, offset, end)) {
+                            Some(fields) => {
+                                match objects.iter_mut().find(|object| object.0 == offset) {
+                                    Some(object) => object.2.push(address),
+                                    None => objects.push((offset, end, vec![address], fields)),
+                                }
+                            }
+                            None => {
+                                refused.push((i128::from(offset), i128::from(end.max(offset + 1))))
+                            }
+                        }
                     }
                     // Nothing accesses the object and it is one 8-byte
                     // slot up to the next address let go of: the slot.

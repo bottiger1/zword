@@ -382,11 +382,12 @@ fn an_xmm6_save_read_back_into_another_register_stays() {
 }
 
 #[test]
-fn a_narrow_slot_passed_by_address_is_named_across_its_padding() {
+fn a_narrow_slot_passed_by_address_is_laid_out_to_its_extent() {
     // lea rcx, [rsp-0x10]; lea rdx, [rsp-8]; call; mov eax, [rsp-0x10];
     // ret: the object at -0x10 reaches the next address passed, -8; the
-    // function uses its first four bytes only. The object at -8 reaches
-    // the entry stack pointer untouched: a byte array.
+    // function uses its first four bytes only, and the callee may fill
+    // all eight: a structure of the eight bytes, never a `uint32_t`. The
+    // object at -8 reaches the entry stack pointer untouched: a byte array.
     let graph = block(&[
         &[0x48, 0x8d, 0x4c, 0x24, 0xf0],
         &[0x48, 0x8d, 0x54, 0x24, 0xf8],
@@ -395,10 +396,17 @@ fn a_narrow_slot_passed_by_address_is_named_across_its_padding() {
         RET,
     ]);
     let after = run_with(&graph, profile::current()).decompilation.text();
-    has(&after, "uint32_t local_10;");
+    assert!(!after.contains("uint32_t local_10;"), "{after}");
+    has(&after, "uint32_t field_0;");
+    has(&after, "uint8_t pad_4[4];");
+    let name = after
+        .lines()
+        .find_map(|line| line.strip_prefix("struct ")?.strip_suffix(" {"))
+        .unwrap_or_else(|| panic!("{after}"));
+    has(&after, &format!("struct {name} local_10;"));
     assert!(after.contains("(&local_10, local_8)"), "{after}");
     has(&after, "uint8_t local_8[0x8];");
-    has(&after, "return local_10;");
+    has(&after, "return local_10.field_0;");
 }
 
 #[test]
@@ -659,9 +667,33 @@ fn a_saved_register_bounds_an_object_passed_by_address() {
         RET,
     ]);
     let after = run_with(&graph, profile::current()).decompilation.text();
-    has(&after, "uint32_t local_10;");
+    has(&after, "uint32_t field_0;");
+    has(&after, "uint8_t pad_4[4];");
     assert!(after.contains("(&local_10)"), "{after}");
+    assert!(after.contains("local_10.field_0"), "{after}");
     assert!(!after.contains("rsp - "), "{after}");
+}
+
+#[test]
+fn no_frame_assumption_is_stated_when_no_frame_name_is_printed() {
+    // push rbx; mov dword [rsp+0x10], 7; lea rcx, [rsp+0x10]; call;
+    // pop rbx; ret: the home object reaches the end of the home space and
+    // stays memory; the slot of RBX's save is known but printed nowhere,
+    // so the text names no frame object and rests on no assumption about
+    // one.
+    let graph = block(&[
+        &[0x53],
+        &[0xc7, 0x44, 0x24, 0x10, 0x07, 0x00, 0x00, 0x00],
+        &[0x48, 0x8d, 0x4c, 0x24, 0x10],
+        CALL,
+        &[0x5b],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(after.contains("rsp + 8"), "{after}");
+    assert!(after.contains("saves of rbx not shown"), "{after}");
+    assert!(!after.contains("home_"), "{after}");
+    assert!(!after.contains("touches only the object"), "{after}");
 }
 
 #[test]

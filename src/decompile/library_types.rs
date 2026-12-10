@@ -464,6 +464,35 @@ struct Fact {
     role: Rc<str>,
 }
 
+/// Whether `ty` is a character type of C or C++ (or a Windows name for
+/// one), as its declaration spells it or with its typedefs resolved.
+fn is_character(ty: &LibType) -> bool {
+    [ty.spelling.as_str(), ty.c_type.as_str()]
+        .iter()
+        .any(|spelling| {
+            let bare = spelling
+                .split_whitespace()
+                .filter(|word| !matches!(*word, "const" | "volatile"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            matches!(
+                bare.as_str(),
+                "char"
+                    | "signed char"
+                    | "unsigned char"
+                    | "wchar_t"
+                    | "__wchar_t"
+                    | "char8_t"
+                    | "char16_t"
+                    | "char32_t"
+                    | "CHAR"
+                    | "WCHAR"
+                    | "TCHAR"
+                    | "UCHAR"
+            )
+        })
+}
+
 /// The one type of a set of facts, or `None` when two disagree.
 fn merge(facts: &[Fact]) -> Option<Rc<LibType>> {
     merge_with(facts, false)
@@ -3053,6 +3082,10 @@ impl Rendered<'_> {
 
     /// The width (bits) of the type a typed pointer argument gives the
     /// stack slot at `offset` from the entry stack pointer, if one does.
+    ///
+    /// A character type gives none: C passes a string or a character
+    /// buffer as a pointer to its first character, so the object may be
+    /// an array of any length (`wcsncpy(buf, src, n)`).
     pub fn stack_slot_bits(&self, offset: i64) -> Option<u16> {
         let typing = self.typing()?;
         typing
@@ -3060,6 +3093,7 @@ impl Rendered<'_> {
             .iter()
             .find(|row| row.slot == Slot::Stack(offset))
             .and_then(|row| row.ty.as_ref())
+            .filter(|ty| !is_character(ty))
             .map(|ty| u16::from(ty.bytes) * 8)
             .filter(|&bits| bits > 0)
     }

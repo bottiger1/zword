@@ -111,6 +111,19 @@ struct Line {
     pieces: Vec<Piece>,
 }
 
+/// A part of the `// assumes:` line, with what it rests on when it is
+/// about frame names.
+type AssumedPart = (String, Option<FrameAssumption>);
+
+/// What a frame part of the `// assumes:` line rests on being printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameAssumption {
+    /// Some frame slot or object is printed by name.
+    Slots,
+    /// Some frame object sized by the layout is printed by name.
+    Sized,
+}
+
 /// One thing a printed line runs, recorded for the mechanised check of the
 /// printed text (`structure_check`). The check parses the text's control
 /// structure itself; the pieces only say what each statement, condition
@@ -590,6 +603,10 @@ struct Printer<'a> {
     top_declared: Vec<bool>,
     /// Index of the first line after the header.
     header_end: usize,
+    /// The `// assumes:` line, when printed: its index, its parts, and for
+    /// each part the frame names it is about (`FrameAssumption`), settled
+    /// once the body shows which of them it printed.
+    assumes: Option<(usize, Vec<AssumedPart>)>,
     /// A folded call was not printed by its reader.
     fold_failed: bool,
     /// Types from known prototypes (`library_types`).
@@ -6029,25 +6046,20 @@ impl Printer<'_> {
             ));
         }
         // The inferred-types layer names frame slots although frame
-        // addresses are passed to calls: what that rests on.
-        if self.inferred()
-            && self.decls.escapes_assumed
-            && self
-                .decls
-                .named
-                .iter()
-                .any(|named| matches!(named.place, super::inferred_types::Place::Frame(_)))
-        {
+        // addresses are passed to calls: what that rests on. Only while
+        // the body prints such a name (`settle_assumptions`).
+        let mut frame_parts: Vec<(usize, FrameAssumption)> = Vec::new();
+        let frame_named = self
+            .decls
+            .named
+            .iter()
+            .any(|named| matches!(named.place, super::inferred_types::Place::Frame(_)));
+        if self.inferred() && self.decls.escapes_assumed && frame_named {
+            frame_parts.push((parts.len(), FrameAssumption::Slots));
             parts.push("a callee given a frame address touches only the object there".to_owned());
         }
-        if self.inferred()
-            && self.decls.arithmetic_assumed
-            && self
-                .decls
-                .named
-                .iter()
-                .any(|named| matches!(named.place, super::inferred_types::Place::Frame(_)))
-        {
+        if self.inferred() && self.decls.arithmetic_assumed && frame_named {
+            frame_parts.push((parts.len(), FrameAssumption::Slots));
             parts.push("a variable added to a frame address is never negative".to_owned());
         }
         // Floating-point operators print the operation of the default
@@ -6094,6 +6106,7 @@ impl Printer<'_> {
             );
         }
         if self.inferred() && self.decls.layout_sized {
+            frame_parts.push((parts.len(), FrameAssumption::Sized));
             parts.push(
                 "the size of an object passed by address is bounded by the frame layout".to_owned(),
             );
@@ -6257,6 +6270,21 @@ impl Printer<'_> {
         if !parts.is_empty() {
             let mut line = Line::new(0);
             let text = format!("// assumes: {}", parts.join("; "));
+            let at = self.lines.len();
+            self.assumes = Some((
+                at,
+                parts
+                    .iter()
+                    .enumerate()
+                    .map(|(index, part)| {
+                        let frame = frame_parts
+                            .iter()
+                            .find(|&&(at, _)| at == index)
+                            .map(|&(_, kind)| kind);
+                        (part.clone(), frame)
+                    })
+                    .collect(),
+            ));
             self.token_with(
                 &mut line,
                 &text,
@@ -6267,6 +6295,9 @@ impl Printer<'_> {
                 assumed.first().and_then(|call| call.assumption),
             );
             self.push(line);
+            if self.lines.len() == at {
+                self.assumes = None;
+            }
         }
         // The function's own name, when a table of the binary (or, marked,
         // a vtable slot or a library rule) gives one. A table that names
@@ -6492,6 +6523,79 @@ impl Printer<'_> {
         // Variables shared by several blocks are declared here once the
         // body is printed: `declarations`.
         self.header_end = self.lines.len();
+    }
+
+    /// Drop the parts of the `// assumes:` line about frame names the body
+    /// did not print (a slot named but read nowhere, a frame address whose
+    /// object stayed memory), and the line when nothing is left of it.
+    fn settle_assumptions(&mut self) {
+        let Some((at, parts)) = self.assumes.take() else {
+            return;
+        };
+        // The frame names the body's lines print (a statement built only
+        // to be hidden, such as a register save, prints none).
+        let mut printed: Vec<&str> = Vec::new();
+        for line in self.lines.get(self.header_end..).unwrap_or_default() {
+            for token in &line.tokens {
+                if token.kind == TokenKind::Local
+                    && let Some(text) = line
+                        .text
+                        .get(token.start as usize..token.start as usize + usize::from(token.len))
+                {
+                    printed.push(text);
+                }
+            }
+        }
+        let used = |kind: FrameAssumption| {
+            self.decls.named.iter().any(|named| {
+                matches!(named.place, super::inferred_types::Place::Frame(_))
+                    && (kind == FrameAssumption::Slots || named.array > 0)
+                    && {
+                        let name = named.name();
+                        printed.iter().any(|text| {
+                            text.strip_prefix(name.as_str())
+                                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
+                        })
+                    }
+            })
+        };
+        let kept: Vec<&str> = parts
+            .iter()
+            .filter(|(_, frame)| frame.is_none_or(used))
+            .map(|(part, _)| part.as_str())
+            .collect();
+        if kept.len() == parts.len() || at >= self.lines.len() {
+            return;
+        }
+        let old = self.lines[at].text.len();
+        if kept.is_empty() {
+            self.lines.remove(at);
+            if self.record && at < self.runs.len() {
+                let pieces = self.runs.remove(at);
+                match self.runs.get_mut(at) {
+                    Some(next) => {
+                        let mut joined = pieces;
+                        joined.append(next);
+                        *next = joined;
+                    }
+                    None => {
+                        let mut joined = pieces;
+                        joined.append(&mut self.hidden);
+                        self.hidden = joined;
+                    }
+                }
+            }
+            self.header_end = self.header_end.saturating_sub(1);
+            self.bytes = self.bytes.saturating_sub(old + 1 + 16);
+            return;
+        }
+        let text = format!("// assumes: {}", kept.join("; "));
+        let line = &mut self.lines[at];
+        if let Some(token) = line.tokens.first_mut() {
+            token.len = text.len().min(usize::from(u16::MAX)) as u16;
+        }
+        self.bytes = self.bytes.saturating_sub(old) + text.len();
+        line.text = text;
     }
 
     /// The declarations after the header: the variables that are assigned
@@ -7243,6 +7347,7 @@ fn emit_with(
             fold_failed: false,
             top_declared: vec![false; tree.vars.len()],
             header_end: 0,
+            assumes: None,
             types: rendered.as_ref(),
             readable_text: profile.has_readable_text(),
             inferred_types: profile.has_readable_text() && profile.has_inferred_types(),
@@ -7318,6 +7423,7 @@ fn emit_with(
                 printer.plain(0, "}");
             }
         }
+        printer.settle_assumptions();
         printer.declarations();
         printer
     };

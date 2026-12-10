@@ -1562,3 +1562,29 @@ fn a_frame_buffer_given_to_stat_reads_no_field_through_its_address() {
     assert!(!text.contains(")->st_"), "{text}");
     assert!(text.contains("*(uint64_t*)(rsp - 0x98)"), "{text}");
 }
+
+#[test]
+fn a_frame_buffer_given_as_a_wide_string_is_no_scalar_slot() {
+    // `wcsncpy(rsp + 0x10, rsi, 0x10); return *(uint32_t*)(rsp + 0x10)`:
+    // a pointer to a character is how C passes a string, so the frame
+    // object may be an array of any length; it is never declared as one
+    // `wchar_t`-wide slot.
+    let mut program = Program::new();
+    program
+        .adjust("rsp", -0x58)
+        .address("rdi", "rsp", 0x10)
+        .set("rdx", 0x10)
+        .direct_call(0x9000, CallConvention::SysvAmd64)
+        .load32("rax", "rsp", 0x10)
+        .adjust("rsp", 0x58)
+        .ret();
+    let ir = program.ir();
+    let mut source = Library::new("elf", "x86_64");
+    source.symbols = vec![(0x9000, "wcsncpy", true)];
+    let text = decompile(&ir, &source, profile::current())
+        .decompilation
+        .text();
+    assert!(text.contains("wcsncpy("), "{text}");
+    assert!(!text.contains("uint32_t local_48;"), "{text}");
+    assert!(!text.contains("&local_48"), "{text}");
+}
