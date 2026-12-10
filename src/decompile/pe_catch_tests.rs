@@ -660,7 +660,7 @@ fn elf_function(head: &[u8]) -> FunctionGraph {
 }
 
 #[test]
-fn a_partial_elf_landing_pad_says_so_in_its_own_text() {
+fn a_partial_elf_landing_pad_makes_the_function_partial_and_says_where() {
     let complete = run(&elf_function(&MOV_EAX_1));
     assert_eq!(
         complete.status,
@@ -679,8 +679,8 @@ fn a_partial_elf_landing_pad_says_so_in_its_own_text() {
         complete.text()
     );
 
-    // The pad's jump leaves the decoded blocks: its routine is partial, the
-    // body is not.
+    // The pad's jump leaves the decoded blocks: its routine is partial, and
+    // so is the function, whose code it is; the pad's text says where.
     let mut graph = elf_function(&MOV_EAX_1);
     let cleanup = graph.exception_cleanup.as_mut().unwrap();
     cleanup.blocks[0].instructions[1] = record(
@@ -692,19 +692,25 @@ fn a_partial_elf_landing_pad_says_so_in_its_own_text() {
     cleanup.blocks[0].successors = vec![CONTINUATION + 0x17];
     let now = run(&graph);
     let text = now.text();
-    assert_eq!(now.status, DecompilationStatus::Complete, "{text}");
-    assert!(now.unknowns.is_empty(), "{:?}", now.unknowns);
+    assert_eq!(now.status, DecompilationStatus::Partial, "{text}");
+    assert!(
+        reasons(&now)
+            .iter()
+            .any(|reason| reason.starts_with("in an exception continuation: ")),
+        "{:?}",
+        now.unknowns
+    );
     let pad = text.find("// landing pad 0x140001011").expect("pad notes");
     let partial = text.find("\n// partial: ").expect("the pad's partial line");
     let routine = text.find("landing_pad_140001011(").expect("pad routine");
     assert!(pad < partial && partial < routine, "{text}");
 
     // A pad traversal that is partial makes the routine partial, which
-    // its own text says.
+    // its own text says, and the function.
     let cleanup = graph.exception_cleanup.as_mut().unwrap();
     cleanup.evidence.status = AnalysisStatus::Partial;
     let now = run(&graph);
-    assert_eq!(now.status, DecompilationStatus::Complete, "{}", now.text());
+    assert_eq!(now.status, DecompilationStatus::Partial, "{}", now.text());
     assert!(now.text().contains("\n// partial: "), "{}", now.text());
 
     // Rows left out: the function stays partial with the routine.

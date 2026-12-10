@@ -821,9 +821,9 @@ fn exception_continuations(
 /// The function is complete only when every routine is: a continuation
 /// that could not be cut out of the graph, a routine that is partial and a
 /// text that does not fit are each a reason of the function. A section
-/// with `own_status` (an x86-64 ELF landing pad) prints a partial routine's
-/// first reason as a `// partial:` line of its own and leaves the
-/// function's status to its body.
+/// with `own_status` (an x86-64 ELF landing pad) also prints a partial
+/// routine's first reason as a `// partial:` line of its own, so that the
+/// text says which routine is partial.
 fn with_exception_continuations(
     mut output: Output,
     sections: Vec<pe_catch::Section>,
@@ -1126,23 +1126,21 @@ fn with_exception_continuations(
                 }
                 line
             }));
-        if own_partial {
-            // The routine's own `// partial:` line says it; the function's
-            // status stays that of its body.
-        } else if routine.status != DecompilationStatus::Complete && routine.unknowns.is_empty() {
+        // A partial routine makes the function partial: its code is the
+        // function's. The routine's own `// partial:` line (a landing pad)
+        // also says where.
+        if routine.status != DecompilationStatus::Complete && routine.unknowns.is_empty() {
             output
                 .decompilation
                 .unknown(Some(address), "exception continuation is partial");
         }
-        for unknown in routine.unknowns.into_iter().filter(|_| !own_partial) {
+        for unknown in routine.unknowns {
             output.decompilation.unknown(
                 unknown.address.or(Some(address)),
                 format!("in an exception continuation: {}", unknown.reason),
             );
         }
-        if !own_partial {
-            output.decompilation.omitted_unknowns += routine.omitted_unknowns;
-        }
+        output.decompilation.omitted_unknowns += routine.omitted_unknowns;
         if let (Some(total), Some(part)) =
             (output.decompilation.confidence.as_mut(), routine.confidence)
         {

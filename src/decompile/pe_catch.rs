@@ -159,10 +159,10 @@ pub(crate) struct Section {
     /// What the handler data leaves open about this continuation although
     /// its routine is rendered: each is a reason the function is partial.
     pub open: Vec<String>,
-    /// Whether a partial routine says so in its own text (a `// partial:`
-    /// line after the notes) instead of making the function partial: an
-    /// x86-64 ELF landing pad whose call-site rows were all decoded. The
-    /// function's status is then that of its body.
+    /// Whether a partial routine also says so in its own text (a
+    /// `// partial:` line after the notes): an x86-64 ELF landing pad whose
+    /// call-site rows were all decoded. The function is partial with it
+    /// either way.
     pub own_status: bool,
     /// The call instructions whose exceptions go to this x86-64 ELF
     /// landing pad, ascending: the protected calls the function's body
@@ -295,10 +295,9 @@ fn elf_cleanup(graph: &FunctionGraph) -> Option<&ExceptionCleanup> {
 ///
 /// A pad's routine is entered with nothing known, as a PE continuation's
 /// is. Its warnings are those of the function with the detached traversal's
-/// own unprefixed, and it is partial when that traversal is. Unless
-/// call-site rows with a pad were left out, a partial routine says so in a
-/// `// partial:` line of its own and the function's status stays that of
-/// its body; otherwise the function is partial with it.
+/// own unprefixed, and it is partial when that traversal is. A partial
+/// routine makes the function partial; unless call-site rows with a pad
+/// were left out, it also says so in a `// partial:` line of its own.
 pub(crate) fn elf_sections(graph: &FunctionGraph) -> Vec<Section> {
     let Some(cleanup) = elf_cleanup(graph) else {
         return Vec::new();
