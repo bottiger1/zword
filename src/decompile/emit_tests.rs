@@ -548,7 +548,7 @@ fn a_loop_with_two_entries_falls_back_to_goto_and_keeps_its_trace() {
         }
     }
     // Only the readable-structure layer stores the causes; it counts each
-    // jump the layout made under the cause recorded with the tree.
+    // jump the tree keeps under the cause recorded with the tree.
     assert!(output.decompilation.coverage.goto_causes.is_empty());
     assert!(!output.emitted.as_ref().unwrap().tree.goto_causes.is_empty());
     let current = run_profile(&ir, Some(side("pe", "x86_64")), profile::current());
@@ -562,6 +562,13 @@ fn a_loop_with_two_entries_falls_back_to_goto_and_keeps_its_trace() {
     for cause in &tree.goto_causes {
         assert!(counted.contains_key(cause.name()), "{counted:?}");
     }
+    let printed = current
+        .decompilation
+        .lines
+        .iter()
+        .filter(|line| line.text.trim().starts_with("goto "))
+        .count();
+    assert_eq!(printed, tree.goto_causes.len(), "{counted:?}");
 }
 
 #[test]

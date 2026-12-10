@@ -296,7 +296,8 @@ impl GotoCause {
 #[derive(Debug, Clone)]
 pub struct Tree {
     pub nodes: Vec<Node>,
-    /// The cause of each `goto` the layout made, in the order made.
+    /// The cause of each `goto` the tree holds, in the order the layout
+    /// made them; a jump a later pass dropped is not counted.
     pub goto_causes: Vec<GotoCause>,
     /// Variable of each value, or `NONE`.
     pub var_of: Vec<u32>,
@@ -2292,7 +2293,8 @@ struct Builder<'a> {
     stats: TreeStats,
     budget: Budget,
     scratch: Vec<ValueId>,
-    goto_causes: Vec<GotoCause>,
+    /// Each `goto` made: its block, its target and why.
+    goto_causes: Vec<(BlockId, BlockId, GotoCause)>,
     /// The readability layer of the profile.
     readable: bool,
     /// Lines of the longer region copies the readability layer made, and
@@ -2601,7 +2603,7 @@ impl Builder<'_> {
         self.label_used[target as usize] = true;
         self.stats.gotos += 1;
         let cause = self.goto_cause(from, target);
-        self.goto_causes.push(cause);
+        self.goto_causes.push((from, target, cause));
         out.push(Node::Goto {
             block: from,
             target,
@@ -5332,8 +5334,8 @@ fn build_layout(
             &mut label_used,
             &builder.tail,
             &builder.copied,
+            &mut goto_causes,
         );
-        goto_causes.extend(std::iter::repeat_n(GotoCause::SharedTail, merged as usize));
         // A label an indirect jump may reach stays named.
         let mut kept = vec![false; blocks];
         for block in &function.blocks {
@@ -5395,6 +5397,7 @@ fn build_layout(
         .collect();
     image.sort_unstable();
     image.dedup();
+    let goto_causes = kept_causes(&nodes, goto_causes);
     let tree = Tree {
         image,
         nodes,
@@ -5409,6 +5412,52 @@ fn build_layout(
         stats,
     };
     Ok((tree, tail_copies))
+}
+
+/// The causes of the `goto`s `nodes` still holds, in the order they were
+/// made: each recorded jump counts once for one `goto` of the tree from
+/// the same block to the same target. A jump with no record counts as
+/// `Other`.
+fn kept_causes(nodes: &[Node], made: Vec<(BlockId, BlockId, GotoCause)>) -> Vec<GotoCause> {
+    fn walk(nodes: &[Node], held: &mut HashMap<(BlockId, BlockId), u32>) {
+        for node in nodes {
+            match node {
+                Node::Goto { block, target } => *held.entry((*block, *target)).or_default() += 1,
+                Node::If { then_, else_, .. } => {
+                    walk(then_, held);
+                    walk(else_, held);
+                }
+                Node::While { prelude, body, .. } => {
+                    walk(prelude, held);
+                    walk(body, held);
+                }
+                Node::DoWhile { body, .. } | Node::Loop { body, .. } => walk(body, held),
+                Node::Switch { cases, default, .. } => {
+                    for case in cases {
+                        walk(&case.body, held);
+                    }
+                    if let Some(body) = default {
+                        walk(body, held);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut held = HashMap::new();
+    walk(nodes, &mut held);
+    let mut kept = Vec::new();
+    for (block, target, cause) in made {
+        if let Some(count) = held.get_mut(&(block, target))
+            && *count > 0
+        {
+            *count -= 1;
+            kept.push(cause);
+        }
+    }
+    let unrecorded: u32 = held.values().sum();
+    kept.extend(std::iter::repeat_n(GotoCause::Other, unrecorded as usize));
+    kept
 }
 
 /// How many nodes `nodes` holds, nested ones included, counting no

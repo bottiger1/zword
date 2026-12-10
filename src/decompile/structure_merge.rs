@@ -73,6 +73,7 @@ pub(crate) fn merge_tails(
     label_used: &mut [bool],
     tail: &[bool],
     copied: &[bool],
+    causes: &mut Vec<(BlockId, BlockId, super::emit::GotoCause)>,
 ) -> u32 {
     // A copy's label: dropped where a jump of the layout names the block
     // (that label stands where the block is laid out), kept unnamed
@@ -116,6 +117,7 @@ pub(crate) fn merge_tails(
                 block: site.from,
                 target: block,
             });
+            causes.push((site.from, block, super::emit::GotoCause::SharedTail));
             merged += 1;
         }
         label_used[block as usize] = true;

@@ -41,7 +41,7 @@ fn repeated_tail_copies_become_jumps_to_the_least_nested_one() {
     nodes.extend(tail_copy());
     let mut used = vec![false; 8];
     let copied = vec![false; 8];
-    let merged = merge_tails(&mut nodes, &mut used, &[false; 8], &copied);
+    let merged = merge_tails(&mut nodes, &mut used, &[false; 8], &copied, &mut Vec::new());
     assert_eq!(merged, 2);
     assert!(used[5]);
     // The top-level copy is kept with its label; both arms jump to it.
@@ -78,7 +78,13 @@ fn short_tails_and_copies_that_fall_through_stay() {
     let mut used = vec![false; 8];
     let before = nodes.clone();
     assert_eq!(
-        merge_tails(&mut nodes, &mut used, &[false; 8], &[false; 8]),
+        merge_tails(
+            &mut nodes,
+            &mut used,
+            &[false; 8],
+            &[false; 8],
+            &mut Vec::new()
+        ),
         0
     );
     assert_eq!(nodes, before);
@@ -86,7 +92,13 @@ fn short_tails_and_copies_that_fall_through_stay() {
     let open = vec![Node::Label(5), effect(1), effect(2), effect(3)];
     let mut nodes = vec![branch(0, 10, open.clone()), branch(1, 11, open)];
     assert_eq!(
-        merge_tails(&mut nodes, &mut used, &[false; 8], &[false; 8]),
+        merge_tails(
+            &mut nodes,
+            &mut used,
+            &[false; 8],
+            &[false; 8],
+            &mut Vec::new()
+        ),
         0
     );
 }
@@ -97,7 +109,13 @@ fn arms_printed_as_one_condition_are_not_replaced() {
     let mut nodes = vec![branch(0, 10, tail_copy()), branch(1, 11, tail_copy())];
     let mut used = vec![false; 8];
     assert_eq!(
-        merge_tails(&mut nodes, &mut used, &[false; 8], &[false; 8]),
+        merge_tails(
+            &mut nodes,
+            &mut used,
+            &[false; 8],
+            &[false; 8],
+            &mut Vec::new()
+        ),
         0
     );
 }
