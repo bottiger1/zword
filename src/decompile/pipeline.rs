@@ -1838,13 +1838,6 @@ pub(crate) fn native(
                 let unread = (profile.has_return_types() && profile.has_library_types())
                     .then(|| super::return_uses::forget_unread_result(&ir, &mut function, callees))
                     .flatten();
-                // The readable-declarations layer: a function whose own
-                // symbol says it returns nothing leaves no result.
-                let own_no_result = (unread.is_none()
-                    && side.is_some()
-                    && profile.has_readable_declarations())
-                .then(|| super::readable_declarations::forget_own_result(&mut function, callees))
-                .flatten();
                 let convention = calls::function_convention(&ir, side.as_ref());
                 // A Microsoft x64 function that reads an XMM argument
                 // register declares it whatever its profile renders: the
@@ -1857,7 +1850,7 @@ pub(crate) fn native(
                         || sysv_float
                         || convention == Some(crate::ir::CallConvention::MicrosoftX64),
                 );
-                if unread.is_some() || own_no_result.is_some() {
+                if unread.is_some() {
                     // Its tail calls hand on no result either.
                     summary.returns = summary::Returns::Nothing;
                 }
@@ -1902,7 +1895,6 @@ pub(crate) fn native(
                         );
                         typing.forgot_void_results(forgotten.clone());
                         typing.unread_by_callers(unread.clone());
-                        typing.own_symbol_no_result(own_no_result.clone());
                         typing
                     });
                 match emit_text::emit_typed(

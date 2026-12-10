@@ -34,7 +34,7 @@
 //! key.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex, OnceLock},
@@ -3819,12 +3819,25 @@ impl Builder {
         let bound_functions = self.bound_functions();
         let structor_twins = self.structor_twins();
         let itanium = self.format == "elf" && image.info.architecture == "x86_64";
+        // Only an import stub's name is proof of what a call to it runs:
+        // the loader binds it by that name. A function the image defines
+        // may share its code with others (identical-code folding) whose
+        // names a stripped image no longer shows, and some may return a
+        // value.
         let no_result = if itanium {
-            no_result_names(
+            let defined: HashSet<u64> = self
+                .candidates
+                .iter()
+                .filter(|(_, source, _, _)| *source != NameSource::ImportStub)
+                .map(|(address, ..)| *address)
+                .collect();
+            let mut found = no_result_names(
                 self.candidates
                     .iter()
                     .map(|(address, _, raw, _)| (*address, raw.as_str())),
-            )
+            );
+            found.retain(|address, _| !defined.contains(address));
+            found
         } else {
             HashMap::new()
         };

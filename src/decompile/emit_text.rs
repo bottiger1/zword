@@ -651,6 +651,9 @@ struct Printer<'a> {
     /// The readable-declarations layer and a `void` definition: a tail
     /// call prints as `f(...); return;`, as C allows in a `void` function.
     void_tail_calls: bool,
+    /// The return-types layer's `void`: the call sites and ELF lifecycle
+    /// slots that reach the function, none of which reads its result.
+    void_callers: Option<(usize, usize)>,
     /// Why each indirect jump with inferred destinations is not a switch
     /// (`switch::Refusal`), printed beside them; empty when not shown.
     refusals: std::collections::HashMap<BlockId, switch::Refusal>,
@@ -6460,6 +6463,46 @@ impl Printer<'_> {
                 if assumed.len() == 1 { "" } else { "s" }
             ));
         }
+        // Why a function is declared `void`, beside the declaration.
+        let plural = |count: usize| if count == 1 { "" } else { "s" };
+        if let Some((sites, slots)) = self.void_callers {
+            parts.push(format!(
+                "declared void: no caller the image shows reads its result ({sites} call site{}{}) and nothing else in it is seen to take the function's address",
+                plural(sites),
+                if slots == 0 {
+                    String::new()
+                } else {
+                    format!(", {slots} ELF lifecycle slot{}", plural(slots))
+                }
+            ));
+        } else if let Some(void) = &self.void_return {
+            let mut names: Vec<&str> = void.via.iter().map(|callee| callee.name.as_str()).collect();
+            names.extend(void.own.as_deref());
+            names.sort_unstable();
+            names.dedup();
+            parts.push(format!(
+                "declared void: every exit leaves no value or what a callee that returns nothing left ({})",
+                names.join(", ")
+            ));
+        }
+        // A call of a function of the image whose reads show no argument
+        // prints `(?)`: the reads are a lower bound, so it may take
+        // arguments this function received, and the parameters below list
+        // only what its own code reads.
+        if self.explicit_call_arguments
+            && self.calls.calls.iter().any(|call| {
+                call.import.is_none()
+                    && call.target.is_some()
+                    && call.arity == Source::Heuristic
+                    && call.args.is_empty()
+                    && !call.hide_arguments
+            })
+        {
+            parts.push(
+                "a call shown with `(?)` may take arguments this function received; its parameters list only the registers its own code reads"
+                    .to_owned(),
+            );
+        }
         // The inferred-types layer names frame slots although frame
         // addresses are passed to calls: what that rests on. Only while
         // the body prints such a name (`settle_assumptions`).
@@ -7828,6 +7871,10 @@ fn emit_with(
                 && profile.has_exact_casts(),
             void_return: void_return.clone(),
             void_tail_calls,
+            void_callers: types
+                .filter(|_| profile.has_return_types())
+                .and_then(|types| types.void_exits().unread.as_ref())
+                .map(|unread| (unread.calls.len(), unread.lifecycle.len())),
             refusals: if profile.has_readable_structure() {
                 refusals.clone()
             } else {
@@ -8041,11 +8088,7 @@ fn emit_with(
         .filter(|_| profile.has_readable_declarations())
         .map(|types| types.void_exits().forgotten.clone())
         .unwrap_or_default();
-    let own_symbol = types
-        .filter(|_| profile.has_readable_declarations())
-        .and_then(|types| types.void_exits().own_symbol.clone());
     let void_header = void_return.is_some()
-        || own_symbol.is_some()
         || (!forgotten.is_empty() && matches!(summary.returns, Returns::Nothing));
     if void_header {
         let mut via: Vec<super::library_types::VoidCallee> = forgotten;
@@ -8057,24 +8100,17 @@ fn emit_with(
             }
         }
         let own = void_return.as_ref().and_then(|void| void.own.clone());
-        let by_symbol =
-            own.is_some() || own_symbol.is_some() || via.iter().any(|callee| callee.by_symbol);
+        let by_symbol = own.is_some() || via.iter().any(|callee| callee.by_symbol);
         let mut names: Vec<String> = via.iter().map(|callee| callee.name.clone()).collect();
         names.extend(own.clone());
-        names.extend(own_symbol.clone());
         names.sort();
         names.dedup();
-        let role = match (&own_symbol, &own, via.is_empty()) {
-            (Some(own), ..) => format!(
-                "the function's own symbol ({own}) says it returns nothing: a void result it encodes, an operator delete, or a constructor or destructor under the generic Itanium C++ ABI"
-            ),
-            (None, Some(own), true) => {
-                format!("the function's own prototype ({own}) declares no result")
-            }
-            (None, Some(own), false) => format!(
+        let role = match (&own, via.is_empty()) {
+            (Some(own), true) => format!("the function's own prototype ({own}) declares no result"),
+            (Some(own), false) => format!(
                 "every exit leaves no value or what a void callee left; the function's own prototype ({own}) declares no result"
             ),
-            (None, None, _) => "every exit leaves no value or what a void callee left".to_owned(),
+            (None, _) => "every exit leaves no value or what a void callee left".to_owned(),
         };
         let report = library_types.get_or_insert_with(|| super::library_types::LibraryTypes {
             basis: "inferred".to_owned(),
@@ -8088,10 +8124,7 @@ fn emit_with(
             // A callee whose own text is `void` (the callee-types layer) is
             // inferred: it names the source unless the function's own
             // prototype documents the result.
-            source: if own.is_none()
-                && own_symbol.is_none()
-                && via.iter().any(|callee| callee.from_body)
-            {
+            source: if own.is_none() && via.iter().any(|callee| callee.from_body) {
                 "callee_body"
             } else if by_symbol {
                 "symbol"
@@ -8129,7 +8162,7 @@ fn emit_with(
                 .collect(),
             role: if !unread.lifecycle.is_empty() {
                 format!(
-                    "the loader calls it from the ELF lifecycle array slot{} {} and ignores the result; every call in the image ({sites} site{}) overwrites the result registers before reading them{}; nothing else in the image may take the function's address",
+                    "the loader calls it from the ELF lifecycle array slot{} {} and ignores the result; every call in the image ({sites} site{}) overwrites the result registers before reading them{}; no other reference to the function's address is seen (address computations, absolute words, relocations)",
                     if unread.lifecycle.len() == 1 { "" } else { "s" },
                     unread
                         .lifecycle
@@ -8154,12 +8187,12 @@ fn emit_with(
                 )
             } else if unread.via.is_empty() {
                 format!(
-                    "every call in the image ({sites} site{}) overwrites the result registers before reading them, and nothing in the image may take the function's address",
+                    "every call in the image ({sites} site{}) overwrites the result registers before reading them, and no other reference to the function's address is seen (address computations, absolute words, relocations)",
                     if sites == 1 { "" } else { "s" }
                 )
             } else {
                 format!(
-                    "every call in the image ({sites} site{}) overwrites the result registers before reading them or hands them on to the callers of {}, whose results are unread in the same way; nothing in the image may take the function's address",
+                    "every call in the image ({sites} site{}) overwrites the result registers before reading them or hands them on to the callers of {}, whose results are unread in the same way; no other reference to the function's address is seen (address computations, absolute words, relocations)",
                     if sites == 1 { "" } else { "s" },
                     unread
                         .via

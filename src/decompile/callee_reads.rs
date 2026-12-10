@@ -11,9 +11,10 @@
 //! register the body only hands on to another function of the image (as
 //! the same argument register of a call under the same convention, or
 //! still in place at a direct tail jump) counts when that function reads
-//! it, followed a bounded number of steps. Nothing else counts: a register
-//! merely observed at a return, a register handed to an import, or a
-//! register the body never mentions.
+//! it, followed a bounded number of steps, and so does one returned in RAX
+//! (`mov rax, rdi; ret`), whose value the caller receives. Nothing else
+//! counts: another register merely observed at a return, a register handed
+//! to an import, or a register the body never mentions.
 //!
 //! All of it is a lower bound. A traversal or a build stopped by a limit
 //! reports what it saw; a callee that cannot be analysed has no answer. A
@@ -298,6 +299,20 @@ pub fn body_reads(
     if !variadic {
         for &value in &stored {
             mark(value, &mut used, &mut work);
+        }
+    }
+    // A return hands RAX back to the caller: an argument register's entry
+    // value returned there (`mov rax, rdi; ret`) is read, as the result
+    // depends on it. Other observed registers at a return are not.
+    if let Some(rax) = var_of("rax") {
+        for block in &function.blocks {
+            if let Terminator::Return { values, .. } = &block.term {
+                for &(loc, value) in values {
+                    if usize::from(loc.var()) == rax {
+                        mark(value, &mut used, &mut work);
+                    }
+                }
+            }
         }
     }
     while let Some(id) = work.pop() {

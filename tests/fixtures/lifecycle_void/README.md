@@ -6,12 +6,16 @@ symbols kept). It is never run.
 
 | Function | Address | Code |
 |---|---|---|
-| `note` | 0x1400 | returns a value |
-| `setup` | 0x1420 | in `.init_array` (slot 0x2490); ends with a tail call of `note` |
-| `teardown` | 0x1440 | in `.fini_array` (slot 0x24a0); stores after its call of `note` |
-| `hooked` | 0x1460 | in `.init_array` (slot 0x2498), and `g_hook` holds its address too |
-| `entry` | 0x1470 | exported; calls through `g_hook` |
+| `note` | 0x1440 | returns a value |
+| `setup` | 0x1460 | in `.init_array` (slot 0x24f8); ends with a tail call of `note` |
+| `teardown` | 0x1480 | in `.fini_array` (slot 0x2510); stores after its call of `note` |
+| `hooked` | 0x14a0 | in `.init_array` (slot 0x2500), and `g_hook` holds its address too |
+| `again` | 0x14b0 | in `.init_array` (slot 0x2508); stores after its call of `note`; `entry` calls it and ignores the result |
+| `entry` | 0x14d0 | exported; calls through `g_hook`, then `again` |
 
 The loader calls the functions of the lifecycle arrays and ignores their
-results, so `setup` and `teardown` are `void`; `hooked` may be called
-through `g_hook` by code that reads its result.
+results, but a function no instruction calls may still be reached through
+references the scan does not see (a table of 32-bit offsets, say), so the
+slots alone prove nothing: `setup` and `teardown` keep their results. `again`
+has a direct call that ignores the result besides its slot, so it is `void`;
+`hooked` may be called through `g_hook` by code that reads its result.

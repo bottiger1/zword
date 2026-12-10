@@ -145,6 +145,40 @@ fn a_function_whose_address_may_be_taken_has_no_answer() {
     assert_eq!(index.unread_result(0x1000 + CALLEE), None);
 }
 
+/// The words of a mapped ELF header and program header table take no
+/// address: the code segment's program header names its first function.
+#[test]
+fn the_mapped_elf_headers_take_no_address() {
+    let mut header = vec![0u8; 0x40 + 0x38];
+    header[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    header[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes());
+    header[0x36..0x38].copy_from_slice(&0x38u16.to_le_bytes());
+    header[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes());
+    // p_vaddr and p_paddr of the one program header.
+    header[0x50..0x58].copy_from_slice(&(0x1000 + CALLEE).to_le_bytes());
+    header[0x58..0x60].copy_from_slice(&(0x1000 + CALLEE).to_le_bytes());
+    let words: HashSet<u64> = elf_header_words(0, &header).into_iter().collect();
+    assert!(words.contains(&0x50) && words.contains(&0x58) && words.contains(&0x74));
+    assert!(!words.contains(&0x78));
+    let scanned = |skipped: &HashSet<u64>| {
+        CallerIndex::scan_skipping(
+            code(0x1000, &[0x31, 0xc0, 0xc3], &[]),
+            &[(0, header.clone())],
+            None,
+            0,
+            skipped,
+        )
+        .unread_result(0x1000 + CALLEE)
+    };
+    assert!(scanned(&words).is_some());
+    // Not skipped, the same words are a pointer.
+    assert_eq!(scanned(&HashSet::new()), None);
+    // Without the magic the bytes are data.
+    let mut plain = header.clone();
+    plain[0] = 0;
+    assert!(elf_header_words(0, &plain).is_empty());
+}
+
 #[test]
 fn a_32_bit_immediate_takes_an_address_only_at_a_fixed_low_base() {
     // mov edi, f at a fixed base below 4 GiB.
@@ -511,8 +545,9 @@ fn a_write_of_rax_only_a_return_observes_is_a_result() {
     ]));
     // Counter-cases. The call's own result reaches the return.
     assert!(!dedicated(vec![coded(0, &[], &["e800000000", "c3"])]));
-    // A load (a discarded volatile read).
-    assert!(!dedicated(vec![coded(0, &[], &["8b07", "c3"])]));
+    // A load only a return observes: a result, or a discarded volatile
+    // read that the text must keep.
+    assert!(dedicated(vec![coded(0, &[], &["8b07", "c3"])]));
     // A register pop.
     assert!(!dedicated(vec![coded(0, &[], &["58", "c3"])]));
     // The value is stored before the return: mov eax, 1; mov [rdi], eax.

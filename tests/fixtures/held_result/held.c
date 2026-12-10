@@ -36,3 +36,18 @@ EXPORT long entry(long value) {
     dropped(value);
     return g_total;
 }
+
+// Hands its argument on to an import only: what the import reads is not
+// known, so `pass_on`'s reads show no argument, and `via`, which hands
+// its own argument on unchanged, calls it as `pass_on(?)`.
+extern long ext_read(long value);
+
+HIDDEN long pass_on(long value) {
+    return ext_read(value);
+}
+
+EXPORT long via(long value) {
+    long result = pass_on(value);
+    g_last = result;
+    return result;
+}

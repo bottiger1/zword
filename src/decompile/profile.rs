@@ -177,8 +177,9 @@ impl PassSet {
     pub const NAMES: Self = Self(1 << 28);
     /// Return types read from the callers (`return_uses`): a function every
     /// caller of which in the image overwrites the result registers before
-    /// reading them, whose address nothing in the image may take and to
-    /// whose entry nothing but its own code jumps, is declared `void` and
+    /// reading them, with no other reference to its address seen (address
+    /// computations, absolute words, relocations) and to whose entry
+    /// nothing but its own code jumps, is declared `void` and
     /// its returns show no value. Archived profiles keep their old text.
     /// Applied last, over `NAMES` (profile bit 36).
     pub const RETURN_TYPES: Self = Self(1 << 29);

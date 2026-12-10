@@ -1397,10 +1397,12 @@ fn a_register_a_callee_zeroes_is_no_argument_of_it() {
 }
 
 /// `tests/fixtures/lifecycle_void` (see its README): a function the
-/// loader calls from an ELF lifecycle array, and nothing else may call,
-/// leaves no result; one whose address is also held elsewhere keeps its.
+/// loader calls from an ELF lifecycle array, and that the image also calls
+/// directly without reading the result, leaves no result; one the image
+/// never calls directly, or whose address is also held elsewhere, keeps
+/// its result.
 #[test]
-fn a_function_only_the_lifecycle_arrays_call_is_void() {
+fn lifecycle_slots_add_to_unread_direct_calls() {
     let bytes = fs::read(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lifecycle_void/life.so"),
     )
@@ -1408,10 +1410,11 @@ fn a_function_only_the_lifecycle_arrays_call_is_void() {
     let cold = Cold::new("onecall-lifecycle-void", &bytes);
     let rows = sweep_export(&cold, "store", "rows.tsv", false);
     for (address, header) in [
-        ("0x1400", "uint64_t note("),
-        ("0x1420", "void setup("),
-        ("0x1440", "void teardown("),
-        ("0x1460", "uint64_t hooked("),
+        ("0x1440", "uint64_t note("),
+        ("0x1460", "uint64_t setup("),
+        ("0x1480", "uint64_t teardown("),
+        ("0x14a0", "uint64_t hooked("),
+        ("0x14b0", "void again("),
     ] {
         let (_, status, text, _) = rows
             .iter()
@@ -1436,9 +1439,9 @@ fn a_result_written_for_the_return_alone_survives_unread_callers() {
     let cold = Cold::new("onecall-held-result", &bytes);
     let rows = sweep_export(&cold, "store", "rows.tsv", false);
     for (address, header, returned) in [
-        ("0x13c0", "uint64_t held(", Some("    return v1;")),
-        ("0x13f0", "uint64_t one(", Some("    return 1;")),
-        ("0x1400", "void dropped(", None),
+        ("0x1480", "uint64_t held(", Some("    return v1;")),
+        ("0x14b0", "uint64_t one(", Some("    return 1;")),
+        ("0x14c0", "void dropped(", None),
     ] {
         let (_, status, text, _) = rows
             .iter()
@@ -1456,45 +1459,47 @@ fn a_result_written_for_the_return_alone_survives_unread_callers() {
             );
         }
     }
+    // The evidence of the void declaration is in the text.
+    let dropped = &rows.iter().find(|row| row.0 == "0x14c0").unwrap().2;
+    assert!(
+        dropped.contains("declared void: no caller the image shows reads its result (1 call site)"),
+        "{dropped}"
+    );
+    // A call whose callee's reads are a lower bound prints `(?)`, and the
+    // caller's declaration says its parameters may be incomplete.
+    let via = &rows.iter().find(|row| row.0 == "0x1520").unwrap().2;
+    assert!(via.contains("pass_on(?)"), "{via}");
+    assert!(
+        via.contains("a call shown with `(?)` may take arguments this function received"),
+        "{via}"
+    );
 }
 
-/// `tests/fixtures/symbol_void` (see its README): a function whose own
-/// Itanium symbol says it returns nothing is `void` whatever it leaves in
-/// RAX, and so is one that tail-calls such a function, through a PLT stub
-/// or as an import; a tail call of a C import that returns a value keeps
-/// the result. A constructor or destructor counts only in an image that
-/// needs glibc, whose C++ ABI on x86-64 returns nothing from them.
+/// `tests/fixtures/symbol_void` (see its README): a tail call of an import
+/// whose Itanium symbol says it returns nothing (`operator delete`, through
+/// a PLT stub or the GOT) leaves the caller no result; a tail call of a C
+/// import that returns a value keeps it. The symbols of functions the image
+/// defines prove nothing (identical-code folding may give their code to a
+/// function that returns a value): constructors, destructors and a void
+/// template that end with another call's result keep it. `relay` is void
+/// because its one caller ignores its result.
 #[test]
 fn a_function_whose_symbol_says_it_returns_nothing_is_void() {
     // note, Box::Box (exported), Box::~Box, Box::~Box (deleting), relay,
     // drop, span, keep<long>.
+    let expected = [false, false, false, true, true, true, false, false];
     let libc = [
-        ("0x1620", false),
-        ("0x1640", true),
-        ("0x1660", true),
-        ("0x1680", true),
-        ("0x16b0", true),
-        ("0x1720", true),
-        ("0x1740", false),
-        ("0x1760", true),
+        "0x1620", "0x1640", "0x1660", "0x1680", "0x16b0", "0x1720", "0x1740", "0x1760",
     ];
-    for (file, functions) in [
+    let nolibc = [
+        "0x15e0", "0x1600", "0x1620", "0x1640", "0x1670", "0x16e0", "0x1700", "0x1720",
+    ];
+    for (file, addresses) in [
         ("box.so", libc),
         ("box_noplt.so", libc),
-        (
-            "box_nolibc.so",
-            [
-                ("0x15e0", false),
-                ("0x1600", false),
-                ("0x1620", false),
-                ("0x1640", true),
-                ("0x1670", true),
-                ("0x16e0", true),
-                ("0x1700", false),
-                ("0x1720", true),
-            ],
-        ),
+        ("box_nolibc.so", nolibc),
     ] {
+        let functions = addresses.into_iter().zip(expected);
         let bytes = fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/symbol_void")
@@ -1522,6 +1527,107 @@ fn a_function_whose_symbol_says_it_returns_nothing_is_void() {
                 assert!(!text.contains("return note("), "{file} {address}: {text}");
             }
         }
+    }
+}
+
+/// `tests/fixtures/void_proofs` (see its README): counter-examples to
+/// `void` and parameter claims. Each function in the table returns a value
+/// or takes an argument; a text that declares it `void` or `()` is wrong.
+/// The first function of a code segment, whose one caller ignores its
+/// result, is `void`.
+#[test]
+fn functions_that_return_a_value_are_not_declared_void() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/void_proofs");
+    for (file, address, header, line) in [
+        // Folded with a value-returning function: the template's void
+        // symbol is no proof.
+        ("icf_s.so", "0x1300", "uint64_t ", "return "),
+        ("icf_s.so", "0x12f0", "uint64_t ", "    return v1;"),
+        ("icf_ctor_s.so", "0x1320", "uint64_t ", "return "),
+        // Reached through a table of 32-bit offsets besides .init_array.
+        (
+            "lifecycle_reltab.so",
+            "0x13f0",
+            "uint64_t ",
+            "    return v1;",
+        ),
+        // Volatile loads stay in the text.
+        ("volatile_drop.so", "0x13e0", "uint64_t ", "g_status"),
+        (
+            "volatile_drop_lifecycle.so",
+            "0x13e0",
+            "uint64_t ",
+            "g_total",
+        ),
+        (
+            "volatile_drop_lifecycle.so",
+            "0x13f0",
+            "uint64_t ",
+            "    return *(uint64_t*)&plainv",
+        ),
+        // A register returned unchanged is read: the wrappers take it.
+        (
+            "returned_arg.so",
+            "0x1340",
+            "uint64_t low_of(uint64_t rdi)",
+            "rdi",
+        ),
+        (
+            "returned_arg.so",
+            "0x1350",
+            "uint64_t twice(uint64_t rdi)",
+            "low_of(rdi)",
+        ),
+        (
+            "returned_arg.so",
+            "0x1360",
+            "uint64_t same(uint64_t rdi)",
+            "low_of(rdi)",
+        ),
+    ] {
+        let bytes = fs::read(dir.join(file)).unwrap();
+        let cold = Cold::new(&format!("onecall-void-proofs-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", false);
+        let (_, status, text, _) = rows
+            .iter()
+            .find(|row| row.0 == address)
+            .unwrap_or_else(|| panic!("{file}: no row {address}"));
+        assert_eq!(status, "complete", "{file} {address}: {text}");
+        let declaration = text
+            .lines()
+            .find(|line| line.ends_with(" {") && line.contains('(') && !line.starts_with(' '))
+            .unwrap_or_else(|| panic!("{file} {address}: {text}"));
+        assert!(declaration.starts_with(header), "{file} {address}: {text}");
+        assert!(text.contains(line), "{file} {address}: {text}");
+        assert!(!text.contains("(?)"), "{file} {address}: {text}");
+    }
+    // The program header that maps the code segment names its first
+    // function: no reference that keeps the result.
+    let bytes = fs::read(dir.join("first_function.so")).unwrap();
+    let cold = Cold::new("onecall-void-proofs-first", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", false);
+    let (_, status, text, _) = rows.iter().find(|row| row.0 == "0x1350").unwrap();
+    assert_eq!(status, "complete", "{text}");
+    assert!(text.contains("\nvoid first() {"), "{text}");
+    // The PE build: the exported wrappers take the argument too.
+    let bytes = fs::read(dir.join("returned_arg.dll")).unwrap();
+    let cold = Cold::new("onecall-void-proofs-dll", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", false);
+    for name in ["twice(", "same("] {
+        let (_, _, text, _) = rows
+            .iter()
+            .find(|row| {
+                row.2
+                    .lines()
+                    .any(|line| line.contains(name) && line.ends_with(" {"))
+            })
+            .unwrap_or_else(|| panic!("no row declares {name}"));
+        let declaration = text
+            .lines()
+            .find(|line| line.contains(name) && line.ends_with(" {"))
+            .unwrap();
+        assert!(!declaration.contains(&format!("{name})")), "{text}");
+        assert!(!text.contains("(?)"), "{text}");
     }
 }
 

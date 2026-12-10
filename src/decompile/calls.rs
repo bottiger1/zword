@@ -283,13 +283,16 @@ pub trait CalleeSource {
         false
     }
 
-    /// The name of a function of the image (`Callee::Address`) or of the
-    /// import a slot binds (`Callee::Slot`) when every symbol naming it is
-    /// an Itanium C++ symbol that says it returns nothing under the image's
-    /// ABI: a `void` result the symbol encodes, an `operator delete`, or a
-    /// constructor or destructor where the ABI leaves no result
-    /// (`classes::demangle::itanium_no_result`). A function of the image
-    /// and the address alone.
+    /// The name of an import (`Callee::Import`, the import a slot binds,
+    /// `Callee::Slot`, or an import stub at `Callee::Address`) when every
+    /// symbol naming it is an Itanium C++ symbol that says it returns
+    /// nothing under the image's ABI: a `void` result the symbol encodes,
+    /// an `operator delete`, or a constructor or destructor where the ABI
+    /// leaves no result (`classes::demangle::itanium_no_result`). Only an
+    /// import's name is proof of what a call runs (the loader binds it by
+    /// name); a function the image defines may share its code with
+    /// functions that return a value (identical-code folding), so its
+    /// symbols answer nothing.
     fn symbol_no_result(&self, _callee: &Callee<'_>) -> Option<String> {
         None
     }

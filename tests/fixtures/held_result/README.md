@@ -6,12 +6,18 @@ symbols kept). It is never run.
 
 | Function | Address | Code |
 |---|---|---|
-| `note` | 0x13a0 | returns a value |
-| `held` | 0x13c0 | keeps the first result of `note` in RBX across a second call, then `mov rax, rbx` before `ret` |
-| `one` | 0x13f0 | `mov eax, 1` after its call of `note` |
-| `dropped` | 0x1400 | returns nothing; RAX still holds what `note` returned |
-| `entry` | 0x1420 | exported; calls the three and reads none of their results |
+| `note` | 0x1460 | returns a value |
+| `held` | 0x1480 | keeps the first result of `note` in RBX across a second call, then `mov rax, rbx` before `ret` |
+| `one` | 0x14b0 | `mov eax, 1` after its call of `note` |
+| `dropped` | 0x14c0 | returns nothing; RAX still holds what `note` returned |
+| `entry` | 0x14e0 | exported; calls the three and reads none of their results |
+| `pass_on` | 0x1510 | hands its argument on to the import `ext_read` only |
+| `via` | 0x1520 | exported; calls `pass_on` with its own argument unchanged |
 
 No caller reads the results of `held`, `one` and `dropped`, but only
 `dropped` returns nothing: the other two write RAX for their returns alone,
 which a compiler does only for a value the function returns.
+
+`pass_on`'s reads show no argument (what an import reads is not known), so
+the call in `via` prints `pass_on(?)`, and `via`'s declaration says that it
+lists only the registers its own code reads.

@@ -679,9 +679,6 @@ pub struct VoidExits {
     /// The call sites of the image, every one of which ignores the
     /// function's result (the return-types layer, `return_uses`).
     pub unread: Option<super::return_uses::UnreadResult>,
-    /// The function's own Itanium symbol says it returns nothing
-    /// (`readable_declarations::forget_own_result`): its name.
-    pub own_symbol: Option<String>,
 }
 
 impl Typing {
@@ -701,12 +698,6 @@ impl Typing {
     /// function's result (`return_uses::forget_unread_result`).
     pub fn unread_by_callers(&mut self, unread: Option<super::return_uses::UnreadResult>) {
         self.void_exits.unread = unread;
-    }
-
-    /// Record that the function's own symbol says it returns nothing
-    /// (`readable_declarations::forget_own_result`).
-    pub fn own_symbol_no_result(&mut self, name: Option<String>) {
-        self.void_exits.own_symbol = name;
     }
 
     /// The library types the function's text gives the parameters in the

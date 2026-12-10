@@ -33,7 +33,9 @@
 //!   the loader calls each entry of these arrays and ignores what it
 //!   returns, so such a slot is a call site that reads no result, and
 //!   neither the slot's word nor its relocation (nor that relocation's
-//!   addend word in the table) takes the address.
+//!   addend word in the table) takes the address. The slots only add to
+//!   direct call sites: a function with none gets no answer, since code
+//!   may reach it through references the scan does not see.
 //!
 //! At each call site the instructions after the call are followed on every
 //! path (both arms of a branch, direct jumps, at most [`MAX_STEPS`]
@@ -283,6 +285,32 @@ fn pe_range_words(data: &[(u64, Vec<u8>)], pe: &PeLayout) -> HashSet<u64> {
     words
 }
 
+/// The data words (every four bytes) of a mapped little-endian ELF64
+/// header and its program header table, when `bytes`, mapped at `start`,
+/// begin with one.
+fn elf_header_words(start: u64, bytes: &[u8]) -> Vec<u64> {
+    const HEADER: u64 = 64;
+    if bytes.len() < HEADER as usize || !bytes.starts_with(b"\x7fELF\x02\x01") {
+        return Vec::new();
+    }
+    let word = |at: usize, size: usize| -> u64 {
+        bytes[at..at + size]
+            .iter()
+            .rev()
+            .fold(0, |value, &byte| value << 8 | u64::from(byte))
+    };
+    let (phoff, entry_size, count) = (word(0x20, 8), word(0x36, 2), word(0x38, 2));
+    let table = phoff
+        .checked_add(entry_size * count)
+        .filter(|&end| end <= bytes.len() as u64)
+        .map_or(0..0, |end| phoff & !3..end);
+    (0..HEADER)
+        .chain(table)
+        .filter(|offset| offset % 4 == 0)
+        .map(|offset| start.wrapping_add(offset))
+        .collect()
+}
+
 impl CallerIndex {
     /// The index of an x86-64 PE or ELF image; `None` for any other image,
     /// or when a bound is reached or a read fails (no answer is then
@@ -384,6 +412,15 @@ impl CallerIndex {
                 .filter(|(_, slot, _)| slots.contains(slot))
                 .map(|(row, _, _)| row + 16),
         );
+        // The ELF header and program header table mapped at the start of
+        // the first segment describe the image, not its data: a segment
+        // that starts with the code names the first function.
+        if pe.is_none() {
+            skipped.extend(
+                data.iter()
+                    .flat_map(|(start, bytes)| elf_header_words(*start, bytes)),
+            );
+        }
         let mut index = Self::scan_skipping(code, &data, pe.as_ref(), lowest, &skipped);
         index.lifecycle = lifecycle;
         index.lifecycle.sort_unstable();
@@ -785,7 +822,11 @@ impl CallerIndex {
             .iter()
             .map(|&(_, slot)| slot)
             .collect();
-        if (sites.is_empty() && lifecycle.is_empty()) || sites.len() > MAX_CALL_SITES {
+        // Lifecycle slots only add to call sites the image shows: a
+        // function no instruction calls may be reached in ways the scan
+        // does not see (a table of 32-bit offsets from some base), so the
+        // loader's slots alone are no evidence that every caller is known.
+        if sites.is_empty() || sites.len() > MAX_CALL_SITES {
             return None;
         }
         let jumps = targeted(&self.jumps, entry);
@@ -1406,8 +1447,10 @@ pub(crate) fn forget_unread_result(
 /// function that returns nothing, so the function returns a value whether
 /// or not its callers read it. A write that also sets flags counts only in
 /// a block that ends in the return with nothing reading flags after it. A
-/// write that reads memory (a discarded `volatile` read) never counts, nor
-/// does a register pop. Calls and exits other than returns count as reading
+/// load into RAX (`mov`, `movzx`, `movsx`, `movsxd` from memory) whose value
+/// only a return observes counts too: it is either a result or a discarded
+/// `volatile` read, and a text without the result would drop the read. A
+/// register pop never counts. Calls and exits other than returns count as reading
 /// RAX. An instruction that does not decode, or a pass that does not settle,
 /// gives the conservative answer: the function may return a value.
 pub(crate) fn writes_dedicated_result(ir: &FunctionIr) -> bool {
@@ -1508,8 +1551,14 @@ pub(crate) fn writes_dedicated_result(ir: &FunctionIr) -> bool {
                     )
                     || (instruction.mnemonic() == Mnemonic::Lea && operand == 1)
             });
+            let load = instruction.op_count() == 2
+                && instruction.op1_kind() == OpKind::Memory
+                && matches!(
+                    instruction.mnemonic(),
+                    Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd
+                );
             step.candidate = step.writes
-                && register_only
+                && (register_only || load)
                 && instruction.op_count() > 0
                 && instruction.op0_kind() == OpKind::Register
                 && instruction.op0_register().full_register() == Register::RAX
