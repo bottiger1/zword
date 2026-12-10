@@ -834,6 +834,60 @@ fn function_accesses(lines: &[SourceLine], entry: u64, register: &str) -> Option
     )
 }
 
+/// The bytes the function named `name` is seen to touch through its
+/// integer argument `index` (from 0) in its stored text, as offsets from
+/// the pointer `[low, high)`: for the `--readable` guess of stack objects
+/// (`crate::decompile::stack_objects`). `None` when the store has no text
+/// of it or no function index, the image is not x86-64 ELF or PE, or the
+/// callee makes no access through the argument.
+pub(crate) fn callee_extent(session: &Session<'_>, name: &str, index: usize) -> Option<(i64, i64)> {
+    let functions = session.stored_function_index().ok()??;
+    let registers: &[&str] = match (
+        functions.header.format.as_str(),
+        functions.header.architecture.as_str(),
+    ) {
+        ("pe", "x86_64") => &["rcx", "rdx", "r8", "r9"],
+        ("elf", "x86_64") => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
+        _ => return None,
+    };
+    let entry = match name
+        .strip_prefix("sub_")
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+    {
+        Some(entry) => entry,
+        None => {
+            let mut entries = functions.names_exact(name).filter_map(|ordinal| {
+                functions
+                    .name(ordinal)
+                    .function
+                    .map(|function| functions.function(function).address)
+            });
+            let entry = entries.next()?;
+            if entries.any(|other| other != entry) {
+                return None;
+            }
+            entry
+        }
+    };
+    let lines = stored_lines(session, entry)?;
+    let register = registers.get(index)?;
+    let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+    let mut accesses = crate::decompile::stack_objects::pointer_accesses(&texts, register);
+    for access in function_accesses(&lines, entry, register).unwrap_or_default() {
+        if let Some(bytes) =
+            spelling_bytes(&access.spelling).and_then(|bytes| i64::try_from(bytes).ok())
+        {
+            accesses.push((access.offset, bytes));
+        }
+    }
+    let mut extent: Option<(i64, i64)> = None;
+    for (offset, bytes) in accesses {
+        let (low, high) = extent.unwrap_or((offset, offset + bytes));
+        extent = Some((low.min(offset), high.max(offset + bytes)));
+    }
+    extent
+}
+
 /// The unsigned integer of `bytes`.
 fn integer(bytes: u64) -> &'static str {
     match bytes {
