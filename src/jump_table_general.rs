@@ -1353,6 +1353,12 @@ fn step(
             index_of(source(registers), 32).then_some(Abstract::Index)
         }
         Code::Mov_r32_rm32 if reload(32) => Some(Abstract::Index),
+        // A 64-bit register copy carries every fact of its source (MSVC
+        // moves the selector aside before loading the image base into its
+        // register: `mov rax, r8; lea r8, [__ImageBase]`).
+        Code::Mov_r64_rm64 | Code::Mov_rm64_r64 if instruction.op1_kind() == OpKind::Register => {
+            source(registers).filter(|value| *value != Abstract::Unknown)
+        }
         Code::Movzx_r32_rm8 if instruction.op1_kind() == OpKind::Register => {
             index_of(source(registers), 8).then_some(Abstract::Index)
         }
@@ -1703,6 +1709,67 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// MSVC moves the guarded selector aside before it loads the image
+    /// base into the selector's register: `cmp r8d, 8`, `ja`,
+    /// `mov rax, r8`, `lea r8, [__ImageBase]`,
+    /// `mov edx, [r8+rax*4+rva]`, `add rdx, r8`, `jmp rdx`.
+    #[test]
+    fn a_full_width_copy_of_the_selector_indexes_the_table() {
+        let decode = |address: u64, bytes: &[u8]| {
+            decode_any(&record(address, bytes)).expect("valid instruction")
+        };
+        let compare = decode(0x1_8086_b3f0, &[0x41, 0x83, 0xf8, 0x08]); // cmp r8d, 8
+        let selector = Selector::Register { index: 8, bits: 32 };
+        let mut registers = [Abstract::Unknown; 16];
+        registers[8] = Abstract::Index;
+        let sequence: [(u64, &[u8]); 4] = [
+            (0x1_8086_b3fd, &[0x49, 0x8b, 0xc0]), // mov rax, r8
+            (0x1_8086_b400, &[0x4c, 0x8d, 0x05, 0xf9, 0x4b, 0x79, 0xff]), // lea r8, [rip-0x86b407]
+            (
+                0x1_8086_b407,
+                &[0x41, 0x8b, 0x94, 0x80, 0x98, 0xb5, 0x86, 0x00],
+            ), // mov edx, [r8+rax*4+0x86b598]
+            (0x1_8086_b40f, &[0x49, 0x03, 0xd0]), // add rdx, r8
+        ];
+        for (position, (address, bytes)) in sequence.iter().enumerate() {
+            let instruction = decode(*address, bytes);
+            step(
+                &instruction,
+                &compare,
+                selector,
+                position,
+                9,
+                PeSwitchProfile::Bounds,
+                false,
+                &mut registers,
+            )
+            .unwrap_or_else(|| panic!("stopped at {address:#x}"));
+        }
+        assert_eq!(
+            registers[2],
+            Abstract::Target {
+                table: 0x1_8086_b598,
+                base: 0x1_8000_0000,
+                signed: false,
+                remap_address: None,
+            }
+        );
+        // A copy of a register nothing is known of follows nothing.
+        let mut unknown = [Abstract::Unknown; 16];
+        step(
+            &decode(0x1_8086_b3fd, &[0x49, 0x8b, 0xc0]),
+            &compare,
+            selector,
+            0,
+            9,
+            PeSwitchProfile::Bounds,
+            false,
+            &mut unknown,
+        )
+        .expect("an unfollowed write");
+        assert_eq!(unknown[0], Abstract::Unknown);
     }
 
     #[test]
