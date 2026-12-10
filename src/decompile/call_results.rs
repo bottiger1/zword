@@ -33,7 +33,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::calls::ObjcArcRegister;
+use super::calls::{CalleeSource, ObjcArcRegister};
 use super::hir::{Function, Op, RetLoc, Target, Terminator, ValueId, VarId};
 use super::origin::{Basis, InsnIx};
 use super::pipeline::GraphSideInfo;
@@ -99,13 +99,17 @@ pub fn extra_result_registers(convention: CallConvention) -> &'static [&'static 
 /// Name every read of a further result register after a call as that
 /// call's result. Returns how many unknowns became results.
 pub fn name_extra_results(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
-    name_extra_results_with_objc_arc(function, side, &BTreeMap::new())
+    name_extra_results_with_objc_arc(function, side, &BTreeMap::new(), None)
 }
 
+/// [`name_extra_results`]. With `callees`, a later call's candidate
+/// argument that the callee's own reads show it takes
+/// (`calls::callee_takes_float`) reads the result handed on to it.
 pub(super) fn name_extra_results_with_objc_arc(
     function: &mut Function,
     side: Option<&GraphSideInfo>,
     objc_arc_calls: &BTreeMap<u64, ObjcArcRegister>,
+    callees: Option<&dyn CalleeSource>,
 ) -> u32 {
     let outputs: &[(u64, Vec<String>)] = side.map_or(&[], |side| &side.callee_outputs);
     // By call instruction: the call, its block and the registers it
@@ -146,7 +150,7 @@ pub(super) fn name_extra_results_with_objc_arc(
     if calls.is_empty() {
         return 0;
     }
-    let read = really_read(function);
+    let read = really_read(function, callees);
     let mut named = Vec::new();
     for (id, value) in function.values.iter().enumerate() {
         let Op::Unknown { var, cause } = value.op else {
@@ -181,8 +185,10 @@ pub(super) fn name_extra_results_with_objc_arc(
 }
 
 /// Which values something other than a call's candidate argument list
-/// reads, directly or through phis.
-fn really_read(function: &Function) -> Vec<bool> {
+/// reads, directly or through phis. A candidate argument in an XMM
+/// register that the callee takes (`calls::callee_takes_float`, asked of
+/// `callees`) is read.
+fn really_read(function: &Function, callees: Option<&dyn CalleeSource>) -> Vec<bool> {
     let count = function.values.len();
     let mut read = vec![false; count];
     // Phi inputs, propagated below.
@@ -202,6 +208,16 @@ fn really_read(function: &Function) -> Vec<bool> {
                     mark(value, &mut read);
                 }
                 mark(site.mem, &mut read);
+                if let Some(callees) = callees {
+                    for arg in &site.args {
+                        let super::hir::ArgLoc::Register(var) = arg.loc;
+                        if function.var_name(var).starts_with("xmm")
+                            && super::calls::callee_takes_float(function, site, var, callees)
+                        {
+                            mark(arg.value, &mut read);
+                        }
+                    }
+                }
             }
             op => op.for_each_operand(|operand| mark(operand, &mut read)),
         }

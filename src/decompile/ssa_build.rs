@@ -3795,8 +3795,9 @@ struct Recorder<'a> {
     /// Track the register a C convention returns in, so that a call's
     /// result reaches a return even when no instruction names the register.
     call_results: bool,
-    /// The XMM registers (bit N for XMM N) a Microsoft x64 call at this
-    /// instruction lists as candidate arguments (`FloatSites`).
+    /// The XMM registers (bit N for XMM N) a call at this instruction
+    /// lists as candidate arguments (`FloatSites`), the results an earlier
+    /// call left among them.
     float_arguments: u8,
 }
 
@@ -4130,7 +4131,13 @@ impl<'a> Builder<'a> {
                     go_call: false,
                     store_effect: None,
                     call_results: self.options.call_results,
-                    float_arguments: self.float_sites.candidates(instruction.address),
+                    float_arguments: self.float_sites.candidates(instruction.address)
+                        | self
+                            .float_sites
+                            .results
+                            .get(&instruction.address)
+                            .copied()
+                            .unwrap_or(0),
                 };
                 let mut unknowns = shape;
                 // Go's stack-growth call (`bl runtime.morestack*; b entry`)
@@ -5401,7 +5408,31 @@ impl<'a> Builder<'a> {
                             .and_then(|&instruction| self.function.insns.get(instruction as usize))
                             .is_some_and(|insn| self.objc_arc_calls.contains_key(&insn.address));
                 if !proved {
-                    site.args.retain(|arg| !unknown[arg.value as usize]);
+                    // An XMM register that still holds what an earlier
+                    // call left stays listed where `FloatSites::results`
+                    // lists it: call recovery names it the earlier call's
+                    // result only where the callee takes it
+                    // (`call_results`), and drops it otherwise.
+                    let handed = self
+                        .function
+                        .origins
+                        .members(value.origin)
+                        .first()
+                        .and_then(|&instruction| self.function.insns.get(instruction as usize))
+                        .and_then(|insn| self.float_sites.results.get(&insn.address))
+                        .copied()
+                        .unwrap_or(0);
+                    let registers = site.convention.map_or(&[][..], float_argument_registers);
+                    let vars = &self.vars;
+                    site.args.retain(|arg| {
+                        let ArgLoc::Register(var) = arg.loc;
+                        !unknown[arg.value as usize]
+                            || matches!(&vars.list[usize::from(var)].variable,
+                                Variable::Register { root } if registers
+                                    .iter()
+                                    .position(|name| name == root)
+                                    .is_some_and(|index| handed & (1 << index) != 0))
+                    });
                 }
             }
         }
@@ -5786,16 +5817,29 @@ impl Sink for Builder<'_> {
         // The XMM registers that hold a floating-point argument nothing
         // else shows, at a Microsoft x64 or System V call (`FloatSites`).
         let float_registers = float_argument_registers(convention);
-        let (float_arguments, float_spare) = match self.insns.get(self.current as usize) {
-            Some(insn) if !float_registers.is_empty() => (
-                self.float_sites.candidates(insn.address),
-                self.float_sites
-                    .spare
+        // A result an earlier call left in one may be handed on: it is
+        // listed as a register that may hold anything, also while it is
+        // still what that call left.
+        let (float_arguments, float_spare, handed) = match self.insns.get(self.current as usize) {
+            Some(insn) if !float_registers.is_empty() => {
+                let handed = self
+                    .float_sites
+                    .results
                     .get(&insn.address)
                     .copied()
-                    .unwrap_or(0),
-            ),
-            _ => (0, 0),
+                    .unwrap_or(0);
+                (
+                    self.float_sites.candidates(insn.address) | handed,
+                    self.float_sites
+                        .spare
+                        .get(&insn.address)
+                        .copied()
+                        .unwrap_or(0)
+                        | handed,
+                    handed,
+                )
+            }
+            _ => (0, 0, 0),
         };
         let float = float_registers
             .iter()
@@ -5832,11 +5876,14 @@ impl Sink for Builder<'_> {
                 }
                 Some(_) => true,
             };
-            let spare = float_registers
-                .iter()
-                .position(|name| name == root)
-                .is_some_and(|index| float_spare & (1 << index) != 0);
-            if let Some(value) = self.peek(var)? {
+            let position = float_registers.iter().position(|name| name == root);
+            let spare = position.is_some_and(|index| float_spare & (1 << index) != 0);
+            let value = if position.is_some_and(|index| handed & (1 << index) != 0) {
+                Some(self.read(var)?)
+            } else {
+                self.peek(var)?
+            };
+            if let Some(value) = value {
                 args.push(Arg {
                     loc: ArgLoc::Register(var),
                     value: value.id,

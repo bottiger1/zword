@@ -321,8 +321,17 @@ pub fn body_reads(
     result.forwarded = forwarded;
     (result.stack, result.stack_stored) = stack_reads(function, convention);
     result.stack_forwarded = stack_forwarded(function, convention, tail_jumps);
+    // A System V body that reads AL at entry is variadic: its stores of
+    // XMM0 to XMM7 into its register save area, which AL gates, are no
+    // evidence of a parameter. AL is read through the low part of RAX,
+    // which the marks above have followed by now.
+    let reads_al = var_of("rax").is_some_and(|rax| {
+        function.values.iter().enumerate().any(|(id, value)| {
+            matches!(value.op, Op::LiveIn(var) if usize::from(var) == rax) && used[id]
+        })
+    });
     match convention {
-        CallConvention::SysvAmd64 => {
+        CallConvention::SysvAmd64 if !reads_al => {
             result.direct |= u32::from(float_reads(function, &used)) << FLOAT_READS_SHIFT;
         }
         CallConvention::MicrosoftX64 => {

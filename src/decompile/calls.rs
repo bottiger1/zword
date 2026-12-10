@@ -1577,8 +1577,12 @@ pub(super) fn ambiguous_floats(
 /// `callee_reads::FLOAT_READS_SHIFT + N`), asked when the call has an XMM
 /// argument register. The callee's own code settles a position its XMM
 /// register and its integer register both claim: compiled code reads
-/// only the register its parameter of that position is passed in. Zero
-/// for any other call.
+/// only the register its parameter of that position is passed in. A
+/// register reported read is read on some path of the callee, so the
+/// register it reads decides; the reads are a lower bound (a limit stops
+/// them, a register handed to an import is not followed), so that the
+/// other register is not reported read only withholds the answer, it
+/// never gives one. Zero for any other call.
 fn positional_reads(function: &Function, site: &CallSite, callees: &dyn CalleeSource) -> u32 {
     let Target::Direct { address } = site.target else {
         return 0;
@@ -1594,6 +1598,44 @@ fn positional_reads(function: &Function, site: &CallSite, callees: &dyn CalleeSo
     callees
         .argument_reads(address, CallConvention::MicrosoftX64)
         .unwrap_or(0)
+}
+
+/// Whether the callee of `site` takes XMM register `var` as an argument,
+/// by its own reads at entry: under Microsoft x64 a direct callee that
+/// reads XMM N as a number and not the integer register of position N
+/// ([`positional_reads`]), under System V a callee that reads XMM N as a
+/// number. A result an earlier call left in the register is handed on to
+/// such a callee (`xmm_results::Sites::results`).
+pub(super) fn callee_takes_float(
+    function: &Function,
+    site: &CallSite,
+    var: VarId,
+    callees: &dyn CalleeSource,
+) -> bool {
+    let name = function.var_name(var);
+    match site.convention {
+        Some(CallConvention::MicrosoftX64) => {
+            let Some(index) = super::xmm_results::argument_register(&name) else {
+                return false;
+            };
+            let reads = positional_reads(function, site, callees);
+            reads >> super::callee_reads::FLOAT_READS_SHIFT & (1 << index) != 0
+                && reads & (1 << index) == 0
+        }
+        Some(CallConvention::SysvAmd64) => {
+            let Some(index) =
+                super::xmm_results::argument_register_of(&name, super::xmm_results::Abi::SystemV)
+            else {
+                return false;
+            };
+            reads_address(function, site, CallConvention::SysvAmd64)
+                .and_then(|address| callees.argument_reads(address, CallConvention::SysvAmd64))
+                .is_some_and(|mask| {
+                    mask >> super::callee_reads::FLOAT_READS_SHIFT & (1 << index) != 0
+                })
+        }
+        _ => false,
+    }
 }
 
 /// Whether an instruction of the function reads `value` as an operand:

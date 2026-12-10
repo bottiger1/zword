@@ -216,6 +216,15 @@ pub struct Sites {
     pub spare: BTreeMap<u64, u8>,
     /// The return instructions XMM0 reaches with such a value.
     pub returns: BTreeSet<u64>,
+    /// A direct call, by its address, with the result registers of the
+    /// convention (XMM0, and XMM1 under System V) that hold what an earlier
+    /// call left there, nothing having written them since: that call's
+    /// result handed on, if it returned one there. The builder lists them
+    /// among the call's candidate arguments as registers that may hold
+    /// anything (`Arg::spare`); call recovery takes one only where the
+    /// callee's own reads show it takes the register
+    /// (`calls::callee_takes_float`). No issue is reported for them.
+    pub results: BTreeMap<u64, u8>,
     /// System V: XMM0 is observed at every return whatever it holds, and
     /// a return shows what may be a floating-point result
     /// (`emit::returned_at`). A function may only be `void` where XMM0 is
@@ -235,6 +244,7 @@ impl Sites {
     pub const NONE: Self = Self {
         arguments: BTreeMap::new(),
         spare: BTreeMap::new(),
+        results: BTreeMap::new(),
         returns: BTreeSet::new(),
         sysv: false,
         shared: false,
@@ -318,7 +328,121 @@ pub(crate) fn sites_for(ir: &FunctionIr, abi: Abi) -> Sites {
         }
     }
     sites.arguments.retain(|_, mask| *mask != 0);
+    let mut results = handed_results(ir, abi);
+    for (address, mask) in &mut results {
+        *mask &= !sites.shown(*address);
+    }
+    results.retain(|_, mask| *mask != 0);
+    sites.results = results;
     sites
+}
+
+/// [`Sites::results`]: at each direct call, the result registers of `abi`
+/// that every path reaches with what one earlier call left there, nothing
+/// having written them since. A register that another path writes, or
+/// that different calls left, is not listed: its value at the call is not
+/// one call's result.
+fn handed_results(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
+    /// Per result register: the call that left its value, or none.
+    const UNSEEN: u64 = u64::MAX;
+    const NONE: u64 = 0;
+    let registers: usize = match abi {
+        Abi::Microsoft => 1,
+        Abi::SystemV => 2,
+    };
+    let index: BTreeMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let direct = |instruction: &InstructionIr| {
+        instruction.effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::Call {
+                    target: ControlTarget::Direct { .. }
+                } | Effect::AbiCall {
+                    target: ControlTarget::Direct { .. },
+                    ..
+                }
+            )
+        })
+    };
+    let entry = ir.blocks.first().map(|block| block.start);
+    let mut held_in: Vec<[u64; 2]> = ir
+        .blocks
+        .iter()
+        .map(|block| {
+            if Some(block.start) == entry {
+                [NONE; 2]
+            } else {
+                [UNSEEN; 2]
+            }
+        })
+        .collect();
+    let mut results = BTreeMap::new();
+    // One more pass after the fixed point reports. Without a fixed point
+    // within the limit nothing is reported: a state that may still drop
+    // proves nothing.
+    let mut settled = false;
+    for _ in 0..=MAX_PASSES {
+        let report = settled;
+        let mut changed = false;
+        for (position, block) in ir.blocks.iter().enumerate() {
+            let mut held = held_in[position];
+            for instruction in &block.instructions {
+                match step(instruction, ir.schema_version, &Sites::NONE) {
+                    Step::Plain { writes, .. } => {
+                        for (register, slot) in held.iter_mut().enumerate() {
+                            if writes & (1 << register) != 0 {
+                                *slot = NONE;
+                            }
+                        }
+                    }
+                    Step::Call { .. } => {
+                        if report && direct(instruction) {
+                            let mask = (0..registers)
+                                .filter(|&register| {
+                                    held[register] != NONE && held[register] != UNSEEN
+                                })
+                                .fold(0u8, |mask, register| mask | 1 << register);
+                            if mask != 0 {
+                                results.insert(instruction.address, mask);
+                            }
+                        }
+                        held = [NONE; 2];
+                        for slot in held.iter_mut().take(registers) {
+                            *slot = instruction.address;
+                        }
+                    }
+                    Step::Unknown => held = [NONE; 2],
+                }
+            }
+            for next in block
+                .successors
+                .iter()
+                .filter_map(|start| index.get(start).copied())
+            {
+                for (register, slot) in held_in[next].iter_mut().enumerate() {
+                    let merged = match (*slot, held[register]) {
+                        (UNSEEN, value) | (value, UNSEEN) => value,
+                        (a, b) if a == b => a,
+                        _ => NONE,
+                    };
+                    if merged != *slot {
+                        *slot = merged;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if report {
+            break;
+        }
+        settled = !changed;
+    }
+    results
 }
 
 /// The return instructions that some path reaches with a value the

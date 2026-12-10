@@ -917,6 +917,88 @@ fn a_direct_callee_decides_a_position_both_its_registers_claim() {
     );
 }
 
+/// `tests/fixtures/float_call_results` (see its README): a floating-point
+/// result an earlier call left in XMM0 (and XMM1 under System V), unchanged
+/// on every path, is an argument of a direct call whose callee reads that
+/// register at entry. A callee through a pointer, one that does not read
+/// the register, and a variadic callee's register save area take nothing.
+/// Where the result meets a loaded float, the float the callee takes is the
+/// join.
+#[test]
+fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_call_results");
+    let elf = Cold::new(
+        "onecall-float-handed-elf",
+        &fs::read(fixture.join("results.so")).unwrap(),
+    );
+    let pe = Cold::new(
+        "onecall-float-handed-pe",
+        &fs::read(fixture.join("results.exe")).unwrap(),
+    );
+    let answer = |cold: &Cold, address: &str| {
+        let answer = cold.cold("decompile", &[address]);
+        settled(&answer);
+        (
+            answer["status"].as_str().unwrap().to_owned(),
+            answer["pseudocode"].as_str().unwrap().to_owned(),
+        )
+    };
+    // chain: scale's product goes on to scale.
+    let (status, text) = answer(&pe, "0x140001050");
+    assert_eq!(status, "complete", "{text}");
+    assert!(
+        text.contains(
+            "    uint128_t v1 = __result_xmm0();\n    sub_140001030(/*xmm0*/ v1, rcx + 4 /* 0x10 bytes */);\n"
+        ),
+        "{text}"
+    );
+    // chain_indirect and chain_unread: nothing takes it.
+    for address in ["0x140001080", "0x1400010b0"] {
+        let (status, text) = answer(&pe, address);
+        assert_eq!(status, "complete", "{address}: {text}");
+        assert!(!text.contains("__result_xmm0"), "{address}: {text}");
+        assert!(!text.contains("/*xmm0*/"), "{address}: {text}");
+    }
+    // chain_join: scale's product on one path, a load on the other.
+    let (status, text) = answer(&pe, "0x1400010e0");
+    assert_eq!(status, "complete", "{text}");
+    for line in [
+        "        v1 = (uint128_t)rcx[1];\n",
+        "        v1 = __result_xmm0();\n",
+        " = sub_140001030(/*float*/ (uint32_t)v1, rcx + 4 /* 0x10 bytes */);\n",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+    // chain_loop: a load on the first trip, scale's product after.
+    let (status, text) = answer(&pe, "0x140001120");
+    assert_eq!(status, "complete", "{text}");
+    assert!(
+        text.contains(" = sub_140001030(/*float*/ (uint32_t)v2, rcx + 2 /* 8 bytes */);\n"),
+        "{text}"
+    );
+    // pass_pair: both of get_pair's results go on to sum_pair.
+    let (status, text) = answer(&elf, "0x1350");
+    assert_eq!(status, "complete", "{text}");
+    for line in [
+        "    uint128_t v1 = __result_xmm0();\n    uint128_t v2 = __result_xmm1();\n",
+        "(?, /*xmm0*/ v1, /*xmm1*/ v2);\n",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+    // print_made: report takes one double; XMM1 is not its argument.
+    let (status, text) = answer(&elf, "0x1370");
+    assert_eq!(status, "complete", "{text}");
+    assert!(
+        text.contains("(rdi, /*double*/ __double_bits((double)*(float*)((uint64_t)rdi + 4)));\n"),
+        "{text}"
+    );
+    assert!(!text.contains("xmm1"), "{text}");
+    // chain_join: get_one's result on one path, a load on the other.
+    let (status, text) = answer(&elf, "0x13a0");
+    assert_eq!(status, "complete", "{text}");
+    assert!(text.contains("(?, /*float*/ (uint32_t)v1);\n"), "{text}");
+}
+
 /// `tests/fixtures/elf_cold/cold.so` (see its README): a cold part its
 /// function jumps into prints as one line naming the function. So does a
 /// part entered only from the function's landing pads: the function's text
