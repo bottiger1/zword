@@ -1,68 +1,76 @@
-//! The `--readable` guess for stack objects (`guesses`,
-//! [`Candidate::StackObject`](super::guesses::Candidate::StackObject)).
+//! The `--readable` guess for a function's stack frame (`guesses`,
+//! [`Candidate::StackFrame`](super::guesses::Candidate::StackFrame)).
 //!
-//! The default text keeps frame bytes a callee may reach as memory,
-//! `*(uint64_t*)(rsp - 0x20)`, because nothing bounds the object a callee
-//! is given. This view guesses the object instead: every frame address the
-//! function's own routine lets go of as a value (`f(rsp - 0x28)`,
-//! `v = rsp - 0x28`) starts an object, which reaches over the bytes the
-//! function accesses above it, below the next such address, each less than
-//! 8 bytes past the last (a parameter's home slot further up is not part
-//! of it), and over the bytes a callee given an address in it is seen to
-//! touch through that parameter in its own stored text (a negative offset
-//! reaches below it). Objects whose
-//! extents meet are one object. Each is declared once,
-//! `struct obj_28 local_28 /*~*/; /*~ 0x18 bytes from rsp - 0x28 */`,
-//! with a structure whose members are the accesses made at one offset with
-//! one type, naturally aligned and overlapping no other access, and
-//! padding elsewhere; its bytes then print as `local_28.f_8`,
-//! `*(T*)((uint8_t*)&local_28 + 0xc)` where no member fits, and its
-//! address as `&local_28` (a call argument) or `(uint64_t)&local_28`.
-//! Frame bytes outside every object keep their default spelling, and so
-//! does an object one of whose bytes the text addresses in a form this
-//! cannot rewrite without changing a value. Only the function's own
-//! routine is rewritten (a landing pad printed after it keeps the
-//! default).
+//! The default text keeps the frame bytes of a function that lets a frame
+//! address go as memory, `*(uint64_t*)(rsp - 0x20)`: nothing bounds what a
+//! pointer to one of them reaches. This view declares the frame as one
+//! structure local instead, `struct frame_f frame /*~*/;`, covering every
+//! frame byte the function's own routine names, from the lowest up to the
+//! entry stack pointer, and spells every one of those bytes through it.
+//! The bytes at and above the entry stack pointer are the caller's (the
+//! return address, home and argument slots) and keep their spelling. Every pointer the function
+//! makes from the stack pointer then points into that one C object, however
+//! it is stepped, kept or handed on, so every expression keeps its value
+//! whatever the guess: the guess is only how the bytes are grouped and
+//! named.
+//!
+//! The members are guessed from the function's own accesses. Each frame
+//! address that is a whole call argument or a whole assigned value starts
+//! an object, `obj_<offset>`, which reaches over the bytes the function
+//! accesses above it, below the next such address, each less than 8 bytes
+//! past the last; objects that overlap are one. An object with accesses is
+//! a structure of its own whose members `f_<offset>` are the accesses made
+//! at one offset with one type that overlap no other; one without is a
+//! byte array up to the next byte the function names. Every other offset
+//! accessed with one type, overlapping no other access, is a member
+//! `slot_<offset>`; the rest is padding. Both structures are packed, so
+//! each member sits at its frame offset, and the frame is aligned as the
+//! entry stack pointer is (8 below a multiple of 16).
+//!
+//! Spellings: an access of a member's type at its offset is the member
+//! (`frame.obj_28.f_8`, `frame.slot_18`); any other access is a cast at
+//! the byte offset (`*(T*)((uint8_t*)&frame + 0xc)`); a whole address is
+//! `&frame.obj_28` (or a member's address) as a call argument and
+//! `(uint64_t)&frame.obj_28` or `((uint64_t)&frame + 0x10)` elsewhere; and
+//! any other use of the entry stack pointer is `((uint64_t)&frame + N)`,
+//! its address relative to the frame. A function with a routine printed
+//! after its own that names frame bytes (a landing pad) keeps the default
+//! text, as there the frame would be another object.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::guesses::{MARKER, code_ranges, in_code};
 
-/// What a callee given a pointer as argument `index` (from 0, in the
-/// printed order) is seen to touch through it: the byte offsets from the
-/// pointer, `[low, high)`.
-pub type CalleeExtent<'a> = &'a dyn Fn(&str, usize) -> Option<(i64, i64)>;
-
-/// Objects of one function.
-const MAX_OBJECTS: usize = 64;
-/// The largest extent guessed.
-const MAX_EXTENT: i64 = 0x10000;
+/// The largest frame declared, in bytes.
+const MAX_FRAME: i64 = 0x10000;
 /// Bytes between two accesses of one object (padding before a member
 /// aligned to 8) at most, plus one.
 const GAP: i64 = 8;
 
 #[derive(Debug, Clone)]
 enum Kind {
-    /// `*(T*)(rsp - 0xN)`: `bytes` is `None` for a spelling of unknown
-    /// size.
+    /// `*(T*)(rsp - N)`: `bytes` is `None` for a type of unknown size.
     Access {
         spelling: String,
         bytes: Option<i64>,
     },
-    /// `rsp - 0xN` as a value: `call` is the callee and argument index
-    /// when it is a whole call argument; `safe` says it can be replaced by
-    /// one expression of the same value.
+    /// `rsp - N` as a whole operand: `argument` when it is a whole call
+    /// argument, `base` when it may start an object (a call argument or a
+    /// whole assigned value).
+    /// `reach` is the address plus the constants added to it in the rest
+    /// of its expression (`rsp - 8 + i * 4 - 0x20` reaches `rsp - 0x28`).
     Address {
-        call: Option<(String, usize)>,
         argument: bool,
-        safe: bool,
+        base: bool,
+        reach: i64,
     },
+    /// Any other use of `rsp`: only the register is replaced.
+    Register,
 }
 
 #[derive(Debug, Clone)]
 struct Occurrence {
     line: usize,
-    /// The bytes replaced: the whole dereference, or the address.
     span: std::ops::Range<usize>,
     /// From the entry stack pointer.
     offset: i64,
@@ -83,7 +91,7 @@ fn number(text: &str) -> Option<(i64, usize)> {
         .bytes()
         .take_while(|byte| byte.is_ascii_hexdigit())
         .count();
-    if length == 0 {
+    if length == 0 || radix == 10 && !digits[..length].bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let value = i64::from_str_radix(&digits[..length], radix).ok()?;
@@ -92,14 +100,10 @@ fn number(text: &str) -> Option<(i64, usize)> {
 
 /// `*(T*)(` ending `before`: the start of the `*` and `T`.
 fn dereference_before(before: &str) -> Option<(usize, String)> {
-    let cast = before.strip_suffix('(')?;
-    let inner_end = cast.len().checked_sub(1)?;
-    if !cast.ends_with(')') {
-        return None;
-    }
-    let open = cast[..inner_end].rfind('(')?;
-    let spelling = cast[open + 1..inner_end].trim();
-    if !spelling.ends_with('*') || spelling.contains(['(', ')']) {
+    let cast = before.strip_suffix('(')?.strip_suffix(')')?;
+    let open = cast.rfind('(')?;
+    let spelling = cast[open + 1..].trim();
+    if spelling.contains(['(', ')']) {
         return None;
     }
     let star = open.checked_sub(1)?;
@@ -107,23 +111,18 @@ fn dereference_before(before: &str) -> Option<(usize, String)> {
         return None;
     }
     let pointee = spelling.strip_suffix('*')?.trim_end();
-    if pointee.is_empty() {
-        return None;
-    }
-    Some((star, pointee.to_owned()))
+    (!pointee.is_empty()).then(|| (star, pointee.to_owned()))
 }
 
-/// The call whose argument list holds `start` as the start of a whole
-/// argument: its name and the argument's index.
-fn enclosing_call(code: &str, start: usize, end: usize) -> Option<(Option<String>, usize)> {
+/// Whether the argument starting at `start` and ending at `end` is a whole
+/// argument of a call by name.
+fn call_argument(code: &str, start: usize, end: usize) -> bool {
     let bytes = code.as_bytes();
-    let after = code[end..].trim_start();
-    if !after.starts_with([',', ')']) {
-        return None;
+    if !code[end..].trim_start().starts_with([',', ')']) {
+        return false;
     }
     let mut depth = 0usize;
-    let mut commas = 0usize;
-    let mut last_comma = None;
+    let mut first = true;
     let mut at = start;
     while at > 0 {
         at -= 1;
@@ -131,50 +130,45 @@ fn enclosing_call(code: &str, start: usize, end: usize) -> Option<(Option<String
             b')' | b']' => depth += 1,
             b'(' | b'[' if depth > 0 => depth -= 1,
             b'(' => {
-                let begins = last_comma.unwrap_or(at + 1);
-                if !code[begins..start].trim().is_empty() {
-                    return None;
+                if first && !code[at + 1..start].trim().is_empty() {
+                    return false;
                 }
-                let name_end = at;
-                let name_start = code[..name_end]
+                let name = code[..at]
                     .bytes()
                     .rev()
                     .take_while(|&byte| ident_byte(byte) || byte == b':' || byte == b'~')
                     .count();
-                let name = &code[name_end - name_start..name_end];
-                let call = (!name.is_empty()
+                let name = &code[at - name..at];
+                return !name.is_empty()
                     && !matches!(
                         name,
                         "if" | "while" | "for" | "switch" | "return" | "sizeof"
-                    ))
-                .then(|| name.to_owned());
-                return Some((call, commas));
+                    );
             }
-            b'[' => return None,
+            b'[' => return false,
             b',' if depth == 0 => {
-                if last_comma.is_none() {
-                    last_comma = Some(at + 1);
+                if first && !code[at + 1..start].trim().is_empty() {
+                    return false;
                 }
-                commas += 1;
+                first = false;
             }
             _ => {}
         }
     }
-    None
+    false
 }
 
-/// Whether `rsp - 0xN` between `before` and `after` is a whole operand
-/// of the operators around it, so one parenthesised expression of the same
-/// value can take its place.
+/// Whether `rsp - N` between `before` and `after` is a whole operand of
+/// the operators around it.
 fn whole_operand(before: &str, after: &str) -> bool {
     let before = before.trim_end();
     let after = after.trim_start();
-    let left = before.ends_with("return")
-        && before[..before.len() - 6]
-            .bytes()
-            .last()
-            .is_none_or(|byte| !ident_byte(byte))
-        || before.is_empty()
+    let left = before.is_empty()
+        || before.ends_with("return")
+            && before[..before.len() - 6]
+                .bytes()
+                .last()
+                .is_none_or(|byte| !ident_byte(byte))
         || (before.ends_with(['(', ',', '=', '+', '&', '|', '^', '<', '>', '?', ':', '{'])
             && !before.ends_with("->")
             && !before.ends_with("++"));
@@ -187,68 +181,111 @@ fn whole_operand(before: &str, after: &str) -> bool {
     left && right
 }
 
-/// The frame references `rsp - 0xN` in the code of `line`.
+/// Whether `rsp - N` is the whole value assigned or initialised:
+/// `= rsp - N;`.
+fn assigned(before: &str, after: &str) -> bool {
+    let before = before.trim_end();
+    before.ends_with('=')
+        && !["==", "!=", "<=", ">="]
+            .iter()
+            .any(|operator| before.ends_with(operator))
+        && after.trim_start().starts_with(';')
+}
+
+/// The sum of the constants `+ N` and `- N` that are whole terms of the
+/// expression `rest` continues, up to its end.
+fn constants_added(rest: &str) -> i64 {
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    let mut sum = 0i64;
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' | b',' | b';' | b'?' | b':' | b'=' if depth == 0 => break,
+            b')' | b']' => depth -= 1,
+            b'+' | b'-' if depth == 0 && rest[at + 1..].starts_with(' ') => {
+                if let Some((value, length)) = number(&rest[at + 2..]) {
+                    let end = rest[at + 2 + length..].trim_start();
+                    if end.is_empty() || end.starts_with([')', ']', ',', ';', '+', '-']) {
+                        let value = if bytes[at] == b'-' { -value } else { value };
+                        sum = sum.saturating_add(value);
+                    }
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    sum
+}
+
+/// The uses of `rsp` in the code of `line`.
 fn occurrences(index: usize, line: &str, out: &mut Vec<Occurrence>) {
     let ranges = code_ranges(line);
     let bytes = line.as_bytes();
-    let mut from = 0;
-    while let Some(found) = line[from..].find("rsp - ") {
-        let start = from + found;
-        from = start + 6;
-        if !in_code(&ranges, start) || start > 0 && ident_byte(bytes[start - 1]) {
+    for (start, _) in line.match_indices("rsp") {
+        let end = start + 3;
+        if !in_code(&ranges, start)
+            || start > 0 && ident_byte(bytes[start - 1])
+            || bytes.get(end).is_some_and(|&byte| ident_byte(byte))
+        {
             continue;
         }
-        let Some((value, length)) = number(&line[start + 6..]) else {
+        let register = Occurrence {
+            line: index,
+            span: start..end,
+            offset: 0,
+            kind: Kind::Register,
+        };
+        let after = &line[end..];
+        let signed = after
+            .strip_prefix(" - ")
+            .map(|rest| (-1, rest))
+            .or_else(|| after.strip_prefix(" + ").map(|rest| (1, rest)));
+        let Some((sign, rest)) = signed else {
+            out.push(register);
             continue;
         };
-        let end = start + 6 + length;
-        if bytes.get(end).is_some_and(|&byte| ident_byte(byte)) || value <= 0 {
+        let Some((value, length)) = number(rest) else {
+            out.push(register);
+            continue;
+        };
+        let stop = end + 3 + length;
+        if bytes.get(stop).is_some_and(|&byte| ident_byte(byte)) {
+            out.push(register);
             continue;
         }
-        let offset = -value;
+        let offset = sign * value;
         let before = &line[..start];
-        if line[end..].starts_with(')')
+        if line[stop..].starts_with(')')
             && let Some((star, spelling)) = dereference_before(before)
         {
             let bytes = crate::classes::fields::spelling_bytes(&spelling)
                 .and_then(|bytes| i64::try_from(bytes).ok());
             out.push(Occurrence {
                 line: index,
-                span: star..end + 1,
+                span: star..stop + 1,
                 offset,
                 kind: Kind::Access { spelling, bytes },
             });
             continue;
         }
-        let call = enclosing_call(line, start, end)
-            .and_then(|(name, index)| name.map(|name| (name, index)));
+        if !whole_operand(before, &line[stop..]) {
+            out.push(register);
+            continue;
+        }
+        let argument = call_argument(line, start, stop);
         out.push(Occurrence {
             line: index,
-            span: start..end,
+            span: start..stop,
             offset,
             kind: Kind::Address {
-                argument: call.is_some(),
-                call,
-                safe: whole_operand(before, &line[end..]),
+                argument,
+                base: argument || assigned(before, &line[stop..]),
+                reach: offset + constants_added(&line[stop..]),
             },
         });
-    }
-}
-
-#[derive(Debug, Clone)]
-struct Object {
-    low: i64,
-    high: i64,
-}
-
-/// One member: offset from the object's start, spelling, bytes.
-type Member = (i64, String, i64);
-
-fn hex(value: i64) -> String {
-    if value < 10 {
-        format!("{value}")
-    } else {
-        format!("{value:#x}")
     }
 }
 
@@ -277,87 +314,69 @@ fn names(lines: &[String], name: &str) -> bool {
     })
 }
 
-/// The extents of the objects whose start addresses are `bases`: the
-/// accesses `accesses` (offset, bytes) above each base up to the next, and
-/// the bytes callees given an address in an object are seen to touch
-/// (`reached`: the address, and the absolute range), merged where they
-/// meet.
-fn extents(
-    bases: &BTreeSet<i64>,
-    accesses: &[(i64, i64)],
-    reached: &[(i64, i64, i64)],
-) -> Vec<Object> {
-    let mut objects: Vec<Object> = bases
-        .iter()
-        .map(|&base| Object {
-            low: base,
-            high: base,
-        })
-        .collect();
-    loop {
-        let starts: Vec<i64> = objects.iter().map(|object| object.low).collect();
-        for (index, object) in objects.iter_mut().enumerate() {
-            let next = starts.get(index + 1).copied().unwrap_or(0);
-            for &(at, bytes) in accesses {
-                if at >= object.low
-                    && at < next.max(object.high)
-                    && at < object.high.max(object.low) + GAP
-                {
-                    object.high = object.high.max(at + bytes);
-                }
-            }
-            for &(base, low, high) in reached {
-                if base >= object.low && base < object.high.max(object.low + 1) {
-                    object.low = object.low.min(low);
-                    object.high = object.high.max(high);
-                }
-            }
-            if object.high == object.low {
-                object.high = (object.low + 8).min(next);
-            }
-            object.high = object.high.min(0);
-        }
-        objects.sort_by_key(|object| object.low);
-        let mut merged: Vec<Object> = Vec::with_capacity(objects.len());
-        let mut changed = false;
-        for object in objects {
-            match merged.last_mut() {
-                Some(last) if object.low < last.high => {
-                    last.high = last.high.max(object.high);
-                    changed = true;
-                }
-                _ => merged.push(object),
-            }
-        }
-        objects = merged;
-        if !changed {
-            break;
-        }
+fn hex(value: i64) -> String {
+    if value < 10 {
+        format!("{value}")
+    } else {
+        format!("{value:#x}")
     }
-    objects
-        .into_iter()
-        .filter(|object| object.low < object.high && object.high - object.low <= MAX_EXTENT)
-        .collect()
 }
 
-/// The members of an object at `low` of `size` bytes from the accesses
-/// in it (offset from `low`, spelling, bytes).
-fn members(accesses: &[(i64, String, i64)], size: i64) -> Vec<Member> {
+/// A frame offset (negative below the entry stack pointer) as a name part.
+fn offset_name(offset: i64) -> String {
+    if offset < 0 {
+        format!("{:x}", -offset)
+    } else {
+        format!("p{offset:x}")
+    }
+}
+
+/// The objects starting at `bases`: each over the accesses above it, below
+/// the next base, each less than [`GAP`] past the last; overlapping ones
+/// merged. `[low, high)`.
+fn objects(bases: &BTreeSet<i64>, accesses: &[(i64, i64)], top: i64) -> Vec<(i64, i64)> {
+    let starts: Vec<i64> = bases.iter().copied().collect();
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    for (index, &low) in starts.iter().enumerate() {
+        let next = starts.get(index + 1).copied().unwrap_or(top);
+        let mut high = low;
+        for &(at, bytes) in accesses {
+            if at >= low && at < next && at < high + GAP {
+                high = high.max(at + bytes);
+            }
+        }
+        if high == low {
+            // No access of its own: up to the next byte the function names.
+            high = accesses
+                .iter()
+                .map(|&(at, _)| at)
+                .filter(|&at| at > low)
+                .chain(std::iter::once(next))
+                .min()
+                .unwrap_or(next);
+        }
+        let high = high.min(top).max(low + 1);
+        match out.last_mut() {
+            Some(last) if low < last.1 => last.1 = last.1.max(high),
+            _ => out.push((low, high)),
+        }
+    }
+    out
+}
+
+/// The members among `accesses` (offset, spelling, bytes): one type at the
+/// offset, overlapping no other access, inside `[low, high)`.
+fn members(accesses: &[(i64, String, i64)], low: i64, high: i64) -> BTreeMap<i64, (String, i64)> {
     let mut at: BTreeMap<i64, BTreeSet<(&str, i64)>> = BTreeMap::new();
     for (offset, spelling, bytes) in accesses {
         at.entry(*offset)
             .or_default()
             .insert((spelling.as_str(), *bytes));
     }
-    let mut out = Vec::new();
+    let mut out = BTreeMap::new();
     for (&offset, spellings) in &at {
         let [(spelling, bytes)] = spellings.iter().copied().collect::<Vec<_>>()[..] else {
             continue;
-        };
-        let align = if spelling.ends_with("_u") {
-            1
-        } else {
-            bytes.min(16)
         };
         let overlaps = at.iter().any(|(&other, spellings)| {
             other != offset
@@ -365,48 +384,134 @@ fn members(accesses: &[(i64, String, i64)], size: i64) -> Vec<Member> {
                     .iter()
                     .any(|&(_, width)| other < offset + bytes && offset < other + width)
         });
-        if offset % align == 0 && offset + bytes <= size && !overlaps {
-            out.push((offset, spelling.to_owned(), bytes));
+        if offset >= low && offset + bytes <= high && !overlaps {
+            out.insert(offset, (spelling.to_owned(), bytes));
         }
     }
     out
 }
 
-fn definition(name: &str, size: i64, members: &[Member]) -> Vec<String> {
+/// The lines of a packed structure `name` of `size` bytes with `fields`
+/// (offset from its start, declaration without `;`, bytes) in offset
+/// order.
+fn structure(name: &str, size: i64, fields: &[(i64, String, i64)]) -> Vec<String> {
     let mut out = vec![format!("struct {name} {{")];
     let mut at = 0;
-    for (offset, spelling, bytes) in members {
+    for (offset, declaration, bytes) in fields {
         if *offset > at {
             out.push(format!("    uint8_t pad_{at:x}[{}];", hex(offset - at)));
         }
-        out.push(format!("    {spelling} f_{offset:x};"));
+        out.push(format!("    {declaration};"));
         at = offset + bytes;
     }
     if size > at {
         out.push(format!("    uint8_t pad_{at:x}[{}];", hex(size - at)));
     }
-    out.push("};".to_owned());
+    out.push("} __attribute__((packed));".to_owned());
     out
 }
 
-/// Render the stack objects of the function in `lines` (the declaration
-/// at `declaration`). Returns the number of objects declared.
-pub fn apply(
-    lines: &mut Vec<String>,
-    declaration: usize,
-    callees: Option<CalleeExtent<'_>>,
-) -> usize {
-    let body = routine(lines, declaration);
-    let mut found = Vec::new();
-    for index in body.clone() {
-        occurrences(index, &lines[index], &mut found);
-    }
-    let bases: BTreeSet<i64> = found
-        .iter()
-        .filter(|occurrence| matches!(occurrence.kind, Kind::Address { .. }))
-        .map(|occurrence| occurrence.offset)
+/// The name of the function declared on `line`, as identifier characters.
+fn function_name(line: &str) -> String {
+    let before = line.split('(').next().unwrap_or("");
+    let name: String = before
+        .rsplit(' ')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    if bases.is_empty() || bases.len() > MAX_OBJECTS {
+    let name = name.trim_matches('_');
+    if name.is_empty() {
+        "f".to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Render the frame of the function in `lines` (the declaration at
+/// `declaration`) as one structure local. Returns 1 when it does.
+pub fn apply(lines: &mut Vec<String>, declaration: usize) -> usize {
+    let body = routine(lines, declaration);
+    let mut all = Vec::new();
+    for index in body.clone() {
+        occurrences(index, &lines[index], &mut all);
+    }
+    // The bytes at and above the entry stack pointer are the caller's
+    // (the return address, home and argument slots): they keep their
+    // spelling. An access running across it, a use of the register that
+    // writes it, or any other use of it beside them leaves the text alone.
+    let caller = |occurrence: &Occurrence| {
+        !matches!(occurrence.kind, Kind::Register) && occurrence.offset >= 0
+    };
+    let across = all.iter().any(|occurrence| match &occurrence.kind {
+        Kind::Access { bytes, .. } => {
+            occurrence.offset < 0 && occurrence.offset + bytes.unwrap_or(1) > 0
+        }
+        _ => false,
+    });
+    let registers: Vec<&Occurrence> = all
+        .iter()
+        .filter(|occurrence| matches!(occurrence.kind, Kind::Register))
+        .collect();
+    let written = registers.iter().any(|occurrence| {
+        let after = lines[occurrence.line][occurrence.span.end..].trim_start();
+        let before = lines[occurrence.line][..occurrence.span.start].trim_end();
+        after.starts_with('=') && !after.starts_with("==")
+            || ["+=", "-=", "&=", "|=", "^=", "++", "--"]
+                .iter()
+                .any(|operator| after.starts_with(operator))
+            || before.ends_with("++")
+            || before.ends_with("--")
+            || before.strip_suffix('&').is_some_and(|rest| {
+                !rest.ends_with('&')
+                    && !rest
+                        .trim_end()
+                        .ends_with(|c: char| c.is_ascii_alphanumeric() || "_)]".contains(c))
+            })
+    });
+    if across || written || !registers.is_empty() && all.iter().any(caller) {
+        return 0;
+    }
+    let found: Vec<Occurrence> = all
+        .into_iter()
+        .filter(|occurrence| !caller(occurrence))
+        .collect();
+    // Only a function that makes a frame address has frame bytes the
+    // default text keeps as memory for want of a bound.
+    if found
+        .iter()
+        .all(|occurrence| matches!(occurrence.kind, Kind::Access { .. }))
+    {
+        return 0;
+    }
+    // A routine printed after this one in the same frame would name the
+    // bytes another way.
+    let mut later = Vec::new();
+    for (index, line) in lines.iter().enumerate().skip(body.end) {
+        occurrences(index, line, &mut later);
+    }
+    let structure_name = format!("frame_{}", function_name(&lines[declaration]));
+    if !later.is_empty() || names(lines, "frame") || names(lines, &structure_name) {
+        return 0;
+    }
+    let named: Vec<&Occurrence> = found
+        .iter()
+        .filter(|occurrence| !matches!(occurrence.kind, Kind::Register))
+        .collect();
+    let lowest = named
+        .iter()
+        .map(|occurrence| match occurrence.kind {
+            Kind::Address { reach, .. } => occurrence.offset.min(reach),
+            _ => occurrence.offset,
+        })
+        .min()
+        .unwrap_or(-8);
+    let top = 0;
+    // The frame starts 8 below a multiple of 16 from the entry stack
+    // pointer, as the entry stack pointer itself sits.
+    let low = lowest.min(-8) - (lowest.min(-8) + 8).rem_euclid(16);
+    if top - low > MAX_FRAME {
         return 0;
     }
     let mut accesses: Vec<(i64, i64)> = found
@@ -419,205 +524,166 @@ pub fn apply(
         })
         .collect();
     accesses.sort_unstable();
-    let reached: Vec<(i64, i64, i64)> = found
+    let bases: BTreeSet<i64> = found
         .iter()
-        .filter_map(|occurrence| match (&occurrence.kind, callees) {
-            (
-                Kind::Address {
-                    call: Some((name, index)),
-                    ..
-                },
-                Some(callees),
-            ) => callees(name, *index)
-                .filter(|&(low, high)| low < high && high - low <= MAX_EXTENT)
-                .map(|(low, high)| {
-                    (
-                        occurrence.offset,
-                        occurrence.offset + low,
-                        occurrence.offset + high,
-                    )
-                }),
+        .filter(|occurrence| {
+            matches!(occurrence.kind, Kind::Address { base: true, .. }) && occurrence.offset < 0
+        })
+        .map(|occurrence| occurrence.offset)
+        .collect();
+    let objects = objects(&bases, &accesses, 0);
+    let typed: Vec<(i64, String, i64)> = found
+        .iter()
+        .filter_map(|occurrence| match &occurrence.kind {
+            Kind::Access {
+                spelling,
+                bytes: Some(bytes),
+            } => Some((occurrence.offset, spelling.clone(), *bytes)),
             _ => None,
         })
         .collect();
-    let objects = extents(&bases, &accesses, &reached);
-    let mut declared = Vec::new();
-    let mut replacements: Vec<(usize, std::ops::Range<usize>, String)> = Vec::new();
-    for object in &objects {
-        let inside: Vec<&Occurrence> = found
+    let object_of = |offset: i64| {
+        objects
             .iter()
-            .filter(|occurrence| occurrence.offset >= object.low && occurrence.offset < object.high)
+            .find(|&&(start, end)| offset >= start && offset < end)
+            .copied()
+    };
+    // Members of the objects, and slots: accesses outside every object.
+    let mut object_members: BTreeMap<i64, BTreeMap<i64, (String, i64)>> = BTreeMap::new();
+    for &(start, end) in &objects {
+        let inside: Vec<(i64, String, i64)> = typed
+            .iter()
+            .filter(|(offset, ..)| *offset >= start && *offset < end)
+            .cloned()
             .collect();
-        let rewritable = inside.iter().all(|occurrence| match &occurrence.kind {
-            Kind::Access { bytes, .. } => {
-                bytes.is_some_and(|bytes| occurrence.offset + bytes <= object.high)
-            }
-            Kind::Address { safe, argument, .. } => *safe || *argument,
-        });
-        let key = format!("{:x}", -object.low);
-        let local = format!("local_{key}");
-        let structure = format!("obj_{key}");
-        if !rewritable || names(lines, &local) || names(lines, &structure) {
+        object_members.insert(start, members(&inside, start, end));
+    }
+    let outside: Vec<(i64, String, i64)> = typed
+        .iter()
+        .filter(|(offset, _, bytes)| {
+            objects
+                .iter()
+                .all(|&(start, end)| offset + bytes <= start || *offset >= end)
+        })
+        .cloned()
+        .collect();
+    let slots = members(&outside, low, top);
+    let mut definitions = Vec::new();
+    let mut fields: Vec<(i64, String, i64)> = Vec::new();
+    for &(start, end) in &objects {
+        let name = format!("obj_{}", offset_name(start));
+        let inner = &object_members[&start];
+        if inner.is_empty() {
+            fields.push((
+                start,
+                format!("uint8_t {name}[{}]", hex(end - start)),
+                end - start,
+            ));
             continue;
         }
-        let size = object.high - object.low;
-        let typed: Vec<(i64, String, i64)> = inside
+        let inner_fields: Vec<(i64, String, i64)> = inner
             .iter()
-            .filter_map(|occurrence| match &occurrence.kind {
-                Kind::Access {
-                    spelling,
-                    bytes: Some(bytes),
-                } => Some((occurrence.offset - object.low, spelling.clone(), *bytes)),
-                _ => None,
+            .map(|(&offset, (spelling, bytes))| {
+                (
+                    offset - start,
+                    format!("{spelling} f_{:x}", offset - start),
+                    *bytes,
+                )
             })
             .collect();
-        let members = members(&typed, size);
-        for occurrence in inside {
-            let offset = occurrence.offset - object.low;
-            let member = members
-                .iter()
-                .find(|(at, ..)| *at == offset)
-                .map(|(_, spelling, _)| spelling.as_str());
-            let text = match &occurrence.kind {
-                Kind::Access { spelling, .. } if member == Some(spelling.as_str()) => {
-                    format!("{local}.f_{offset:x}")
-                }
-                Kind::Access { spelling, .. } if offset == 0 => format!("*({spelling}*)&{local}"),
-                Kind::Access { spelling, .. } => {
-                    format!("*({spelling}*)((uint8_t*)&{local} + {})", hex(offset))
-                }
-                Kind::Address { argument: true, .. } if offset == 0 => format!("&{local}"),
-                Kind::Address { argument: true, .. } if member.is_some() => {
-                    format!("&{local}.f_{offset:x}")
-                }
-                Kind::Address { argument: true, .. } => {
-                    format!("(uint8_t*)&{local} + {}", hex(offset))
-                }
-                Kind::Address { .. } if offset == 0 => format!("(uint64_t)&{local}"),
-                Kind::Address { .. } => format!("((uint64_t)&{local} + {})", hex(offset)),
-            };
-            replacements.push((occurrence.line, occurrence.span.clone(), text));
-        }
-        declared.push((
-            definition(&structure, size, &members),
-            format!(
-                "    struct {structure} {local} {MARKER}; /*~ {} bytes from rsp - {} */",
-                hex(size),
-                hex(-object.low)
-            ),
+        definitions.extend(structure(&name, end - start, &inner_fields));
+        fields.push((start, format!("struct {name} {name}"), end - start));
+    }
+    for (&offset, (spelling, bytes)) in &slots {
+        fields.push((
+            offset,
+            format!("{spelling} slot_{}", offset_name(offset)),
+            *bytes,
         ));
     }
-    if declared.is_empty() {
+    fields.sort_by_key(|field| field.0);
+    let taken = objects
+        .iter()
+        .map(|&(start, _)| format!("obj_{}", offset_name(start)))
+        .chain(
+            slots
+                .keys()
+                .map(|&offset| format!("slot_{}", offset_name(offset))),
+        )
+        .any(|name| names(lines, &name));
+    if taken {
         return 0;
+    }
+    let fields: Vec<(i64, String, i64)> = fields
+        .into_iter()
+        .map(|(offset, declaration, bytes)| (offset - low, declaration, bytes))
+        .collect();
+    definitions.extend(structure(&structure_name, top - low, &fields));
+    // The spelling of each use.
+    let relative = |offset: i64| offset - low;
+    let member = |offset: i64| -> Option<(String, &str)> {
+        if let Some((start, _)) = object_of(offset) {
+            let name = format!("obj_{}", offset_name(start));
+            let inner = &object_members[&start];
+            if offset == start && inner.is_empty() {
+                return Some((format!("frame.{name}"), ""));
+            }
+            return inner.get(&offset).map(|(spelling, _)| {
+                (
+                    format!("frame.{name}.f_{:x}", offset - start),
+                    spelling.as_str(),
+                )
+            });
+        }
+        slots.get(&offset).map(|(spelling, _)| {
+            (
+                format!("frame.slot_{}", offset_name(offset)),
+                spelling.as_str(),
+            )
+        })
+    };
+    let mut replacements: Vec<(usize, std::ops::Range<usize>, String)> = Vec::new();
+    for occurrence in &found {
+        let offset = occurrence.offset;
+        let text = match &occurrence.kind {
+            Kind::Access { spelling, .. } => match member(offset) {
+                Some((path, ty)) if ty == spelling => path,
+                _ if relative(offset) == 0 => format!("*({spelling}*)&frame"),
+                _ => format!(
+                    "*({spelling}*)((uint8_t*)&frame + {})",
+                    hex(relative(offset))
+                ),
+            },
+            Kind::Address { argument, base, .. } => {
+                // An address used in arithmetic is spelled from the frame,
+                // not from a member it happens to start at.
+                let whole = base
+                    .then(|| object_of(offset))
+                    .flatten()
+                    .filter(|&(start, _)| start == offset)
+                    .map(|(start, _)| format!("frame.obj_{}", offset_name(start)))
+                    .or_else(|| base.then(|| member(offset).map(|(path, _)| path)).flatten());
+                match (whole, argument) {
+                    (Some(path), true) => format!("&{path}"),
+                    (Some(path), false) => format!("(uint64_t)&{path}"),
+                    (None, true) => format!("(uint8_t*)&frame + {}", hex(relative(offset))),
+                    (None, false) => format!("((uint64_t)&frame + {})", hex(relative(offset))),
+                }
+            }
+            Kind::Register => format!("((uint64_t)&frame + {})", hex(relative(0))),
+        };
+        replacements.push((occurrence.line, occurrence.span.clone(), text));
     }
     replacements.sort_by_key(|&(line, ref span, _)| std::cmp::Reverse((line, span.start)));
     for (line, span, text) in replacements {
         lines[line].replace_range(span, &text);
     }
-    let count = declared.len();
-    let mut structures = Vec::new();
-    let mut locals = Vec::new();
-    for (definition, local) in declared {
-        structures.extend(definition);
-        locals.push(local);
-    }
-    lines.splice(declaration + 1..declaration + 1, locals);
-    lines.splice(declaration..declaration, structures);
-    count
-}
-
-/// The bytes the function in `lines` (its declaration the first line that
-/// opens a definition) reads or writes through its parameter `register`,
-/// as `(offset, bytes)`: `*(T*)(r + 0xN)`, `*(T*)(r - 0xN)`, `*(T*)r`,
-/// and with `r` declared `T *r`, `*r` and `r[N]`. Other uses add nothing.
-pub fn pointer_accesses(lines: &[&str], register: &str) -> Vec<(i64, i64)> {
-    let Some(declaration) = lines.iter().position(|line| {
-        !line.starts_with([' ', '\t', '/', '}', '#']) && line.ends_with(") {") && line.contains('(')
-    }) else {
-        return Vec::new();
-    };
-    let header = lines[declaration];
-    let element = header
-        .find(&format!("*{register}"))
-        .filter(|&at| {
-            header[at + 1 + register.len()..].starts_with([',', ')'])
-                && header[..at]
-                    .ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == ' ')
-        })
-        .and_then(|at| {
-            let before = header[..at].trim_end();
-            let start = before.rfind(['(', ',']).map_or(0, |at| at + 1);
-            crate::classes::fields::spelling_bytes(before[start..].trim())
-                .and_then(|bytes| i64::try_from(bytes).ok())
-        });
-    let mut out = Vec::new();
-    for line in &lines[declaration + 1..] {
-        if *line == "}" {
-            break;
-        }
-        let ranges = code_ranges(line);
-        let bytes = line.as_bytes();
-        for (at, _) in line.match_indices(register) {
-            let end = at + register.len();
-            if !in_code(&ranges, at)
-                || at > 0 && ident_byte(bytes[at - 1])
-                || bytes.get(end).is_some_and(|&byte| ident_byte(byte))
-            {
-                continue;
-            }
-            let before = &line[..at];
-            let after = &line[end..];
-            let offset = if after.starts_with(')') {
-                Some(0)
-            } else if let Some(rest) = after.strip_prefix(" + ") {
-                number(rest)
-                    .filter(|&(_, length)| rest[length..].starts_with(')'))
-                    .map(|(value, _)| value)
-            } else if let Some(rest) = after.strip_prefix(" - ") {
-                number(rest)
-                    .filter(|&(_, length)| rest[length..].starts_with(')'))
-                    .map(|(value, _)| -value)
-            } else {
-                None
-            };
-            if let (Some(offset), Some((_, spelling))) = (offset, dereference_before(before)) {
-                if let Some(size) = crate::classes::fields::spelling_bytes(&spelling) {
-                    out.push((offset, size as i64));
-                }
-                continue;
-            }
-            if let Some(cast) = before.strip_suffix(')')
-                && let Some(open) = cast.rfind("*(")
-                && open + 2 <= cast.len()
-                && cast[open + 2..].ends_with('*')
-                && !cast[open + 2..].contains(['(', ')'])
-            {
-                let spelling = cast[open + 2..cast.len() - 1].trim_end();
-                if let Some(size) = crate::classes::fields::spelling_bytes(spelling) {
-                    out.push((0, size as i64));
-                }
-                continue;
-            }
-            let Some(element) = element else {
-                continue;
-            };
-            if let Some(subscript) = after.strip_prefix('[')
-                && let (sign, digits) = match subscript.strip_prefix('-') {
-                    Some(digits) => (-1, digits),
-                    None => (1, subscript),
-                }
-                && let Some((index, length)) = number(digits)
-                && digits[length..].starts_with(']')
-            {
-                out.push((sign * index * element, element));
-            } else if before.ends_with('*')
-                && !before[..before.len() - 1].ends_with(|c: char| {
-                    c.is_ascii_alphanumeric() || c == '_' || c == ')' || c == ']'
-                })
-            {
-                out.push((0, element));
-            }
-        }
-    }
-    out
+    let local = format!(
+        "    struct {structure_name} frame __attribute__((aligned(16))) {MARKER}; /*~ {} bytes from rsp - {} */",
+        hex(top - low),
+        hex(-low)
+    );
+    lines.insert(declaration + 1, local);
+    lines.splice(declaration..declaration, definitions);
+    1
 }

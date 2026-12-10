@@ -33,8 +33,9 @@ Commands:
   difftest.py gen --seed S --count N --out DIR      random programs (gen.py)
   difftest.py long --out DIR [--seeds A-B] [...]    corpus + generated programs,
       O0, O1, O2 and O1/O2 with -ffast-math ("fm"), both targets
-  difftest.py fast [--update] [--zword BIN]         the checked-in fixture images
-      against tests/fixtures/difftest/known.txt (tests/differential.rs)
+  difftest.py fast [--update] [--readable] [--zword BIN]   the checked-in fixture images
+      against tests/fixtures/difftest/known.txt, or with --readable their `--readable` texts
+      against known-readable.txt (tests/differential.rs)
   difftest.py fixtures                              rebuild the fixture images
 
 Output of run and long: DIR/summary.json (counts), DIR/findings.jsonl (one
@@ -856,8 +857,10 @@ def translate(text, proto, target, index, protos, syms, renames=None):
 def zword_text(zword_bin, store, image, name):
     """zword's text of a function: {text, status, renames} or an error."""
     # A budget no run reaches: the answer never depends on the machine's speed.
-    r = run([zword_bin, "decompile", "--store", store, image, name, "--no-pdb", "--budget-ms", "3600000"],
-            TOOL_TIMEOUT)
+    # T1_READABLE=1 (`fast --readable`): the `--readable` view, guesses and all.
+    readable = ["--readable"] if os.environ.get("T1_READABLE") else []
+    r = run([zword_bin, "decompile", "--store", store, image, name, "--no-pdb", "--budget-ms", "3600000"]
+            + readable, TOOL_TIMEOUT)
     try:
         j = json.loads(r.stdout)
     except ValueError:
@@ -1380,6 +1383,7 @@ def cmd_long(a):
 
 
 KNOWN = os.path.join(FIXTURES, "known.txt")
+KNOWN_READABLE = os.path.join(FIXTURES, "known-readable.txt")
 FAST_OPTS = ("O0", "O1", "O2")
 
 
@@ -1408,7 +1412,11 @@ def outcome_line(r, fn, o):
 def cmd_fast(a):
     """The checked-in fixture images: every finding, every harness limit and
     every function's outcome line must be one known.txt lists, and every
-    listed one must still occur."""
+    listed one must still occur. With --readable the texts are the
+    `--readable` view and the list is known-readable.txt."""
+    known_path = KNOWN_READABLE if a.readable else KNOWN
+    if a.readable:
+        os.environ["T1_READABLE"] = "1"
     units = sorted(glob.glob(os.path.join(FIXTURES, "*.c")))
     work = tempfile.mkdtemp(prefix="difftest-fast-")
     # zword registers every store it opens under its state directory: keep
@@ -1437,17 +1445,18 @@ def cmd_fast(a):
         for fn, o in r.get("outcomes", {}).items():
             got.add(outcome_line(r, fn, o))
     if a.update:
-        with open(KNOWN, "w") as fh:
-            fh.write("# What the harness sees on the fixture images (difftest.py fast --update):\n")
+        with open(known_path, "w") as fh:
+            fh.write("# What the harness sees on the fixture images (difftest.py fast --update"
+                     + (" --readable" if a.readable else "") + "):\n")
             fh.write("# finding|limit unit target opt function category, and per function and image\n")
             fh.write("# outcome unit target opt function status inputs=N <non-ok outcome counts> <digest>\n")
             for line in sorted(got):
                 fh.write(line + "\n")
-        print(f"{len(got)} entries written to {KNOWN}")
+        print(f"{len(got)} entries written to {known_path}")
         return 0
     known = set()
-    if os.path.exists(KNOWN):
-        known = {l.strip() for l in open(KNOWN) if l.strip() and not l.startswith("#")}
+    if os.path.exists(known_path):
+        known = {l.strip() for l in open(known_path) if l.strip() and not l.startswith("#")}
     new, gone = sorted(got - known), sorted(known - got)
     print(f"{len(jobs)} images, {runs} runs, {len(got)} known entries")
     for line in new:
@@ -1469,7 +1478,7 @@ def cmd_fast(a):
     if new or gone:
         print("A new entry is a text that changed on some input (or a new harness limit); an entry no longer found "
               "is the old behaviour. Check each, then `python3 -I tools/difftest/difftest.py fast --update "
-              "--zword BIN` rewrites tests/fixtures/difftest/known.txt.")
+              + ("--readable " if a.readable else "") + "--zword BIN` rewrites " + os.path.relpath(known_path) + ".")
         return 1
     return 0
 
@@ -1522,6 +1531,8 @@ def main():
     common(lg, 32, 4, int(os.environ.get("T1_JOBS", str(os.cpu_count() or 4))), "O0,O1,O2,O1fm,O2fm")
     f = sub.add_parser("fast", help="the checked-in fixtures against known.txt (cargo test)")
     f.add_argument("--update", action="store_true")
+    f.add_argument("--readable", action="store_true",
+                   help="run the --readable texts, against known-readable.txt")
     common(f, 8, 2, int(os.environ.get("T1_JOBS", "2")), None)
     sub.add_parser("fixtures", help="rebuild the fixture images")
     a = ap.parse_args()

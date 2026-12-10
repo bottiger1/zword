@@ -1,7 +1,6 @@
-//! The `--readable` guess for stack objects (`stack_objects`).
+//! The `--readable` guess for a function's stack frame (`stack_objects`).
 
-use super::guesses::{Candidate, Guesses, apply, apply_with};
-use super::stack_objects::pointer_accesses;
+use super::guesses::{Candidate, Guesses, apply};
 
 fn readable(text: &str) -> (String, Guesses) {
     let mut shown: Vec<String> = text.lines().map(str::to_owned).collect();
@@ -10,7 +9,7 @@ fn readable(text: &str) -> (String, Guesses) {
 }
 
 #[test]
-fn an_object_passed_by_address_is_one_structure_local() {
+fn an_object_passed_by_address_is_a_member_of_one_frame_structure() {
     let (text, guesses) = readable(
         "void f(uint64_t *rcx, uint64_t rdx) {\n\
          \x20   if (*rcx != 2) {\n\
@@ -28,83 +27,102 @@ fn an_object_passed_by_address_is_one_structure_local() {
          \x20   uint64_t f_0;\n\
          \x20   uint64_t f_8;\n\
          \x20   uint8_t f_10;\n\
-         };\n\
-         // guesses: 1 marked /*~*/ (stack object 1)\n\
+         } __attribute__((packed));\n\
+         struct frame_f {\n\
+         \x20   struct obj_28 obj_28;\n\
+         \x20   uint8_t pad_11[0x17];\n\
+         } __attribute__((packed));\n\
+         // guesses: 1 marked /*~*/ (stack frame 1)\n\
          void f(uint64_t *rcx, uint64_t rdx) {\n\
-         \x20   struct obj_28 local_28 /*~*/; /*~ 0x11 bytes from rsp - 0x28 */\n\
+         \x20   struct frame_f frame __attribute__((aligned(16))) /*~*/; /*~ 0x28 bytes from rsp - 0x28 */\n\
          \x20   if (*rcx != 2) {\n\
-         \x20       local_28.f_8 = rdx;\n\
-         \x20       local_28.f_0 = (uint64_t)&g_1000;\n\
-         \x20       local_28.f_10 = 0;\n\
-         \x20       g(rcx, &local_28) /* arguments inferred */;\n\
-         \x20       h(&local_28);\n\
+         \x20       frame.obj_28.f_8 = rdx;\n\
+         \x20       frame.obj_28.f_0 = (uint64_t)&g_1000;\n\
+         \x20       frame.obj_28.f_10 = 0;\n\
+         \x20       g(rcx, &frame.obj_28) /* arguments inferred */;\n\
+         \x20       h(&frame.obj_28);\n\
          \x20   }\n\
          }"
     );
-    assert_eq!(guesses.count(Candidate::StackObject), 1);
+    assert_eq!(guesses.count(Candidate::StackFrame), 1);
+}
+
+/// A variable index off the frame pointer (clang keeps `rbp` = entry
+/// RSP - 8) reaches another object's bytes: one frame holds both, so the
+/// write and the read name the same storage.
+#[test]
+fn arithmetic_on_a_frame_address_stays_inside_the_frame() {
+    let (text, _) = readable(
+        "uint64_t f(uint64_t rdi) {\n\
+         \x20   *(uint64_t*)(rsp - 8) = rbp;\n\
+         \x20   *(uint32_t*)(rsp - 0x28) = 1;\n\
+         \x20   *(uint32_t*)(rsp - 8 + (rdi % 6) * 4 - 0x20) = 9;\n\
+         \x20   return *(uint32_t*)(rsp - 0x28);\n\
+         }",
+    );
+    for line in [
+        "    uint32_t slot_28;\n",
+        "    uint64_t slot_8;\n",
+        "    frame.slot_8 = rbp;\n",
+        "    *(uint32_t*)(((uint64_t)&frame + 0x20) + (rdi % 6) * 4 - 0x20) = 9;\n",
+        "    return frame.slot_28;\n",
+        "/*~ 0x28 bytes from rsp - 0x28 */",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+    assert!(!text.contains("obj_"), "{text}");
+    assert!(!text.contains("(rsp"), "{text}");
+}
+
+/// A pointer kept in a slot and stepped below the object it was set to
+/// (`rp_walk_down`): the bytes it reaches are frame members too.
+#[test]
+fn a_kept_pointer_reaches_bytes_of_the_same_frame() {
+    let (text, _) = readable(
+        "uint64_t f() {\n\
+         \x20   *(uint32_t*)(rsp - 0x28) = 1;\n\
+         \x20   *(uint32_t*)(rsp - 0x38) = 2;\n\
+         \x20   *(uint64_t*)(rsp - 0x40) = rsp - 0x28;\n\
+         \x20   *(uint32_t*)(*(uint64_t*)(rsp - 0x40) - 0x10) = 7;\n\
+         \x20   return *(uint32_t*)(rsp - 0x38);\n\
+         }",
+    );
+    for line in [
+        "    frame.slot_40 = (uint64_t)&frame.obj_28;\n",
+        "    *(uint32_t*)(frame.slot_40 - 0x10) = 7;\n",
+        "    return frame.slot_38;\n",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+}
+
+/// `rp_pass_mid` at -O0: `a[4]` is given to a callee that writes `p[-1]`,
+/// `a[3]`, which the function reads back. Whatever the callee touches, it
+/// is a byte of the frame the function reads through the same structure.
+#[test]
+fn bytes_a_callee_writes_below_its_pointer_are_read_through_the_frame() {
+    let (text, _) = readable(
+        "uint64_t rp_pass_mid(uint32_t rdi) {\n\
+         \x20   *(uint32_t*)(rsp - 0xc) = rdi;\n\
+         \x20   *(uint32_t*)(rsp - 0x2c) = *(uint32_t*)(rsp - 0xc);\n\
+         \x20   *(uint32_t*)(rsp - 0x28) = 1;\n\
+         \x20   rp_clear_prev(rsp - 0x28);\n\
+         \x20   return *(uint32_t*)(rsp - 0x2c) + *(uint32_t*)(rsp - 0x28);\n\
+         }",
+    );
+    for line in [
+        "struct frame_rp_pass_mid {\n",
+        "    rp_clear_prev(&frame.obj_28);\n",
+        "    return frame.slot_2c + frame.obj_28.f_0;\n",
+        "    frame.slot_c = rdi;\n",
+        "/*~ 0x38 bytes from rsp - 0x38 */",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
 }
 
 #[test]
-fn what_a_callee_touches_sizes_the_object() {
-    let mut shown: Vec<String> = "uint64_t f() {\n\
-         \x20   *(uint32_t*)(rsp - 0x38) = 1;\n\
-         \x20   g(rsp - 0x38);\n\
-         \x20   return *(uint64_t*)(rsp - 0x18);\n\
-         }"
-    .lines()
-    .map(str::to_owned)
-    .collect();
-    let callees = |name: &str, index: usize| (name == "g" && index == 0).then_some((0, 0x28));
-    let guesses = apply_with(&mut shown, true, &Guesses::default(), Some(&callees));
-    assert_eq!(guesses.count(Candidate::StackObject), 1);
-    assert_eq!(
-        shown.join("\n"),
-        "struct obj_38 {\n\
-         \x20   uint32_t f_0;\n\
-         \x20   uint8_t pad_4[0x1c];\n\
-         \x20   uint64_t f_20;\n\
-         };\n\
-         // guesses: 1 marked /*~*/ (stack object 1)\n\
-         uint64_t f() {\n\
-         \x20   struct obj_38 local_38 /*~*/; /*~ 0x28 bytes from rsp - 0x38 */\n\
-         \x20   local_38.f_0 = 1;\n\
-         \x20   g(&local_38);\n\
-         \x20   return local_38.f_20;\n\
-         }"
-    );
-}
-
-#[test]
-fn a_callee_reaching_below_its_pointer_joins_the_objects_it_spans() {
-    // g is given &a[3] and writes p[-2], which lies in the bytes the
-    // function uses above &a[0] (given to h): one object from the lower
-    // address.
-    let mut shown: Vec<String> = "uint64_t f(uint64_t rdi) {\n\
-         \x20   *(uint64_t*)(rsp - 0x38) = rdi;\n\
-         \x20   h(rsp - 0x38);\n\
-         \x20   g(rsp - 0x20);\n\
-         \x20   return *(uint64_t*)(rsp - 0x30) + *(uint64_t*)(rsp - 0x18);\n\
-         }"
-    .lines()
-    .map(str::to_owned)
-    .collect();
-    let callees = |name: &str, _: usize| (name == "g").then_some((-0x10, 8));
-    let guesses = apply_with(&mut shown, true, &Guesses::default(), Some(&callees));
-    assert_eq!(guesses.count(Candidate::StackObject), 1);
-    let text = shown.join("\n");
-    assert!(text.contains("/*~ 0x28 bytes from rsp - 0x38 */"), "{text}");
-    assert!(
-        text.contains("    g((uint8_t*)&local_38 + 0x18);"),
-        "{text}"
-    );
-    assert!(
-        text.contains("    return local_38.f_8 + local_38.f_20;"),
-        "{text}"
-    );
-}
-
-#[test]
-fn accesses_of_several_widths_at_once_stay_casts_of_the_object() {
+fn accesses_of_several_widths_at_once_stay_casts_of_the_frame() {
     let (text, _) = readable(
         "uint64_t f() {\n\
          \x20   g(rsp - 0x28);\n\
@@ -112,63 +130,43 @@ fn accesses_of_several_widths_at_once_stay_casts_of_the_object() {
          }",
     );
     assert!(
-        text.contains("struct obj_28 {\n    uint8_t pad_0[8];\n};"),
+        text.contains("return *(uint64_t*)&frame + *(uint32_t*)((uint8_t*)&frame + 4);"),
         "{text}"
     );
-    assert!(
-        text.contains("return *(uint64_t*)&local_28 + *(uint32_t*)((uint8_t*)&local_28 + 4);"),
-        "{text}"
-    );
+    assert!(text.contains("    g(&frame.obj_28);\n"), "{text}");
 }
 
 #[test]
-fn addresses_used_as_values_keep_their_value() {
+fn any_other_use_of_the_stack_pointer_is_its_address_in_the_frame() {
     let (text, _) = readable(
         "uint64_t f(uint64_t rax) {\n\
-         \x20   uint64_t v1 = rsp - 0x28;\n\
-         \x20   *(uint64_t*)(rsp - 0x28) = 1;\n\
-         \x20   *(uint64_t*)(rsp - 0x28 + rax * 8) = 0;\n\
-         \x20   return *(uint64_t*)(rsp - 0x20) + v1;\n\
+         \x20   uint64_t v1 = rsp;\n\
+         \x20   g(rsp - 0x18);\n\
+         \x20   return rax - rsp - 0x18 + v1;\n\
          }",
     );
     assert!(
-        text.contains("uint64_t v1 = (uint64_t)&local_28;"),
+        text.contains("uint64_t v1 = ((uint64_t)&frame + 0x18);"),
         "{text}"
     );
     assert!(
-        text.contains("*(uint64_t*)((uint64_t)&local_28 + rax * 8) = 0;"),
+        text.contains("return rax - ((uint64_t)&frame + 0x18) - 0x18 + v1;"),
         "{text}"
     );
-    assert!(text.contains("return local_28.f_8 + v1;"), "{text}");
 }
 
 #[test]
-fn an_address_not_a_whole_operand_leaves_its_object_alone() {
-    let source = "uint64_t f(uint64_t rax) {\n\
-         \x20   g(rsp - 0x28);\n\
-         \x20   return rax - rsp - 0x28;\n\
-         }";
-    let (text, guesses) = readable(source);
-    assert_eq!(text, source);
-    assert_eq!(guesses.total(), 0);
-}
-
-#[test]
-fn only_the_functions_own_routine_is_rewritten() {
-    let (text, _) = readable(
-        "void f() {\n\
+fn a_frame_named_by_a_later_routine_keeps_the_default_text() {
+    let source = "void f() {\n\
          \x20   Guard::Guard(rsp - 0x18);\n\
          \x20   Guard::~Guard(rsp - 0x18);\n\
          }\n\
          void landing_pad_19ca() {\n\
          \x20   Guard::~Guard(rsp - 0x18);\n\
-         }",
-    );
-    assert!(text.contains("    Guard::Guard(&local_18);\n"), "{text}");
-    assert!(
-        text.contains("void landing_pad_19ca() {\n    Guard::~Guard(rsp - 0x18);\n}"),
-        "{text}"
-    );
+         }";
+    let (text, guesses) = readable(source);
+    assert_eq!(text, source);
+    assert_eq!(guesses.total(), 0);
 }
 
 #[test]
@@ -181,49 +179,63 @@ fn frame_bytes_only_accessed_keep_their_spelling() {
     assert_eq!(readable(source).0, source);
 }
 
+/// The return address and the caller's home and argument slots are not
+/// the function's frame: they keep their spelling.
 #[test]
-fn a_parameter_home_slot_far_above_the_object_is_not_part_of_it() {
-    // -O0: `a[4]` is given to a callee, `a[3]` sits below it and the
-    // parameter's home slot 0x18 bytes above.
+fn bytes_above_the_entry_stack_pointer_keep_their_spelling() {
     let (text, _) = readable(
-        "uint64_t f(uint32_t rdi) {\n\
-         \x20   *(uint32_t*)(rsp - 0xc) = rdi;\n\
-         \x20   *(uint32_t*)(rsp - 0x2c) = *(uint32_t*)(rsp - 0xc);\n\
-         \x20   *(uint32_t*)(rsp - 0x28) = 1;\n\
-         \x20   g(rsp - 0x28);\n\
-         \x20   return *(uint32_t*)(rsp - 0x2c) + *(uint32_t*)(rsp - 0x28);\n\
+        "uint64_t f(uint64_t rcx) {\n\
+         \x20   *(uint64_t*)(rsp + 8) = rcx;\n\
+         \x20   g(rsp - 0x18);\n\
+         \x20   return *(uint64_t*)(rsp + 8) + *(uint64_t*)(rsp - 0x18);\n\
          }",
     );
-    assert!(text.contains("/*~ 4 bytes from rsp - 0x28 */"), "{text}");
     assert!(
-        text.contains("    *(uint32_t*)(rsp - 0xc) = rdi;"),
+        text.contains("    *(uint64_t*)(rsp + 8) = rcx;\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("    return *(uint64_t*)(rsp + 8) + frame.obj_18.f_0;\n"),
         "{text}"
     );
 }
 
+/// A use of the stack pointer itself beside the caller's bytes, or one
+/// that writes it, would split one pointer between two objects.
 #[test]
-fn a_callees_accesses_through_its_parameter_are_read_from_its_text() {
-    let untyped = [
-        "void g(uint64_t rdi, uint64_t rsi) {",
-        "    *(uint32_t*)(rdi - 4) = 0;",
-        "    *(uint64_t*)(rdi + 0x10) = *(uint64_t*)(rsi + 8);",
-        "    *(uint8_t*)rdi = 2;",
-        "}",
-    ];
-    assert_eq!(
-        pointer_accesses(&untyped, "rdi"),
-        vec![(-4, 4), (0x10, 8), (0, 1)]
+fn the_stack_pointer_itself_beside_caller_bytes_leaves_the_text_alone() {
+    for source in [
+        "uint64_t f(uint64_t rcx) {\n\
+         \x20   uint64_t v1 = rsp;\n\
+         \x20   g(rsp - 0x18);\n\
+         \x20   return *(uint64_t*)(v1 + 8) + *(uint64_t*)(rsp + 8);\n\
+         }",
+        "uint64_t f(uint64_t rcx) {\n\
+         \x20   g(rsp - 0x18);\n\
+         \x20   rsp = rsp - rcx;\n\
+         \x20   return *(uint64_t*)(rsp - 0x18);\n\
+         }",
+    ] {
+        assert_eq!(readable(source).0, source);
+    }
+}
+
+/// The constants added to a frame address in arithmetic say how far below
+/// it the expression reaches: the frame covers those bytes too.
+#[test]
+fn the_frame_reaches_as_low_as_an_address_plus_its_constants() {
+    let (text, _) = readable(
+        "uint64_t f(uint64_t rdi) {\n\
+         \x20   *(uint64_t*)(rsp - 8) = rbp;\n\
+         \x20   *(uint32_t*)(rsp - 8 + (uint64_t)(rdi % 6) * 4 - 0x40) = 9;\n\
+         \x20   return *(uint32_t*)(rsp - 0x18);\n\
+         }",
     );
-    assert_eq!(pointer_accesses(&untyped, "rsi"), vec![(8, 8)]);
-    let typed = [
-        "void g(uint32_t *rdi) {",
-        "    rdi[3] = 0;",
-        "    rdi[-1] = 0;",
-        "    *rdi = *rdi - 4;",
-        "}",
-    ];
-    assert_eq!(
-        pointer_accesses(&typed, "rdi"),
-        vec![(12, 4), (-4, 4), (0, 4), (0, 4)]
+    assert!(text.contains("/*~ 0x48 bytes from rsp - 0x48 */"), "{text}");
+    assert!(
+        text.contains(
+            "*(uint32_t*)(((uint64_t)&frame + 0x40) + (uint64_t)(rdi % 6) * 4 - 0x40) = 9;"
+        ),
+        "{text}"
     );
 }

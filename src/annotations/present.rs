@@ -291,10 +291,7 @@ pub fn finish_view(
         }
     }
     if view.readable {
-        crate::decompile::guesses::apply_answer_with(
-            &mut shaped,
-            Some(&|name, index| crate::classes::fields::callee_extent(session, name, index)),
-        );
+        crate::decompile::guesses::apply_answer(&mut shaped);
     }
     shaped
 }
