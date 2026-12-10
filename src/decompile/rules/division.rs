@@ -98,7 +98,7 @@ pub(super) fn x86_divide_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let high = low_part(cx, read_arg(&reads, &args, rdx)?, bits);
     let extended = match (high, low) {
         (Low::Constant(0), _) if !signed => true,
-        (Low::Constant(high), Low::Constant(low)) => {
+        (Low::Constant(high), Low::Constant(low)) if signed => {
             high == if top_bit(low, bits) {
                 low_mask(bits)
             } else {

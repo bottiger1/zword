@@ -1856,6 +1856,46 @@ fn x86_division_follows_the_manual_and_faults_before_writing() {
     assert_eq!(trace.exit, Exit::Stop(StopReason::Fault));
 }
 
+/// A DIV whose constant dividend has a high half of all ones faults for
+/// every divisor: the rules leave it the instruction it is. IDIV of the
+/// same halves divides their sign extension, which C's `/` is.
+#[test]
+fn a_division_of_a_constant_that_always_faults_is_not_rewritten() {
+    use crate::decompile::rules::X86_DIVIDE_VALUE;
+    use crate::decompile::simplify::{self, Options};
+    use crate::decompile::ssa_build::{self, BuildOptions};
+    let options = BuildOptions {
+        observe_all_exits: true,
+        ..BuildOptions::default()
+    };
+    for (signed, rewritten) in [(false, false), (true, true)] {
+        let ir = straight_line(vec![
+            set("rax", 0x8000_0000),
+            set("rdx", 0xffff_ffff),
+            exact(vec![Effect::X86Divide {
+                divisor: read(register("rcx", 0, 32)),
+                bits: 32,
+                signed,
+            }]),
+            exact(vec![Effect::Return { stack_pop_bytes: 0 }]),
+        ]);
+        let before = ssa_build::build(&ir, &options).unwrap().function;
+        let mut after = before.clone();
+        let stats = simplify::run(&mut after, &Options::default());
+        assert_eq!(
+            stats.fired(X86_DIVIDE_VALUE) > 0,
+            rewritten,
+            "signed {signed}"
+        );
+        for seed in 1..8 {
+            let expected = run_hir(&before, seed, 16).unwrap();
+            let actual = run_hir(&after, seed, 16).unwrap();
+            check_refines_hir(&expected, &actual)
+                .unwrap_or_else(|error| panic!("signed {signed}, seed {seed}: {error}"));
+        }
+    }
+}
+
 #[test]
 fn x86_bit_instructions_follow_the_manual() {
     // BT rax, 3 on 0b1010: CF = 1, ZF preserved (set by the compare).
