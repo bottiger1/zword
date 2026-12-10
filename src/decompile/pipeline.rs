@@ -713,11 +713,11 @@ pub fn run_owned_with(
 
 /// A part of another function ([`CalleeSource::part_owner`]: a later row
 /// of a function the PE x64 unwind table describes with several, or an
-/// x86-64 ELF cold part) is code that runs in its owner's frame. When the owner's graph reaches it, the
-/// owner's text shows that code, and the part prints as one line naming
-/// its owner, complete and resting on no assumption. A part the owner's
-/// graph does not reach keeps its own text under a line that says whose
-/// part it is.
+/// x86-64 ELF cold part) is code that runs in its owner's frame. It keeps
+/// its own text, entered with nothing known, under a line that says whose
+/// part it is and whether the owner's text shows the same code (the
+/// owner's graph reaches the part). Its status is that of its own text:
+/// the line does not stand for the owner's, whose status may differ.
 fn with_part_owner(mut output: Output, callees: &dyn CalleeSource) -> Output {
     if output.profile.is_legacy() {
         return output;
@@ -730,13 +730,6 @@ fn with_part_owner(mut output: Output, callees: &dyn CalleeSource) -> Output {
         || format!("sub_{:x}", part.owner),
         |name| super::callees::c_identifier(&name),
     );
-    let line = |text: String| super::SourceLine {
-        text,
-        source: None,
-        call_sites: Vec::new(),
-        stack_accesses: Vec::new(),
-        tokens: Vec::new(),
-    };
     let what = match part.kind {
         super::calls::PartKind::ChainedUnwind => "chained unwind record (observed)",
         super::calls::PartKind::ColdPart { landing_pad: false } => "cold part (observed)",
@@ -744,34 +737,21 @@ fn with_part_owner(mut output: Output, callees: &dyn CalleeSource) -> Output {
             "cold part entered from its landing pads (observed)"
         }
     };
-    if part.covered {
-        decompilation.lines = vec![line(format!("// part of {owner}: {what}"))];
-        decompilation.status = DecompilationStatus::Complete;
-        decompilation.unknowns.clear();
-        decompilation.omitted_unknowns = 0;
-        // The line prints no type.
-        decompilation.library_types = None;
-        if let Some(confidence) = &mut decompilation.confidence {
-            *confidence = ConfidenceSummary {
-                abi_assumed_calls: 0,
-                prototype_calls: 0,
-                documented_arc_signature_calls: 0,
-                summary_calls: 0,
-                heuristic_arity_calls: 0,
-                alias_assumptions: 0,
-                live_unknown_values: 0,
-                unstructured_edges: 0,
-                min: Confidence::High,
-            };
-        }
+    let reach = if part.covered {
+        "its text shows this code too"
     } else {
-        decompilation.lines.insert(
-            0,
-            line(format!(
-                "// part of {owner}: {what}; not reached by its graph"
-            )),
-        );
-    }
+        "not reached by its graph"
+    };
+    decompilation.lines.insert(
+        0,
+        super::SourceLine {
+            text: format!("// part of {owner}: {what}; {reach}"),
+            source: None,
+            call_sites: Vec::new(),
+            stack_accesses: Vec::new(),
+            tokens: Vec::new(),
+        },
+    );
     output
 }
 

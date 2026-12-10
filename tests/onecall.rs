@@ -736,9 +736,9 @@ fn callers_in_split_blocks_name_the_function_their_unwind_chain_names() {
 }
 
 /// `tests/fixtures/pe_chained/split.exe` (see its README): a part of a
-/// function that the function's own graph reaches prints as one line naming
-/// it, and the function's text holds the part's code. A part the graph does
-/// not reach keeps its text under a line that names its owner.
+/// function keeps its own text under a line naming the function, which says
+/// whether the function's text holds the part's code too. The part's status
+/// is that of its own text, not the function's.
 #[test]
 fn chained_unwind_parts_print_as_their_owner_s_part() {
     let bytes =
@@ -751,11 +751,15 @@ fn chained_unwind_parts_print_as_their_owner_s_part() {
         answer["pseudocode"].as_str().unwrap().to_owned()
     };
     for part in ["0x140001064", "0x140001074"] {
-        assert_eq!(
-            text(part),
-            "// part of sub_140001030: chained unwind record (observed)\n",
-            "{part}"
+        let shown = text(part);
+        assert!(
+            shown.starts_with(
+                "// part of sub_140001030: chained unwind record (observed); its text shows this code too\n"
+            ),
+            "{part}: {shown}"
         );
+        // The part's own code follows.
+        assert!(shown.lines().count() > 1, "{part}: {shown}");
     }
     // The owner shows the main path and the error path.
     let owner = text("0x140001030");
@@ -1004,8 +1008,8 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
 }
 
 /// `tests/fixtures/elf_cold/cold.so` (see its README): a cold part its
-/// function jumps into prints as one line naming the function. So does a
-/// part entered only from the function's landing pads: the function's text
+/// function jumps into keeps its own text under a line naming the function.
+/// So does a part entered only from the function's landing pads: the function's text
 /// shows each landing pad as a routine of its own after its body, and the
 /// routine of a pad that jumps into the part shows the part's code.
 #[test]
@@ -1019,10 +1023,14 @@ fn elf_cold_parts_print_as_their_owner_s_part() {
         settled(&answer);
         answer["pseudocode"].as_str().unwrap().to_owned()
     };
-    assert_eq!(
-        text("0x1bc5"),
-        "// part of check_range: cold part (observed)\n"
+    let shown = text("0x1bc5");
+    assert!(
+        shown.starts_with(
+            "// part of check_range: cold part (observed); its text shows this code too\n"
+        ),
+        "{shown}"
     );
+    assert!(shown.lines().count() > 1, "{shown}");
     let owner = text("0x1bb4");
     assert!(owner.contains("return 0xffffffff;"), "{owner}");
     for (part, owner, address) in [
@@ -1030,9 +1038,12 @@ fn elf_cold_parts_print_as_their_owner_s_part() {
         ("0x1ac3", "guarded", "0x1aa0"),
         ("0x1b58", "unlikely_path", "0x1b00"),
     ] {
-        assert_eq!(
-            text(part),
-            format!("// part of {owner}: cold part entered from its landing pads (observed)\n"),
+        let shown = text(part);
+        assert!(
+            shown.starts_with(&format!(
+                "// part of {owner}: cold part entered from its landing pads (observed); its text shows this code too\n"
+            )),
+            "{shown}"
         );
         let shown = text(address);
         // The functions themselves are not parts.

@@ -1050,23 +1050,35 @@ impl CalleeSource for Parts {
 }
 
 #[test]
-fn a_part_its_owner_covers_prints_as_one_line_naming_the_owner() {
+fn a_part_keeps_its_own_text_and_status_under_a_line_naming_the_owner() {
     let graph = terminal_fail_graph();
     let context = Context::current();
     let own = run_with(&graph, &context, &NoCallees);
-    let stub = run_with(&graph, &context, &Parts { covered: true });
+    // The owner's text shows the code too, but its status is the owner's:
+    // the part's row keeps its own text and the status of that text.
+    let covered = run_with(&graph, &context, &Parts { covered: true });
+    let lines = &covered.decompilation.lines;
     assert_eq!(
-        stub.decompilation.text(),
-        "// part of parse_name: chained unwind record (observed)"
+        lines[0].text,
+        "// part of parse_name: chained unwind record (observed); its text shows this code too"
     );
-    assert_eq!(stub.decompilation.status, DecompilationStatus::Complete);
-    assert!(stub.decompilation.unknowns.is_empty());
-    let confidence = stub.decompilation.confidence.as_ref().unwrap();
     assert_eq!(
-        confidence.abi_assumed_calls + confidence.alias_assumptions,
-        0
+        lines[1..]
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        own.decompilation.text()
     );
-    assert_eq!(confidence.min, Confidence::High);
+    assert_eq!(covered.decompilation.status, own.decompilation.status);
+    assert_eq!(
+        covered.decompilation.unknowns.len(),
+        own.decompilation.unknowns.len()
+    );
+    assert_eq!(
+        covered.decompilation.confidence,
+        own.decompilation.confidence
+    );
     // A part its owner's graph does not reach keeps its own text, under a
     // line that names the owner.
     let shown = run_with(&graph, &context, &Parts { covered: false });
