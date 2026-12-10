@@ -126,7 +126,10 @@ const XTENSA_SWEEP_PROFILE: &str = sweep_profile!(109);
 const MACHO_AARCH64_SWEEP_PROFILE: &str = sweep_profile!(117);
 /// PE32 i386 images.
 const PE_I386_SWEEP_PROFILE: &str = sweep_profile!(120);
-/// PE32+ ARM64 images, ARM64X hybrids included.
+/// PE32+ ARM64 images, ARM64X hybrids included. The x64 ranges of an
+/// ARM64X image are analysed as PE x64 code is, reading unwind records
+/// that lie in read-only executable sections too; plans of this name made
+/// before the analysis profiles were folded into one did not.
 const PE_AARCH64_SWEEP_PROFILE: &str = sweep_profile!(121);
 /// PE32+ x64 images.
 const PE_X64_SWEEP_PROFILE: &str = sweep_profile!(124);

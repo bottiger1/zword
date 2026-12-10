@@ -16,7 +16,6 @@ use crate::{
 use super::matcher::{MAX_GROUP_MEMBERS, Outcome, Pair};
 
 pub(crate) const DIFF_PROFILE: &str = crate::with_fork_revision!("diff-v2");
-const LEGACY_DIFF_PROFILE: &str = "diff-v1";
 const MAGIC: &[u8; 8] = b"ZWDIFF01";
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const PAIR_BYTES: usize = 16;
@@ -219,10 +218,7 @@ type Opened = (
 
 fn open(loaded: &nav_file::Loaded, id: &str) -> Result<Opened> {
     let header: Header = serde_json::from_slice(loaded.section(0)).context("diff header")?;
-    ensure!(
-        header.profile == DIFF_PROFILE || header.profile == LEGACY_DIFF_PROFILE,
-        "diff profile differs"
-    );
+    ensure!(header.profile == DIFF_PROFILE, "diff profile differs");
     ensure!(
         id == profiled_diff_id(&header.profile, &header.old, &header.new, header.use_names),
         "diff id differs"
@@ -391,15 +387,21 @@ mod tests {
     }
 
     #[test]
-    fn previous_diff_stays_at_its_own_id() {
-        let scratch = Scratch::new("legacy-diff-result");
+    fn a_diff_of_another_build_is_not_loaded() {
+        let scratch = Scratch::new("other-build-diff-result");
         let root = &scratch.work;
         let mut header = header(1);
-        header.profile = LEGACY_DIFF_PROFILE.to_owned();
+        // The profile of the first diff format, and of another revision.
+        for profile in ["diff-v1", "diff-v2+fork/0"] {
+            header.profile = profile.to_owned();
+            let id = profiled_diff_id(&header.profile, &header.old, &header.new, header.use_names);
+            write(root, &id, header.clone(), Outcome::default()).unwrap();
+            assert!(path(root, &id, false).unwrap().exists());
+            assert!(load(root, &id).unwrap().is_none(), "{profile}");
+        }
+        header.profile = "diff-v1".to_owned();
         let old = profiled_diff_id(&header.profile, &header.old, &header.new, header.use_names);
         let current = diff_id(&header.old, &header.new, header.use_names);
-        write(root, &old, header, Outcome::default()).unwrap();
-        assert_eq!(load(root, &old).unwrap().unwrap().id, old);
         assert!(load(root, &current).unwrap().is_none());
         std::fs::copy(
             path(root, &old, false).unwrap(),
