@@ -319,6 +319,7 @@ fn row(start: u64, end: u64, pad: u64, clauses: Vec<ExceptionClause>) -> Excepti
         file_offset: 0,
         bytes: String::new(),
         clauses,
+        table: None,
     }
 }
 
@@ -454,6 +455,7 @@ fn scope_row(begin: u32, end: u32, filter: u32, target: u32) -> ExceptionCallSit
         file_offset: 0,
         bytes,
         clauses: Vec::new(),
+        table: None,
     }
 }
 

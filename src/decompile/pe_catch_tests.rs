@@ -447,6 +447,7 @@ fn a_c_scope_target_is_a_continuation_too_and_other_images_are_not() {
         file_offset: 0x4008,
         bytes: "04100000091000000100000011100000".to_owned(),
         clauses: Vec::new(),
+        table: None,
     }];
     let now = run(&graph);
     let text = now.text();
@@ -633,6 +634,7 @@ fn elf_function(head: &[u8]) -> FunctionGraph {
         file_offset: 0x4000,
         bytes: "040500".to_owned(),
         clauses: Vec::new(),
+        table: None,
     }];
     graph
 }
@@ -701,6 +703,38 @@ fn a_partial_elf_landing_pad_says_so_in_its_own_text() {
         now.unknowns
     );
     assert!(!now.text().contains("\n// partial: "), "{}", now.text());
+}
+
+/// A landing pad that rows of two call-site tables send exceptions to, the
+/// function's own and a cold part's: each note names the table that holds
+/// its rows.
+#[test]
+fn a_landing_pad_note_names_the_table_of_each_row() {
+    let mut graph = elf_function(&MOV_EAX_1);
+    let cleanup = graph.exception_cleanup.as_mut().unwrap();
+    let mut cold = cleanup.evidence.call_sites[0].clone();
+    cold.protected_start = ENTRY + 9;
+    cold.protected_end = ENTRY + 0xa;
+    cold.file_offset = 0x5000;
+    cold.table = Some(0x5000);
+    cleanup.evidence.call_sites.push(cold);
+    let text = run(&graph).text();
+    assert!(
+        text.contains(&format!(
+            "// observed: the call-site table at 0x4000 sends exceptions raised in 0x{:x}..0x{:x} here",
+            ENTRY + 4,
+            ENTRY + 9
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "// observed: the call-site table at 0x5000 sends exceptions raised in 0x{:x}..0x{:x} here",
+            ENTRY + 9,
+            ENTRY + 0xa
+        )),
+        "{text}"
+    );
 }
 
 #[test]

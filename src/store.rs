@@ -164,11 +164,12 @@ const PE_UNWIND_IN_CODE_ANALYZER: &str = concat!(
 /// (`analysis::elf_pads`, v2); call-site tables longer than one mapped
 /// read are read (v3); the widened jump table forms are read
 /// (`jump_table::infer_all`, v4); each catch row's action chain and the
-/// types it catches are recorded (v5). Earlier profiles keep
+/// types it catches are recorded (v5); a row from a cold part's own table
+/// records that table (v6). Earlier profiles keep
 /// `EXTENDED_DISPATCH_ANALYZER`.
 const ELF_X64_EH_ANALYZER: &str = concat!(
     env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-elf-x64-eh-v5"
+    "+reachable-disassembly-elf-x64-eh-v6"
 );
 
 /// Whether a graph of an x86-64 ELF function analysed under `profile` has

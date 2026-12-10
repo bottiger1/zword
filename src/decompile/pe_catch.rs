@@ -542,19 +542,27 @@ fn elf_notes(cleanup: &ExceptionCleanup, address: u64, region: Option<String>) -
         "cleanup, catch or filter"
     };
     let region = region.map_or_else(String::new, |name| format!(", {name}"));
-    let mut notes = vec![
-        format!(
-            "// landing pad 0x{address:x} ({kind}{region}): code of this function that only an exception reaches, shown as a routine of its own"
-        ),
-        format!(
-            "// observed: the call-site table at 0x{:x} sends exceptions raised in {} here",
-            evidence.lsda_address.unwrap_or_default(),
-            listed(&rows, |row| format!(
+    let mut notes = vec![format!(
+        "// landing pad 0x{address:x} ({kind}{region}): code of this function that only an exception reaches, shown as a routine of its own"
+    )];
+    // The rows of each call-site table, in the order the rows come.
+    let mut tables: Vec<(u64, Vec<_>)> = Vec::new();
+    for row in &rows {
+        let table = row.table.or(evidence.lsda_address).unwrap_or_default();
+        match tables.iter_mut().find(|(address, _)| *address == table) {
+            Some((_, rows)) => rows.push(*row),
+            None => tables.push((table, vec![*row])),
+        }
+    }
+    for (table, rows) in &tables {
+        notes.push(format!(
+            "// observed: the call-site table at 0x{table:x} sends exceptions raised in {} here",
+            listed(rows, |row| format!(
                 "0x{:x}..0x{:x}",
                 row.protected_start, row.protected_end
             ))
-        ),
-    ];
+        ));
+    }
     // The distinct action chains of the rows, each with its rows.
     let mut chains: Vec<(&[crate::analysis::ExceptionClause], Vec<_>)> = Vec::new();
     for row in rows.iter().filter(|row| row.action.is_some()) {

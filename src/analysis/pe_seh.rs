@@ -165,6 +165,7 @@ pub(super) fn append(
                 file_offset: row.file_offset,
                 bytes: hex(&row.bytes),
                 clauses: Vec::new(),
+                table: None,
             })
             .collect(),
         status: AnalysisStatus::Complete,
@@ -542,6 +543,7 @@ pub(super) fn append_by_kind(
                 file_offset: row.file_offset,
                 bytes: hex(&row.bytes),
                 clauses: Vec::new(),
+                table: None,
             })
             .collect(),
         status: AnalysisStatus::Complete,

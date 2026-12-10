@@ -27,6 +27,11 @@ pub struct ExceptionCallSite {
     /// the personality routine tries it. Empty when the chain was not read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clauses: Vec<ExceptionClause>,
+    /// The address of the x86-64 ELF call-site table that holds the row,
+    /// when it is not the evidence's `lsda_address` (a cold part's own
+    /// table).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<u64>,
 }
 
 /// One entry of an Itanium action chain.
@@ -436,6 +441,7 @@ pub(super) fn append(
                 file_offset: row.file_offset,
                 bytes: hex(&row.bytes),
                 clauses: Vec::new(),
+                table: None,
             })
             .collect(),
         status: AnalysisStatus::Complete,

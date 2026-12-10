@@ -220,6 +220,7 @@ pub(super) fn append(image: &Image, graph: &mut FunctionGraph, profile: Analysis
                 file_offset: table.file_offset.saturating_add(offset as u64),
                 bytes,
                 clauses: clauses(image, table, row.action, &mut chains),
+                table: (table.address != first.address).then_some(table.address),
             });
         }
     }
