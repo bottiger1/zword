@@ -7058,6 +7058,14 @@ fn emit_with(
         structured_loops: tree.stats.loops as usize,
         ..Coverage::default()
     };
+    if profile.has_readable_structure() {
+        for cause in &tree.goto_causes {
+            *coverage
+                .goto_causes
+                .entry(cause.name().to_owned())
+                .or_default() += 1;
+        }
+    }
     for insn in &function.insns {
         coverage.rendered_instructions += 1;
         match insn.status {

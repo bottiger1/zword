@@ -164,6 +164,12 @@ pub struct Coverage {
     #[serde(default)]
     pub stack_accesses: usize,
     pub output_limited: bool,
+    /// The `goto`s the layout made, by cause (`emit::GotoCause::name`),
+    /// under the readable-structure layer: what the structure could not
+    /// nest, for measurement. Jumps to the next statement that a later
+    /// step drops are still counted. Absent when there are none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub goto_causes: BTreeMap<String, u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

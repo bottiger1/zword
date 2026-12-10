@@ -243,7 +243,8 @@ pub struct TreeStats {
 }
 
 /// Why the layout left an edge as a `goto`. Recorded beside the tree for
-/// measurement only; nothing printed or stored reads it.
+/// measurement only: nothing printed reads it, and the stored coverage
+/// counts it (`Coverage::goto_causes`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum GotoCause {
     /// An indirect jump's landing continues at its destination.
@@ -272,6 +273,24 @@ pub enum GotoCause {
     /// The jump replaces another copy of a tail printed once
     /// (`structure_merge`).
     SharedTail,
+}
+
+impl GotoCause {
+    /// The cause's name in `Coverage::goto_causes`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Landing => "landing",
+            Self::NestingLimit => "nesting_limit",
+            Self::Retreating => "retreating",
+            Self::OuterLoop => "outer_loop",
+            Self::LoopExit => "loop_exit",
+            Self::IntoLoop => "into_loop",
+            Self::SharedLoop => "shared_loop",
+            Self::SharedLarge => "shared_large",
+            Self::Other => "other",
+            Self::SharedTail => "shared_tail",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
