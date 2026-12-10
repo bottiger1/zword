@@ -4104,7 +4104,10 @@ impl Image {
     ) -> Result<()> {
         use elf::*;
         const ROW_BYTES: u64 = 24;
-        const MAX_RELOCATION_BYTES: u64 = ROW_BYTES * 65_536;
+        // Read in batches; a large shared object has hundreds of thousands
+        // of rows.
+        const BATCH_ROWS: u64 = 4_096;
+        const MAX_RELOCATION_BYTES: u64 = ROW_BYTES * 16_777_216;
         let unsupported = [
             DT_REL,
             DT_RELSZ,
@@ -4138,7 +4141,7 @@ impl Image {
                 tag(DT_PLTREL) == Some(DT_RELA.0 as u64),
             ),
         ] {
-            let bytes = match (tag(pointer), tag(size)) {
+            let (address, size) = match (tag(pointer), tag(size)) {
                 (None, None) | (Some(_), Some(0)) => continue,
                 (Some(address), Some(size))
                     if valid_format
@@ -4147,34 +4150,44 @@ impl Image {
                         && size <= MAX_RELOCATION_BYTES - bytes_read =>
                 {
                     bytes_read += size;
-                    self.read_elf_metadata(address, size)?
+                    (address, size)
                 }
                 _ => bail!("invalid, unsupported or excessive ELF lifecycle relocation table"),
             };
-            for row in bytes.chunks_exact(ROW_BYTES as usize) {
-                let offset = u64_at(row, 0, endian)?;
-                let info = u64_at(row, 8, endian)?;
-                if info as u32 == 0 {
-                    continue; // R_*_NONE
-                }
-                if info as u32 == copy {
-                    first_copy = Some(first_copy.map_or(offset, |first: u64| first.min(offset)));
-                    continue;
-                }
-                // Some relocations (such as TLSDESC) write a pair of words.
-                let last_address = match info as u32 {
-                    kind if kind == relative => offset.saturating_add(7),
-                    _ => offset.saturating_add(15),
-                };
-                for (&slot_address, slot) in
-                    slots.range_mut(offset.saturating_sub(7)..=last_address)
-                {
-                    let resolved = (slot_address == offset
-                        && info == u64::from(relative)
-                        && slot.relocation.is_none())
-                    .then(|| u64_at(row, 16, endian))
-                    .transpose()?;
-                    slot.relocation = Some(resolved);
+            address
+                .checked_add(size)
+                .context("ELF lifecycle relocation table address overflow")?;
+            let mut start = 0;
+            while start < size {
+                let batch = (size - start).min(BATCH_ROWS * ROW_BYTES);
+                let bytes = self.read_elf_metadata(address + start, batch)?;
+                start += batch;
+                for row in bytes.chunks_exact(ROW_BYTES as usize) {
+                    let offset = u64_at(row, 0, endian)?;
+                    let info = u64_at(row, 8, endian)?;
+                    if info as u32 == 0 {
+                        continue; // R_*_NONE
+                    }
+                    if info as u32 == copy {
+                        first_copy =
+                            Some(first_copy.map_or(offset, |first: u64| first.min(offset)));
+                        continue;
+                    }
+                    // Some relocations (such as TLSDESC) write a pair of words.
+                    let last_address = match info as u32 {
+                        kind if kind == relative => offset.saturating_add(7),
+                        _ => offset.saturating_add(15),
+                    };
+                    for (&slot_address, slot) in
+                        slots.range_mut(offset.saturating_sub(7)..=last_address)
+                    {
+                        let resolved = (slot_address == offset
+                            && info == u64::from(relative)
+                            && slot.relocation.is_none())
+                        .then(|| u64_at(row, 16, endian))
+                        .transpose()?;
+                        slot.relocation = Some(resolved);
+                    }
                 }
             }
         }

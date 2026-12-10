@@ -3666,11 +3666,16 @@ mod tests {
             bytes[0x210..0x214].copy_from_slice(&36_i32.to_le_bytes());
         }
         if !dynamic.is_empty() {
-            bytes.resize(0x300, 0);
+            let end = data
+                .iter()
+                .map(|&(offset, _)| offset + 8)
+                .fold(0x300, usize::max);
+            bytes.resize(end, 0);
             bytes[16..18].copy_from_slice(&3_u16.to_le_bytes()); // ET_DYN
             bytes[56..58].copy_from_slice(&3_u16.to_le_bytes());
             let dynamic_size = (dynamic.len() as u64 + 1) * 16;
-            for (program_header, kind, size) in [(120, 1_u32, 256_u64), (176, 2, dynamic_size)] {
+            let data_size = (end - 0x200) as u64;
+            for (program_header, kind, size) in [(120, 1_u32, data_size), (176, 2, dynamic_size)] {
                 bytes[program_header..program_header + 4].copy_from_slice(&kind.to_le_bytes());
                 bytes[program_header + 4..program_header + 8].copy_from_slice(&4_u32.to_le_bytes());
                 bytes[program_header + 8..program_header + 16]
@@ -3772,6 +3777,51 @@ mod tests {
             );
             assert_eq!(result.warnings.is_empty(), valid_metadata);
         }
+    }
+
+    #[test]
+    fn elf_lifecycle_entries_are_read_past_a_large_relocation_table() {
+        const RELA: usize = 0x290;
+        const ROWS: usize = 70_000;
+        let mut code = vec![0xcc; 0x40];
+        code[0x20] = 0xc3;
+        // Only the last row relocates the INIT_ARRAY slot; the others are
+        // R_X86_64_NONE.
+        let last = RELA + (ROWS - 1) * 24;
+        let image = sectionless_image_with_metadata(
+            0x1000,
+            62,
+            &code,
+            None,
+            &[
+                (25, 0x2080),
+                (27, 8),
+                (7, 0x2090),
+                (8, (ROWS * 24) as u64),
+                (9, 24),
+            ],
+            &[(last, 0x2080), (last + 8, 8), (last + 16, 0x1020)],
+        );
+        let result = discover(
+            &image,
+            DiscoveryLimits {
+                max_scan_bytes: 0,
+                ..DiscoveryLimits::default()
+            },
+        );
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert_eq!(
+            result
+                .candidates
+                .iter()
+                .find(|candidate| candidate.address == 0x1020)
+                .map(|candidate| candidate.evidence[0].clone()),
+            Some(CandidateEvidence::ElfLifecycle {
+                entry: ElfLifecycleKind::InitArray,
+                slot: Some(0x2080),
+                relative_relocation: true,
+            }),
+        );
     }
 
     #[test]
