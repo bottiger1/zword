@@ -10,3 +10,4 @@ slots.exe binary
 guards.so binary
 pops.so binary
 mixed.so binary
+kept.so binary

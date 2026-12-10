@@ -8,7 +8,8 @@ hand-written `returns_elf.s` and `forwards_elf.s`, `pads.so` from `pads_elf.s` (
 assembly g++ 11.4 gives for the C++ in its header), `chains.so` from
 `chains_elf.s` (the assembly gcc 11.4 gives for the C in its header, and
 some hand-written code), `pops.so` from `pops_elf.s` (what clang 20.1
-gives), `mixed.so` from `mixed_elf.s` (gcc 11.4), `guards.so` from
+gives), `mixed.so` from `mixed_elf.s` (gcc 11.4), `kept.so` from `kept_elf.s`
+(gcc 11.4), `guards.so` from
 `guards_elf.s` (the same, with
 the stack protector on), `probe.exe` from `probe_pe.s` with an import
 library `build.sh` makes from `probe_ntdll.def`, and `slots.exe` from
@@ -26,6 +27,7 @@ are reproducible:
 | `probe.exe` | 2,048 | `e966c5cada54197cf5206931ffe1ff5e5fece04e856d0d6933c53455c252a181` |
 | `chains.so` | 6,168 | `3171a21addaef89fa763acd889fbb46207379d7edf7c1b94021db08a709f54be` |
 | `mixed.so` | 2,848 | `5e8357d026a60749bf25d819354ddec504243919422d3df431826763d7393b74` |
+| `kept.so` | 2,600 | `fc22564d10dff23448e9a70b0d38efc0c7215b8e663a1637d0800ec1a6770ff8` |
 | `pops.so` | 2,456 | `30ee0bd7f87c902c440890f75048e40aedf34e43112576755c02d57d4614ee7f` |
 | `guards.so` | 4,024 | `c49642a0c4fc2a7835fd1998c13bdc5bd00c57e4a73c5cad064f63e87d867d76` |
 | `slots.exe` | 2,048 | `ecc47e6f46c456a4df47c219c3b712fb9f719b4be9711191d0d3319d4cfd2f9e` |
@@ -144,9 +146,8 @@ no XMM register:
 
 | Function | What reaches the return or the call |
 | --- | --- |
-| `k_h1`, `k_h1_tail`, `k_h3` | (the return) what `h1` or `h3` leaves: the double of a chain past the depth limit, kept across `note`, which writes EAX: `auto` |
-| `k_h_after` | (the return) what `h_after` leaves: the same double, with RAX written after the last call: `auto` |
-| `k_i1` | (the return) what `i1` leaves: EAX made past the depth limit: `auto` |
+| `k_h1_tail`, `k_h3` | (the return) what `h1` or `h3` leaves: the double of a chain past the depth limit, kept across `note`, which writes EAX: `auto` |
+| `k_h1`, `k_h_after`, `k_i1` | (the return) what `h1`, `h_after` or `i1` leaves, which nothing says anything of XMM0 about, entered with what `fill` left in XMM0: partial |
 | `k_made` | (the return) what `made_kept` leaves: a double it made, kept across `count`: `auto` |
 | `k_i3_tail` | (the return) what `i3` leaves: EAX made within the limit, with XMM0 as the caller's: `uint64_t` |
 | `t_direct`, `t_after_keeper`, `k_drap`, `k_vla` | (the tail call to `sink`) the parameter `d` in XMM0, which `sink` reads and the tail call does not show: partial |
@@ -188,3 +189,10 @@ partial. `k_pop2` is the same with a `sub rsp` frame.
 | `mix_entry`, `mix_made` | one exit hands on `ia`, which keeps XMM0 (so XMM0 holds the function's own double there), the other tail-calls `db`, a double: no forwarding, partial |
 | `after_call`, `after_call2` | a constant double written after the call: `/*double*/` |
 | `ld_after` | an x87 result after the call: partial |
+
+`kept.so` (System V, gcc; exported by name): `h_deep` and `h_rdrand` keep
+the double `dg` returns in XMM0 across an int callee nothing says
+anything of XMM0 about (`i1`, a chain past the depth limit; `rd`, which
+runs `rdrand`): partial, not `auto`. `mix_ptr` and `mix_two` have an exit
+handing on `ia`, which keeps XMM0, beside a call through a pointer or two
+double callees: partial.

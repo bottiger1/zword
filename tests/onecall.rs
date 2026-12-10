@@ -1554,24 +1554,30 @@ fn calls_hand_on_results_through_chains_tail_calls_and_return_thunks() {
             assert!(!text.contains(line), "{function}: no {line:?} in {text}");
         }
     };
-    // h1 and h3 keep w1's or w3's double across note, h_after across a
-    // store of G; w1 and i1 hand on chains past the depth limit; made_kept
-    // keeps a double it made across count.
+    // h3 keeps w3's double across note, and is shown to leave a double;
+    // made_kept keeps a double it made across count; k_h1_tail hands on
+    // h1 with XMM0 as it received it.
     for (function, line) in [
-        (
-            "k_h1",
-            "auto k_h1(uint32_t rdi) {\n    fill(rsp - 0x18);\n    return sub_1c20(",
-        ),
         (
             "k_h1_tail",
             "auto k_h1_tail(uint64_t rdi) {\n    return sub_1c20(rdi); /* tail call */\n}",
         ),
         ("k_h3", "auto k_h3(uint32_t rdi) {\n"),
-        ("k_h_after", "auto k_h_after(uint32_t rdi) {\n"),
-        ("k_i1", "auto k_i1(uint32_t rdi) {\n"),
         ("k_made", "auto k_made(uint32_t rdi, uint64_t rsi) {\n"),
     ] {
         expect(function, "complete", &[line], &["uint64_t k_"]);
+    }
+    // h1, h_after and i1 have no XMM0 answer (h1 and h_after leave either
+    // register as the result, i1 is a chain past the depth limit), and XMM0
+    // entering them holds what fill left: if they keep it, it is the
+    // result.
+    for function in ["k_h1", "k_h_after", "k_i1"] {
+        expect(
+            function,
+            "partial",
+            &["// partial: floating-point return value is not rendered (at 0x"],
+            &["auto "],
+        );
     }
     // h1 itself: note's result in RAX settles nothing, since note keeps
     // the double w1 left in XMM0.
@@ -1766,6 +1772,42 @@ fn stack_pops_and_kept_xmm0_exits_leave_the_return_unclaimed() {
         &["/*double*/ uint64_t after_call2(uint64_t rdi) {\n"],
         &["auto ", "/*?*/"],
     );
+}
+
+/// `tests/fixtures/float_result_proofs/kept.so` (see its README): a
+/// return that hands on a callee nothing says anything of XMM0 about,
+/// entered with a double the function got from an earlier call, is no
+/// forwarding: GCC's `-fipa-ra` keeps that double across an int callee.
+#[test]
+fn a_callee_without_an_xmm0_answer_entered_with_a_double_is_not_forwarded() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_result_proofs/kept.so");
+    let cold = Cold::new("onecall-float-kept-elf", &fs::read(path).unwrap());
+    for (function, line) in [
+        (
+            "h_deep",
+            "// partial: return register is ambiguous: RAX from sub_1460(), or XMM0 from sub_1390() (at 0x",
+        ),
+        (
+            "h_rdrand",
+            "// partial: floating-point return value is not rendered (at 0x",
+        ),
+        (
+            "mix_ptr",
+            "// partial: floating-point return value is not rendered (at 0x",
+        ),
+        (
+            "mix_two",
+            "// partial: floating-point return value is not rendered (at 0x",
+        ),
+    ] {
+        let answer = cold.cold("decompile", &[function, "--quiet"]);
+        settled(&answer);
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert_eq!(answer["status"], "partial", "{function}: {text}");
+        assert!(text.contains(line), "{function}: {line:?} in {text}");
+        assert!(!text.contains("auto "), "{function}: no auto in {text}");
+    }
 }
 
 /// `tests/fixtures/float_result_proofs/slots.exe` (see its README): a
