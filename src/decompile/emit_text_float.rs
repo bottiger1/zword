@@ -907,7 +907,9 @@ impl Printer<'_> {
                 }
                 self.cast(line, id, float_type(bits));
                 self.cast(line, id, &format!("int{width}_t"));
-                self.operand(line, a, UNARY);
+                if !self.signed_truncation(line, a, width) {
+                    self.operand(line, a, UNARY);
+                }
                 if parens {
                     line.text.push(')');
                 }
@@ -920,6 +922,13 @@ impl Printer<'_> {
                 let Some(width) = integer_bits else {
                     return false;
                 };
+                // After a cast to its own signed type (`signed_operand`),
+                // the cast before it is the conversion.
+                if self.bare_signed == Some(id) {
+                    self.cite(line, id);
+                    self.lane_operand(line, a, bits, UNARY);
+                    return true;
+                }
                 let parens = UNARY < min;
                 if parens {
                     line.text.push('(');

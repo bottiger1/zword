@@ -27,6 +27,12 @@
 //!   v = v + 1; }`, constants K <= C, prints
 //!   `for (v = K; v < C + 1 /*~*/; v = v + 1) { ... }` when `v` is named
 //!   nowhere else and the body does not write it.
+//! - int argument: a call argument `(uint64_t)(uint32_t)(int32_t)x` or
+//!   `(uint32_t)(int32_t)x`, the 32-bit result of a conversion to `int`
+//!   (CVTTSS2SI into a 32-bit register), prints `(int32_t)x /*~*/`: the
+//!   callee's parameter is likely an `int`, as a 64-bit parameter given
+//!   `(int)x` would be sign-extended. Only `(unsigned)(int)x` given to a
+//!   64-bit parameter compiles to the same code.
 //!
 //! Other layers make guesses of their own in this mode (the class layer
 //! types parameters and `this`); they hand their counts to [`apply`].
@@ -62,10 +68,12 @@ pub enum Candidate {
     MemberSymbol,
     /// `if (v == C) break; v = v + 1;` at the end of a loop as a `for`.
     CountedLoop,
+    /// `(int32_t)x` for a call argument `(uint64_t)(uint32_t)(int32_t)x`.
+    IntArgument,
 }
 
 impl Candidate {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::LikelyVoid,
         Self::NoNanCompare,
         Self::ParameterClass,
@@ -73,6 +81,7 @@ impl Candidate {
         Self::ClassCandidate,
         Self::MemberSymbol,
         Self::CountedLoop,
+        Self::IntArgument,
     ];
 
     /// The key of the answer's `readable.candidates`.
@@ -85,6 +94,7 @@ impl Candidate {
             Self::ClassCandidate => "class_candidate",
             Self::MemberSymbol => "member_symbol",
             Self::CountedLoop => "counted_loop",
+            Self::IntArgument => "int_argument",
         }
     }
 
@@ -98,6 +108,7 @@ impl Candidate {
             Self::ClassCandidate => "one of several classes",
             Self::MemberSymbol => "member symbol",
             Self::CountedLoop => "counted loop",
+            Self::IntArgument => "int argument",
         }
     }
 
@@ -190,6 +201,14 @@ pub fn apply(lines: &mut Vec<String>, whole: bool, prior: &Guesses) -> Guesses {
         guesses.add(Candidate::NoNanCompare, compares);
         guesses.add(Candidate::LikelyVoid, likely_void(lines));
         guesses.add(Candidate::CountedLoop, counted_loops(lines));
+        let mut arguments = 0;
+        for line in lines.iter_mut() {
+            if let Some((text, count)) = int_arguments(line) {
+                *line = text;
+                arguments += count;
+            }
+        }
+        guesses.add(Candidate::IntArgument, arguments);
     }
     if let Some(line) = guesses.count_line() {
         let at = declaration(lines).unwrap_or(0);
@@ -495,6 +514,178 @@ fn no_nan_compares(line: &str, unordered: &[(String, String)]) -> Option<(String
         count += 1;
     }
     (count > 0).then_some((text, count))
+}
+
+/// Whether `text` is one operand of a cast: casts and prefix operators
+/// before one postfix expression (a name, a literal or a group, then
+/// calls, subscripts and members), with no operator of its own outside
+/// brackets.
+fn cast_operand(text: &str) -> bool {
+    let ranges = code_ranges(text);
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    // Casts and prefix operators.
+    loop {
+        while bytes.get(at) == Some(&b' ') {
+            at += 1;
+        }
+        match bytes.get(at) {
+            Some(b'*' | b'-' | b'!' | b'~' | b'&') => at += 1,
+            Some(b'(') => {
+                let Some(close) = closing(text, at, &ranges) else {
+                    return false;
+                };
+                let inside = &text[at + 1..close];
+                let cast = !inside.is_empty()
+                    && inside
+                        .bytes()
+                        .all(|byte| ident_byte(byte) || byte == b' ' || byte == b'*')
+                    && !inside.bytes().all(|byte| byte.is_ascii_digit())
+                    && close + 1 < text.len();
+                if !cast {
+                    break;
+                }
+                at = close + 1;
+            }
+            _ => break,
+        }
+    }
+    let mut primary = false;
+    while at < bytes.len() {
+        if !in_code(&ranges, at) {
+            // A comment after the operand (a literal's address).
+            at += 1;
+            continue;
+        }
+        match bytes[at] {
+            b'(' | b'[' => {
+                let Some(close) = (if bytes[at] == b'(' {
+                    closing(text, at, &ranges)
+                } else {
+                    subscript_end(text, at, &ranges)
+                }) else {
+                    return false;
+                };
+                at = close + 1;
+                primary = true;
+            }
+            b'.' if primary => at += 1,
+            b'-' if primary && bytes.get(at + 1) == Some(&b'>') => at += 2,
+            byte if ident_byte(byte) => {
+                at += 1;
+                primary = true;
+            }
+            b' ' if text[at..].trim().is_empty() || !in_code(&ranges, at + 1) => at += 1,
+            _ => return false,
+        }
+    }
+    primary
+}
+
+/// The index of the `]` that closes the `[` at `open`.
+fn subscript_end(line: &str, open: usize, ranges: &[Range<usize>]) -> Option<usize> {
+    let mut depth = 0usize;
+    for (at, byte) in line.bytes().enumerate().skip(open) {
+        if !in_code(ranges, at) {
+            continue;
+        }
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return (byte == b']').then_some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `line` with each call argument that is a conversion to `int` read as
+/// its 32 bits zero-extended printed `(int32_t)x /*~*/`, and how many
+/// changed; `None` when none did.
+fn int_arguments(line: &str) -> Option<(String, usize)> {
+    let mut text = line.to_owned();
+    let mut count = 0;
+    // One at a time, the last first, so that an argument inside another
+    // is changed before the one around it is read again.
+    while let Some((range, rest)) = int_argument(&text) {
+        let replacement = format!("(int32_t){rest} {MARKER}");
+        text.replace_range(range, &replacement);
+        count += 1;
+    }
+    (count > 0).then_some((text, count))
+}
+
+/// Whether the `)` before `at` closes a cast `(T)`: a type name, perhaps
+/// with `*` after it, not `(*p)` of a call through a pointer.
+fn after_cast(line: &str, at: usize) -> bool {
+    let bytes = line.as_bytes();
+    let mut depth = 0usize;
+    for open in (0..at).rev() {
+        match bytes[open] {
+            b')' => depth += 1,
+            b'(' => {
+                let Some(left) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = left;
+                if depth == 0 {
+                    let inside = line[open + 1..at - 1].trim();
+                    return inside
+                        .bytes()
+                        .next()
+                        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+                        && inside
+                            .bytes()
+                            .all(|byte| ident_byte(byte) || byte == b' ' || byte == b'*');
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The last call argument of `line` that [`int_arguments`] changes: its
+/// byte range and the operand of its conversion.
+fn int_argument(line: &str) -> Option<(Range<usize>, String)> {
+    const CONVERSION: &str = "(uint32_t)(int32_t)";
+    const WIDE: &str = "(uint64_t)";
+    if !line.contains(CONVERSION) {
+        return None;
+    }
+    let ranges = code_ranges(line);
+    let bytes = line.as_bytes();
+    let mut last: Option<(Range<usize>, String)> = None;
+    for at in 1..bytes.len() {
+        // An argument list: a `(` after a name or a `)`.
+        if bytes[at] != b'(' || !in_code(&ranges, at) {
+            continue;
+        }
+        if !(ident_byte(bytes[at - 1]) || (bytes[at - 1] == b')' && !after_cast(line, at))) {
+            continue;
+        }
+        let Some(close) = closing(line, at, &ranges) else {
+            continue;
+        };
+        for argument in arguments(line, at, close, &ranges) {
+            let from = argument.as_ptr() as usize - line.as_ptr() as usize;
+            let rest = argument
+                .strip_prefix(WIDE)
+                .unwrap_or(argument)
+                .strip_prefix(CONVERSION);
+            if let Some(rest) = rest
+                && cast_operand(rest)
+                && last.as_ref().is_none_or(|(range, _)| range.start < from)
+            {
+                last = Some((from..from + argument.len(), rest.to_owned()));
+            }
+        }
+    }
+    last
 }
 
 /// What a `return` of the body gives back.

@@ -1354,6 +1354,88 @@ fn the_readable_view_marks_its_guesses_and_leaves_the_default_text_alone() {
 }
 
 #[test]
+fn conversions_to_int_read_as_signed_print_one_cast() {
+    for (file, [below, whole, halve, widen, pass]) in [
+        (
+            "casts.so",
+            ["0x14f0", "0x1510", "0x1530", "0x1540", "0x1560"],
+        ),
+        (
+            "casts.dll",
+            [
+                "0x180001000",
+                "0x180001020",
+                "0x180001040",
+                "0x180001050",
+                "0x180001070",
+            ],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/float_casts")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-casts-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", false);
+        let text = |address: &str| {
+            let row = rows
+                .iter()
+                .find(|row| row.0 == address)
+                .unwrap_or_else(|| panic!("{file}: no row {address}"));
+            assert_eq!(row.1, "complete", "{file} {address}: {}", row.2);
+            row.2.clone()
+        };
+        for row in &rows {
+            assert!(!row.2.contains("(int32_t)(int32_t)"), "{file}: {}", row.2);
+            assert!(!row.2.contains("(int32_t)(uint32_t)"), "{file}: {}", row.2);
+        }
+        // A signed compare, a conversion back to float and a signed
+        // division read the integer as the signed value it is.
+        let below = text(below);
+        assert!(below.contains("> (int32_t)xmm0;"), "{file}: {below}");
+        let whole = text(whole);
+        assert!(whole.contains("(float)(int32_t)xmm0"), "{file}: {whole}");
+        let halve = text(halve);
+        assert!(
+            halve.contains("((int32_t)xmm0 / (int32_t)r"),
+            "{file}: {halve}"
+        );
+        let widen = text(widen);
+        if file == "casts.so" {
+            assert!(widen.contains("return (int32_t)xmm0;"), "{file}: {widen}");
+        }
+        // Given to a call, the zero-extended bits stay in the default
+        // text; the readable view guesses an `int` parameter.
+        let pass_text = text(pass);
+        assert!(
+            pass_text.contains("((uint64_t)(uint32_t)(int32_t)xmm0)"),
+            "{file}: {pass_text}"
+        );
+        let readable = sweep_export_with(
+            &cold,
+            "store-readable",
+            "readable.tsv",
+            &["--no-classes", "--no-annotations", "--readable"],
+        );
+        let row = readable.iter().find(|row| row.0 == pass).unwrap();
+        assert!(row.2.contains("((int32_t)xmm0 /*~*/)"), "{file}: {}", row.2);
+        assert_eq!(row.3["readable"]["candidates"]["int_argument"], 1, "{file}");
+        assert_eq!(
+            row.2
+                .replace("// guesses: 1 marked /*~*/ (int argument 1)\n", "")
+                .replace(
+                    "((int32_t)xmm0 /*~*/)",
+                    "((uint64_t)(uint32_t)(int32_t)xmm0)"
+                ),
+            pass_text,
+            "{file}"
+        );
+    }
+}
+
+#[test]
 fn scalar_float_code_prints_as_c_operators() {
     for (file, [clamp, below, not_below, pick_equal, pick_differ, scale]) in [
         (

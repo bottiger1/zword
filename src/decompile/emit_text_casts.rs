@@ -331,7 +331,7 @@ impl Printer<'_> {
         }
         if signed {
             self.signed_operand(line, shown, from);
-        } else {
+        } else if !self.signed_truncation(line, shown, from) {
             self.operand(line, shown, UNARY);
         }
     }

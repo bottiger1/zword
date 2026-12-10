@@ -216,3 +216,32 @@ fn loops_whose_counter_escapes_stay() {
         assert_eq!(guesses.total(), 0);
     }
 }
+
+#[test]
+fn conversions_to_int_given_to_calls_read_as_int_arguments() {
+    let (text, guesses) = readable(
+        "void f(float a, uint64_t rdi) {\n\
+         \x20   g(1, (uint64_t)(uint32_t)(int32_t)a);\n\
+         \x20   (*rdi)((uint32_t)(int32_t)(a * 2.0f), (uint64_t)(uint32_t)(int32_t)*(float*)(rdi + 8));\n\
+         \x20   h((uint64_t)(uint32_t)(int32_t)k((uint32_t)(int32_t)a));\n\
+         \x20   v = (uint64_t)(uint32_t)(int32_t)a;\n\
+         \x20   g((uint64_t)(uint32_t)(int32_t)a + 1, (float)(int32_t)(uint32_t)(int32_t)a);\n\
+         \x20   g((float)((uint32_t)(int32_t)a));\n\
+         \x20   puts(\"g((uint32_t)(int32_t)a)\");\n\
+         }",
+    );
+    assert_eq!(
+        text,
+        "// guesses: 5 marked /*~*/ (int argument 5)\n\
+         void f(float a, uint64_t rdi) {\n\
+         \x20   g(1, (int32_t)a /*~*/);\n\
+         \x20   (*rdi)((int32_t)(a * 2.0f) /*~*/, (int32_t)*(float*)(rdi + 8) /*~*/);\n\
+         \x20   h((int32_t)k((int32_t)a /*~*/) /*~*/);\n\
+         \x20   v = (uint64_t)(uint32_t)(int32_t)a;\n\
+         \x20   g((uint64_t)(uint32_t)(int32_t)a + 1, (float)(int32_t)(uint32_t)(int32_t)a);\n\
+         \x20   g((float)((uint32_t)(int32_t)a));\n\
+         \x20   puts(\"g((uint32_t)(int32_t)a)\");\n\
+         }"
+    );
+    assert_eq!(guesses.count(Candidate::IntArgument), 5);
+}

@@ -814,7 +814,9 @@ impl Printer<'_> {
             self.signed_operand(line, v, from);
         } else {
             self.cast(line, id, &format!("int{from}_t"));
-            self.operand(line, v, UNARY);
+            if !self.signed_truncation(line, v, from) {
+                self.operand(line, v, UNARY);
+            }
         }
         true
     }
@@ -1213,7 +1215,9 @@ impl Printer<'_> {
                         this.signed_operand(line, inner, from);
                     } else {
                         this.cast(line, operand, &format!("int{from}_t"));
-                        this.operand(line, inner, UNARY);
+                        if !this.signed_truncation(line, inner, from) {
+                            this.operand(line, inner, UNARY);
+                        }
                     }
                 } else {
                     this.operand(line, inner, min);

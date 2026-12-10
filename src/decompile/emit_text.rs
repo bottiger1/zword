@@ -687,6 +687,10 @@ struct Printer<'a> {
     float_vars: Vec<Option<u16>>,
     /// The next operand is read as a lane: a lane prints as itself.
     float_ok: bool,
+    /// A truncating conversion to a signed integer printed right after a
+    /// cast to that same signed type (`signed_operand`): the cast is the
+    /// conversion, so it prints its float operand alone.
+    bare_signed: Option<ValueId>,
     /// The operands now printed are read as `uint128_t` (C operators,
     /// zword's helpers): a 128-bit value the text shows as a vector is
     /// converted (`(uint128_t)v`). Each operand and operation clears it
@@ -1457,10 +1461,36 @@ impl Printer<'_> {
         self.token(line, "", TokenKind::Type, value.origin, value.basis);
     }
 
+    /// Print `id` right after a cast to `intN_t` (N = `bits`) when it is
+    /// a truncating conversion to that type: `(int32_t)(uint32_t)(int32_t)f`
+    /// is `(int32_t)f`, as the cast just printed is the conversion itself.
+    /// False, printing nothing, otherwise. (A caller that leaves its cast
+    /// out for an operand already of the type prints the conversion whole.)
+    fn signed_truncation(&mut self, line: &mut Line, id: ValueId, bits: u16) -> bool {
+        if !(self.floats
+            && line.text.ends_with(&format!("(int{bits}_t)"))
+            && self.tree.var(id).is_none()
+            && self.bits(id) == bits
+            && matches!(
+                float::x86_float_op(self.function, id),
+                Some((crate::ir::X86FloatOp::ToSignedTruncate, _, Some(width))) if width == bits
+            ))
+        {
+            return false;
+        }
+        self.bare_signed = Some(id);
+        self.operand(line, id, UNARY);
+        self.bare_signed = None;
+        true
+    }
+
     /// The operand of a signed comparison at `bits`, after its `(intN_t)`
     /// cast. Under the readable-text layer the low bits of a wider value
     /// are the value itself there: `(int32_t)(uint32_t)v` is `(int32_t)v`.
     fn signed_operand(&mut self, line: &mut Line, id: ValueId, bits: u16) {
+        if self.signed_truncation(line, id, bits) {
+            return;
+        }
         if self.inferred() {
             // `(intN_t)` reads the low bits itself.
             self.print_low(line, id, bits, UNARY, false);
@@ -7790,6 +7820,7 @@ fn emit_with(
                 Vec::new()
             },
             float_ok: false,
+            bare_signed: None,
             integer128: false,
             deref_float: None,
             vectors,
