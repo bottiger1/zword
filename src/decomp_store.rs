@@ -3371,9 +3371,13 @@ mod callee_log {
         /// is one.
         import_no_results: BTreeSet<String>,
         /// `CalleeSource::float_results` answers, by callee entry: the
-        /// written mask, and the kept mask shifted left by 2. Encoded last;
-        /// the import answers are then written even when empty.
+        /// written mask, and the kept mask shifted left by 2. Encoded after
+        /// the import answers, which are then written even when empty.
         float_results: BTreeMap<u64, u8>,
+        /// The functions and import slots `CalleeSource::returns_void`
+        /// answered yes for. Encoded last; the float answers are then
+        /// written even when empty. (Only addresses are asked.)
+        void_results: BTreeSet<u64>,
     }
 
     impl Extension {
@@ -3393,6 +3397,7 @@ mod callee_log {
                 && self.no_results.is_empty()
                 && self.import_no_results.is_empty()
                 && self.float_results.is_empty()
+                && self.void_results.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3415,7 +3420,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let floats = !self.float_results.is_empty();
+            let voids = !self.void_results.is_empty();
+            let floats = !self.float_results.is_empty() || voids;
             let imports = !self.import_no_results.is_empty() || floats;
             let no_results = !self.no_results.is_empty() || imports;
             let stack = !self.stack_reads.is_empty() || no_results;
@@ -3491,6 +3497,14 @@ mod callee_log {
                 for (&address, &answer) in &self.float_results {
                     push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
                     out.push(answer);
+                    previous = address;
+                }
+            }
+            if voids {
+                push_varint(out, self.void_results.len() as u64);
+                let mut previous = entry;
+                for &address in &self.void_results {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
                     previous = address;
                 }
             }
@@ -3667,11 +3681,32 @@ mod callee_log {
                     );
                     Ok(answer)
                 })?;
+                // Empty only when void results follow: one encoding.
                 ensure!(
-                    !answers.is_empty(),
+                    !answers.is_empty() || !input.0.is_empty(),
                     "callee answers have an empty float result section"
                 );
                 answers
+            };
+            let void_results = if input.0.is_empty() {
+                BTreeSet::new()
+            } else {
+                let count = input.varint()?;
+                ensure!(
+                    count != 0 && count <= input.0.len() as u64,
+                    "callee answers have an invalid void result section"
+                );
+                let mut addresses = BTreeSet::new();
+                let mut previous = entry;
+                for _ in 0..count {
+                    let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
+                    ensure!(
+                        addresses.insert(address),
+                        "callee answers repeat a void result"
+                    );
+                    previous = address;
+                }
+                addresses
             };
             let extension = Self {
                 defined_names,
@@ -3689,6 +3724,7 @@ mod callee_log {
                 no_results,
                 import_no_results,
                 float_results,
+                void_results,
             };
             ensure!(
                 !extension.is_empty(),
@@ -4140,6 +4176,15 @@ mod callee_log {
                 Callee::Import { .. } => None,
             }
         }
+
+        fn returns_void(&self, callee: &Callee<'_>) -> bool {
+            match *callee {
+                Callee::Address(address) | Callee::Slot(address) => {
+                    self.extension.void_results.contains(&address)
+                }
+                Callee::Import { .. } => false,
+            }
+        }
     }
 
     /// A callee source that records the answers of another.
@@ -4471,6 +4516,17 @@ mod callee_log {
                     .extension
                     .float_results
                     .insert(address, (results.written & 3) | (results.kept & 3) << 2);
+            }
+            answer
+        }
+
+        /// Recorded by address: a function or an import slot. The
+        /// pipeline asks it about addresses only, and the callee table
+        /// answers no for an `Import`.
+        fn returns_void(&self, callee: &Callee<'_>) -> bool {
+            let answer = self.inner.returns_void(callee);
+            if answer && let Callee::Address(address) | Callee::Slot(address) = *callee {
+                self.log.borrow_mut().extension.void_results.insert(address);
             }
             answer
         }
@@ -4809,6 +4865,75 @@ mod callee_log_tests {
             vec![4, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         Ok(())
+    }
+
+    /// Void results replay from the log, after the import results written
+    /// empty; a log without them keeps its bytes.
+    #[test]
+    fn void_result_answers_round_trip_after_empty_sections() -> Result<()> {
+        struct Voids;
+        impl CalleeSource for Voids {
+            fn returns_void(&self, callee: &Callee<'_>) -> bool {
+                matches!(*callee, Callee::Address(0x6000) | Callee::Slot(0x9008))
+            }
+        }
+        let recording = Recording::new(&Voids);
+        let callees = [
+            Callee::Address(0x6000),
+            Callee::Address(0x1000),
+            Callee::Slot(0x9008),
+        ];
+        let answers = callees.map(|callee| recording.returns_void(&callee));
+        assert_eq!(answers, [true, false, true]);
+        let log = recording.into_log();
+        let bytes = log.encode(0x1000)?;
+        let replay = CalleeLog::decode(&bytes, 0x1000)?;
+        assert_eq!(replay, log);
+        assert_eq!(callees.map(|callee| replay.returns_void(&callee)), answers);
+        let mut invalid = bytes;
+        invalid.push(0);
+        assert!(CalleeLog::decode(&invalid, 0x1000).is_err());
+        let recording = Recording::new(&Voids);
+        assert!(!recording.returns_void(&Callee::Address(0x4000)));
+        assert_eq!(
+            recording.into_log().encode(0)?,
+            vec![4, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        Ok(())
+    }
+
+    /// Every question a callee source answers is passed on by the
+    /// recording wrapper, which records it or says why not: a method the
+    /// wrapper does not define would answer with the trait's default and
+    /// change a sweep's text from what a one-call prints.
+    #[test]
+    fn the_recording_wrapper_defines_every_callee_question() {
+        fn methods(source: &str, start: &str) -> std::collections::BTreeSet<String> {
+            let body = &source[source.find(start).expect(start)..];
+            let end = body
+                .find("\n}\n")
+                .or_else(|| body.find("\n    }\n"))
+                .unwrap();
+            body[..end]
+                .lines()
+                .filter_map(|line| {
+                    let line = line.trim_start();
+                    let rest = line.strip_prefix("fn ")?;
+                    Some(rest[..rest.find(['(', '<'])?].to_owned())
+                })
+                .collect()
+        }
+        let trait_methods = methods(
+            include_str!("decompile/calls.rs"),
+            "pub trait CalleeSource {",
+        );
+        let wrapper = methods(
+            include_str!("decomp_store.rs"),
+            "impl CalleeSource for Recording<'_> {",
+        );
+        assert!(trait_methods.len() > 20, "{trait_methods:?}");
+        let missing: Vec<_> = trait_methods.difference(&wrapper).collect();
+        assert!(missing.is_empty(), "Recording does not define {missing:?}");
     }
 
     /// A table of answers written out by hand.

@@ -6514,4 +6514,3 @@ fn landing_pads_hand_over_what_they_compute_to_the_routine_they_go_on_in() {
     assert!(!body.is_empty(), "{arms}");
     assert!(body.iter().all(|line| line.contains("rax = ")), "{arms}");
 }
-
