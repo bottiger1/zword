@@ -41,7 +41,10 @@ impl Plan {
             self.method_count <= MAX_SWEEP_METHODS,
             "CIL sweep requires a bounded inventory of at most {MAX_SWEEP_METHODS} MethodDefs"
         );
-        ensure!(self.profile == PLAN_NAME, "unsupported CIL sweep profile");
+        if self.profile != PLAN_NAME {
+            return Err(anyhow::Error::new(crate::revision::OtherBuild)
+                .context("this CIL sweep was planned by another build; prepare the sweep again"));
+        }
         Ok(())
     }
 }
@@ -441,6 +444,19 @@ fn bounded_message(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plan_of_another_build_asks_to_prepare_again() {
+        let plan = |profile: &str| Plan {
+            binary_id: "a".repeat(64),
+            profile: profile.to_owned(),
+            method_count: 1,
+        };
+        assert!(plan(PLAN_NAME).validate().is_ok());
+        let error = plan("cil_pseudocode-v3+fork/0").validate().unwrap_err();
+        assert!(error.is::<crate::revision::OtherBuild>(), "{error:#}");
+        assert!(error.to_string().contains("prepare the sweep again"));
+    }
     use crate::store::Materialization;
 
     struct TestRoot {

@@ -180,10 +180,10 @@ impl Runner {
             (1..=MAX_SWEEP_SLICE_FUNCTIONS).contains(&max_functions),
             "Wasm sweep slice budget must be 1..={MAX_SWEEP_SLICE_FUNCTIONS}"
         );
-        ensure!(
-            self.plan.profile == PLAN_NAME,
-            "unsupported Wasm sweep profile; prepare the current profile"
-        );
+        if self.plan.profile != PLAN_NAME {
+            return Err(anyhow::Error::new(crate::revision::OtherBuild)
+                .context("this Wasm sweep was planned by another build; prepare the sweep again"));
+        }
         let results = child_directory(&self.directory, "results", true)?;
         let claims_dir = child_directory(&self.directory, "claims", true)?;
         let claims = claim_batch(

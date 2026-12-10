@@ -231,7 +231,8 @@ pub fn prepare_with_snapshot(
 ) -> Result<Progress> {
     let parent = plans_directory(root, binary_id, true)?;
     // The revision is in the pointer's name, and a pointer to a plan of
-    // another build is passed over: that plan is not current.
+    // another build, or to a plan directory that is gone, is passed over:
+    // the plan is made again.
     let pointer = parent.join(format!(
         "current-v{VERSION}-{}.json",
         crate::revision::file_tag()
@@ -240,7 +241,16 @@ pub fn prepare_with_snapshot(
         match read_checked::<String>(root, &pointer, 1024) {
             Ok(id) => match Runner::open(root, binary_id, &id) {
                 Ok(runner) => Ok(Some(runner.progress()?)),
-                Err(error) if error.is::<crate::revision::OtherBuild>() => Ok(None),
+                Err(error)
+                    if error.is::<crate::revision::OtherBuild>()
+                        || error.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<io::Error>()
+                                .is_some_and(|source| source.kind() == io::ErrorKind::NotFound)
+                        }) =>
+                {
+                    Ok(None)
+                }
                 Err(error) => Err(error),
             },
             Err(error)
@@ -834,6 +844,29 @@ mod tests {
         assert_eq!(
             read_checked::<String>(root, &pointer, 1024)?,
             current.sweep_id
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_pointer_to_a_removed_plan_is_prepared_again() -> Result<()> {
+        let (_test_root, staging) = test_materialization()?;
+        let root = staging.directory();
+        let input = root.join("Sample.class");
+        fs::write(&input, class_with_method(b"()I", &[3, 0xac], &[0, 0, 0, 0]))?;
+        let snapshot = store::snapshot_input(&input, root, 4096)?;
+        let id = &snapshot.binary_id;
+        let cache = JvmInputCache::default();
+        let first = prepare_with_snapshot(&cache, root, id, &snapshot.path)?;
+        let parent = plans_directory(root, id, false)?;
+        fs::remove_dir_all(parent.join(&first.sweep_id))?;
+        assert!(Runner::open(root, id, &first.sweep_id).is_err());
+        let again = prepare_with_snapshot(&cache, root, id, &snapshot.path)?;
+        assert_eq!(again.sweep_id, first.sweep_id);
+        assert_eq!((again.class_count, again.pending), (1, 1));
+        assert_eq!(
+            Runner::open(root, id, &again.sweep_id)?.progress()?.pending,
+            1
         );
         Ok(())
     }
