@@ -98,3 +98,39 @@ extern "C" int guarded(int value, int *counter) {
     }
     return counter[1];
 }
+
+// One catch clause, the try block a single statement.
+extern "C" int single(int value, int *counter) {
+    int result;
+    try {
+        result = risky(value);
+    } catch (const Failure &failure) {
+        result = failure.code;
+    }
+    note(counter, result);
+    return result;
+}
+
+// A catch of every type alone, whose handler returns.
+extern "C" int any(int value, int *counter) {
+    int result;
+    try {
+        result = risky(value);
+    } catch (...) {
+        return -7;
+    }
+    note(counter, result);
+    return result;
+}
+
+// A handler that rethrows what it caught.
+extern "C" int again(int value, int *counter) {
+    int result;
+    try {
+        result = risky(value);
+    } catch (...) {
+        note(counter, -8);
+        throw;
+    }
+    return result;
+}

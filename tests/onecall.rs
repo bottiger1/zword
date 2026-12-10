@@ -814,9 +814,12 @@ fn elf_cold_parts_print_as_their_owner_s_part() {
 }
 
 /// `tests/fixtures/elf_catch` (see its README): the calls a landing pad
-/// with catch clauses covers are marked as a try region in the body, and
-/// the pad's heading names the types its action chain catches with the
-/// selector each gives.
+/// with catch clauses covers print as a `try` statement whose clauses are
+/// those of the pad's action chain, each going on in the pad's routine
+/// with its selector, when they are one run of whole statements; a
+/// declaration read after it is made before it. Elsewhere they are marked
+/// as a try region. The pad's heading names the types its action chain
+/// catches with the selector each gives.
 #[test]
 fn try_regions_mark_the_calls_their_landing_pads_cover() {
     let bytes =
@@ -828,50 +831,72 @@ fn try_regions_mark_the_calls_their_landing_pads_cover() {
         settled(&answer);
         answer["pseudocode"].as_str().unwrap().to_owned()
     };
-    let three = text("0x1ec0");
+    let three = text("0x2020");
     for line in [
-        "    // try region 1 covers the calls of the next line: exceptions from its calls go to landing_pad_1ef1, which catches zoo::Animal, char const*, any type\n    uint64_t v1 = (uint32_t)risky(rdi);\n",
-        "// landing pad 0x1ef1 (catch or filter, try region 1): ",
+        "    uint64_t v1;\n    try { // try region 1\n        v1 = (uint32_t)risky(rdi);\n    } catch (zoo::Animal /*?*/) {\n        __continue_in(landing_pad_2051); // rdx = 3\n    } catch (char const* /*?*/) {\n        __continue_in(landing_pad_2051); // rdx = 2\n    } catch (...) {\n        __continue_in(landing_pad_2051); // rdx = 1\n    }\n    note(rsi, v1);\n",
+        "// landing pad 0x2051 (catch or filter, try region 1): ",
         "// observed: the action chain, in order: zoo::Animal (rdx = 3), char const* (rdx = 2), any type (rdx = 1)\n",
     ] {
         assert!(three.contains(line), "{three}");
     }
-    let nested = text("0x1f50");
+    let nested = text("0x20b0");
     for line in [
         "// observed: the action chain, in order: Failure (rdx = 2), std::exception (rdx = 1)\n",
-        "    // try region 2 covers the calls of the next line: exceptions from its calls go to landing_pad_1fdb, which catches std::exception\n    __cxa_rethrow(?);\n",
+        "    } catch (Failure /*?*/) {\n        __continue_in(landing_pad_20f9); // rdx = 2\n    } catch (std::exception /*?*/) {\n",
+        // The rethrow in the handler is a try of its own, whose pad also
+        // runs a cleanup.
+        "    try { // try region 2\n        __cxa_rethrow(?);\n    } catch (std::exception /*?*/) {\n        __continue_in(landing_pad_213b); // rdx = 1\n    } // any other exception goes on in landing_pad_213b with rdx = 0: cleanups, then unwinding goes on\n",
         "// observed: the action chain, in order: std::exception (rdx = 1), cleanup (rdx = 0)\n",
+        // Clang's pad that ends an exception in std::terminate stays a
+        // marked region.
         "    // catch-all region 3 covers the calls of the next line: ",
-        "// landing pad 0x1fe8 (catch or filter, catch-all region 3): ",
+        "// landing pad 0x2148 (catch or filter, catch-all region 3): ",
     ] {
         assert!(nested.contains(line), "{nested}");
     }
     // The selector dispatch both pads go on in is shown once.
     assert_eq!(
         nested
-            .matches("__continue_in(landing_pad_shared_1fa5);")
+            .matches("__continue_in(landing_pad_shared_2105);")
             .count(),
         2,
         "{nested}"
     );
     assert_eq!(
-        nested.matches("landing_pad_shared_1fa5(").count(),
+        nested.matches("landing_pad_shared_2105(").count(),
         1,
         "{nested}"
     );
-    let whole = text("0x1ff0");
+    // A call the table does not cover shares the line: the region is not
+    // one run of whole statements, and no line is marked.
+    let whole = text("0x2150");
     assert!(
         whole.contains("// observed: the action chain, in order: Failure (rdx = 1)\n"),
         "{whole}"
     );
-    // A sweep, whose profile does not store the calls of each line, marks
-    // the same regions.
-    let rows = sweep_export(&cold, "store", "rows.tsv", false);
-    let (_, _, swept, _) = rows.iter().find(|row| row.0 == "0x1ec0").unwrap();
+    assert!(!whole.contains("try {"), "{whole}");
+    let single = text("0x2230");
     assert!(
-        swept.contains("    // try region 1 covers the calls of the next line: "),
-        "{swept}"
+        single.contains("    } catch (Failure /*?*/) {\n        __continue_in(landing_pad_2252); // rdx = 1\n    } // any other exception goes on in landing_pad_2252 with rdx = 0: cleanups, then unwinding goes on\n    note(rsi, v1);\n"),
+        "{single}"
     );
+    // A catch of every type alone whose handler returns, or rethrows, is
+    // a try.
+    let any = text("0x2280");
+    assert!(
+        any.contains("    try { // catch-all region 1\n        v1 = (uint32_t)risky(rdi);\n    } catch (...) {\n        __continue_in(landing_pad_22a2); // rdx = 1\n    }\n"),
+        "{any}"
+    );
+    let again = text("0x22c0");
+    assert!(
+        again.contains("    try { // catch-all region 1\n        return risky(rdi);\n    } catch (...) {\n        __continue_in(landing_pad_22d5); // rdx = 1\n    }\n}\n"),
+        "{again}"
+    );
+    // A sweep, whose profile does not store the calls of each line, prints
+    // the same.
+    let rows = sweep_export(&cold, "store", "rows.tsv", false);
+    let (_, _, swept, _) = rows.iter().find(|row| row.0 == "0x2020").unwrap();
+    assert!(swept.contains("    try { // try region 1\n"), "{swept}");
 }
 
 /// `tests/fixtures/elf_catch` (see its README): a landing pad's routine
@@ -890,8 +915,8 @@ fn landing_pads_show_the_values_of_their_function() {
         answer["pseudocode"].as_str().unwrap().to_owned()
     };
     // `rbx` holds the second parameter at the call.
-    let three = text("0x1ec0");
-    let pad = &three[three.find("uint64_t landing_pad_1ef1() {").unwrap()..];
+    let three = text("0x2020");
+    let pad = &three[three.find("uint64_t landing_pad_2051() {").unwrap()..];
     assert!(
         pad.contains("    note(rsi, (uint32_t)(int8_t)*(uint8_t*)v1)"),
         "{three}"
@@ -900,24 +925,24 @@ fn landing_pads_show_the_values_of_their_function() {
     // The objects live at `rbp - 0x18` and `rbp - 0x20`, `rbp` being the
     // entry stack pointer minus 8: the function's `local_20` and
     // `local_28`, in the pads and in the code both go on in.
-    let guarded = text("0x2040");
+    let guarded = text("0x21a0");
     for line in [
         "    Guard::~Guard(&local_20);\n",
-        "void landing_pad_20a2() {\n",
-        "void landing_pad_20b0() {\n    __continue_in(landing_pad_shared_20b3);\n}\n",
-        "void landing_pad_shared_20b3() {\n",
+        "void landing_pad_2202() {\n",
+        "void landing_pad_2210() {\n    __continue_in(landing_pad_shared_2213);\n}\n",
+        "void landing_pad_shared_2213() {\n",
         "// inferred: registers it reads before writing hold what the code before it left: shown as the text above shows that value where all such code agrees, else by the register's name; rsp is this function's entry stack pointer, as above\n",
     ] {
         assert!(guarded.contains(line), "{guarded}");
     }
-    let pad = &guarded[guarded.find("void landing_pad_20a2() {").unwrap()..];
-    let (inner, shared) = pad.split_at(pad.find("void landing_pad_20b0()").unwrap());
+    let pad = &guarded[guarded.find("void landing_pad_2202() {").unwrap()..];
+    let (inner, shared) = pad.split_at(pad.find("void landing_pad_2210()").unwrap());
     assert!(inner.contains("Guard::~Guard(local_20)"), "{guarded}");
     assert!(shared.contains("Guard::~Guard(local_28)"), "{guarded}");
     assert!(!pad.contains("rbp"), "{guarded}");
     // A routine lists no register parameters.
     assert!(
-        !pad.contains("landing_pad_shared_20b3(uint64_t"),
+        !pad.contains("landing_pad_shared_2213(uint64_t"),
         "{guarded}"
     );
 }

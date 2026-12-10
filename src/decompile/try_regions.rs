@@ -27,6 +27,7 @@ use std::ops::Range;
 use crate::analysis::{ExceptionCleanup, FunctionGraph};
 
 use super::SourceLine;
+use super::tokens::TokenKind;
 
 /// Types named in one region's description, at most.
 const MAX_NAMED: usize = 8;
@@ -42,6 +43,26 @@ pub(crate) struct Region {
     pub handler: String,
     /// The ELF landing pad the region's exceptions go to.
     pub landing_pad: Option<u64>,
+    /// How the region prints as a `try` statement with its catch clauses,
+    /// when its calls form one block of whole statements; `None` when the
+    /// tables leave a clause unknown.
+    pub structure: Option<Structure>,
+}
+
+/// The catch clauses of a region that may print as a `try` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Structure {
+    /// Each clause in the order the handler tries them: what `catch (...)`
+    /// says, and the selector the routine is entered with.
+    pub catches: Vec<(String, i64)>,
+    /// The selector the routine is entered with when no clause matches and
+    /// it runs cleanups first (a cleanup at the end of the action chain).
+    pub cleanup: Option<i64>,
+    /// The routine every clause goes on in.
+    pub routine: String,
+    /// Every clause catches any type: such a region is printed as a `try`
+    /// only when its handler can go on (`handler_goes_on`).
+    pub any_only: bool,
 }
 
 /// The caught type as C++ spells it, from its mangled name.
@@ -143,7 +164,13 @@ fn listed(items: &[String]) -> String {
 /// taking each row whose action chain has a catch. Numbered by their
 /// lowest address.
 pub(crate) fn elf(cleanup: &ExceptionCleanup) -> Vec<Region> {
-    let mut by_pad: BTreeMap<u64, (Vec<Range<u64>>, Vec<String>)> = BTreeMap::new();
+    struct Group<'c> {
+        ranges: Vec<Range<u64>>,
+        types: Vec<String>,
+        /// The action chain of every row, when all rows have the same.
+        chain: Option<&'c [crate::analysis::ExceptionClause]>,
+    }
+    let mut by_pad: BTreeMap<u64, Group> = BTreeMap::new();
     for row in &cleanup.evidence.call_sites {
         let Some(pad) = row.landing_pad else {
             continue;
@@ -151,19 +178,31 @@ pub(crate) fn elf(cleanup: &ExceptionCleanup) -> Vec<Region> {
         if !row.clauses.iter().any(|clause| clause.filter > 0) {
             continue;
         }
-        let (ranges, types) = by_pad.entry(pad).or_default();
-        ranges.push(row.protected_start..row.protected_end);
+        let group = by_pad.entry(pad).or_insert_with(|| Group {
+            ranges: Vec::new(),
+            types: Vec::new(),
+            chain: Some(&row.clauses),
+        });
+        group.ranges.push(row.protected_start..row.protected_end);
+        if group.chain != Some(&row.clauses[..]) {
+            group.chain = None;
+        }
         for clause in row.clauses.iter().filter(|clause| clause.filter > 0) {
             let text = type_text(clause);
-            if !types.contains(&text) {
-                types.push(text);
+            if !group.types.contains(&text) {
+                group.types.push(text);
             }
         }
     }
     numbered(
         by_pad
             .into_iter()
-            .map(|(pad, (ranges, types))| {
+            .map(|(pad, group)| {
+                let Group {
+                    ranges,
+                    types,
+                    chain,
+                } = group;
                 // A landing pad that only catches every type is what a
                 // `catch (...)` compiles to, and also what Clang adds where
                 // an exception must end in std::terminate (a call during
@@ -184,10 +223,54 @@ pub(crate) fn elf(cleanup: &ExceptionCleanup) -> Vec<Region> {
                         )
                     },
                     landing_pad: Some(pad),
+                    structure: chain.and_then(|chain| elf_structure(chain, pad, any_only)),
                 }
             })
             .collect(),
     )
+}
+
+/// The catch clauses of an action chain, when each is known: catches of
+/// named types or of any type, in order, and whether it has a cleanup. An
+/// exception specification or a type not read leaves the region a marked
+/// one.
+///
+/// A cleanup may come anywhere in the chain (GCC puts that of an object
+/// declared inside the try first): the pad is entered with the selector
+/// of the first clause that catches the exception wherever the cleanup is,
+/// and with 0 when none does.
+fn elf_structure(
+    chain: &[crate::analysis::ExceptionClause],
+    pad: u64,
+    any_only: bool,
+) -> Option<Structure> {
+    let mut catches = Vec::new();
+    let mut cleanup = None;
+    for clause in chain {
+        if clause.filter < 0 {
+            return None;
+        }
+        if clause.filter == 0 {
+            cleanup = Some(0);
+            continue;
+        }
+        if clause.catch_all {
+            catches.push(("...".to_owned(), clause.filter));
+            continue;
+        }
+        let body = clause.type_name.as_deref()?;
+        let body = body.strip_prefix('*').unwrap_or(body);
+        // The table names the type, not whether the clause takes it by
+        // value or by reference, nor its const: `/*?*/`.
+        let name = crate::classes::demangle::itanium_type(body)?;
+        catches.push((format!("{name} /*?*/"), clause.filter));
+    }
+    (!catches.is_empty()).then(|| Structure {
+        catches,
+        cleanup,
+        routine: format!("landing_pad_{pad:x}"),
+        any_only,
+    })
 }
 
 impl Region {
@@ -267,6 +350,7 @@ pub(crate) fn pe(cleanup: &ExceptionCleanup) -> Vec<Region> {
                 listed(&handlers)
             ),
             landing_pad: None,
+            structure: None,
         }));
     }
     match scope.kind.as_str() {
@@ -303,6 +387,7 @@ pub(crate) fn pe(cleanup: &ExceptionCleanup) -> Vec<Region> {
                         "__except ({filter}) continues at exception_continuation_{target:x}"
                     ),
                     landing_pad: None,
+                    structure: None,
                 });
             }
             let mut finals: BTreeMap<u64, Vec<Range<u64>>> = BTreeMap::new();
@@ -318,6 +403,7 @@ pub(crate) fn pe(cleanup: &ExceptionCleanup) -> Vec<Region> {
                 ranges,
                 handler: format!("__finally sub_{callback:x}"),
                 landing_pad: None,
+                structure: None,
             }));
         }
         "fh3_catch" => {
@@ -338,6 +424,7 @@ pub(crate) fn pe(cleanup: &ExceptionCleanup) -> Vec<Region> {
                     "exceptions from its calls go to an FH3 catch of any type that continues at exception_continuation_{target:x}"
                 ),
                 landing_pad: None,
+                structure: None,
             }));
         }
         _ => {}
@@ -479,6 +566,8 @@ struct Placement {
     start: usize,
     end: usize,
     single: bool,
+    /// The lines are whole statements: a run `balanced` found.
+    whole: bool,
 }
 
 /// The smallest run of whole statements containing lines `a..=b`, if one
@@ -563,6 +652,7 @@ fn place(shape: &Shape, region: &Region, index: usize) -> Vec<Placement> {
                 start,
                 end,
                 single: start == end,
+                whole: true,
             }),
             None => placements.extend(
                 (first..=last)
@@ -572,6 +662,7 @@ fn place(shape: &Shape, region: &Region, index: usize) -> Vec<Placement> {
                         start: line,
                         end: line,
                         single: true,
+                        whole: false,
                     }),
             ),
         }
@@ -579,8 +670,213 @@ fn place(shape: &Shape, region: &Region, index: usize) -> Vec<Placement> {
     placements
 }
 
+/// A declaration printed as one statement: `uint64_t v1 = f();` or
+/// `bool v2;`. Byte offsets into the line's text.
+#[derive(Clone, Copy)]
+struct Declaration {
+    indent: usize,
+    name_start: usize,
+    name_end: usize,
+    /// Where the line's text ends the declarator: the ` = ` of an
+    /// initializer, or the `;`.
+    head_end: usize,
+    initialized: bool,
+}
+
+const NOT_TYPES: [&str; 16] = [
+    "return", "else", "goto", "case", "do", "if", "while", "for", "switch", "break", "continue",
+    "try", "catch", "throw", "delete", "new",
+];
+
+/// The declaration a line prints, if it is one.
+fn declaration(line: &SourceLine) -> Option<Declaration> {
+    let text = line.text.as_str();
+    let indent = text.len() - text.trim_start().len();
+    let rest = text[indent..].strip_suffix(';')?;
+    let (head_end, initialized) = match rest.find(" = ") {
+        Some(at) => (indent + at, true),
+        None => (indent + rest.len(), false),
+    };
+    let head = &text[indent..head_end];
+    let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let name_start = indent
+        + head
+            .bytes()
+            .rposition(|byte| !word(byte))
+            .map_or(0, |at| at + 1);
+    let name = &text[name_start..head_end];
+    let ty = text[indent..name_start].trim_end();
+    let fits = !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && !ty.is_empty()
+        && ty
+            .bytes()
+            .all(|byte| word(byte) || matches!(byte, b':' | b'*' | b' '))
+        && ty.as_bytes()[0].is_ascii_alphabetic()
+        && !NOT_TYPES.contains(&ty.split([' ', '*']).next().unwrap_or_default());
+    if !fits {
+        return None;
+    }
+    // The emitter's tokens, when the line has them, must agree: a type
+    // first, the declared name a local.
+    if !line.tokens.is_empty() {
+        let kind_at = |at: usize| {
+            line.tokens
+                .iter()
+                .find(|token| token.start as usize == at)
+                .map(|token| token.kind)
+        };
+        if kind_at(indent) != Some(TokenKind::Type) || kind_at(name_start) != Some(TokenKind::Local)
+        {
+            return None;
+        }
+    }
+    Some(Declaration {
+        indent,
+        name_start,
+        name_end: head_end,
+        head_end,
+        initialized,
+    })
+}
+
+/// Whether `name` is a whole word of `text`.
+fn names(text: &str, name: &str) -> bool {
+    let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let bytes = text.as_bytes();
+    text.match_indices(name).any(|(at, _)| {
+        (at == 0 || !word(bytes[at - 1]))
+            && bytes.get(at + name.len()).is_none_or(|&byte| !word(byte))
+    })
+}
+
+/// The declarations among the statements of the run `start..=end` that
+/// the rest of its routine reads: a `try` block would end their scope, so
+/// they are declared before it. `None` when a statement that begins with a
+/// type cannot be read as a declaration.
+fn hoisted(lines: &[SourceLine], shape: &Shape, start: usize, end: usize) -> Option<Vec<usize>> {
+    let base = shape.depth[start];
+    // The rest of the routine: up to the line that closes it.
+    let mut close = end + 1;
+    while close < lines.len() && shape.depth[close] + shape.net[close] > 0 {
+        close += 1;
+    }
+    let after = &lines[end + 1..(close + 1).min(lines.len())];
+    let mut found = Vec::new();
+    for (line, statement) in lines.iter().enumerate().take(end + 1).skip(start) {
+        if shape.depth[line] != base {
+            continue;
+        }
+        let Some(declared) = declaration(statement) else {
+            let typed = statement
+                .tokens
+                .first()
+                .is_some_and(|token| token.kind == TokenKind::Type);
+            if typed {
+                return None;
+            }
+            continue;
+        };
+        let name = &statement.text[declared.name_start..declared.name_end];
+        if after.iter().any(|later| names(&later.text, name)) {
+            found.push(line);
+        }
+    }
+    Some(found)
+}
+
+/// Whether the handler the routine `name` begins can go on: a `return`
+/// or a rethrow in it or in the routines it continues in. A catch of any
+/// type whose handler cannot is also what a compiler makes to end an
+/// exception in std::terminate. `None` when the text does not show the
+/// routine.
+fn handler_goes_on(lines: &[SourceLine], shape: &Shape, name: &str) -> Option<bool> {
+    let body = |name: &str| {
+        let header = format!(" {name}() {{");
+        let at = (0..lines.len())
+            .find(|&line| shape.depth[line] == 0 && lines[line].text.ends_with(&header))?;
+        Some(
+            (at + 1..lines.len())
+                .take_while(|&line| shape.depth[line] + shape.net[line] > 0)
+                .collect::<Vec<usize>>(),
+        )
+    };
+    let first = body(name)?;
+    let mut pending = vec![first];
+    let mut seen = vec![name.to_owned()];
+    while let Some(lines_of) = pending.pop() {
+        for line in lines_of {
+            let text = lines[line].text.trim();
+            if text.starts_with("return") || text.contains("__cxa_rethrow(") {
+                return Some(true);
+            }
+            if let Some(next) = text
+                .find("__continue_in(")
+                .and_then(|at| text[at + "__continue_in(".len()..].split(')').next())
+                && !seen.iter().any(|done| done == next)
+                && seen.len() < MAX_NAMED
+            {
+                seen.push(next.to_owned());
+                pending.extend(body(next));
+            }
+        }
+    }
+    Some(false)
+}
+
+/// `line` moved right by `by` bytes, its tokens with it.
+fn indented(mut line: SourceLine, by: usize) -> SourceLine {
+    if by > 0 {
+        line.text.insert_str(0, &" ".repeat(by));
+        for token in &mut line.tokens {
+            token.start += by as u32;
+        }
+    }
+    line
+}
+
+/// A declaration split for a `try` block: the declaration alone, indented
+/// `outer`, and the assignment its initializer makes, indented `inner`.
+fn split(line: SourceLine, declared: Declaration, outer: usize, inner: usize) -> [SourceLine; 2] {
+    let head = &line.text[declared.indent..declared.head_end];
+    let mut alone = super::pe_catch::comment(format!("{}{head};", " ".repeat(outer)));
+    alone.tokens = line
+        .tokens
+        .iter()
+        .filter(|token| token.start as usize + usize::from(token.len) <= declared.name_end)
+        .cloned()
+        .map(|mut token| {
+            token.start = token.start - declared.indent as u32 + outer as u32;
+            token
+        })
+        .collect();
+    let mut assignment = line;
+    assignment.text = format!(
+        "{}{}",
+        " ".repeat(inner),
+        &assignment.text[declared.name_start..]
+    );
+    assignment.tokens = assignment
+        .tokens
+        .into_iter()
+        .filter(|token| token.start as usize >= declared.name_start)
+        .map(|mut token| {
+            token.start = token.start - declared.name_start as u32 + inner as u32;
+            token
+        })
+        .collect();
+    [alone, assignment]
+}
+
 /// Mark the regions in `lines`, within the text bounds. Returns false
 /// (and changes nothing) when the markers would not fit.
+///
+/// A region whose structure the tables state, and whose calls the text
+/// prints all in one run of whole statements, prints as a `try` statement
+/// instead: `try {` before the run, the run indented, and after it one
+/// `catch` clause per clause of the action chain, each going on in the
+/// routine the clauses share with the selector it gives. Declarations the
+/// rest of the routine reads are made before the `try`.
 pub(crate) fn mark(
     lines: &mut Vec<SourceLine>,
     regions: &[Region],
@@ -617,6 +913,7 @@ pub(crate) fn mark(
                             start: line,
                             end: line,
                             single: true,
+                            whole: false,
                         })
                 }));
             } else {
@@ -627,54 +924,150 @@ pub(crate) fn mark(
     if placements.is_empty() {
         return true;
     }
-    let mut before: BTreeMap<usize, Vec<(usize, usize, String)>> = BTreeMap::new();
-    let mut after: BTreeMap<usize, Vec<(usize, usize, String)>> = BTreeMap::new();
-    for placement in &placements {
+    // The placements that print as `try` statements, with the lines of
+    // their declarations to make before them.
+    let mut tries: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (index, region) in regions.iter().enumerate() {
+        let Some(structure) = &region.structure else {
+            continue;
+        };
+        let mut own = placements
+            .iter()
+            .enumerate()
+            .filter(|(_, placement)| placement.region == index);
+        let (Some((at, placement)), None) = (own.next(), own.next()) else {
+            continue;
+        };
+        if !placement.whole {
+            continue;
+        }
+        let inside = |address: &u64| region.ranges.iter().any(|range| range.contains(address));
+        let elsewhere = (0..lines.len()).any(|line| {
+            !(placement.start..=placement.end).contains(&line)
+                && shape.calls[line].iter().any(inside)
+        });
+        if elsewhere {
+            continue;
+        }
+        match handler_goes_on(lines, &shape, &structure.routine) {
+            None => continue,
+            Some(false) if structure.any_only => continue,
+            Some(_) => {}
+        }
+        if let Some(declared) = hoisted(lines, &shape, placement.start, placement.end) {
+            tries.insert(at, declared);
+        }
+    }
+    // How far each line moves right: four columns per `try` holding it.
+    let mut shift = vec![0usize; lines.len()];
+    for &at in tries.keys() {
+        let placement = placements[at];
+        for moved in &mut shift[placement.start..=placement.end] {
+            *moved += 4;
+        }
+    }
+    // The declarations made before a `try`, by line.
+    let declared: BTreeMap<usize, usize> = tries
+        .iter()
+        .flat_map(|(&at, lines)| lines.iter().map(move |&line| (line, at)))
+        .collect();
+    type Inserted = BTreeMap<usize, Vec<(usize, usize, Vec<SourceLine>)>>;
+    let mut before: Inserted = BTreeMap::new();
+    let mut after: Inserted = BTreeMap::new();
+    for (at, placement) in placements.iter().enumerate() {
         let region = &regions[placement.region];
-        let indent: String = lines[placement.start]
-            .text
-            .chars()
-            .take_while(|c| c.is_whitespace())
-            .collect();
+        let own =
+            lines[placement.start].text.len() - lines[placement.start].text.trim_start().len();
+        let structured = tries.contains_key(&at);
+        // The columns of the `try` statements around the placement.
+        let outer = shift[placement.start] - if structured { 4 } else { 0 };
+        let indent = " ".repeat(own + outer);
         let (keyword, number) = (region.keyword, region.number);
         let span = placement.end - placement.start;
-        if placement.single {
+        let comment = |text: String| vec![super::pe_catch::comment(text)];
+        if let (true, Some(structure)) = (structured, &region.structure) {
+            let mut opening: Vec<SourceLine> = tries[&at]
+                .iter()
+                .filter_map(|&line| {
+                    let declared = declaration(&lines[line])?;
+                    Some(if declared.initialized {
+                        let [alone, _] =
+                            split(lines[line].clone(), declared, own + outer, own + outer);
+                        alone
+                    } else {
+                        indented(lines[line].clone(), outer)
+                    })
+                })
+                .collect();
+            opening.push(super::pe_catch::comment(format!(
+                "{indent}try {{ // {keyword} region {number}"
+            )));
+            before.entry(placement.start).or_default().push((
+                usize::MAX - 1 - span,
+                number,
+                opening,
+            ));
+            let mut closing = Vec::new();
+            for (caught, selector) in &structure.catches {
+                closing.push(format!("{indent}}} catch ({caught}) {{"));
+                closing.push(format!(
+                    "{indent}    __continue_in({}); // rdx = {selector}",
+                    structure.routine
+                ));
+            }
+            closing.push(match structure.cleanup {
+                Some(selector) => format!(
+                    "{indent}}} // any other exception goes on in {} with rdx = {selector}: cleanups, then unwinding goes on",
+                    structure.routine
+                ),
+                None => format!("{indent}}}"),
+            });
+            after.entry(placement.end).or_default().push((
+                span,
+                number,
+                closing.into_iter().map(super::pe_catch::comment).collect(),
+            ));
+        } else if placement.single {
             // After every run that begins on the line.
             before.entry(placement.start).or_default().push((
                 usize::MAX,
                 number,
-                format!(
+                comment(format!(
                     "{indent}// {keyword} region {number} covers the calls of the next line: {}",
                     region.handler
-                ),
+                )),
             ));
         } else {
             // Outer runs open first and close last.
             before.entry(placement.start).or_default().push((
                 usize::MAX - 1 - span,
                 number,
-                format!(
+                comment(format!(
                     "{indent}// {keyword} region {number} begins: {}",
                     region.handler
-                ),
+                )),
             ));
             after.entry(placement.end).or_default().push((
                 span,
                 number,
-                format!("{indent}// {keyword} region {number} ends"),
+                comment(format!("{indent}// {keyword} region {number} ends")),
             ));
         }
     }
-    let added: usize = before.values().chain(after.values()).map(Vec::len).sum();
+    let inserted = || before.values().chain(after.values()).flatten();
+    let added: usize = inserted().map(|(_, _, group)| group.len()).sum::<usize>()
+        - declared
+            .keys()
+            .filter(|&&line| declaration(&lines[line]).is_some_and(|d| !d.initialized))
+            .count();
     let bytes: usize = lines
         .iter()
-        .map(|line| line.text.len() + 1)
+        .zip(&shift)
+        .map(|(line, moved)| line.text.len() + 1 + moved)
         .chain(
-            before
-                .values()
-                .chain(after.values())
-                .flatten()
-                .map(|(_, _, text)| text.len() + 1),
+            inserted()
+                .flat_map(|(_, _, group)| group)
+                .map(|line| line.text.len() + 1),
         )
         .sum();
     if lines.len() + added >= max_lines || bytes >= max_bytes {
@@ -685,20 +1078,22 @@ pub(crate) fn mark(
     for (index, line) in old.into_iter().enumerate() {
         if let Some(mut marks) = before.remove(&index) {
             marks.sort_by_key(|(order, number, _)| (*order, *number));
-            lines.extend(
-                marks
-                    .into_iter()
-                    .map(|(_, _, text)| super::pe_catch::comment(text)),
-            );
+            lines.extend(marks.into_iter().flat_map(|(_, _, group)| group));
         }
-        lines.push(line);
+        let moved = shift[index];
+        match (declared.get(&index), declaration(&line)) {
+            (Some(_), Some(found)) if found.initialized => {
+                let own = found.indent;
+                let [_, assignment] = split(line, found, own, own + moved);
+                lines.push(assignment);
+            }
+            // Declared before the `try` as it was.
+            (Some(_), Some(_)) => {}
+            _ => lines.push(indented(line, moved)),
+        }
         if let Some(mut marks) = after.remove(&index) {
             marks.sort_by_key(|(order, number, _)| (*order, std::cmp::Reverse(*number)));
-            lines.extend(
-                marks
-                    .into_iter()
-                    .map(|(_, _, text)| super::pe_catch::comment(text)),
-            );
+            lines.extend(marks.into_iter().flat_map(|(_, _, group)| group));
         }
     }
     true

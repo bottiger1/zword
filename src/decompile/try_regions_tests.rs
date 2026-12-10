@@ -43,6 +43,7 @@ fn region(number: usize, ranges: &[Range<u64>]) -> Region {
         ranges: ranges.to_vec(),
         handler: format!("handler {number}"),
         landing_pad: None,
+        structure: None,
     }
 }
 
@@ -589,4 +590,269 @@ fn fh4_catches_of_one_try_block_are_one_region() {
         regions[1].handler,
         "exceptions from its calls go to the catch funclets sub_140003000 for a type not read (continues at exception_continuation_140001080), sub_140003100 for a type not read (continues at exception_continuation_140001080)"
     );
+}
+
+fn structured(
+    number: usize,
+    ranges: &[Range<u64>],
+    catches: &[(&str, i64)],
+    any_only: bool,
+) -> Region {
+    Region {
+        structure: Some(Structure {
+            catches: catches
+                .iter()
+                .map(|(caught, selector)| ((*caught).to_owned(), *selector))
+                .collect(),
+            cleanup: None,
+            routine: "landing_pad_900".to_owned(),
+            any_only,
+        }),
+        ..region(number, ranges)
+    }
+}
+
+/// A body and the routine of its landing pad, after it.
+fn with_pad(body: &[SourceLine], pad: &[SourceLine]) -> Vec<SourceLine> {
+    let mut lines = body.to_vec();
+    lines.push(line("uint64_t landing_pad_900() {", &[]));
+    lines.extend_from_slice(pad);
+    lines.push(line("}", &[]));
+    lines
+}
+
+/// A region whose calls are one run of whole statements prints as a try
+/// statement with its catch clauses; a declaration the rest of the body
+/// reads is made before it, one it does not read stays inside.
+#[test]
+fn an_exact_region_prints_as_a_try_statement() {
+    let mut lines = with_pad(
+        &[
+            line("uint64_t f() {", &[]),
+            line("    uint64_t v1 = g();", &[0x10]),
+            line("    uint64_t v2 = v1 + 1;", &[]),
+            line("    h(v2);", &[0x20]),
+            line("    k(v1);", &[0x30]),
+            line("    return 0;", &[]),
+            line("}", &[]),
+        ],
+        &[line("    m();", &[0x40]), line("    return 1;", &[])],
+    );
+    let regions = [structured(
+        1,
+        &[span(0x10, 0x25)],
+        &[("Failure /*?*/", 2), ("...", 1)],
+        false,
+    )];
+    mark_all(&mut lines, &regions);
+    assert_eq!(
+        texts(&lines)[..17],
+        [
+            "uint64_t f() {",
+            "    uint64_t v1;",
+            "    try { // try region 1",
+            "        v1 = g();",
+            "        uint64_t v2 = v1 + 1;",
+            "        h(v2);",
+            "    } catch (Failure /*?*/) {",
+            "        __continue_in(landing_pad_900); // rdx = 2",
+            "    } catch (...) {",
+            "        __continue_in(landing_pad_900); // rdx = 1",
+            "    }",
+            "    k(v1);",
+            "    return 0;",
+            "}",
+            "uint64_t landing_pad_900() {",
+            "    m();",
+            "    return 1;",
+        ]
+    );
+    // The assignment keeps the line's calls.
+    assert_eq!(lines[3].call_sites.len(), 1);
+}
+
+/// A declaration without an initializer stays where it is when it comes
+/// before the run, and a run inside a block is a try inside that block,
+/// indented with it.
+#[test]
+fn a_try_statement_stays_in_its_block() {
+    let mut lines = with_pad(
+        &[
+            line("void f() {", &[]),
+            line("    if (a) {", &[]),
+            line("        bool v1;", &[]),
+            line("        v1 = g();", &[0x10]),
+            line("        h(v1);", &[0x20]),
+            line("    }", &[]),
+            line("    k();", &[0x30]),
+            line("}", &[]),
+        ],
+        &[line("    m();", &[0x40]), line("    return;", &[])],
+    );
+    let regions = [structured(1, &[span(0x10, 0x25)], &[("...", 1)], false)];
+    mark_all(&mut lines, &regions);
+    assert_eq!(
+        texts(&lines)[..13],
+        [
+            "void f() {",
+            "    if (a) {",
+            "        bool v1;",
+            "        try { // try region 1",
+            "            v1 = g();",
+            "            h(v1);",
+            "        } catch (...) {",
+            "            __continue_in(landing_pad_900); // rdx = 1",
+            "        }",
+            "    }",
+            "    k();",
+            "}",
+            "uint64_t landing_pad_900() {",
+        ]
+    );
+}
+
+/// A declaration without an initializer inside the run that the rest
+/// reads moves before the try.
+#[test]
+fn a_declaration_without_a_value_moves_before_the_try() {
+    let mut lines = with_pad(
+        &[
+            line("void f() {", &[]),
+            line("    g();", &[0x10]),
+            line("    bool v1;", &[]),
+            line("    v1 = h();", &[0x20]),
+            line("    k(v1);", &[0x30]),
+            line("}", &[]),
+        ],
+        &[line("    m();", &[0x40]), line("    return;", &[])],
+    );
+    let regions = [structured(1, &[span(0x10, 0x25)], &[("...", 1)], false)];
+    mark_all(&mut lines, &regions);
+    assert_eq!(
+        texts(&lines)[..11],
+        [
+            "void f() {",
+            "    bool v1;",
+            "    try { // try region 1",
+            "        g();",
+            "        v1 = h();",
+            "    } catch (...) {",
+            "        __continue_in(landing_pad_900); // rdx = 1",
+            "    }",
+            "    k(v1);",
+            "}",
+            "uint64_t landing_pad_900() {",
+        ]
+    );
+}
+
+/// A region printed in two places, one whose routine the text does not
+/// show, and a catch of any type whose routine is one call that does not
+/// return (what Clang adds to end an exception in std::terminate) keep
+/// their markers.
+#[test]
+fn regions_that_are_not_exact_keep_their_markers() {
+    let body = [
+        line("uint64_t f() {", &[]),
+        line("    g();", &[0x10]),
+        line("    k();", &[0x30]),
+        line("    h();", &[0x20]),
+        line("    return 0;", &[]),
+        line("}", &[]),
+    ];
+    let pad = [line("    m();", &[0x40]), line("    return 1;", &[])];
+    let mut split = with_pad(&body, &pad);
+    mark_all(
+        &mut split,
+        &[structured(1, &[span(0x10, 0x25)], &[("...", 1)], false)],
+    );
+    assert!(texts(&split).iter().all(|text| !text.contains("try {")));
+    assert_eq!(
+        texts(&split)
+            .iter()
+            .filter(|text| text.contains("// try region 1 covers"))
+            .count(),
+        2
+    );
+    let mut unshown = unshown_body(&body);
+    mark_all(
+        &mut unshown,
+        &[structured(1, &[span(0x10, 0x15)], &[("...", 1)], false)],
+    );
+    assert!(texts(&unshown)[1].contains("// try region 1 covers"));
+    let terminate = [
+        line("    sub_20e0(rax);", &[0x40]),
+        line("    __no_fallthrough(); /* inferred after call */", &[]),
+    ];
+    let mut ends = with_pad(&unshown_body(&body), &terminate);
+    mark_all(
+        &mut ends,
+        &[structured(1, &[span(0x10, 0x15)], &[("...", 1)], true)],
+    );
+    assert!(texts(&ends)[1].contains("// try region 1 covers"));
+    // A catch of any type whose routine does more is a try.
+    let mut more = with_pad(&unshown_body(&body), &pad);
+    mark_all(
+        &mut more,
+        &[structured(1, &[span(0x10, 0x15)], &[("...", 1)], true)],
+    );
+    assert_eq!(texts(&more)[1], "    try { // try region 1");
+}
+
+fn unshown_body(body: &[SourceLine]) -> Vec<SourceLine> {
+    let mut lines = body[..2].to_vec();
+    lines.extend_from_slice(&body[4..]);
+    lines
+}
+
+/// The structure of an action chain: catches in order and a cleanup; an
+/// exception specification or a type not read leaves none.
+#[test]
+fn action_chains_give_catch_clauses() {
+    let cleanup_clause = ExceptionClause {
+        filter: 0,
+        catch_all: false,
+        type_info: None,
+        type_name: None,
+    };
+    let chain = [
+        catch(2, Some("N3zoo6AnimalE")),
+        catch(1, None),
+        cleanup_clause.clone(),
+    ];
+    let structure = elf_structure(&chain, 0x900, false).unwrap();
+    assert_eq!(
+        structure.catches,
+        [("zoo::Animal /*?*/".to_owned(), 2), ("...".to_owned(), 1)]
+    );
+    assert_eq!(structure.cleanup, Some(0));
+    assert_eq!(structure.routine, "landing_pad_900");
+    let spec = ExceptionClause {
+        filter: -1,
+        ..cleanup_clause.clone()
+    };
+    assert_eq!(
+        elf_structure(&[catch(1, Some("7Failure")), spec], 0x900, false),
+        None
+    );
+    let unread = ExceptionClause {
+        filter: 1,
+        catch_all: false,
+        type_info: Some(0x3000),
+        type_name: None,
+    };
+    assert_eq!(elf_structure(&[unread], 0x900, false), None);
+    // A cleanup first is the same structure.
+    let first = elf_structure(&[cleanup_clause, catch(1, None)], 0x900, true).unwrap();
+    assert_eq!(first.catches, [("...".to_owned(), 1)]);
+    assert_eq!(first.cleanup, Some(0));
+    // Rows of one pad with different chains give no structure.
+    let cleanup = ExceptionCleanup {
+        evidence: evidence(vec![
+            row(0x1100, 0x1105, 0x1800, vec![catch(1, Some("7Failure"))]),
+            row(0x1120, 0x1125, 0x1800, vec![catch(2, Some("7Failure"))]),
+        ]),
+        blocks: Vec::new(),
+    };
+    assert_eq!(elf(&cleanup)[0].structure, None);
 }

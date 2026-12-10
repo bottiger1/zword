@@ -10,6 +10,9 @@ library, stripped). The build is reproducible.
 | `nested` | a try block inside another, the inner catch rethrowing (`throw;`) |
 | `whole` | a function-try-block |
 | `guarded` | two objects with destructors in the frame, the inner one's cleanup going on in the outer one's |
+| `single` | one try block with one catch clause, `const Failure &` |
+| `any` | one try block whose only clause catches every type and returns |
+| `again` | one try block whose catch of every type rethrows (`throw;`) |
 
 `std::exception`'s type_info is an import (bound by an `R_X86_64_64`
 relocation); the others are defined in the object. Clang adds a catch of
