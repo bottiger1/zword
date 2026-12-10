@@ -796,9 +796,17 @@ impl Printer<'_> {
                     line.text.push(')');
                 }
             }
-            (X86FloatOp::SquareRoot, &[a]) => {
-                let name = if bits == 32 { "sqrtf" } else { "sqrt" };
-                self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+            (X86FloatOp::SquareRoot | X86FloatOp::RoundToIntegral { .. }, &[a]) => {
+                let base = match op {
+                    X86FloatOp::RoundToIntegral { control } => round_function(control),
+                    _ => "sqrt",
+                };
+                let name = if bits == 32 {
+                    format!("{base}f")
+                } else {
+                    base.to_owned()
+                };
+                self.token(line, &name, TokenKind::Intrinsic, value.origin, value.basis);
                 line.text.push('(');
                 self.lane_operand(line, a, bits, TOP);
                 line.text.push(')');
@@ -1203,6 +1211,28 @@ impl Printer<'_> {
             line.text.push(')');
         }
         true
+    }
+}
+
+/// The C function ROUNDSS/ROUNDSD with the immediate `control` computes:
+/// the one compilers build that immediate for (`floor` 9, `ceil` 10,
+/// `trunc` 11, `roundeven` 8, `rint` 4, `nearbyint` 12). Bit 3 only
+/// suppresses the inexact exception, so the forms without it (the
+/// `_mm_floor_ss` family) print as the same function.
+fn round_function(control: u8) -> &'static str {
+    if control & 4 != 0 {
+        if control & 8 != 0 {
+            "nearbyint"
+        } else {
+            "rint"
+        }
+    } else {
+        match control & 3 {
+            0 => "roundeven",
+            1 => "floor",
+            2 => "ceil",
+            _ => "trunc",
+        }
     }
 }
 

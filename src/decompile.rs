@@ -2125,6 +2125,12 @@ impl Expression<'_> {
                     PackedBinaryOp::ShiftLeftByCount => "packed_shl_count",
                     PackedBinaryOp::ShiftRightByCount => "packed_shr_count",
                     PackedBinaryOp::ShiftRightArithmeticByCount => "packed_sar_count",
+                    PackedBinaryOp::SignExtendFrom8 => "packed_sext8",
+                    PackedBinaryOp::SignExtendFrom16 => "packed_sext16",
+                    PackedBinaryOp::SignExtendFrom32 => "packed_sext32",
+                    PackedBinaryOp::ZeroExtendFrom8 => "packed_zext8",
+                    PackedBinaryOp::ZeroExtendFrom16 => "packed_zext16",
+                    PackedBinaryOp::ZeroExtendFrom32 => "packed_zext32",
                 };
                 let left = self.value(left);
                 let right = self.value(right);

@@ -389,6 +389,54 @@ pub(super) fn lift_extensions(instruction: &Instruction) -> Option<Vec<Effect>> 
     Some(vec![effect])
 }
 
+/// IR schema 66: the SSE4.1 sign and zero extensions PMOVSX and PMOVZX as
+/// one [`Value::PackedBinary`] each (`PackedBinaryOp::SignExtendFrom8` and
+/// the like, lanes of the result's width), in place of schema 65's
+/// bit-vector expressions. The left operand is the source register whole
+/// or the bytes the instruction reads from memory, zero-extended to 128
+/// bits; the right operand is zero.
+pub(super) fn lift_packed_extensions(instruction: &Instruction) -> Option<Vec<Effect>> {
+    use Mnemonic::*;
+    if instruction.encoding() != EncodingKind::Legacy || instruction.op_count() != 2 {
+        return None;
+    }
+    let (op, from, to) = match instruction.mnemonic() {
+        Pmovsxbw => (PackedBinaryOp::SignExtendFrom8, 8, 16),
+        Pmovsxbd => (PackedBinaryOp::SignExtendFrom8, 8, 32),
+        Pmovsxbq => (PackedBinaryOp::SignExtendFrom8, 8, 64),
+        Pmovsxwd => (PackedBinaryOp::SignExtendFrom16, 16, 32),
+        Pmovsxwq => (PackedBinaryOp::SignExtendFrom16, 16, 64),
+        Pmovsxdq => (PackedBinaryOp::SignExtendFrom32, 32, 64),
+        Pmovzxbw => (PackedBinaryOp::ZeroExtendFrom8, 8, 16),
+        Pmovzxbd => (PackedBinaryOp::ZeroExtendFrom8, 8, 32),
+        Pmovzxbq => (PackedBinaryOp::ZeroExtendFrom8, 8, 64),
+        Pmovzxwd => (PackedBinaryOp::ZeroExtendFrom16, 16, 32),
+        Pmovzxwq => (PackedBinaryOp::ZeroExtendFrom16, 16, 64),
+        Pmovzxdq => (PackedBinaryOp::ZeroExtendFrom32, 32, 64),
+        _ => return None,
+    };
+    let destination = xmm_register(instruction, 0)?;
+    let source = match instruction.op1_kind() {
+        OpKind::Register => whole(xmm_register(instruction, 1)?),
+        OpKind::Memory => Value::Extend {
+            value: Box::new(read(memory(instruction, from * (XMM_BITS / to))?)),
+            bits: XMM_BITS,
+            signed: false,
+        },
+        _ => return None,
+    };
+    Some(vec![write_whole(
+        destination,
+        Value::PackedBinary {
+            op,
+            left: Box::new(source),
+            right: Box::new(constant(0)),
+            bits: XMM_BITS,
+            lane_bits: to,
+        },
+    )])
+}
+
 /// The narrow lanes `lane` gives, each sign- or zero-extended to `to`
 /// bits, as many as fill 128 bits.
 fn extend_lanes(lane: &dyn Fn(u16) -> Location, to: u16, signed: bool) -> Value {

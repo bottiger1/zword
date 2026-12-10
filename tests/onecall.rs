@@ -2389,6 +2389,94 @@ fn sse_packed_operations_print_as_their_intrinsics() {
     }
 }
 
+/// `tests/fixtures/sse4_round` (see its README): ROUNDSS and ROUNDSD print
+/// as the C rounding function their immediate selects, and PMOVSX and
+/// PMOVZX as their extension intrinsics, reading only the bytes a memory
+/// form loads.
+#[test]
+fn sse4_rounding_and_extensions_print_as_their_functions() {
+    for (file, expected) in [
+        (
+            "round.so",
+            vec![
+                (
+                    "0x16d0",
+                    "return /*float*/ __float_bits(floorf(_mm_cvtss_f32(xmm0)));",
+                ),
+                (
+                    "0x16e0",
+                    "return /*double*/ __double_bits(ceil(_mm_cvtsd_f64(xmm0)));",
+                ),
+                (
+                    "0x16f0",
+                    "return /*float*/ __float_bits(truncf(_mm_cvtss_f32(xmm0)));",
+                ),
+                (
+                    "0x1700",
+                    "return /*double*/ __double_bits(rint(_mm_cvtsd_f64(xmm0)));",
+                ),
+                (
+                    "0x1710",
+                    "return /*double*/ __double_bits(nearbyint(_mm_cvtsd_f64(xmm0)));",
+                ),
+                (
+                    "0x1720",
+                    "return /*float*/ __float_bits(roundevenf(_mm_cvtss_f32(xmm0)));",
+                ),
+                (
+                    "0x1730",
+                    "floor(_mm_cvtsd_f64(xmm0) + _mm_cvtsd_f64(xmm1)) * ",
+                ),
+                ("0x1750", "return /*xmm0*/ _mm_cvtepi8_epi16(xmm0);"),
+                ("0x1760", "return /*xmm0*/ _mm_cvtepu16_epi32(xmm0);"),
+                ("0x1770", "return /*xmm0*/ _mm_cvtepi32_epi64(xmm0);"),
+                (
+                    "0x1780",
+                    "return /*xmm0*/ _mm_cvtepu8_epi32(_mm_cvtsi32_si128(*(uint32_t*)rdi));",
+                ),
+            ],
+        ),
+        (
+            "round.dll",
+            vec![
+                (
+                    "0x180001000",
+                    "return /*float*/ __float_bits(floorf(_mm_cvtss_f32(xmm0)));",
+                ),
+                (
+                    "0x180001060",
+                    "floor(_mm_cvtsd_f64(xmm0) + _mm_cvtsd_f64(xmm1)) * 0.5",
+                ),
+                (
+                    "0x180001080",
+                    "return /*xmm0*/ _mm_cvtepi8_epi16(_mm_cvtsi64_si128(*rcx));",
+                ),
+                (
+                    "0x1800010b0",
+                    "return /*xmm0*/ _mm_cvtepu8_epi32(_mm_cvtsi32_si128(*rcx));",
+                ),
+            ],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/sse4_round")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-sse4-round-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for (_, _, text, _) in &rows {
+            assert!(!text.contains("__opaque"), "{file}: {text}");
+            assert!(!text.contains("__x86_float_"), "{file}: {text}");
+        }
+        for (address, line) in expected {
+            let text = complete_row(&rows, file, address);
+            assert!(text.contains(line), "{file} {address}: {text}");
+        }
+    }
+}
+
 /// `tests/fixtures/sse_vectors` (see its README): 128-bit values print
 /// with the vector type of the operations that define or read them, the
 /// bitwise operations of typed vectors as their intrinsics, and a value

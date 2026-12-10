@@ -157,6 +157,12 @@ pub(crate) const X87_IR_SCHEMA_VERSION: u32 = 64;
 /// PMIN/PMAX forms and the SSE4.2 PCMPGTQ, with their VEX.128 forms (x86-64
 /// ELF and PE32+ graphs).
 pub(crate) const X86_SSE4_IR_SCHEMA_VERSION: u32 = 65;
+/// The SSE4.1 ROUNDSS and ROUNDSD as [`X86FloatOp::RoundToIntegral`], and
+/// PMOVSX and PMOVZX as [`Value::PackedBinary`] extensions
+/// ([`PackedBinaryOp::SignExtendFrom8`] and the like) in place of schema
+/// 65's bit-vector expressions, with their VEX.128 forms (x86-64 ELF and
+/// PE32+ graphs).
+pub(crate) const X86_SSE4_ROUND_IR_SCHEMA_VERSION: u32 = 66;
 
 pub use crate::x86_32_abi::{I386Basis, I386Call, I386Kind};
 
@@ -212,6 +218,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | X86_VEX_IR_SCHEMA_VERSION
             | X87_IR_SCHEMA_VERSION
             | X86_SSE4_IR_SCHEMA_VERSION
+            | X86_SSE4_ROUND_IR_SCHEMA_VERSION
     )
 }
 
@@ -1083,6 +1090,22 @@ pub enum PackedBinaryOp {
     /// shifted right with its sign by the right operand's low 64 bits, the
     /// sign in every bit for a count of the lane width or more.
     ShiftRightArithmeticByCount,
+    /// PMOVSXBW/BD/BQ (IR schema 66): the low lanes of 8 bits of the left
+    /// operand, as many as the result has lanes of `lane_bits`, each
+    /// sign-extended to `lane_bits`. The right operand is not read (the
+    /// lifter gives zero).
+    SignExtendFrom8,
+    /// PMOVSXWD/WQ (IR schema 66): as `SignExtendFrom8`, of lanes of 16
+    /// bits.
+    SignExtendFrom16,
+    /// PMOVSXDQ (IR schema 66): as `SignExtendFrom8`, of lanes of 32 bits.
+    SignExtendFrom32,
+    /// PMOVZXBW/BD/BQ (IR schema 66): as `SignExtendFrom8`, zero-extended.
+    ZeroExtendFrom8,
+    /// PMOVZXWD/WQ (IR schema 66): as `SignExtendFrom16`, zero-extended.
+    ZeroExtendFrom16,
+    /// PMOVZXDQ (IR schema 66): as `SignExtendFrom32`, zero-extended.
+    ZeroExtendFrom32,
 }
 
 impl PackedBinaryOp {
@@ -1112,7 +1135,32 @@ impl PackedBinaryOp {
                 bits == 128 && matches!(lane_bits, 16 | 32 | 64)
             }
             Self::ShiftRightArithmeticByCount => bits == 128 && matches!(lane_bits, 16 | 32),
+            Self::SignExtendFrom8
+            | Self::SignExtendFrom16
+            | Self::SignExtendFrom32
+            | Self::ZeroExtendFrom8
+            | Self::ZeroExtendFrom16
+            | Self::ZeroExtendFrom32 => match self.extension() {
+                Some((from, _)) => {
+                    bits == 128 && matches!(lane_bits, 16 | 32 | 64) && lane_bits > from
+                }
+                None => false,
+            },
             _ => vector,
+        }
+    }
+
+    /// The lane width an extension (PMOVSX, PMOVZX) reads and whether it
+    /// extends the sign; `None` for any other operation.
+    pub(crate) const fn extension(self) -> Option<(u16, bool)> {
+        match self {
+            Self::SignExtendFrom8 => Some((8, true)),
+            Self::SignExtendFrom16 => Some((16, true)),
+            Self::SignExtendFrom32 => Some((32, true)),
+            Self::ZeroExtendFrom8 => Some((8, false)),
+            Self::ZeroExtendFrom16 => Some((16, false)),
+            Self::ZeroExtendFrom32 => Some((32, false)),
+            _ => None,
         }
     }
 
@@ -1140,6 +1188,12 @@ impl PackedBinaryOp {
                 | Self::ShiftLeftByCount
                 | Self::ShiftRightByCount
                 | Self::ShiftRightArithmeticByCount
+                | Self::SignExtendFrom8
+                | Self::SignExtendFrom16
+                | Self::SignExtendFrom32
+                | Self::ZeroExtendFrom8
+                | Self::ZeroExtendFrom16
+                | Self::ZeroExtendFrom32
         )
     }
 
@@ -1225,6 +1279,21 @@ impl PackedBinaryOp {
                 }
                 return Some(out);
             }
+            _ if self.extension().is_some() => {
+                let (from, sign) = self.extension()?;
+                let narrow = u128::MAX >> (128 - u32::from(from));
+                for index in 0..lanes {
+                    let lane = (left >> (u32::from(index) * u32::from(from))) & narrow;
+                    let value = if sign {
+                        let shift = 128 - u32::from(from);
+                        (((lane << shift) as i128) >> shift) as u128
+                    } else {
+                        lane
+                    };
+                    out |= (value & lane_mask) << (u32::from(index) * width);
+                }
+                return Some(out);
+            }
             _ => {}
         }
         for index in 0..lanes {
@@ -1269,7 +1338,13 @@ impl PackedBinaryOp {
                 | Self::ShuffleBytes
                 | Self::ShiftLeftByCount
                 | Self::ShiftRightByCount
-                | Self::ShiftRightArithmeticByCount => unreachable!("handled above"),
+                | Self::ShiftRightArithmeticByCount
+                | Self::SignExtendFrom8
+                | Self::SignExtendFrom16
+                | Self::SignExtendFrom32
+                | Self::ZeroExtendFrom8
+                | Self::ZeroExtendFrom16
+                | Self::ZeroExtendFrom32 => unreachable!("handled above"),
             } & lane_mask;
             out |= value << (u32::from(index) * width);
         }
@@ -2110,6 +2185,13 @@ pub enum X86FloatOp {
     /// RSQRTSS, IR schema 61: as `ReciprocalApprox`, of the reciprocal
     /// square root.
     ReciprocalSqrtApprox,
+    /// ROUNDSS/ROUNDSD, IR schema 66: the source lane rounded to an
+    /// integral value of its format by the immediate `control`: bits 1:0
+    /// the rounding mode (0 nearest even, 1 toward negative infinity, 2
+    /// toward positive infinity, 3 toward zero) unless bit 2 selects
+    /// MXCSR.RC; bit 3 suppresses the precision exception. A signaling NaN
+    /// becomes quiet. The register's other lanes are kept.
+    RoundToIntegral { control: u8 },
     /// VFMADD/VFMSUB/VFNMADD/VFNMSUB 132/213/231 SS/SD, IR schema 63
     /// ([`Effect::X86FusedMultiplyAdd`]): `a * b + c` of the low lanes,
     /// rounded once, with the product negated when `negate_product` and
@@ -2539,6 +2621,19 @@ impl X86FloatOp {
             self,
             Self::PackedFromSigned | Self::PackedToSigned | Self::PackedToSignedTruncate
         )
+    }
+
+    /// `value` rounded to an integral value as ROUNDSS/ROUNDSD with the
+    /// immediate `control` rounds it, under the default MXCSR (round to
+    /// nearest even) where bit 2 selects MXCSR.RC. Exact, and a zero or
+    /// an infinity is unchanged; NaNs are the caller's.
+    pub(crate) fn round_integral(value: f64, control: u8) -> f64 {
+        match if control & 4 != 0 { 0 } else { control & 3 } {
+            0 => value.round_ties_even(),
+            1 => value.floor(),
+            2 => value.ceil(),
+            _ => value.trunc(),
+        }
     }
 
     /// The width of the floating-point or integer value `source` holds.
@@ -4525,14 +4620,15 @@ fn vex_candidate(record: &InstructionRecord) -> bool {
             || record.bytes[..2].eq_ignore_ascii_case("c5"))
 }
 
-/// Whether IR schema 61 to 65 lifts an instruction of this x86-64
+/// Whether IR schema 61 to 66 lifts an instruction of this x86-64
 /// graph (ELF or PE) that the native schema leaves opaque: a packed
 /// arithmetic operation, compare mask or approximation, a packed integer
 /// instruction of schema 62, a VEX.128 or FMA3 instruction of schema 63, an
 /// x87 instruction of schema 64, a lane shift by a register count, an
-/// extension or an SSSE3 to SSE4.2 integer instruction of schema 65, or
-/// (for an ELF graph, which no earlier row lifts them for) a packed
-/// conversion. Such a graph selects the x86 rows, which lift with schema 65.
+/// extension or an SSSE3 to SSE4.2 integer instruction of schema 65, a
+/// ROUNDSS or ROUNDSD of schema 66, or (for an ELF graph, which no earlier
+/// row lifts them for) a packed conversion. Such a graph selects the x86
+/// rows, which lift with schema 66.
 pub(crate) fn graph_has_x86_packed_arithmetic(graph: &FunctionGraph) -> bool {
     graph.architecture == "x86_64"
         && matches!(graph.format.as_str(), "pe" | "elf")
@@ -4567,6 +4663,7 @@ pub(crate) fn graph_has_x86_packed_arithmetic(graph: &FunctionGraph) -> bool {
                         || x86_simd::lift_sse4_integer(&instruction).is_some()
                         || x86_simd_shuffle::lift_duplicate(&instruction).is_some()
                         || x86_simd_shuffle::lift_extensions(&instruction).is_some()
+                        || x86_simd::lift_round(&instruction).is_some()
                         || x86_simd::lift_packed_convert(&instruction).is_some()
                         || x86_vex::lifts(&instruction)
                         || (x87 && x86_x87::lifts(&instruction)))

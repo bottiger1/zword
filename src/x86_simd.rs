@@ -233,6 +233,42 @@ pub(super) fn lift_float(instruction: &Instruction) -> Option<Vec<Effect>> {
     }])
 }
 
+/// The SSE4.1 ROUNDSS and ROUNDSD (IR schema 66): one [`Effect::X86Float`]
+/// of [`X86FloatOp::RoundToIntegral`] that keeps the destination's upper
+/// lanes, with the immediate in the operation. Bits 7:4 of the immediate
+/// are reserved; a form that sets them stays opaque.
+pub(super) fn lift_round(instruction: &Instruction) -> Option<Vec<Effect>> {
+    use Code::*;
+    if instruction.encoding() != EncodingKind::Legacy {
+        return None;
+    }
+    let bits = match instruction.code() {
+        Roundss_xmm_xmmm32_imm8 => 32,
+        Roundsd_xmm_xmmm64_imm8 => 64,
+        _ => return None,
+    };
+    if instruction.op_count() != 3
+        || instruction.op0_kind() != OpKind::Register
+        || instruction.op2_kind() != OpKind::Immediate8
+    {
+        return None;
+    }
+    let control = instruction.immediate8();
+    let destination = instruction.op0_register();
+    if control > 0x0f || !destination.is_xmm() || destination.number() >= 16 {
+        return None;
+    }
+    let source = operand(instruction, 1, bits)?;
+    Some(vec![Effect::X86Float {
+        op: X86FloatOp::RoundToIntegral { control },
+        bits: bits.into(),
+        integer_bits: None,
+        register: xmm(destination, XMM_BITS),
+        source: read(source),
+        first: None,
+    }])
+}
+
 /// Legacy SSE2 packed conversions between doubleword integers, single and
 /// double precision (IR schema 48): one [`Effect::X86Float`] that replaces
 /// the whole destination XMM register. The MMX forms (CVTPI2PS and the
@@ -466,6 +502,100 @@ mod tests {
         Location::Register {
             slice: xmm(register, bits),
         }
+    }
+
+    #[test]
+    fn rounds_and_extensions_lift_from_schema_66_only() {
+        let schema = super::super::X86_SSE4_ROUND_IR_SCHEMA_VERSION;
+        // roundss xmm0,xmm1,9; roundsd xmm2,xmm3,0xc.
+        for (bytes, bits, control, register, source) in [
+            (
+                &[0x66, 0x0f, 0x3a, 0x0a, 0xc1, 0x09][..],
+                32u8,
+                9u8,
+                Register::XMM0,
+                xmm_location(Register::XMM1, 32),
+            ),
+            (
+                &[0x66, 0x0f, 0x3a, 0x0b, 0xd3, 0x0c][..],
+                64,
+                12,
+                Register::XMM2,
+                xmm_location(Register::XMM3, 64),
+            ),
+        ] {
+            let instruction = decode(bytes);
+            let expected = vec![Effect::X86Float {
+                op: X86FloatOp::RoundToIntegral { control },
+                bits: bits.into(),
+                integer_bits: None,
+                register: xmm(register, XMM_BITS),
+                source: read(source),
+                first: None,
+            }];
+            assert_eq!(lift_round(&instruction), Some(expected.clone()));
+            assert_eq!(
+                super::super::x86_core::lift(&instruction, schema),
+                (LiftStatus::Exact, expected)
+            );
+            let (status, _) = super::super::x86_core::lift(&instruction, schema - 1);
+            assert_ne!(status, LiftStatus::Exact, "{bytes:02x?}");
+        }
+        // A reserved immediate bit stays opaque.
+        assert!(lift_round(&decode(&[0x66, 0x0f, 0x3a, 0x0a, 0xc1, 0x19])).is_none());
+
+        // pmovsxbw xmm0,xmm1 reads the whole register; pmovzxdq xmm0,[rax]
+        // the 64 bits it extends.
+        let instruction = decode(&[0x66, 0x0f, 0x38, 0x20, 0xc1]);
+        let destination = xmm_location(Register::XMM0, 128);
+        let expected = vec![Effect::Write {
+            destination,
+            value: Value::PackedBinary {
+                op: PackedBinaryOp::SignExtendFrom8,
+                left: Box::new(read(xmm_location(Register::XMM1, 128))),
+                right: Box::new(Value::Constant {
+                    value: 0,
+                    bits: 128,
+                }),
+                bits: 128,
+                lane_bits: 16,
+            },
+            zero_extend_upper: false,
+        }];
+        assert_eq!(
+            super::super::x86_core::lift(&instruction, schema),
+            (LiftStatus::Exact, expected)
+        );
+        let (status, effects) = super::super::x86_core::lift(&instruction, schema - 1);
+        assert_eq!(status, LiftStatus::Exact);
+        assert!(!matches!(
+            effects.as_slice(),
+            [Effect::Write {
+                value: Value::PackedBinary { .. },
+                ..
+            }]
+        ));
+        let instruction = decode(&[0x66, 0x0f, 0x38, 0x35, 0x00]);
+        let effects = super::super::x86_simd_shuffle::lift_packed_extensions(&instruction);
+        let Some([Effect::Write { value, .. }]) = effects.as_deref() else {
+            panic!("pmovzxdq lifts");
+        };
+        let Value::PackedBinary {
+            op,
+            left,
+            lane_bits,
+            ..
+        } = value
+        else {
+            panic!("a packed extension");
+        };
+        assert_eq!((*op, *lane_bits), (PackedBinaryOp::ZeroExtendFrom32, 64));
+        assert!(matches!(
+            left.as_ref(),
+            Value::Extend { value, bits: 128, signed: false }
+                if matches!(value.as_ref(), Value::Read { location }
+                    if matches!(location.as_ref(), Location::Memory { bits: 64, .. }))
+        ));
     }
 
     #[test]

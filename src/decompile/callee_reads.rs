@@ -396,6 +396,7 @@ fn read_as_number(
                 | X86FloatOp::Widen
                 | X86FloatOp::Narrow
                 | X86FloatOp::SquareRoot
+                | X86FloatOp::RoundToIntegral { .. }
                 | X86FloatOp::PackedSquareRoot
         ) || op.is_approximation();
         let from_itself = matches!(source, Value::Read { location }

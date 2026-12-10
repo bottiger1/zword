@@ -2026,6 +2026,16 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 })
             }
             X86FloatOp::SquareRoot => Some(float(source, bits).unary(f64::sqrt)),
+            X86FloatOp::RoundToIntegral { .. } => {
+                match crate::decompile::eval::x86_scalar_float(op, bits, None, left, source) {
+                    Some(crate::decompile::eval::ScalarFloat::Lane(lane)) => Some(lane),
+                    _ => {
+                        return Err(Stop::Unmodeled(format!(
+                            "SSE operation {op:?} on {bits} bits"
+                        )));
+                    }
+                }
+            }
             X86FloatOp::CompareMask { predicate } => {
                 let (a, b) = (float(left, bits).value(), float(source, bits).value());
                 Some(if predicate.holds(a, b) { mask(bits) } else { 0 })

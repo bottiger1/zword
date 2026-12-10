@@ -124,9 +124,16 @@ fn defined(function: &Function, id: ValueId) -> Option<Domain> {
 
 /// The SSE2 intrinsic of a packed integer operation on 128 bits with lanes
 /// of `lane_bits` (`_mm_add_epi32`, `_mm_cmpgt_epi16`, `_mm_packus_epi16`,
-/// ...), `None` where there is none.
+/// `_mm_cvtepu8_epi32`, ...), `None` where there is none. An extension's
+/// intrinsic takes its left operand alone.
 pub(super) fn integer_intrinsic(op: PackedBinaryOp, lane_bits: u16) -> Option<String> {
     use PackedBinaryOp::*;
+    if let Some((from, sign)) = op.extension() {
+        let kind = if sign { "epi" } else { "epu" };
+        return op
+            .supports_widths(128, lane_bits)
+            .then(|| format!("_mm_cvt{kind}{from}_epi{lane_bits}"));
+    }
     let lanes = |known: &[u16]| known.contains(&lane_bits).then_some(lane_bits);
     let (name, sign, bits) = match op {
         Add => ("add", "epi", lanes(&[8, 16, 32, 64])?),
@@ -154,7 +161,8 @@ pub(super) fn integer_intrinsic(op: PackedBinaryOp, lane_bits: u16) -> Option<St
         ShiftLeftByCount => ("sll", "epi", lanes(&[16, 32, 64])?),
         ShiftRightByCount => ("srl", "epi", lanes(&[16, 32, 64])?),
         ShiftRightArithmeticByCount => ("sra", "epi", lanes(&[16, 32])?),
-        AddPairs => return None,
+        AddPairs | SignExtendFrom8 | SignExtendFrom16 | SignExtendFrom32 | ZeroExtendFrom8
+        | ZeroExtendFrom16 | ZeroExtendFrom32 => return None,
     };
     Some(format!("_mm_{name}_{sign}{bits}"))
 }
@@ -285,8 +293,11 @@ fn demanded(function: &Function, id: ValueId, out: &mut Vec<(ValueId, Domain)>) 
             Some(IntrinsicDef::Value {
                 op: ValueOp::PackedBinary { op, lane_bits },
             }) if value.bits == 128 && integer_intrinsic(*op, *lane_bits).is_some() => {
+                // An extension reads its left operand alone.
+                let read = if op.extension().is_some() { 1 } else { 2 };
                 out.extend(
                     args.iter()
+                        .take(read)
                         .filter(|&&arg| function.value(arg).bits == 128)
                         .map(|&arg| (arg, Domain::Si)),
                 );
@@ -988,8 +999,10 @@ impl Printer<'_> {
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
             self.vector_operand(line, left, Domain::Si, TERNARY + 1);
-            line.text.push_str(", ");
-            self.vector_operand(line, right, Domain::Si, TERNARY + 1);
+            if op.extension().is_none() {
+                line.text.push_str(", ");
+                self.vector_operand(line, right, Domain::Si, TERNARY + 1);
+            }
             line.text.push(')');
             if cast {
                 line.text.push(')');
@@ -1848,9 +1861,23 @@ mod tests {
                 16,
                 "_mm_sra_epi16",
             ),
+            (PackedBinaryOp::SignExtendFrom8, 16, "_mm_cvtepi8_epi16"),
+            (PackedBinaryOp::ZeroExtendFrom8, 64, "_mm_cvtepu8_epi64"),
+            (PackedBinaryOp::SignExtendFrom16, 32, "_mm_cvtepi16_epi32"),
+            (PackedBinaryOp::ZeroExtendFrom16, 64, "_mm_cvtepu16_epi64"),
+            (PackedBinaryOp::SignExtendFrom32, 64, "_mm_cvtepi32_epi64"),
+            (PackedBinaryOp::ZeroExtendFrom32, 64, "_mm_cvtepu32_epi64"),
         ] {
             assert_eq!(integer_intrinsic(op, lane_bits).as_deref(), Some(name));
         }
         assert_eq!(integer_intrinsic(PackedBinaryOp::ShuffleBytes, 16), None);
+        assert_eq!(
+            integer_intrinsic(PackedBinaryOp::SignExtendFrom32, 32),
+            None
+        );
+        assert_eq!(
+            integer_intrinsic(PackedBinaryOp::ZeroExtendFrom16, 16),
+            None
+        );
     }
 }

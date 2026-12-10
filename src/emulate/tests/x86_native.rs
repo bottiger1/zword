@@ -1376,3 +1376,191 @@ fn the_host_executes_the_sse4_form_the_bytes_decode_to() {
         (0x11 << 8) | (0x1f << 24) | (0x1a << 40)
     );
 }
+
+/// ROUNDSS or ROUNDSD (`66 0F 3A $opcode /r ib`) with every immediate the
+/// SDM defines (bits 3:0).
+macro_rules! rounds {
+    ($name:literal, $opcode:literal) => {
+        [
+            arithmetic!(
+                concat!($name, "/0"),
+                [0x66, 0x0f, 0x3a, $opcode, 0xc8, 0],
+                [0x66, 0x0f, 0x3a, $opcode, 0x09, 0]
+            ),
+            arithmetic!(
+                concat!($name, "/1"),
+                [0x66, 0x0f, 0x3a, $opcode, 0xc8, 1],
+                [0x66, 0x0f, 0x3a, $opcode, 0x09, 1]
+            ),
+            arithmetic!(
+                concat!($name, "/2"),
+                [0x66, 0x0f, 0x3a, $opcode, 0xc8, 2],
+                [0x66, 0x0f, 0x3a, $opcode, 0x09, 2]
+            ),
+            arithmetic!(
+                concat!($name, "/3"),
+                [0x66, 0x0f, 0x3a, $opcode, 0xc8, 3],
+                [0x66, 0x0f, 0x3a, $opcode, 0x09, 3]
+            ),
+            arithmetic!(
+                concat!($name, "/4"),
+                [0x66, 0x0f, 0x3a, $opcode, 0xc8, 4],
+                [0x66, 0x0f, 0x3a, $opcode, 0x09, 4]
+            ),
+            arithmetic!(
+                concat!($name, "/5"),
+                [0x66, 0x0f, 0x3a, $opcode, 0xc8, 5],
+                [0x66, 0x0f, 0x3a, $opcode, 0x09, 5]
+            ),
+            arithmetic!(
+                concat!($name, "/6"),
+                [0x66, 0x0f, 0x3a, $opcode, 0xc8, 6],
+                [0x66, 0x0f, 0x3a, $opcode, 0x09, 6]
+            ),
+            arithmetic!(
+                concat!($name, "/7"),
+                [0x66, 0x0f, 0x3a, $opcode, 0xc8, 7],
+                [0x66, 0x0f, 0x3a, $opcode, 0x09, 7]
+            ),
+            arithmetic!(
+                concat!($name, "/8"),
+                [0x66, 0x0f, 0x3a, $opcode, 0xc8, 8],
+                [0x66, 0x0f, 0x3a, $opcode, 0x09, 8]
+            ),
+            arithmetic!(
+                concat!($name, "/9"),
+                [0x66, 0x0f, 0x3a, $opcode, 0xc8, 9],
+                [0x66, 0x0f, 0x3a, $opcode, 0x09, 9]
+            ),
+            arithmetic!(
+                concat!($name, "/10"),
+                [0x66, 0x0f, 0x3a, $opcode, 0xc8, 10],
+                [0x66, 0x0f, 0x3a, $opcode, 0x09, 10]
+            ),
+            arithmetic!(
+                concat!($name, "/11"),
+                [0x66, 0x0f, 0x3a, $opcode, 0xc8, 11],
+                [0x66, 0x0f, 0x3a, $opcode, 0x09, 11]
+            ),
+            arithmetic!(
+                concat!($name, "/12"),
+                [0x66, 0x0f, 0x3a, $opcode, 0xc8, 12],
+                [0x66, 0x0f, 0x3a, $opcode, 0x09, 12]
+            ),
+            arithmetic!(
+                concat!($name, "/13"),
+                [0x66, 0x0f, 0x3a, $opcode, 0xc8, 13],
+                [0x66, 0x0f, 0x3a, $opcode, 0x09, 13]
+            ),
+            arithmetic!(
+                concat!($name, "/14"),
+                [0x66, 0x0f, 0x3a, $opcode, 0xc8, 14],
+                [0x66, 0x0f, 0x3a, $opcode, 0x09, 14]
+            ),
+            arithmetic!(
+                concat!($name, "/15"),
+                [0x66, 0x0f, 0x3a, $opcode, 0xc8, 15],
+                [0x66, 0x0f, 0x3a, $opcode, 0x09, 15]
+            ),
+        ]
+    };
+}
+
+/// The instructions of IR schema 66 that are not extensions (which the
+/// SSE4 test runs): ROUNDSS and ROUNDSD with every immediate and two VEX
+/// forms, `vroundss xmm1, xmm1, xmm0, 9` and `vroundsd xmm1, xmm1, xmm0,
+/// 12`.
+fn rounding() -> Vec<Arithmetic> {
+    let mut all = Vec::new();
+    all.extend(rounds!("roundss", 0x0a));
+    all.extend(rounds!("roundsd", 0x0b));
+    all.push(arithmetic!(
+        "vroundss/9",
+        [0xc4, 0xe3, 0x71, 0x0a, 0xc8, 9],
+        [0xc4, 0xe3, 0x71, 0x0a, 0x09, 9]
+    ));
+    all.push(arithmetic!(
+        "vroundsd/12",
+        [0xc4, 0xe3, 0x71, 0x0b, 0xc8, 12],
+        [0xc4, 0xe3, 0x71, 0x0b, 0x09, 12]
+    ));
+    all
+}
+
+#[test]
+fn rounding_matches_the_host_processor() {
+    if !std::arch::is_x86_feature_detected!("sse4.1") || !std::arch::is_x86_feature_detected!("avx")
+    {
+        return;
+    }
+    let inputs = inputs();
+    let mut compared = 0;
+    for operation in rounding() {
+        let label = operation.name.replace('/', "-");
+        let register = open(
+            &format!("emu-native-{label}-register"),
+            &pe(&register_form(operation.register_bytes)),
+        );
+        let memory = open(
+            &format!("emu-native-{label}-memory"),
+            &pe(&memory_form(operation.memory_bytes)),
+        );
+        for (index, &input) in inputs.iter().enumerate() {
+            let destination = inputs[(index + 3) % inputs.len()];
+            let expected = (operation.register_native)(input, destination);
+            assert_eq!(
+                (operation.memory_native)(input, destination),
+                expected,
+                "{}: the host's two forms differ for {input:#034x}",
+                operation.name
+            );
+            for (form, fixture) in [("register", &register), ("memory", &memory)] {
+                let actual = emulated_over(fixture, input, destination);
+                assert_eq!(
+                    actual, expected,
+                    "{} ({form} form) of {input:#034x} into {destination:#034x}: emulator \
+                     {actual:#034x}, host {expected:#034x}",
+                    operation.name
+                );
+                compared += 1;
+            }
+        }
+    }
+    assert_eq!(compared, 34 * 2 * inputs.len());
+}
+
+#[test]
+fn the_host_executes_the_rounding_the_bytes_decode_to() {
+    use iced_x86::{Decoder, DecoderOptions};
+    for operation in rounding() {
+        let name = operation.name.split('/').next().unwrap();
+        for bytes in [operation.register_bytes, operation.memory_bytes] {
+            let instruction = Decoder::with_ip(64, bytes, TEXT, DecoderOptions::NONE).decode();
+            assert_eq!(instruction.len(), bytes.len(), "{}", operation.name);
+            assert_eq!(
+                format!("{:?}", instruction.mnemonic()).to_ascii_lowercase(),
+                name,
+                "{}",
+                operation.name
+            );
+        }
+    }
+    // Hand-checked anchors: -2.5 rounds to -2 (nearest even), -3 (floor),
+    // -2 (ceil and trunc); the destination's upper lanes are kept.
+    let all = rounding();
+    let find = |name: &str| all.iter().find(|op| op.name == name).unwrap();
+    let upper = 0x1234_5678_9abc_def0_1122_3344_0000_0000_u128;
+    let single = |value: f32| u128::from(value.to_bits());
+    for (name, result) in [
+        ("roundss/8", -2.0),
+        ("roundss/9", -3.0),
+        ("roundss/10", -2.0),
+        ("roundss/11", -2.0),
+    ] {
+        assert_eq!(
+            (find(name).register_native)(single(-2.5), upper),
+            upper | single(result),
+            "{name}"
+        );
+    }
+}

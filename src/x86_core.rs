@@ -147,6 +147,14 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
     {
         return exact(effects);
     }
+    // ROUNDSS/ROUNDSD and PMOVSX/PMOVZX as packed extensions, from IR
+    // schema 66 only.
+    if schema_version >= super::X86_SSE4_ROUND_IR_SCHEMA_VERSION
+        && let Some(effects) = super::x86_simd_shuffle::lift_packed_extensions(instruction)
+            .or_else(|| super::x86_simd::lift_round(instruction))
+    {
+        return exact(effects);
+    }
     // Lane shifts by a register count, PMOVSX/PMOVZX and the SSSE3 to
     // SSE4.2 integer forms, from IR schema 65 only.
     if schema_version >= super::X86_SSE4_IR_SCHEMA_VERSION

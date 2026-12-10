@@ -104,7 +104,7 @@ void __trap(void);
 # C math functions the text may call, by name: (return type, parameters).
 MATH = {}
 for base, kind in (("", "double"), ("f", "float"), ("l", "long double")):
-    for name in ("sqrt", "fabs", "floor", "ceil", "trunc", "round", "rint", "nearbyint", "sin",
+    for name in ("sqrt", "fabs", "floor", "ceil", "trunc", "round", "rint", "nearbyint", "roundeven", "sin",
                  "cos", "tan", "atan", "exp", "log", "log2", "log10", "asin", "acos"):
         MATH[name + base] = (kind, [kind])
     for name in ("fmod", "remainder", "fmin", "fmax", "atan2", "pow", "copysign"):

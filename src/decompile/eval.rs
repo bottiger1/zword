@@ -2744,6 +2744,11 @@ pub(crate) fn x86_scalar_float(
         } else {
             encode(b.sqrt(), 64)
         }),
+        X86FloatOp::RoundToIntegral { control } => ScalarFloat::Lane(if b.is_nan() {
+            quiet(source, bits)
+        } else {
+            encode(X86FloatOp::round_integral(b, control), bits)
+        }),
         X86FloatOp::CompareOrdered | X86FloatOp::CompareUnordered => ScalarFloat::Compare {
             less: a < b,
             equal: a == b,
