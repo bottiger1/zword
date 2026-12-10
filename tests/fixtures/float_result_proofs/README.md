@@ -3,20 +3,28 @@
 `proofs.exe` is a stripped x86-64 PE built from the hand-written
 `proofs_pe.s`, and `proofs.so` a stripped x86-64 ELF shared object built
 from `proofs_elf.s`, both by `build.sh` (zig 0.17.1, LLD). `more.so` comes
-from the hand-written `more_elf.s`, `pads.so` from `pads_elf.s` (the
-assembly g++ 11.4 gives for the C++ in its header) and `probe.exe` from
-`probe_pe.s` with an import library `build.sh` makes from
-`probe_ntdll.def`. The builds are reproducible:
+from the hand-written `more_elf.s`, `returns.so` and `forwards.so` from the
+hand-written `returns_elf.s` and `forwards_elf.s`, `pads.so` from `pads_elf.s` (the
+assembly g++ 11.4 gives for the C++ in its header), `chains.so` from
+`chains_elf.s` (the assembly gcc 11.4 gives for the C in its header, and
+some hand-written code), `probe.exe` from `probe_pe.s` with an import
+library `build.sh` makes from `probe_ntdll.def`, and `slots.exe` from
+`slots_pe.s` with that library and one from `slots_other.def`. The builds
+are reproducible:
 
 | File | Bytes | SHA-256 |
 | --- | --- | --- |
 | `proofs.exe` | 3,072 | `1fa2d2cf2a853b785bf5faee36bd8d2cd478ec197f585b09b53453f531963f42` |
 | `proofs.so` | 3,168 | `c2405e5ac7098b3b93fb97b03998c40eeddb6234f4cc2d1bd9b868c236cbf3aa` |
 | `more.so` | 3,064 | `a9bd06de1807446bfc3a7b1eaed406afff46680e5c8df64bee336ebfbffc4f64` |
+| `returns.so` | 4,008 | `95c26d4ee59112264f5bb111b6f6f78a87838eb4a928981b2843d947104af55f` |
+| `forwards.so` | 3,056 | `afb60d19aaae7bf0fa5a0e73db21f0be58b26695daf2dc6e52bee5f04e63c008` |
 | `pads.so` | 3,200 | `8447d496226cdd6402762f3442aa16e665c7cd141e6ab24d62f83b0d168b9adc` |
-| `probe.exe` | 2,048 | `90c1607524b40b4585d7b499b8333c4fbe3c2a6a91b76a9421e7684c5999a41b` |
+| `probe.exe` | 2,048 | `e966c5cada54197cf5206931ffe1ff5e5fece04e856d0d6933c53455c252a181` |
+| `chains.so` | 6,168 | `3171a21addaef89fa763acd889fbb46207379d7edf7c1b94021db08a709f54be` |
+| `slots.exe` | 2,048 | `ecc47e6f46c456a4df47c219c3b712fb9f719b4be9711191d0d3319d4cfd2f9e` |
 
-Neither is ever run.
+None of them is ever run.
 
 A compiler that sees a local callee's code may keep its own value in a
 call-clobbered register across a call that does not write it: GCC's
@@ -78,7 +86,7 @@ The whole code of a callee counts, not only its ordinary returns.
 | `k_store_next` | the parameter `d`: `store_next` stores next to its return address, not over it |
 | `k_three` | not shown: `comb3` reads XMM2, which `-fipa-ra` keeps across `get`; partial |
 | `k_two` | the result of `get` and the parameter `b`; `comb2` reads only XMM0 and XMM1 |
-| `k_unknown_ret` | (its return) what `opaque` left in RAX or in XMM0 after FXRSTOR: either may be the result; partial |
+| `k_unknown_ret` | (its return) what `opaque` left in RAX or in XMM0 after FXRSTOR: either may be the result, so the function returns opaque's whole result, `auto` |
 | `k_made_ret` | (its return) EAX made for the return |
 
 The thunk's own return (`0x161c`) and `dispatch_push` (`0x16a0`) are
@@ -92,4 +100,62 @@ has no landing pad.
 `probe.exe` (Microsoft x64): `big` `0x140001010` hands `scale` its
 parameter `d` in XMM0, across `__chkstk` imported from ntdll.dll through a
 stub: the probe keeps every register but R10 and R11 wherever it is linked
-from.
+from. `big_slot` `0x140001040` does the same calling the probe through its
+import slot.
+
+`returns.so` (System V; the `k_` functions are exported by these names):
+
+| Function | What reaches the call or the return |
+| --- | --- |
+| `k_alias` | the result of `get`: `r_alias` stores get's address over its return address through a copy of RSP |
+| `k_earlier` | the result of `get`: `r_earlier` stores it in an earlier block than its returns |
+| `k_below` | the result of `get`: `r_below` stores it below RSP, then moves RSP onto it |
+| `k_home`, `k_red` | the parameter `d`: `n_home` and `n_red` store into the caller's home space and the red zone, next to the return address |
+| `k_int_ret`, `k_int_tail` | (the return) what `i1` makes in EAX, after a call or in tail position: `i1` adds to what `i2` returns, a chain past the depth limit, so nothing says what it leaves in XMM0: `auto` |
+| `k_opaque_int` | (the return) EAX, which `opaque_int` makes after FXRSTOR, which may write XMM0: `auto` |
+| `k_dbl_ret`, `k_dbl_tail` | (the return) what `w1` hands on from a chain past the depth limit whose last function writes only XMM0: either register may be the result, so the function returns w1's whole result, `auto` |
+| `k_opaque_tail` | (the return) what `opaque` leaves in RAX or XMM0 after FXRSTOR: `auto` |
+| `k_ptr_ret` | (the return) what a callee through a pointer leaves: `auto` |
+
+`forwards.so` (System V; the `k_` functions are exported by these names;
+`i1`, `w1` and `opaque` are copies of those of `returns.so`):
+
+| Function | What reaches the return |
+| --- | --- |
+| `k_ptr_tail` | a tail jump through a pointer: `auto` |
+| `k_two` | tail jumps to `w1` and to `opaque`: `auto` |
+| `k_int_dbl` | tail jumps to `i1` and to `w1`: `auto` |
+| `k_dbl_rdx`, `k_ptr_rdx` | what `w1` or a callee through a pointer leaves, with EDX cleared after the call: not the whole result; partial for `w1`, the convention's `uint64_t` for the pointer |
+| `k_ptr_kept` | what a callee through a pointer leaves in RAX, also stored from RAX: the callee returns an integer; `uint64_t` |
+| `k_mixed` | what `w1` leaves on one path, 5 on the other; partial |
+
+`r_alias` (`0x18d0`), `r_earlier` (`0x18e0`) and `r_below` (`0x1900`) are
+partial: their returns go where the function sent them.
+
+`chains.so` (System V; the `k_` and `t_` functions are exported by these
+names). `-fipa-ra` keeps a double in XMM0 across a local callee that uses
+no XMM register:
+
+| Function | What reaches the return or the call |
+| --- | --- |
+| `k_h1`, `k_h1_tail`, `k_h3` | (the return) what `h1` or `h3` leaves: the double of a chain past the depth limit, kept across `note`, which writes EAX: `auto` |
+| `k_h_after` | (the return) what `h_after` leaves: the same double, with RAX written after the last call: `auto` |
+| `k_i1` | (the return) what `i1` leaves: EAX made past the depth limit: `auto` |
+| `k_made` | (the return) what `made_kept` leaves: a double it made, kept across `count`: `auto` |
+| `k_i3_tail` | (the return) what `i3` leaves: EAX made within the limit, with XMM0 as the caller's: `uint64_t` |
+| `t_direct`, `t_after_keeper`, `k_drap`, `k_vla` | (the tail call to `sink`) the parameter `d` in XMM0, which `sink` reads and the tail call does not show: partial |
+| `t_after_keeper_nontail`, `k_vla2` | (the call to `sink`) the parameter `d`, shown |
+| `k_keep2` | (the call to `r_use`) the parameter `d`, kept across `r_count`, which returns through the return thunk (`call L; pause; lfence; jmp; L: lea rsp, [rsp + 8]; ret`); (the jump to the thunk, its return) its own double, which the thunk keeps: partial |
+| `k_skip` | (the call to `sink`) what `skip_caller` leaves: `skip` returns one frame up with nothing stored there, and no trap follows the call: unknown, partial |
+| `k_own_thunk` | (its return) through a return thunk of its own: partial |
+
+`slots.exe` (Microsoft x64; `d` in XMM0 reaches `scale` across a local
+callee):
+
+| Function | The callee |
+| --- | --- |
+| `k_probe_slot` `0x1400010a0` | calls `__chkstk` through its import slot and moves RSP by RAX: `d` |
+| `k_slot_only` `0x140001100` | calls `__chkstk` through its import slot and returns: `d` |
+| `k_slot_fixed` `0x140001120` | calls `__chkstk` through its import slot and moves RSP by a constant: `d` |
+| `k_probe_jmp` `0x1400010c0` | jumps to `__chkstk` through its import slot: unknown, partial |
+| `k_other_slot` `0x1400010e0`, `k_other_jmp` `0x140001140` | calls or jumps to `Tick` through its import slot: the convention's, what the callee leaves |

@@ -29,6 +29,7 @@ fn assert_declared_before_use(name: &str, text: &str) {
             .collect();
         let is_type = |word: &str| {
             word == "bool"
+                || word == "auto"
                 || word == "flags_t"
                 || (word.starts_with("uint") && word.ends_with("_t"))
         };

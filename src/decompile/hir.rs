@@ -1190,6 +1190,15 @@ pub struct Function {
     /// which no caller could use, so the function returns the byte alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integer_result_bits: Option<u16>,
+    /// System V: the exits that hand on what a call leaves in the result
+    /// registers, unchanged, where nothing says what that call returns (a
+    /// callee with no answer for XMM0 that is not shown to make RAX, a call
+    /// or jump through a pointer), when every exit with a value hands on a
+    /// call's result so. The function returns what those calls return,
+    /// whatever its type: the text declares the result `auto`
+    /// (`pipeline::unknown_float_returns`). Not stored.
+    #[serde(skip)]
+    pub forwarded_returns: Vec<BlockId>,
 }
 
 fn is_zero(value: &usize) -> bool {

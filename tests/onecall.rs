@@ -1316,12 +1316,13 @@ fn a_callee_s_whole_code_decides_what_its_result_registers_hold() {
         &[],
     );
     // XMM0 restored by FXRSTOR at a return that returns the call's RAX:
-    // partial; with EAX made for the return, complete.
+    // either may be the result, so the function returns the callee's whole
+    // result; with EAX made for the return, complete.
     expect(
         &more,
         "k_unknown_ret",
-        "partial",
-        &["// partial: floating-point return value is not rendered (at 0x1787)\n"],
+        "complete",
+        &["auto sub_1780() {\n    return sub_1770(?);\n}"],
         &[],
     );
     expect(&more, "k_made_ret", "complete", &["    return 1;\n"], &[]);
@@ -1350,6 +1351,325 @@ fn a_callee_s_whole_code_decides_what_its_result_registers_hold() {
         &["    sub_140001000(/*xmm0*/ xmm0, v1, rax=0);\n"],
         &["v2 = __result_xmm0();\n    uint64_t v3"],
     );
+}
+
+/// `tests/fixtures/float_result_proofs` (see its README): a return through
+/// a return address the function overwrote, however it reaches it, is a
+/// jump through a pointer; `return f()` is decided by what f leaves in RAX
+/// where nothing says what it leaves in XMM0; and a stack probe called
+/// through its import slot keeps XMM0 too.
+#[test]
+fn a_return_hands_on_what_its_callee_returns() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_result_proofs");
+    let image = |name: &str, file: &str| Cold::new(name, &fs::read(fixture.join(file)).unwrap());
+    let returns = image("onecall-float-returns-elf", "returns.so");
+    let probe = image("onecall-float-probe-slot-pe", "probe.exe");
+    let expect = |cold: &Cold, function: &str, status: &str, lines: &[&str]| {
+        let answer = cold.cold("decompile", &[function, "--quiet"]);
+        settled(&answer);
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert_eq!(
+            answer["status"].as_str().unwrap(),
+            status,
+            "{function}: {text}"
+        );
+        for line in lines {
+            assert!(text.contains(line), "{function}: {line:?} in {text}");
+        }
+    };
+    // The return address stored through an alias of the stack pointer,
+    // in an earlier block, or below it before the stack pointer moves: the
+    // caller's XMM0 is what get left.
+    for (function, callee) in [
+        ("k_alias", "sub_18d0(?)"),
+        ("k_earlier", "sub_18e0(rdi)"),
+        ("k_below", "sub_1900(?)"),
+    ] {
+        expect(
+            &returns,
+            function,
+            "complete",
+            &[&format!(
+                "    {callee};\n    uint128_t v1 = __result_xmm0();\n    sub_18b0(?, /*xmm0*/ v1);\n"
+            )],
+        );
+    }
+    for (function, at) in [
+        ("0x18d0", "0x18dd"),
+        ("0x18e0", "0x18ef"),
+        ("0x1900", "0x1910"),
+    ] {
+        expect(
+            &returns,
+            function,
+            "partial",
+            &[&format!(
+                "// partial: block continuation is unresolved (at {at})"
+            )],
+        );
+    }
+    // Stores to the caller's home space and the red zone: the parameter.
+    for (function, callee) in [("k_home", "sub_1920"), ("k_red", "sub_1930")] {
+        expect(
+            &returns,
+            function,
+            "complete",
+            &[&format!(
+                "    {callee}(rdi);\n    sub_18b0(?, /*xmm0*/ xmm0);\n"
+            )],
+        );
+    }
+    // i1 makes EAX on its return past the depth limit, where nothing says
+    // what it leaves in XMM0, and opaque_int makes it after FXRSTOR: an
+    // integer is not decided, and the function returns the callee's whole
+    // result, after a call or in tail position.
+    for (function, line) in [
+        ("k_int_ret", "auto sub_1ae0() {\n    return sub_1a60(?);\n"),
+        (
+            "k_int_tail",
+            "auto sub_1b10() {\n    return sub_1a60(?); /* tail call */\n",
+        ),
+        (
+            "k_opaque_int",
+            "auto sub_1b00() {\n    return sub_19f0(?);\n",
+        ),
+    ] {
+        expect(&returns, function, "complete", &[line]);
+    }
+    // w1 hands on what w7 leaves past the depth limit, and opaque XMM0
+    // after FXRSTOR: either may be the result, and the function returns
+    // the callee's whole result, whatever its type. So does a return of
+    // what a callee through a pointer leaves.
+    for (function, line) in [
+        ("k_dbl_ret", "auto sub_1af0() {\n    return sub_1ad0(?);\n}"),
+        (
+            "k_dbl_tail",
+            "auto sub_1b20() {\n    return sub_1ad0(?); /* tail call */\n}",
+        ),
+        (
+            "k_opaque_tail",
+            "auto sub_1b30() {\n    return sub_19e0(?); /* tail call */\n}",
+        ),
+        (
+            "k_ptr_ret",
+            "auto sub_1b40(uint64_t rdi, uint64_t rsi) {\n    return (*rdi)(rsi);\n}",
+        ),
+    ] {
+        expect(&returns, function, "complete", &[line]);
+    }
+    // __chkstk through its import slot keeps the parameter in XMM0.
+    expect(
+        &probe,
+        "0x140001040",
+        "complete",
+        &["    sub_140001000(/*xmm0*/ xmm0, v1, rax=0);\n"],
+    );
+}
+
+/// `tests/fixtures/float_result_proofs/forwards.so` (see its README): a
+/// function whose every exit hands on what a call leaves in the result
+/// registers, where nothing says what some of those calls return, returns
+/// their whole result, `auto`; one that changes a result register after the
+/// call or also returns a value of its own does not: with a direct callee
+/// it keeps the unrendered floating-point result, through a pointer the
+/// convention's, as does one whose RAX after the call an instruction reads.
+#[test]
+fn a_function_that_hands_on_whole_results_returns_auto() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/float_result_proofs/forwards.so");
+    let cold = Cold::new("onecall-float-forwards-elf", &fs::read(path).unwrap());
+    let expect = |function: &str, status: &str, line: &str| {
+        let answer = cold.cold("decompile", &[function, "--quiet"]);
+        settled(&answer);
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert_eq!(
+            answer["status"].as_str().unwrap(),
+            status,
+            "{function}: {text}"
+        );
+        assert!(text.contains(line), "{function}: {line:?} in {text}");
+        let forwards = ["k_ptr_tail", "k_two", "k_int_dbl"].contains(&function);
+        assert_eq!(text.contains("auto "), forwards, "{function}: {text}");
+    };
+    expect(
+        "k_ptr_tail",
+        "complete",
+        "auto sub_1720(uint64_t rdi) {\n    return ((**(uint64_t*)(rdi + 0x10))(?)); /* tail call */\n}",
+    );
+    expect("k_two", "complete", "auto sub_1730(uint32_t rdi) {\n");
+    expect("k_int_dbl", "complete", "auto sub_1740(uint32_t rdi) {\n");
+    for (function, at) in [("k_dbl_rdx", "0x1759"), ("k_mixed", "0x178b")] {
+        expect(
+            function,
+            "partial",
+            &format!("// partial: floating-point return value is not rendered (at {at})"),
+        );
+    }
+    // Through a pointer, as before: the convention's result, and RAX read
+    // after the call (the callee returns there).
+    expect(
+        "k_ptr_rdx",
+        "complete",
+        "uint64_t sub_1760(uint64_t rdi, uint64_t rsi) {\n",
+    );
+    expect(
+        "k_ptr_kept",
+        "complete",
+        "uint64_t sub_1770(uint64_t rdi, uint64_t *rsi) {\n",
+    );
+}
+
+/// `tests/fixtures/float_result_proofs/chains.so` (see its README): a
+/// double kept in XMM0 across a call that writes only EAX, below a chain
+/// past the depth limit, is not an integer result: the function returns
+/// its callee's whole result. A tail call drops no floating-point argument
+/// it cannot show. A return thunk is its caller's return, which keeps
+/// every register; a return one frame up that is not one leaves what the
+/// registers hold unknown, and a return through a thunk of the function's
+/// own goes where the text does not show.
+#[test]
+fn calls_hand_on_results_through_chains_tail_calls_and_return_thunks() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_result_proofs/chains.so");
+    let cold = Cold::new("onecall-float-chains-elf", &fs::read(path).unwrap());
+    let expect = |function: &str, status: &str, lines: &[&str], absent: &[&str]| {
+        let answer = cold.cold("decompile", &[function, "--quiet"]);
+        settled(&answer);
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert_eq!(
+            answer["status"].as_str().unwrap(),
+            status,
+            "{function}: {text}"
+        );
+        for line in lines {
+            assert!(text.contains(line), "{function}: {line:?} in {text}");
+        }
+        for line in absent {
+            assert!(!text.contains(line), "{function}: no {line:?} in {text}");
+        }
+    };
+    // h1 and h3 keep w1's or w3's double across note, h_after across a
+    // store of G; w1 and i1 hand on chains past the depth limit; made_kept
+    // keeps a double it made across count.
+    for (function, line) in [
+        (
+            "k_h1",
+            "auto k_h1(uint32_t rdi) {\n    fill(rsp - 0x18);\n    return sub_1c20(",
+        ),
+        (
+            "k_h1_tail",
+            "auto k_h1_tail(uint64_t rdi) {\n    return sub_1c20(rdi); /* tail call */\n}",
+        ),
+        ("k_h3", "auto k_h3(uint32_t rdi) {\n"),
+        ("k_h_after", "auto k_h_after(uint32_t rdi) {\n"),
+        ("k_i1", "auto k_i1(uint32_t rdi) {\n"),
+        ("k_made", "auto k_made(uint32_t rdi, uint64_t rsi) {\n"),
+    ] {
+        expect(function, "complete", &[line], &["uint64_t k_"]);
+    }
+    // i3 to i8 use no XMM register: what reaches the return in XMM0 is the
+    // caller's own, and RAX is the result.
+    expect(
+        "k_i3_tail",
+        "complete",
+        &["uint64_t k_i3_tail(uint64_t rdi) {\n    return sub_1cd0(rdi); /* tail call */\n}"],
+        &[],
+    );
+    // sink reads d in XMM0, which the tail call does not show; the same
+    // call not in tail position shows it.
+    for (function, at) in [
+        ("t_direct", "0x2022"),
+        ("t_after_keeper", "0x2037"),
+        ("k_drap", "0x206f"),
+        ("k_vla", "0x208f"),
+    ] {
+        expect(
+            function,
+            "partial",
+            &[&format!(
+                "// partial: floating-point call argument is not rendered (at {at})\n"
+            )],
+            &[],
+        );
+    }
+    for (function, line) in [
+        (
+            "t_after_keeper_nontail",
+            "    sub_1d40((uint32_t)sub_1d60(rdi), /*xmm0*/ xmm0);\n",
+        ),
+        (
+            "k_vla2",
+            "    sub_1d40((uint32_t)sub_1e70(rdi), /*xmm0*/ xmm0);\n",
+        ),
+    ] {
+        expect(function, "complete", &[line], &[]);
+    }
+    // r_count returns through the return thunk, which keeps d in XMM0 for
+    // r_use; k_keep2 hands its double on to the thunk, which is its return.
+    expect(
+        "k_keep2",
+        "partial",
+        &[
+            "    sub_1d90(?, /*xmm0*/ xmm0);\n",
+            "// partial: floating-point return value is not rendered (at 0x20db)\n",
+        ],
+        &["__result_xmm0();\n    *(uint32_t*)"],
+    );
+    // skip returns one frame up with nothing stored there: unknown.
+    expect(
+        "k_skip",
+        "partial",
+        &["    sub_1d40(rdi, /*xmm0*/ unknown_xmm0_2103);\n"],
+        &[],
+    );
+    expect(
+        "k_own_thunk",
+        "partial",
+        &["// partial: block continuation is unresolved (at 0x2124)\n"],
+        &[],
+    );
+}
+
+/// `tests/fixtures/float_result_proofs/slots.exe` (see its README): a
+/// callee that calls or jumps to the imported stack probe through its
+/// import slot keeps the caller's XMM0; one that calls or jumps to another
+/// import through its slot leaves the convention's.
+#[test]
+fn a_callee_s_slot_calls_decide_what_its_result_registers_hold() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_result_proofs/slots.exe");
+    let cold = Cold::new("onecall-float-slots-pe", &fs::read(path).unwrap());
+    let expect = |function: &str, status: &str, line: &str| {
+        let answer = cold.cold("decompile", &[function, "--quiet"]);
+        settled(&answer);
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert_eq!(
+            answer["status"].as_str().unwrap(),
+            status,
+            "{function}: {text}"
+        );
+        assert!(text.contains(line), "{function}: {line:?} in {text}");
+    };
+    for (function, callee) in [
+        ("0x1400010a0", "sub_140001010"),
+        ("0x140001100", "sub_140001040"),
+        ("0x140001120", "sub_140001050"),
+    ] {
+        expect(
+            function,
+            "complete",
+            &format!("    return sub_140001000(/*xmm0*/ xmm0, (uint32_t){callee}(?));\n"),
+        );
+    }
+    for (function, callee) in [("0x1400010e0", "sub_140001080"), ("0x140001140", "Tick")] {
+        expect(
+            function,
+            "complete",
+            &format!(
+                "    uint32_t v1 = {callee}(?);\n    uint128_t v2 = __result_xmm0();\n    return sub_140001000(/*xmm0*/ v2, v1);\n"
+            ),
+        );
+    }
 }
 
 /// `tests/fixtures/elf_cold/cold.so` (see its README): a cold part its

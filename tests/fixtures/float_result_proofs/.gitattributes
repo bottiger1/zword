@@ -3,3 +3,7 @@ proofs.so binary
 more.so binary
 pads.so binary
 probe.exe binary
+returns.so binary
+forwards.so binary
+chains.so binary
+slots.exe binary

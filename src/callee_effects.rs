@@ -860,7 +860,27 @@ pub(crate) fn kept_registers(effects: &[Effect]) -> Vec<&str> {
         .collect()
 }
 
-/// Add to every direct call of `ir` to a callee of `kept` a write of each
+/// The fixed address of the 64-bit pointer slot `target` is loaded from
+/// (`[rip + slot]`, an import slot or a GOT entry).
+pub(crate) fn pointer_slot(target: &ControlTarget) -> Option<u64> {
+    let ControlTarget::Indirect {
+        value: Value::Read { location },
+    } = target
+    else {
+        return None;
+    };
+    match location.as_ref() {
+        Location::Memory { address, bits: 64 }
+            if address.index.is_none() && address.segment.is_none() =>
+        {
+            address.absolute
+        }
+        _ => None,
+    }
+}
+
+/// Add to every call of `ir` to a callee of `kept` (a direct call by its
+/// target, a call through an import slot by the slot) a write of each
 /// register the callee hands back with its value from before the call.
 /// Returns how many calls changed.
 pub(crate) fn keep_across_calls(ir: &mut FunctionIr, kept: &[(u64, Vec<String>)]) -> u32 {
@@ -874,8 +894,12 @@ pub(crate) fn keep_across_calls(ir: &mut FunctionIr, kept: &[(u64, Vec<String>)]
             continue;
         };
         let mut added = Vec::new();
-        if let ControlTarget::Direct { address } = target
-            && let Some((_, registers)) = kept.iter().find(|(callee, _)| callee == address)
+        let callee = match target {
+            ControlTarget::Direct { address } => Some(*address),
+            _ => pointer_slot(target),
+        };
+        if let Some(callee) = callee
+            && let Some((_, registers)) = kept.iter().find(|(kept, _)| *kept == callee)
         {
             for root in registers {
                 if let Some(slice) = whole_register(root) {

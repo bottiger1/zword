@@ -308,10 +308,11 @@ fn declarations_take_parameter_types_from_the_own_symbol() {
             "void drop(Shape* x0) {",
         ),
         // NOINLINE int use_base(const Base *b): the result is a virtual
-        // call's, whose width the returns do not show.
+        // call's, whose width the returns do not show; under System V the
+        // function hands on its whole result (`auto`).
         (
             "_Z8use_basePK4Base",
-            "uint64_t use_base(Base const* rdi) {",
+            "auto use_base(Base const* rdi) {",
             "uint64_t use_base(Base const* x0) {",
         ),
         // virtual int Animal::describe(int k) const

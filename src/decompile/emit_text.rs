@@ -705,6 +705,13 @@ struct Printer<'a> {
     /// The XMM0 lane the header returns and, for the whole register, its
     /// vector type (`None`: `uint128_t`); `None` when it returns no lane.
     header_lane: Option<(FloatLane, Option<vector::Domain>)>,
+    /// The returns of `Function::forwarded_returns` whose call the text
+    /// does not print in the return (by address): the header cannot be
+    /// `auto` there, so each is reported as an unrendered result.
+    unforwarded: Vec<u64>,
+    /// The variables that hold such a call's result for its return alone,
+    /// with statements between: declared `auto`, as the function is.
+    auto_vars: Vec<VarIx>,
     /// Which named frame slots and globals the text printed.
     named_used: Vec<bool>,
     /// Which arrays at fixed addresses the text printed (array-types).
@@ -1037,10 +1044,14 @@ impl Printer<'_> {
             let typed = float.or_else(|| self.types.and_then(|types| types.var_type(var)));
             let inferred = self.decls.var(var).map(|decl| self.decls.spelling(decl));
             let inferred = if float.is_some() { None } else { inferred };
-            let name = typed
-                .map(str::to_owned)
-                .or(inferred.clone())
-                .unwrap_or_else(|| self.type_of(info.bits, info.class));
+            let name = if self.auto_vars.contains(&var) {
+                "auto".to_owned()
+            } else {
+                typed
+                    .map(str::to_owned)
+                    .or(inferred.clone())
+                    .unwrap_or_else(|| self.type_of(info.bits, info.class))
+            };
             self.var_types[var as usize] = Some(name.clone());
             let basis = if typed.is_some() || inferred.is_some() {
                 Basis::Assumed
@@ -7218,6 +7229,68 @@ impl Printer<'_> {
                         .map_or("uint128_t", vector::Domain::type_name),
                 }
             }
+            _ if returns == scalar_type
+                && typed_return.is_none()
+                && narrow_return.is_none()
+                && !function.forwarded_returns.is_empty() =>
+            {
+                // Every exit hands on what a call left in the result
+                // registers, and nothing says what some of those calls
+                // return: the function returns what they return, which
+                // `auto` names whatever its type, where each return prints
+                // its call (`return f(args);`) or a variable that holds the
+                // call's result alone, declared `auto` where the call is.
+                let mut auto_vars = Vec::new();
+                self.unforwarded = function
+                    .forwarded_returns
+                    .iter()
+                    .filter_map(|&block| {
+                        let block = function.blocks.get(block as usize)?;
+                        let Terminator::Return { values, .. } = &block.term else {
+                            return None;
+                        };
+                        let printed = values.iter().any(|&(loc, value)| {
+                            if !matches!(loc, RetLoc::Integer(_)) {
+                                return false;
+                            }
+                            let Op::CallResult { call, .. } = function.value(value).op else {
+                                return false;
+                            };
+                            if self.condensed.folds(call) {
+                                return true;
+                            }
+                            let Some(var) = self.tree.var(value) else {
+                                return false;
+                            };
+                            let alone = !self.tree.vars[var as usize].web
+                                && !self.hoisted.get(var as usize).copied().unwrap_or(true)
+                                && (0..function.values.len() as ValueId).all(|other| {
+                                    other == value || self.tree.var(other) != Some(var)
+                                });
+                            if alone {
+                                auto_vars.push(var);
+                            }
+                            alone
+                        });
+                        (!printed).then(|| {
+                            block
+                                .insn_count
+                                .checked_sub(1)
+                                .and_then(|last| {
+                                    function.insns.get((block.first_insn + last) as usize)
+                                })
+                                .map_or(function.entry, |insn| insn.address)
+                        })
+                    })
+                    .collect();
+                self.return_dest = Dest::Other;
+                if self.unforwarded.is_empty() {
+                    self.auto_vars = auto_vars;
+                    "auto"
+                } else {
+                    returns
+                }
+            }
             _ => {
                 // What a return statement gives its value to, for the
                 // readable-text layer's implicit conversions.
@@ -8208,6 +8281,8 @@ fn emit_with(
             },
             return_dest: Dest::Other,
             header_lane: None,
+            unforwarded: Vec::new(),
+            auto_vars: Vec::new(),
             pointer_ok: None,
             lane_form: false,
             propagated_types: profile.has_readable_text()
@@ -8329,6 +8404,7 @@ fn emit_with(
         names,
         params_shown,
         var_types,
+        unforwarded,
         ..
     } = printer;
     let mut library_types = rendered
@@ -8572,6 +8648,12 @@ fn emit_with(
         result.unknown(
             None,
             format!("{} further issues omitted", function.omitted_issues),
+        );
+    }
+    for address in unforwarded {
+        result.unknown(
+            Some(address),
+            issue_reason(IssueKind::FloatReturnNotRendered),
         );
     }
     for (index, block) in function.blocks.iter().enumerate() {
