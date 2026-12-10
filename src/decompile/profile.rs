@@ -962,11 +962,22 @@ fn lazy_twin(row: &'static SemanticProfile, lazy: ProfileId) -> &'static Semanti
     static MADE: OnceLock<Mutex<HashMap<ProfileId, &'static SemanticProfile>>> = OnceLock::new();
     debug_assert!(lazy != 0 && lazy & !LAZY_OFFSETS == 0 && row.id & LAZY_OFFSETS == 0);
     let id = row.id | lazy;
+    // A function asks for many twins as its profile is put together: each
+    // thread remembers the ones it was given and takes the shared lock only
+    // for one it has not seen. The twin is the same reference either way.
+    const MAX_REMEMBERED: usize = 4096;
+    thread_local! {
+        static SEEN: std::cell::RefCell<HashMap<ProfileId, &'static SemanticProfile>> =
+            std::cell::RefCell::default();
+    }
+    if let Some(twin) = SEEN.with(|seen| seen.borrow().get(&id).copied()) {
+        return twin;
+    }
     let mut made = MADE
         .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    *made.entry(id).or_insert_with(|| {
+    let twin = *made.entry(id).or_insert_with(|| {
         let mut twin = *row;
         twin.id = id;
         if lazy & OBJC_MESSAGES_PROFILE_OFFSET != 0 {
@@ -1021,7 +1032,15 @@ fn lazy_twin(row: &'static SemanticProfile, lazy: ProfileId) -> &'static Semanti
             twin.passes = twin.passes.union(PassSet::RELOADED_SELECTOR);
         }
         Box::leak(Box::new(twin))
-    })
+    });
+    drop(made);
+    SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if seen.len() < MAX_REMEMBERED {
+            seen.insert(id, twin);
+        }
+    });
+    twin
 }
 
 /// The profile with twin offsets added or removed, when that profile exists;
@@ -3525,6 +3544,23 @@ mod tests {
     /// The lazy twins (Objective-C messages, constant literals, ...) each
     /// have their own id bit above the table's, compose in any order, keep
     /// every table row's id and bytes when absent, and are found by id.
+    /// Each thread remembers the twins it was given, and every thread is
+    /// given the one twin the shared table made.
+    #[test]
+    fn lazy_twins_are_one_reference_across_threads() {
+        let row = &TWINS[0][0];
+        let lazy = READABLE_TEXT_PROFILE_OFFSET | NAMES_PROFILE_OFFSET;
+        let here = lazy_twin(row, lazy);
+        assert!(std::ptr::eq(here, lazy_twin(row, lazy)));
+        assert_eq!(here.id, row.id | lazy);
+        assert!(here.passes.contains(PassSet::READABLE_TEXT));
+        let there =
+            std::thread::spawn(move || lazy_twin(row, lazy) as *const SemanticProfile as usize)
+                .join()
+                .unwrap();
+        assert_eq!(there, here as *const SemanticProfile as usize);
+    }
+
     #[test]
     fn lazy_twin_offsets_are_distinct_and_compose_over_every_table_row() {
         let offsets = [
