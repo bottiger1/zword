@@ -509,13 +509,7 @@ fn a_caller_of_many_summarized_callees_can_be_stored() {
             .as_nanos()
     ));
     let binary_id = "ab".repeat(32);
-    let staged = crate::store::stage_function(
-        &root,
-        &binary_id,
-        &graph,
-        crate::analysis::AnalysisProfile::Current,
-    )
-    .map(|_| ());
+    let staged = crate::store::stage_function(&root, &binary_id, &graph).map(|_| ());
     let _ = std::fs::remove_dir_all(&root);
     assert!(staged.is_ok(), "{staged:?}");
 }

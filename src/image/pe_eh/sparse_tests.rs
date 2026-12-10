@@ -9,9 +9,8 @@ use super::handler_fixtures::{
 };
 use crate::{
     analysis::{
-        AnalysisProfile, AnalysisStatus, FunctionGraph, HANDLER_KINDS_IN_CURRENT,
-        HANDLER_PROVENANCE_PREFIX, Limits, analyze_function,
-        analyze_function_by_handler_kind as by_kind, analyze_function_with_profile,
+        AnalysisStatus, FunctionGraph, HANDLER_KINDS_IN_CURRENT, HANDLER_PROVENANCE_PREFIX, Limits,
+        analyze_function, analyze_function_by_handler_kind as by_kind,
     },
     image::{Image, PeOwnerEvidence},
 };
@@ -652,53 +651,13 @@ fn refuses_unwind_record(graph: &FunctionGraph) -> bool {
             .any(|warning| warning.contains(UNWIND_REFUSED))
 }
 
-/// The graphs every sealed PE x64 sweep profile up to v123 saved refuse an
-/// unwind record outside read-only data, in code as in writable code.
-/// Reading records from `.text` (images without `.rdata`, such as
-/// bootmgfw.efi) would change the graphs of saved v113 to v123 plans of
-/// those images, so only `AnalysisProfile::Current` (sweep v124) does it;
-/// those plans arrive as `PrePeUnwindInCode`, and this pins the rule their
-/// rows were made with.
-#[test]
-fn an_unwind_record_in_code_is_refused_as_saved_plans_expect() {
-    // Row I (0x1f2070) moved to a record in `.text`, then in `.wtext`.
-    for (record, name) in [
-        (0x1f3f00, "unwind-in-text"),
-        (0x710100, "unwind-in-writable-text"),
-    ] {
-        let opened = open(&moved_unwind_record(record, false), name);
-        for profile in [
-            AnalysisProfile::PrePeUnwindInCode,
-            AnalysisProfile::PrePeFh4Rethrows,
-        ] {
-            let graph =
-                analyze_function_with_profile(&opened.0, BASE + 0x1f2070, LIMITS, profile, None)
-                    .unwrap();
-            assert!(
-                refuses_unwind_record(&graph),
-                "{name}: {:?}",
-                graph.warnings
-            );
-        }
-        let graph = by_kind(&opened.0, BASE + 0x1f2070, LIMITS).unwrap();
-        assert!(
-            refuses_unwind_record(&graph),
-            "{name}: {:?}",
-            graph.warnings
-        );
-    }
-}
-
 /// Images without `.rdata` (bootmgfw.efi) keep their unwind records in
-/// `.text`. Under `AnalysisProfile::Current` (sweep v124 and one-function
-/// commands) a record in a read-only executable section is the file's bytes
+/// `.text`. A record in a read-only executable section is the file's bytes
 /// at run time and is read as one in `.rdata`; one in a writable executable
 /// section, or one a base relocation writes, is still refused.
 #[test]
 fn current_reads_an_unwind_record_in_read_only_code_that_no_loader_write_reaches() {
-    let current = |image: &Image, entry: u64| {
-        analyze_function_with_profile(image, entry, LIMITS, AnalysisProfile::Current, None).unwrap()
-    };
+    let current = |image: &Image, entry: u64| analyze_function(image, entry, LIMITS).unwrap();
     let opened = open(
         &moved_unwind_record(0x1f3f00, false),
         "current-unwind-in-text",
@@ -721,16 +680,6 @@ fn current_reads_an_unwind_record_in_read_only_code_that_no_loader_write_reaches
         "{:?}",
         graph.warnings
     );
-    // The image's other index, for the earlier profiles, is not affected.
-    let earlier = analyze_function_with_profile(
-        &opened.0,
-        BASE + 0x1f2070,
-        LIMITS,
-        AnalysisProfile::PrePeUnwindInCode,
-        None,
-    )
-    .unwrap();
-    assert!(refuses_unwind_record(&earlier), "{:?}", earlier.warnings);
 
     for (record, relocated, name) in [
         (0x710100, false, "current-unwind-in-writable-text"),
@@ -962,14 +911,12 @@ fn handler_bytes_and_tables_the_loader_can_change_are_not_evidence() {
     assert_eq!(d.status, AnalysisStatus::Complete);
 }
 
-/// Finding 11 of the batch 9 review: direct analysis and the PE x64 sweeps
-/// up to v91 store graphs under one analyzer id and serve them to each
-/// other, so they must come from one reader.
+/// The analysis reads language handlers by kind exactly when
+/// [`HANDLER_KINDS_IN_CURRENT`] says so.
 #[test]
-fn the_by_kind_reader_has_an_analyzer_id_of_its_own() {
+fn the_analysis_reads_language_handlers_by_kind() {
     let opened = open(&fixture(), "analyzer");
     let image = &opened.0;
-    // `analyze_function` is `AnalysisProfile::Current`.
     let direct = analyze_function(image, BASE + 0x1f2000, LIMITS).unwrap();
     let noted = direct
         .warnings
@@ -978,30 +925,6 @@ fn the_by_kind_reader_has_an_analyzer_id_of_its_own() {
     assert_eq!(
         noted, HANDLER_KINDS_IN_CURRENT,
         "direct analysis reads language handlers by kind exactly when the switch says so"
-    );
-
-    let root = std::env::temp_dir().join(format!("zword-pe-eh-store-{}", std::process::id()));
-    let binary = "0".repeat(64);
-    let ids = [
-        AnalysisProfile::Current,
-        AnalysisProfile::PrePeFh4Rethrows,
-        AnalysisProfile::PreXbeKernelImports,
-    ]
-    .map(|profile| {
-        crate::store::stage_function_unflushed(&root, &binary, &direct, profile)
-            .unwrap()
-            .artifact_id()
-            .to_owned()
-    });
-    let _ = std::fs::remove_dir_all(&root);
-    assert_eq!(
-        ids[1] != ids[2],
-        HANDLER_KINDS_IN_CURRENT,
-        "`Current` may read PE x64 handlers by kind only under an analyzer id that the sweep profiles up to v91 do not share: apply every part of integration/sweep-profile-v92.patch or none"
-    );
-    assert_ne!(
-        ids[0], ids[1],
-        "the FH4 rethrow proof needs its own graph ID"
     );
 }
 

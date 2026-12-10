@@ -48,7 +48,7 @@ use crate::ir::{
 };
 use crate::native_view::ImageSource;
 use crate::store::{
-    CapturedDraftSnapshot, cached_graph_with_exact_limits, cached_graph_with_profile, function_dir,
+    CapturedDraftSnapshot, cached_graph, cached_graph_with_exact_limits, function_dir,
     open_snapshot, stage_function_in_batch, stage_function_unflushed, sync_directory,
     sync_function_names, sync_store_path, sync_store_root_parent,
 };
@@ -710,8 +710,7 @@ const MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE: &str = concat!(
     crate::fork_revision!()
 );
 /// From v106: new sweeps of ELF AArch64 inputs (v98 before), with v98's
-/// graphs (`AnalysisProfile::PreXbeKernelImports`) and the readable twin of
-/// the system dispatcher of v97.
+/// graphs and the readable twin of the system dispatcher of v97.
 const ELF_AARCH64_SYSTEM_SWEEP_PROFILE: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "+image-sweep-v106",
@@ -737,9 +736,9 @@ const PE_X64_VEX_EXTRACT_SWEEP_PROFILE: &str = concat!(
     crate::fork_revision!()
 );
 /// From v98 (track `readable`): new sweeps of PE x64, ELF x86-64 and ELF
-/// AArch64 inputs, which v91, v70 and v89 made, with the same graphs
-/// (`AnalysisProfile::PreXbeKernelImports`) and the readable twin of the
-/// v91 dispatcher, which selects what v70 and v89 select for their graphs.
+/// AArch64 inputs, which v91, v70 and v89 made, with the same graphs and the
+/// readable twin of the v91 dispatcher, which selects what v70 and v89 select
+/// for their graphs.
 const READABLE_SWEEP_PROFILE: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "+image-sweep-v98",
@@ -830,7 +829,7 @@ const PE_AARCH64_SWEEP_PROFILE: &str = concat!(
 );
 /// From v120: new sweeps of PE32 i386 inputs (v70 before), with v70's
 /// graphs plus 32-bit import slots and callee stack evidence
-/// (`AnalysisProfile::I386Abi`), IR schema 49 and the readable twin of the
+/// (`x86_32_abi::annotate`), IR schema 49 and the readable twin of the
 /// dispatcher that models 32-bit x86 calls (semantic row 79). v70 and
 /// earlier sweeps keep their keys.
 const PE_I386_ABI_SWEEP_PROFILE: &str = concat!(
@@ -864,13 +863,10 @@ const PE_X64_RESOURCE_CALLS_SWEEP_PROFILE: &str = concat!(
 );
 /// From v124: new sweeps of PE32+ x64 inputs (v123 before), with v123's IR
 /// schema and semantic profile (the readable twin of row 82) over graphs
-/// made under `AnalysisProfile::Current`, which also reads unwind records
-/// from read-only code where no loader write reaches them (images without
-/// `.rdata`, such as bootmgfw.efi; analyzer
-/// `+reachable-disassembly-pe-unwind-in-code-v1`). An image whose unwind
-/// records are all in read-only data gets the graphs, statuses and
-/// pseudocode v123 gives it, under new graph ids. v112 to v123 sweeps arrive
-/// as `AnalysisProfile::PrePeUnwindInCode` and keep theirs.
+/// that also read unwind records from read-only code where no loader write
+/// reaches them (images without `.rdata`, such as bootmgfw.efi). An image
+/// whose unwind records are all in read-only data gets the graphs, statuses
+/// and pseudocode v123 gives it, under new graph ids.
 const PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "+image-sweep-v124",
@@ -1362,9 +1358,8 @@ struct ProfileKey {
 }
 
 /// Sweep v125: the discovery marker new ELF x86-64 (v98) and PE32+ x64
-/// (v124) plans carry. The sweep name, analysis profile (`Current` for
-/// v124, `PreXbeKernelImports` for v98), graphs and pseudocode stay those
-/// of the plan's profile; only discovery, and with it the sweep id,
+/// (v124) plans carry. The sweep name, graphs and pseudocode stay those of
+/// the plan's profile; only discovery, and with it the sweep id,
 /// changes. Plans of v124 and earlier keep their keys and discovery.
 const STUB_PADDING_DISCOVERY: &str = concat!(
     env!("CARGO_PKG_VERSION"),
@@ -3565,7 +3560,10 @@ struct CandidateContext {
     go_calls: GoCallIndex,
     pe_imports: PeImportCache,
     arm_modes: ArmModeCache,
-    analysis_profile: AnalysisProfile,
+    /// The plan is a thin Intel Mach-O executable's whose loader evidence
+    /// verifies its stack-failure stubs; the analysis reads that evidence
+    /// from the verified snapshot.
+    early_stack_failure: bool,
     semantic_profile: &'static SemanticProfile,
     function_limits: Limits,
     large_pe_x64_function_limits: Option<Limits>,
@@ -3679,10 +3677,7 @@ impl CandidateContext {
     fn open_attached(&self, open_image: &dyn Fn() -> Result<Image>) -> Result<Image> {
         let open = || {
             let mut image = open_image()?;
-            if matches!(
-                self.analysis_profile,
-                AnalysisProfile::MachoEarlyStackFailure
-            ) {
+            if self.early_stack_failure {
                 // Full sweeps already supply checked owned bytes. A slice
                 // must reach the same verifier before using this key.
                 if !image.has_owned_snapshot() {
@@ -3718,15 +3713,10 @@ impl CandidateContext {
         if image.is_arm32_elf() {
             image.reuse_arm32_modes(&self.arm_modes);
         }
-        if self
-            .analysis_profile
-            .enables_go_calls_for(&image.info.format, &image.info.architecture)
-        {
+        if crate::analysis::go_calls_for(&image.info.format, &image.info.architecture) {
             image.reuse_go_call_index(&self.go_calls);
         }
-        if image.info.architecture != "i386"
-            && self.analysis_profile.enables_pe_imports(&image.info.format)
-        {
+        if image.info.architecture != "i386" && image.info.format == "pe" {
             image.reuse_pe_import_index(&self.pe_imports);
         }
     }
@@ -4193,144 +4183,8 @@ impl SweepRunner {
                         || *key == newest_key(profile(&key.name)))
             });
         let batched = manifest.has_batch_results();
-        let analysis_profile = match manifest.profile_version.as_deref() {
-            Some(MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE) => {
-                AnalysisProfile::MachoEarlyStackFailure
-            }
-            // Earlier Mach-O arm64 profiles stay below, with the analyzer
-            // that decodes cleanup-only landing pads.
-            Some(
-                MACHO_ACTION_PAD_SWEEP_PROFILE
-                | MACHO_AARCH64_AES_ACTION_PAD_SWEEP_PROFILE
-                | MACHO_READABLE_SWEEP_PROFILE
-                | MACHO_AARCH64_SYSTEM_SWEEP_PROFILE
-                | THIN_MACHO_AARCH64_SYSTEM_SWEEP_PROFILE,
-            ) => AnalysisProfile::PreAarch64CalleeWrites,
-            Some(
-                MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE
-                | THIN_MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE
-                | MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
-            ) => AnalysisProfile::Current,
-            Some(
-                XBE_SWEEP_PROFILE
-                | R5900_SWEEP_PROFILE
-                | R5900_FRAME_SWEEP_PROFILE
-                | R5900_CONDITIONAL_MOVE_SWEEP_PROFILE
-                | R5900_FLOAT_MEMORY_SWEEP_PROFILE
-                | R5900_QUADWORD_MEMORY_SWEEP_PROFILE
-                | CELL_SWEEP_PROFILE
-                | RISCV_SWEEP_PROFILE
-                | POWER_SWEEP_PROFILE
-                | MIPS_SWEEP_PROFILE
-                | SPARC_SWEEP_PROFILE
-                | AVR_SWEEP_PROFILE
-                | XTENSA_SWEEP_PROFILE
-                | PPU_SWEEP_PROFILE
-                | SPU_SWEEP_PROFILE
-                | LEGACY_V71_SWEEP_PROFILE
-                | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE,
-            ) => AnalysisProfile::Current,
-            // `Current` before PE x64 unwind records were read from
-            // read-only code (v124). v121 is here for the x64 ranges of an
-            // ARM64X image, saved as PE x86-64 graphs; its ARM64 graphs
-            // are those of `Current`.
-            Some(
-                PE_X64_FH4_THROW_SWEEP_PROFILE
-                | PE_X64_PACKED_CONVERT_SWEEP_PROFILE
-                | PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE
-                | PE_X64_FLOAT_VALUES_SWEEP_PROFILE
-                | PE_X64_CARRIED_LOAD_SWEEP_PROFILE
-                | PE_AARCH64_SWEEP_PROFILE
-                | PE_X64_GUARD_DISPATCH_SWEEP_PROFILE
-                | PE_X64_RESOURCE_CALLS_SWEEP_PROFILE,
-            ) => AnalysisProfile::PrePeUnwindInCode,
-            Some(PE_X64_HANDLER_KIND_SWEEP_PROFILE) => AnalysisProfile::PrePeFh4Rethrows,
-            Some(PE_I386_ABI_SWEEP_PROFILE) => AnalysisProfile::I386Abi,
-            Some(LEGACY_V53_SWEEP_PROFILE) => AnalysisProfile::PreMipsO32,
-            Some(
-                SWEEP_PROFILE
-                | READABLE_SWEEP_PROFILE
-                | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
-                | PE_X64_VEX_EXTRACT_SWEEP_PROFILE
-                | MACHO_SELECTOR_TAIL_SWEEP_PROFILE
-                | MACHO_ARC_SWEEP_PROFILE
-                | AARCH64_AES_SWEEP_PROFILE
-                | MACHO_AARCH64_AES_SWEEP_PROFILE
-                | AARCH64_VECTOR_COMPARE_ADD_SWEEP_PROFILE
-                | MACHO_VECTOR_COMPARE_ADD_SWEEP_PROFILE
-                | MACHO_DARWIN_STACK_CHECK_SWEEP_PROFILE
-                | MACHO_DARWIN_STACK_CHECK_X12_SWEEP_PROFILE
-                | ORBIS_SWEEP_PROFILE
-                | LEGACY_V69_SWEEP_PROFILE
-                | LEGACY_V68_SWEEP_PROFILE
-                | LEGACY_V67_SWEEP_PROFILE
-                | LEGACY_V66_SWEEP_PROFILE
-                | LEGACY_V65_SWEEP_PROFILE
-                | LEGACY_V64_SWEEP_PROFILE,
-            ) => AnalysisProfile::PreXbeKernelImports,
-            Some(LEGACY_V63_SWEEP_PROFILE | LEGACY_V62_SWEEP_PROFILE) => {
-                AnalysisProfile::PreMachoTypedLsda
-            }
-            Some(LEGACY_V61_SWEEP_PROFILE) => AnalysisProfile::PreGoPanicRecovery,
-            Some(LEGACY_V60_SWEEP_PROFILE) => AnalysisProfile::PrePeFh4,
-            Some(LEGACY_V59_SWEEP_PROFILE) => AnalysisProfile::PrePeSwitchBounds,
-            Some(LEGACY_V58_SWEEP_PROFILE) => AnalysisProfile::PrePeRemappedSwitches,
-            Some(LEGACY_V57_SWEEP_PROFILE) => AnalysisProfile::PrePeDispatchReentry,
-            Some(LEGACY_V56_SWEEP_PROFILE) => AnalysisProfile::PreVerifiedPeHandlers,
-            Some(
-                LEGACY_V55_SWEEP_PROFILE
-                | LEGACY_V54_SWEEP_PROFILE
-                | LEGACY_V52_SWEEP_PROFILE
-                | LEGACY_V51_SWEEP_PROFILE,
-            ) => AnalysisProfile::PrePeExceptionScopes,
-            Some(LEGACY_V50_SWEEP_PROFILE) => AnalysisProfile::PreMachoCleanup,
-            Some(LEGACY_V49_SWEEP_PROFILE) => AnalysisProfile::PreExtendedDispatch,
-            Some(
-                LEGACY_V48_SWEEP_PROFILE | LEGACY_V47_SWEEP_PROFILE | LEGACY_V46_SWEEP_PROFILE,
-            ) => AnalysisProfile::PreBoundedDispatch,
-            Some(
-                LEGACY_V45_SWEEP_PROFILE
-                | LEGACY_V44_SWEEP_PROFILE
-                | LEGACY_V43_SWEEP_PROFILE
-                | LEGACY_V42_SWEEP_PROFILE
-                | LEGACY_V41_SWEEP_PROFILE
-                | LEGACY_V40_SWEEP_PROFILE,
-            ) => AnalysisProfile::PreFunctionBounds,
-            Some(LEGACY_V39_SWEEP_PROFILE | LEGACY_V38_SWEEP_PROFILE) => {
-                AnalysisProfile::PreArm32Parallel
-            }
-            Some(LEGACY_V37_SWEEP_PROFILE) => AnalysisProfile::PreArm32Transfers,
-            Some(
-                LEGACY_V36_SWEEP_PROFILE
-                | LEGACY_V35_SWEEP_PROFILE
-                | LEGACY_V34_SWEEP_PROFILE
-                | LEGACY_V33_SWEEP_PROFILE,
-            ) => AnalysisProfile::PreThumbIt,
-            Some(
-                LEGACY_V32_SWEEP_PROFILE
-                | LEGACY_V31_SWEEP_PROFILE
-                | LEGACY_V30_SWEEP_PROFILE
-                | LEGACY_V29_SWEEP_PROFILE
-                | LEGACY_V28_SWEEP_PROFILE
-                | LEGACY_V27_SWEEP_PROFILE
-                | LEGACY_V26_SWEEP_PROFILE,
-            ) => AnalysisProfile::PreI386GoCalls,
-            Some(LEGACY_V25_SWEEP_PROFILE) => AnalysisProfile::PrePeImports,
-            Some(LEGACY_V24_SWEEP_PROFILE) => AnalysisProfile::PrePeGoCalls,
-            Some(
-                LEGACY_V23_SWEEP_PROFILE
-                | LEGACY_V22_SWEEP_PROFILE
-                | LEGACY_V21_SWEEP_PROFILE
-                | LEGACY_V20_SWEEP_PROFILE
-                | LEGACY_V19_SWEEP_PROFILE
-                | LEGACY_V18_SWEEP_PROFILE
-                | LEGACY_V17_SWEEP_PROFILE,
-            ) => AnalysisProfile::PreGoCalls,
-            Some(LEGACY_V16_SWEEP_PROFILE) => AnalysisProfile::MachoTables,
-            Some(LEGACY_V15_SWEEP_PROFILE) => AnalysisProfile::ElfTables,
-            Some(LEGACY_V14_SWEEP_PROFILE) => AnalysisProfile::X86Tables,
-            _ => AnalysisProfile::Direct,
-        };
+        let early_stack_failure =
+            manifest.profile_version.as_deref() == Some(MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE);
         let semantic_profile = semantic_profile_of(manifest.profile.as_ref());
         let no_published_candidates = crate::capsule::skip_draft_candidate_cache(root)
             && batched
@@ -4355,7 +4209,7 @@ impl SweepRunner {
                 go_calls: OnceLock::new(),
                 pe_imports: OnceLock::new(),
                 arm_modes: ArmModeCache::default(),
-                analysis_profile,
+                early_stack_failure,
                 semantic_profile,
                 function_limits: summary.function_limits,
                 large_pe_x64_function_limits: summary.large_pe_x64_function_limits,
@@ -4583,7 +4437,7 @@ impl SweepRunner {
 
     /// Whether this sweep's claims use claim chunks; see [`Claim`].
     fn chunked_claims(&self) -> bool {
-        self.batched && self.context.analysis_profile.recovers_function_bounds()
+        self.batched
     }
 
     fn chunk_path(&self, chunk: usize) -> PathBuf {
@@ -4895,31 +4749,26 @@ impl SweepRunner {
             .is_some_and(|packs| packs.has_pending_commit());
         let make_packs_durable = || self.make_packs_durable(rows, packs);
         if self.batched {
-            // Sealed-plan sweeps (v46 and later) store their batches deflated.
-            if self.context.analysis_profile.recovers_function_bounds() {
-                if pending_packs || archive.is_some() {
-                    // A private result file may be synced while its packs
-                    // are committed. Link the result only after both finish.
-                    let batch = sweep_results::stage_compressed_batch(&results, rows)?;
-                    if pending_packs {
-                        sync_private_file_with(
-                            inline_draft_barriers(&self.root),
-                            || batch.sync(),
-                            make_packs_durable,
-                        )?;
-                    } else {
-                        make_packs_durable()?;
-                        batch.sync()?;
-                    }
-                    StagedPseudocodeExport::record_batch(archive, &batch);
-                    batch.publish()?;
+            // Batches are stored deflated.
+            if pending_packs || archive.is_some() {
+                // A private result file may be synced while its packs
+                // are committed. Link the result only after both finish.
+                let batch = sweep_results::stage_compressed_batch(&results, rows)?;
+                if pending_packs {
+                    sync_private_file_with(
+                        inline_draft_barriers(&self.root),
+                        || batch.sync(),
+                        make_packs_durable,
+                    )?;
                 } else {
                     make_packs_durable()?;
-                    sweep_results::publish_compressed_batch(&results, rows)?;
+                    batch.sync()?;
                 }
+                StagedPseudocodeExport::record_batch(archive, &batch);
+                batch.publish()?;
             } else {
                 make_packs_durable()?;
-                sweep_results::publish_batch(&results, rows)?;
+                sweep_results::publish_compressed_batch(&results, rows)?;
             }
             batch_pack::fault_at(PublicationStep::BatchPublished);
             return Ok(());
@@ -5359,7 +5208,7 @@ fn analyze_candidate(
     callee_names: Option<&SweepCalleeNames>,
 ) -> CandidateOutcome {
     let (root, binary_id) = (context.root.as_path(), context.binary_id.as_str());
-    let (profile, semantic_profile) = (context.analysis_profile, context.semantic_profile);
+    let semantic_profile = context.semantic_profile;
     let (address, arm_mode) = candidate;
     #[cfg(test)]
     let fault = {
@@ -5382,9 +5231,9 @@ fn analyze_candidate(
         error: None,
         assumptions: None,
     };
-    // Ciphertext is observed but never decodable. From profile v46 on that
-    // is an unsupported row carrying the reason, not an analysis failure.
-    if profile.recovers_function_bounds() && image.is_encrypted_address(address) {
+    // Ciphertext is observed but never decodable: an unsupported row
+    // carrying the reason, not an analysis failure.
+    if image.is_encrypted_address(address) {
         let reason = image
             .info
             .encryption
@@ -5450,9 +5299,9 @@ fn analyze_candidate(
         } else if large_limits.is_some() {
             // Reuse the same graph ID whether the store is fresh or contains
             // a complete graph pinned to some other instruction limit.
-            cached_graph_with_exact_limits(root, binary_id, address, limits, profile)?
+            cached_graph_with_exact_limits(root, binary_id, address, limits)?
         } else {
-            cached_graph_with_profile(root, binary_id, address, limits, profile)?
+            cached_graph(root, binary_id, address, limits)?
         };
         let (graph, artifact_id, staged_graph) = match saved
             .filter(|saved| arm_mode.is_none_or(|mode| saved.arm_mode() == Some(mode)))
@@ -5465,12 +5314,17 @@ fn analyze_candidate(
                 (graph, artifact_id, None)
             }
             None => {
-                let graph =
-                    analyze_function_with_profile(image, address, limits, profile, arm_mode)?;
+                let graph = analyze_function_with_profile(
+                    image,
+                    address,
+                    limits,
+                    AnalysisProfile::Current,
+                    arm_mode,
+                )?;
                 result.graph_status = Some(graph.status);
                 if let Some(packs) = staging.as_deref_mut() {
                     let (artifact_id, staged) =
-                        stage_function_in_batch(root, binary_id, &graph, profile, check_published)?;
+                        stage_function_in_batch(root, binary_id, &graph, check_published)?;
                     reused |= staged.is_none();
                     packs.extend(staged);
                     // The graph commits with its batch even when the
@@ -5478,7 +5332,7 @@ fn analyze_candidate(
                     result.graph_artifact_id = Some(artifact_id.clone());
                     (graph, artifact_id, None)
                 } else {
-                    let staged = stage_function_unflushed(root, binary_id, &graph, profile)?;
+                    let staged = stage_function_unflushed(root, binary_id, &graph)?;
                     (graph, staged.artifact_id().to_owned(), Some(staged))
                 }
             }
@@ -7118,10 +6972,6 @@ mod tests {
         for id in [&old.sweep_id, &current.sweep_id] {
             let runner = SweepRunner::open(root, binary, id)?;
             assert!(runner.writable && runner.batched);
-            assert!(matches!(
-                runner.context.analysis_profile,
-                AnalysisProfile::PreXbeKernelImports
-            ));
             assert_eq!(runner.run_with_snapshot(32, &snapshot)?.pending, 0);
         }
         let current_entry = row(&current.sweep_id, entry)?;
@@ -7512,61 +7362,6 @@ mod tests {
         Ok(())
     }
 
-    /// Sealed PE x64 plans of v112 to v123, and v121 (whose ARM64X x64
-    /// ranges are PE x86-64 graphs), resume with the graphs they were made
-    /// with (`PrePeUnwindInCode`); only v124 reads unwind records in code.
-    #[test]
-    fn only_v124_plans_read_pe_x64_unwind_records_in_code() -> Result<()> {
-        let fixture = Fixture::build(62);
-        let limits = DiscoveryLimits::default();
-        let (root, binary_id) = (&fixture.root, &fixture.binary_id);
-        let ordinary = fixture.prepare_profile(SWEEP_PROFILE);
-        let (_, ordinary) = open_sweep(root, binary_id, &ordinary.sweep_id)?;
-        let analysis_profile = |name| -> Result<AnalysisProfile> {
-            let key = profile(name);
-            let id = profile_id_for(limits, &key)?;
-            let directory = sweep_dir(root, binary_id, &id)?;
-            fs::create_dir_all(directory.join("results"))?;
-            fs::create_dir_all(directory.join("claims"))?;
-            link_sealed_plan(
-                &directory,
-                &directory.join("manifest.json"),
-                binary_id,
-                &id,
-                key,
-                ordinary.discovery.clone(),
-                false,
-            )?;
-            Ok(SweepRunner::open(root, binary_id, &id)?
-                .context
-                .analysis_profile)
-        };
-        for name in [
-            PE_X64_FH4_THROW_SWEEP_PROFILE,
-            PE_X64_PACKED_CONVERT_SWEEP_PROFILE,
-            PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE,
-            PE_X64_FLOAT_VALUES_SWEEP_PROFILE,
-            PE_X64_CARRIED_LOAD_SWEEP_PROFILE,
-            PE_AARCH64_SWEEP_PROFILE,
-            PE_X64_GUARD_DISPATCH_SWEEP_PROFILE,
-            PE_X64_RESOURCE_CALLS_SWEEP_PROFILE,
-        ] {
-            assert!(
-                matches!(analysis_profile(name)?, AnalysisProfile::PrePeUnwindInCode),
-                "{name}"
-            );
-        }
-        assert!(matches!(
-            analysis_profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE)?,
-            AnalysisProfile::Current
-        ));
-        assert!(matches!(
-            analysis_profile(PE_X64_HANDLER_KIND_SWEEP_PROFILE)?,
-            AnalysisProfile::PrePeFh4Rethrows
-        ));
-        Ok(())
-    }
-
     #[test]
     fn qualified_abi_header_uses_new_sweep_key_and_keeps_previous_key_discoverable() {
         let base = profile(READABLE_SWEEP_PROFILE);
@@ -7609,10 +7404,6 @@ mod tests {
         assert!(ELF_AARCH64_SYSTEM_SWEEP_PROFILE.contains("+image-sweep-v106+"));
         let runner = SweepRunner::open(&fixture.root, &fixture.binary_id, &default.sweep_id)?;
         assert!(runner.writable);
-        assert!(matches!(
-            runner.context.analysis_profile,
-            AnalysisProfile::PreXbeKernelImports
-        ));
         let v106 = profile(ELF_AARCH64_SYSTEM_SWEEP_PROFILE);
         let semantic = semantic_profiles::profile(v106.semantic_profile).unwrap();
         assert!(semantic.is_readable());
@@ -7713,8 +7504,8 @@ mod tests {
         assert!(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE.contains("+image-sweep-v124+"));
         assert!(is_sealed_profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE));
         // v124 is v123's key under its own name: the same IR schema, semantic
-        // profile and callee digest over graphs of `AnalysisProfile::Current`,
-        // which reads unwind records in read-only code. v123 keeps its key.
+        // profile and callee digest over graphs that read unwind records in
+        // read-only code. v123 keeps its key.
         let v124 = profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE);
         let mut v123_renamed = profile(PE_X64_RESOURCE_CALLS_SWEEP_PROFILE);
         v123_renamed.name = v124.name.clone();
@@ -8992,10 +8783,6 @@ mod tests {
         assert!(READABLE_SWEEP_PROFILE.contains("+image-sweep-v98+"));
         let runner = SweepRunner::open(&fixture.root, &fixture.binary_id, &default.sweep_id)?;
         assert!(runner.writable && runner.batched);
-        assert!(matches!(
-            runner.context.analysis_profile,
-            AnalysisProfile::PreXbeKernelImports
-        ));
         // v98 is v91's key with the readable twin of v91's dispatcher.
         let v91 = profile(PE_X64_VEX_EXTRACT_SWEEP_PROFILE);
         let v98 = profile(READABLE_SWEEP_PROFILE);

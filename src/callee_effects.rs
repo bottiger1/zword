@@ -341,7 +341,7 @@ fn summarize_uncached_at(
         image,
         target,
         SUMMARY_LIMITS,
-        crate::analysis::AnalysisProfile::PreFunctionBounds,
+        crate::analysis::AnalysisProfile::Unrefined,
         None,
     ) else {
         return (Summary::default(), None);

@@ -570,24 +570,6 @@ fn same_bits(function: &Function, a: ValueId, b: ValueId) -> bool {
     a == b || (bits(a) == bits(b) && slice(a) == slice(b))
 }
 
-/// The analyzer a callee's graph is read with. Callee answers are recorded
-/// in the artifacts of every sweep profile: a PE ARM64 image keeps the
-/// graphs of the analyzer before sweep v121 (no literal loads), except an
-/// ARM64X image, whose x64 ranges need the code map. Every other image
-/// keeps the analyzer of sweeps v112 to v123, which reads PE x64 unwind
-/// records only from read-only data (`PrePeUnwindInCode` is `Current`
-/// without reading them from code).
-fn pinned_analysis_profile(image: &Image) -> crate::analysis::AnalysisProfile {
-    if image.info.format == "pe"
-        && image.info.architecture == "aarch64"
-        && image.pe_hybrid().is_none()
-    {
-        crate::analysis::AnalysisProfile::PreXbeKernelImports
-    } else {
-        crate::analysis::AnalysisProfile::PrePeUnwindInCode
-    }
-}
-
 /// Bounds of the graph of a callee whose own signature the callee-types
 /// layer reads: larger than a wrapper's, so most callees are read whole;
 /// a callee past them has no signature.
@@ -608,14 +590,7 @@ pub fn body_signature(
     profile: &'static super::profile::SemanticProfile,
     callees: &dyn super::calls::CalleeSource,
 ) -> Option<BodySignature> {
-    let graph = crate::analysis::analyze_function_with_profile(
-        image,
-        entry,
-        SIGNATURE_LIMITS,
-        pinned_analysis_profile(image),
-        None,
-    )
-    .ok()?;
+    let graph = crate::analysis::analyze_function(image, entry, SIGNATURE_LIMITS).ok()?;
     if graph.status != crate::analysis::AnalysisStatus::Complete {
         return None;
     }
@@ -675,14 +650,7 @@ pub(crate) fn signature_of_output(
 /// function cannot be traversed, lifted or built.
 pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<BodyReads> {
     let profile = super::profile::profile(super::profile::NATIVE_HIR_PROFILE)?;
-    let graph = crate::analysis::analyze_function_with_profile(
-        image,
-        entry,
-        LIMITS,
-        pinned_analysis_profile(image),
-        None,
-    )
-    .ok()?;
+    let graph = crate::analysis::analyze_function(image, entry, LIMITS).ok()?;
     let ir = lift_function_for_schema(&graph, profile.ir_schema);
     let tail_jumps = super::pipeline::GraphSideInfo::from_graph(&graph).tail_jumps;
     drop(graph);
@@ -983,14 +951,7 @@ fn owner_limits(image: &Image, owner: u64) -> Limits {
 /// too. A part that holds a landing pad whose routine is not rendered is
 /// not covered. `None` when the owner cannot be traversed.
 fn covered_parts(image: &Image, owner: u64) -> Option<Vec<u64>> {
-    let graph = crate::analysis::analyze_function_with_profile(
-        image,
-        owner,
-        owner_limits(image, owner),
-        pinned_analysis_profile(image),
-        None,
-    )
-    .ok()?;
+    let graph = crate::analysis::analyze_function(image, owner, owner_limits(image, owner)).ok()?;
     let pads = super::pe_catch::elf_sections(&graph);
     let shown: std::collections::BTreeSet<u64> = graph
         .blocks

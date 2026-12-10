@@ -184,15 +184,13 @@ impl<'a> Reader<'a> {
 
     /// Bytes of an unwind record: read-only data outside the exception
     /// directory, as `original_data`, and, when the index reads unwind
-    /// records in code (`AnalysisProfile::Current`, sweep v124 and later
-    /// PE x64 plans), bytes of a read-only executable section. Images
+    /// records in code (as the analysis does), bytes of a read-only
+    /// executable section. Images
     /// without `.rdata` (boot applications such as bootmgfw.efi) merge their
     /// unwind records into `.text`; a section that is not writable holds the
     /// file's bytes at run time as `.rdata` does, and callers still ask
     /// `immutable` for the loader's writes (base relocations, import
     /// binding). A writable section, executable or not, is always refused.
-    /// Saved plans of earlier profiles were made without this reading
-    /// (`AnalysisProfile::PrePeUnwindInCode`).
     fn unwind_data(&self, rva: u64, size: u64) -> Option<(u64, &'a [u8])> {
         if let Some(found) = self.original_data(rva, size) {
             return Some(found);
@@ -1386,8 +1384,8 @@ mod measure {
             .filter(|address| !address.is_empty())
             .map(|address| u64::from_str_radix(address.trim_start_matches("0x"), 16).unwrap())
             .collect();
-        // `AnalysisProfile::Current`, which the graphs below use with
-        // proven rethrows, also reads unwind records in read-only code.
+        // The analysis the graphs below use proves rethrows and also reads
+        // unwind records in read-only code.
         let index = build(&image, prove_rethrows).unwrap();
         let mut census = handler_census(&index);
         census.sort_by_key(|row| std::cmp::Reverse(row.2));
@@ -1541,11 +1539,7 @@ mod measure {
                         max_instructions: 8192,
                         max_blocks: 2048,
                     },
-                    if prove_rethrows {
-                        AnalysisProfile::Current
-                    } else {
-                        AnalysisProfile::PrePeFh4Rethrows
-                    },
+                    AnalysisProfile::Current,
                     None,
                 )
                 .unwrap();

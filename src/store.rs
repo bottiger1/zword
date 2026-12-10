@@ -14,9 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sha2_fast::{Digest as FastDigest, Sha256 as FastSha256};
 
-use crate::analysis::{
-    AnalysisProfile, AnalysisStatus, Block, BoundaryConfidence, FunctionGraph, Limits,
-};
+use crate::analysis::{AnalysisStatus, Block, BoundaryConfidence, FunctionGraph, Limits};
 use crate::android_jni::{self, BindingEvidence, BindingInput, BindingStatus};
 use crate::batch_pack::{self, PackSource};
 use crate::io_stats::{self, Op};
@@ -60,592 +58,11 @@ fn executable_loader_profile(format: &str) -> &'static str {
     }
 }
 
-const DIRECT_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v2",
-    "+",
-    crate::fork_revision!()
-);
-const X86_TABLE_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v3",
-    "+",
-    crate::fork_revision!()
-);
-const AARCH64_TABLE_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v4",
-    "+",
-    crate::fork_revision!()
-);
-const MACHO_TABLE_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v5",
-    "+",
-    crate::fork_revision!()
-);
-const PE_TABLE_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v6",
-    "+",
-    crate::fork_revision!()
-);
-const GO_CALL_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v7",
-    "+",
-    crate::fork_revision!()
-);
-const PE_GO_CALL_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v8",
-    "+",
-    crate::fork_revision!()
-);
-const PE_IMPORT_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v9",
-    "+",
-    crate::fork_revision!()
-);
-const I386_GO_CALL_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v10",
-    "+",
-    crate::fork_revision!()
-);
-const THUMB_IT_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v11",
-    "+",
-    crate::fork_revision!()
-);
-const ARM32_TRANSFERS_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v12",
-    "+",
-    crate::fork_revision!()
-);
-const ARM32_PARALLEL_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v13",
-    "+",
-    crate::fork_revision!()
-);
-/// Sweep profile v46: evidence-based noreturn calls, table guards outside
-/// the entry block, several tables per function, classified boundaries.
-const FUNCTION_BOUNDS_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v14",
-    "+",
-    crate::fork_revision!()
-);
-const BOUNDED_DISPATCH_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v15",
-    "+",
-    crate::fork_revision!()
-);
-const EXTENDED_DISPATCH_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v16",
-    "+",
-    crate::fork_revision!()
-);
-const MACHO_CLEANUP_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v17",
-    "+",
-    crate::fork_revision!()
-);
-
-const MIPS_DELAY_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v18",
-    "+",
-    crate::fork_revision!()
-);
-
-const MIPS_O32_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v19",
-    "+",
-    crate::fork_revision!()
-);
-const PE_EXCEPTION_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v20",
-    "+",
-    crate::fork_revision!()
-);
-const VERIFIED_PE_HANDLER_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v21",
-    "+",
-    crate::fork_revision!()
-);
-const PE_DISPATCH_REENTRY_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v22",
-    "+",
-    crate::fork_revision!()
-);
-const PE_REMAPPED_SWITCH_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v23",
-    "+",
-    crate::fork_revision!()
-);
-const PE_SWITCH_BOUNDS_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v24",
-    "+",
-    crate::fork_revision!()
-);
-const PE_FH4_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v25",
-    "+",
-    crate::fork_revision!()
-);
-const GO_PANIC_RECOVERY_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v26",
-    "+",
-    crate::fork_revision!()
-);
-const MACHO_TYPED_LSDA_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v27",
-    "+",
-    crate::fork_revision!()
-);
-/// Mach-O arm64 with the detached traversal also seeded by landing pads that
-/// have catch or filter actions (sweep profiles v93 and v94).
-const MACHO_ACTION_PAD_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v32",
-    "+",
-    crate::fork_revision!()
-);
-/// Mach-O arm64 graphs include observed writes to preserved registers.
-const MACHO_CALLEE_WRITES_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v43",
-    "+",
-    crate::fork_revision!()
-);
-const XBE_KERNEL_IMPORT_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v28",
-    "+",
-    crate::fork_revision!()
-);
-const R5900_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v29",
-    "+",
-    crate::fork_revision!()
-);
-/// Little-endian RISC-V ELF graphs (sweep profile v95).
-const RISCV_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v33",
-    "+",
-    crate::fork_revision!()
-);
-/// PowerPC ELF graphs (sweep profile v104).
-const POWER_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v38",
-    "+",
-    crate::fork_revision!()
-);
-/// MIPS32/MIPS64 ELF graphs (sweep profile v105).
-const MIPS_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v39",
-    "+",
-    crate::fork_revision!()
-);
-/// SPARC ELF graphs (sweep profile v107).
-const SPARC_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v40",
-    "+",
-    crate::fork_revision!()
-);
-/// AVR ELF graphs (sweep profile v108).
-const AVR_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v41",
-    "+",
-    crate::fork_revision!()
-);
-/// Xtensa ELF graphs (sweep profile v109).
-const XTENSA_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v42",
-    "+",
-    crate::fork_revision!()
-);
-const MACHO_EARLY_STACK_FAILURE_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v30",
-    "+",
-    crate::fork_revision!()
-);
-/// PE x64 with language handlers identified by kind (sweep profile v92).
-const PE_HANDLER_KIND_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v31",
-    "+",
-    crate::fork_revision!()
-);
-/// PE x64 with witnessed nonreturning FH4 rethrows (sweep profile v112).
-const PE_FH4_RETHROW_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v44",
-    "+",
-    crate::fork_revision!()
-);
-/// PE ARM64 graphs with A64 literal loads and, in an ARM64X image, the
-/// code map's instruction set per range (sweep profile v121). The x64
-/// functions of an ARM64X image are saved as PE x86-64 graphs.
-const PE_AARCH64_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-v49",
-    "+",
-    crate::fork_revision!()
-);
-/// PE i386 with 32-bit import slots and callee stack evidence (sweep
-/// profile v120, `AnalysisProfile::I386Abi`).
-const PE_I386_ABI_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-i386-abi-v1",
-    "+",
-    crate::fork_revision!()
-);
-/// PE x64 under `AnalysisProfile::Current` (sweep profile v124 and
-/// one-function commands): v112's rules, with unwind records also read from
-/// read-only code where no loader write reaches them; v2 reads the
-/// widened jump table forms (`jump_table::infer_all`); v3 records the type
-/// each FH4 catch clause names; v4 proves calls do not return through
-/// deeper chains (`analysis::NoReturnRules::deep`). Sweeps v112 to v123
-/// arrive as `AnalysisProfile::PrePeUnwindInCode` and keep
-/// `PE_FH4_RETHROW_ANALYZER`.
-const PE_UNWIND_IN_CODE_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-pe-unwind-in-code-v4",
-    "+",
-    crate::fork_revision!()
-);
-
-/// x86-64 ELF under `AnalysisProfile::Current` and `PreXbeKernelImports`
-/// (one-function commands, sweep profile v98): calls to a statically linked
-/// routine that resumes unwinding do not return (v1), and the landing pads
-/// of the function's call-site tables are decoded as detached entries
-/// (`analysis::elf_pads`, v2); call-site tables longer than one mapped
-/// read are read (v3); the widened jump table forms are read
-/// (`jump_table::infer_all`, v4); each catch row's action chain and the
-/// types it catches are recorded (v5); a row from a cold part's own table
-/// records that table (v6); a part attributed by a jump found in the bytes
-/// adds its call-site table only when the ordinary graph enters it (v7);
-/// calls are proved not to return through deeper chains
-/// (`analysis::NoReturnRules::deep`, v8); the stack-argument bytes the
-/// unwind rows state at protected calls are recorded (v9). Earlier
-/// profiles keep
-/// `EXTENDED_DISPATCH_ANALYZER`.
-const ELF_X64_EH_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-elf-x64-eh-v9",
-    "+",
-    crate::fork_revision!()
-);
-
-/// Whether a graph of an x86-64 ELF function analysed under `profile` has
-/// the rules of [`ELF_X64_EH_ANALYZER`].
-pub(crate) fn elf_x64_exception_entries(profile: AnalysisProfile) -> bool {
-    analyzer_version(profile, "elf", "x86_64", None) == ELF_X64_EH_ANALYZER
-}
-
-/// Whether an x86-64 graph of a `format` image analysed under `profile`
-/// reads the widened jump table forms: the analyzers
-/// [`ELF_X64_EH_ANALYZER`] and [`PE_UNWIND_IN_CODE_ANALYZER`].
-pub(crate) fn widened_x86_dispatch(profile: AnalysisProfile, format: &str) -> bool {
-    let analyzer = analyzer_version(profile, format, "x86_64", None);
-    analyzer == ELF_X64_EH_ANALYZER || analyzer == PE_UNWIND_IN_CODE_ANALYZER
-}
-
-/// Whether an x86-64 graph of a `format` image analysed under `profile`
-/// proves calls do not return under the deep rules
-/// (`analysis::NoReturnRules::deep`): the analyzers
-/// [`ELF_X64_EH_ANALYZER`] and [`PE_UNWIND_IN_CODE_ANALYZER`].
-pub(crate) fn deep_noreturn_proofs(profile: AnalysisProfile, format: &str) -> bool {
-    widened_x86_dispatch(profile, format)
-}
-
-fn analyzer_version(
-    profile: AnalysisProfile,
-    format: &str,
-    architecture: &str,
-    arm_mode: Option<crate::arm32::ArmMode>,
-) -> &'static str {
-    if matches!(profile, AnalysisProfile::I386Abi) {
-        return PE_I386_ABI_ANALYZER;
-    }
-    let pe_x64 = format == "pe" && architecture == "x86_64";
-    let profile = match profile {
-        AnalysisProfile::PrePeUnwindInCode if pe_x64 => return PE_FH4_RETHROW_ANALYZER,
-        AnalysisProfile::PrePeUnwindInCode => AnalysisProfile::Current,
-        profile => profile,
-    };
-    // Sweeps of the readable profile (v98) analyse as `PreXbeKernelImports`
-    // and one-function commands as `Current`; both share x86-64 ELF graphs.
-    if matches!(
-        profile,
-        AnalysisProfile::Current | AnalysisProfile::PreXbeKernelImports
-    ) && format == "elf"
-        && architecture == "x86_64"
-    {
-        return ELF_X64_EH_ANALYZER;
-    }
-    if matches!(profile, AnalysisProfile::MachoEarlyStackFailure)
-        && format == "macho"
-        && architecture == "x86_64"
-    {
-        return MACHO_EARLY_STACK_FAILURE_ANALYZER;
-    }
-    if format == "macho" && architecture == "aarch64" {
-        match profile {
-            AnalysisProfile::Current => return MACHO_CALLEE_WRITES_ANALYZER,
-            AnalysisProfile::PreAarch64CalleeWrites => return MACHO_ACTION_PAD_ANALYZER,
-            _ => {}
-        }
-    }
-    if matches!(profile, AnalysisProfile::Current)
-        && format == "elf"
-        && architecture == crate::mips::R5900_ARCHITECTURE
-    {
-        return R5900_ANALYZER;
-    }
-    if matches!(profile, AnalysisProfile::Current)
-        && format == "elf"
-        && crate::riscv::Xlen::for_architecture(architecture).is_some()
-    {
-        return RISCV_ANALYZER;
-    }
-    if matches!(profile, AnalysisProfile::Current)
-        && format == "elf"
-        && crate::power::Variant::for_architecture(architecture).is_some()
-    {
-        return POWER_ANALYZER;
-    }
-    if matches!(profile, AnalysisProfile::Current)
-        && format == "elf"
-        && crate::mips64::Variant::for_architecture(architecture).is_some()
-    {
-        return MIPS_ANALYZER;
-    }
-    if matches!(profile, AnalysisProfile::Current)
-        && format == "elf"
-        && crate::sparc::Variant::for_architecture(architecture).is_some()
-    {
-        return SPARC_ANALYZER;
-    }
-    if matches!(profile, AnalysisProfile::Current)
-        && format == "elf"
-        && architecture == crate::avr::ARCHITECTURE
-    {
-        return AVR_ANALYZER;
-    }
-    if matches!(profile, AnalysisProfile::Current)
-        && format == "elf"
-        && crate::xtensa::is_xtensa(architecture)
-    {
-        return XTENSA_ANALYZER;
-    }
-    if matches!(profile, AnalysisProfile::Current) && format == "xbe" && architecture == "i386" {
-        return XBE_KERNEL_IMPORT_ANALYZER;
-    }
-    // Earlier PE x64 sweeps (v91, v98) arrive as `PreXbeKernelImports` and
-    // keep the analyzer they were stored with.
-    if pe_x64 {
-        match profile {
-            AnalysisProfile::Current => return PE_UNWIND_IN_CODE_ANALYZER,
-            AnalysisProfile::PrePeFh4Rethrows => return PE_HANDLER_KIND_ANALYZER,
-            _ => {}
-        }
-    }
-    // v70 PE ARM64 graphs arrive as `PreXbeKernelImports` and keep the
-    // function-bounds analyzer name below.
-    if matches!(profile, AnalysisProfile::Current) && format == "pe" && architecture == "aarch64" {
-        return PE_AARCH64_ANALYZER;
-    }
-    let profile = match profile {
-        AnalysisProfile::PreAarch64CalleeWrites
-        | AnalysisProfile::PrePeFh4Rethrows
-        | AnalysisProfile::PreXbeKernelImports
-        | AnalysisProfile::MachoEarlyStackFailure => AnalysisProfile::Current,
-        other => other,
-    };
-    if matches!(profile, AnalysisProfile::Current) && architecture == "aarch64" && format == "macho"
-    {
-        return MACHO_TYPED_LSDA_ANALYZER;
-    }
-    if matches!(
-        profile,
-        AnalysisProfile::Current | AnalysisProfile::PreMachoTypedLsda
-    ) && architecture == "aarch64"
-        && matches!(format, "elf" | "macho")
-    {
-        return GO_PANIC_RECOVERY_ANALYZER;
-    }
-    let profile = if matches!(
-        profile,
-        AnalysisProfile::PreGoPanicRecovery | AnalysisProfile::PreMachoTypedLsda
-    ) {
-        AnalysisProfile::Current
-    } else {
-        profile
-    };
-    if architecture == "mipsel" && matches!(format, "elf" | "ps-x-exe") {
-        return if matches!(
-            profile,
-            AnalysisProfile::Current
-                | AnalysisProfile::PrePeExceptionScopes
-                | AnalysisProfile::PreVerifiedPeHandlers
-                | AnalysisProfile::PrePeFh4
-                | AnalysisProfile::PrePeSwitchBounds
-                | AnalysisProfile::PrePeRemappedSwitches
-                | AnalysisProfile::PrePeDispatchReentry
-        ) {
-            MIPS_O32_ANALYZER
-        } else {
-            MIPS_DELAY_ANALYZER
-        };
-    }
-    if format == "pe" && architecture == "x86_64" {
-        match profile {
-            AnalysisProfile::Current => return PE_FH4_ANALYZER,
-            AnalysisProfile::PrePeFh4 => return PE_SWITCH_BOUNDS_ANALYZER,
-            AnalysisProfile::PrePeSwitchBounds => return PE_REMAPPED_SWITCH_ANALYZER,
-            AnalysisProfile::PrePeRemappedSwitches => return PE_DISPATCH_REENTRY_ANALYZER,
-            AnalysisProfile::PrePeDispatchReentry => return VERIFIED_PE_HANDLER_ANALYZER,
-            AnalysisProfile::PreVerifiedPeHandlers => return PE_EXCEPTION_ANALYZER,
-            _ => {}
-        }
-    }
-    let profile = if matches!(
-        profile,
-        AnalysisProfile::PreMipsO32
-            | AnalysisProfile::PrePeExceptionScopes
-            | AnalysisProfile::PreVerifiedPeHandlers
-            | AnalysisProfile::PrePeFh4
-            | AnalysisProfile::PrePeSwitchBounds
-            | AnalysisProfile::PrePeRemappedSwitches
-            | AnalysisProfile::PrePeDispatchReentry
-    ) {
-        AnalysisProfile::Current
-    } else {
-        profile
-    };
-    let profile = match profile {
-        AnalysisProfile::Current if format == "macho" && architecture == "aarch64" => {
-            return MACHO_CLEANUP_ANALYZER;
-        }
-        AnalysisProfile::Current | AnalysisProfile::PreMachoCleanup
-            if matches!(
-                (format, architecture),
-                ("elf" | "macho", "aarch64") | ("elf", "x86_64")
-            ) =>
-        {
-            return EXTENDED_DISPATCH_ANALYZER;
-        }
-        AnalysisProfile::PreExtendedDispatch
-            if matches!(format, "elf" | "macho") && architecture == "aarch64" =>
-        {
-            return BOUNDED_DISPATCH_ANALYZER;
-        }
-        AnalysisProfile::Current
-        | AnalysisProfile::PreBoundedDispatch
-        | AnalysisProfile::PreExtendedDispatch
-        | AnalysisProfile::PreMachoCleanup => {
-            return FUNCTION_BOUNDS_ANALYZER;
-        }
-        // Graphs of this profile keep the analyzer names they were saved under.
-        AnalysisProfile::PreFunctionBounds => AnalysisProfile::Current,
-        other => other,
-    };
-    if format == "elf" && architecture == "arm" {
-        if matches!(profile, AnalysisProfile::Current) {
-            return ARM32_PARALLEL_ANALYZER;
-        }
-        if matches!(profile, AnalysisProfile::PreArm32Parallel) {
-            return ARM32_TRANSFERS_ANALYZER;
-        }
-        if matches!(profile, AnalysisProfile::PreArm32Transfers)
-            && arm_mode == Some(crate::arm32::ArmMode::Thumb)
-        {
-            return THUMB_IT_ANALYZER;
-        }
-    }
-    let profile = if matches!(
-        profile,
-        AnalysisProfile::PreThumbIt
-            | AnalysisProfile::PreArm32Transfers
-            | AnalysisProfile::PreArm32Parallel
-    ) {
-        AnalysisProfile::Current
-    } else {
-        profile
-    };
-    match (profile, format, architecture) {
-        (AnalysisProfile::Current, "elf" | "pe", "i386") => I386_GO_CALL_ANALYZER,
-        (
-            AnalysisProfile::Current | AnalysisProfile::PreI386GoCalls,
-            "pe",
-            "x86_64" | "aarch64",
-        ) => PE_IMPORT_ANALYZER,
-        (AnalysisProfile::PrePeImports, "pe", "x86_64" | "aarch64") => PE_GO_CALL_ANALYZER,
-        (
-            AnalysisProfile::Current
-            | AnalysisProfile::PreI386GoCalls
-            | AnalysisProfile::PrePeImports
-            | AnalysisProfile::PrePeGoCalls,
-            "elf" | "macho",
-            "x86_64" | "aarch64",
-        ) => GO_CALL_ANALYZER,
-        (
-            AnalysisProfile::PreGoCalls
-            | AnalysisProfile::MachoTables
-            | AnalysisProfile::ElfTables
-            | AnalysisProfile::X86Tables,
-            "elf",
-            "x86_64",
-        ) => X86_TABLE_ANALYZER,
-        (
-            AnalysisProfile::PrePeGoCalls | AnalysisProfile::PreGoCalls,
-            "pe",
-            "x86_64" | "aarch64",
-        ) => PE_TABLE_ANALYZER,
-        (AnalysisProfile::PreGoCalls | AnalysisProfile::MachoTables, "macho", "aarch64") => {
-            MACHO_TABLE_ANALYZER
-        }
-        (
-            AnalysisProfile::Current
-            | AnalysisProfile::PreI386GoCalls
-            | AnalysisProfile::PrePeImports
-            | AnalysisProfile::PrePeGoCalls
-            | AnalysisProfile::PreGoCalls
-            | AnalysisProfile::MachoTables
-            | AnalysisProfile::ElfTables,
-            _,
-            "aarch64",
-        ) => AARCH64_TABLE_ANALYZER,
-        _ => DIRECT_ANALYZER,
-    }
-}
+/// The analyzer every stored graph names: the analysis of
+/// `AnalysisProfile::Current`. The unrefined analysis of callee summaries
+/// is never stored.
+const ANALYZER: &str =
+    crate::with_fork_revision!(concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly"));
 
 /// A byte-for-byte snapshot whose identifier is the SHA-256 of the stored bytes.
 #[derive(Debug, Serialize)]
@@ -1946,15 +1363,11 @@ fn valid_macho_lsda_evidence(
         return cleanup.call_sites.iter().all(|row| row.action.is_none());
     };
     let personality = &typed.personality;
-    // From the action-pad analyzer on, pads with catch or filter actions are
-    // decoded too, so the evidence status is the traversal's own.
-    let action_pads_decoded = matches!(
-        manifest.analyzer_version.as_str(),
-        MACHO_ACTION_PAD_ANALYZER | MACHO_CALLEE_WRITES_ANALYZER
-    );
+    // Pads with catch or filter actions are decoded too, so the evidence
+    // status is the traversal's own.
     manifest.format == "macho"
         && manifest.architecture == "aarch64"
-        && (action_pads_decoded || manifest.analyzer_version == MACHO_TYPED_LSDA_ANALYZER)
+        && manifest.analyzer_version == ANALYZER
         && cleanup.go_recovery.is_none()
         && cleanup.pe_scope_table.is_none()
         && (10..=46).contains(&typed.header_bytes.len())
@@ -1988,10 +1401,6 @@ fn valid_macho_lsda_evidence(
                             .file_offset
                             .checked_add((row.bytes.len() / 2) as u64)
                             .is_some_and(|end| end <= typed.base_file_offset)
-                        && (row.action.is_none()
-                            || row.landing_pad.is_none()
-                            || action_pads_decoded
-                            || cleanup.status == AnalysisStatus::Partial)
                 })
         })
 }
@@ -2920,7 +2329,6 @@ fn best_batch_manifest(
     binary_id: &str,
     address: u64,
     requested: Option<Limits>,
-    profile: Option<AnalysisProfile>,
     exact_limits: bool,
 ) -> Result<Option<StoredGraph>> {
     let Some(directory) = batch_directory(dir) else {
@@ -2932,7 +2340,7 @@ fn best_batch_manifest(
         let Ok(saved) = open_batch_graph(located, false) else {
             continue;
         };
-        if current_manifest(&saved.manifest, binary_id, address, profile)
+        if current_manifest(&saved.manifest, binary_id, address)
             && satisfies_budget(&saved.manifest, requested, exact_limits)
             && best
                 .as_ref()
@@ -2967,7 +2375,7 @@ fn validate_manifest(manifest: &Manifest, payload_bytes: Option<u64>) -> Result<
     // The landing pads of an x86-64 ELF function (`analysis::elf_pads`):
     // their rows may cover the function's cold parts, which lie outside its
     // own range, and carry the actions of catches.
-    let elf_pads = manifest.analyzer_version == ELF_X64_EH_ANALYZER
+    let elf_pads = manifest.analyzer_version == ANALYZER
         && manifest.format == "elf"
         && manifest.architecture == "x86_64";
     if let Some(cleanup) = &manifest.exception_cleanup
@@ -3244,33 +2652,17 @@ fn quality_values(
     (stage, status, instruction_count, block_count)
 }
 
-fn quality(manifest: &Manifest) -> (u8, u8, usize, usize, u8) {
-    let (stage, status, instructions, blocks) = quality_values(
+fn quality(manifest: &Manifest) -> (u8, u8, usize, usize) {
+    quality_values(
         &manifest.stage,
         &manifest.status,
         manifest.instruction_count,
         manifest.block_count,
-    );
-    (
-        stage,
-        status,
-        instructions,
-        blocks,
-        match manifest.analyzer_version.as_str() {
-            XBE_KERNEL_IMPORT_ANALYZER => 7,
-            ARM32_PARALLEL_ANALYZER => 6,
-            ARM32_TRANSFERS_ANALYZER => 5,
-            THUMB_IT_ANALYZER => 4,
-            I386_GO_CALL_ANALYZER => 3,
-            PE_IMPORT_ANALYZER => 2,
-            GO_CALL_ANALYZER | PE_GO_CALL_ANALYZER => 1,
-            _ => 0,
-        },
     )
 }
 
 fn best_manifest(dir: &Path, binary_id: &str, address: u64) -> Result<Option<StoredGraph>> {
-    best_manifest_with_limits(dir, binary_id, address, None, None, false)
+    best_manifest_with_limits(dir, binary_id, address, None, false)
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -3375,71 +2767,10 @@ fn satisfies_budget(manifest: &Manifest, requested: Option<Limits>, exact_limits
     })
 }
 
-fn current_manifest(
-    manifest: &Manifest,
-    binary_id: &str,
-    address: u64,
-    profile: Option<AnalysisProfile>,
-) -> bool {
+fn current_manifest(manifest: &Manifest, binary_id: &str, address: u64) -> bool {
     manifest.binary_id == binary_id
         && manifest.entry == address
-        && profile.map_or(
-            matches!(
-                manifest.analyzer_version.as_str(),
-                DIRECT_ANALYZER
-                    | X86_TABLE_ANALYZER
-                    | AARCH64_TABLE_ANALYZER
-                    | MACHO_TABLE_ANALYZER
-                    | PE_TABLE_ANALYZER
-                    | GO_CALL_ANALYZER
-                    | PE_GO_CALL_ANALYZER
-                    | PE_IMPORT_ANALYZER
-                    | I386_GO_CALL_ANALYZER
-                    | THUMB_IT_ANALYZER
-                    | ARM32_TRANSFERS_ANALYZER
-                    | ARM32_PARALLEL_ANALYZER
-                    | FUNCTION_BOUNDS_ANALYZER
-                    | BOUNDED_DISPATCH_ANALYZER
-                    | EXTENDED_DISPATCH_ANALYZER
-                    | MACHO_CLEANUP_ANALYZER
-                    | GO_PANIC_RECOVERY_ANALYZER
-                    | MACHO_TYPED_LSDA_ANALYZER
-                    | MACHO_ACTION_PAD_ANALYZER
-                    | MACHO_CALLEE_WRITES_ANALYZER
-                    | XBE_KERNEL_IMPORT_ANALYZER
-                    | R5900_ANALYZER
-                    | RISCV_ANALYZER
-                    | POWER_ANALYZER
-                    | MIPS_ANALYZER
-                    | SPARC_ANALYZER
-                    | AVR_ANALYZER
-                    | XTENSA_ANALYZER
-                    | MACHO_EARLY_STACK_FAILURE_ANALYZER
-                    | MIPS_DELAY_ANALYZER
-                    | MIPS_O32_ANALYZER
-                    | PE_EXCEPTION_ANALYZER
-                    | VERIFIED_PE_HANDLER_ANALYZER
-                    | PE_FH4_ANALYZER
-                    | PE_HANDLER_KIND_ANALYZER
-                    | PE_FH4_RETHROW_ANALYZER
-                    | PE_AARCH64_ANALYZER
-                    | PE_I386_ABI_ANALYZER
-                    | PE_UNWIND_IN_CODE_ANALYZER
-                    | PE_SWITCH_BOUNDS_ANALYZER
-                    | PE_REMAPPED_SWITCH_ANALYZER
-                    | PE_DISPATCH_REENTRY_ANALYZER
-                    | ELF_X64_EH_ANALYZER
-            ),
-            |profile| {
-                manifest.analyzer_version
-                    == analyzer_version(
-                        profile,
-                        &manifest.format,
-                        &manifest.architecture,
-                        manifest.arm_mode,
-                    )
-            },
-        )
+        && manifest.analyzer_version == ANALYZER
         && manifest.loader_profile == executable_loader_profile(&manifest.format)
 }
 
@@ -3473,12 +2804,10 @@ fn best_manifest_with_limits(
     binary_id: &str,
     address: u64,
     requested: Option<Limits>,
-    profile: Option<AnalysisProfile>,
     exact_limits: bool,
 ) -> Result<Option<StoredGraph>> {
-    let legacy =
-        best_function_dir_manifest(dir, binary_id, address, requested, profile, exact_limits)?;
-    let batch = best_batch_manifest(dir, binary_id, address, requested, profile, exact_limits)?;
+    let legacy = best_function_dir_manifest(dir, binary_id, address, requested, exact_limits)?;
+    let batch = best_batch_manifest(dir, binary_id, address, requested, exact_limits)?;
     Ok(match (legacy, batch) {
         (Some(legacy), Some(batch)) => {
             Some(if quality(&batch.manifest) > quality(&legacy.manifest) {
@@ -3497,7 +2826,6 @@ fn best_function_dir_manifest(
     binary_id: &str,
     address: u64,
     requested: Option<Limits>,
-    profile: Option<AnalysisProfile>,
     exact_limits: bool,
 ) -> Result<Option<StoredGraph>> {
     if !dir.exists() {
@@ -3509,46 +2837,6 @@ fn best_function_dir_manifest(
     {
         return Ok(None);
     }
-    let version = match profile {
-        Some(AnalysisProfile::Direct) => DIRECT_ANALYZER,
-        Some(AnalysisProfile::X86Tables) => X86_TABLE_ANALYZER,
-        Some(AnalysisProfile::ElfTables) => AARCH64_TABLE_ANALYZER,
-        Some(AnalysisProfile::MachoTables) => MACHO_TABLE_ANALYZER,
-        Some(AnalysisProfile::PreGoCalls) => PE_TABLE_ANALYZER,
-        Some(AnalysisProfile::PrePeGoCalls) => GO_CALL_ANALYZER,
-        Some(AnalysisProfile::PrePeImports) => PE_GO_CALL_ANALYZER,
-        Some(AnalysisProfile::PreI386GoCalls) => PE_IMPORT_ANALYZER,
-        Some(AnalysisProfile::PreThumbIt) => I386_GO_CALL_ANALYZER,
-        Some(AnalysisProfile::PreArm32Transfers) => THUMB_IT_ANALYZER,
-        Some(AnalysisProfile::PreArm32Parallel) => ARM32_TRANSFERS_ANALYZER,
-        Some(AnalysisProfile::PreFunctionBounds) => ARM32_PARALLEL_ANALYZER,
-        Some(AnalysisProfile::PreBoundedDispatch) => FUNCTION_BOUNDS_ANALYZER,
-        Some(AnalysisProfile::PreExtendedDispatch) => BOUNDED_DISPATCH_ANALYZER,
-        Some(AnalysisProfile::PreMachoCleanup) => EXTENDED_DISPATCH_ANALYZER,
-        Some(AnalysisProfile::MachoEarlyStackFailure) => MACHO_EARLY_STACK_FAILURE_ANALYZER,
-        Some(AnalysisProfile::PreAarch64CalleeWrites) => MACHO_ACTION_PAD_ANALYZER,
-        Some(AnalysisProfile::PrePeFh4Rethrows) => PE_HANDLER_KIND_ANALYZER,
-        Some(AnalysisProfile::I386Abi) => PE_I386_ABI_ANALYZER,
-        Some(
-            AnalysisProfile::PreMipsO32
-            | AnalysisProfile::PrePeExceptionScopes
-            | AnalysisProfile::PreVerifiedPeHandlers
-            | AnalysisProfile::PrePeFh4
-            | AnalysisProfile::PrePeSwitchBounds
-            | AnalysisProfile::PrePeRemappedSwitches
-            | AnalysisProfile::PrePeDispatchReentry
-            | AnalysisProfile::PreGoPanicRecovery
-            | AnalysisProfile::PreMachoTypedLsda
-            | AnalysisProfile::PreXbeKernelImports
-            | AnalysisProfile::PrePeUnwindInCode
-            | AnalysisProfile::Current,
-        ) => MACHO_CLEANUP_ANALYZER,
-        None => concat!(
-            env!("CARGO_PKG_VERSION"),
-            "+reachable-disassembly-unpinned-v17",
-            crate::fork_revision!()
-        ),
-    };
     // Readers of legacy or read-only stores can still verify manifests directly.
     let lookup = lock_lookup(dir).ok();
     let stamp = lookup
@@ -3580,7 +2868,7 @@ fn best_function_dir_manifest(
             if &record.stamp != stamp
                 || record.binary_id != binary_id
                 || record.address != address
-                || record.analyzer_version != version
+                || record.analyzer_version != ANALYZER
                 || record.loader_profile != LOADER_PROFILE
                 || record.requested != budget
                 || validate_binary_id(&record.artifact_id).is_err()
@@ -3589,7 +2877,7 @@ fn best_function_dir_manifest(
             }
             if let Ok(path) = pinned_graph_path(dir, &record.artifact_id)
                 && let Ok(saved) = open_graph(path, false)
-                && current_manifest(&saved.manifest, binary_id, address, profile)
+                && current_manifest(&saved.manifest, binary_id, address)
                 && satisfies_budget(&saved.manifest, requested, exact_limits)
                 && saved.contains_blocks(dir)
             {
@@ -3627,7 +2915,7 @@ fn best_function_dir_manifest(
             continue;
         };
         let manifest = &saved.manifest;
-        if !current_manifest(manifest, binary_id, address, profile) {
+        if !current_manifest(manifest, binary_id, address) {
             continue;
         }
         if !saved.contains_blocks(dir) {
@@ -3662,7 +2950,7 @@ fn best_function_dir_manifest(
                 },
                 binary_id: binary_id.to_owned(),
                 address,
-                analyzer_version: version.to_owned(),
+                analyzer_version: ANALYZER.to_owned(),
                 loader_profile: LOADER_PROFILE.to_owned(),
                 requested: budget,
                 artifact_id,
@@ -3689,21 +2977,20 @@ pub fn cached_function(
     address: u64,
     limits: Limits,
 ) -> Result<Option<SavedFunction>> {
-    cached_graph_with_profile(root, binary_id, address, limits, AnalysisProfile::Current)?
+    cached_graph(root, binary_id, address, limits)?
         .map(|saved| saved_from_manifest(&saved.manifest, &saved.artifact_id, &saved.path))
         .transpose()
 }
 
-pub(crate) fn cached_graph_with_profile(
+pub(crate) fn cached_graph(
     root: &Path,
     binary_id: &str,
     address: u64,
     limits: Limits,
-    profile: AnalysisProfile,
 ) -> Result<Option<StoredGraph>> {
     let dir = function_dir(root, binary_id, address)?;
     Ok(
-        best_manifest_with_limits(&dir, binary_id, address, Some(limits), Some(profile), false)?
+        best_manifest_with_limits(&dir, binary_id, address, Some(limits), false)?
             .filter(|found| trust::admits(root, &found.artifact_id)),
     )
 }
@@ -3715,14 +3002,13 @@ pub(crate) fn cached_graph_with_exact_limits(
     binary_id: &str,
     address: u64,
     limits: Limits,
-    profile: AnalysisProfile,
 ) -> Result<Option<StoredGraph>> {
     let dir = function_dir(root, binary_id, address)?;
     // Under the recompute policy a graph of a store this installation did
     // not produce is a miss unless this process computed it: the caller
     // analyses the input bytes again (see `trust`).
     Ok(
-        best_manifest_with_limits(&dir, binary_id, address, Some(limits), Some(profile), true)?
+        best_manifest_with_limits(&dir, binary_id, address, Some(limits), true)?
             .filter(|found| trust::admits(root, &found.artifact_id)),
     )
 }
@@ -3895,23 +3181,21 @@ fn invalidate_lookup_hints(lookup: &Path) -> Result<()> {
 }
 
 pub fn save_function(root: &Path, binary_id: &str, graph: &FunctionGraph) -> Result<SavedFunction> {
-    stage_function(root, binary_id, graph, AnalysisProfile::Current)?.publish()
+    stage_function(root, binary_id, graph)?.publish()
 }
 
 pub(crate) fn stage_function(
     root: &Path,
     binary_id: &str,
     graph: &FunctionGraph,
-    profile: AnalysisProfile,
 ) -> Result<StagedFunction> {
-    stage_function_unflushed(root, binary_id, graph, profile)?.sync()
+    stage_function_unflushed(root, binary_id, graph)?.sync()
 }
 
 pub(crate) fn stage_function_unflushed(
     root: &Path,
     binary_id: &str,
     graph: &FunctionGraph,
-    profile: AnalysisProfile,
 ) -> Result<UnflushedFunction> {
     validate_graph_metadata(graph)?;
     let dir = function_dir(root, binary_id, graph.entry)?;
@@ -3925,7 +3209,7 @@ pub(crate) fn stage_function_unflushed(
     mac_private_created_file(&file)?;
 
     let mut writer = BufWriter::new(file);
-    let encoded = encode_graph(&mut writer, binary_id, graph, profile)?;
+    let encoded = encode_graph(&mut writer, binary_id, graph)?;
     // This process computed the graph, so its ID authenticates the pack.
     trust::attest(&encoded.manifest_digest);
     semantic_pack::append_graph_manifest(
@@ -3956,29 +3240,21 @@ pub(crate) fn stage_function_batch(
     root: &Path,
     binary_id: &str,
     graph: &FunctionGraph,
-    profile: AnalysisProfile,
 ) -> Result<(String, Option<batch_pack::Staged>)> {
-    stage_function_in_batch(root, binary_id, graph, profile, true)
+    stage_function_in_batch(root, binary_id, graph, true)
 }
 
 pub(crate) fn stage_function_in_batch(
     root: &Path,
     binary_id: &str,
     graph: &FunctionGraph,
-    profile: AnalysisProfile,
     check_published: bool,
 ) -> Result<(String, Option<batch_pack::Staged>)> {
     validate_graph_metadata(graph)?;
-    // Graphs of the function-bounds profile (sweeps v46 and later) are
-    // stored in the compact encoding of `graph_codec`, from which a reader
-    // rebuilds the pack without the input.
-    let compact = profile.recovers_function_bounds();
+    // Graphs are stored in the compact encoding of `graph_codec`, from
+    // which a reader rebuilds the pack without the input.
     let mut encoder = batch_pack::EntryEncoder::new();
-    let encoded = if compact {
-        encode_graph(&mut std::io::sink(), binary_id, graph, profile)?
-    } else {
-        encode_graph(&mut encoder, binary_id, graph, profile)?
-    };
+    let encoded = encode_graph(&mut std::io::sink(), binary_id, graph)?;
     trust::attest(&encoded.manifest_digest);
     // A pack file with this ID is read before any container. Publish
     // nothing that a damaged file would shadow.
@@ -3990,19 +3266,17 @@ pub(crate) fn stage_function_in_batch(
             return Ok((encoded.manifest_digest, None));
         }
     }
-    if compact {
-        if graph.exception_cleanup.is_some()
-            && derived::within_limits(graph)
-            && let Some(staged) = indexed_graph::stage(graph, &encoded)?
-        {
-            return Ok((encoded.manifest_digest, Some(staged)));
-        }
-        if let Some(staged) = derived::stage(graph, &encoded.manifest_digest)? {
-            return Ok((encoded.manifest_digest, Some(staged)));
-        }
-        // A graph the encoding does not reproduce is stored as its pack.
-        encode_graph(&mut encoder, binary_id, graph, profile)?;
+    if graph.exception_cleanup.is_some()
+        && derived::within_limits(graph)
+        && let Some(staged) = indexed_graph::stage(graph, &encoded)?
+    {
+        return Ok((encoded.manifest_digest, Some(staged)));
     }
+    if let Some(staged) = derived::stage(graph, &encoded.manifest_digest)? {
+        return Ok((encoded.manifest_digest, Some(staged)));
+    }
+    // A graph the encoding does not reproduce is stored as its pack.
+    encode_graph(&mut encoder, binary_id, graph)?;
     let staged = encoder.finish(
         graph.entry,
         batch_pack::Kind::Graph,
@@ -4056,7 +3330,6 @@ fn encode_graph(
     writer: &mut impl Write,
     binary_id: &str,
     graph: &FunctionGraph,
-    profile: AnalysisProfile,
 ) -> Result<EncodedGraph> {
     let new_status = serde_json::to_value(&graph.status)?;
     let mut block_index = Vec::with_capacity(graph.block_count());
@@ -4091,13 +3364,7 @@ fn encode_graph(
     let manifest = Manifest {
         store_version: STORE_VERSION,
         binary_id: binary_id.to_owned(),
-        analyzer_version: analyzer_version(
-            profile,
-            &graph.format,
-            &graph.architecture,
-            graph.arm_mode,
-        )
-        .to_owned(),
+        analyzer_version: ANALYZER.to_owned(),
         loader_profile: executable_loader_profile(&graph.format).to_owned(),
         limits: graph.limits,
         schema_version: graph.schema_version,
@@ -4856,16 +4123,16 @@ pub fn saved_function_count(root: &Path, binary_id: &str, max: usize) -> Result<
     Ok((addresses.len().min(max), truncated))
 }
 
-/// Graphs a sweep of profile v46 or later publishes are stored in the
-/// compact encoding of [`crate::graph_codec`]. A batch container keeps the
-/// graph's artifact ID, a header with the stream lengths, and the streams.
-/// A reader decodes the graph, writes its JSON manifest and blocks again,
-/// and serves them only if the manifest has the pinned artifact ID. Neither
-/// the input binary nor its snapshot is read, and the bytes served are those
-/// the graph's own pack file would hold. A mismatch means the container was
-/// damaged (or that the external decoder of the encoding's instruction
-/// model now spells an instruction differently, which a test of that model
-/// guards); it is reported, never served.
+/// Graphs a sweep publishes are stored in the compact encoding of
+/// [`crate::graph_codec`]. A batch container keeps the graph's artifact ID, a
+/// header with the stream lengths, and the streams. A reader decodes the graph,
+/// writes its JSON manifest and blocks again, and serves them only if the
+/// manifest has the pinned artifact ID. Neither the input binary nor its
+/// snapshot is read, and the bytes served are those the graph's own pack file
+/// would hold. A mismatch means the container was damaged (or that the external
+/// decoder of the encoding's instruction model now spells an instruction
+/// differently, which a test of that model guards); it is reported, never
+/// served.
 mod derived {
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -5012,70 +4279,7 @@ mod derived {
             "the graph stored at 0x{address:x} exceeds its analysis limits"
         );
         let mut pack = Vec::new();
-        let mut encoded = encode_graph(&mut pack, binary_id, &graph, AnalysisProfile::Current)?;
-        // Compact graphs store the block payload independently of the analyzer
-        // name. Only an exact manifest digest can select an alternate profile.
-        if encoded.manifest_digest != artifact_id {
-            let alternatives: &[AnalysisProfile] = match encoded.manifest.analyzer_version.as_str()
-            {
-                FUNCTION_BOUNDS_ANALYZER
-                    if graph.format == "macho" && graph.architecture == "x86_64" =>
-                {
-                    &[AnalysisProfile::MachoEarlyStackFailure]
-                }
-                EXTENDED_DISPATCH_ANALYZER
-                | MACHO_CLEANUP_ANALYZER
-                | GO_PANIC_RECOVERY_ANALYZER
-                | MACHO_TYPED_LSDA_ANALYZER
-                | MACHO_ACTION_PAD_ANALYZER
-                | MACHO_CALLEE_WRITES_ANALYZER
-                | XBE_KERNEL_IMPORT_ANALYZER
-                | MIPS_O32_ANALYZER
-                | PE_EXCEPTION_ANALYZER
-                | VERIFIED_PE_HANDLER_ANALYZER
-                | PE_FH4_ANALYZER
-                | PE_HANDLER_KIND_ANALYZER
-                | PE_FH4_RETHROW_ANALYZER
-                | PE_UNWIND_IN_CODE_ANALYZER
-                | PE_SWITCH_BOUNDS_ANALYZER
-                | PE_REMAPPED_SWITCH_ANALYZER
-                | PE_DISPATCH_REENTRY_ANALYZER
-                | ELF_X64_EH_ANALYZER => &[
-                    AnalysisProfile::PrePeUnwindInCode,
-                    AnalysisProfile::I386Abi,
-                    AnalysisProfile::PreAarch64CalleeWrites,
-                    AnalysisProfile::PrePeFh4Rethrows,
-                    AnalysisProfile::PreXbeKernelImports,
-                    AnalysisProfile::PreMachoTypedLsda,
-                    AnalysisProfile::PreGoPanicRecovery,
-                    AnalysisProfile::PrePeFh4,
-                    AnalysisProfile::PrePeSwitchBounds,
-                    AnalysisProfile::PrePeRemappedSwitches,
-                    AnalysisProfile::PrePeDispatchReentry,
-                    AnalysisProfile::PreVerifiedPeHandlers,
-                    AnalysisProfile::PrePeExceptionScopes,
-                    AnalysisProfile::PreMipsO32,
-                    AnalysisProfile::PreMachoCleanup,
-                    AnalysisProfile::PreExtendedDispatch,
-                    AnalysisProfile::PreBoundedDispatch,
-                ],
-                _ => &[],
-            };
-            for &profile in alternatives {
-                let version =
-                    analyzer_version(profile, &graph.format, &graph.architecture, graph.arm_mode);
-                if encoded.manifest.analyzer_version == version {
-                    continue;
-                }
-                encoded.manifest.analyzer_version = version.to_owned();
-                encoded.encoded_manifest = serde_json::to_vec(&encoded.manifest)?;
-                encoded.manifest_digest =
-                    format!("{:x}", Sha256::digest(&encoded.encoded_manifest));
-                if encoded.manifest_digest == artifact_id {
-                    break;
-                }
-            }
-        }
+        let encoded = encode_graph(&mut pack, binary_id, &graph)?;
         ensure!(
             encoded.manifest_digest == artifact_id,
             "the graph stored at 0x{address:x} does not reproduce its pinned artifact ID \
@@ -5596,16 +4800,7 @@ mod tests {
                 .artifact_id,
             newer.artifact_id
         );
-        assert!(
-            cached_graph_with_exact_limits(
-                &root,
-                &binary_id,
-                richer.entry,
-                roomy,
-                AnalysisProfile::Current,
-            )?
-            .is_none()
-        );
+        assert!(cached_graph_with_exact_limits(&root, &binary_id, richer.entry, roomy,)?.is_none());
         // A different budget can reuse the globally preferred graph when it fits.
         assert_eq!(
             cached_function(
@@ -5666,14 +4861,8 @@ mod tests {
         exact.limits = roomy;
         let exact = save_function(&root, &binary_id, &exact)?;
         for _ in 0..2 {
-            let cached = cached_graph_with_exact_limits(
-                &root,
-                &binary_id,
-                richer.entry,
-                roomy,
-                AnalysisProfile::Current,
-            )?
-            .context("expected the graph pinned to the requested limits")?;
+            let cached = cached_graph_with_exact_limits(&root, &binary_id, richer.entry, roomy)?
+                .context("expected the graph pinned to the requested limits")?;
             assert_eq!(cached.artifact_id()?, exact.artifact_id);
             assert_eq!(
                 cached_function(&root, &binary_id, richer.entry, roomy)?
@@ -5776,16 +4965,7 @@ mod tests {
             .to_string()
             .contains("stored function identity does not match request")
         );
-        assert!(
-            cached_graph_with_profile(
-                &root,
-                &other_binary,
-                address,
-                graph.limits,
-                AnalysisProfile::Current,
-            )?
-            .is_none()
-        );
+        assert!(cached_graph(&root, &other_binary, address, graph.limits,)?.is_none());
 
         let mut changed_manifest = original_pack.clone();
         changed_manifest[length as usize] = b' ';
@@ -5826,14 +5006,8 @@ mod tests {
         let mut changed_block = original_pack;
         changed_block[0] = b' ';
         fs::write(&pack, changed_block)?;
-        let cached = cached_graph_with_profile(
-            &root,
-            &binary_id,
-            address,
-            graph.limits,
-            AnalysisProfile::Current,
-        )?
-        .context("expected graph selection before its block verification")?;
+        let cached = cached_graph(&root, &binary_id, address, graph.limits)?
+            .context("expected graph selection before its block verification")?;
         assert_eq!(cached.artifact_id()?, saved.artifact_id);
         assert!(
             cached
@@ -6085,229 +5259,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn current_macho_arm64_lookup_rejects_an_older_analyzer_pin() -> Result<()> {
-        use crate::strings::{fixtures, import_fixture};
-        let scratch = fixtures::Scratch::new("current-macho-arm64-profile");
-        let binary = import_fixture(
-            &scratch.0,
-            include_bytes!("../tests/fixtures/macho_catch/lld-arm64-catch"),
-        );
-        let snapshot = open_snapshot(&scratch.0, &binary)?;
-        let image =
-            crate::native_view::ImageSource::resolve_in_store(&scratch.0, &snapshot)?.open()?;
-        let address = image.info.entry.context("fixture entry")?;
-        let limits = Limits {
-            max_instructions: 128,
-            max_blocks: 32,
-        };
-        let old_graph = crate::analysis::analyze_function_with_profile(
-            &image,
-            address,
-            limits,
-            AnalysisProfile::PreAarch64CalleeWrites,
-            None,
-        )?;
-        let saved = stage_function(
-            &scratch.0,
-            &binary,
-            &old_graph,
-            AnalysisProfile::PreAarch64CalleeWrites,
-        )?
-        .publish()?;
-        let stored_old = cached_graph_with_profile(
-            &scratch.0,
-            &binary,
-            address,
-            limits,
-            AnalysisProfile::PreAarch64CalleeWrites,
-        )?
-        .context("old analyzer must still reopen its graph")?;
-        assert_eq!(stored_old.artifact_id, saved.artifact_id);
-        assert!(cached_function(&scratch.0, &binary, address, limits)?.is_none());
-
-        let current = save_function(
-            &scratch.0,
-            &binary,
-            &crate::analysis::analyze_function(&image, address, limits)?,
-        )?;
-        assert_ne!(current.artifact_id, saved.artifact_id);
-        let cached = cached_function(&scratch.0, &binary, address, limits)?
-            .context("current analyzer must find its fresh graph")?;
-        assert_eq!(cached.artifact_id, current.artifact_id);
-        assert_eq!(
-            read_function_page_artifact(
-                &scratch.0,
-                &binary,
-                address,
-                0,
-                1,
-                Some(&saved.artifact_id)
-            )?
-            .analyzer_version,
-            MACHO_ACTION_PAD_ANALYZER
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn compact_intel_macho_graphs_reproduce_both_analyzer_pins_without_input() -> Result<()> {
-        use crate::strings::{fixtures, import_fixture};
-        const ENTRY: u64 = 0x400100;
-        let root = fixtures::Scratch::new("compact-macho-profiles");
-        let separate = fixtures::Scratch::new("compact-macho-reference");
-        let binary_id = import_fixture(&root.0, &fixtures::elf64());
-        let snapshot = open_snapshot(&root.0, &binary_id)?;
-        let image =
-            crate::native_view::ImageSource::resolve_in_store(&root.0, &snapshot)?.open()?;
-        // Exercise the same x86-64 instruction payload under the two Mach-O
-        // manifest profiles. The compact reader only has this payload and pin.
-        let mut graph = crate::analysis::analyze_function_with_profile(
-            &image,
-            ENTRY,
-            Limits {
-                max_instructions: 64,
-                max_blocks: 16,
-            },
-            AnalysisProfile::Current,
-            None,
-        )?;
-        graph.format = "macho".to_owned();
-        drop(image);
-
-        let publish = |staged| -> Result<()> {
-            let mut writer = batch_pack::BatchWriter::new(&root.0, &binary_id)?;
-            writer.append(staged)?;
-            writer.commit()?;
-            Ok(())
-        };
-        let mut rows = Vec::new();
-        for (profile, version) in [
-            (AnalysisProfile::Current, FUNCTION_BOUNDS_ANALYZER),
-            (
-                AnalysisProfile::MachoEarlyStackFailure,
-                MACHO_EARLY_STACK_FAILURE_ANALYZER,
-            ),
-        ] {
-            let (pin, planned) = stage_function_batch(&root.0, &binary_id, &graph, profile)?;
-            publish(planned.context("missing staged compact graph")?)?;
-            let expected = stage_function(&separate.0, &binary_id, &graph, profile)?.publish()?;
-            assert_eq!(pin, expected.artifact_id);
-            let expected_pack = fs::read(expected.manifest_path)?;
-            let container = batch_pack::directory(&root.0, &binary_id)?;
-            let located = batch_pack::find(&container, ENTRY, batch_pack::Kind::Graph, Some(&pin))?;
-            assert_eq!(located.len(), 1);
-            assert!(located[0].is_derived());
-            rows.push((pin, version, expected_pack));
-        }
-        assert_ne!(rows[0].0, rows[1].0);
-
-        let damaged_pin = "f".repeat(64);
-        publish(derived::stage(&graph, &damaged_pin)?.context("missing staged wrong-pin graph")?)?;
-        let mut permissions = fs::metadata(&snapshot)?.permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        permissions.set_readonly(false);
-        fs::set_permissions(&snapshot, permissions)?;
-        fs::remove_file(&snapshot)?;
-        assert!(open_snapshot(&root.0, &binary_id).is_err());
-        batch_pack::clear_caches();
-
-        for (pin, version, expected_pack) in rows {
-            let page = read_function_page_artifact(&root.0, &binary_id, ENTRY, 0, 1, Some(&pin))?;
-            assert_eq!(page.artifact_id, pin);
-            assert_eq!(page.analyzer_version, version);
-            assert_eq!(page.loader_profile, "macho-loader-v2");
-            assert_eq!(
-                export_function_pack(&root.0, &binary_id, ENTRY, &pin, 1 << 24)?,
-                expected_pack
-            );
-        }
-        let error =
-            read_function_page_artifact(&root.0, &binary_id, ENTRY, 0, 1, Some(&damaged_pin))
-                .err()
-                .context("a compact entry with the wrong pin must be rejected")?;
-        assert!(format!("{error:#}").contains("does not reproduce its pinned artifact ID"));
-        Ok(())
-    }
-
-    /// PE x64 graphs of sweeps v112 to v123 (`PrePeUnwindInCode`) keep the
-    /// analyzer id they were saved with; `Current` (sweep v124, one-function
-    /// commands), which also reads unwind records in read-only code, has its
-    /// own. Both compact pins are reproduced from the container alone. Every
-    /// other format and architecture names the same analyzer under both.
-    #[test]
-    fn pe_x64_unwind_in_code_has_its_own_analyzer_and_earlier_pins_still_read() -> Result<()> {
-        use crate::strings::{fixtures, import_fixture};
-        const ENTRY: u64 = 0x400100;
-        assert_eq!(
-            analyzer_version(AnalysisProfile::PrePeUnwindInCode, "pe", "x86_64", None),
-            PE_FH4_RETHROW_ANALYZER
-        );
-        assert_eq!(
-            analyzer_version(AnalysisProfile::Current, "pe", "x86_64", None),
-            PE_UNWIND_IN_CODE_ANALYZER
-        );
-        for (format, architecture) in [
-            ("pe", "aarch64"),
-            ("pe", "i386"),
-            ("elf", "x86_64"),
-            ("macho", "aarch64"),
-            ("macho", "x86_64"),
-            ("xbe", "i386"),
-        ] {
-            assert_eq!(
-                analyzer_version(
-                    AnalysisProfile::PrePeUnwindInCode,
-                    format,
-                    architecture,
-                    None
-                ),
-                analyzer_version(AnalysisProfile::Current, format, architecture, None),
-                "{format} {architecture}"
-            );
-        }
-
-        let root = fixtures::Scratch::new("compact-pe-unwind-profiles");
-        let separate = fixtures::Scratch::new("compact-pe-unwind-reference");
-        let binary_id = import_fixture(&root.0, &fixtures::elf64());
-        let snapshot = open_snapshot(&root.0, &binary_id)?;
-        let image =
-            crate::native_view::ImageSource::resolve_in_store(&root.0, &snapshot)?.open()?;
-        let mut graph = crate::analysis::analyze_function_with_profile(
-            &image,
-            ENTRY,
-            Limits {
-                max_instructions: 64,
-                max_blocks: 16,
-            },
-            AnalysisProfile::Current,
-            None,
-        )?;
-        graph.format = "pe".to_owned();
-        drop(image);
-        let mut rows = Vec::new();
-        for (profile, version) in [
-            (AnalysisProfile::Current, PE_UNWIND_IN_CODE_ANALYZER),
-            (AnalysisProfile::PrePeUnwindInCode, PE_FH4_RETHROW_ANALYZER),
-        ] {
-            let (pin, planned) = stage_function_batch(&root.0, &binary_id, &graph, profile)?;
-            let mut writer = batch_pack::BatchWriter::new(&root.0, &binary_id)?;
-            writer.append(planned.context("missing staged compact graph")?)?;
-            writer.commit()?;
-            let expected = stage_function(&separate.0, &binary_id, &graph, profile)?.publish()?;
-            assert_eq!(pin, expected.artifact_id);
-            rows.push((pin, version));
-        }
-        assert_ne!(rows[0].0, rows[1].0);
-        batch_pack::clear_caches();
-        for (pin, version) in rows {
-            let page = read_function_page_artifact(&root.0, &binary_id, ENTRY, 0, 1, Some(&pin))?;
-            assert_eq!(page.artifact_id, pin);
-            assert_eq!(page.analyzer_version, version);
-        }
-        Ok(())
-    }
-
     /// A sweep graph is stored in the compact encoding and read from the
     /// container alone: with the input snapshot gone or changed, the reader
     /// returns the bytes of the graph's own pack file, as a pack-file store
@@ -6326,13 +5277,7 @@ mod tests {
             let snapshot = open_snapshot(root, binary_id)?;
             let image =
                 crate::native_view::ImageSource::resolve_in_store(root, &snapshot)?.open()?;
-            crate::analysis::analyze_function_with_profile(
-                &image,
-                MAIN,
-                limits,
-                AnalysisProfile::Current,
-                None,
-            )
+            crate::analysis::analyze_function(&image, MAIN, limits)
         };
         let publish = |root: &Path, binary_id: &str, staged: batch_pack::Staged| -> Result<()> {
             let mut writer = batch_pack::BatchWriter::new(root, binary_id)?;
@@ -6348,8 +5293,7 @@ mod tests {
         let files = fixtures::Scratch::new("compact-files");
         let binary_id = import_fixture(&files.0, &fixtures::elf64());
         let graph = analyze(&files.0, &binary_id)?;
-        let saved =
-            stage_function(&files.0, &binary_id, &graph, AnalysisProfile::Current)?.publish()?;
+        let saved = stage_function(&files.0, &binary_id, &graph)?.publish()?;
         let pack_file = fs::read(graph_pack_path(
             &function_dir(&files.0, &binary_id, MAIN)?,
             &saved.artifact_id,
@@ -6357,8 +5301,7 @@ mod tests {
 
         let intact = fixtures::Scratch::new("compact-intact");
         assert_eq!(import_fixture(&intact.0, &fixtures::elf64()), binary_id);
-        let (pin, staged) =
-            stage_function_batch(&intact.0, &binary_id, &graph, AnalysisProfile::Current)?;
+        let (pin, staged) = stage_function_batch(&intact.0, &binary_id, &graph)?;
         assert_eq!(pin, saved.artifact_id);
         let staged = staged.context("a new graph is staged")?;
         publish(&intact.0, &binary_id, staged)?;
@@ -6438,8 +5381,7 @@ mod tests {
         // Nor does an unpinned lookup serve it as a graph of that function.
         batch_pack::clear_caches();
         assert!(
-            cached_graph_with_profile(&other.0, &other_id, MAIN, limits, AnalysisProfile::Current)
-                .map_or(true, |saved| saved.is_none())
+            cached_graph(&other.0, &other_id, MAIN, limits).map_or(true, |saved| saved.is_none())
         );
 
         // The analysis recipe an unreleased build stored is refused with an
@@ -6556,16 +5498,13 @@ mod tests {
             .evidence
             .ordinary_block_count = 0;
         assert!(save_function(&files.0, &binary_id, &invalid).is_err());
-        assert!(
-            stage_function_batch(&files.0, &binary_id, &invalid, AnalysisProfile::Current).is_err()
-        );
+        assert!(stage_function_batch(&files.0, &binary_id, &invalid).is_err());
 
         let pinned = save_function(&files.0, &binary_id, &graph)?.artifact_id;
         let reference = export_function_pack(&files.0, &binary_id, ENTRY, &pinned, 1 << 24)?;
         let batch = fixtures::Scratch::new("fh4-compact-graph");
         assert_eq!(import_fixture(&batch.0, &fixture), binary_id);
-        let (id, staged) =
-            stage_function_batch(&batch.0, &binary_id, &graph, AnalysisProfile::Current)?;
+        let (id, staged) = stage_function_batch(&batch.0, &binary_id, &graph)?;
         assert_eq!(id, pinned);
         let mut writer = batch_pack::BatchWriter::new(&batch.0, &binary_id)?;
         writer.append(staged.context("compact FH4 graph was staged")?)?;
@@ -6615,7 +5554,7 @@ mod tests {
     }
 
     #[test]
-    fn arm64_compact_graphs_reopen_with_all_dispatch_analyzer_manifests() -> Result<()> {
+    fn arm64_compact_graph_reopens_offline() -> Result<()> {
         use crate::strings::{fixtures, import_fixture};
 
         let mut elf = fixtures::elf64_code(&0xd65f_03c0u32.to_le_bytes());
@@ -6631,56 +5570,29 @@ mod tests {
                 max_blocks: 16,
             },
         )?;
-        let mut pins = Vec::new();
-        for (profile, version) in [
-            (
-                AnalysisProfile::PreBoundedDispatch,
-                FUNCTION_BOUNDS_ANALYZER,
-            ),
-            (
-                AnalysisProfile::PreExtendedDispatch,
-                BOUNDED_DISPATCH_ANALYZER,
-            ),
-            (
-                AnalysisProfile::PreGoPanicRecovery,
-                EXTENDED_DISPATCH_ANALYZER,
-            ),
-            (AnalysisProfile::Current, GO_PANIC_RECOVERY_ANALYZER),
-        ] {
-            let (pin, staged) = stage_function_batch(&scratch.0, &id, &graph, profile)?;
-            let mut writer = batch_pack::BatchWriter::new(&scratch.0, &id)?;
-            writer.append(staged.context("ARM64 graph should use the compact encoding")?)?;
-            writer.commit()?;
-            pins.push((pin, version));
-        }
-        assert_eq!(
-            pins.iter()
-                .map(|(pin, _)| pin)
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
-            pins.len()
-        );
+        let (pin, staged) = stage_function_batch(&scratch.0, &id, &graph)?;
+        let mut writer = batch_pack::BatchWriter::new(&scratch.0, &id)?;
+        writer.append(staged.context("ARM64 graph should use the compact encoding")?)?;
+        writer.commit()?;
         let mut permissions = fs::metadata(&snapshot)?.permissions();
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         fs::set_permissions(&snapshot, permissions)?;
         fs::remove_file(&snapshot)?;
-        for (pin, version) in pins {
-            let (loaded, loaded_pin) =
-                load_function_graph(&scratch.0, &id, graph.entry, Some(&pin), 64, 16)?;
-            assert_eq!(loaded_pin, pin);
-            assert!(crate::graph_codec::same_graph(&loaded, &graph, true));
-            assert_eq!(
-                read_function_page_artifact(&scratch.0, &id, graph.entry, 0, 16, Some(&pin))?
-                    .analyzer_version,
-                version
-            );
-        }
+        let (loaded, loaded_pin) =
+            load_function_graph(&scratch.0, &id, graph.entry, Some(&pin), 64, 16)?;
+        assert_eq!(loaded_pin, pin);
+        assert!(crate::graph_codec::same_graph(&loaded, &graph, true));
+        assert_eq!(
+            read_function_page_artifact(&scratch.0, &id, graph.entry, 0, 16, Some(&pin))?
+                .analyzer_version,
+            ANALYZER
+        );
         Ok(())
     }
 
     #[test]
-    fn mips_compact_graph_reopens_v53_and_v54_pins_offline() -> Result<()> {
+    fn mips_compact_graph_reopens_offline() -> Result<()> {
         use crate::strings::{fixtures, import_fixture};
 
         let scratch = fixtures::Scratch::new("compact-mips-o32");
@@ -6703,42 +5615,26 @@ mod tests {
             max_instructions: 64,
             max_blocks: 16,
         };
-        let mut pins = Vec::new();
-        for (profile, version) in [
-            (AnalysisProfile::PreMipsO32, MIPS_DELAY_ANALYZER),
-            (AnalysisProfile::Current, MIPS_O32_ANALYZER),
-        ] {
-            let graph = crate::analysis::analyze_function_with_profile(
-                &image,
-                0x8001_0000,
-                limits,
-                profile,
-                None,
-            )?;
-            let (pin, staged) = stage_function_batch(&scratch.0, &id, &graph, profile)?;
-            let mut writer = batch_pack::BatchWriter::new(&scratch.0, &id)?;
-            writer.append(staged.context("MIPS graph should use the compact encoding")?)?;
-            writer.commit()?;
-            pins.push((pin, version, graph));
-        }
+        let graph = crate::analysis::analyze_function(&image, 0x8001_0000, limits)?;
+        let (pin, staged) = stage_function_batch(&scratch.0, &id, &graph)?;
+        let mut writer = batch_pack::BatchWriter::new(&scratch.0, &id)?;
+        writer.append(staged.context("MIPS graph should use the compact encoding")?)?;
+        writer.commit()?;
         drop(image);
-        assert_ne!(pins[0].0, pins[1].0);
         let mut permissions = fs::metadata(&snapshot)?.permissions();
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         fs::set_permissions(&snapshot, permissions)?;
         fs::remove_file(&snapshot)?;
-        for (pin, version, graph) in pins {
-            let (loaded, loaded_pin) =
-                load_function_graph(&scratch.0, &id, graph.entry, Some(&pin), 64, 16)?;
-            assert_eq!(loaded_pin, pin);
-            assert!(crate::graph_codec::same_graph(&loaded, &graph, true));
-            assert_eq!(
-                read_function_page_artifact(&scratch.0, &id, graph.entry, 0, 16, Some(&pin))?
-                    .analyzer_version,
-                version
-            );
-        }
+        let (loaded, loaded_pin) =
+            load_function_graph(&scratch.0, &id, graph.entry, Some(&pin), 64, 16)?;
+        assert_eq!(loaded_pin, pin);
+        assert!(crate::graph_codec::same_graph(&loaded, &graph, true));
+        assert_eq!(
+            read_function_page_artifact(&scratch.0, &id, graph.entry, 0, 16, Some(&pin))?
+                .analyzer_version,
+            ANALYZER
+        );
         Ok(())
     }
 
@@ -6776,12 +5672,7 @@ mod tests {
         let mut times = [Duration::ZERO; 4];
         for graph in &graphs {
             let start = Instant::now();
-            let encoded = encode_graph(
-                &mut std::io::sink(),
-                binary,
-                graph,
-                AnalysisProfile::Current,
-            )?;
+            let encoded = encode_graph(&mut std::io::sink(), binary, graph)?;
             times[0] += start.elapsed();
             let start = Instant::now();
             let compact = crate::graph_codec::encode(graph)?;

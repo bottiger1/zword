@@ -21,9 +21,9 @@ use std::num::NonZeroU64;
 use anyhow::Result;
 
 use super::{
-    AnalysisProfile, AnalysisStatus, CodeSource, ExceptionCallSite, ExceptionClause,
-    ExceptionCleanup, ExceptionCleanupEvidence, FunctionGraph, Image, InstructionSet, Limits,
-    NoReturnRules, StackArguments, analyze_seeded, hex, noreturn_calls, push_warning, resume_calls,
+    AnalysisStatus, CodeSource, ExceptionCallSite, ExceptionClause, ExceptionCleanup,
+    ExceptionCleanupEvidence, FunctionGraph, Image, InstructionSet, Limits, NoReturnRules,
+    StackArguments, analyze_seeded, hex, noreturn_calls, push_warning, resume_calls,
 };
 
 /// Starts a warning of the detached traversal of a function's landing
@@ -168,7 +168,7 @@ fn clauses(
 /// Add the landing pads of the x86-64 ELF function `graph` as detached
 /// blocks with their evidence. A function that is itself a cold part, or
 /// that has no landing pad, is left as it is.
-pub(super) fn append(image: &Image, graph: &mut FunctionGraph, profile: AnalysisProfile) {
+pub(super) fn append(image: &Image, graph: &mut FunctionGraph) {
     if graph.exception_cleanup.is_some() {
         return;
     }
@@ -318,7 +318,6 @@ pub(super) fn append(image: &Image, graph: &mut FunctionGraph, profile: Analysis
                     &[],
                     stops,
                     None,
-                    profile,
                 )
             };
             match decode(&BTreeMap::new()) {

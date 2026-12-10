@@ -6,8 +6,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AnalysisProfile, AnalysisStatus, Block, CodeSource, FunctionGraph, Image, InstructionSet,
-    Limits, NoReturnRules, analyze_seeded, hex, noreturn_calls, push_warning,
+    AnalysisStatus, Block, CodeSource, FunctionGraph, Image, InstructionSet, Limits, NoReturnRules,
+    analyze_seeded, hex, noreturn_calls, push_warning,
 };
 
 pub(crate) const MAX_CLEANUP_ROWS: usize = 128;
@@ -313,22 +313,14 @@ impl CodeSource for CleanupSource<'_> {
 ///
 /// A row without an action is cleanup only. A row with an action names a
 /// pad the personality also enters for a `catch` clause or an exception
-/// specification filter. With `action_pads` (analyzer v32, sweep profiles
-/// v93 and v94) both kinds seed the traversal, so the direct references made
-/// from handler code are in the graph. Earlier analyzers decode cleanup-only
-/// pads and leave the others as rows.
+/// specification filter. Both kinds seed the traversal, so the direct
+/// references made from handler code are in the graph.
 ///
 /// The detached bytes are observed, and the rows that lead to them are
 /// observed metadata. Which pad an exception reaches, the landing registers
 /// and the handler's effects are not modeled, so the function stays partial.
-pub(super) fn append(
-    image: &Image,
-    graph: &mut FunctionGraph,
-    profile: AnalysisProfile,
-    typed: bool,
-    action_pads: bool,
-) {
-    let cleanup = match image.macho_cleanup(graph.entry, typed) {
+pub(super) fn append(image: &Image, graph: &mut FunctionGraph) {
+    let cleanup = match image.macho_cleanup(graph.entry, true) {
         Ok(Some(cleanup)) => cleanup,
         Ok(None) => return,
         Err(reason) => {
@@ -395,11 +387,7 @@ pub(super) fn append(
         return;
     }
     let has_cleanup_pads = !pads.is_empty();
-    let pads: BTreeSet<u64> = if action_pads {
-        rows.iter().filter_map(|row| row.landing_pad).collect()
-    } else {
-        pads
-    };
+    let pads: BTreeSet<u64> = rows.iter().filter_map(|row| row.landing_pad).collect();
     let source = CleanupSource {
         image,
         owner: owner.start..cleanup.code_end,
@@ -498,7 +486,6 @@ pub(super) fn append(
                     &[],
                     stops,
                     None,
-                    profile,
                 )
             };
             match decode(&BTreeMap::new()) {
@@ -549,12 +536,7 @@ pub(super) fn append(
         }
     }
     if has_unmodeled_actions {
-        // Without the action pads decoded, the detached blocks do not cover
-        // every pad. With them, the evidence status is the traversal's; the
-        // function is partial either way.
-        if !action_pads {
-            evidence.status = AnalysisStatus::Partial;
-        }
+        // The evidence status is the traversal's; the function is partial.
         unmodeled(
             graph,
             "Mach-O exception catch and filter actions are unmodeled".to_owned(),

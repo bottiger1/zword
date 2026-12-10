@@ -755,7 +755,7 @@ fn exception_continuations(
         pe_catch::sections(graph)
     } else if !profile.is_legacy() {
         // The landing pads of an x86-64 ELF function, under any current
-        // profile: the graph has them only from `ELF_X64_EH_ANALYZER` on.
+        // profile.
         pe_catch::elf_sections(graph)
     } else {
         Vec::new()

@@ -605,11 +605,11 @@ fn summarize_uncached(image: &Image, key: u64, target: u64, depth: u32) -> Calle
             ..CalleeStack::default()
         };
     }
-    let Ok(graph) = crate::analysis::analyze_function_with_profile(
+    let Ok(graph) = crate::analysis::analyze_function_before_callee_stacks(
         image,
         target,
         SUMMARY_LIMITS,
-        AnalysisProfile::PreXbeKernelImports,
+        AnalysisProfile::Current,
         None,
     ) else {
         return unknown("unanalyzed");

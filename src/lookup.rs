@@ -1133,12 +1133,7 @@ fn publish_graph_and_decompilation(
     } else {
         decompile::profile::for_graph(requested, &graph)
     };
-    let staged = store::stage_function_unflushed(
-        root,
-        binary_id,
-        &graph,
-        analysis::AnalysisProfile::Current,
-    )?;
+    let staged = store::stage_function_unflushed(root, binary_id, &graph)?;
     let graph_id = staged.artifact_id().to_owned();
     drop(graph);
     let publish = || match decompile::pipeline::cached_current_for_graph(

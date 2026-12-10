@@ -2,7 +2,7 @@
 //! 0x1100, as its code map declares.
 
 use super::*;
-use crate::analysis::{AnalysisProfile, AnalysisStatus, Limits};
+use crate::analysis::{AnalysisStatus, Limits};
 use crate::discovery::{DiscoveryLimits, DiscoveryPolicy, discover_with_policy};
 use crate::image::pe_hybrid::CodeArchitecture;
 use crate::strings::fixtures;
@@ -204,17 +204,6 @@ fn analysis_chooses_the_instruction_set_of_the_entry_range() {
     );
     let window = crate::instruction_window::instructions_at(&image, BASE + 0x1000, 1).unwrap();
     assert_eq!(window.architecture, "aarch64");
-    // v70 sweeps analyse as `PreXbeKernelImports`: AArch64 throughout, as
-    // before.
-    let legacy = crate::analysis::analyze_function_with_profile(
-        &image,
-        BASE + 0x1100,
-        limits,
-        AnalysisProfile::PreXbeKernelImports,
-        None,
-    )
-    .unwrap();
-    assert_eq!(legacy.architecture, "aarch64");
 }
 
 #[test]

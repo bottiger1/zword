@@ -2,13 +2,11 @@
 //! analysis.
 //!
 //! An ARM64X image's code map (`crate::image::pe_hybrid`) gives every code
-//! range an architecture: ARM64, ARM64EC or x64. An analysis of such an
-//! image under the current profile (sweep v121 on, and the one-function
-//! commands) decodes a function with the instruction set its entry's range
+//! range an architecture: ARM64, ARM64EC or x64. The analysis of such an
+//! image decodes a function with the instruction set its entry's range
 //! declares, and ends any path that reaches a range of the other
 //! instruction set, or bytes the map gives none: the function is partial
-//! with a warning rather than misdecoded. Earlier sweep profiles analyse
-//! without a scope and keep the graphs they made.
+//! with a warning rather than misdecoded.
 //!
 //! The scope is set for the duration of one `analyze_function_as` call on
 //! the analysing thread (callee proofs and refinement passes run on the

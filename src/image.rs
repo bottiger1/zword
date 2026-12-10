@@ -171,8 +171,8 @@ struct ImageTables {
     pe_x64_fh4_scope_targets: OnceLock<pe_eh::ScopeIndex>,
     /// One row per exception owner and one identification per handler.
     pe_x64_handler_kinds: OnceLock<Result<pe_eh::KindIndex, &'static str>>,
-    /// The same index with unwind records also read from read-only code
-    /// (`AnalysisProfile::Current`; sweep v124 and later PE x64 plans).
+    /// The same index with unwind records also read from read-only code,
+    /// as the analysis reads them.
     pe_x64_handler_kinds_unwind_in_code: OnceLock<Result<pe_eh::KindIndex, &'static str>>,
     /// All original PE x64 .pdata extents, including chained and unclassified rows.
     pe_x64_declared_unwind_ranges: OnceLock<BTreeMap<u64, u64>>,
@@ -3505,9 +3505,9 @@ impl Image {
     /// The error names what was expected of an unidentified handler, of
     /// data that does not decode, or of unwind information that is not read.
     ///
-    /// With `unwind_in_code` (`AnalysisProfile::Current` only), unwind
-    /// records are also read from read-only executable sections where no
-    /// loader write reaches them; every earlier profile refuses them there.
+    /// With `unwind_in_code` (as the analysis reads them), unwind records
+    /// are also read from read-only executable sections where no loader
+    /// write reaches them.
     pub(crate) fn pe_x64_exception_scopes_by_kind(
         &self,
         address: u64,

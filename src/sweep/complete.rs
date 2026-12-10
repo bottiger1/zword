@@ -738,7 +738,6 @@ impl SweepRunner {
         // publication groups and another group to overlap their work.
         let pipeline = export.is_some()
             && self.batched
-            && self.context.analysis_profile.recovers_function_bounds()
             && options.max_candidates.is_none()
             && workers > 1
             && self.addresses.len() > 2 * MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES;
@@ -817,7 +816,6 @@ impl SweepRunner {
         let bulk_writer = if !use_pipeline
             && count <= 2 * bulk_group_rows
             && self.context.no_published_candidates
-            && self.context.analysis_profile.recovers_function_bounds()
             && options.max_candidates.is_none()
             && options.time_budget.is_none()
             && options.cancel.is_none()
@@ -1816,15 +1814,12 @@ impl SweepRunner {
             },
         ) = self.assemble_publication(group, export.is_some(), None)?;
         let mut claims = claims.into_iter();
-        let publication_rows = if self.containers
-            && self.batched
-            && self.context.analysis_profile.recovers_function_bounds()
-            && rows.len() > MAX_SWEEP_SLICE_CANDIDATES
-        {
-            rows.len()
-        } else {
-            MAX_SWEEP_SLICE_CANDIDATES
-        };
+        let publication_rows =
+            if self.containers && self.batched && rows.len() > MAX_SWEEP_SLICE_CANDIDATES {
+                rows.len()
+            } else {
+                MAX_SWEEP_SLICE_CANDIDATES
+            };
         // The capsule draft's archive file sync is already deferred.
         // Keep ordinary tee buffering and its final validation in this case.
         let mut early = if rows.len() <= publication_rows && !inline_draft_barriers(&self.root) {

@@ -11,11 +11,11 @@ use iced_x86::{
 };
 
 use super::{
-    AnalysisProfile, AnalysisStatus, CodeSource, ExceptionCallSite, ExceptionCleanup,
-    ExceptionCleanupEvidence, FunctionGraph, Image, InstructionSet, Limits, NoReturnRules,
-    PeCatchClause, PeExceptionScopeEvidence, PeExceptionScopeWitness, PeExceptionTermination,
-    PeFh4Catch, PeFh4Evidence, PeFh4UnwindAction, analyze_seeded, annotate_pe_imports, hex,
-    noreturn_calls, push_warning,
+    AnalysisStatus, CodeSource, ExceptionCallSite, ExceptionCleanup, ExceptionCleanupEvidence,
+    FunctionGraph, Image, InstructionSet, Limits, NoReturnRules, PeCatchClause,
+    PeExceptionScopeEvidence, PeExceptionScopeWitness, PeExceptionTermination, PeFh4Catch,
+    PeFh4Evidence, PeFh4UnwindAction, analyze_seeded, annotate_pe_imports, hex, noreturn_calls,
+    push_warning,
 };
 
 struct ExceptionSource<'a> {
@@ -65,7 +65,6 @@ impl CodeSource for ExceptionSource<'_> {
 pub(super) fn append(
     image: &Image,
     graph: &mut FunctionGraph,
-    profile: AnalysisProfile,
     verified_local_handlers: bool,
     allow_fh4: bool,
 ) {
@@ -268,7 +267,6 @@ pub(super) fn append(
                     &[],
                     stops,
                     None,
-                    profile,
                 )
             };
             match decode(&BTreeMap::new()) {
@@ -321,7 +319,7 @@ pub(super) fn append(
         .as_mut()
         .and_then(|scope| scope.fh4.as_mut())
     {
-        append_fh4_actions(image, graph, profile, &mut blocks, fh4);
+        append_fh4_actions(image, graph, &mut blocks, fh4);
     }
     graph.exception_cleanup = Some(Box::new(ExceptionCleanup { evidence, blocks }));
 }
@@ -337,11 +335,8 @@ pub(crate) const CONTINUATION_ENTRY_WARNING: &str =
 /// rest is the warning the traversal gave.
 pub(crate) const DETACHED_WARNING_PREFIX: &str = "Windows exception continuation: ";
 
-/// Whether `AnalysisProfile::Current` reads PE x64 language handlers by
-/// kind ([`append_by_kind`]) or with the earlier reader ([`append`]).
-///
-/// Sweep v92 first used this reader and keeps its graph analyzer v31. The
-/// prior v91 and v98 profiles keep the earlier reader.
+/// Whether the analysis reads PE x64 language handlers by kind
+/// ([`append_by_kind`]) or with the earlier reader ([`append`]).
 pub(crate) const HANDLER_KINDS_IN_CURRENT: bool = true;
 
 /// Starts the graph warning that says what a function's language handler is
@@ -365,7 +360,7 @@ fn bounded(mut text: String) -> String {
     text
 }
 
-/// Exception evidence read by handler kind (sweep profile v92 onward).
+/// Exception evidence read by handler kind.
 ///
 /// What the handler metadata can add to a function is of two sorts, and
 /// only one of them leaves the function's own graph incomplete:
@@ -417,7 +412,6 @@ fn catch_clause(image: &Image, type_descriptor: Option<u64>, qualifiers: u32) ->
 pub(super) fn append_by_kind(
     image: &Image,
     graph: &mut FunctionGraph,
-    profile: AnalysisProfile,
     prove_rethrows: bool,
     unwind_in_code: bool,
 ) {
@@ -617,7 +611,6 @@ pub(super) fn append_by_kind(
                         &[],
                         stops,
                         None,
-                        profile,
                     )
                 };
                 match decode(&BTreeMap::new()) {
@@ -784,15 +777,7 @@ pub(super) fn append_by_kind(
             ),
         );
     }
-    let proved = decode_veneers(
-        image,
-        graph,
-        profile,
-        &mut blocks,
-        &veneers,
-        &owner,
-        unwind_in_code,
-    );
+    let proved = decode_veneers(image, graph, &mut blocks, &veneers, &owner, unwind_in_code);
     unaccounted.extend(
         veneers
             .iter()
@@ -827,7 +812,6 @@ pub(super) fn append_by_kind(
 fn decode_veneers(
     image: &Image,
     graph: &mut FunctionGraph,
-    profile: AnalysisProfile,
     blocks: &mut Vec<super::Block>,
     entries: &BTreeSet<u64>,
     owner: &Range<u64>,
@@ -886,7 +870,6 @@ fn decode_veneers(
             &[],
             &tail,
             None,
-            profile,
         ) else {
             continue;
         };
@@ -1009,7 +992,6 @@ fn fh4_leaf(
 fn append_fh4_actions(
     image: &Image,
     graph: &mut FunctionGraph,
-    profile: AnalysisProfile,
     blocks: &mut Vec<super::Block>,
     evidence: &mut PeFh4Evidence,
 ) {
@@ -1067,7 +1049,6 @@ fn append_fh4_actions(
             &[],
             &tail,
             None,
-            profile,
         ) else {
             continue;
         };
@@ -1138,7 +1119,6 @@ mod tests {
             &[],
             &BTreeMap::new(),
             None,
-            AnalysisProfile::Current,
         )?;
         assert_eq!(graph.status, AnalysisStatus::Complete);
         assert_eq!(graph.instruction_count, 14);
