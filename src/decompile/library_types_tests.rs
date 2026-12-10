@@ -1171,7 +1171,8 @@ fn readable_declarations_keep_a_result_another_callee_may_pass_through() {
 fn readable_declarations_type_parameters_by_the_functions_own_symbol() {
     // A statically linked function its symbol names `free`: its own
     // declaration types rdi, which it hands to a callee of no prototype.
-    // Its returns hand on that callee's whole result, so it stays `auto`.
+    // Nothing says what that callee leaves in XMM0, which it may keep, so
+    // its result is not the function's whole one: no `auto`.
     let mut program = Program::new();
     program
         .copy("rbx", "rdi")
@@ -1185,7 +1186,7 @@ fn readable_declarations_type_parameters_by_the_functions_own_symbol() {
     let old = before.decompilation.text();
     let text = after.decompilation.text();
     assert!(!old.contains("void *rdi"), "{old}");
-    assert!(text.contains("auto free(void *rdi)"), "{text}");
+    assert!(text.contains("uint64_t free(void *rdi)"), "{text}");
     let rdi = typed_name(report(&after), "rdi").expect("rdi typed");
     assert_eq!(rdi.source, "symbol");
     assert_eq!(rdi.via, ["free"]);

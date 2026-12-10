@@ -1897,7 +1897,12 @@ fn unknown_float_returns(
             );
         }
     }
-    let (forwarded, own) = forwarded_returns(function, ir, table, &mut answer);
+    let mut reads_xmm0 = |address: u64| {
+        callees
+            .argument_reads(address, CallConvention::SysvAmd64)
+            .is_some_and(|mask| mask >> super::callee_reads::FLOAT_READS_SHIFT & 1 != 0)
+    };
+    let (forwarded, own) = forwarded_returns(function, ir, table, &mut answer, &mut reads_xmm0);
     let mut open = |address: u64| answer(address).is_none_or(|results| results.kept & 1 == 0);
     if !own.is_empty() {
         // An exit whose callee keeps (or may keep) XMM0 leaves there what
@@ -2451,91 +2456,22 @@ fn ambiguous_returns(
     found
 }
 
-/// Whether XMM0 entering the call `site` may hold a value `function`
-/// produced: an earlier call's result (past calls shown to keep XMM0, by
-/// `open`) or a write of its own, on some path. What it received at entry
-/// is not one. Where the call names no XMM0 argument, or past the bound:
-/// yes.
-fn produced_xmm0(
-    function: &hir::Function,
-    table: &CallTable,
-    site: &hir::CallSite,
-    open: &mut dyn FnMut(u64) -> bool,
-) -> bool {
-    let Some(xmm0) = register_var(function, "xmm0") else {
-        // No instruction of the function names XMM0.
-        return false;
-    };
-    let entering = |site: &hir::CallSite| {
-        site.args
-            .iter()
-            .find(|arg| arg.loc == hir::ArgLoc::Register(xmm0))
-            .map(|arg| arg.value)
-    };
-    let calls: BTreeMap<super::origin::InsnIx, hir::ValueId> = (0..function.values.len())
-        .map(|id| id as hir::ValueId)
-        .filter(|&id| matches!(function.value(id).op, Op::Call(_)))
-        .filter_map(|id| Some((table.of_value(id)?.instruction, id)))
-        .collect();
-    let Some(first) = entering(site) else {
-        return true;
-    };
-    let mut seen = Vec::new();
-    let mut work = vec![first];
-    while let Some(id) = work.pop() {
-        if seen.contains(&id) {
-            continue;
-        }
-        if seen.len() >= 64 {
-            return true;
-        }
-        seen.push(id);
-        let call = match function.value(id).op {
-            Op::Phi { ref inputs, .. } => {
-                work.extend(inputs.iter().map(|&(_, input)| input));
-                continue;
-            }
-            Op::LiveIn(var) if var == xmm0 => continue,
-            Op::CallResult { call, .. } => call,
-            Op::Unknown { var, cause } if var == xmm0 => match calls.get(&cause) {
-                Some(&call) => call,
-                None => return true,
-            },
-            _ => return true,
-        };
-        // A direct callee shown to keep XMM0 hands on what entered it.
-        let Op::Call(earlier) = &function.value(call).op else {
-            return true;
-        };
-        let declared = table
-            .of_value(call)
-            .is_some_and(|recovered| recovered.arity == Source::Prototype);
-        match earlier.target {
-            Target::Direct { address } if !declared && !open(address) => match entering(earlier) {
-                Some(value) => work.push(value),
-                None => return true,
-            },
-            _ => return true,
-        }
-    }
-    false
-}
-
 /// The exits of `function` that hand on a call's whole result, when every
 /// exit that shows a value does and some such call's result may be a
 /// double (`open`: a direct callee not shown to keep XMM0, or a call
 /// through a pointer); otherwise none. See [`unknown_float_returns`].
 /// Second, when there are such exits: the addresses of those among them
 /// where XMM0 may hold what the function had (its own double under GCC's
-/// `-fipa-ra`, say), not a result of the callee's: the callee is shown to
-/// keep XMM0, or nothing says what it does with XMM0 (`answer`) and XMM0
-/// entering it holds a value the function produced ([`produced_xmm0`]).
-/// The function then forwards nothing.
+/// `-fipa-ra`, say, or the one it received), not a result of the
+/// callee's: the callee is shown to keep XMM0, or nothing says what it
+/// does with XMM0 (`answer`) and the callee is not shown to read XMM0 as
+/// an argument (`reads_xmm0`). The function then forwards nothing.
 fn forwarded_returns(
     function: &hir::Function,
     ir: &FunctionIr,
     table: &CallTable,
     answer: &mut dyn FnMut(u64) -> Option<super::callee_reads::FloatResults>,
+    reads_xmm0: &mut dyn FnMut(u64) -> bool,
 ) -> (Vec<hir::BlockId>, Vec<Option<u64>>) {
     let declared = |recovered: Option<&calls::RecoveredCall>| {
         recovered.is_some_and(|recovered| recovered.arity == Source::Prototype)
@@ -2607,7 +2543,9 @@ fn forwarded_returns(
             unknown |= may;
         }
         // Nothing says what the callee does with XMM0: it may keep it, and
-        // then the function returns what XMM0 held before the call. A call
+        // then the function returns what XMM0 held before the call, unless
+        // the call passes that on (`return deep(x)` with a double `x`),
+        // when the callee's result is the function's either way. A call
         // through a pointer (an import's slot too) leaves the convention's:
         // no compiler sees what it calls.
         let unanswered = !declared(recovered)
@@ -2617,12 +2555,14 @@ fn forwarded_returns(
                 }
                 Target::Indirect { .. } => false,
             };
-        if !may
-            || (unanswered
-                && produced_xmm0(function, table, site, &mut |address| {
-                    answer(address).is_none_or(|results| results.kept & 1 == 0)
-                }))
-        {
+        // Passed on: the callee is shown to read XMM0 as its first
+        // floating-point argument (a register the text shows as an
+        // inferred argument may be none).
+        let passed_on = match target {
+            Target::Direct { address } => reads_xmm0(address),
+            Target::Indirect { .. } => false,
+        };
+        if !may || (unanswered && !passed_on) {
             kept.push(
                 block
                     .insn_count

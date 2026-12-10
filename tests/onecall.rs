@@ -1322,14 +1322,14 @@ fn a_callee_s_whole_code_decides_what_its_result_registers_hold() {
         &[],
     );
     // XMM0 restored by FXRSTOR at a return that returns the call's RAX:
-    // either may be the result, so the function returns the callee's whole
-    // result; with EAX made for the return, complete.
+    // the callee may keep XMM0, which may then hold the function's own
+    // double; with EAX made for the return, complete.
     expect(
         &more,
         "k_unknown_ret",
-        "complete",
-        &["auto sub_1780() {\n    return sub_1770(?);\n}"],
-        &[],
+        "partial",
+        &["// partial: floating-point return value is not rendered (at 0x1787)"],
+        &["auto "],
     );
     expect(&more, "k_made_ret", "complete", &["    return 1;\n"], &[]);
     // A landing pad that returns 2.0: guarded uses XMM0; plain does not.
@@ -1425,44 +1425,36 @@ fn a_return_hands_on_what_its_callee_returns() {
             )],
         );
     }
-    // i1 makes EAX on its return past the depth limit, where nothing says
-    // what it leaves in XMM0, and opaque_int makes it after FXRSTOR: an
-    // integer is not decided, and the function returns the callee's whole
-    // result, after a call or in tail position.
-    for (function, line) in [
-        ("k_int_ret", "auto sub_1ae0() {\n    return sub_1a60(?);\n"),
-        (
-            "k_int_tail",
-            "auto sub_1b10() {\n    return sub_1a60(?); /* tail call */\n",
-        ),
-        (
-            "k_opaque_int",
-            "auto sub_1b00() {\n    return sub_19f0(?);\n",
-        ),
+    // i1 and w1 hand on chains past the depth limit, opaque_int and
+    // opaque what follows FXRSTOR: nothing says what they leave in XMM0,
+    // which they may keep, and none reads XMM0 as an argument. XMM0 may
+    // then hold the function's own double: the callee's result is not
+    // the function's alone, after a call or in tail position.
+    for (function, at) in [
+        ("k_int_ret", "0x1ae7"),
+        ("k_int_tail", "0x1b10"),
+        ("k_opaque_int", "0x1b07"),
+        ("k_dbl_ret", "0x1af7"),
+        ("k_dbl_tail", "0x1b20"),
+        ("k_opaque_tail", "0x1b30"),
     ] {
-        expect(&returns, function, "complete", &[line]);
+        expect(
+            &returns,
+            function,
+            "partial",
+            &[&format!(
+                "// partial: floating-point return value is not rendered (at {at})"
+            )],
+        );
     }
-    // w1 hands on what w7 leaves past the depth limit, and opaque XMM0
-    // after FXRSTOR: either may be the result, and the function returns
-    // the callee's whole result, whatever its type. So does a return of
-    // what a callee through a pointer leaves.
-    for (function, line) in [
-        ("k_dbl_ret", "auto sub_1af0() {\n    return sub_1ad0(?);\n}"),
-        (
-            "k_dbl_tail",
-            "auto sub_1b20() {\n    return sub_1ad0(?); /* tail call */\n}",
-        ),
-        (
-            "k_opaque_tail",
-            "auto sub_1b30() {\n    return sub_19e0(?); /* tail call */\n}",
-        ),
-        (
-            "k_ptr_ret",
-            "auto sub_1b40(uint64_t rdi, uint64_t rsi) {\n    return (*rdi)(rsi);\n}",
-        ),
-    ] {
-        expect(&returns, function, "complete", &[line]);
-    }
+    // A return of what a callee through a pointer leaves: the
+    // convention's, the callee's whole result.
+    expect(
+        &returns,
+        "k_ptr_ret",
+        "complete",
+        &["auto sub_1b40(uint64_t rdi, uint64_t rsi) {\n    return (*rdi)(rsi);\n}"],
+    );
     // __chkstk through its import slot keeps the parameter in XMM0.
     expect(
         &probe,
@@ -1494,7 +1486,7 @@ fn a_function_that_hands_on_whole_results_returns_auto() {
             "{function}: {text}"
         );
         assert!(text.contains(line), "{function}: {line:?} in {text}");
-        let forwards = ["k_ptr_tail", "k_two", "k_int_dbl"].contains(&function);
+        let forwards = function == "k_ptr_tail";
         assert_eq!(text.contains("auto "), forwards, "{function}: {text}");
     };
     expect(
@@ -1502,9 +1494,13 @@ fn a_function_that_hands_on_whole_results_returns_auto() {
         "complete",
         "auto sub_1720(uint64_t rdi) {\n    return ((**(uint64_t*)(rdi + 0x10))(?)); /* tail call */\n}",
     );
-    expect("k_two", "complete", "auto sub_1730(uint32_t rdi) {\n");
-    expect("k_int_dbl", "complete", "auto sub_1740(uint32_t rdi) {\n");
-    for (function, at) in [("k_dbl_rdx", "0x1759"), ("k_mixed", "0x178b")] {
+    // Direct callees past the depth limit, which may keep XMM0.
+    for (function, at) in [
+        ("k_two", "0x1734"),
+        ("k_int_dbl", "0x1744"),
+        ("k_dbl_rdx", "0x1759"),
+        ("k_mixed", "0x178b"),
+    ] {
         expect(
             function,
             "partial",
@@ -1555,23 +1551,18 @@ fn calls_hand_on_results_through_chains_tail_calls_and_return_thunks() {
         }
     };
     // h3 keeps w3's double across note, and is shown to leave a double;
-    // made_kept keeps a double it made across count; k_h1_tail hands on
-    // h1 with XMM0 as it received it.
+    // made_kept keeps a double it made across count.
     for (function, line) in [
-        (
-            "k_h1_tail",
-            "auto k_h1_tail(uint64_t rdi) {\n    return sub_1c20(rdi); /* tail call */\n}",
-        ),
         ("k_h3", "auto k_h3(uint32_t rdi) {\n"),
         ("k_made", "auto k_made(uint32_t rdi, uint64_t rsi) {\n"),
     ] {
         expect(function, "complete", &[line], &["uint64_t k_"]);
     }
     // h1, h_after and i1 have no XMM0 answer (h1 and h_after leave either
-    // register as the result, i1 is a chain past the depth limit), and XMM0
-    // entering them holds what fill left: if they keep it, it is the
-    // result.
-    for function in ["k_h1", "k_h_after", "k_i1"] {
+    // register as the result, i1 is a chain past the depth limit) and read
+    // no XMM0 argument: if they keep XMM0, what it held (what fill left, or
+    // what the function received) is the result.
+    for function in ["k_h1", "k_h1_tail", "k_h_after", "k_i1"] {
         expect(
             function,
             "partial",
@@ -1775,38 +1766,47 @@ fn stack_pops_and_kept_xmm0_exits_leave_the_return_unclaimed() {
 }
 
 /// `tests/fixtures/float_result_proofs/kept.so` (see its README): a
-/// return that hands on a callee nothing says anything of XMM0 about,
-/// entered with a double the function got from an earlier call, is no
-/// forwarding: GCC's `-fipa-ra` keeps that double across an int callee.
+/// return that hands on a callee nothing says anything of XMM0 about is
+/// no forwarding, whatever XMM0 holds entering it (a double from an
+/// earlier call, one the function wrote, or the one it received): GCC's
+/// `-fipa-ra` keeps that double across an int callee. A callee shown to
+/// read XMM0 as its argument is handed the double, and its result is the
+/// function's either way.
 #[test]
-fn a_callee_without_an_xmm0_answer_entered_with_a_double_is_not_forwarded() {
+fn a_callee_without_an_xmm0_answer_is_forwarded_only_when_handed_xmm0() {
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_result_proofs/kept.so");
     let cold = Cold::new("onecall-float-kept-elf", &fs::read(path).unwrap());
-    for (function, line) in [
-        (
-            "h_deep",
-            "// partial: return register is ambiguous: RAX from sub_1460(), or XMM0 from sub_1390() (at 0x",
-        ),
-        (
-            "h_rdrand",
-            "// partial: floating-point return value is not rendered (at 0x",
-        ),
-        (
-            "mix_ptr",
-            "// partial: floating-point return value is not rendered (at 0x",
-        ),
-        (
-            "mix_two",
-            "// partial: floating-point return value is not rendered (at 0x",
-        ),
-    ] {
+    let text = |function: &str, status: &str| {
         let answer = cold.cold("decompile", &[function, "--quiet"]);
         settled(&answer);
-        let text = answer["pseudocode"].as_str().unwrap();
-        assert_eq!(answer["status"], "partial", "{function}: {text}");
-        assert!(text.contains(line), "{function}: {line:?} in {text}");
+        let text = answer["pseudocode"].as_str().unwrap().to_owned();
+        assert_eq!(answer["status"], status, "{function}: {text}");
+        text
+    };
+    for function in [
+        "h_deep",
+        "h_rdrand",
+        "mix_ptr",
+        "mix_two",
+        "v_write",
+        "v_through",
+        "v_entry",
+    ] {
+        let text = text(function, "partial");
+        assert!(
+            text.contains("// partial: floating-point return value is not rendered (at 0x"),
+            "{function}: {text}"
+        );
         assert!(!text.contains("auto "), "{function}: no auto in {text}");
+    }
+    // rx stores its argument, then hands on a chain past the depth limit.
+    for function in ["wrap_call", "wrap_read_call"] {
+        let text = text(function, "complete");
+        assert!(
+            text.contains(&format!("auto {function}(double xmm0) {{")),
+            "{function}: {text}"
+        );
     }
 }
 

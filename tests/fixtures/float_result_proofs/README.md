@@ -9,7 +9,7 @@ assembly g++ 11.4 gives for the C++ in its header), `chains.so` from
 `chains_elf.s` (the assembly gcc 11.4 gives for the C in its header, and
 some hand-written code), `pops.so` from `pops_elf.s` (what clang 20.1
 gives), `mixed.so` from `mixed_elf.s` (gcc 11.4), `kept.so` from `kept_elf.s`
-(gcc 11.4), `guards.so` from
+(gcc 13.3), `guards.so` from
 `guards_elf.s` (the same, with
 the stack protector on), `probe.exe` from `probe_pe.s` with an import
 library `build.sh` makes from `probe_ntdll.def`, and `slots.exe` from
@@ -27,7 +27,7 @@ are reproducible:
 | `probe.exe` | 2,048 | `e966c5cada54197cf5206931ffe1ff5e5fece04e856d0d6933c53455c252a181` |
 | `chains.so` | 6,168 | `3171a21addaef89fa763acd889fbb46207379d7edf7c1b94021db08a709f54be` |
 | `mixed.so` | 2,848 | `5e8357d026a60749bf25d819354ddec504243919422d3df431826763d7393b74` |
-| `kept.so` | 2,600 | `fc22564d10dff23448e9a70b0d38efc0c7215b8e663a1637d0800ec1a6770ff8` |
+| `kept.so` | 4,448 | `96e71cc893106035a99e1a12d6974e62ee0d0c2be43bf37d074560de04474b2d` |
 | `pops.so` | 2,456 | `30ee0bd7f87c902c440890f75048e40aedf34e43112576755c02d57d4614ee7f` |
 | `guards.so` | 4,024 | `c49642a0c4fc2a7835fd1998c13bdc5bd00c57e4a73c5cad064f63e87d867d76` |
 | `slots.exe` | 2,048 | `ecc47e6f46c456a4df47c219c3b712fb9f719b4be9711191d0d3319d4cfd2f9e` |
@@ -94,7 +94,7 @@ The whole code of a callee counts, not only its ordinary returns.
 | `k_store_next` | the parameter `d`: `store_next` stores next to its return address, not over it |
 | `k_three` | not shown: `comb3` reads XMM2, which `-fipa-ra` keeps across `get`; partial |
 | `k_two` | the result of `get` and the parameter `b`; `comb2` reads only XMM0 and XMM1 |
-| `k_unknown_ret` | (its return) what `opaque` left in RAX or in XMM0 after FXRSTOR: either may be the result, so the function returns opaque's whole result, `auto` |
+| `k_unknown_ret` | (its return) what `opaque` left in RAX or in XMM0 after FXRSTOR: `opaque` may keep XMM0, which then holds what the function received: partial |
 | `k_made_ret` | (its return) EAX made for the return |
 
 The thunk's own return (`0x161c`) and `dispatch_push` (`0x16a0`) are
@@ -119,10 +119,10 @@ import slot.
 | `k_earlier` | the result of `get`: `r_earlier` stores it in an earlier block than its returns |
 | `k_below` | the result of `get`: `r_below` stores it below RSP, then moves RSP onto it |
 | `k_home`, `k_red` | the parameter `d`: `n_home` and `n_red` store into the caller's home space and the red zone, next to the return address |
-| `k_int_ret`, `k_int_tail` | (the return) what `i1` makes in EAX, after a call or in tail position: `i1` adds to what `i2` returns, a chain past the depth limit, so nothing says what it leaves in XMM0: `auto` |
-| `k_opaque_int` | (the return) EAX, which `opaque_int` makes after FXRSTOR, which may write XMM0: `auto` |
-| `k_dbl_ret`, `k_dbl_tail` | (the return) what `w1` hands on from a chain past the depth limit whose last function writes only XMM0: either register may be the result, so the function returns w1's whole result, `auto` |
-| `k_opaque_tail` | (the return) what `opaque` leaves in RAX or XMM0 after FXRSTOR: `auto` |
+| `k_int_ret`, `k_int_tail` | (the return) what `i1` makes in EAX, after a call or in tail position: `i1` adds to what `i2` returns, a chain past the depth limit, so nothing says what it leaves in XMM0, which it may keep: partial |
+| `k_opaque_int` | (the return) EAX, which `opaque_int` makes after FXRSTOR, which may write XMM0 or keep it: partial |
+| `k_dbl_ret`, `k_dbl_tail` | (the return) what `w1` hands on from a chain past the depth limit whose last function writes only XMM0: nothing says what w1 leaves in XMM0, which it may keep: partial |
+| `k_opaque_tail` | (the return) what `opaque` leaves in RAX or XMM0 after FXRSTOR, which may be XMM0 as received: partial |
 | `k_ptr_ret` | (the return) what a callee through a pointer leaves: `auto` |
 
 `forwards.so` (System V; the `k_` functions are exported by these names;
@@ -131,8 +131,8 @@ import slot.
 | Function | What reaches the return |
 | --- | --- |
 | `k_ptr_tail` | a tail jump through a pointer: `auto` |
-| `k_two` | tail jumps to `w1` and to `opaque`: `auto` |
-| `k_int_dbl` | tail jumps to `i1` and to `w1`: `auto` |
+| `k_two` | tail jumps to `w1` and to `opaque`, either of which may keep XMM0: partial |
+| `k_int_dbl` | tail jumps to `i1` and to `w1`, either of which may keep XMM0: partial |
 | `k_dbl_rdx`, `k_ptr_rdx` | what `w1` or a callee through a pointer leaves, with EDX cleared after the call: not the whole result; partial for `w1`, the convention's `uint64_t` for the pointer |
 | `k_ptr_kept` | what a callee through a pointer leaves in RAX, also stored from RAX: the callee returns an integer; `uint64_t` |
 | `k_mixed` | what `w1` leaves on one path, 5 on the other; partial |
@@ -146,8 +146,8 @@ no XMM register:
 
 | Function | What reaches the return or the call |
 | --- | --- |
-| `k_h1_tail`, `k_h3` | (the return) what `h1` or `h3` leaves: the double of a chain past the depth limit, kept across `note`, which writes EAX: `auto` |
-| `k_h1`, `k_h_after`, `k_i1` | (the return) what `h1`, `h_after` or `i1` leaves, which nothing says anything of XMM0 about, entered with what `fill` left in XMM0: partial |
+| `k_h3` | (the return) what `h3` leaves: the double of a chain past the depth limit, kept across `note`, which writes EAX: `auto` |
+| `k_h1`, `k_h1_tail`, `k_h_after`, `k_i1` | (the return) what `h1`, `h_after` or `i1` leaves, which nothing says anything of XMM0 about and which reads no XMM0 argument: partial |
 | `k_made` | (the return) what `made_kept` leaves: a double it made, kept across `count`: `auto` |
 | `k_i3_tail` | (the return) what `i3` leaves: EAX made within the limit, with XMM0 as the caller's: `uint64_t` |
 | `t_direct`, `t_after_keeper`, `k_drap`, `k_vla` | (the tail call to `sink`) the parameter `d` in XMM0, which `sink` reads and the tail call does not show: partial |
@@ -190,9 +190,13 @@ partial. `k_pop2` is the same with a `sub rsp` frame.
 | `after_call`, `after_call2` | a constant double written after the call: `/*double*/` |
 | `ld_after` | an x87 result after the call: partial |
 
-`kept.so` (System V, gcc; exported by name): `h_deep` and `h_rdrand` keep
-the double `dg` returns in XMM0 across an int callee nothing says
-anything of XMM0 about (`i1`, a chain past the depth limit; `rd`, which
-runs `rdrand`): partial, not `auto`. `mix_ptr` and `mix_two` have an exit
-handing on `ia`, which keeps XMM0, beside a call through a pointer or two
-double callees: partial.
+`kept.so` (System V, gcc; exported by name). `i1` is an int chain past
+the depth limit and `rd` runs `rdrand`: nothing says what either does
+with XMM0, and GCC keeps a double there across both.
+
+| Function | What reaches the return |
+| --- | --- |
+| `h_deep`, `h_rdrand` | RAX from `i1` or `rd`, XMM0 the double `dg` returned if they keep it: partial, not `auto` |
+| `v_write`, `v_through`, `v_entry` | the same after `i1`, with XMM0 a double the function wrote, one `dg` returned kept across `ia`, or the one it received: partial |
+| `mix_ptr`, `mix_two` | one exit hands on `ia`, which keeps XMM0, the other a call through a pointer or a double callee: partial |
+| `wrap_call`, `wrap_read_call` | a tail call to `dd1` (a double chain past the limit) or to `rx`, which reads XMM0 as its argument: `auto` |
