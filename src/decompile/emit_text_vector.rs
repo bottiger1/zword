@@ -133,8 +133,8 @@ pub(super) fn integer_intrinsic(op: PackedBinaryOp, lane_bits: u16) -> Option<St
         UnsignedSaturatingSubtract => ("subs", "epu", lanes(&[8, 16])?),
         SignedSaturatingAdd => ("adds", "epi", lanes(&[8, 16])?),
         SignedSaturatingSubtract => ("subs", "epi", lanes(&[8, 16])?),
-        CompareEqual => ("cmpeq", "epi", lanes(&[8, 16, 32])?),
-        CompareGreater => ("cmpgt", "epi", lanes(&[8, 16, 32])?),
+        CompareEqual => ("cmpeq", "epi", lanes(&[8, 16, 32, 64])?),
+        CompareGreater => ("cmpgt", "epi", lanes(&[8, 16, 32, 64])?),
         MinimumSigned => ("min", "epi", lanes(&[8, 16, 32])?),
         MaximumSigned => ("max", "epi", lanes(&[8, 16, 32])?),
         MinimumUnsigned => ("min", "epu", lanes(&[8, 16, 32])?),
@@ -147,6 +147,10 @@ pub(super) fn integer_intrinsic(op: PackedBinaryOp, lane_bits: u16) -> Option<St
         PackSigned => ("packs", "epi", lanes(&[16, 32])?),
         PackUnsigned => ("packus", "epi", lanes(&[16, 32])?),
         SumAbsoluteDifferences => ("sad", "epu", lanes(&[8])?),
+        ShuffleBytes => ("shuffle", "epi", lanes(&[8])?),
+        ShiftLeftByCount => ("sll", "epi", lanes(&[16, 32, 64])?),
+        ShiftRightByCount => ("srl", "epi", lanes(&[16, 32, 64])?),
+        ShiftRightArithmeticByCount => ("sra", "epi", lanes(&[16, 32])?),
         AddPairs => return None,
     };
     Some(format!("_mm_{name}_{sign}{bits}"))
@@ -1608,3 +1612,31 @@ pub(super) fn low_lane_source(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::integer_intrinsic;
+    use crate::ir::PackedBinaryOp;
+
+    #[test]
+    fn the_sse4_integer_operations_have_their_intrinsics() {
+        for (op, lane_bits, name) in [
+            (PackedBinaryOp::ShuffleBytes, 8, "_mm_shuffle_epi8"),
+            (PackedBinaryOp::CompareEqual, 64, "_mm_cmpeq_epi64"),
+            (PackedBinaryOp::CompareGreater, 64, "_mm_cmpgt_epi64"),
+            (PackedBinaryOp::MinimumSigned, 8, "_mm_min_epi8"),
+            (PackedBinaryOp::MaximumUnsigned, 16, "_mm_max_epu16"),
+            (PackedBinaryOp::MinimumSigned, 32, "_mm_min_epi32"),
+            (PackedBinaryOp::MaximumUnsigned, 32, "_mm_max_epu32"),
+            (PackedBinaryOp::ShiftLeftByCount, 64, "_mm_sll_epi64"),
+            (PackedBinaryOp::ShiftRightByCount, 32, "_mm_srl_epi32"),
+            (
+                PackedBinaryOp::ShiftRightArithmeticByCount,
+                16,
+                "_mm_sra_epi16",
+            ),
+        ] {
+            assert_eq!(integer_intrinsic(op, lane_bits).as_deref(), Some(name));
+        }
+        assert_eq!(integer_intrinsic(PackedBinaryOp::ShuffleBytes, 16), None);
+    }
+}

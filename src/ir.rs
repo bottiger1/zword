@@ -150,6 +150,13 @@ pub(crate) const X86_VEX_IR_SCHEMA_VERSION: u32 = 63;
 /// values as [`Value::X87`] and the status word updates as [`Effect::X87`]
 /// (x86-64 ELF and PE32+ graphs).
 pub(crate) const X87_IR_SCHEMA_VERSION: u32 = 64;
+/// The SSE4.1 PMOVSX and PMOVZX extensions as bit-vector expressions
+/// (`crate::x86_simd_shuffle::lift_extensions`), and as
+/// [`Value::PackedBinary`] the SSE2 lane shifts by a count in an XMM
+/// register or in memory, the SSSE3 PSHUFB, the SSE4.1 PCMPEQQ and
+/// PMIN/PMAX forms and the SSE4.2 PCMPGTQ, with their VEX.128 forms (x86-64
+/// ELF and PE32+ graphs).
+pub(crate) const X86_SSE4_IR_SCHEMA_VERSION: u32 = 65;
 
 pub use crate::x86_32_abi::{I386Basis, I386Call, I386Kind};
 
@@ -204,6 +211,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | X86_PACKED_INTEGER_IR_SCHEMA_VERSION
             | X86_VEX_IR_SCHEMA_VERSION
             | X87_IR_SCHEMA_VERSION
+            | X86_SSE4_IR_SCHEMA_VERSION
     )
 }
 
@@ -1060,6 +1068,21 @@ pub enum PackedBinaryOp {
     /// PSADBW (IR schema 62), lanes of 8 bits: in each 64-bit half, the sum
     /// of the absolute differences of its eight unsigned byte pairs.
     SumAbsoluteDifferences,
+    /// PSHUFB (IR schema 65), lanes of 8 bits: each result byte is zero
+    /// where the right byte has its top bit set, else the left byte its low
+    /// four bits number.
+    ShuffleBytes,
+    /// PSLLW/D/Q by a register or memory count (IR schema 65): each left
+    /// lane shifted left by the right operand's low 64 bits, zero for a
+    /// count of the lane width or more.
+    ShiftLeftByCount,
+    /// PSRLW/D/Q by a register or memory count (IR schema 65): as
+    /// `ShiftLeftByCount`, shifting right.
+    ShiftRightByCount,
+    /// PSRAW/D by a register or memory count (IR schema 65): each left lane
+    /// shifted right with its sign by the right operand's low 64 bits, the
+    /// sign in every bit for a count of the lane width or more.
+    ShiftRightArithmeticByCount,
 }
 
 impl PackedBinaryOp {
@@ -1074,8 +1097,8 @@ impl PackedBinaryOp {
             Self::SignedSaturatingAdd | Self::SignedSaturatingSubtract | Self::AverageUnsigned => {
                 bits == 128 && matches!(lane_bits, 8 | 16)
             }
-            Self::CompareGreater
-            | Self::MinimumSigned
+            Self::CompareGreater => bits == 128 && matches!(lane_bits, 8 | 16 | 32 | 64),
+            Self::MinimumSigned
             | Self::MaximumSigned
             | Self::MinimumUnsigned
             | Self::MaximumUnsigned => bits == 128 && matches!(lane_bits, 8 | 16 | 32),
@@ -1084,13 +1107,17 @@ impl PackedBinaryOp {
             }
             Self::PackSigned | Self::PackUnsigned => bits == 128 && matches!(lane_bits, 16 | 32),
             Self::MultiplyEvenUnsigned => bits == 128 && lane_bits == 64,
-            Self::SumAbsoluteDifferences => bits == 128 && lane_bits == 8,
+            Self::SumAbsoluteDifferences | Self::ShuffleBytes => bits == 128 && lane_bits == 8,
+            Self::ShiftLeftByCount | Self::ShiftRightByCount => {
+                bits == 128 && matches!(lane_bits, 16 | 32 | 64)
+            }
+            Self::ShiftRightArithmeticByCount => bits == 128 && matches!(lane_bits, 16 | 32),
             _ => vector,
         }
     }
 
-    /// The operations of IR schema 62 (the SSE2 integer instructions), which
-    /// [`Self::apply`] computes.
+    /// The operations of IR schemas 62 and 65 (the SSE2, SSSE3, SSE4.1 and
+    /// SSE4.2 integer instructions), which [`Self::apply`] computes.
     pub(crate) const fn is_x86_integer(self) -> bool {
         matches!(
             self,
@@ -1109,6 +1136,10 @@ impl PackedBinaryOp {
                 | Self::PackSigned
                 | Self::PackUnsigned
                 | Self::SumAbsoluteDifferences
+                | Self::ShuffleBytes
+                | Self::ShiftLeftByCount
+                | Self::ShiftRightByCount
+                | Self::ShiftRightArithmeticByCount
         )
     }
 
@@ -1163,6 +1194,37 @@ impl PackedBinaryOp {
                 }
                 return Some(out);
             }
+            Self::ShuffleBytes => {
+                for index in 0..lanes {
+                    let control = get(right, index);
+                    if control & 0x80 == 0 {
+                        out |= get(left, (control & 0x0f) as u16) << (u32::from(index) * 8);
+                    }
+                }
+                return Some(out);
+            }
+            Self::ShiftLeftByCount
+            | Self::ShiftRightByCount
+            | Self::ShiftRightArithmeticByCount => {
+                let count = right & u128::from(u64::MAX);
+                for index in 0..lanes {
+                    let lane = get(left, index);
+                    let value = if count >= u128::from(width) {
+                        match self {
+                            Self::ShiftRightArithmeticByCount => signed(lane) >> (width - 1),
+                            _ => 0,
+                        }
+                    } else {
+                        match self {
+                            Self::ShiftLeftByCount => (lane << count) as i128,
+                            Self::ShiftRightByCount => (lane >> count) as i128,
+                            _ => signed(lane) >> count,
+                        }
+                    };
+                    out |= (value as u128 & lane_mask) << (u32::from(index) * width);
+                }
+                return Some(out);
+            }
             _ => {}
         }
         for index in 0..lanes {
@@ -1203,7 +1265,11 @@ impl PackedBinaryOp {
                 | Self::PackSigned
                 | Self::PackUnsigned
                 | Self::MultiplyAddPairs
-                | Self::SumAbsoluteDifferences => unreachable!("handled above"),
+                | Self::SumAbsoluteDifferences
+                | Self::ShuffleBytes
+                | Self::ShiftLeftByCount
+                | Self::ShiftRightByCount
+                | Self::ShiftRightArithmeticByCount => unreachable!("handled above"),
             } & lane_mask;
             out |= value << (u32::from(index) * width);
         }
@@ -4459,13 +4525,14 @@ fn vex_candidate(record: &InstructionRecord) -> bool {
             || record.bytes[..2].eq_ignore_ascii_case("c5"))
 }
 
-/// Whether IR schema 61, 62, 63 or 64 lifts an instruction of this x86-64
+/// Whether IR schema 61 to 65 lifts an instruction of this x86-64
 /// graph (ELF or PE) that the native schema leaves opaque: a packed
 /// arithmetic operation, compare mask or approximation, a packed integer
 /// instruction of schema 62, a VEX.128 or FMA3 instruction of schema 63, an
-/// x87 instruction of schema 64, or (for an ELF graph, which no earlier row
-/// lifts them for) a packed conversion. Such a graph selects the x86 rows,
-/// which lift with schema 64.
+/// x87 instruction of schema 64, a lane shift by a register count, an
+/// extension or an SSSE3 to SSE4.2 integer instruction of schema 65, or
+/// (for an ELF graph, which no earlier row lifts them for) a packed
+/// conversion. Such a graph selects the x86 rows, which lift with schema 65.
 pub(crate) fn graph_has_x86_packed_arithmetic(graph: &FunctionGraph) -> bool {
     graph.architecture == "x86_64"
         && matches!(graph.format.as_str(), "pe" | "elf")
@@ -4497,7 +4564,9 @@ pub(crate) fn graph_has_x86_packed_arithmetic(graph: &FunctionGraph) -> bool {
                     && instruction.len() == length
                     && (x86_simd::lift_packed_arithmetic(&instruction).is_some()
                         || x86_simd::lift_packed_integer(&instruction).is_some()
+                        || x86_simd::lift_sse4_integer(&instruction).is_some()
                         || x86_simd_shuffle::lift_duplicate(&instruction).is_some()
+                        || x86_simd_shuffle::lift_extensions(&instruction).is_some()
                         || x86_simd::lift_packed_convert(&instruction).is_some()
                         || x86_vex::lifts(&instruction)
                         || (x87 && x86_x87::lifts(&instruction)))

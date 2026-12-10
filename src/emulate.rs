@@ -1202,9 +1202,9 @@ impl<'e, 'a> Run<'e, 'a> {
                 image,
                 // AArch64 code lifts with the newest A64 schema (system
                 // instructions, IR schema 47); x86-64 with the newest x86
-                // one (x87, IR schema 64).
+                // one (SSE4, IR schema 65).
                 schema: if convention.x86() {
-                    crate::ir::X87_IR_SCHEMA_VERSION
+                    crate::ir::X86_SSE4_IR_SCHEMA_VERSION
                 } else {
                     // Interleaved structures and signed register-offset
                     // loads (IR schema 60) over the system schema 47.

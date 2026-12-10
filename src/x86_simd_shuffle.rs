@@ -12,8 +12,8 @@
 use iced_x86::{EncodingKind, Instruction, Mnemonic, OpKind, Register};
 
 use super::{
-    BinaryOp, Effect, Location, RegisterSlice, Value, binary, effective_address_with_absolute,
-    read, register_slice, zero_extends,
+    BinaryOp, Effect, Location, PackedBinaryOp, RegisterSlice, Value, binary,
+    effective_address_with_absolute, read, register_slice, zero_extends,
 };
 
 const XMM_BITS: u16 = 128;
@@ -300,6 +300,122 @@ pub(super) fn lift(instruction: &Instruction) -> Option<Vec<Effect>> {
         _ => return None,
     };
     Some(vec![effect])
+}
+
+/// IR schema 65: the SSE2 lane shifts by the count in an XMM register or
+/// in memory (PSLLW/D/Q, PSRLW/D/Q, PSRAW/D) as [`Value::PackedBinary`],
+/// and the SSE4.1 sign and zero extensions PMOVSX and PMOVZX as bit-vector
+/// expressions like the forms above.
+pub(super) fn lift_extensions(instruction: &Instruction) -> Option<Vec<Effect>> {
+    use Mnemonic::*;
+    if instruction.encoding() != EncodingKind::Legacy || instruction.op_count() != 2 {
+        return None;
+    }
+    let destination = xmm_register(instruction, 0)?;
+    let effect = match instruction.mnemonic() {
+        Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => {
+            let lane_bits = match instruction.mnemonic() {
+                Psllw | Psrlw | Psraw => 16,
+                Pslld | Psrld | Psrad => 32,
+                _ => 64,
+            };
+            let op = match instruction.mnemonic() {
+                Psllw | Pslld | Psllq => PackedBinaryOp::ShiftLeftByCount,
+                Psrlw | Psrld | Psrlq => PackedBinaryOp::ShiftRightByCount,
+                _ => PackedBinaryOp::ShiftRightArithmeticByCount,
+            };
+            // The count is the source's low quadword; the operation reads
+            // the whole source, as the instruction does.
+            let count = match instruction.op1_kind() {
+                OpKind::Register => whole(xmm_register(instruction, 1)?),
+                OpKind::Memory => read(memory(instruction, XMM_BITS)?),
+                _ => return None,
+            };
+            write_whole(
+                destination,
+                Value::PackedBinary {
+                    op,
+                    left: Box::new(whole(destination)),
+                    right: Box::new(count),
+                    bits: XMM_BITS,
+                    lane_bits,
+                },
+            )
+        }
+        Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq | Pmovzxbw | Pmovzxbd
+        | Pmovzxbq | Pmovzxwd | Pmovzxwq | Pmovzxdq => {
+            // `Pmovsxbw`: the letters after the prefix name the widths.
+            let name = format!("{:?}", instruction.mnemonic());
+            let width = |letter: u8| match letter {
+                b'b' => 8u16,
+                b'w' => 16,
+                b'd' => 32,
+                _ => 64,
+            };
+            let (from, to) = (width(name.as_bytes()[6]), width(name.as_bytes()[7]));
+            let signed = name.starts_with("Pmovsx");
+            // Lane `index` of `from` bits: a slice of the register or the
+            // bytes at its offset in memory.
+            let lane: Box<dyn Fn(u16) -> Location> = match instruction.op1_kind() {
+                OpKind::Register => {
+                    let source = xmm_register(instruction, 1)?;
+                    Box::new(move |index| Location::Register {
+                        slice: xmm_slice(source, (from * index) as u8, from),
+                    })
+                }
+                OpKind::Memory => {
+                    let address = effective_address_with_absolute(instruction, true)?;
+                    Box::new(move |index| {
+                        let offset = u64::from(from / 8 * index);
+                        let mut parts = address.clone().into_parts();
+                        match parts.absolute.as_mut() {
+                            Some(at) => *at = at.wrapping_add(offset),
+                            None => {
+                                parts.displacement = parts.displacement.wrapping_add(offset as i64);
+                            }
+                        }
+                        Location::Memory {
+                            address: parts.into(),
+                            bits: from,
+                        }
+                    })
+                }
+                _ => return None,
+            };
+            write_whole(destination, extend_lanes(&*lane, to, signed))
+        }
+        _ => return None,
+    };
+    Some(vec![effect])
+}
+
+/// The narrow lanes `lane` gives, each sign- or zero-extended to `to`
+/// bits, as many as fill 128 bits.
+fn extend_lanes(lane: &dyn Fn(u16) -> Location, to: u16, signed: bool) -> Value {
+    let terms = (0..XMM_BITS / to)
+        .map(|index| {
+            let mut value = read(lane(index));
+            if signed {
+                value = Value::Extend {
+                    value: Box::new(value),
+                    bits: to,
+                    signed: true,
+                };
+            }
+            let wide = Value::Extend {
+                value: Box::new(value),
+                bits: XMM_BITS,
+                signed: false,
+            };
+            let at = to * index;
+            if at == 0 {
+                wide
+            } else {
+                binary(BinaryOp::ShiftLeft, wide, constant(u64::from(at)), XMM_BITS)
+            }
+        })
+        .collect();
+    or_all(terms, XMM_BITS)
 }
 
 /// SSE3 MOVSLDUP, MOVSHDUP and MOVDDUP (IR schema 61): the even or odd

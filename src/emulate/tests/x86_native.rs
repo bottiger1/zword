@@ -1108,3 +1108,271 @@ fn the_host_executes_the_vex_form_the_bytes_decode_to() {
         }
     }
 }
+
+/// The instructions of IR schema 65 in register form `xmm1 <- op(xmm1,
+/// xmm0)` and memory form `xmm1 <- op(xmm1, [rcx])`: the lane shifts by the
+/// count in the source's low quadword, PSHUFB, PMOVSX and PMOVZX (which
+/// read only the source), the SSE4.1 compares and bounds and PCMPGTQ, and
+/// VEX.128 forms of some of them.
+fn sse4() -> Vec<Arithmetic> {
+    vec![
+        arithmetic!("psllw", [0x66, 0x0f, 0xf1, 0xc8], [0x66, 0x0f, 0xf1, 0x09]),
+        arithmetic!("pslld", [0x66, 0x0f, 0xf2, 0xc8], [0x66, 0x0f, 0xf2, 0x09]),
+        arithmetic!("psllq", [0x66, 0x0f, 0xf3, 0xc8], [0x66, 0x0f, 0xf3, 0x09]),
+        arithmetic!("psrlw", [0x66, 0x0f, 0xd1, 0xc8], [0x66, 0x0f, 0xd1, 0x09]),
+        arithmetic!("psrld", [0x66, 0x0f, 0xd2, 0xc8], [0x66, 0x0f, 0xd2, 0x09]),
+        arithmetic!("psrlq", [0x66, 0x0f, 0xd3, 0xc8], [0x66, 0x0f, 0xd3, 0x09]),
+        arithmetic!("psraw", [0x66, 0x0f, 0xe1, 0xc8], [0x66, 0x0f, 0xe1, 0x09]),
+        arithmetic!("psrad", [0x66, 0x0f, 0xe2, 0xc8], [0x66, 0x0f, 0xe2, 0x09]),
+        arithmetic!(
+            "pshufb",
+            [0x66, 0x0f, 0x38, 0x00, 0xc8],
+            [0x66, 0x0f, 0x38, 0x00, 0x09]
+        ),
+        arithmetic!(
+            "pmovsxbw",
+            [0x66, 0x0f, 0x38, 0x20, 0xc8],
+            [0x66, 0x0f, 0x38, 0x20, 0x09]
+        ),
+        arithmetic!(
+            "pmovsxbd",
+            [0x66, 0x0f, 0x38, 0x21, 0xc8],
+            [0x66, 0x0f, 0x38, 0x21, 0x09]
+        ),
+        arithmetic!(
+            "pmovsxbq",
+            [0x66, 0x0f, 0x38, 0x22, 0xc8],
+            [0x66, 0x0f, 0x38, 0x22, 0x09]
+        ),
+        arithmetic!(
+            "pmovsxwd",
+            [0x66, 0x0f, 0x38, 0x23, 0xc8],
+            [0x66, 0x0f, 0x38, 0x23, 0x09]
+        ),
+        arithmetic!(
+            "pmovsxwq",
+            [0x66, 0x0f, 0x38, 0x24, 0xc8],
+            [0x66, 0x0f, 0x38, 0x24, 0x09]
+        ),
+        arithmetic!(
+            "pmovsxdq",
+            [0x66, 0x0f, 0x38, 0x25, 0xc8],
+            [0x66, 0x0f, 0x38, 0x25, 0x09]
+        ),
+        arithmetic!(
+            "pmovzxbw",
+            [0x66, 0x0f, 0x38, 0x30, 0xc8],
+            [0x66, 0x0f, 0x38, 0x30, 0x09]
+        ),
+        arithmetic!(
+            "pmovzxbd",
+            [0x66, 0x0f, 0x38, 0x31, 0xc8],
+            [0x66, 0x0f, 0x38, 0x31, 0x09]
+        ),
+        arithmetic!(
+            "pmovzxbq",
+            [0x66, 0x0f, 0x38, 0x32, 0xc8],
+            [0x66, 0x0f, 0x38, 0x32, 0x09]
+        ),
+        arithmetic!(
+            "pmovzxwd",
+            [0x66, 0x0f, 0x38, 0x33, 0xc8],
+            [0x66, 0x0f, 0x38, 0x33, 0x09]
+        ),
+        arithmetic!(
+            "pmovzxwq",
+            [0x66, 0x0f, 0x38, 0x34, 0xc8],
+            [0x66, 0x0f, 0x38, 0x34, 0x09]
+        ),
+        arithmetic!(
+            "pmovzxdq",
+            [0x66, 0x0f, 0x38, 0x35, 0xc8],
+            [0x66, 0x0f, 0x38, 0x35, 0x09]
+        ),
+        arithmetic!(
+            "pcmpeqq",
+            [0x66, 0x0f, 0x38, 0x29, 0xc8],
+            [0x66, 0x0f, 0x38, 0x29, 0x09]
+        ),
+        arithmetic!(
+            "pcmpgtq",
+            [0x66, 0x0f, 0x38, 0x37, 0xc8],
+            [0x66, 0x0f, 0x38, 0x37, 0x09]
+        ),
+        arithmetic!(
+            "pminsb",
+            [0x66, 0x0f, 0x38, 0x38, 0xc8],
+            [0x66, 0x0f, 0x38, 0x38, 0x09]
+        ),
+        arithmetic!(
+            "pmaxsb",
+            [0x66, 0x0f, 0x38, 0x3c, 0xc8],
+            [0x66, 0x0f, 0x38, 0x3c, 0x09]
+        ),
+        arithmetic!(
+            "pminuw",
+            [0x66, 0x0f, 0x38, 0x3a, 0xc8],
+            [0x66, 0x0f, 0x38, 0x3a, 0x09]
+        ),
+        arithmetic!(
+            "pmaxuw",
+            [0x66, 0x0f, 0x38, 0x3e, 0xc8],
+            [0x66, 0x0f, 0x38, 0x3e, 0x09]
+        ),
+        arithmetic!(
+            "pminsd",
+            [0x66, 0x0f, 0x38, 0x39, 0xc8],
+            [0x66, 0x0f, 0x38, 0x39, 0x09]
+        ),
+        arithmetic!(
+            "pmaxsd",
+            [0x66, 0x0f, 0x38, 0x3d, 0xc8],
+            [0x66, 0x0f, 0x38, 0x3d, 0x09]
+        ),
+        arithmetic!(
+            "pminud",
+            [0x66, 0x0f, 0x38, 0x3b, 0xc8],
+            [0x66, 0x0f, 0x38, 0x3b, 0x09]
+        ),
+        arithmetic!(
+            "pmaxud",
+            [0x66, 0x0f, 0x38, 0x3f, 0xc8],
+            [0x66, 0x0f, 0x38, 0x3f, 0x09]
+        ),
+        arithmetic!("vpsrld", [0xc5, 0xf1, 0xd2, 0xc8], [0xc5, 0xf1, 0xd2, 0x09]),
+        arithmetic!("vpsraw", [0xc5, 0xf1, 0xe1, 0xc8], [0xc5, 0xf1, 0xe1, 0x09]),
+        arithmetic!(
+            "vpshufb",
+            [0xc4, 0xe2, 0x71, 0x00, 0xc8],
+            [0xc4, 0xe2, 0x71, 0x00, 0x09]
+        ),
+        arithmetic!(
+            "vpmovsxwd",
+            [0xc4, 0xe2, 0x79, 0x23, 0xc8],
+            [0xc4, 0xe2, 0x79, 0x23, 0x09]
+        ),
+        arithmetic!(
+            "vpcmpeqq",
+            [0xc4, 0xe2, 0x71, 0x29, 0xc8],
+            [0xc4, 0xe2, 0x71, 0x29, 0x09]
+        ),
+    ]
+}
+
+/// Sources for the instructions of IR schema 65: shift counts around each
+/// lane width, 128 and above in the low quadword (with other bits above
+/// it), then the integer inputs, which as counts are mostly large.
+fn sse4_inputs() -> Vec<u128> {
+    let mut inputs: Vec<u128> = [
+        0_u64,
+        1,
+        3,
+        7,
+        8,
+        15,
+        16,
+        17,
+        31,
+        32,
+        33,
+        63,
+        64,
+        65,
+        127,
+        128,
+        1 << 32,
+        u64::MAX,
+    ]
+    .iter()
+    .map(|&count| u128::from(count) | (0x8000_0001_dead_beef_u128 << 64))
+    .collect();
+    inputs.extend(integer_inputs());
+    inputs
+}
+
+#[test]
+fn sse4_forms_match_the_host_processor() {
+    if !std::arch::is_x86_feature_detected!("sse4.2")
+        || !std::arch::is_x86_feature_detected!("ssse3")
+        || !std::arch::is_x86_feature_detected!("avx")
+    {
+        return;
+    }
+    let sources = sse4_inputs();
+    let destinations = integer_inputs();
+    let mut compared = 0;
+    for operation in sse4() {
+        let register = open(
+            &format!("emu-native-{}-register", operation.name),
+            &pe(&register_form(operation.register_bytes)),
+        );
+        let memory = open(
+            &format!("emu-native-{}-memory", operation.name),
+            &pe(&memory_form(operation.memory_bytes)),
+        );
+        for (index, &input) in sources.iter().enumerate() {
+            for step in [0, 5] {
+                let destination = destinations[(index + step) % destinations.len()];
+                let expected = (operation.register_native)(input, destination);
+                assert_eq!(
+                    (operation.memory_native)(input, destination),
+                    expected,
+                    "{}: the host's two forms differ for {input:#034x}",
+                    operation.name
+                );
+                for (form, fixture) in [("register", &register), ("memory", &memory)] {
+                    let actual = emulated_over(fixture, input, destination);
+                    assert_eq!(
+                        actual, expected,
+                        "{} ({form} form) of {input:#034x} into {destination:#034x}: emulator \
+                         {actual:#034x}, host {expected:#034x}",
+                        operation.name
+                    );
+                    compared += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(compared, 36 * 2 * 2 * sources.len());
+}
+
+#[test]
+fn the_host_executes_the_sse4_form_the_bytes_decode_to() {
+    use iced_x86::{Decoder, DecoderOptions};
+    for operation in sse4() {
+        for bytes in [operation.register_bytes, operation.memory_bytes] {
+            let instruction = Decoder::with_ip(64, bytes, TEXT, DecoderOptions::NONE).decode();
+            assert_eq!(instruction.len(), bytes.len(), "{}", operation.name);
+            assert_eq!(
+                format!("{:?}", instruction.mnemonic()).to_ascii_lowercase(),
+                operation.name
+            );
+        }
+    }
+    // Hand-checked anchors: PSRLD by 4 halves each byte pair's high
+    // nibble away; PSRAW by 200 is each word's sign; PSHUFB with a top
+    // bit set clears the byte and otherwise picks by the low four bits.
+    let all = sse4();
+    let find = |name: &str| all.iter().find(|op| op.name == name).unwrap();
+    let words = |value: u128| (0..8).fold(0_u128, |acc, lane| acc | (value << (16 * lane)));
+    let dwords = |value: u128| (0..4).fold(0_u128, |acc, lane| acc | (value << (32 * lane)));
+    assert_eq!(
+        (find("psrld").register_native)(4, dwords(0xf000_00f0)),
+        dwords(0x0f00_000f)
+    );
+    assert_eq!(
+        (find("psraw").register_native)(200, words(0x8001)),
+        words(0xffff)
+    );
+    let picks = u128::from_le_bytes(core::array::from_fn(|index| match index {
+        1 => 0x01,
+        3 => 0x0f,
+        5 => 0x7a,
+        _ => 0x80 | index as u8,
+    }));
+    let bytes = u128::from_le_bytes(core::array::from_fn(|index| index as u8 + 0x10));
+    assert_eq!(
+        (find("pshufb").register_native)(picks, bytes),
+        (0x11 << 8) | (0x1f << 24) | (0x1a << 40)
+    );
+}

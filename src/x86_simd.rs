@@ -130,6 +130,41 @@ pub(super) fn lift_packed_integer(instruction: &Instruction) -> Option<Vec<Effec
     Some(vec![write(destination, value, false)])
 }
 
+/// The legacy SSSE3 PSHUFB, the SSE4.1 PCMPEQQ, PMINSB, PMAXSB, PMINUW,
+/// PMAXUW, PMINSD, PMAXSD, PMINUD and PMAXUD, and the SSE4.2 PCMPGTQ of IR
+/// schema 65, each a [`Value::PackedBinary`] of the destination register
+/// and the source written to the destination.
+pub(super) fn lift_sse4_integer(instruction: &Instruction) -> Option<Vec<Effect>> {
+    use Code::*;
+    if instruction.encoding() != EncodingKind::Legacy {
+        return None;
+    }
+    let (op, lane_bits) = match instruction.code() {
+        Pshufb_xmm_xmmm128 => (PackedBinaryOp::ShuffleBytes, 8),
+        Pcmpeqq_xmm_xmmm128 => (PackedBinaryOp::CompareEqual, 64),
+        Pcmpgtq_xmm_xmmm128 => (PackedBinaryOp::CompareGreater, 64),
+        Pminsb_xmm_xmmm128 => (PackedBinaryOp::MinimumSigned, 8),
+        Pmaxsb_xmm_xmmm128 => (PackedBinaryOp::MaximumSigned, 8),
+        Pminuw_xmm_xmmm128 => (PackedBinaryOp::MinimumUnsigned, 16),
+        Pmaxuw_xmm_xmmm128 => (PackedBinaryOp::MaximumUnsigned, 16),
+        Pminsd_xmm_xmmm128 => (PackedBinaryOp::MinimumSigned, 32),
+        Pmaxsd_xmm_xmmm128 => (PackedBinaryOp::MaximumSigned, 32),
+        Pminud_xmm_xmmm128 => (PackedBinaryOp::MinimumUnsigned, 32),
+        Pmaxud_xmm_xmmm128 => (PackedBinaryOp::MaximumUnsigned, 32),
+        _ => return None,
+    };
+    let destination = operand(instruction, 0, XMM_BITS)?;
+    let source = operand(instruction, 1, XMM_BITS)?;
+    let value = Value::PackedBinary {
+        op,
+        left: Box::new(read(destination.clone())),
+        right: Box::new(read(source)),
+        bits: XMM_BITS.into(),
+        lane_bits,
+    };
+    Some(vec![write(destination, value, false)])
+}
+
 /// Legacy SSE scalar floating-point arithmetic, comparisons and
 /// conversions (IR schema 33): one [`Effect::X86Float`].
 pub(super) fn lift_float(instruction: &Instruction) -> Option<Vec<Effect>> {
@@ -1084,6 +1119,205 @@ mod tests {
         ] {
             assert!(lift_packed_integer(&decode(bytes)).is_none());
         }
+    }
+
+    #[test]
+    fn sse4_integer_forms_lift_from_schema_65_only() {
+        for (bytes, op, lane_bits) in [
+            (
+                &[0x66, 0x0f, 0x38, 0x00, 0xc1][..],
+                PackedBinaryOp::ShuffleBytes,
+                8,
+            ),
+            (
+                &[0x66, 0x0f, 0x38, 0x29, 0xc1],
+                PackedBinaryOp::CompareEqual,
+                64,
+            ),
+            (
+                &[0x66, 0x0f, 0x38, 0x37, 0xc1],
+                PackedBinaryOp::CompareGreater,
+                64,
+            ),
+            (
+                &[0x66, 0x0f, 0x38, 0x38, 0xc1],
+                PackedBinaryOp::MinimumSigned,
+                8,
+            ),
+            (
+                &[0x66, 0x0f, 0x38, 0x3e, 0xc1],
+                PackedBinaryOp::MaximumUnsigned,
+                16,
+            ),
+            (
+                &[0x66, 0x0f, 0x38, 0x3d, 0xc1],
+                PackedBinaryOp::MaximumSigned,
+                32,
+            ),
+            (
+                &[0x66, 0x0f, 0x38, 0x3b, 0xc1],
+                PackedBinaryOp::MinimumUnsigned,
+                32,
+            ),
+        ] {
+            let destination = xmm_location(Register::XMM0, 128);
+            let expected = vec![write(
+                destination.clone(),
+                Value::PackedBinary {
+                    op,
+                    left: Box::new(read(destination)),
+                    right: Box::new(read(xmm_location(Register::XMM1, 128))),
+                    bits: 128,
+                    lane_bits,
+                },
+                false,
+            )];
+            let instruction = decode(bytes);
+            assert_eq!(lift_sse4_integer(&instruction), Some(expected.clone()));
+            assert!(op.supports_widths(128, lane_bits), "{op:?}");
+            assert_eq!(
+                super::super::x86_core::lift(
+                    &instruction,
+                    super::super::X86_SSE4_IR_SCHEMA_VERSION
+                ),
+                (LiftStatus::Exact, expected),
+                "{bytes:02x?}"
+            );
+            let (status, _) = super::super::x86_core::lift(
+                &instruction,
+                super::super::X86_SSE4_IR_SCHEMA_VERSION - 1,
+            );
+            assert_ne!(status, LiftStatus::Exact, "{bytes:02x?}");
+        }
+        // The MMX form of PSHUFB stays opaque.
+        assert!(lift_sse4_integer(&decode(&[0x0f, 0x38, 0x00, 0xc1])).is_none());
+        // psrld xmm0,xmm1 and psraw xmm2,[rax]: the shifts by a count read
+        // the whole source.
+        let instruction = decode(&[0x66, 0x0f, 0xd2, 0xc1]);
+        let destination = xmm_location(Register::XMM0, 128);
+        assert_eq!(
+            super::super::x86_core::lift(&instruction, super::super::X86_SSE4_IR_SCHEMA_VERSION),
+            (
+                LiftStatus::Exact,
+                vec![write(
+                    destination.clone(),
+                    Value::PackedBinary {
+                        op: PackedBinaryOp::ShiftRightByCount,
+                        left: Box::new(read(destination)),
+                        right: Box::new(read(xmm_location(Register::XMM1, 128))),
+                        bits: 128,
+                        lane_bits: 32,
+                    },
+                    false,
+                )]
+            )
+        );
+        let (status, _) = super::super::x86_core::lift(
+            &instruction,
+            super::super::X86_SSE4_IR_SCHEMA_VERSION - 1,
+        );
+        assert_ne!(status, LiftStatus::Exact);
+        let instruction = decode(&[0x66, 0x0f, 0xe1, 0x10]);
+        let (status, effects) =
+            super::super::x86_core::lift(&instruction, super::super::X86_SSE4_IR_SCHEMA_VERSION);
+        assert_eq!(status, LiftStatus::Exact);
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Write {
+                value: Value::PackedBinary {
+                    op: PackedBinaryOp::ShiftRightArithmeticByCount,
+                    lane_bits: 16,
+                    right,
+                    ..
+                },
+                ..
+            }] if matches!(&**right, Value::Read { location } if matches!(&**location, Location::Memory { bits: 128, .. }))
+        ));
+    }
+
+    #[test]
+    fn sse4_integer_values_follow_the_instruction_definitions() {
+        let apply =
+            |op: PackedBinaryOp, left, right, lane| op.apply(left, right, 128, lane).unwrap();
+        // PCMPGTQ is signed: 1 > -1 in the low lane, -2 > -1 is false.
+        let quads = |low: u64, high: u64| u128::from(low) | (u128::from(high) << 64);
+        assert_eq!(
+            apply(
+                PackedBinaryOp::CompareGreater,
+                quads(1, u64::MAX - 1),
+                quads(u64::MAX, u64::MAX),
+                64
+            ),
+            quads(u64::MAX, 0)
+        );
+        assert_eq!(
+            apply(PackedBinaryOp::CompareEqual, quads(7, 8), quads(7, 9), 64),
+            quads(u64::MAX, 0)
+        );
+        // PSHUFB: byte 0 picks byte 15; bytes 1 and 2 (0x80, 0x93) are
+        // cleared by their top bit; byte 3 picks byte 3 by the low four bits
+        // of 0x13.
+        let left = u128::from_le_bytes(core::array::from_fn(|index| index as u8 + 0xa0));
+        let control = u128::from_le_bytes(core::array::from_fn(|index| match index {
+            0 => 0x0f,
+            1 => 0x80,
+            2 => 0x93,
+            3 => 0x13,
+            _ => 0xff,
+        }));
+        assert_eq!(
+            apply(PackedBinaryOp::ShuffleBytes, left, control, 8),
+            0xaf | (0xa3 << 24)
+        );
+        // Shifts by a count: only the low quadword counts; a count of the
+        // lane width or more clears the lane or fills it with its sign.
+        let words = |value: u128| (0..8).fold(0_u128, |acc, lane| acc | (value << (16 * lane)));
+        let count = |count: u64| u128::from(count) | (1 << 64);
+        assert_eq!(
+            apply(
+                PackedBinaryOp::ShiftRightByCount,
+                words(0x8421),
+                count(4),
+                16
+            ),
+            words(0x0842)
+        );
+        assert_eq!(
+            apply(
+                PackedBinaryOp::ShiftLeftByCount,
+                words(0x8421),
+                count(16),
+                16
+            ),
+            0
+        );
+        assert_eq!(
+            apply(
+                PackedBinaryOp::ShiftRightArithmeticByCount,
+                words(0x8421),
+                count(200),
+                16
+            ),
+            words(0xffff)
+        );
+        assert_eq!(
+            apply(
+                PackedBinaryOp::ShiftRightArithmeticByCount,
+                words(0x8421),
+                count(1),
+                16
+            ),
+            words(0xc210)
+        );
+        assert_eq!(
+            apply(
+                PackedBinaryOp::ShiftLeftByCount,
+                quads(3, 1 << 63),
+                count(63),
+                64
+            ),
+            quads(1 << 63, 0)
+        );
     }
 
     #[test]

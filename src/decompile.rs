@@ -2120,6 +2120,10 @@ impl Expression<'_> {
                     PackedBinaryOp::PackSigned => "packed_pack_ssat",
                     PackedBinaryOp::PackUnsigned => "packed_pack_usat",
                     PackedBinaryOp::SumAbsoluteDifferences => "packed_sad",
+                    PackedBinaryOp::ShuffleBytes => "packed_shuffle_bytes",
+                    PackedBinaryOp::ShiftLeftByCount => "packed_shl_count",
+                    PackedBinaryOp::ShiftRightByCount => "packed_shr_count",
+                    PackedBinaryOp::ShiftRightArithmeticByCount => "packed_sar_count",
                 };
                 let left = self.value(left);
                 let right = self.value(right);
