@@ -261,17 +261,17 @@ From the constant-literal twin of every native profile (id offset 0x200000, `Pas
 
 ## The quiet view
 
-`zword decompile`, the MCP `decompile` tool and `zword sweep-export` print a quiet view of the stored text unless asked for the verbose text (`--verbose`, `verbose: true`). It leaves out three comments that nearly every function of a stripped binary carries and that say the same thing each time:
+`zword decompile`, the MCP `decompile` tool and `zword sweep-export` print the stored text with every comment by default. Their readable view (`--readable`, `readable: true`) prints a quiet view of it, which leaves out three comments that nearly every function of a stripped binary carries and that say the same thing each time:
 
 - `/* arguments inferred */` after a call: the argument list was counted from the registers and slots the caller set (see Calls). A `/*?*/` before an argument stays, because it marks that one argument.
 - ` /* 0x<address> */` after a string literal. A truncated literal keeps its comment.
 - The standard clauses of `// assumes:`: the convention of calls with inferred arguments, saves not shown, stores of stack arguments shown as call arguments, stores overwritten before a read, and an intact stack cookie or canary. Any other clause stays on the line; the line is left out when none is left.
 
-A partial decompilation's first page (an export row's text) starts with one line that is not stored, `// partial: <reason> (at 0x...); N more`, from the artifact's first diagnostic. Everything this section lists is still in the verbose text, in the tokens and in `decompilation.confidence`; evidence checks read the verbose text.
+A partial decompilation's first page (an export row's text) starts with one line that is not stored, `// partial: <reason> (at 0x...); N more`, from the artifact's first diagnostic. Everything this section lists is still in the default text, in the tokens and in `decompilation.confidence`; evidence checks read the default text.
 
 ## The readable view (`--readable`)
 
-The default text follows one rule where the code allows more than one source form: it prints the form that is exact whatever the source was (a raw expression, an explicit cast, the candidates listed, or `/*?*/`). `zword decompile --readable`, `zword sweep-export --readable` and the MCP `decompile` tool with `readable: true` print the likelier form instead, and mark it. It is a view, applied last (after the quiet view or to the verbose text): nothing is stored, the artifacts and their IDs do not change, and the text without `--readable` is the same as before. (It is not the readable declarations layer above, which is part of the stored text.)
+The default text follows one rule where the code allows more than one source form: it prints the form that is exact whatever the source was (a raw expression, an explicit cast, the candidates listed, or `/*?*/`). `zword decompile --readable`, `zword sweep-export --readable` and the MCP `decompile` tool with `readable: true` print the likelier form instead, and mark it. It is a view, applied last (after the quiet view): nothing is stored, the artifacts and their IDs do not change, and the text without `--readable` is the same as before. (It is not the readable declarations layer above, which is part of the stored text.)
 
 - `/*~*/` marks each guess: it follows the guessed type, operator or name.
 - `/*~ ... */` holds what a guess replaced where the text would otherwise lose it.

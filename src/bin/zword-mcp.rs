@@ -487,8 +487,8 @@ fn compact_parameter_description(tool: &str, name: &str) -> Option<&'static str>
         ("decompile", "types") => {
             Some("Apply saved types to field and parameter names and prototypes. Default true.")
         }
-        ("decompile", "verbose") => Some("Stored text, every comment. Default: quiet view."),
-        ("decompile", "readable") => Some("Likelier renderings, each guess marked /*~*/."),
+        ("decompile", "verbose") => Some("No effect; default has every comment."),
+        ("decompile", "readable") => Some("Quiet view; likelier renderings marked /*~*/."),
         ("decompile", "address") => Some("Hex VA in the function to decompile."),
         ("callers" | "callees", "address") => Some("Hex VA in the target function."),
         ("caller_args" | "xrefs", "address") => Some("Target VA in hex."),
@@ -4061,14 +4061,14 @@ struct DecompileOneCallRequest {
     types: Option<bool>,
     /// PE: load a matching local PDB first (default true); see reply pdb.
     pdb: Option<bool>,
-    /// Pseudocode as stored, with every comment. Default false: the quiet view, without
-    /// "arguments inferred", string addresses and standard assumes clauses, with a
-    /// "// partial:" reason line on a partial function's first page.
+    /// Accepted for compatibility: the pseudocode has every comment by default.
     #[serde(default)]
     verbose: bool,
-    /// The likelier rendering where the default keeps the exact one (likely void, a != b for
-    /// compares without NaN tests, class-typed parameters), each guess marked /*~*/ and counted
-    /// in a line before the declaration and in reply readable. Default false.
+    /// A shorter, likelier text: without "arguments inferred", string addresses and standard
+    /// assumes clauses, with a "// partial:" reason line on a partial function's first page,
+    /// and the likelier rendering where the default keeps the exact one (likely void, a != b
+    /// for compares without NaN tests, class-typed parameters), each guess marked /*~*/ and
+    /// counted in a line before the declaration and in reply readable. Default false.
     #[serde(default)]
     readable: bool,
 }
@@ -4980,10 +4980,11 @@ impl Zword {
             .map(|bytes| bytes as usize);
         let reply_offset = arguments["offset"].as_u64().unwrap_or(0) as usize;
         let typed = arguments["types"].as_bool().unwrap_or(true);
-        // A decompile answer's pseudocode is the quiet view unless verbose.
-        let quiet = tool == "decompile" && arguments["verbose"] != true;
-        let verbose = tool == "decompile" && !quiet;
+        // A decompile answer's pseudocode has every comment; the readable
+        // view leaves out those nearly every function repeats.
         let readable = tool == "decompile" && arguments["readable"] == true;
+        let quiet = readable;
+        let verbose = tool == "decompile" && arguments["verbose"] == true;
         // decompile finds and loads a PE's PDB first (pdb false skips it).
         let pdb = (tool == "decompile").then(|| arguments["pdb"] != false);
         let mut arguments = arguments;

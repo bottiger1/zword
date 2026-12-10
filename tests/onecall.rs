@@ -886,8 +886,10 @@ fn a_direct_callee_decides_a_position_both_its_registers_claim() {
     )
     .unwrap();
     let cold = Cold::new("onecall-pe-float-positions", &bytes);
+    // The quiet view: the comment on calls with inferred arguments is not
+    // what this test is about.
     let answer = |address: &str| {
-        let answer = cold.cold("decompile", &[address]);
+        let answer = cold.cold("decompile", &[address, "--quiet"]);
         settled(&answer);
         (
             answer["status"].as_str().unwrap().to_owned(),
@@ -935,8 +937,10 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
         "onecall-float-handed-pe",
         &fs::read(fixture.join("results.exe")).unwrap(),
     );
+    // The quiet view: the comment on calls with inferred arguments is not
+    // what this test is about.
     let answer = |cold: &Cold, address: &str| {
-        let answer = cold.cold("decompile", &[address]);
+        let answer = cold.cold("decompile", &[address, "--quiet"]);
         settled(&answer);
         (
             answer["status"].as_str().unwrap().to_owned(),
@@ -1051,8 +1055,10 @@ fn try_regions_mark_the_calls_their_landing_pads_cover() {
         fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/elf_catch/catch.so"))
             .unwrap();
     let cold = Cold::new("onecall-elf-catch", &bytes);
+    // The quiet view: the comment on calls with inferred arguments is not
+    // what this test is about.
     let text = |address: &str| {
-        let answer = cold.cold("decompile", &[address]);
+        let answer = cold.cold("decompile", &[address, "--quiet"]);
         settled(&answer);
         answer["pseudocode"].as_str().unwrap().to_owned()
     };
@@ -1135,8 +1141,10 @@ fn landing_pads_show_the_values_of_their_function() {
         fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/elf_catch/catch.so"))
             .unwrap();
     let cold = Cold::new("onecall-elf-catch-entry", &bytes);
+    // The quiet view: the comment on calls with inferred arguments is not
+    // what this test is about.
     let text = |address: &str| {
-        let answer = cold.cold("decompile", &[address]);
+        let answer = cold.cold("decompile", &[address, "--quiet"]);
         settled(&answer);
         answer["pseudocode"].as_str().unwrap().to_owned()
     };
@@ -1261,8 +1269,10 @@ fn calls_through_plt_entries_print_the_cxx_names_they_bind() {
         fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cxx_calls/calls.so"))
             .unwrap();
     let cold = Cold::new("onecall-cxx-calls", &bytes);
+    // The quiet view: the comment on calls with inferred arguments is not
+    // what this test is about.
     let text = |address: &str| {
-        let answer = cold.cold("decompile", &[address]);
+        let answer = cold.cold("decompile", &[address, "--quiet"]);
         settled(&answer);
         answer["pseudocode"].as_str().unwrap().to_owned()
     };
@@ -1764,11 +1774,10 @@ fn the_readable_view_marks_its_guesses_and_leaves_the_default_text_alone() {
         .unwrap();
         let cold = Cold::new(&format!("onecall-readable-{file}"), &bytes);
         let store = cold.store("store");
+        // The readable view is quiet: it is compared with the quiet view.
         let decompile = |address: &str, readable: bool| {
             let mut args = vec!["decompile", cold.path.as_str(), address];
-            if readable {
-                args.push("--readable");
-            }
+            args.push(if readable { "--readable" } else { "--quiet" });
             let answer = ok(&store, &args);
             assert_eq!(answer["status"], "complete", "{file} {address}: {answer}");
             answer
@@ -3719,15 +3728,18 @@ fn x87_code_prints_as_c() {
 }
 
 #[test]
-fn decompile_prints_the_quiet_view_unless_asked_for_the_verbose_text() {
+fn decompile_prints_every_comment_unless_asked_for_the_quiet_view() {
     let bytes =
         fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pe_chained/split.exe"))
             .unwrap();
     let cold = Cold::new("onecall-quiet", &bytes);
-    let quiet = cold.cold("decompile", &["0x140001030"]);
+    let quiet = cold.cold("decompile", &["0x140001030", "--quiet"]);
     settled(&quiet);
-    let verbose = cold.cold("decompile", &["0x140001030", "--verbose"]);
+    let verbose = cold.cold("decompile", &["0x140001030"]);
     settled(&verbose);
+    // `--verbose` is accepted and changes nothing.
+    let again = cold.cold("decompile", &["0x140001030", "--verbose"]);
+    assert_eq!(again["pseudocode"], verbose["pseudocode"]);
     // The view changes the text only.
     assert_eq!(quiet["decompilation"], verbose["decompilation"]);
     let quiet = quiet["pseudocode"].as_str().unwrap();
@@ -3750,8 +3762,8 @@ type ExportRow = (String, String, String, Value);
 /// without the read-time layers.
 fn sweep_export(cold: &Cold, store: &str, name: &str, verbose: bool) -> Vec<ExportRow> {
     let mut flags = vec!["--no-classes", "--no-annotations"];
-    if verbose {
-        flags.push("--verbose");
+    if !verbose {
+        flags.push("--quiet");
     }
     sweep_export_with(cold, store, name, &flags)
 }
@@ -3879,13 +3891,16 @@ fn sweep_export_rows_show_what_decompile_shows() {
     // the virtual calls from the function's own resolution.
     let shown = sweep_export_with(&cold, "store", "shown.tsv", &[]);
     let verbose = sweep_export_with(&cold, "store", "verbose.tsv", &["--verbose"]);
+    let shown_quiet = sweep_export_with(&cold, "store", "shown-quiet.tsv", &["--quiet"]);
     let stored = sweep_export(&cold, "store", "stored.tsv", true);
     let quiet = sweep_export(&cold, "store", "quiet.tsv", false);
     let text = |rows: &[ExportRow], address: &str| -> String {
         let row = rows.iter().find(|row| row.0 == address).unwrap();
         row.2.clone()
     };
-    let use_shape = text(&shown, "0x31c0");
+    // `--verbose` is the default text.
+    assert_eq!(shown, verbose);
+    let use_shape = text(&shown_quiet, "0x31c0");
     assert!(
         use_shape.starts_with("uint32_t use_shape(Shape const* rdi) {\n")
             && use_shape.contains(
@@ -3902,21 +3917,27 @@ fn sweep_export_rows_show_what_decompile_shows() {
     // Display only: every row pins the same stored artifact and counts its
     // stored lines.
     let mut changed = 0;
-    for (((shown, verbose), stored), quiet) in shown.iter().zip(&verbose).zip(&stored).zip(&quiet) {
+    for (((shown, shown_quiet), stored), quiet) in
+        shown.iter().zip(&shown_quiet).zip(&stored).zip(&quiet)
+    {
         assert_eq!(
             (&shown.0, &shown.1, &shown.3),
             (&stored.0, &stored.1, &stored.3)
         );
-        assert_eq!((&verbose.0, &verbose.3), (&stored.0, &stored.3));
-        changed += usize::from(shown.2 != quiet.2);
-        assert_eq!(shown.2 != quiet.2, verbose.2 != stored.2, "{}", shown.0);
+        assert_eq!((&shown_quiet.0, &shown_quiet.3), (&quiet.0, &quiet.3));
+        changed += usize::from(shown.2 != stored.2);
+        assert_eq!(shown.2 != stored.2, shown_quiet.2 != quiet.2, "{}", shown.0);
     }
     assert!(changed > 10, "{changed}");
     // A row is the text `decompile` prints for the function in that store,
-    // quiet or verbose.
+    // with every comment or quiet.
     let store = cold.store("store");
     for address in ["0x31c0", "0x31f0", "0x3210", "0x3640", "0x36f0"] {
-        for (rows, flags) in [(&shown, &[][..]), (&verbose, &["--verbose"][..])] {
+        for (rows, flags) in [
+            (&shown, &[][..]),
+            (&verbose, &["--verbose"][..]),
+            (&shown_quiet, &["--quiet"][..]),
+        ] {
             let mut args = vec!["decompile", cold.binary_id.as_str(), address];
             args.extend_from_slice(flags);
             let answer = ok(&store, &args);
@@ -4716,13 +4737,19 @@ fn the_mcp_server_sends_each_result_once_and_lists_the_one_call_tools() {
         page = text_payload(&server.call("decompile", arguments.clone()));
     }
     assert_eq!(continued, decompiled["pseudocode"]);
-    // The quiet view pages by the same stored lines: its pages, one stored
-    // line each, make up its whole text.
-    let quiet =
+    // `verbose` is the default text.
+    let plain =
         text_payload(&server.call("decompile", json!({"path": "fixture.elf", "name": "main"})));
+    assert_eq!(plain["pseudocode"], decompiled["pseudocode"]);
+    // The readable view, quiet, pages by the same stored lines: its pages,
+    // one stored line each, make up its whole text.
+    let quiet = text_payload(&server.call(
+        "decompile",
+        json!({"path": "fixture.elf", "name": "main", "readable": true}),
+    ));
     let mut page = text_payload(&server.call(
         "decompile",
-        json!({"path": "fixture.elf", "name": "main", "max_bytes": 1}),
+        json!({"path": "fixture.elf", "name": "main", "max_bytes": 1, "readable": true}),
     ));
     let mut continued = String::new();
     loop {
@@ -4732,7 +4759,7 @@ fn the_mcp_server_sends_each_result_once_and_lists_the_one_call_tools() {
         };
         let arguments = &page["next_call"]["arguments"];
         assert_eq!(arguments["offset"], next, "{page}");
-        assert!(arguments.get("verbose").is_none(), "{page}");
+        assert_eq!(arguments["readable"], true, "{page}");
         page = text_payload(&server.call("decompile", arguments.clone()));
     }
     assert_eq!(continued, quiet["pseudocode"]);

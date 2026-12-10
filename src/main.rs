@@ -72,9 +72,8 @@ struct SweepExportArgs {
     /// Mark a candidate failed after this many milliseconds. Defaults to 120000.
     #[arg(long)]
     candidate_deadline_ms: Option<u64>,
-    /// Export the pseudocode with every comment. By default the rows hold
-    /// the quiet view `zword decompile` prints.
-    #[arg(long)]
+    /// Accepted for compatibility: the rows hold every comment by default.
+    #[arg(long, hide = true)]
     verbose: bool,
     /// Export without the binary's saved annotations (names and comments
     /// set with `zword annotate`) and applied library signature names.
@@ -85,8 +84,8 @@ struct SweepExportArgs {
     no_types: bool,
     /// Export without the C++ class facts `zword decompile` adds at read
     /// time (resolved virtual calls, Class::slot_N names, declarations
-    /// typed from the function's own symbol). With `--verbose
-    /// --no-annotations` the rows hold the stored text byte for byte.
+    /// typed from the function's own symbol). With `--no-annotations` the
+    /// rows hold the stored text byte for byte.
     #[arg(long)]
     no_classes: bool,
     /// Export with the stored variable identifiers (`vN`, register-named
@@ -98,11 +97,17 @@ struct SweepExportArgs {
     /// class the class layer lays out (bases first), beside the rows.
     #[arg(long)]
     no_class_header: bool,
-    /// Export the `--readable` view of `zword decompile`: the likelier
-    /// rendering where the default keeps the exact one, each guess marked
-    /// `/*~*/`, with a count line before the declaration.
+    /// Export the `--readable` view of `zword decompile`: the comments
+    /// nearly every function repeats left out, and the likelier rendering
+    /// where the default keeps the exact one, each guess marked `/*~*/`,
+    /// with a count line before the declaration.
     #[arg(long)]
     readable: bool,
+    /// Export the quiet view of `zword decompile --quiet`: the comments
+    /// nearly every function repeats left out, without the guesses of
+    /// `--readable`.
+    #[arg(long)]
+    quiet: bool,
 }
 
 impl SweepExportArgs {
@@ -116,15 +121,17 @@ impl SweepExportArgs {
             readable: self.readable,
             workers: self.workers.unwrap_or_else(sweep::default_sweep_workers),
         };
+        // `--verbose` is the default text and changes nothing.
+        let _ = self.verbose;
         if layers.any() || layers.readable {
             sweep::ExportText::Read {
-                quiet: !self.verbose,
+                quiet: layers.readable || self.quiet,
                 layers,
             }
-        } else if self.verbose {
-            sweep::ExportText::Stored
-        } else {
+        } else if self.quiet {
             sweep::ExportText::Quiet
+        } else {
+            sweep::ExportText::Stored
         }
     }
 }
@@ -446,13 +453,18 @@ struct OneCallTarget {
     /// The pseudocode budget of a decompile answer, for annotated lines.
     #[arg(skip)]
     annotated_bytes: Option<usize>,
-    /// A decompile answer: whether its pseudocode is the stored text with
-    /// every comment (`--verbose`) rather than the quiet view.
+    /// A decompile answer: whether `--verbose` was given (the default text
+    /// already has every comment; its continuation keeps the flag).
     #[arg(skip)]
     verbose: Option<bool>,
-    /// A decompile answer: whether its pseudocode is the `--readable` view.
+    /// A decompile answer: whether its pseudocode is the `--readable` view,
+    /// which leaves out the comments nearly every function repeats.
     #[arg(skip)]
     readable: bool,
+    /// A decompile answer: whether its pseudocode is the quiet view
+    /// (`--quiet`, or `--readable`).
+    #[arg(skip)]
+    quiet: bool,
 }
 
 impl OneCallTarget {
@@ -593,7 +605,7 @@ impl OneCallTarget {
             let view = zword::annotations::present::View {
                 annotations: !self.no_annotations,
                 types: !self.no_types,
-                quiet: self.verbose == Some(false),
+                quiet: self.readable || self.quiet,
                 names: !self.no_names,
                 readable: self.readable,
             };
@@ -1807,25 +1819,31 @@ enum Command {
         /// Print only the pseudocode text instead of the JSON result.
         #[arg(long)]
         text: bool,
-        /// Print the pseudocode as stored, with every comment. By default
-        /// the comments nearly every function repeats are left out (`/*
-        /// arguments inferred */`, the address after a string literal, the
-        /// standard clauses of `// assumes:`) and a partial function's first
-        /// page starts with `// partial: <reason>`.
-        #[arg(long)]
+        /// Accepted for compatibility: the pseudocode is printed with every
+        /// comment by default.
+        #[arg(long, hide = true)]
         verbose: bool,
         /// Show the whole structure of the class of `this` before a method
         /// (every field the class's methods use), not only the fields this
         /// function uses.
         #[arg(long)]
         class_definition: bool,
-        /// Prefer the likelier rendering where the default text keeps the
-        /// one that is exact whatever the source was: likely `void`
-        /// functions, `a != b` for compares that do not test for NaNs,
-        /// parameters and `this` typed with their likeliest class. Each guess
-        /// is marked `/*~*/` and a line before the declaration counts them.
+        /// A shorter, likelier text. The comments nearly every function
+        /// repeats are left out (`/* arguments inferred */`, the address
+        /// after a string literal, the standard clauses of `// assumes:`)
+        /// and a partial function's first page starts with `// partial:
+        /// <reason>`. Where the default text keeps the rendering that is
+        /// exact whatever the source was, the likelier one is printed:
+        /// likely `void` functions, `a != b` for compares that do not test
+        /// for NaNs, parameters and `this` typed with their likeliest class.
+        /// Each guess is marked `/*~*/` and a line before the declaration
+        /// counts them.
         #[arg(long)]
         readable: bool,
+        /// The quiet view alone: the comments `--readable` leaves out are
+        /// left out, with no guesses.
+        #[arg(long)]
+        quiet: bool,
     },
     /// List references to a function, import, or address. One call from a path.
     Xrefs {
@@ -4438,6 +4456,7 @@ fn run(command: Command) -> Result<()> {
             verbose,
             class_definition,
             readable,
+            quiet,
         } => {
             zword::classes::fields::show_full_definitions(class_definition);
             let subject = onecall::parse_subject(&function.function)?;
@@ -4454,6 +4473,7 @@ fn run(command: Command) -> Result<()> {
             target.annotated_bytes = Some(max_bytes);
             target.verbose = Some(verbose);
             target.readable = readable;
+            target.quiet = quiet;
             let annotated = !target.no_annotations;
             let task = |session: &onecall::Session<'_>| {
                 zword::annotations::present::by_name(session, &subject, annotated, |subject| {

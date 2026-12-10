@@ -263,13 +263,13 @@ pub enum ExportText {
     /// The stored text, with every comment.
     Stored,
     /// The quiet view of the stored text (`decompile::quiet`), as `zword
-    /// decompile` prints it. Display only: the row's details still pin the
+    /// decompile --quiet` prints it. Display only: the row's details still pin the
     /// stored artifact and count its stored lines.
     Quiet,
     /// What `zword decompile` prints: the stored text through the read-time
     /// layers of [`ReadLayers`] (saved annotations and types, resolved
     /// virtual calls and class-typed declarations), then its quiet view
-    /// when `quiet`. Display only, like [`Self::Quiet`]. Rows are read back
+    /// when `quiet` (`--quiet` or `--readable`). Display only, like [`Self::Quiet`]. Rows are read back
     /// from the store, so a sweep that holds them exports after it ends.
     Read { quiet: bool, layers: ReadLayers },
 }

@@ -185,7 +185,10 @@ fn applied_signatures_name_functions_in_later_answers() {
     );
     // The function's own definition is labelled with the name, as other
     // names inferred from code are.
-    let own = zword(&store, &["decompile", &id, "0x1010", "--no-annotations"]);
+    let own = zword(
+        &store,
+        &["decompile", &id, "0x1010", "--no-annotations", "--quiet"],
+    );
     assert!(
         own["pseudocode"]
             .as_str()
