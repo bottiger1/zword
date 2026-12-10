@@ -77,7 +77,7 @@ const ARC_CONTRACT_NAMES_VERSION: &str = "callee-names-v11";
 /// graph artifacts and function indexes keep their identifiers. Bump it in
 /// every change that alters what a native profile prints, so results stored
 /// by an earlier build are recomputed instead of served.
-pub const FORK_REVISION: &str = "fork/83";
+pub const FORK_REVISION: &str = "fork/84";
 /// Symbol rows read in all.
 const MAX_SYMBOL_ROWS: usize = 1_000_000;
 /// Name text kept from the symbol tables in all.
@@ -611,6 +611,11 @@ pub struct CalleeNames {
     /// start a defined function symbol of that name gives. Their argument
     /// reads are that function's.
     bound_functions: HashMap<u64, u64>,
+    /// Base-object constructor and destructor symbols (C2, CI2, D2, C4,
+    /// D4) whose start also carries the complete-object symbol of the same
+    /// structor (`structor_twin`): one body serves both, so it takes no
+    /// VTT.
+    structor_twins: std::collections::HashSet<Box<str>>,
     /// Every ELF import slot (relocation-bound GOT entry): a slot not in
     /// `bound_functions` has no body to read.
     elf_slots: BTreeSet<u64>,
@@ -1459,10 +1464,14 @@ impl CalleeNames {
         let symbol = raw.split_once('@').map_or(raw, |(base, _)| base);
         let shape = crate::classes::demangle::itanium_call_shape(symbol)?;
         let least = shape.parameters + usize::from(shape.this == Some(true));
-        // A VTT the symbol leaves open counts as one more argument.
+        // A VTT the symbol leaves open counts as one more argument, unless
+        // the complete-object structor shares the body.
+        let vtt = shape
+            .vtt
+            .or_else(|| self.structor_twins.contains(symbol).then_some(false));
         let more = usize::from(shape.this.is_none())
             + usize::from(shape.hidden_result.is_none())
-            + usize::from(shape.vtt.is_none());
+            + usize::from(vtt.is_none());
         let row = match more {
             0 => calls::ITANIUM_EXACT_ROW,
             1 => calls::ITANIUM_ONE_MORE_ROW,
@@ -3901,6 +3910,29 @@ impl Builder {
         }
     }
 
+    /// The base-object structor symbols whose start also carries their
+    /// complete-object twin ([`structor_twin`]). A compiler gives the two
+    /// one body (an alias) only when the class has no virtual base.
+    fn structor_twins(&self) -> std::collections::HashSet<Box<str>> {
+        let mut by_start: HashMap<u64, Vec<&str>> = HashMap::new();
+        for (address, source, raw, _) in &self.candidates {
+            if matches!(source, NameSource::Symbol | NameSource::LocalSymbol)
+                && raw.starts_with("_Z")
+            {
+                by_start.entry(*address).or_default().push(raw);
+            }
+        }
+        let mut twins = std::collections::HashSet::new();
+        for names in by_start.values().filter(|names| names.len() > 1) {
+            for &base in names {
+                if names.iter().any(|&complete| structor_twin(complete, base)) {
+                    twins.insert(base.into());
+                }
+            }
+        }
+        twins
+    }
+
     /// The function each ELF import slot and each PLT entry of a defined
     /// symbol reaches (`CalleeNames::bound_functions`): the start of the one
     /// defined function symbol of the bound name; none when no symbol or
@@ -3940,6 +3972,7 @@ impl Builder {
             .sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
         go_abi_suffixes(&mut self.candidates, &self.format);
         let bound_functions = self.bound_functions();
+        let structor_twins = self.structor_twins();
         self.candidates.dedup_by_key(|candidate| candidate.0);
         self.slots.sort();
         self.darwin_stack_checks.retain(|slot| {
@@ -4013,6 +4046,7 @@ impl Builder {
             guard_dispatch_slots: self.guard_dispatch_slots,
             defined_stubs: self.defined_stubs,
             bound_functions,
+            structor_twins,
             elf_slots: self.elf_slots.into_iter().map(|(slot, _)| slot).collect(),
             data_slots: self
                 .data_slots
@@ -4035,6 +4069,26 @@ impl Builder {
             signatures: None,
         }
     }
+}
+
+/// Whether `complete` is the complete-object twin of the base-object
+/// structor symbol `base`: the same symbol with the structor's `1` where
+/// `base` has `2` or `4` (`C1`/`C2`, `CI1`/`CI2`, `D1`/`D2`, `C1`/`C4`).
+fn structor_twin(complete: &str, base: &str) -> bool {
+    let (complete, base) = (complete.as_bytes(), base.as_bytes());
+    if complete.len() != base.len() {
+        return false;
+    }
+    let mut differ = (0..base.len()).filter(|&at| complete[at] != base[at]);
+    let (Some(at), None) = (differ.next(), differ.next()) else {
+        return false;
+    };
+    at > 0
+        && complete[at] == b'1'
+        && matches!(base[at], b'2' | b'4')
+        && matches!(base[at - 1], b'C' | b'D' | b'I')
+        && crate::classes::demangle::itanium_call_shape(std::str::from_utf8(base).unwrap_or(""))
+            .is_some_and(|shape| shape.vtt.is_none())
 }
 
 type Slot = Arc<OnceLock<Arc<CalleeNames>>>;

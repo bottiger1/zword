@@ -555,6 +555,41 @@ fn a_base_object_structor_count_leaves_room_for_a_vtt() {
         Some((2, calls::ITANIUM_ONE_MORE_ROW))
     );
     assert_eq!(row("_ZNSoD2Ev"), Some((1, calls::ITANIUM_ONE_MORE_ROW)));
+    // A base-object structor whose start also carries its complete-object
+    // twin shares that body, which takes no VTT.
+    let names = CalleeNames {
+        structor_twins: ["_ZN3zoo6AnimalC2El".into(), "_ZN3zoo6AnimalD2Ev".into()]
+            .into_iter()
+            .collect(),
+        ..names
+    };
+    let row = |symbol: &str| {
+        names
+            .prototype_for(None, symbol)
+            .map(|prototype| (prototype.parameters, prototype.row))
+    };
+    assert_eq!(
+        row("_ZN3zoo6AnimalC2El"),
+        Some((2, calls::ITANIUM_EXACT_ROW))
+    );
+    assert_eq!(
+        row("_ZN3zoo6AnimalD2Ev"),
+        Some((1, calls::ITANIUM_EXACT_ROW))
+    );
+    assert_eq!(row("_ZNSoD2Ev"), Some((1, calls::ITANIUM_ONE_MORE_ROW)));
+}
+
+#[test]
+fn structor_twins_differ_only_in_the_structor_kind() {
+    assert!(structor_twin("_ZN3zoo6AnimalC1El", "_ZN3zoo6AnimalC2El"));
+    assert!(structor_twin("_ZN3zoo6AnimalD1Ev", "_ZN3zoo6AnimalD2Ev"));
+    assert!(structor_twin("_ZN3zoo6AnimalD1Ev", "_ZN3zoo6AnimalD4Ev"));
+    // Another structor, another class, or not a base-object one.
+    assert!(!structor_twin("_ZN3zoo6AnimalD0Ev", "_ZN3zoo6AnimalD2Ev"));
+    assert!(!structor_twin("_ZN3zoo6AnimalC1Ev", "_ZN3zoo6AnimalD2Ev"));
+    assert!(!structor_twin("_ZN3zoo6AnimaxD1Ev", "_ZN3zoo6AnimalD2Ev"));
+    assert!(!structor_twin("_ZN3zoo6AnimalD1Ev", "_ZN3zoo6AnimalD1Ev"));
+    assert!(!structor_twin("_Z1f1i", "_Z1f2i"));
 }
 
 #[test]
