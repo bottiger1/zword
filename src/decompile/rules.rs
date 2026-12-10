@@ -30,7 +30,7 @@ use super::simplify::{Action, Cx};
 mod division;
 use division::{
     constant_remainder, signed_constant_division, signed_power_division,
-    unsigned_constant_division, x86_divide_value, x86_wide_multiply_value,
+    unsigned_constant_division, x86_divide_value, x86_wide_multiply_flags, x86_wide_multiply_value,
 };
 
 /// Which operation a rule rewrites.
@@ -195,8 +195,12 @@ pub const X87_REMAINDER: RuleId = 116;
 /// value (`x86_move_mask`).
 pub const X86_MOVE_MASK: RuleId = 117;
 
+/// The carry and overflow flags of a one-operand MUL or IMUL as a compare
+/// of the high half (`x86_wide_multiply_flags`).
+pub const X86_WIDE_MULTIPLY_FLAGS: RuleId = 118;
+
 /// One past the largest rule identifier.
-pub const RULE_ID_LIMIT: usize = 118;
+pub const RULE_ID_LIMIT: usize = 119;
 
 macro_rules! rule {
     ($id:ident, $kind:ident, $apply:ident) => {
@@ -300,6 +304,12 @@ pub static RULES: &[Rule] = &[
     rule!(X87_COMPARE_VALUE, Result, x87_compare_value, condition),
     rule!(X86_DIVIDE_VALUE, Result, x86_divide_value),
     rule!(X86_WIDE_MULTIPLY_VALUE, Result, x86_wide_multiply_value),
+    rule!(
+        X86_WIDE_MULTIPLY_FLAGS,
+        Cond,
+        x86_wide_multiply_flags,
+        condition
+    ),
     rule!(UNSIGNED_CONSTANT_DIVISION, Bin, unsigned_constant_division),
     rule!(SIGNED_CONSTANT_DIVISION, Bin, signed_constant_division),
     rule!(SIGNED_POWER_DIVISION, Bin, signed_power_division),

@@ -37,6 +37,12 @@ __attribute__((noinline)) int rem_week(int d) { return d % 7; }
 __attribute__((noinline)) unsigned per_hundred(unsigned v) { return v / 100; }
 /* 64x64 -> 128 multiply, high half only */
 __attribute__((noinline)) u64 mulhi(u64 a, u64 b) { return (u64)(((unsigned __int128)a * b) >> 64); }
+/* An element count times 24 bytes, all ones when the product overflows
+   (MUL's overflow flag, as for `new T[n]`). */
+__attribute__((noinline)) u64 checked_bytes(u64 n) {
+    u64 bytes;
+    return __builtin_mul_overflow(n, 24, &bytes) ? ~(u64)0 : bytes;
+}
 
 /* RDX:RAX divided by RCX with RDX an argument: no C operator. */
 #if defined(_WIN32)
@@ -52,5 +58,5 @@ EXPORT u64 entry(u64 a, u64 b, int *rest) {
            (u64)to_minutes((int)a) + last_digit((unsigned)a) + per_week((unsigned)b) +
            (u64)half((i64)a) + (u64)eighth((int)a) + per_kilo(a) + mod_prime(b) +
            (u64)per_day((i64)a) + (u64)rem_week((int)b) + per_hundred((unsigned)a) + mulhi(a, b) +
-           wide_div(a, b, a | 1);
+           wide_div(a, b, a | 1) + checked_bytes(b);
 }

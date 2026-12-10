@@ -1806,13 +1806,14 @@ fn divisions_print_as_c_operators() {
         "% 7)",
         "/ 0x64)",
         "__multiply_high_64(",
+        "__multiply_high_64(rdi, 0x18) != 0 ? 0xffffffffffffffff : rdi * 0x18",
     ];
     for (file, addresses, first, second) in [
         (
             "div.so",
             [
-                0x1570_u64, 0x1580, 0x1590, 0x15a0, 0x15b0, 0x15e0, 0x1600, 0x1620, 0x1640, 0x1660,
-                0x1680, 0x16a0, 0x16d0, 0x1700, 0x1730, 0x1760, 0x1780,
+                0x1590_u64, 0x15a0, 0x15b0, 0x15c0, 0x15d0, 0x1600, 0x1620, 0x1640, 0x1660, 0x1680,
+                0x16a0, 0x16c0, 0x16f0, 0x1720, 0x1750, 0x1780, 0x17a0, 0x17b0,
             ],
             "rdi",
             "rsi",
@@ -1837,6 +1838,7 @@ fn divisions_print_as_c_operators() {
                 0x1_8000_11f0,
                 0x1_8000_1220,
                 0x1_8000_1240,
+                0x1_8000_1250,
             ],
             "rcx",
             "rdx",

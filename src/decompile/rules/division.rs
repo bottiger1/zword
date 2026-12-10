@@ -918,6 +918,82 @@ pub(super) fn x86_wide_multiply_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Act
     }))
 }
 
+/// The carry and overflow flags of a one-operand MUL or IMUL, read by a
+/// condition, as the compare they make. MUL sets CF and OF when the high
+/// half of the product is not zero, IMUL when it is not the sign extension
+/// of the low half: the product does not fit the operand width (Intel SDM,
+/// "MUL", "IMUL", Flags Affected). So `o` and `b` are
+/// `__multiply_high_64(a, b) != 0` (signed: `!=` the low half's sign) and
+/// `no` and `ae` the `==`. Compilers emit this test for a size computed
+/// with an overflow check (`new T[n]`, `__builtin_mul_overflow`).
+pub(super) fn x86_wide_multiply_flags(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let Op::Cond {
+        cc: CondCode::X86(cc),
+        flags,
+    } = cx.op(v)
+    else {
+        return None;
+    };
+    let pred = match cc {
+        X86Cc::O | X86Cc::B => Pred::Ne,
+        X86Cc::No | X86Cc::Ae => Pred::Eq,
+        _ => return None,
+    };
+    let flags = cx.find(flags);
+    let Op::Result { of, index } = cx.op(flags) else {
+        return None;
+    };
+    let (effect, reads, writes, args) = effect_of(cx, of)?;
+    let Effect::X86WideMultiply {
+        multiplier,
+        bits,
+        signed,
+    } = effect
+    else {
+        return None;
+    };
+    matches!(bits, 32 | 64).then_some(())?;
+    let flags_var = cx.variable(&Variable::Flags)?;
+    (writes.get(usize::from(index)) == Some(&flags_var)).then_some(())?;
+    let rax = cx.variable(&Variable::Register { root: "rax".into() })?;
+    let low = low_part(cx, read_arg(&reads, &args, rax)?, bits);
+    let a = low_value(cx, low, bits)?;
+    let b = x86_float_source(cx, &multiplier, bits, &reads, &args)?;
+    let high = if bits == 64 {
+        let name = cx.value_intrinsic(ValueOp::MultiplyHigh { signed })?;
+        cx.make(
+            Op::Intrinsic {
+                name,
+                args: Box::new([a, b]),
+            },
+            64,
+            Class::Int,
+        )?
+    } else {
+        let a = cx.make(Op::Ext { signed, v: a }, 64, Class::Int)?;
+        let b = cx.make(Op::Ext { signed, v: b }, 64, Class::Int)?;
+        let product = cx.make(Op::Bin(BinaryOp::Multiply, a, b), 64, Class::Int)?;
+        cx.make(Op::Extract { lo: 32, v: product }, 32, Class::Int)?
+    };
+    let fits = if signed {
+        let product = cx.make(Op::Bin(BinaryOp::Multiply, a, b), bits, Class::Int)?;
+        let shift = cx.make_const(u128::from(bits - 1), bits)?;
+        cx.make(
+            Op::Bin(BinaryOp::ShiftArithmeticRight, product, shift),
+            bits,
+            Class::Int,
+        )?
+    } else {
+        cx.make_const(0, bits)?
+    };
+    cx.consume(flags);
+    Some(Action::Rewrite(Op::Cmp {
+        pred,
+        a: high,
+        b: fits,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{signed_divisor, unsigned_divisor};

@@ -1903,6 +1903,7 @@ fn every_rule_keeps_the_value_on_all_8_bit_inputs() {
                 | X87_COMPARE_VALUE
                 | X86_DIVIDE_VALUE
                 | X86_WIDE_MULTIPLY_VALUE
+                | X86_WIDE_MULTIPLY_FLAGS
         ) {
             continue;
         }
@@ -2021,6 +2022,7 @@ fn every_rule_keeps_the_value_on_100_000_random_inputs_per_width() {
                 | X87_COMPARE_VALUE
                 | X86_DIVIDE_VALUE
                 | X86_WIDE_MULTIPLY_VALUE
+                | X86_WIDE_MULTIPLY_FLAGS
         ) {
             continue;
         }
