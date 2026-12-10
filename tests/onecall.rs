@@ -1164,6 +1164,49 @@ fn a_result_handed_on_to_callers_that_ignore_it_is_void() {
     }
 }
 
+/// `tests/fixtures/zeroed_args` (see its README): a callee that zeroes
+/// an argument register for a call of its own reads only the arguments it
+/// uses, so a wrapper that sets no register passes it, and takes, only
+/// those, on ELF and on PE.
+#[test]
+fn a_register_a_callee_zeroes_is_no_argument_of_it() {
+    for (file, wrapper, line) in [
+        (
+            "zeroed.so",
+            "0x13d0",
+            ["void sub_13d0(uint64_t rdi) {", "    sub_13a0(rdi);"],
+        ),
+        (
+            "zeroed.dll",
+            "0x180001050",
+            [
+                "void sub_180001050(uint64_t rcx) {",
+                "    sub_180001020(rcx);",
+            ],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/zeroed_args")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-zeroed-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", false);
+        let (_, status, text, _) = rows
+            .iter()
+            .find(|row| row.0 == wrapper)
+            .unwrap_or_else(|| panic!("{file}: no row {wrapper}"));
+        assert_eq!(status, "complete", "{file}: {text}");
+        for expected in line {
+            assert!(
+                text.lines().any(|shown| shown == expected),
+                "{file}: {text}"
+            );
+        }
+    }
+}
+
 /// `tests/fixtures/stack_objects` (see its README): frame objects of
 /// built code on ELF and on PE.
 #[test]

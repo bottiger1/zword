@@ -7,8 +7,8 @@
 
 use super::*;
 use crate::decompile::ssa_build::tests::{
-    add, based, block, call, compare, constant, function, instruction, load, read, store,
-    straight_line, write,
+    add, based, block, call, compare, constant, function, instruction, load, read, read_bits,
+    store, straight_line, write,
 };
 use crate::ir::{Effect, FunctionIr, LiftStatus};
 
@@ -139,6 +139,41 @@ fn zeroing_a_register_with_itself_is_not_a_read() {
         ret(),
     ]);
     assert_eq!(reads(&ir, CallConvention::MicrosoftX64).direct, 0b1010);
+}
+
+#[test]
+fn zeroing_the_low_half_of_a_register_is_not_a_read() {
+    // xor ecx, ecx; xor r8d, r8d: the 32-bit idiom reads ECX and R8D out
+    // of RCX and R8 and zeroes the whole registers. rax = rcx + r8 reads
+    // only the zeros; rdx + 1 reads RDX.
+    let xor32 = |root: &str| Effect::Write {
+        destination: crate::decompile::ssa_build::tests::location(root, 0, 32),
+        value: crate::ir::Value::Binary {
+            op: crate::ir::BinaryOp::Xor,
+            left: Box::new(read_bits(root, 32)),
+            right: Box::new(read_bits(root, 32)),
+            bits: 32,
+        },
+        zero_extend_upper: true,
+    };
+    let ir = program(vec![
+        xor32("rcx"),
+        xor32("r8"),
+        write("rax", add(read("rcx"), read("r8"))),
+        write("r9", add(read_bits("rdx", 32), constant(1))),
+        ret(),
+    ]);
+    assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct, 0b100);
+    // mov eax, esi; ret: the low half the body returns is read.
+    let ir = program(vec![
+        Effect::Write {
+            destination: crate::decompile::ssa_build::tests::location("rax", 0, 32),
+            value: read_bits("rsi", 32),
+            zero_extend_upper: true,
+        },
+        ret(),
+    ]);
+    assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct, 0b10);
 }
 
 #[test]

@@ -20,7 +20,8 @@
 //! register reported read is read on some path of the callee's own code,
 //! so an argument shown from it is never one the callee ignores. Partial
 //! register writes (`Insert`) carry the old value only when something
-//! reads the merged value.
+//! reads the merged value, and the low bits of a register (`Extract`) read
+//! it only when something reads them.
 //!
 //! The stack parameters a body reads are the slots above the convention's
 //! incoming stack base that it loads and never stores, at addresses
@@ -217,8 +218,10 @@ pub fn body_reads(
                 // The old value of a partial write is read only when the
                 // merged value is.
                 Op::Insert { v, .. } => operands.push(*v),
-                // A join is read only when something reads it.
-                Op::Phi { .. } => {}
+                // A join, and the low bits of a register, are read only
+                // when something reads them: `xor ecx, ecx` takes ECX out
+                // of RCX for an idiom that reads nothing.
+                Op::Phi { .. } | Op::Extract { .. } => {}
                 // `xor r, r` and `sub r, r` zero a register whatever it
                 // held: the idiom reads nothing.
                 Op::Bin(BinaryOp::Xor | BinaryOp::Subtract, a, b)
@@ -304,6 +307,7 @@ pub fn body_reads(
                 }
             }
             Op::Insert { into, .. } => mark(*into, &mut used, &mut work),
+            Op::Extract { v, .. } => mark(*v, &mut used, &mut work),
             _ => {}
         }
     }
