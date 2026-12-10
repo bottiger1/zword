@@ -323,8 +323,9 @@ pub trait CalleeSource {
     /// the convention's incoming stack base (bit `k` for the slot `k` words
     /// up: entry RSP + 0x28 + 8k under Microsoft x64), read from the
     /// callee's own instructions (see `callee_reads`). A lower bound. Asked
-    /// only for a direct Microsoft x64 call without a prototype whose
-    /// caller stored the first stack argument slot.
+    /// only for a direct call without a prototype: under Microsoft x64
+    /// when the caller stored the first stack argument slot, under System
+    /// V when the caller set all six integer argument registers.
     fn stack_argument_reads(&self, _address: u64, _convention: CallConvention) -> Option<u32> {
         None
     }
@@ -3367,7 +3368,20 @@ fn ordered_arguments(
         }
         walked = slots;
     }
-    let count = if stack_reads != 0 {
+    // System V: past six register arguments, the stack slots a direct
+    // callee loads are its parameters too. They raise no count: a
+    // parameter passed in memory (a large structure by value) leaves the
+    // integer registers to the others.
+    if source == Source::Heuristic
+        && convention == CallConvention::SysvAmd64
+        && count >= registers.len()
+        && let Target::Direct { address } = site.target
+    {
+        stack_reads = callees
+            .stack_argument_reads(address, convention)
+            .unwrap_or(0);
+    }
+    let count = if stack_reads != 0 && convention == CallConvention::MicrosoftX64 {
         count.max(registers.len())
     } else {
         count

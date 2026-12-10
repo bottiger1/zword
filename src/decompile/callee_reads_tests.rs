@@ -216,11 +216,80 @@ fn registers_in_place_at_a_jump_out_are_forwarded() {
 }
 
 #[test]
+fn a_jump_in_tail_position_hands_on_the_stack_arguments() {
+    let jump = || Effect::Branch {
+        target: crate::ir::ControlTarget::Direct { address: 0x5000 },
+        condition: None,
+    };
+    let adjust = |by: i64| write("rsp", add(read("rsp"), constant(by as u64)));
+    // An adjustor thunk: rcx -= 0x10, then the jump with RSP as it came.
+    let ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            write("rcx", add(read("rcx"), constant(-0x10i64 as u64))),
+            jump(),
+        ],
+    )]);
+    let found = jump_reads(&ir, CallConvention::MicrosoftX64, &[1]);
+    assert_eq!(found.stack_forwarded, vec![0x5000]);
+    assert_eq!(found.stack_stored, 0);
+    // The same jump the graph does not name leaves the body in no other
+    // function.
+    assert!(
+        reads(&ir, CallConvention::MicrosoftX64)
+            .stack_forwarded
+            .is_empty()
+    );
+    // A jump with RSP moved is no tail call: the frame is not the
+    // caller's.
+    let ir = function(vec![block(0, &[], vec![adjust(-8), jump()])]);
+    let found = jump_reads(&ir, CallConvention::MicrosoftX64, &[1]);
+    assert!(found.stack_forwarded.is_empty());
+    // A thunk that overwrites its first stack parameter (System V: entry
+    // RSP + 8) hands on a value of its own there.
+    let ir = function(vec![block(
+        0,
+        &[],
+        vec![store(based("rsp", 8), constant(1)), jump()],
+    )]);
+    let found = jump_reads(&ir, CallConvention::SysvAmd64, &[1]);
+    assert_eq!(found.stack_forwarded, vec![0x5000]);
+    assert_eq!((found.stack, found.stack_stored), (0, 0b1));
+}
+
+#[test]
+fn stack_reads_follow_tail_jumps_less_the_slots_stored() {
+    let body = |stack: u32, stack_stored: u32, stack_forwarded: Vec<u64>| BodyReads {
+        stack,
+        stack_stored,
+        stack_forwarded,
+        ..BodyReads::default()
+    };
+    // A jumps to B, which jumps to C; A stores slot 1. C loads slots 0 to
+    // 2, B loads slot 3.
+    let table = |address: u64| match address {
+        0xa => Some(body(0, 0b10, vec![0xb])),
+        0xb => Some(body(0b1000, 0, vec![0xc, 0xa])),
+        0xc => Some(body(0b111, 0, Vec::new())),
+        _ => None,
+    };
+    assert_eq!(resolve_stack_reads(0xc, table), Some(0b111));
+    assert_eq!(resolve_stack_reads(0xb, table), Some(0b1111));
+    assert_eq!(resolve_stack_reads(0xa, table), Some(0b1101));
+    assert_eq!(resolve_stack_reads(0xd, table), None);
+    // A destination without an answer adds nothing.
+    let table = |address: u64| (address == 0xa).then(|| body(0b1, 0, vec![0xe]));
+    assert_eq!(resolve_stack_reads(0xa, table), Some(0b1));
+}
+
+#[test]
 fn forwarding_is_followed_through_chains_without_looping() {
     let body = |direct: u32, forwarded: Vec<(u64, u32)>| BodyReads {
         direct,
         forwarded,
         stack: 0,
+        ..BodyReads::default()
     };
     // A hands RCX and RDX to B; B reads RDX and hands RCX back to A. Only
     // RDX is read anywhere on the chain.
@@ -292,12 +361,14 @@ fn one_answer_looks_at_a_bounded_number_of_bodies() {
                     direct: 0,
                     forwarded: (1..=200).map(|destination| (destination, 1)).collect(),
                     stack: 0,
+                    ..BodyReads::default()
                 }
             } else {
                 BodyReads {
                     direct: u32::from(address == reader),
                     forwarded: Vec::new(),
                     stack: 0,
+                    ..BodyReads::default()
                 }
             })
         }

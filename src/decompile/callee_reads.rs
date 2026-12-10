@@ -25,8 +25,12 @@
 //! The stack parameters a body reads are the slots above the convention's
 //! incoming stack base that it loads and never stores, at addresses
 //! computed from its entry stack pointer by constant steps: the same rule
-//! that names the `stack_<offset>` parameters of its own header. Stack
-//! slots are not followed into forwarded functions.
+//! that names the `stack_<offset>` parameters of its own header. A direct
+//! jump to another function of the image in tail position (the stack
+//! pointer as at entry, as a thunk leaves it) hands that function the
+//! caller's stack arguments: the slots it reads count, except those the
+//! body stored. Stack slots are not followed into called functions, whose
+//! own stack arguments start below the return address the call pushes.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -80,6 +84,12 @@ pub struct BodyReads {
     /// Stack parameter slots the body loads and never stores: bit `k` for
     /// the slot `k` words above the convention's incoming stack base.
     pub stack: u32,
+    /// Stack parameter slots the body stores, by the same bits.
+    pub stack_stored: u32,
+    /// Functions of the image the body jumps to in tail position (its
+    /// stack pointer as at entry), by address: their stack parameters are
+    /// the slots the body's caller wrote, unless the body stores them.
+    pub stack_forwarded: Vec<u64>,
 }
 
 /// System V: the bit of [`BodyReads::direct`] for XMM0. XMM N is bit
@@ -304,7 +314,8 @@ pub fn body_reads(
     }
     forwarded.sort_unstable();
     result.forwarded = forwarded;
-    result.stack = stack_reads(function, convention);
+    (result.stack, result.stack_stored) = stack_reads(function, convention);
+    result.stack_forwarded = stack_forwarded(function, convention, tail_jumps);
     if convention == CallConvention::SysvAmd64 {
         result.direct |= u32::from(float_reads(function, &used)) << FLOAT_READS_SHIFT;
     }
@@ -394,19 +405,66 @@ fn read_as_number(
     })
 }
 
+/// The destinations of the direct jumps out of a built function, among
+/// `tail_jumps`, that leave it in tail position under `convention`
+/// ([`BodyReads::stack_forwarded`]).
+fn stack_forwarded(
+    function: &Function,
+    convention: CallConvention,
+    tail_jumps: &[u64],
+) -> Vec<u64> {
+    if incoming_stack_base(convention).is_none() {
+        return Vec::new();
+    }
+    // A body that never names the stack pointer leaves it as it came,
+    // unless a call or an unmodeled instruction on the way may move it.
+    let named = stack_pointer(convention).is_some_and(|root| {
+        function
+            .vars
+            .iter()
+            .any(|var| matches!(&var.variable, Variable::Register { root: name } if name == root))
+    });
+    let mut destinations: Vec<u64> = function
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| match &block.term {
+            Terminator::Unrecovered {
+                target: Some(destination),
+                targets,
+                values,
+            } if targets.is_empty()
+                && block
+                    .insn_count
+                    .checked_sub(1)
+                    .and_then(|last| function.insns.get((block.first_insn + last) as usize))
+                    .is_some_and(|insn| tail_jumps.contains(&insn.address))
+                && (named || !super::calls::unnamed_may_change(function, index))
+                && super::calls::in_tail_position(function, values, convention) =>
+            {
+                Some(*destination)
+            }
+            _ => None,
+        })
+        .collect();
+    destinations.sort_unstable();
+    destinations.dedup();
+    destinations
+}
+
 /// The stack parameter slots of `convention` a built function loads and
-/// never stores (see [`BodyReads::stack`]).
-fn stack_reads(function: &Function, convention: CallConvention) -> u32 {
+/// never stores (see [`BodyReads::stack`]), and those it stores.
+fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32) {
     let (Some(base), Some(root)) = (incoming_stack_base(convention), stack_pointer(convention))
     else {
-        return 0;
+        return (0, 0);
     };
     let Some(sp) = function
         .vars
         .iter()
         .position(|var| matches!(&var.variable, Variable::Register { root: name } if name == root))
     else {
-        return 0;
+        return (0, 0);
     };
     let offsets = entry_offsets(function, sp);
     let word = stack_argument_slot_bytes(convention);
@@ -430,7 +488,7 @@ fn stack_reads(function: &Function, convention: CallConvention) -> u32 {
             *mask |= 1 << (relative / word);
         }
     }
-    loaded & !stored
+    (loaded & !stored, stored)
 }
 
 /// The offset from the entry stack pointer of each value that is one: the
@@ -882,9 +940,11 @@ impl StoredReads {
     }
 
     /// The stack parameter slots of `convention` that the function at
-    /// `entry` itself loads and never stores ([`BodyReads::stack`]).
+    /// `entry` loads and never stores ([`BodyReads::stack`]), and those the
+    /// functions it jumps to in tail position load; see
+    /// [`resolve_stack_reads`].
     pub fn stack_argument_reads(&self, entry: u64, convention: CallConvention) -> Option<u32> {
-        self.body(entry, convention).map(|body| body.stack)
+        resolve_stack_reads(entry, |address| self.body(address, convention))
     }
 }
 
@@ -1016,6 +1076,46 @@ pub fn resolve_reads(entry: u64, mut body: impl FnMut(u64) -> Option<BodyReads>)
                 visit(destination, chain, body)
             }
         });
+        chain.pop();
+        Some(mask)
+    }
+    visit(entry, &mut Vec::new(), &mut limited)
+}
+
+/// The stack parameter slots the function at `entry` reads: those its
+/// body loads and never stores, and those each function it jumps to in
+/// tail position reads (followed [`MAX_DEPTH`] steps), less the slots the
+/// body stores. `None` when `entry` itself has no answer; a destination
+/// without one adds nothing (a lower bound, as for registers). At most
+/// [`MAX_BODIES`] bodies are asked.
+pub fn resolve_stack_reads(
+    entry: u64,
+    mut body: impl FnMut(u64) -> Option<BodyReads>,
+) -> Option<u32> {
+    let mut budget = MAX_BODIES;
+    let mut limited = |address: u64| {
+        budget = budget.checked_sub(1)?;
+        body(address)
+    };
+    fn visit(
+        entry: u64,
+        chain: &mut Vec<u64>,
+        body: &mut dyn FnMut(u64) -> Option<BodyReads>,
+    ) -> Option<u32> {
+        let reads = body(entry)?;
+        let mut mask = reads.stack;
+        if chain.len() >= MAX_DEPTH {
+            return Some(mask);
+        }
+        chain.push(entry);
+        for &destination in &reads.stack_forwarded {
+            if chain.contains(&destination) {
+                continue;
+            }
+            if let Some(read) = visit(destination, chain, body) {
+                mask |= read & !reads.stack_stored;
+            }
+        }
         chain.pop();
         Some(mask)
     }

@@ -2330,6 +2330,61 @@ fn a_callee_loading_a_stack_parameter_takes_every_register_position() {
     assert!(printed.contains("sub_9000(1, 2, 3)"), "{printed}");
 }
 
+/// `sub_9000(1, 2, 3, 4, 5, 6, 7, 8)` under System V when `registers`,
+/// else only the first three registers set: the seventh and eighth
+/// arguments are stored at the bottom of the frame.
+fn sysv_stack_call(registers: bool) -> FunctionIr {
+    let mut effects = vec![
+        adjust("rsp", -0x18),
+        store(based("rsp", 0), constant(7)),
+        store(based("rsp", 8), constant(8)),
+    ];
+    if registers {
+        effects.extend([set("r9", 6), set("r8", 5), set("rcx", 4)]);
+    }
+    effects.extend([
+        set("rdx", 3),
+        set("rsi", 2),
+        set("rdi", 1),
+        call(CallConvention::SysvAmd64, None),
+        adjust("rsp", 0x18),
+        ret(),
+    ]);
+    program(effects)
+}
+
+#[test]
+fn system_v_stack_arguments_the_callee_loads_are_not_marked() {
+    let shown = |ir: FunctionIr, source: &dyn CalleeSource| text(&native_with(ir, "elf", source));
+    let both = StackReads {
+        stack: 0b11,
+        registers: 0b11_1111,
+    };
+    let printed = shown(sysv_stack_call(true), &both);
+    assert!(
+        printed.contains("sub_9000(1, 2, 3, 4, 5, 6, 7, 8)"),
+        "{printed}"
+    );
+    let first = StackReads {
+        stack: 0b1,
+        registers: 0b11_1111,
+    };
+    let printed = shown(sysv_stack_call(true), &first);
+    assert!(
+        printed.contains("sub_9000(1, 2, 3, 4, 5, 6, 7, /*?*/ 8)"),
+        "{printed}"
+    );
+    let printed = shown(sysv_stack_call(true), &NoCallees);
+    assert!(
+        printed.contains("sub_9000(1, 2, 3, 4, 5, 6, /*?*/ 7, /*?*/ 8)"),
+        "{printed}"
+    );
+    // A stack parameter adds no register position under System V: a
+    // structure passed in memory leaves the integer registers free.
+    let printed = shown(sysv_stack_call(false), &both);
+    assert!(printed.contains("sub_9000(1, 2, 3)"), "{printed}");
+}
+
 fn pe_tail_jump_alone() -> FunctionIr {
     use crate::decompile::ssa_build::tests::{block, branch, function};
     // jmp 0x9000, a function start: the wrapper sets nothing.
