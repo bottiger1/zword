@@ -735,10 +735,11 @@ fn a_stated_type_of_this_is_kept() {
 /// Against `tests/fixtures/sret_static/sret.cpp`: a static member function
 /// that returns a class in memory has as many locations as its symbol has
 /// parameters plus one, as a member function does, and its first location
-/// is the result's address. Neither one whose returns show that location
-/// behind a cast nor one declared `void` because its caller ignores RAX
-/// gets the class as its object; member functions still do, one that
-/// returns its second location among them.
+/// is the result's address. One whose returns show that location behind a
+/// cast does not get the class as its object, also when its caller ignores
+/// RAX (the function moves the address to RAX for its return alone, so it
+/// keeps its result); member functions still do, one that returns its
+/// second location among them.
 #[test]
 fn a_static_member_returning_a_class_in_memory_has_no_object() {
     let scratch = fixtures::Scratch::new("classes-sret-static");
@@ -750,9 +751,9 @@ fn a_static_member_returning_a_class_in_memory_has_no_object() {
     assert!(header.starts_with("uint64_t Box::make("), "{header}");
     assert!(!header.contains("Box*"), "{header}");
     assert!(signature.is_null(), "{signature}");
-    // static Triple Box::build(int), hidden: declared `void`.
+    // static Triple Box::build(int), hidden, its caller ignores RAX.
     let (header, signature) = declaration(&store, path, "0x18f0");
-    assert!(header.starts_with("void Box::build("), "{header}");
+    assert!(header.starts_with("uint64_t Box::build("), "{header}");
     assert!(!header.contains("Box*"), "{header}");
     assert!(signature.is_null(), "{signature}");
     for (name, expected) in [

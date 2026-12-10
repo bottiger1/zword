@@ -1203,14 +1203,15 @@ fn calls_through_plt_entries_print_the_cxx_names_they_bind() {
 
 /// `tests/fixtures/void_returns` (see its README): a result each caller
 /// hands on to callers that overwrite it is no result, on ELF and on PE,
-/// through returns and through a tail jump; a result that is read stays.
+/// through returns and through a tail jump; a result that is read stays,
+/// and so does one the function computes for its return alone.
 #[test]
 fn a_result_handed_on_to_callers_that_ignore_it_is_void() {
     for (file, functions) in [
         (
             "void.so",
             [
-                ("0x1480", true),
+                ("0x1480", false),
                 ("0x1490", true),
                 ("0x14b0", true),
                 ("0x14d0", true),
@@ -1220,7 +1221,7 @@ fn a_result_handed_on_to_callers_that_ignore_it_is_void() {
         (
             "void.dll",
             [
-                ("0x180001010", true),
+                ("0x180001010", false),
                 ("0x180001020", true),
                 ("0x180001050", true),
                 ("0x180001070", true),
@@ -1324,6 +1325,39 @@ fn a_function_only_the_lifecycle_arrays_call_is_void() {
             text.lines().any(|line| line.starts_with(header)),
             "{address}: {text}"
         );
+    }
+}
+
+/// `tests/fixtures/held_result` (see its README): a function whose callers
+/// ignore its result still returns one when it writes RAX for its return
+/// alone; one that only leaves a call's result there returns nothing.
+#[test]
+fn a_result_written_for_the_return_alone_survives_unread_callers() {
+    let bytes =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/held_result/held.so"))
+            .unwrap();
+    let cold = Cold::new("onecall-held-result", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", false);
+    for (address, header, returned) in [
+        ("0x13c0", "uint64_t held(", Some("    return v1;")),
+        ("0x13f0", "uint64_t one(", Some("    return 1;")),
+        ("0x1400", "void dropped(", None),
+    ] {
+        let (_, status, text, _) = rows
+            .iter()
+            .find(|row| row.0 == address)
+            .unwrap_or_else(|| panic!("no row {address}"));
+        assert_eq!(status, "complete", "{address}: {text}");
+        assert!(
+            text.lines().any(|line| line.starts_with(header)),
+            "{address}: {text}"
+        );
+        if let Some(returned) = returned {
+            assert!(
+                text.lines().any(|line| line == returned),
+                "{address}: {text}"
+            );
+        }
     }
 }
 

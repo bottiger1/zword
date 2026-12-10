@@ -1373,6 +1373,11 @@ pub(crate) fn forget_unread_result(
         return None;
     }
     let unread = callees.unread_result(function.entry)?;
+    // A result the function computes for its returns alone is one it has,
+    // whatever its callers do with it.
+    if writes_dedicated_result(ir) {
+        return None;
+    }
     // A caller that returns while XMM0 or ST0 still hold what the function
     // left there would hand on a floating-point result the function made.
     if unread.float_handed_on && writes_float_result(ir) {
@@ -1390,6 +1395,285 @@ pub(crate) fn forget_unread_result(
     }
     function.recount();
     Some(UnreadResult::clone(&unread))
+}
+
+/// Whether some return of the function hands back a value an instruction
+/// wrote to RAX (or a part of it) for that return alone: a register move,
+/// constant, address computation, extension, condition or arithmetic on
+/// registers whose result nothing but a return observes, such as a value
+/// kept in a callee-saved register across the last call and moved to RAX
+/// before the return. An optimizing compiler removes such a write from a
+/// function that returns nothing, so the function returns a value whether
+/// or not its callers read it. A write that also sets flags counts only in
+/// a block that ends in the return with nothing reading flags after it. A
+/// write that reads memory (a discarded `volatile` read) never counts, nor
+/// does a register pop. Calls, exits other than returns and instructions
+/// that do not decode count as reading RAX.
+pub(crate) fn writes_dedicated_result(ir: &FunctionIr) -> bool {
+    #[derive(Clone, Copy, Default)]
+    struct Step {
+        reads: bool,
+        /// Writes all of RAX (a 64- or 32-bit write).
+        kills: bool,
+        writes: bool,
+        candidate: bool,
+        writes_flags: bool,
+        reads_flags: bool,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum End {
+        Return,
+        /// Leaves the function some other way: RAX may be read there.
+        Exit,
+        Falls,
+    }
+    let starts: HashMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| (block.start, index))
+        .collect();
+    let mut factory = InstructionInfoFactory::new();
+    let mut steps: Vec<Vec<Step>> = Vec::with_capacity(ir.blocks.len());
+    let mut ends: Vec<End> = Vec::with_capacity(ir.blocks.len());
+    for block in &ir.blocks {
+        let mut list = Vec::with_capacity(block.instructions.len());
+        let mut end = End::Falls;
+        for insn in &block.instructions {
+            let Some(bytes) = crate::ir::decode_hex(insn.bytes.as_str()) else {
+                list.push(Step {
+                    reads: true,
+                    ..Step::default()
+                });
+                end = End::Exit;
+                continue;
+            };
+            let mut decoder = Decoder::with_ip(64, &bytes, insn.address, DecoderOptions::NONE);
+            let instruction = decoder.decode();
+            if instruction.code() == Code::INVALID {
+                list.push(Step {
+                    reads: true,
+                    ..Step::default()
+                });
+                end = End::Exit;
+                continue;
+            }
+            let mut step = Step::default();
+            let info = factory.info(&instruction);
+            for used in info.used_registers() {
+                if used.register().full_register() != Register::RAX {
+                    continue;
+                }
+                match used.access() {
+                    OpAccess::Read | OpAccess::CondRead => step.reads = true,
+                    OpAccess::Write => {
+                        step.writes = true;
+                        step.kills |= matches!(used.register().size(), 4 | 8);
+                    }
+                    OpAccess::CondWrite => step.writes = true,
+                    OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
+                        step.reads = true;
+                        step.writes = true;
+                    }
+                    _ => {}
+                }
+            }
+            step.writes_flags = instruction.rflags_modified() != 0;
+            step.reads_flags = instruction.rflags_read() != 0;
+            match instruction.flow_control() {
+                FlowControl::Next => {}
+                FlowControl::Return => end = End::Return,
+                FlowControl::ConditionalBranch => {}
+                FlowControl::UnconditionalBranch => {
+                    // A jump out of the recovered blocks hands RAX on.
+                    if !starts.contains_key(&instruction.near_branch_target()) {
+                        end = End::Exit;
+                    }
+                }
+                // A call may read AL (a variadic callee) and leaves RAX
+                // what the callee returns.
+                FlowControl::Call | FlowControl::IndirectCall => {
+                    step.reads = true;
+                    step.writes = true;
+                    step.kills = true;
+                }
+                _ => {
+                    step.reads = true;
+                    end = End::Exit;
+                }
+            }
+            let register_only = (0..instruction.op_count()).all(|operand| {
+                instruction.op_kind(operand) == OpKind::Register
+                    || matches!(
+                        instruction.op_kind(operand),
+                        OpKind::Immediate8
+                            | OpKind::Immediate8to16
+                            | OpKind::Immediate8to32
+                            | OpKind::Immediate8to64
+                            | OpKind::Immediate16
+                            | OpKind::Immediate32
+                            | OpKind::Immediate32to64
+                            | OpKind::Immediate64
+                    )
+                    || (instruction.mnemonic() == Mnemonic::Lea && operand == 1)
+            });
+            step.candidate = step.writes
+                && register_only
+                && instruction.op_count() > 0
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register().full_register() == Register::RAX
+                && !instruction.has_lock_prefix()
+                && matches!(
+                    instruction.mnemonic(),
+                    Mnemonic::Mov
+                        | Mnemonic::Movzx
+                        | Mnemonic::Movsx
+                        | Mnemonic::Movsxd
+                        | Mnemonic::Lea
+                        | Mnemonic::Xor
+                        | Mnemonic::Or
+                        | Mnemonic::And
+                        | Mnemonic::Add
+                        | Mnemonic::Sub
+                        | Mnemonic::Shl
+                        | Mnemonic::Shr
+                        | Mnemonic::Sar
+                        | Mnemonic::Neg
+                        | Mnemonic::Not
+                        | Mnemonic::Inc
+                        | Mnemonic::Dec
+                        | Mnemonic::Imul
+                        | Mnemonic::Sete
+                        | Mnemonic::Setne
+                        | Mnemonic::Setb
+                        | Mnemonic::Setae
+                        | Mnemonic::Setbe
+                        | Mnemonic::Seta
+                        | Mnemonic::Setl
+                        | Mnemonic::Setge
+                        | Mnemonic::Setle
+                        | Mnemonic::Setg
+                        | Mnemonic::Sets
+                        | Mnemonic::Setns
+                        | Mnemonic::Seto
+                        | Mnemonic::Setno
+                        | Mnemonic::Setp
+                        | Mnemonic::Setnp
+                        | Mnemonic::Cmove
+                        | Mnemonic::Cmovne
+                        | Mnemonic::Cmovb
+                        | Mnemonic::Cmovae
+                        | Mnemonic::Cmovbe
+                        | Mnemonic::Cmova
+                        | Mnemonic::Cmovl
+                        | Mnemonic::Cmovge
+                        | Mnemonic::Cmovle
+                        | Mnemonic::Cmovg
+                        | Mnemonic::Cmovs
+                        | Mnemonic::Cmovns
+                );
+            list.push(step);
+            if end != End::Falls {
+                break;
+            }
+        }
+        steps.push(list);
+        ends.push(end);
+    }
+    // Whether RAX is read before it is wholly written, from the start of
+    // each block, where returns read nothing.
+    let mut live_in = vec![false; ir.blocks.len()];
+    let live_out = |index: usize, live_in: &[bool]| match ends[index] {
+        End::Return => false,
+        End::Exit => true,
+        End::Falls => {
+            ir.blocks[index]
+                .successors
+                .iter()
+                .any(|successor| starts.get(successor).is_none_or(|&next| live_in[next]))
+                || ir.blocks[index].successors.is_empty()
+        }
+    };
+    let through = |list: &[Step], mut live: bool| {
+        for step in list.iter().rev() {
+            live = step.reads || (live && !step.kills);
+        }
+        live
+    };
+    let mut changed = true;
+    let mut rounds = 0usize;
+    while changed {
+        changed = false;
+        rounds += 1;
+        if rounds > ir.blocks.len() + 2 {
+            return false;
+        }
+        for index in (0..ir.blocks.len()).rev() {
+            let live = through(&steps[index], live_out(index, &live_in));
+            if live && !live_in[index] {
+                live_in[index] = true;
+                changed = true;
+            }
+        }
+    }
+    // Whether RAX as it is at the start of a block reaches a return
+    // unwritten on some path.
+    let mut reaches = vec![false; ir.blocks.len()];
+    let mut changed = true;
+    let mut rounds = 0usize;
+    while changed {
+        changed = false;
+        rounds += 1;
+        if rounds > ir.blocks.len() + 2 {
+            return false;
+        }
+        for index in (0..ir.blocks.len()).rev() {
+            if reaches[index] || steps[index].iter().any(|step| step.writes) {
+                continue;
+            }
+            let value = match ends[index] {
+                End::Return => true,
+                End::Exit => false,
+                End::Falls => ir.blocks[index]
+                    .successors
+                    .iter()
+                    .any(|successor| starts.get(successor).is_some_and(|&next| reaches[next])),
+            };
+            if value {
+                reaches[index] = true;
+                changed = true;
+            }
+        }
+    }
+    for (index, list) in steps.iter().enumerate() {
+        for (at, step) in list.iter().enumerate() {
+            if !step.candidate {
+                continue;
+            }
+            let after = &list[at + 1..];
+            if through(after, live_out(index, &live_in)) {
+                continue;
+            }
+            if step.writes_flags
+                && (ends[index] != End::Return || after.iter().any(|step| step.reads_flags))
+            {
+                continue;
+            }
+            let reached = !after.iter().any(|step| step.writes)
+                && match ends[index] {
+                    End::Return => true,
+                    End::Exit => false,
+                    End::Falls => ir.blocks[index]
+                        .successors
+                        .iter()
+                        .any(|successor| starts.get(successor).is_some_and(|&next| reaches[next])),
+                };
+            if reached {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether an instruction of the function writes XMM0 (or YMM0, ZMM0) or

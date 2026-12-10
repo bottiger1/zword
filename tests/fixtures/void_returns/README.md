@@ -16,7 +16,9 @@ stripped). The build is reproducible.
 
 None of the results of `inner`, `middle`, `outer` and `forward` is read:
 `inner`'s reaches `entry` through `middle` and `outer`, or through
-`forward`, and `entry` overwrites it. `legs` keeps its result.
+`forward`, and `entry` overwrites it. `legs` keeps its result, and so does
+`inner`, which computes its result (`lea eax, [rdi + 1]`) for its return
+alone.
 
 `first` comes first because a header field names the start of the code
 (an ELF segment's address, a PE image's base of code), which makes the
