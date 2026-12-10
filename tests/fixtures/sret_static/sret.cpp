@@ -15,6 +15,8 @@ struct __attribute__((visibility("default"))) Box {
     virtual ~Box();
     virtual long get();
     long add(long n);
+    // Returns its second location, which holds no result.
+    char *fill(char *out);
     // Exported: its result pointer comes back in RAX.
     static Triple make(int n);
     // Hidden, and its one caller ignores RAX.
@@ -25,6 +27,10 @@ NOINLINE Box::Box() : v(1) {}
 NOINLINE Box::~Box() {}
 NOINLINE long Box::get() { return v; }
 NOINLINE long Box::add(long n) { return v += n; }
+NOINLINE char *Box::fill(char *out) {
+    out[0] = (char)v;
+    return out;
+}
 
 NOINLINE Triple Box::make(int n) {
     Triple t;
@@ -45,5 +51,7 @@ NOINLINE Triple Box::build(int n) {
 extern "C" __attribute__((visibility("default"))) long use(int n) {
     Triple t = Box::build(n);
     Box box;
-    return t.a + t.c + box.get() + box.add(n);
+    char c[1];
+    box.fill(c);
+    return t.a + t.c + box.get() + box.add(n) + c[0];
 }

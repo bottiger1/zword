@@ -1287,10 +1287,11 @@ mod signature {
         }
         // A function that returns a class in memory returns the hidden
         // pointer it was given, and the symbol does not say which functions
-        // do. One that returns a location unchanged may be such a function
-        // with as many locations as the symbol has parameters by accident
+        // do. One that returns its first location unchanged, which is where
+        // that pointer is passed, may be such a function with as many
+        // locations as the symbol has parameters by accident
         // (`std::string::get_allocator() const` reads no object).
-        if returns_location(&body, &header.names) {
+        if returns_location(&body, &header.names[..header.names.len().min(1)]) {
             return Err("returns_a_parameter_location");
         }
         // The same holds for a function declared `void` because no caller
