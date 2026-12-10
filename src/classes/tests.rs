@@ -261,3 +261,51 @@ fn callers_classes_meet_in_their_most_derived_shared_base() {
         Some(2)
     );
 }
+
+#[test]
+fn a_slot_no_base_has_fixes_the_static_type_only_with_the_hierarchy_read() {
+    use super::persist::{CallsRecord, RecordedCall};
+    use super::present::own_slot_call;
+    let call = |slot: usize, class: &str| RecordedCall {
+        site: 0x5000 + slot as u64,
+        slot,
+        name: String::new(),
+        target: None,
+        row: serde_json::json!({"basis": "callers", "parameter": 1, "class": class}),
+        line: None,
+        copies: Vec::new(),
+    };
+    let record = |calls: Vec<RecordedCall>| CallsRecord {
+        calls,
+        ..CallsRecord::default()
+    };
+    let mut model = model();
+    for class in &mut model.classes {
+        class.kind = Some("si_class");
+    }
+    // Animal's table has two slots: slot 1 may be called through an Animal.
+    assert_eq!(
+        own_slot_call(&model, &record(vec![call(1, "Dog")]), 1, "Dog"),
+        None
+    );
+    // Dog's table (sorted second) has a third slot of its own.
+    let mut longer = model.clone();
+    assert_eq!(longer.vtables[1].address, 0x3000);
+    longer.vtables[1].slots.push(SlotTarget::Code(0x1040));
+    let dog = record(vec![call(2, "Dog"), call(1, "Dog")]);
+    assert_eq!(own_slot_call(&longer, &dog, 1, "Dog"), Some(2));
+    // A call through another parameter says nothing of this one.
+    assert_eq!(own_slot_call(&longer, &dog, 2, "Dog"), None);
+    // Animal has no base: any slot of its own is its own.
+    let animal = record(vec![call(0, "Animal")]);
+    assert_eq!(own_slot_call(&model, &animal, 1, "Animal"), Some(0));
+    // A class whose hierarchy was not read may have bases nobody listed.
+    let mut unread = model.clone();
+    unread.classes[0].kind = None;
+    assert_eq!(own_slot_call(&unread, &animal, 1, "Animal"), None);
+    assert_eq!(own_slot_call(&unread, &dog, 1, "Dog"), None);
+    // Bases left unread.
+    let mut partial = longer.clone();
+    partial.classes[1].bases_partial = true;
+    assert_eq!(own_slot_call(&partial, &dog, 1, "Dog"), None);
+}

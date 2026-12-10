@@ -1661,6 +1661,8 @@ fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Ad
     if texts.len() != lines.len() {
         texts.clear();
     }
+    // What the other layers show, before this one changes it.
+    let before = texts.clone();
     let mut changed = BTreeSet::new();
     let mut value = virtual_layer(
         session,
@@ -1713,15 +1715,18 @@ fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Ad
     }
     // The fields the function uses through `this`, as members of its
     // class's structure: only for the whole function.
-    // With --readable, also the parameters every caller passes an object
-    // of a class in (at its start), typed as guesses.
-    let guessed: Option<Vec<(u32, String)>> = readable.then(|| {
+    // Also the parameters every caller passes an object of a class in (at
+    // its start) through which the function calls a slot only that class
+    // has: their static type is the class. With --readable, the other
+    // such parameters too, typed as guesses.
+    let callers_rows = |certain: bool| -> Vec<(u32, String)> {
         value
             .as_ref()
             .and_then(|value| value["parameters"].as_array())
             .into_iter()
             .flatten()
             .filter(|row| row["basis"] == "callers" && row["subobject_offset"] == 0)
+            .filter(|row| (row["static_type"] == true) == certain)
             .filter_map(|row| {
                 Some((
                     u32::try_from(row["parameter"].as_u64()?).ok()?,
@@ -1729,7 +1734,9 @@ fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Ad
                 ))
             })
             .collect()
-    });
+    };
+    let certain = callers_rows(true);
+    let guessed: Option<Vec<(u32, String)>> = readable.then(|| callers_rows(false));
     if offset == 0
         && !texts.is_empty()
         && answer["next_offset"].is_null()
@@ -1740,6 +1747,8 @@ fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Ad
             &mut texts,
             &mut changed,
             !evidence,
+            &before,
+            &certain,
             guessed.as_deref(),
         )
     {
@@ -1905,17 +1914,29 @@ fn declaration_classes(
                 } else {
                     format!("all {} callers pass", known.sites)
                 };
-                (
-                    format!("points to {shown} (inferred: {callers} one)"),
-                    json!({
-                        "parameter": known.parameter,
-                        "class": known.class,
-                        "subobject_offset": known.offset,
-                        "basis": "callers",
-                        "callers": known.sites,
-                        "inferred": true,
-                    }),
-                )
+                let own_slot = (known.offset == 0)
+                    .then(|| own_slot_call(&model, &record, known.parameter, &known.class))
+                    .flatten();
+                let mut row = json!({
+                    "parameter": known.parameter,
+                    "class": known.class,
+                    "subobject_offset": known.offset,
+                    "basis": "callers",
+                    "callers": known.sites,
+                    "inferred": true,
+                });
+                let note = match own_slot {
+                    Some(slot) => {
+                        row["static_type"] = json!(true);
+                        row["own_slot"] = json!(slot);
+                        format!(
+                            "points to {shown} (inferred: {callers} one, and it calls slot {slot}, \
+                             which no base of {shown} at its start has)"
+                        )
+                    }
+                    None => format!("points to {shown} (inferred: {callers} one)"),
+                };
+                (note, row)
             });
         }
     }
@@ -1957,6 +1978,69 @@ fn declaration_classes(
     *text = edited;
     changed.insert(position);
     Some(json!(rows))
+}
+
+/// The slot of a virtual call the function makes through parameter
+/// `parameter` (1-based), an object of class `class` at its start, that
+/// no base of the class at offset 0 has: the call can only be made through
+/// a pointer to the class itself, so that is the parameter's static type.
+/// `None` when no such call is recorded, or when a base at offset 0 is
+/// not known well enough to say which slots it has (a class whose
+/// hierarchy was not read, so that no base list means nothing, a virtual
+/// base, bases left unread, a base without its table at offset 0 in the
+/// image, or a table whose end was not found).
+pub(super) fn own_slot_call(
+    model: &ClassModel,
+    record: &CallsRecord,
+    parameter: u32,
+    class: &str,
+) -> Option<usize> {
+    let class = model.class(class)?;
+    // The bases at offset 0, direct or not.
+    let mut work = vec![(class, 0i64)];
+    let mut seen = BTreeSet::new();
+    let mut slots = 0usize;
+    while let Some((next, at)) = work.pop() {
+        if !seen.insert((next, at)) {
+            continue;
+        }
+        if seen.len() > 256 {
+            return None;
+        }
+        let known = &model.classes[next];
+        if known.bases_partial || known.kind.is_none() {
+            return None;
+        }
+        for base in &known.bases {
+            if base.virtual_base {
+                return None;
+            }
+            let offset = at.checked_add(base.offset)?;
+            if offset != 0 {
+                continue;
+            }
+            let base = base.class?;
+            let table = model.vtable_of(base, 0)?;
+            if !matches!(table.end, "non_code_word" | "next_table") {
+                return None;
+            }
+            slots = slots.max(table.slots.len());
+            work.push((base, 0));
+        }
+    }
+    let name = &model.classes[class].name;
+    record
+        .calls
+        .iter()
+        .filter(|call| {
+            call.row["basis"] == "callers"
+                && call.row["parameter"] == parameter
+                && call.row["class"] == name.as_str()
+                && call.row.get("subobject_offset").is_none()
+        })
+        .map(|call| call.slot)
+        .filter(|&slot| slot >= slots)
+        .min()
 }
 
 /// The virtual calls and slot-function names of the returned lines, written

@@ -1770,6 +1770,14 @@ const MAX_GUESSED_CANDIDATES: usize = 16;
 /// `lines`, the whole function). The rows of `classes.fields`, with the
 /// definition lines the text prints before the function.
 ///
+/// `before` is the text the other layers showed, before this layer's
+/// changes: a parameter whose type they changed keeps it.
+///
+/// Each parameter of `certain` (its number, from 1, and the class every
+/// caller passes an object of at offset 0, which the function calls a
+/// slot of that no base of the class has) is declared a pointer to the
+/// class's structure as well, unmarked.
+///
 /// With `readable` (the `--readable` view, `crate::decompile::guesses`),
 /// it also makes guesses, each marked `/*~*/` after the parameter:
 /// `this` of a function the model places in no class, when it stores the
@@ -1786,12 +1794,25 @@ pub(super) fn apply(
     texts: &mut [String],
     changed: &mut BTreeSet<usize>,
     hide_unused: bool,
+    before: &[String],
+    certain: &[(u32, String)],
     readable: Option<&[(u32, String)]>,
 ) -> Option<Value> {
     if texts.len() != lines.len() {
         return None;
     }
-    let parameters = readable.unwrap_or_default();
+    let parameters: Vec<(u32, &str, Option<Candidate>)> = certain
+        .iter()
+        .map(|(parameter, class)| (*parameter, class.as_str(), None))
+        .chain(
+            readable
+                .unwrap_or_default()
+                .iter()
+                .map(|(parameter, class)| {
+                    (*parameter, class.as_str(), Some(Candidate::ParameterClass))
+                }),
+        )
+        .collect();
     // Only a function whose first parameter is the register of `this`, or
     // with parameters to type, needs the class model.
     if parameters.is_empty()
@@ -1838,8 +1859,8 @@ pub(super) fn apply(
         ("x86_64", _) => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
         _ => &[],
     };
-    for (parameter, class_name) in parameters {
-        let Some(&register) = (*parameter as usize)
+    for (parameter, class_name, guess) in parameters {
+        let Some(&register) = (parameter as usize)
             .checked_sub(1)
             .and_then(|at| registers.get(at))
         else {
@@ -1855,11 +1876,11 @@ pub(super) fn apply(
             register,
             name: register,
             class,
-            guess: Some(Candidate::ParameterClass),
+            guess,
         });
     }
-    // Without guesses, a declaration the layer cannot type leaves the
-    // text as it is.
+    // Without guesses, a `this` the layer cannot type leaves the text as
+    // it is; another parameter it cannot type is left as it is.
     let strict = readable.is_none();
     let mut classes: Vec<(usize, Arc<Layout>, BTreeSet<usize>)> = Vec::new();
     let mut this_layout = None;
@@ -1867,19 +1888,30 @@ pub(super) fn apply(
     let mut accesses = 0usize;
     let mut guesses = Guesses::default();
     let mut guessed = Vec::new();
+    let mut kept = Vec::new();
     for typing in &typings {
         let header = if typing.name == "this" {
             header(lines, entry, typing.register)
         } else {
             parameter_header(lines, entry, typing.register)
         };
+        // A type another layer gave the parameter (a saved signature or
+        // variable type) is the user's statement: it is kept.
+        if stated_variable(session, entry, typing.register)
+            || header
+                .as_ref()
+                .is_some_and(|header| retyped(lines, before, header.line, typing.register))
+        {
+            kept.push(typing.register);
+            continue;
+        }
         let done = header.as_ref().and_then(|header| {
             let layout = family.layout(session, typing.class)?;
             let done = rewrite(lines, texts, changed, header, typing, &layout)?;
             Some((layout, done))
         });
         let Some((layout, (used, count))) = done else {
-            if strict {
+            if strict && typing.name == "this" {
                 return None;
             }
             continue;
@@ -1942,7 +1974,42 @@ pub(super) fn apply(
         value["readable"] = guesses.candidates_json();
         value["guessed"] = json!(guessed);
     }
+    if !kept.is_empty() {
+        value["kept_stated_types"] = json!(kept);
+    }
     Some(value)
+}
+
+/// Whether the declaration at `line` as `texts` show it gives parameter
+/// `register` another type than the stored one, or no longer names it:
+/// another layer (a saved signature, type or name) changed it.
+/// Whether the set states a type for the variable `register` of the
+/// function at `entry` (for the text the store holds, when pinned).
+fn stated_variable(session: &Session<'_>, entry: u64, register: &str) -> bool {
+    let Ok(set) = crate::annotations::load(session.root, session.binary_id) else {
+        return false;
+    };
+    let key = crate::types::store::variable_key(entry, register);
+    let Some(stated) = set.get(crate::types::store::VARIABLE, &key) else {
+        return false;
+    };
+    let value = crate::types::store::unpack(&stated.value);
+    match value["pin"].as_str() {
+        Some(pin) => stored_pin(session, entry).is_some_and(|(artifact, _)| artifact == pin),
+        None => true,
+    }
+}
+
+fn retyped(lines: &[SourceLine], texts: &[String], line: usize, register: &str) -> bool {
+    let typed = |text: &str| -> Option<String> {
+        let place = *identifier_places(text, register).first()?;
+        let open = text[..place].rfind(['(', ','])?;
+        Some(text[open + 1..place].trim().to_owned())
+    };
+    let (Some(stored), Some(shown)) = (lines.get(line), texts.get(line)) else {
+        return false;
+    };
+    stored.text != *shown && typed(&stored.text) != typed(shown)
 }
 
 /// The class a `--readable` guess gives `this` (in `register`) of the

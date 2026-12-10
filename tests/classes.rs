@@ -678,3 +678,53 @@ fn corrupted_rtti_never_panics() {
         }
     }
 }
+
+/// A type the user states for `this` of a method is kept: the class layer
+/// neither retypes the parameter nor rewrites its accesses, and says so.
+#[test]
+fn a_stated_type_of_this_is_kept() {
+    let scratch = fixtures::Scratch::new("classes-stated-this");
+    let store = scratch.0.join("store");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/this_classes/shapes.so");
+    let path = path.to_str().unwrap();
+    // Dog::weight, which its vtable holds: `legs * 9`.
+    let weight = "0x1c90";
+    let plain = zword(&store, &["decompile", path, weight]);
+    let text = plain["pseudocode"].as_str().unwrap();
+    assert!(text.contains("struct Class_Dog *this"), "{text}");
+    let defined = zword(
+        &store,
+        &[
+            "types-define",
+            path,
+            "--c",
+            "struct pet { void *table; int legs; };",
+        ],
+    );
+    assert_eq!(defined["status"], "applied", "{defined}");
+    let applied = zword(
+        &store,
+        &[
+            "types-apply",
+            path,
+            "--address",
+            weight,
+            "--variable",
+            "rdi",
+            "--type",
+            "struct pet *",
+        ],
+    );
+    assert_eq!(applied["status"], "applied", "{applied}");
+    let typed = zword(&store, &["decompile", path, weight]);
+    let text = typed["pseudocode"].as_str().unwrap();
+    // The types layer names the member; the declaration keeps its width,
+    // and the class layer's finding stays a note.
+    assert!(
+        text.contains("(uint64_t rdi /* this: Dog (inferred"),
+        "{text}"
+    );
+    assert!(text.contains("rdi->legs"), "{text}");
+    assert!(!text.contains("Class_Dog"), "{text}");
+    assert!(!text.contains("this->"), "{text}");
+}

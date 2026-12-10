@@ -4701,13 +4701,22 @@ fn parameter_classes_come_from_vtables_and_callers() {
                 && shown.contains("// virtual, overridden in Puppy"),
             "{file}: {shown}"
         );
+        let register = if file.ends_with(".so") { "rdi" } else { "rcx" };
+        // A slot Dog's base Animal has at its start: the static type may
+        // be either, so the parameter is not typed.
+        assert!(!shown.contains("struct Class_Dog *"), "{file}: {shown}");
         // entry passes a Dog and a Cat, and relay hands on a Puppy: an
-        // Animal, whose slots its classes override.
+        // Animal, whose slots its classes override. Animal has no base, so
+        // a call of its slots is made through an Animal: that is its type.
         let shown = text(poke);
         assert!(
-            shown.contains(" /* points to Animal (inferred: all 3 callers pass one) */) {"),
+            shown.contains(&format!(
+                "(struct Class_Animal *{register} /* points to Animal (inferred: all 3 callers pass \
+                 one, and it calls slot "
+            )) && shown.contains(", which no base of Animal at its start has) */) {"),
             "{file}: {shown}"
         );
+        assert!(shown.contains("struct Class_Animal;"), "{file}: {shown}");
         assert!(
             shown.contains("Animal::slot_2(?);  // virtual, overridden in Dog, Cat"),
             "{file}: {shown}"
@@ -4740,32 +4749,30 @@ fn parameter_classes_come_from_vtables_and_callers() {
             ),
             "{file}: {shown}"
         );
-        // The readable view types the parameters with those classes.
+        // The readable view types the other parameter with its class.
         let readable = sweep_export_with(&cold, "store", "readable.tsv", &["--readable"]);
-        let register = if file.ends_with(".so") { "rdi" } else { "rcx" };
-        for (address, class, note) in [
-            (groom, "Dog", "its caller passes one"),
-            (poke, "Animal", "all 3 callers pass one"),
-        ] {
-            let (_, _, shown, details) = readable
-                .iter()
-                .find(|row| row.0 == address)
-                .unwrap_or_else(|| panic!("{file}: no row {address}"));
-            assert!(
-                shown.contains(&format!(
-                    "(struct Class_{class} *{register} /*~*/ /* points to {class} (inferred: {note}) */"
-                )),
-                "{file}: {shown}"
-            );
-            assert!(
-                shown.contains("// guesses: 1 marked /*~*/ (parameter class 1)\n"),
-                "{file}: {shown}"
-            );
-            assert_eq!(details["readable"]["candidates"]["parameter_class"], 1);
+        let (address, class, note) = (groom, "Dog", "its caller passes one");
+        let (_, _, shown, details) = readable
+            .iter()
+            .find(|row| row.0 == address)
+            .unwrap_or_else(|| panic!("{file}: no row {address}"));
+        assert!(
+            shown.contains(&format!(
+                "(struct Class_{class} *{register} /*~*/ /* points to {class} (inferred: {note}) */"
+            )),
+            "{file}: {shown}"
+        );
+        assert!(
+            shown.contains("// guesses: 1 marked /*~*/ (parameter class 1)\n"),
+            "{file}: {shown}"
+        );
+        assert_eq!(details["readable"]["candidates"]["parameter_class"], 1);
+        // Methods and parameters typed by the default view are not
+        // guesses.
+        for address in [sound, poke] {
+            let (_, _, shown, _) = readable.iter().find(|row| row.0 == address).unwrap();
+            assert!(!shown.contains("/*~"), "{file}: {shown}");
         }
-        // Methods typed by the default view are not guesses.
-        let (_, _, shown, _) = readable.iter().find(|row| row.0 == sound).unwrap();
-        assert!(!shown.contains("/*~"), "{file}: {shown}");
         // Without the class layer, none of it.
         let bare = sweep_export(&cold, "store", "bare.tsv", false);
         assert!(
