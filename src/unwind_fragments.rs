@@ -467,7 +467,7 @@ fn parse_fde(bytes: &[u8], address: u64, cie: &Cie) -> Option<Fde> {
             };
             lsda_address = value
                 .filter(|_| lsda)
-                .and_then(|value| match lsda_encoding & 0x70 {
+                .and_then(|value| match lsda_encoding & 0xf0 {
                     0x00 => Some(value as u64),
                     0x10 => field.checked_add_signed(value),
                     _ => None,
@@ -924,6 +924,36 @@ mod tests {
             found.without_handlers.into_iter().collect::<Vec<_>>(),
             vec![0x6000]
         );
+    }
+
+    /// An LSDA pointer encoded indirect (0x80) holds the address of a word
+    /// that holds the table's address, which this reader does not follow:
+    /// the row has handlers, at an address not known.
+    #[test]
+    fn an_indirect_lsda_pointer_gives_no_table_address() {
+        let mut indirect = cold_cie(&[0x0e, 8, 0x0c, 7, 8, 0]);
+        // The LSDA encoding byte follows "zLR\0", the alignments, the
+        // return column and the augmentation length.
+        assert_eq!(indirect[17], 0x1b);
+        indirect[17] = 0x9b;
+        let direct = cold_cie(&[0x0e, 8, 0x0c, 7, 8, 0]);
+        let first = fde_with_lsda(0x1100, 0x1000, 0x4000, 0x30, 0x9000);
+        let second = fde_with_lsda(0x1200, 0x1080, 0x5000, 0x30, 0x9100);
+        let read = |address: u64, _limit: usize| -> Option<Vec<u8>> {
+            match address {
+                0x1000 => Some(indirect.clone()),
+                0x1080 => Some(direct.clone()),
+                0x1100 => Some(first.clone()),
+                0x1200 => Some(second.clone()),
+                _ => None,
+            }
+        };
+        let found = facts(&[(0x4000, 0x1100), (0x5000, 0x1200)], read);
+        assert_eq!(
+            found.lsda.into_iter().collect::<Vec<_>>(),
+            vec![(0x5000, (0x5030, 0x9100))]
+        );
+        assert!(found.without_handlers.is_empty());
     }
 
     /// The stack-argument bytes a row states at a call: what the unwinder

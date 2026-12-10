@@ -128,8 +128,12 @@ impl Cursor<'_> {
 /// Parse the LSDA in `bytes`, which start at virtual address `address`, of
 /// the function whose FDE range starts at `function`. `next` is the address
 /// of the next table another FDE points at, if any. `None` when the table
-/// is truncated, uses an encoding this reader does not take, or has more
-/// than [`MAX_ROWS`] rows.
+/// is truncated, uses an encoding this reader does not take (an indirect
+/// LPStart or call-site field among them), has more than [`MAX_ROWS`]
+/// rows, or has a row that starts before the previous one ends: the
+/// personality routine takes the first row that covers an address and
+/// stops at the first that starts past it, so it would not use such rows
+/// as listed.
 pub(crate) fn parse(
     bytes: &[u8],
     address: u64,
@@ -143,7 +147,7 @@ pub(crate) fn parse(
     } else {
         let field = address.checked_add(cursor.at as u64)?;
         let value = cursor.value(lp_encoding)?;
-        match lp_encoding & 0x70 {
+        match lp_encoding & 0xf0 {
             0x00 => value,
             0x10 => field.wrapping_add(value),
             _ => return None,
@@ -160,7 +164,7 @@ pub(crate) fn parse(
     };
     let site_encoding = cursor.u8()?;
     // Call-site fields are offsets: only the plain formats are used.
-    if site_encoding & 0x70 != 0 || !matches!(site_encoding & 0x0f, 0x01 | 0x03 | 0x04 | 0x0b) {
+    if site_encoding & 0xf0 != 0 || !matches!(site_encoding & 0x0f, 0x01 | 0x03 | 0x04 | 0x0b) {
         return None;
     }
     let length = usize::try_from(cursor.uleb()?).ok()?;
@@ -198,6 +202,9 @@ pub(crate) fn parse(
             return None;
         }
         let start = function.checked_add(start)?;
+        if table.rows.last().is_some_and(|last| start < last.end) {
+            return None;
+        }
         table.rows.push(CallSite {
             start,
             end: start.checked_add(size)?,
@@ -353,6 +360,37 @@ mod tests {
             ]
         );
         assert_eq!(table.landing_pads(), [(0x1020, true)]);
+    }
+
+    /// Tables the personality routine reads otherwise than as listed, or
+    /// through a pointer this reader does not follow, are not read.
+    #[test]
+    fn unordered_rows_and_indirect_fields_are_refused() {
+        let table = |lp: &[u8], site: u8, rows: &[[u8; 4]]| {
+            let mut bytes = lp.to_vec();
+            bytes.extend_from_slice(&[0xff, site, (rows.len() * 4) as u8]);
+            for row in rows {
+                bytes.extend_from_slice(row);
+            }
+            parse(&bytes, 0x9000, 0x1000, None)
+        };
+        let first = [0x10, 0x10, 0x40, 0x00]; // 0x1010..0x1020
+        let after = [0x20, 0x04, 0x44, 0x00]; // 0x1020..0x1024
+        assert_eq!(table(&[0xff], 0x01, &[first, after]).unwrap().rows.len(), 2);
+        // A row inside the one before it, and rows out of order: the
+        // runtime would use only the first row that covers an address.
+        let inside = [0x18, 0x02, 0x48, 0x00];
+        assert_eq!(table(&[0xff], 0x01, &[first, inside]), None);
+        assert_eq!(table(&[0xff], 0x01, &[after, first]), None);
+        // Call-site fields read through a pointer.
+        assert_eq!(table(&[0xff], 0x81, &[first, after]), None);
+        // LPStart, pc-relative, read directly and through a pointer.
+        let pcrel = 0x2000u32.wrapping_sub(0x9001).to_le_bytes();
+        let direct = [&[0x1b][..], &pcrel].concat();
+        let rows = table(&direct, 0x01, &[first, after]).unwrap().rows;
+        assert_eq!(rows[0].landing_pad, Some(0x2040));
+        let indirect = [&[0x9b][..], &pcrel].concat();
+        assert_eq!(table(&indirect, 0x01, &[first, after]), None);
     }
 
     /// A GCC table with a type table and a catch action.
