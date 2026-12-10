@@ -8,7 +8,11 @@
 //!
 //! * The only way into the dispatch block is the in-range arm of a guard
 //!   that compares the selector with a constant, so that on entry the
-//!   selector is one of `0 ..= high` (unsigned).
+//!   selector is one of `0 ..= high` (unsigned). With the reloaded-selector
+//!   rule the arm may also lead to the dispatch through other blocks, when
+//!   it enters a block that dominates the dispatch (`dominating_guard`).
+//!   A selector the dispatch loads again must then still be read in the
+//!   guard's memory state, which no store between them allows.
 //! * For each of those selector values, the dispatch's target expression,
 //!   evaluated with the selector set to that value and every load served
 //!   from the table's recorded bytes, is the destination the evidence
@@ -51,7 +55,8 @@ const MAX_SAME_NODES: usize = 32;
 pub struct Switch {
     /// The value compared at the guard, which the switch tests.
     pub sel: ValueId,
-    /// The guard block whose in-range arm is the dispatch.
+    /// The guard block whose in-range arm is the dispatch, or (with the
+    /// reloaded-selector rule) leads to it as `dominating_guard` finds.
     pub guard: BlockId,
     /// Each selector value with the block it continues in, by value.
     pub cases: Vec<(u64, BlockId)>,
@@ -189,6 +194,8 @@ fn insert_bytes(
 struct Evaluate<'a> {
     function: &'a Function,
     sel: ValueId,
+    /// Values whose bits are the low bits of the selector (`narrower`).
+    narrower: &'a [ValueId],
     /// A load that reads the same bytes as the selector also is it.
     reloaded: bool,
     value: u128,
@@ -201,7 +208,13 @@ struct Evaluate<'a> {
 
 impl Evaluate<'_> {
     fn eval(&mut self, id: ValueId) -> Option<u128> {
-        if id == self.sel || (self.reloaded && same_load(self.function, id, self.sel)) {
+        if id == self.sel
+            || (self.reloaded && same_load(self.function, id, self.sel))
+            || self
+                .narrower
+                .iter()
+                .any(|&low| id == low || (self.reloaded && same_load(self.function, id, low)))
+        {
             return Some(self.value & mask(self.function.value(id).bits));
         }
         if let Some(&known) = self.memo.get(&id) {
@@ -394,6 +407,85 @@ impl Refusal {
     }
 }
 
+/// Most values `narrower` follows down from a selector.
+const MAX_NARROWER: usize = 4;
+
+/// Values no wider than the selector whose bits are its low bits, with the
+/// reloaded-selector rule: what an extension of the selector extends, and
+/// what an extension truncated to the selector's width extends when it is
+/// no wider (`movsxd rax, dword [p]; cmp eax, 7` compares the loaded dword
+/// itself, whatever form the lifter gave the sign extension). The target expression may index the table with an extension
+/// of such a value, which the selector's value then gives exactly.
+fn narrower(function: &Function, sel: ValueId, reloaded: bool) -> Vec<ValueId> {
+    let mut found = Vec::new();
+    if !reloaded {
+        return found;
+    }
+    let bits = function.value(sel).bits;
+    // What an extension, or the lifter's `(zext(x) ^ 2^(n-1)) - 2^(n-1)`
+    // form of a sign extension (`readable_text::sign_extension`), extends,
+    // when that is the whole value extended.
+    let extended = |id: ValueId| match &function.value(id).op {
+        Op::Ext { v, .. } => Some(*v),
+        _ => super::readable_text::sign_extension(function, id, |_| false)
+            .filter(|&(x, from)| function.value(x).bits == from)
+            .map(|(x, _)| x),
+    };
+    let mut at = sel;
+    while found.len() < MAX_NARROWER {
+        let next = match &function.value(at).op {
+            Op::Extract { lo: 0, v } => match extended(*v) {
+                Some(inner) if function.value(inner).bits <= bits => inner,
+                _ => break,
+            },
+            _ => match extended(at) {
+                Some(inner) => inner,
+                None => break,
+            },
+        };
+        if function.value(next).bits == 0 || function.value(next).bits > bits {
+            break;
+        }
+        found.push(next);
+        at = next;
+    }
+    found
+}
+
+/// Blocks of the dominator chain above a dispatch searched for a guard.
+const MAX_GUARD_WALK: usize = 64;
+/// Work given to the dominators of a function searched for a guard.
+const GUARD_DOMINATOR_STEPS: u64 = 1 << 20;
+
+/// A guard farther up than the dispatch's predecessor: the nearest block
+/// on the dispatch's dominator chain that is entered only from the
+/// in-range arm of a guard (`admitted`), with that guard and what it
+/// admits. Every path into the dispatch passes that arm last before it
+/// reaches the dispatch, and the selector is one value, so on entry to
+/// the dispatch it is one of the values the guard admitted, however many
+/// blocks enter the dispatch.
+fn dominating_guard(function: &Function, dispatch: BlockId) -> Option<(BlockId, ValueId, u64)> {
+    let succs: Vec<Vec<u32>> = function.blocks.iter().map(|b| b.succs.clone()).collect();
+    let preds: Vec<Vec<u32>> = function.blocks.iter().map(|b| b.preds.clone()).collect();
+    let mut budget = super::limits::Budget::new(GUARD_DOMINATOR_STEPS);
+    let dom = super::dom::dominators(&succs, &preds, 0, &mut budget).ok()?;
+    let mut entered = dispatch;
+    for _ in 0..MAX_GUARD_WALK {
+        let up = *dom.idom.get(entered as usize)?;
+        if up == super::dom::NONE || up == entered {
+            return None;
+        }
+        entered = up;
+        if let &[guard] = function.blocks[entered as usize].preds.as_slice()
+            && guard != entered
+            && let Some((sel, high)) = admitted(function, guard, entered)
+        {
+            return Some((guard, sel, high));
+        }
+    }
+    None
+}
+
 /// The switch of one dispatch block, if it is shown as described above.
 fn recover_one(
     function: &Function,
@@ -413,13 +505,22 @@ fn recover_one(
     else {
         return Err(Refusal::NoEvidence);
     };
-    let &[guard] = block.preds.as_slice() else {
-        return Err(Refusal::Predecessors(block.preds.len()));
+    let direct = match block.preds.as_slice() {
+        &[guard] if guard != dispatch => {
+            admitted(function, guard, dispatch).map(|(sel, high)| (guard, sel, high))
+        }
+        _ => None,
     };
-    if guard == dispatch {
-        return Err(Refusal::Compare);
-    }
-    let (sel, high) = admitted(function, guard, dispatch).ok_or(Refusal::Compare)?;
+    let (guard, sel, high) = match direct {
+        Some(found) => found,
+        None => reloaded
+            .then(|| dominating_guard(function, dispatch))
+            .flatten()
+            .ok_or(match block.preds.len() {
+                1 => Refusal::Compare,
+                count => Refusal::Predecessors(count),
+            })?,
+    };
     if high >= MAX_CASES {
         return Err(Refusal::TooManyCases);
     }
@@ -447,6 +548,7 @@ fn recover_one(
         .map(|entry| (u64::from(entry.index), entry.target_address))
         .collect();
     let table = table_bytes(evidence).ok_or(Refusal::Table)?;
+    let narrower = narrower(function, sel, reloaded);
     let mut read = BTreeMap::new();
     let mut cases = Vec::new();
     for value in 0..=high {
@@ -461,6 +563,7 @@ fn recover_one(
         let mut evaluate = Evaluate {
             function,
             sel,
+            narrower: &narrower,
             reloaded,
             value: u128::from(value),
             table: &table,

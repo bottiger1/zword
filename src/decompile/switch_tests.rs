@@ -852,3 +852,116 @@ fn a_refused_dispatch_says_why_it_is_no_switch() {
         assert!(!printed.contains("not a switch"), "{name}: {printed}");
     }
 }
+
+/// ```text
+/// 0x00: rcx &= 3; if (rcx > 3) goto 0x100     (never taken)
+/// 0x03: if (rdx == 0) goto 0x08
+/// 0x05: [0x6008] = 1
+/// 0x08: jmp [0x5000 + rcx * 8]                 two blocks enter it
+/// ```
+/// The guard's in-range arm enters 0x03, which dominates the dispatch: on
+/// either path into it `rcx` is one of 0 ..= 3.
+fn dispatch_after_a_branch() -> FunctionIr {
+    let mut blocks = table_dispatch().blocks;
+    blocks.retain(|block| block.start != 0 && block.start != 3);
+    blocks.push(block(
+        0,
+        &[0x100, 3],
+        vec![
+            write("rcx", and(read("rcx"), constant(3))),
+            compare(read("rcx"), constant(3)),
+            branch(0x100, Some("a")),
+        ],
+    ));
+    blocks.push(block(
+        3,
+        &[8, 5],
+        vec![compare(read("rdx"), constant(0)), branch(8, Some("e"))],
+    ));
+    blocks.push(block(
+        5,
+        &[8],
+        vec![
+            store(
+                EffectiveAddress::from(EffectiveAddressParts {
+                    absolute: Some(0x6008),
+                    ..based("rcx", 0).into_parts()
+                }),
+                constant(1),
+            ),
+            branch(8, None),
+        ],
+    ));
+    blocks.push(block(8, &[0x10, 0x20, 0x30], vec![dispatch("rcx")]));
+    blocks.sort_by_key(|block: &IrBlock| block.start);
+    function(blocks)
+}
+
+#[test]
+fn a_dispatch_entered_from_two_blocks_below_its_guard_is_a_switch() {
+    let ir = dispatch_after_a_branch();
+    let table = evidence(&[0x10, 0x20, 0x10, 0x30]);
+    let output = run_profile(
+        &ir,
+        Some(pe_side(8, table.clone())),
+        crate::decompile::profile::current(),
+    );
+    let printed = text(&output);
+    assert!(printed.contains("switch ("), "{printed}");
+    assert!(!printed.contains("__jump_indirect"), "{printed}");
+    traces(&ir, &output);
+    check_citations("dispatch_after_a_branch", &output);
+    // Without the reloaded-selector rule it stays an indirect jump.
+    let printed = text(&run(&ir, Some(pe_side(8, table))));
+    assert!(printed.contains("__jump_indirect"), "{printed}");
+}
+
+/// ```text
+/// 0x00: rcx = (int64_t)(int32_t)edx; if (ecx > 3) goto 0x100
+/// 0x03: jmp [0x5000 + rcx * 8]
+/// ```
+/// `movsxd rcx, edx; cmp ecx, 3; ja`, the extension in the form the
+/// lifter gives it: the guard compares the low half of the extension,
+/// which is `edx` itself, and the table is indexed with the extension.
+fn extended_index_dispatch() -> FunctionIr {
+    let mut ir = table_dispatch();
+    // The lifter's form: `(zext(edx) ^ 0x80000000) + 0xffffffff80000000`.
+    let extended = Value::Extend {
+        value: Box::new(crate::decompile::ssa_build::tests::read_bits("rdx", 32)),
+        bits: 64,
+        signed: false,
+    };
+    let flipped = Value::Binary {
+        op: BinaryOp::Xor,
+        left: Box::new(extended),
+        right: Box::new(constant(0x8000_0000)),
+        bits: 64,
+    };
+    ir.blocks[0].instructions[0].effects[0] =
+        write("rcx", add(flipped, constant(0xffff_ffff_8000_0000)));
+    ir.blocks[0].instructions[1].effects[0] = Effect::Flags {
+        op: BinaryOp::Subtract,
+        rule: crate::ir::FlagRule::X86Subtract,
+        left: crate::decompile::ssa_build::tests::read_bits("rcx", 32),
+        right: Value::Constant { value: 3, bits: 32 },
+        bits: 32,
+    };
+    ir
+}
+
+#[test]
+fn a_table_indexed_by_an_extension_of_the_compared_value_is_a_switch() {
+    let ir = extended_index_dispatch();
+    let output = run_profile(
+        &ir,
+        Some(table_side()),
+        crate::decompile::profile::current(),
+    );
+    let printed = text(&output);
+    assert!(printed.contains("switch ("), "{printed}");
+    assert!(!printed.contains("__jump_indirect"), "{printed}");
+    traces(&ir, &output);
+    // Without the reloaded-selector rule it stays an indirect jump.
+    let printed = text(&run(&ir, Some(table_side())));
+    assert!(printed.contains("__jump_indirect"), "{printed}");
+}
