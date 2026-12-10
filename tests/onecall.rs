@@ -1079,6 +1079,111 @@ fn frame_objects_of_built_code_are_named() {
 }
 
 #[test]
+fn the_readable_view_marks_its_guesses_and_leaves_the_default_text_alone() {
+    for (file, [differ, precise, release, counted]) in [
+        ("readable.so", ["0x13a0", "0x13b0", "0x13c0", "0x13d0"]),
+        (
+            "readable.dll",
+            ["0x180001000", "0x180001010", "0x180001020", "0x180001030"],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/readable")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-readable-{file}"), &bytes);
+        let store = cold.store("store");
+        let decompile = |address: &str, readable: bool| {
+            let mut args = vec!["decompile", cold.path.as_str(), address];
+            if readable {
+                args.push("--readable");
+            }
+            let answer = ok(&store, &args);
+            assert_eq!(answer["status"], "complete", "{file} {address}: {answer}");
+            answer
+        };
+        // A compare without a parity test is `!=` without NaNs.
+        let plain = decompile(differ, false);
+        let text = plain["pseudocode"].as_str().unwrap();
+        assert!(text.contains("islessgreater("), "{file}: {text}");
+        assert!(!text.contains("/*~"), "{file}: {text}");
+        assert!(plain.get("readable").is_none(), "{file}: {plain}");
+        let guessed = decompile(differ, true);
+        let text = guessed["pseudocode"].as_str().unwrap();
+        assert!(
+            text.contains("// guesses: 1 marked /*~*/ (compare without NaNs 1)\nuint64_t sub_"),
+            "{file}: {text}"
+        );
+        assert!(
+            text.contains("return (uint8_t)(_mm_cvtss_f32(xmm0) != _mm_cvtss_f32(xmm1)) /*~*/;"),
+            "{file}: {text}"
+        );
+        assert_eq!(guessed["readable"]["guesses"], 1, "{file}: {guessed}");
+        assert_eq!(
+            guessed["readable"]["candidates"]["no_nan_compare"], 1,
+            "{file}: {guessed}"
+        );
+        // The parity test makes `!=` exact: nothing to guess.
+        for address in [precise, release] {
+            let answer = decompile(address, true);
+            let text = answer["pseudocode"].as_str().unwrap();
+            assert!(!text.contains("/*~"), "{file} {address}: {text}");
+            assert_eq!(answer["readable"]["guesses"], 0, "{file}: {answer}");
+            assert_eq!(
+                text,
+                decompile(address, false)["pseudocode"].as_str().unwrap(),
+                "{file} {address}"
+            );
+        }
+        // A path that returns nothing: likely void, the other path's value
+        // kept in a comment.
+        let text = decompile(counted, false)["pseudocode"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(text.contains("\nuint64_t sub_"), "{file}: {text}");
+        let guessed = decompile(counted, true);
+        let shown = guessed["pseudocode"].as_str().unwrap();
+        assert!(
+            shown.contains("// guesses: 1 marked /*~*/ (likely void 1)\nvoid /*~*/ sub_"),
+            "{file}: {shown}"
+        );
+        assert!(shown.contains("field_0 == 0) return;"), "{file}: {shown}");
+        assert!(shown.contains("return /*~ "), "{file}: {shown}");
+        assert!(shown.contains("->field_8 */;"), "{file}: {shown}");
+        // Undone, the guesses give the default text back.
+        let undone: String = shown
+            .lines()
+            .filter(|line| !line.starts_with("// guesses: "))
+            .map(|line| {
+                line.replace("void /*~*/ ", "uint64_t ")
+                    .replace("return /*~ ", "return ")
+                    .replace(" */;", ";")
+                    + "\n"
+            })
+            .collect();
+        assert_eq!(undone, text, "{file}");
+        // An export shows the same view, with the counts in each row.
+        let rows = sweep_export_with(&cold, "store-export", "readable.tsv", &["--readable"]);
+        let row = |address: &str| {
+            rows.iter()
+                .find(|row| row.0 == address)
+                .unwrap_or_else(|| panic!("{file}: no row {address}"))
+        };
+        assert_eq!(row(counted).2.trim_end(), shown.trim_end(), "{file}");
+        assert_eq!(row(counted).3["readable"]["candidates"]["likely_void"], 1);
+        assert_eq!(row(precise).3["readable"]["guesses"], 0);
+        let plain = sweep_export_with(&cold, "store-export", "plain.tsv", &[]);
+        for (address, _, text, details) in &plain {
+            assert!(!text.contains("/*~"), "{file} {address}: {text}");
+            assert!(details.get("readable").is_none(), "{file} {address}");
+        }
+    }
+}
+
+#[test]
 fn scalar_float_code_prints_as_c_operators() {
     for (file, [clamp, below, not_below, pick_equal, pick_differ, scale]) in [
         (

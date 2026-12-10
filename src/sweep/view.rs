@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::decomp_store::SavedDecompilation;
 use crate::decompile::SourceLine;
+use crate::decompile::guesses::Guesses;
 use crate::lookup::{self, OpenedImage};
 use crate::onecall::{self, IndexCache, ReturnedLines, Session, Tool, hex};
 
@@ -30,6 +31,9 @@ pub struct ReadLayers {
     /// With `classes`: write the whole structure of every class to
     /// `<output>.classes.h` beside the rows.
     pub class_header: bool,
+    /// The `--readable` view (`crate::decompile::guesses`), applied to
+    /// each row last.
+    pub readable: bool,
     /// Threads that apply the layers, each with its own opened image.
     pub workers: usize,
 }
@@ -92,19 +96,26 @@ impl<'a> Presenter<'a> {
         }
     }
 
+    /// Whether rows show the `--readable` view.
+    pub(super) fn readable(&self) -> bool {
+        self.layers.readable
+    }
+
     /// The text of each stored line of a whole decompilation as `zword
     /// decompile` shows it, one per line, and the lines the class layer
     /// prints before the function (the definition of the structure of the
     /// class of `this`). `None` when no layer changed a line or the
     /// layers' text does not line up with the stored lines.
+    /// Also the guesses the layers made for the `--readable` view.
     pub(super) fn shown(
         &self,
         saved: &SavedDecompilation,
         lines: Arc<ReturnedLines>,
-    ) -> (Option<Vec<String>>, Vec<String>) {
+    ) -> (Option<Vec<String>>, Vec<String>, Guesses) {
         let mut definition = Vec::new();
-        let texts = self.shown_lines(saved, lines, &mut definition);
-        (texts, definition)
+        let mut guesses = Guesses::default();
+        let texts = self.shown_lines(saved, lines, &mut definition, &mut guesses);
+        (texts, definition, guesses)
     }
 
     fn shown_lines(
@@ -112,6 +123,7 @@ impl<'a> Presenter<'a> {
         saved: &SavedDecompilation,
         lines: Arc<ReturnedLines>,
         definition: &mut Vec<String>,
+        guesses: &mut Guesses,
     ) -> Option<Vec<String>> {
         if lines.lines.is_empty() {
             return None;
@@ -159,6 +171,8 @@ impl<'a> Presenter<'a> {
             types: self.layers.types,
             quiet: false,
             names: self.layers.names,
+            // Applied to the row, after its quiet view.
+            readable: false,
         };
         let shown =
             crate::annotations::present::finish_view(session, answer, None, view, |answer| {
@@ -174,6 +188,7 @@ impl<'a> Presenter<'a> {
         if let Some(lines) = shown["classes"]["fields"]["definition"].as_array() {
             definition.extend(lines.iter().filter_map(Value::as_str).map(str::to_owned));
         }
+        *guesses = Guesses::from_json(&shown["classes"]["readable"]);
         if text == pseudocode {
             return None;
         }

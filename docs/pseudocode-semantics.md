@@ -263,6 +263,19 @@ From the constant-literal twin of every native profile (id offset 0x200000, `Pas
 
 A partial decompilation's first page (an export row's text) starts with one line that is not stored, `// partial: <reason> (at 0x...); N more`, from the artifact's first diagnostic. Everything this section lists is still in the verbose text, in the tokens and in `decompilation.confidence`; evidence checks read the verbose text.
 
+## The readable view (`--readable`)
+
+The default text follows one rule where the code allows more than one source form: it prints the form that is exact whatever the source was (a raw expression, an explicit cast, the candidates listed, or `/*?*/`). `zword decompile --readable`, `zword sweep-export --readable` and the MCP `decompile` tool with `readable: true` print the likelier form instead, and mark it. It is a view, applied last (after the quiet view or to the verbose text): nothing is stored, the artifacts and their IDs do not change, and the text without `--readable` is the same as before. (It is not the readable declarations layer above, which is part of the stored text.)
+
+- `/*~*/` marks each guess: it follows the guessed type, operator or name.
+- `/*~ ... */` holds what a guess replaced where the text would otherwise lose it.
+- `// guesses: N marked /*~*/ (<kind> <count>, ...)` before the declaration counts them. A function without guesses has no such line. The decompile answer's `readable` object gives the same counts by kind (`candidates`); an export row's JSON has them under `readable`.
+
+A guess only chooses among the renderings the evidence allows; it adds no operation and drops none. Guesses are made on a whole function: a page of a longer decompile answer gets none (its `readable.page` says so). The kinds:
+
+- **likely void** (`likely_void`). A function declared `uint64_t` that returns on some path with no value (`return;`: the return register holds its entry value or an unknown one there) and returns no constant on any path is declared `void /*~*/`. Its other returns keep their calls (`return f(x);`, a tail call); a value computed without a call moves into a comment, `return /*~ v1 */;`. A caller that reads the result of such a function usually only hands it on.
+- **compare without NaNs** (`no_nan_compare`). `islessgreater(a, b)` is an equality compare that does not test for unordered operands, which is how fast floating-point code (MSVC `/fp:fast`, GCC and Clang `-ffinite-math-only`) compiles `a != b`; it prints `a != b /*~*/`, and `!islessgreater(a, b)` prints `a == b /*~*/`. The two differ only for NaN operands. Where the function also tests the same operands with `isunordered`, the code handles NaNs, and the exact form stays.
+
 ## Calls
 
 - `name(a, b)` calls the callee with the arguments in the convention's order. The convention is an assumption when the `// assumes:` line names it.

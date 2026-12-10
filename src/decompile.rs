@@ -51,6 +51,9 @@ mod emit_text_inferred_tests;
 pub mod eval;
 pub mod float_branches;
 pub mod go_recovery;
+pub mod guesses;
+#[cfg(test)]
+mod guesses_tests;
 pub mod hir;
 pub mod home_space;
 pub mod inferred_types;

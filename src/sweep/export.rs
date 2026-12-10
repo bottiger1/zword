@@ -1253,9 +1253,9 @@ fn write_sweep(
     let written =
         std::thread::scope(|scope| {
             let pool = match text {
-                ExportText::Read { quiet, layers } if layers.any() => Some(ReadPool::start(
-                    scope, root, binary_id, &cache, layers, quiet,
-                )),
+                ExportText::Read { quiet, layers } if layers.any() || layers.readable => Some(
+                    ReadPool::start(scope, root, binary_id, &cache, layers, quiet),
+                ),
                 _ => None,
             };
             let mut previous = None;
@@ -1423,7 +1423,7 @@ fn write_read_row(
             offset: 0,
             lines,
         });
-        let (shown, definition) = presenter.shown(&artifact, lines.clone());
+        let (shown, definition, prior) = presenter.shown(&artifact, lines.clone());
         let mut encoded = EncoderWriter::new(writer, &STANDARD);
         let rows = super::view::row_lines(
             &lines.lines,
@@ -1432,11 +1432,27 @@ fn write_read_row(
             &definition,
             quiet,
         );
-        for (position, line) in rows.enumerate() {
-            if position != 0 {
-                encoded.write_all(b"\n")?;
+        let mut readable = None;
+        if presenter.readable() {
+            let mut texts: Vec<String> = rows.map(std::borrow::Cow::into_owned).collect();
+            let guesses = crate::decompile::guesses::apply(&mut texts, true, &prior);
+            for (position, line) in texts.iter().enumerate() {
+                if position != 0 {
+                    encoded.write_all(b"\n")?;
+                }
+                encoded.write_all(line.as_bytes())?;
             }
-            encoded.write_all(line.as_bytes())?;
+            readable = Some(serde_json::json!({
+                "guesses": guesses.total(),
+                "candidates": guesses.candidates_json(),
+            }));
+        } else {
+            for (position, line) in rows.enumerate() {
+                if position != 0 {
+                    encoded.write_all(b"\n")?;
+                }
+                encoded.write_all(line.as_bytes())?;
+            }
         }
         encoded.finish()?;
         Ok(TextDetails {
@@ -1445,6 +1461,7 @@ fn write_read_row(
             line_count: artifact.line_count,
             decompilation_artifact_id: pin,
             library_types: artifact.library_types.as_ref().map(|types| types.counts),
+            readable,
         })
     })
 }
@@ -1467,6 +1484,9 @@ struct TextDetails<'a> {
     /// Counts of the library types the text prints (`decompile::library_types`).
     #[serde(skip_serializing_if = "Option::is_none")]
     library_types: Option<crate::decompile::library_types::TypeCounts>,
+    /// The guesses of the `--readable` view (`decompile::guesses`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    readable: Option<serde_json::Value>,
 }
 
 fn write_row(
@@ -1532,6 +1552,7 @@ fn write_verified_row<'a>(
             line_count: artifact.line_count,
             decompilation_artifact_id: pin,
             library_types: artifact.library_types.as_ref().map(|types| types.counts),
+            readable: None,
         })
     })
 }
@@ -1557,6 +1578,7 @@ fn write_fresh_row(
             line_count: text.line_count,
             decompilation_artifact_id: pin,
             library_types: text.library_types,
+            readable: None,
         })
     })
 }

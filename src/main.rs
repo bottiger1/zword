@@ -98,6 +98,11 @@ struct SweepExportArgs {
     /// class the class layer lays out (bases first), beside the rows.
     #[arg(long)]
     no_class_header: bool,
+    /// Export the `--readable` view of `zword decompile`: the likelier
+    /// rendering where the default keeps the exact one, each guess marked
+    /// `/*~*/`, with a count line before the declaration.
+    #[arg(long)]
+    readable: bool,
 }
 
 impl SweepExportArgs {
@@ -108,9 +113,10 @@ impl SweepExportArgs {
             classes: !self.no_classes,
             names: !self.no_names,
             class_header: !self.no_class_header,
+            readable: self.readable,
             workers: self.workers.unwrap_or_else(sweep::default_sweep_workers),
         };
-        if layers.any() {
+        if layers.any() || layers.readable {
             sweep::ExportText::Read {
                 quiet: !self.verbose,
                 layers,
@@ -444,6 +450,9 @@ struct OneCallTarget {
     /// every comment (`--verbose`) rather than the quiet view.
     #[arg(skip)]
     verbose: Option<bool>,
+    /// A decompile answer: whether its pseudocode is the `--readable` view.
+    #[arg(skip)]
+    readable: bool,
 }
 
 impl OneCallTarget {
@@ -580,6 +589,7 @@ impl OneCallTarget {
                 types: !self.no_types,
                 quiet: self.verbose == Some(false),
                 names: !self.no_names,
+                readable: self.readable,
             };
             result = zword::annotations::present::finish_view(
                 &session,
@@ -1803,6 +1813,13 @@ enum Command {
         /// function uses.
         #[arg(long)]
         class_definition: bool,
+        /// Prefer the likelier rendering where the default text keeps the
+        /// one that is exact whatever the source was: likely `void`
+        /// functions, `a != b` for compares that do not test for NaNs. Each
+        /// guess is marked `/*~*/` and a line before the declaration counts
+        /// them.
+        #[arg(long)]
+        readable: bool,
     },
     /// List references to a function, import, or address. One call from a path.
     Xrefs {
@@ -4334,6 +4351,7 @@ fn run(command: Command) -> Result<()> {
             text,
             verbose,
             class_definition,
+            readable,
         } => {
             zword::classes::fields::show_full_definitions(class_definition);
             let subject = onecall::parse_subject(&function.function)?;
@@ -4349,6 +4367,7 @@ fn run(command: Command) -> Result<()> {
             };
             target.annotated_bytes = Some(max_bytes);
             target.verbose = Some(verbose);
+            target.readable = readable;
             let annotated = !target.no_annotations;
             let task = |session: &onecall::Session<'_>| {
                 zword::annotations::present::by_name(session, &subject, annotated, |subject| {

@@ -252,6 +252,9 @@ pub struct View {
     /// Variable names inferred from evidence (`super::inferred_names`),
     /// when annotations are shown.
     pub names: bool,
+    /// The `--readable` view (`crate::decompile::guesses`), applied after
+    /// the quiet view: the likelier renderings, each marked as a guess.
+    pub readable: bool,
 }
 
 /// [`finish_in`] with the layers of `view`.
@@ -282,6 +285,9 @@ pub fn finish_view(
     }
     if let Some(page) = page {
         page.apply(session, &mut shaped);
+    }
+    if view.readable {
+        crate::decompile::guesses::apply_answer(&mut shaped);
     }
     shaped
 }

@@ -488,6 +488,7 @@ fn compact_parameter_description(tool: &str, name: &str) -> Option<&'static str>
             Some("Apply saved types to field and parameter names and prototypes. Default true.")
         }
         ("decompile", "verbose") => Some("Stored text, every comment. Default: quiet view."),
+        ("decompile", "readable") => Some("Likelier renderings, each guess marked /*~*/."),
         ("decompile", "address") => Some("Hex VA in the function to decompile."),
         ("callers" | "callees", "address") => Some("Hex VA in the target function."),
         ("caller_args" | "xrefs", "address") => Some("Target VA in hex."),
@@ -4065,6 +4066,11 @@ struct DecompileOneCallRequest {
     /// "// partial:" reason line on a partial function's first page.
     #[serde(default)]
     verbose: bool,
+    /// The likelier rendering where the default keeps the exact one (likely void, a != b for
+    /// compares without NaN tests), each guess marked /*~*/ and counted in a line before the
+    /// declaration and in reply readable. Default false.
+    #[serde(default)]
+    readable: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -4977,6 +4983,7 @@ impl Zword {
         // A decompile answer's pseudocode is the quiet view unless verbose.
         let quiet = tool == "decompile" && arguments["verbose"] != true;
         let verbose = tool == "decompile" && !quiet;
+        let readable = tool == "decompile" && arguments["readable"] == true;
         // decompile finds and loads a PE's PDB first (pdb false skips it).
         let pdb = (tool == "decompile").then(|| arguments["pdb"] != false);
         let mut arguments = arguments;
@@ -5193,6 +5200,7 @@ impl Zword {
                     types: typed,
                     quiet: quiet && shape.is_some(),
                     names: true,
+                    readable: readable && shape.is_some(),
                 };
                 value = zword::annotations::present::finish_view(
                     &session,
@@ -10759,6 +10767,9 @@ impl Zword {
         }
         if request.verbose {
             arguments["verbose"] = json!(true);
+        }
+        if request.readable {
+            arguments["readable"] = json!(true);
         }
         let memo = if request.entry {
             "image_entry".to_owned()
@@ -18992,6 +19003,7 @@ mod tests {
             pdb: None,
             // The stored text, which these tests compare with the store.
             verbose: true,
+            readable: false,
         })
     }
 
@@ -21748,8 +21760,8 @@ mod tests {
         // (which exact-name discovery still returns), shorter gateway
         // descriptions and the shared path argument of inspect_artifact,
         // instructions_at and read_decompilation: 36,645. The verbose flag
-        // of decompile added 81.
-        assert!(bytes <= 32_150, "compact catalog grew to {bytes} bytes");
+        // of decompile added 81, its readable flag brought it to 32,225.
+        assert!(bytes <= 32_225, "compact catalog grew to {bytes} bytes");
         let instructions = COMPACT_SERVER_INSTRUCTIONS.len();
         assert!(
             // 2,324 plus the statement that file text is data (M5), 2,355;
