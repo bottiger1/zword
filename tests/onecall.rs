@@ -1011,9 +1011,15 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
     );
     assert!(!text.contains("xmm1"), "{text}");
     // chain_join: get_one's result on one path, a load on the other.
+    // sum_pair also reads XMM1 (the entry value on both paths, get_one
+    // keeps it), which the call does not show: partial.
     let (status, text) = answer(&elf, "0x13a0");
-    assert_eq!(status, "complete", "{text}");
+    assert_eq!(status, "partial", "{text}");
     assert!(text.contains("(?, /*float*/ (uint32_t)v1);\n"), "{text}");
+    assert!(
+        text.contains("floating-point call argument is not rendered (at 0x13b4)"),
+        "{text}"
+    );
 }
 
 /// `tests/fixtures/float_result_proofs` (see its README): a direct call's
@@ -1213,6 +1219,130 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         "complete",
         &["    return sub_15b0(rdi, /*float*/ (uint32_t)v1);\n"],
         &[],
+    );
+}
+
+/// `tests/fixtures/float_result_proofs` (`more.so`, `pads.so`,
+/// `probe.exe`; see its README): the whole code of a callee decides what
+/// XMM0 holds after a call to it. A return through a return address the
+/// callee overwrote (a retpoline, out of line or inline, or `push; ret`)
+/// is a jump through a pointer; a landing pad that writes XMM0 and
+/// continues to the return is the callee's code; an imported stack probe
+/// keeps every XMM register as the local one does. An argument in XMM2
+/// that the callee reads and the text cannot show (kept across an earlier
+/// call by `-fipa-ra`), and a System V return whose XMM0 a callee without
+/// an answer left while RAX holds nothing the function made, leave the
+/// function partial.
+#[test]
+fn a_callee_s_whole_code_decides_what_its_result_registers_hold() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_result_proofs");
+    let image = |name: &str, file: &str| Cold::new(name, &fs::read(fixture.join(file)).unwrap());
+    let more = image("onecall-float-more-elf", "more.so");
+    let pads = image("onecall-float-pads-elf", "pads.so");
+    let probe = image("onecall-float-probe-pe", "probe.exe");
+    let expect = |cold: &Cold, function: &str, status: &str, lines: &[&str], absent: &[&str]| {
+        let answer = cold.cold("decompile", &[function, "--quiet"]);
+        settled(&answer);
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert_eq!(
+            answer["status"].as_str().unwrap(),
+            status,
+            "{function}: {text}"
+        );
+        for line in lines {
+            assert!(text.contains(line), "{function}: {line:?} in {text}");
+        }
+        for line in absent {
+            assert!(!text.contains(line), "{function}: no {line:?} in {text}");
+        }
+    };
+    // Retpolines: what the pointer's callee left.
+    for (function, dispatch) in [
+        ("k_thunk", "sub_1630"),
+        ("k_inline", "sub_1660"),
+        ("k_push", "sub_16a0"),
+    ] {
+        expect(
+            &more,
+            function,
+            "complete",
+            &[&format!(
+                "    {dispatch}(rdi);\n    uint128_t v1 = __result_xmm0();\n    sub_1600(?, /*xmm0*/ v1);\n"
+            )],
+            &[],
+        );
+    }
+    // The thunk's return and `push rdi; ret` go where the function sent
+    // them, which their texts do not show.
+    for (function, at) in [("0x161c", "0x1620"), ("0x16a0", "0x16a6")] {
+        expect(
+            &more,
+            function,
+            "partial",
+            &[&format!(
+                "// partial: block continuation is unresolved (at {at})\n"
+            )],
+            &[],
+        );
+    }
+    // A store next to the return address: the parameter.
+    expect(
+        &more,
+        "k_store_next",
+        "complete",
+        &["    sub_16d0(rdi);\n    sub_1600(?, /*xmm0*/ xmm0);\n"],
+        &[],
+    );
+    // XMM2 kept across get and read by comb3: partial; comb2 reads only
+    // XMM0 and XMM1.
+    expect(
+        &more,
+        "k_three",
+        "partial",
+        &["// partial: floating-point call argument is not rendered (at 0x1739)\n"],
+        &[],
+    );
+    expect(
+        &more,
+        "k_two",
+        "complete",
+        &["    sub_1720(?, /*xmm0*/ v1, /*xmm1*/ xmm1);\n"],
+        &[],
+    );
+    // XMM0 restored by FXRSTOR at a return that returns the call's RAX:
+    // partial; with EAX made for the return, complete.
+    expect(
+        &more,
+        "k_unknown_ret",
+        "partial",
+        &["// partial: floating-point return value is not rendered (at 0x1787)\n"],
+        &[],
+    );
+    expect(&more, "k_made_ret", "complete", &["    return 1;\n"], &[]);
+    // A landing pad that returns 2.0: guarded uses XMM0; plain does not.
+    expect(
+        &pads,
+        "k_pad",
+        "complete",
+        &[
+            "    sub_1520(rdi);\n    uint128_t v1 = __result_xmm0();\n    sub_1510(?, /*xmm0*/ v1);\n",
+        ],
+        &[],
+    );
+    expect(
+        &pads,
+        "k_plain",
+        "complete",
+        &["    sub_1500(rdi);\n    sub_1510(?, /*xmm0*/ xmm0);\n"],
+        &[],
+    );
+    // An imported __chkstk keeps the parameter in XMM0.
+    expect(
+        &probe,
+        "0x140001010",
+        "complete",
+        &["    sub_140001000(/*xmm0*/ xmm0, v1, rax=0);\n"],
+        &["v2 = __result_xmm0();\n    uint64_t v3"],
     );
 }
 

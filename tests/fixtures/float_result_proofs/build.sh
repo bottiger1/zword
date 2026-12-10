@@ -13,3 +13,16 @@ printf '\000\000\000\000' |
     dd of="$out/proofs.exe" bs=1 seek=$((pe + 8)) conv=notrunc status=none
 zig cc -target x86_64-linux-gnu -shared -nostdlib -s -Wl,--build-id=none \
     -o "$out/proofs.so" "$here/proofs_elf.s"
+# The shapes of more_elf.s, pads_elf.s and probe_pe.s (see README.md).
+zig cc -target x86_64-linux-gnu -shared -nostdlib -s -Wl,--build-id=none \
+    -o "$out/more.so" "$here/more_elf.s"
+zig cc -target x86_64-linux-gnu -shared -nostdlib -s \
+    -Wl,--build-id=none -o "$out/pads.so" "$here/pads_elf.s"
+tmp=$(mktemp -d)
+zig dlltool -m i386:x86-64 -d "$here/probe_ntdll.def" -l "$tmp/libntdll_probe.a"
+zig cc -target x86_64-windows-gnu -nostdlib -Wl,--entry=main -s \
+    -o "$out/probe.exe" "$here/probe_pe.s" "$tmp/libntdll_probe.a"
+rm -rf "$tmp"
+pe=$(od -An -tu4 -j60 -N4 "$out/probe.exe" | tr -d ' ')
+printf '\000\000\000\000' |
+    dd of="$out/probe.exe" bs=1 seek=$((pe + 8)) conv=notrunc status=none

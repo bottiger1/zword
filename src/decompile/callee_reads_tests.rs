@@ -549,7 +549,8 @@ fn float_results_are_kept_only_where_nothing_uses_the_register() {
     // instruction of unknown effect; 0x23 has one and writes the register
     // elsewhere; 0x11 keeps or returns what it returns itself; 0x12
     // returns what an import leaves; 0x24 calls a function without an
-    // answer; 0x25 calls 0xb and returns only through 0xc.
+    // answer; 0x25 calls 0xb and returns only through 0xc; 0x26 calls an
+    // imported stack probe; 0x27 jumps to one.
     let table = |address: u64| match address {
         0xa => Some(body(paths(true, false, &[], false, true, &[]))),
         0xb => Some(body(paths(false, true, &[], false, false, &[]))),
@@ -572,9 +573,15 @@ fn float_results_are_kept_only_where_nothing_uses_the_register() {
         0x12 => Some(body(paths(false, false, &[0x99], false, false, &[]))),
         0x24 => Some(body(paths(false, true, &[], false, false, &[0x13]))),
         0x25 => Some(body(paths(false, false, &[0xc], false, false, &[0xb, 0xc]))),
+        0x26 => Some(body(paths(false, true, &[], false, false, &[0x98]))),
+        0x27 => Some(body(paths(false, false, &[0x98], false, false, &[]))),
         _ => None,
     };
-    let import = |address: u64| address == 0x99;
+    let import = |address: u64| match address {
+        0x99 => Some(super::Import::Convention),
+        0x98 => Some(super::Import::StackProbe),
+        _ => None,
+    };
     let xmm0 = |address: u64| {
         resolve_float_results(address, table, import).map(|found| (found.written, found.kept))
     };
@@ -592,5 +599,7 @@ fn float_results_are_kept_only_where_nothing_uses_the_register() {
     assert_eq!(xmm0(0x12), Some((1, 0)));
     assert_eq!(xmm0(0x24), Some((0, 0)));
     assert_eq!(xmm0(0x25), Some((0, 0)));
+    assert_eq!(xmm0(0x26), Some((0, 1)));
+    assert_eq!(xmm0(0x27), Some((0, 1)));
     assert_eq!(xmm0(0x13), None);
 }

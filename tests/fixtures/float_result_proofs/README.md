@@ -2,13 +2,19 @@
 
 `proofs.exe` is a stripped x86-64 PE built from the hand-written
 `proofs_pe.s`, and `proofs.so` a stripped x86-64 ELF shared object built
-from `proofs_elf.s`, both by `build.sh` (zig 0.17.1, LLD). The builds are
-reproducible:
+from `proofs_elf.s`, both by `build.sh` (zig 0.17.1, LLD). `more.so` comes
+from the hand-written `more_elf.s`, `pads.so` from `pads_elf.s` (the
+assembly g++ 11.4 gives for the C++ in its header) and `probe.exe` from
+`probe_pe.s` with an import library `build.sh` makes from
+`probe_ntdll.def`. The builds are reproducible:
 
 | File | Bytes | SHA-256 |
 | --- | --- | --- |
 | `proofs.exe` | 3,072 | `1fa2d2cf2a853b785bf5faee36bd8d2cd478ec197f585b09b53453f531963f42` |
 | `proofs.so` | 3,168 | `c2405e5ac7098b3b93fb97b03998c40eeddb6234f4cc2d1bd9b868c236cbf3aa` |
+| `more.so` | 3,064 | `a9bd06de1807446bfc3a7b1eaed406afff46680e5c8df64bee336ebfbffc4f64` |
+| `pads.so` | 3,200 | `8447d496226cdd6402762f3442aa16e665c7cd141e6ab24d62f83b0d168b9adc` |
+| `probe.exe` | 2,048 | `90c1607524b40b4585d7b499b8333c4fbe3c2a6a91b76a9421e7684c5999a41b` |
 
 Neither is ever run.
 
@@ -60,3 +66,30 @@ so that neither is taken to return nothing.
 | `to_vsum` `0x16a0` | nothing: the variadic `vsum` reads XMM0 only in its register save area, and AL is zero |
 | `join_narrow` `0x16c0` | a float on both paths, read by `use_double` as a double |
 | `join_float` `0x16e0` | a float on both paths, read by `use_float` as a float |
+
+The whole code of a callee counts, not only its ordinary returns.
+`more.so` (System V; its functions are exported by these names):
+
+| Function | What reaches the call |
+| --- | --- |
+| `k_thunk` | the result of `dispatch_thunk`, which jumps through a retpoline thunk (`call; pause; lfence; jmp; mov [rsp], rax; ret`) to a callee through a pointer |
+| `k_inline` | the result of `dispatch_inline`, the same thunk inline |
+| `k_push` | the result of `dispatch_push`, which jumps through `push rdi; ret` |
+| `k_store_next` | the parameter `d`: `store_next` stores next to its return address, not over it |
+| `k_three` | not shown: `comb3` reads XMM2, which `-fipa-ra` keeps across `get`; partial |
+| `k_two` | the result of `get` and the parameter `b`; `comb2` reads only XMM0 and XMM1 |
+| `k_unknown_ret` | (its return) what `opaque` left in RAX or in XMM0 after FXRSTOR: either may be the result; partial |
+| `k_made_ret` | (its return) EAX made for the return |
+
+The thunk's own return (`0x161c`) and `dispatch_push` (`0x16a0`) are
+partial: their returns go where the function sent them.
+
+`pads.so` (System V, `-fnon-call-exceptions`): `k_pad` hands `use_d` the
+result of `guarded`, whose landing pad loads 2.0 into XMM0 and continues
+to the return; `k_plain` hands it the parameter `d`, across `plain`, which
+has no landing pad.
+
+`probe.exe` (Microsoft x64): `big` `0x140001010` hands `scale` its
+parameter `d` in XMM0, across `__chkstk` imported from ntdll.dll through a
+stub: the probe keeps every register but R10 and R11 wherever it is linked
+from.

@@ -1591,6 +1591,210 @@ fn handed_and_kept_returns(
     }
 }
 
+/// The issue `kind` at each of `addresses`, and the function partial
+/// (nothing when there are none).
+fn not_rendered(function: &mut hir::Function, kind: IssueKind, addresses: Vec<Option<u64>>) {
+    if addresses.is_empty() {
+        return;
+    }
+    for address in addresses {
+        if function.issues.len() >= hir::MAX_ISSUES {
+            break;
+        }
+        let issue = hir::Issue { kind, address };
+        if !function.issues.contains(&issue) {
+            function.issues.push(issue);
+        }
+    }
+    if function.status == Status::Complete {
+        function.status = Status::Partial;
+    }
+}
+
+/// The variable of the register `root`, when the function has one.
+fn register_var(function: &hir::Function, root: &str) -> Option<hir::VarId> {
+    function
+        .vars
+        .iter()
+        .position(|var| matches!(&var.variable, crate::ssa::Variable::Register { root: name } if name == root))
+        .map(|position| position as hir::VarId)
+}
+
+/// A direct call whose callee takes a floating-point argument in an XMM
+/// register (`CalleeSource::argument_reads`: its code reads the entry
+/// value as a number, and under Microsoft x64 not the integer register of
+/// that position) that the recovered call does not show. The register
+/// then holds what the function does not say: a value kept across an
+/// earlier call that does not use it (GCC's `-fipa-ra`), or one a call
+/// left. The call gets the unrendered floating-point argument issue and
+/// the function is partial, rather than the argument left out.
+fn dropped_float_arguments(
+    function: &mut hir::Function,
+    table: &CallTable,
+    callees: &dyn CalleeSource,
+) {
+    use super::callee_reads::FLOAT_READS_SHIFT;
+    let mut flagged = Vec::new();
+    for &id in function.blocks.iter().flat_map(|block| &block.body) {
+        if !matches!(function.value(id).op, Op::Call(_)) {
+            continue;
+        }
+        let Some(call) = table.of_value(id) else {
+            continue;
+        };
+        let (Some(address), Some(convention)) = (call.target, call.convention) else {
+            continue;
+        };
+        let registers = match convention {
+            CallConvention::SysvAmd64 => 8,
+            CallConvention::MicrosoftX64 => 4,
+            _ => continue,
+        };
+        let Some(mask) = callees.argument_reads(address, convention) else {
+            continue;
+        };
+        let missing = (0..registers).any(|index| {
+            let takes = mask >> FLOAT_READS_SHIFT & (1 << index) != 0
+                && (convention == CallConvention::SysvAmd64 || mask & (1 << index) == 0);
+            if !takes {
+                return false;
+            }
+            let var = register_var(function, &format!("xmm{index}"));
+            let shown = call.args.iter().enumerate().any(|(position, arg)| {
+                var.is_some_and(|var| arg.place == calls::ArgPlace::Register(var))
+                    || (convention == CallConvention::MicrosoftX64
+                        && position == index
+                        && arg.float.is_some())
+            });
+            !shown
+        });
+        if missing {
+            flagged.push(
+                function
+                    .insns
+                    .get(call.instruction as usize)
+                    .map(|insn| insn.address),
+            );
+        }
+    }
+    not_rendered(function, IssueKind::FloatCallArgumentNotRendered, flagged);
+}
+
+/// System V: a return of what a direct call left in RAX (`return f()`)
+/// where XMM0 also holds what that call left (some path takes the call's
+/// XMM0 to a return, `xmm_results::result_paths`), no declared prototype
+/// gives the callee's result, and nothing says whether the
+/// callee writes XMM0 (`CalleeSource::float_results` has no answer: an
+/// instruction of unknown effect, code not found). The callee may return a
+/// double there as well as an integer, so either may be the function's
+/// result: the return gets the unrendered floating-point result issue and
+/// the function is partial. Where the function names XMM0, the value the
+/// return observes there must be unknown too.
+fn unknown_float_returns(
+    function: &mut hir::Function,
+    ir: &FunctionIr,
+    table: &CallTable,
+    callees: &dyn CalleeSource,
+) {
+    if !function.sysv_float_returns {
+        return;
+    }
+    // The direct callees whose XMM0 some path takes to a return.
+    let mut reaching: Option<Vec<u64>> = None;
+    let xmm0 = register_var(function, "xmm0");
+    // The values `value` may be, through joins; `None` past the bound.
+    let sources = |value: hir::ValueId| -> Option<Vec<hir::ValueId>> {
+        let mut seen = Vec::new();
+        let mut found = Vec::new();
+        let mut work = vec![(value, 0u8)];
+        while let Some((id, depth)) = work.pop() {
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            match &function.value(id).op {
+                Op::Phi { inputs, .. } if depth < 8 && seen.len() < 64 => {
+                    work.extend(inputs.iter().map(|&(_, input)| (input, depth + 1)));
+                }
+                Op::Phi { .. } => return None,
+                _ => found.push(id),
+            }
+        }
+        Some(found)
+    };
+    let mut asked: BTreeMap<u64, bool> = BTreeMap::new();
+    let mut flagged = Vec::new();
+    for block in &function.blocks {
+        let Terminator::Return { values, .. } = &block.term else {
+            continue;
+        };
+        let unanswered_call = values.iter().any(|&(loc, value)| {
+            matches!(loc, hir::RetLoc::Integer(_))
+                && sources(value).is_some_and(|found| {
+                    found.iter().any(|&id| {
+                        let Op::CallResult { call, .. } = function.value(id).op else {
+                            return false;
+                        };
+                        let Op::Call(site) = &function.value(call).op else {
+                            return false;
+                        };
+                        let Target::Direct { address } = site.target else {
+                            return false;
+                        };
+                        // A declared prototype says what the callee returns.
+                        if table
+                            .of_value(call)
+                            .is_some_and(|recovered| recovered.arity == Source::Prototype)
+                        {
+                            return false;
+                        }
+                        let reaching = reaching.get_or_insert_with(|| {
+                            let [paths, _] = super::xmm_results::result_paths(
+                                ir,
+                                true,
+                                None,
+                                super::xmm_results::Abi::SystemV,
+                            );
+                            paths.via
+                        });
+                        reaching.contains(&address)
+                            && *asked.entry(address).or_insert_with(|| {
+                                callees
+                                    .float_results(address, CallConvention::SysvAmd64)
+                                    .is_none_or(|results| (results.written | results.kept) & 1 == 0)
+                            })
+                    })
+                })
+        });
+        if !unanswered_call {
+            continue;
+        }
+        let observed_unknown = match xmm0.and_then(|xmm0| {
+            values
+                .iter()
+                .find(|(loc, _)| *loc == hir::RetLoc::Vector(xmm0))
+                .map(|&(_, value)| (xmm0, value))
+        }) {
+            Some((xmm0, value)) => sources(value).is_none_or(|found| {
+                found.iter().any(
+                    |&id| matches!(function.value(id).op, Op::Unknown { var, .. } if var == xmm0),
+                )
+            }),
+            None => true,
+        };
+        if observed_unknown {
+            flagged.push(
+                block
+                    .insn_count
+                    .checked_sub(1)
+                    .and_then(|last| function.insns.get((block.first_insn + last) as usize))
+                    .map(|insn| insn.address),
+            );
+        }
+    }
+    not_rendered(function, IssueKind::FloatReturnNotRendered, flagged);
+}
+
 /// A C function returns one type on every path: where one return shows a
 /// floating-point result in XMM0 (`emit::returned_at`) and another shows
 /// an integer or nothing, the text says two things of one result. Each
@@ -2061,6 +2265,15 @@ pub(crate) fn native(
                     super::xmm_results::discharge(&ir, &mut function, &table, float_abi);
                     handed_and_kept_returns(&mut function, &table, &xmm0_kept);
                     mixed_float_returns(&mut function);
+                    dropped_float_arguments(&mut function, &table, callees);
+                    unknown_float_returns(&mut function, &ir, &table, callees);
+                    // A retpoline's return goes where the function sent it.
+                    let stored = super::xmm_results::returns_through_stored_addresses(&ir);
+                    not_rendered(
+                        &mut function,
+                        IssueKind::UnresolvedContinuation,
+                        stored.into_iter().map(Some).collect(),
+                    );
                 }
                 if profile.renders_constant_literals() {
                     table.constants = if profile.has_names() {

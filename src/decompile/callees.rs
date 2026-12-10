@@ -1802,28 +1802,54 @@ impl CalleeSource for CalleeNames {
     }
 
     /// A PLT entry, an import slot or an import's stub is reached through
-    /// a binding no compiler sees into: what it leaves is the convention's.
-    /// An image function leaves what its body does.
+    /// a binding no compiler sees into: what it leaves is the convention's,
+    /// except a stack probe's, which keeps them. An image function leaves
+    /// what its body does.
     fn float_results(
         &self,
         address: u64,
         convention: crate::ir::CallConvention,
     ) -> Option<super::callee_reads::FloatResults> {
+        use super::callee_reads::Import;
         let import = |address: u64| {
-            self.bound_functions.contains_key(&address)
+            let stub = self
+                .functions
+                .get(&address)
+                .filter(|entry| matches!(entry.source, NameSource::ImportStub));
+            if !(self.bound_functions.contains_key(&address)
                 || self.defined_stubs.contains(&address)
                 || self.elf_slots.contains(&address)
                 || self.slots.contains_key(&address)
-                || self
-                    .functions
-                    .get(&address)
-                    .is_some_and(|entry| matches!(entry.source, NameSource::ImportStub))
+                || stub.is_some())
+            {
+                return None;
+            }
+            let probe = stub
+                .or_else(|| self.slots.get(&address))
+                .is_some_and(|entry| {
+                    super::callee_reads::is_stack_probe(&entry.raw)
+                        || super::callee_reads::is_stack_probe(&entry.name)
+                });
+            Some(if probe {
+                Import::StackProbe
+            } else {
+                Import::Convention
+            })
         };
-        if import(address) {
-            return Some(super::callee_reads::FloatResults {
-                written: 0b11,
-                kept: 0,
-            });
+        match import(address) {
+            Some(Import::Convention) => {
+                return Some(super::callee_reads::FloatResults {
+                    written: 0b11,
+                    kept: 0,
+                });
+            }
+            Some(Import::StackProbe) => {
+                return Some(super::callee_reads::FloatResults {
+                    written: 0,
+                    kept: 0b11,
+                });
+            }
+            None => {}
         }
         self.reads
             .as_ref()?

@@ -915,6 +915,31 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
     let ir = lift_function_for_schema(&graph, profile.ir_schema);
     let tail_jumps = super::pipeline::GraphSideInfo::from_graph(&graph).tail_jumps;
     let graph_complete = graph.status == crate::analysis::AnalysisStatus::Complete;
+    // The landing pads: code of the function too, lifted on their own.
+    let pads = graph.exception_cleanup.as_ref().map(|cleanup| {
+        let complete = cleanup.evidence.status == crate::analysis::AnalysisStatus::Complete;
+        let pads = crate::analysis::FunctionGraph {
+            schema_version: graph.schema_version,
+            stage: graph.stage.clone(),
+            format: graph.format.clone(),
+            architecture: graph.architecture.clone(),
+            arm_mode: graph.arm_mode,
+            entry: graph.entry,
+            limits: graph.limits,
+            status: cleanup.evidence.status,
+            boundary_confidence: graph.boundary_confidence,
+            instruction_count: cleanup
+                .blocks
+                .iter()
+                .map(|block| block.instructions.len())
+                .sum(),
+            blocks: cleanup.blocks.clone(),
+            exception_cleanup: None,
+            call_targets: Vec::new(),
+            warnings: Vec::new(),
+        };
+        (lift_function_for_schema(&pads, profile.ir_schema), complete)
+    });
     drop(graph);
     let options = BuildOptions {
         work_budget: WORK_BUDGET,
@@ -926,7 +951,14 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
         CallConvention::MicrosoftX64 => Some(super::xmm_results::Abi::Microsoft),
         _ => None,
     };
-    let results = abi.map(|abi| super::xmm_results::result_paths(&ir, graph_complete, abi));
+    let results = abi.map(|abi| {
+        super::xmm_results::result_paths(
+            &ir,
+            graph_complete,
+            pads.as_ref().map(|(pads, complete)| (pads, *complete)),
+            abi,
+        )
+    });
     let build = ssa_build::build(&ir, &options).ok()?;
     let mut reads = body_reads(&build.function, convention, &tail_jumps);
     reads.results = results;
@@ -1181,7 +1213,7 @@ impl StoredReads {
         &self,
         entry: u64,
         convention: CallConvention,
-        import: impl Fn(u64) -> bool,
+        import: impl Fn(u64) -> Option<Import>,
     ) -> Option<FloatResults> {
         resolve_float_results(entry, |address| self.body(address, convention), import)
     }
@@ -1322,6 +1354,41 @@ pub fn resolve_reads(entry: u64, mut body: impl FnMut(u64) -> Option<BodyReads>)
     visit(entry, &mut Vec::new(), &mut limited)
 }
 
+/// A call target that is no code of the image's own ([`resolve_float_results`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Import {
+    /// An import, a PLT entry or an import's stub: no compiler sees into
+    /// it, so it leaves what the convention says, and uses every result
+    /// register.
+    Convention,
+    /// An import of a stack probe under one of its documented names
+    /// ([`is_stack_probe`]): the compiler emits the call itself and relies
+    /// on its contract, which preserves every register but R10 and R11
+    /// (and RAX for some), wherever the probe is linked from.
+    StackProbe,
+}
+
+/// The names under which compilers call a stack probe whose contract
+/// preserves the XMM registers: MSVC's and clang-cl's `__chkstk` (also
+/// exported by ntdll.dll and ntoskrnl.exe) and `_alloca_probe` forms, and
+/// MinGW's `___chkstk_ms`. An import name may carry a `__imp_` prefix or a
+/// `module!` qualifier.
+pub fn is_stack_probe(name: &str) -> bool {
+    let name = name.rsplit('!').next().unwrap_or(name);
+    let name = name.strip_prefix("__imp_").unwrap_or(name);
+    matches!(
+        name,
+        "__chkstk"
+            | "_chkstk"
+            | "__chkstk_ms"
+            | "___chkstk_ms"
+            | "__alloca_probe"
+            | "_alloca_probe"
+            | "_alloca_probe_8"
+            | "_alloca_probe_16"
+    )
+}
+
 /// What the function at `entry` leaves in XMM0 and XMM1 where it returns,
 /// from [`BodyReads::results`], as a compiler that sees its code reckons
 /// it. A compiler keeps its own value in a call-clobbered register across
@@ -1331,7 +1398,7 @@ pub fn resolve_reads(entry: u64, mut body: impl FnMut(u64) -> Option<BodyReads>)
 /// register is written (after a call it holds the callee's result) when
 /// the function writes it anywhere, calls through a pointer, or calls or
 /// jumps to a function that writes it or that `import` says reaches an
-/// import, which no compiler sees into. It is kept (after a call it holds
+/// import, which no compiler sees into (a stack probe's import keeps it). It is kept (after a call it holds
 /// the caller's value) when the function writes it nowhere, every path
 /// that returns leaves the entry value or what a callee that keeps it
 /// left, and every function it calls keeps it. Otherwise it is unknown: an
@@ -1341,7 +1408,7 @@ pub fn resolve_reads(entry: u64, mut body: impl FnMut(u64) -> Option<BodyReads>)
 pub fn resolve_float_results(
     entry: u64,
     mut body: impl FnMut(u64) -> Option<BodyReads>,
-    import: impl Fn(u64) -> bool,
+    import: impl Fn(u64) -> Option<Import>,
 ) -> Option<FloatResults> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Fact {
@@ -1360,7 +1427,7 @@ pub fn resolve_float_results(
         register: usize,
         chain: &mut Vec<u64>,
         body: &mut dyn FnMut(u64) -> Option<BodyReads>,
-        import: &dyn Fn(u64) -> bool,
+        import: &dyn Fn(u64) -> Option<Import>,
     ) -> Option<Fact> {
         let paths = body(entry)?.results?[register].clone();
         // The function uses the register: it writes it itself, or calls
@@ -1380,8 +1447,13 @@ pub fn resolve_float_results(
             }
         }
         for destination in others {
-            if import(destination) {
-                return Some(Fact::Written);
+            match import(destination) {
+                Some(Import::Convention) => return Some(Fact::Written),
+                Some(Import::StackProbe) => {
+                    kept |= paths.via.contains(&destination);
+                    continue;
+                }
+                None => {}
             }
             // A path back into a function being resolved: it uses the
             // register only if another of its paths does.

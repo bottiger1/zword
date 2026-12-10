@@ -29,4 +29,4 @@ Neither is ever run.
 | --- | --- |
 | `pass_pair` `0x1350` | both results of `get_pair` handed on to `sum_pair`, which reads XMM0 and XMM1 |
 | `print_made` `0x1370` | the variadic `report` takes one double; its register save area is no evidence it takes XMM1 |
-| `chain_join` `0x13a0` | `sum_pair` reached from `get_one` on one path and from a load on the other |
+| `chain_join` `0x13a0` | `sum_pair` reached from `get_one` on one path and from a load on the other; `sum_pair` also reads XMM1, which the call does not show (partial) |

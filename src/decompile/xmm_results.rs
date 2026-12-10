@@ -720,14 +720,16 @@ pub struct ResultPaths {
     /// write it) is made, wherever it stands. Such a function uses the
     /// register, so no compiler keeps a value there across a call to it.
     pub writes: bool,
-    /// Of the whole function: the targets of its direct calls, wherever
-    /// they stand. Empty, with `unknown` set, when there are more than
-    /// [`MAX_VIA`].
+    /// Of the whole function: the targets of its direct calls and of its
+    /// direct jumps out of its code, wherever they stand. The first
+    /// [`MAX_CALLEES`] of them, with `unknown` set, when there are more.
     pub callees: Vec<u64>,
 }
 
 /// Distinct functions one [`ResultPaths`] names in `via` at most.
 const MAX_VIA: usize = 8;
+/// Distinct functions one [`ResultPaths`] names in `callees` at most.
+const MAX_CALLEES: usize = 32;
 
 impl ResultPaths {
     const WRITTEN: Self = Self {
@@ -798,56 +800,104 @@ impl ResultPaths {
 /// [`ResultPaths`] of XMM0 and XMM1 at the returns of `ir` (XMM1 is
 /// followed under System V only; under Microsoft x64 it is unknown). A
 /// direct jump out of the function hands on what its destination leaves;
-/// a jump through a pointer out of it (an import thunk) is the
+/// a jump through a pointer out of it (an import thunk), or a return
+/// through a return address the function overwrote (a retpoline), is the
 /// convention's. Paths that do not return (a call that does not, a trap)
 /// add nothing. A graph that is not complete, or a fixed point not reached
 /// within the pass limit, gives unknown paths; [`ResultPaths::writes`] is
 /// still read from the code found.
-pub(crate) fn result_paths(ir: &FunctionIr, graph_complete: bool, abi: Abi) -> [ResultPaths; 2] {
+///
+/// `pads` is the function's exception-only code (landing pads), with
+/// whether its traversal is complete: it is the function's code too, and
+/// a pad may continue into the body and return. What it writes and calls
+/// counts as the function's; an instruction of unknown effect there, or a
+/// traversal that is not complete, leaves the paths unknown.
+pub(crate) fn result_paths(
+    ir: &FunctionIr,
+    graph_complete: bool,
+    pads: Option<(&FunctionIr, bool)>,
+    abi: Abi,
+) -> [ResultPaths; 2] {
     let registers = match abi {
         Abi::Microsoft => 1,
         Abi::SystemV => 2,
     };
     let mut writes = 0u16;
     let mut callees: Vec<u64> = Vec::new();
-    for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
-        match step(instruction, ir.schema_version, &Sites::NONE) {
-            Step::Plain {
-                writes: written, ..
-            } => writes |= written,
-            Step::Call { .. } => {
-                let direct = instruction.effects.iter().find_map(|effect| match effect {
-                    Effect::Call {
-                        target: ControlTarget::Direct { address },
-                    }
-                    | Effect::AbiCall {
-                        target: ControlTarget::Direct { address },
-                        ..
-                    } => Some(*address),
-                    _ => None,
-                });
-                match direct {
-                    Some(address) => {
-                        if !callees.contains(&address) {
-                            callees.push(address);
+    let mut pads_unknown = pads.is_some_and(|(_, complete)| !complete);
+    let body: BTreeSet<u64> = ir
+        .blocks
+        .iter()
+        .chain(pads.iter().flat_map(|(pads, _)| &pads.blocks))
+        .map(|block| block.start)
+        .collect();
+    let blocks = ir.blocks.iter().map(|block| (block, false)).chain(
+        pads.iter()
+            .flat_map(|(pads, _)| pads.blocks.iter().map(|block| (block, true))),
+    );
+    for (block, pad) in blocks {
+        if overwrites_return_address(&block.instructions)
+            || block
+                .instructions
+                .last()
+                .is_some_and(|last| jumps_through_pointer(last) && block.successors.is_empty())
+        {
+            writes |= 0b11;
+        }
+        for instruction in &block.instructions {
+            match step(instruction, ir.schema_version, &Sites::NONE) {
+                Step::Plain {
+                    writes: written, ..
+                } => writes |= written,
+                Step::Call { .. } => {
+                    let direct = instruction.effects.iter().find_map(|effect| match effect {
+                        Effect::Call {
+                            target: ControlTarget::Direct { address },
                         }
+                        | Effect::AbiCall {
+                            target: ControlTarget::Direct { address },
+                            ..
+                        } => Some(*address),
+                        _ => None,
+                    });
+                    match direct {
+                        Some(address) => {
+                            if !callees.contains(&address) {
+                                callees.push(address);
+                            }
+                        }
+                        None => writes |= 0b11,
                     }
-                    None => writes |= 0b11,
+                }
+                Step::Unknown => pads_unknown |= pad,
+            }
+            // Jumps out of the function's code (tail calls), which a graph
+            // that is not complete does not follow as paths.
+            for effect in &instruction.effects {
+                if let Effect::Branch { target, .. } = effect {
+                    match target {
+                        ControlTarget::Direct { address } if !body.contains(address) => {
+                            if !callees.contains(address) {
+                                callees.push(*address);
+                            }
+                        }
+                        ControlTarget::Direct { .. } => {}
+                        _ => pads_unknown |= pad,
+                    }
                 }
             }
-            Step::Unknown => {}
         }
     }
     callees.sort_unstable();
-    let too_many = callees.len() > MAX_VIA;
+    // Past the bound the callees listed may still show a use; that they
+    // all keep the register says nothing.
+    let too_many = callees.len() > MAX_CALLEES;
+    callees.truncate(MAX_CALLEES);
     let with_writes = |mut paths: [ResultPaths; 2]| {
         for (register, slot) in paths.iter_mut().enumerate().take(registers) {
             slot.writes = writes & (1 << register) != 0;
-            if too_many {
-                slot.unknown = true;
-            } else {
-                slot.callees = callees.clone();
-            }
+            slot.unknown |= pads_unknown || too_many;
+            slot.callees = callees.clone();
         }
         if registers < 2 {
             paths[1] = ResultPaths::UNKNOWN;
@@ -922,6 +972,14 @@ pub(crate) fn result_paths(ir: &FunctionIr, graph_complete: bool, abi: Abi) -> [
                     .iter()
                     .any(|effect| matches!(effect, Effect::Return { .. }))
             });
+            // A return through an overwritten return address is a jump
+            // through a pointer.
+            let (returns, through_pointer) =
+                if returns && overwrites_return_address(&block.instructions) {
+                    (false, true)
+                } else {
+                    (returns, false)
+                };
             // Jumps out of the function, conditional ones included.
             let leaves: Vec<ResultPaths> = last
                 .map(|last| {
@@ -951,7 +1009,10 @@ pub(crate) fn result_paths(ir: &FunctionIr, graph_complete: bool, abi: Abi) -> [
                     slot.join(value);
                 }
             }
-            for left in &leaves {
+            for left in leaves
+                .iter()
+                .chain(through_pointer.then_some(&ResultPaths::WRITTEN))
+            {
                 for slot in &mut out {
                     slot.join(left);
                 }
@@ -983,6 +1044,92 @@ pub(crate) fn result_paths(ir: &FunctionIr, graph_complete: bool, abi: Abi) -> [
         return with_writes(unknown);
     }
     with_writes(out)
+}
+
+/// The returns of `ir` that go through a return address their block
+/// overwrote ([`overwrites_return_address`]): jumps through a pointer the
+/// text does not show.
+pub(crate) fn returns_through_stored_addresses(ir: &FunctionIr) -> Vec<u64> {
+    ir.blocks
+        .iter()
+        .filter(|block| overwrites_return_address(&block.instructions))
+        .filter_map(|block| block.instructions.last().map(|last| last.address))
+        .collect()
+}
+
+/// Whether `instruction` jumps, unconditionally, through a pointer it
+/// loads from `[base + displacement]` (no index): a call through a pointer
+/// in tail position, such as a virtual call. A jump table's dispatch
+/// scales an index, or adds a table entry to its base first.
+fn jumps_through_pointer(instruction: &InstructionIr) -> bool {
+    use crate::ir::{Location, Value};
+    instruction.effects.iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::Branch {
+                target: ControlTarget::Indirect {
+                    value: Value::Read { location },
+                },
+                condition: None,
+            } if matches!(
+                location.as_ref(),
+                Location::Memory { address, bits: 64 }
+                    if address.base.is_some() && address.index.is_none() && address.segment.is_none()
+            )
+        )
+    })
+}
+
+/// Whether the block's last instruction returns through a return address
+/// the block itself overwrote, as a retpoline does (`mov [rsp], reg; ret`,
+/// or `push reg; ret`): the return is then a jump through a pointer. The
+/// block is read back from its return until the stack pointer changes
+/// otherwise.
+fn overwrites_return_address(instructions: &[InstructionIr]) -> bool {
+    use crate::ir::Location;
+    let Some((last, before)) = instructions.split_last() else {
+        return false;
+    };
+    if !last
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Return { .. }))
+    {
+        return false;
+    }
+    let stack = |slice: &crate::ir::RegisterSlice| &*slice.root == "rsp";
+    for instruction in before.iter().rev() {
+        let mut stored: Option<(i64, i64)> = None;
+        let mut moves_stack = false;
+        for effect in &instruction.effects {
+            match effect {
+                Effect::Write {
+                    destination: Location::Memory { address, bits },
+                    ..
+                } if address.base.as_ref().is_some_and(stack) && address.index.is_none() => {
+                    let start = address.displacement;
+                    stored = Some((start, start.saturating_add(i64::from(*bits) / 8)));
+                }
+                Effect::Write {
+                    destination: Location::Register { slice },
+                    ..
+                } if stack(slice) => moves_stack = true,
+                Effect::Write { .. } => {}
+                // Anything else that may store or move the stack: stop.
+                _ if instruction.status != LiftStatus::Exact => return false,
+                _ => {}
+            }
+        }
+        match (stored, moves_stack) {
+            // A store whose bytes overlap the return address.
+            (Some((start, end)), false) if start < 8 && end > 0 => return true,
+            // A push: the stack pointer moves onto what it stored.
+            (Some((-8, 0)), true) => return true,
+            (_, true) => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The return instructions that some path reaches with a value the
