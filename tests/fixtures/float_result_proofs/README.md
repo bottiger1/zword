@@ -3,7 +3,8 @@
 `proofs.exe` is a stripped x86-64 PE built from the hand-written
 `proofs_pe.s`, and `proofs.so` a stripped x86-64 ELF shared object built
 from `proofs_elf.s`, both by `build.sh` (zig 0.17.1, LLD). `more.so` comes
-from the hand-written `more_elf.s`, `pads.so` from `pads_elf.s` (the
+from the hand-written `more_elf.s`, `returns.so` from the hand-written
+`returns_elf.s`, `pads.so` from `pads_elf.s` (the
 assembly g++ 11.4 gives for the C++ in its header) and `probe.exe` from
 `probe_pe.s` with an import library `build.sh` makes from
 `probe_ntdll.def`. The builds are reproducible:
@@ -13,8 +14,9 @@ assembly g++ 11.4 gives for the C++ in its header) and `probe.exe` from
 | `proofs.exe` | 3,072 | `1fa2d2cf2a853b785bf5faee36bd8d2cd478ec197f585b09b53453f531963f42` |
 | `proofs.so` | 3,168 | `c2405e5ac7098b3b93fb97b03998c40eeddb6234f4cc2d1bd9b868c236cbf3aa` |
 | `more.so` | 3,064 | `a9bd06de1807446bfc3a7b1eaed406afff46680e5c8df64bee336ebfbffc4f64` |
+| `returns.so` | 4,008 | `95c26d4ee59112264f5bb111b6f6f78a87838eb4a928981b2843d947104af55f` |
 | `pads.so` | 3,200 | `8447d496226cdd6402762f3442aa16e665c7cd141e6ab24d62f83b0d168b9adc` |
-| `probe.exe` | 2,048 | `90c1607524b40b4585d7b499b8333c4fbe3c2a6a91b76a9421e7684c5999a41b` |
+| `probe.exe` | 2,048 | `e966c5cada54197cf5206931ffe1ff5e5fece04e856d0d6933c53455c252a181` |
 
 Neither is ever run.
 
@@ -92,4 +94,22 @@ has no landing pad.
 `probe.exe` (Microsoft x64): `big` `0x140001010` hands `scale` its
 parameter `d` in XMM0, across `__chkstk` imported from ntdll.dll through a
 stub: the probe keeps every register but R10 and R11 wherever it is linked
-from.
+from. `big_slot` `0x140001040` does the same calling the probe through its
+import slot.
+
+`returns.so` (System V; the `k_` functions are exported by these names):
+
+| Function | What reaches the call or the return |
+| --- | --- |
+| `k_alias` | the result of `get`: `r_alias` stores get's address over its return address through a copy of RSP |
+| `k_earlier` | the result of `get`: `r_earlier` stores it in an earlier block than its returns |
+| `k_below` | the result of `get`: `r_below` stores it below RSP, then moves RSP onto it |
+| `k_home`, `k_red` | the parameter `d`: `n_home` and `n_red` store into the caller's home space and the red zone, next to the return address |
+| `k_int_ret`, `k_int_tail` | (the return) what `i1` makes in EAX, after a call or in tail position: `i1` adds to what `i2` returns, a chain past the depth limit |
+| `k_opaque_int` | (the return) EAX, which `opaque_int` makes after FXRSTOR |
+| `k_dbl_ret`, `k_dbl_tail` | (the return) what `w1` hands on from a chain past the depth limit whose last function writes only XMM0: either register may be the result; partial |
+| `k_opaque_tail` | (the return) what `opaque` leaves in RAX or XMM0 after FXRSTOR: partial |
+| `k_ptr_ret` | (the return) what a callee through a pointer leaves |
+
+`r_alias` (`0x18d0`), `r_earlier` (`0x18e0`) and `r_below` (`0x1900`) are
+partial: their returns go where the function sent them.
