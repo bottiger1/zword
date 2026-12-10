@@ -1421,7 +1421,7 @@ fn a_return_hands_on_what_its_callee_returns() {
     ] {
         expect(&returns, function, "complete", &[line]);
     }
-    // w1 hands on what w5 leaves past the depth limit, and opaque XMM0
+    // w1 hands on what w7 leaves past the depth limit, and opaque XMM0
     // after FXRSTOR: either may be the result.
     for (function, at) in [
         ("k_dbl_ret", "0x1af7"),
