@@ -287,6 +287,36 @@ impl AnnotationSet {
         value
     }
 
+    /// As [`AnnotationSet::memo`], but a value kept under `key` is used
+    /// only while `current` holds for it; otherwise it is built again and
+    /// replaces the kept one.
+    pub fn memo_while<T: std::any::Any + Send + Sync>(
+        &self,
+        key: &str,
+        current: impl FnOnce(&T) -> bool,
+        build: impl FnOnce() -> T,
+    ) -> Arc<T> {
+        let known = self
+            .memo
+            .0
+            .lock()
+            .ok()
+            .and_then(|memo| memo.get(key).cloned())
+            .and_then(|known| known.downcast::<T>().ok());
+        if let Some(known) = known
+            && current(&known)
+        {
+            return known;
+        }
+        let value = Arc::new(build());
+        if let Ok(mut memo) = self.memo.0.lock()
+            && (memo.len() < MAX_MEMO || memo.contains_key(key))
+        {
+            memo.insert(key.to_owned(), value.clone());
+        }
+        value
+    }
+
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }

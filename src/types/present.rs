@@ -453,19 +453,30 @@ pub(crate) fn apply(
     let sources = [store::SIGNATURE, store::VARIABLE, store::GLOBAL]
         .iter()
         .any(|kind| set.kind(kind).next().is_some());
-    let travelled = set.memo(
+    // A result is kept while every other function's text it read (or
+    // found missing) is still the text the store holds for it.
+    let travelled = set.memo_while(
         &format!(
             "types.flow/{entry:x}/{artifact}/{}/{}/{}",
             function.len(),
             neighbours.is_some(),
             held.unwrap_or("")
         ),
+        |known: &Travelled| {
+            known.texts.iter().all(|(other, read)| {
+                neighbours
+                    .and_then(|neighbours| neighbours.text(*other))
+                    .map(|text| text.artifact)
+                    == *read
+            })
+        },
         || {
             if !sources {
                 return Travelled {
                     solved: flow::Solved::default(),
                     read: 0,
                     cut: 0,
+                    texts: Vec::new(),
                 };
             }
             let world = Here {
@@ -473,13 +484,23 @@ pub(crate) fn apply(
                 artifact,
                 body: body.clone(),
                 neighbours,
+                texts: std::sync::Mutex::new(Vec::new()),
             };
             let mut propagator = flow::Propagator::new(&world, &mut context, pointer_size);
-            let solved = propagator.solve(entry, flow::Mode::Full, flow::MAX_DEPTH);
+            let solved = propagator
+                .solve(entry, flow::Mode::Full, flow::MAX_DEPTH)
+                .map(|solved| (*solved).clone())
+                .unwrap_or_default();
+            let (read, cut) = (propagator.read, propagator.cut);
+            drop(propagator);
             Travelled {
-                solved: solved.map(|solved| (*solved).clone()).unwrap_or_default(),
-                read: propagator.read,
-                cut: propagator.cut,
+                solved,
+                read,
+                cut,
+                texts: world
+                    .texts
+                    .into_inner()
+                    .unwrap_or_else(|error| error.into_inner()),
             }
         },
     );
@@ -757,6 +778,9 @@ struct Travelled {
     read: usize,
     /// Reads refused at the budget.
     cut: usize,
+    /// The other functions whose text the solve asked for, with the
+    /// artifact read (none: not stored).
+    texts: Vec<(u64, Option<String>)>,
 }
 
 /// The reply's `propagated` object, when anything travelled.
@@ -818,6 +842,8 @@ struct Here<'h> {
     artifact: &'h str,
     body: Arc<flow::Body>,
     neighbours: Option<&'h dyn flow::World>,
+    /// Every other function's text asked for, with the artifact read.
+    texts: std::sync::Mutex<Vec<(u64, Option<String>)>>,
 }
 
 impl flow::World for Here<'_> {
@@ -828,7 +854,12 @@ impl flow::World for Here<'_> {
                 body: self.body.clone(),
             });
         }
-        self.neighbours?.text(entry)
+        let text = self.neighbours?.text(entry);
+        self.texts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((entry, text.as_ref().map(|text| text.artifact.clone())));
+        text
     }
 
     fn callers(&self, entry: u64) -> Option<Vec<(u64, u64)>> {
@@ -2385,6 +2416,80 @@ mod tests {
         assert_eq!(
             variables,
             [("v1", "struct conn *"), ("v3", "struct conn *")]
+        );
+    }
+
+    /// Other functions' texts, which can be stored between two answers.
+    struct Texts(std::sync::Mutex<std::collections::HashMap<u64, Arc<flow::Body>>>);
+
+    impl flow::World for Texts {
+        fn text(&self, entry: u64) -> Option<flow::Text> {
+            let body = self.0.lock().unwrap().get(&entry)?.clone();
+            Some(flow::Text {
+                artifact: format!("{entry:x}"),
+                body,
+            })
+        }
+
+        fn callers(&self, _: u64) -> Option<Vec<(u64, u64)>> {
+            None
+        }
+    }
+
+    /// A type that travels through another function's text is carried
+    /// once that text is stored, although an answer before it was stored
+    /// kept what it solved.
+    #[test]
+    fn a_kept_flow_is_solved_again_once_a_text_it_missed_is_stored() {
+        let set = set();
+        let stored = crate::types::flow::tests::stored;
+        let lines = vec![
+            stored("uint64_t sub_2000(uint64_t rdi) {", None),
+            stored("    return sub_3000(rdi);", Some(0x2010)),
+            stored("}", None),
+        ];
+        let callee = flow::Body::read(
+            &[
+                stored("uint64_t sub_3000(uint64_t rdi) {", None),
+                stored("    return sub_1000(rdi, 0);", Some(0x3010)),
+                stored("}", None),
+            ],
+            0x3000,
+            8,
+        );
+        let texts = Texts(Default::default());
+        let carried = |texts: &Texts| -> Vec<(String, String)> {
+            let applied = apply(
+                &set,
+                &"a".repeat(64),
+                0x2000,
+                &"b".repeat(64),
+                &lines,
+                &[],
+                &lines,
+                Some(texts),
+                None,
+            )
+            .unwrap();
+            applied.summary["propagated"]["variables"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .map(|row| {
+                            (
+                                row["variable"].as_str().unwrap().to_owned(),
+                                row["type"].as_str().unwrap().to_owned(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(carried(&texts), []);
+        texts.0.lock().unwrap().insert(0x3000, Arc::new(callee));
+        assert_eq!(
+            carried(&texts),
+            [("rdi".to_owned(), "struct conn *".to_owned())]
         );
     }
 
