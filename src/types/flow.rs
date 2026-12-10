@@ -9,12 +9,16 @@
 //!   member, in any form the printer writes: `*(T*)(w + N)`, `w[k]`,
 //!   `*w`, `w->field_N`), `v = f(...);` (a call's result), `v = 0;`;
 //! - `f(..., v, ...)`: `v` passed whole as an argument of a direct call;
-//! - `return v;`.
+//! - `return v;`;
+//! - `v = g;`, `v = &g;`, `g = v;`: a global the set types, read, its
+//!   address taken, or written whole;
+//! - `<access through w> = v;`: `v` stored whole into a pointer member.
 //!
 //! [`solve`] gives each variable of a function the one type all of that
 //! evidence agrees on: the type of the variable copied, of the member
-//! loaded, of the callee's result, of the callee's parameter it is passed
-//! as, of the function's own result it returns. A variable the set types
+//! loaded or stored into, of the global read or written (a pointer to it
+//! for its address), of the callee's result, of the callee's parameter it
+//! is passed as, of the function's own result it returns. A variable the set types
 //! keeps its stated type. Two evidences that disagree cancel (the variable
 //! stays untyped and the conflict is listed). A variable written more than
 //! once is typed only when every write it is given is of that type (or a
@@ -82,6 +86,9 @@ pub(crate) enum Write {
     Load { base: String, offset: i64 },
     /// `v = f(...);`: the call's index in [`Body::calls`].
     Result(usize),
+    /// `v = g;` (`address: false`) or `v = &g;` (`true`) for the global at
+    /// `at`.
+    Global { at: u64, address: bool },
     /// `v = 0;`
     Null,
     /// Any other value.
@@ -97,6 +104,10 @@ pub(crate) enum Sink {
     Argument { call: usize, index: usize },
     /// `return v;`
     Returned,
+    /// `g = v;` for the global at the address.
+    Global(u64),
+    /// `<access through base at offset, pointer-wide> = v;`
+    Store { base: String, offset: i64 },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -237,6 +248,43 @@ fn expression_end(text: &str, start: usize) -> usize {
     bytes.len()
 }
 
+/// The `=` of a statement `<place> = <value>` that starts at `start`: the
+/// first one outside brackets, strings and comments that is no part of a
+/// comparison or a compound assignment.
+fn top_level_assignment(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut at = start;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' | b'\'' => {
+                let quote = bytes[at];
+                at += 1;
+                while at < bytes.len() && bytes[at] != quote {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                at += 2 + text[at + 2..].find("*/")? + 1;
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.checked_sub(1)?,
+            b';' if depth == 0 => return None,
+            b'=' if depth == 0 => {
+                let before = at.checked_sub(1).map(|at| bytes[at]);
+                let compound = before.is_some_and(|byte| b"=!<>+-*/%&|^".contains(&byte));
+                if compound || bytes.get(at + 1) == Some(&b'=') {
+                    return None;
+                }
+                return Some(at);
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
 struct Line<'l> {
     text: &'l str,
     tokens: Vec<&'l Token>,
@@ -288,6 +336,20 @@ impl<'l> Line<'l> {
 
     fn variable(&self, index: usize) -> bool {
         matches!(self.tokens[index].kind, TokenKind::Local | TokenKind::Param)
+    }
+
+    /// The address of the global token `index` names: its entity, or the
+    /// `g_<hex>` name the printer gives a global without a symbol.
+    fn global(&self, index: usize) -> Option<u64> {
+        let token = &self.tokens[index];
+        if token.kind != TokenKind::Global {
+            return None;
+        }
+        if let Some(EntityRef::Address { address }) = token.entity {
+            return Some(address);
+        }
+        let name = self.text.get(self.span(index))?.strip_prefix("g_")?;
+        u64::from_str_radix(name, 16).ok()
     }
 }
 
@@ -485,6 +547,8 @@ impl Body {
             }
             self.var(&name).writes.push(write);
         }
+        // `g = v;` and `<access through w> = v;`.
+        self.store(&line, indent, pointer_bytes);
         // What is accessed through each variable.
         for index in 0..line.tokens.len() {
             if !line.variable(index) || declared.contains(&index) {
@@ -549,6 +613,62 @@ impl Body {
         }
     }
 
+    /// The sink of a statement `<place> = v;` whose place is a global or
+    /// a pointer-wide access through one variable, and `v` one variable.
+    fn store(&mut self, line: &Line<'_>, indent: usize, pointer_bytes: u64) {
+        let text = line.text;
+        let Some(equals) = top_level_assignment(text, indent) else {
+            return;
+        };
+        let place = indent..text[..equals].trim_end().len();
+        let start = equals + 1;
+        let end = expression_end(text, start);
+        if !text[end..].trim_start().starts_with(';') {
+            return;
+        }
+        let (value, doubtful) = bare(text, start..end);
+        if doubtful || value.is_empty() {
+            return;
+        }
+        let value = line.uncast(value, pointer_bytes);
+        let Some(found) = line.lone(&value).filter(|&found| line.variable(found)) else {
+            return;
+        };
+        let name = text[line.span(found)].to_owned();
+        let sink = if let Some(at) = line.lone(&place).and_then(|token| line.global(token)) {
+            Sink::Global(at)
+        } else {
+            let mut inside = (0..line.tokens.len())
+                .filter(|&index| line.variable(index) && place.contains(&line.span(index).start));
+            let (Some(base), None) = (inside.next(), inside.next()) else {
+                return;
+            };
+            let span = line.span(base);
+            let base = &text[span.clone()];
+            let Some(declared) = self.decls.get(base).and_then(|decl| decl.declared.clone()) else {
+                return;
+            };
+            let found = fields::occurrence(text, span.start, span.len(), &declared, &self.structs);
+            match found.shown {
+                Use::Access {
+                    access,
+                    address: false,
+                } if found.start == place.start
+                    && found.end == place.end
+                    && fields::spelling_bytes(&access.spelling) == Some(pointer_bytes)
+                    && !access.spelling.contains("double") =>
+                {
+                    Sink::Store {
+                        base: base.to_owned(),
+                        offset: access.offset,
+                    }
+                }
+                _ => return,
+            }
+        };
+        self.var(&name).sinks.push(sink);
+    }
+
     /// The value written by `v = <range>`.
     fn value(
         &self,
@@ -569,6 +689,14 @@ impl Body {
         }
         if let Some(found) = line.lone(&range).filter(|&found| line.variable(found)) {
             return Write::Copy(text[line.span(found)].to_owned());
+        }
+        // A global, or its address.
+        let (global, address) = match value.strip_prefix('&') {
+            Some(rest) => (range.end - rest.len()..range.end, true),
+            None => (range.clone(), false),
+        };
+        if let Some(at) = line.lone(&global).and_then(|found| line.global(found)) {
+            return Write::Global { at, address };
         }
         if let Some(&(_, _, call)) = calls
             .iter()
@@ -657,6 +785,8 @@ pub(crate) trait Facts {
     fn same(&self, a: &Ty, b: &Ty) -> bool;
     /// The size of what a pointer of type `pointer` points to.
     fn pointee_size(&self, pointer: &Ty) -> Option<u64>;
+    /// The type the set states for the global at `address`.
+    fn global(&self, address: u64) -> Option<Ty>;
 }
 
 /// What [`solve`] finds for one function.
@@ -742,6 +872,28 @@ impl Solver<'_, '_> {
         found
     }
 
+    /// The type of the global at `at` the set states (a pointer to it for
+    /// its `address`), when that travels.
+    fn global(&self, at: u64, address: bool) -> Option<Fact> {
+        let ty = self.facts.global(at)?;
+        let (ty, step) = if address {
+            (
+                Ty::Pointer {
+                    to: Box::new(ty),
+                    size: u32::try_from(self.pointer_bytes).ok()?,
+                    reference: false,
+                },
+                format!("the address of the global at 0x{at:x} as the set types it"),
+            )
+        } else {
+            (ty, format!("the global at 0x{at:x} as the set types it"))
+        };
+        self.facts.travels(&ty).then(|| Fact {
+            ty,
+            chain: vec![step],
+        })
+    }
+
     fn evaluate(&mut self, write: &Write, found: &BTreeMap<String, Fact>) -> Evaluated {
         match write {
             Write::Copy(source) => match self.known(source, found) {
@@ -761,6 +913,10 @@ impl Solver<'_, '_> {
                 }
             }
             Write::Result(call) => match self.result(*call) {
+                Some(fact) => Evaluated::Typed(fact),
+                None => Evaluated::Unknown,
+            },
+            Write::Global { at, address } => match self.global(*at, *address) {
                 Some(fact) => Evaluated::Typed(fact),
                 None => Evaluated::Unknown,
             },
@@ -817,6 +973,20 @@ impl Solver<'_, '_> {
                         .own_return
                         .as_ref()
                         .map(|fact| fact.then("returned".into())),
+                    Sink::Global(at) => self
+                        .global(*at, false)
+                        .map(|fact| fact.then("stored into it".into())),
+                    Sink::Store { base, offset } => self.known(base, found).and_then(|fact| {
+                        match self.facts.member(&fact.ty, *offset, self.pointer_bytes) {
+                            Some((ty, member)) if self.facts.travels(&ty) => Some(Fact {
+                                ty,
+                                chain: fact
+                                    .then(format!("stored into member {member} of {base}"))
+                                    .chain,
+                            }),
+                            _ => None,
+                        }
+                    }),
                 };
                 offered.extend(fact);
             }
@@ -998,6 +1168,10 @@ pub(crate) trait Stated {
     fn travels(&self, ty: &Ty) -> bool;
     fn same(&self, a: &Ty, b: &Ty) -> bool;
     fn pointee_size(&self, pointer: &Ty) -> Option<u64>;
+    /// The type the set states for the global at `address`.
+    fn global(&self, _address: u64) -> Option<Ty> {
+        None
+    }
 }
 
 /// Solves functions together (see the module documentation).
@@ -1223,6 +1397,10 @@ impl Facts for Function<'_, '_> {
 
     fn pointee_size(&self, pointer: &Ty) -> Option<u64> {
         self.propagator.stated.pointee_size(pointer)
+    }
+
+    fn global(&self, address: u64) -> Option<Ty> {
+        self.propagator.stated.global(address)
     }
 }
 

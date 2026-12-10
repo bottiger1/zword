@@ -142,6 +142,10 @@ pub struct ApplyArgs {
     /// A name for the variable or global.
     #[arg(long)]
     pub name: Option<String>,
+    /// Report the variables the applied signature or variable type now
+    /// types in the functions near it (read-time propagation).
+    #[arg(long)]
+    pub propagate: bool,
     #[command(flatten)]
     pub writer: WriterArgs,
 }
@@ -156,6 +160,7 @@ pub fn apply(session: &Session<'_>, args: &ApplyArgs) -> Result<Value> {
             type_text: args.type_text.clone(),
             global: args.global,
             name: args.name.clone(),
+            propagate: args.propagate,
         },
         &writer(&args.writer)?,
     )

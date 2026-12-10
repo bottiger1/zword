@@ -12751,10 +12751,12 @@ impl Zword {
             type_text: request.type_text,
             global: request.global,
             name: request.name,
+            propagate: request.propagate,
         };
         let arguments = json!({
             "address": apply.address, "signature": apply.signature, "variable": apply.variable,
             "type": apply.type_text, "global": apply.global, "name": apply.name,
+            "propagate": apply.propagate,
         });
         self.one_call(
             "apply_type",

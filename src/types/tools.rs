@@ -635,6 +635,9 @@ pub struct Apply {
     pub global: bool,
     /// A name for the variable or global.
     pub name: Option<String>,
+    /// Report what the applied type carries to the functions near the
+    /// function (`propagated`), for a signature or a variable.
+    pub propagate: bool,
 }
 
 /// The function at `address`: its entry, artifact and identifiers.
@@ -746,6 +749,8 @@ pub fn apply(session: &Session<'_>, request: &Apply, writer: &Writer) -> Result<
             }))),
         }
     };
+    // The function a signature or variable belongs to.
+    let mut function = None;
     let (kind, key, value, shown) = if let Some(text) = &request.signature {
         let (name, signature) = match c::parse_prototype(text, &target.abi, &resolvers) {
             Ok(parsed) => parsed,
@@ -763,6 +768,7 @@ pub fn apply(session: &Session<'_>, request: &Apply, writer: &Writer) -> Result<
             Err(answer) if answer["status"] == "preparing" => return Ok(answer),
             Err(_) => address,
         };
+        function = Some(entry);
         let mut value = store::signature_to_json(Some(&name), &signature, store::DECLARED);
         let used = used_types(&signature);
         value["abi"] = json!(target.abi.name);
@@ -791,6 +797,7 @@ pub fn apply(session: &Session<'_>, request: &Apply, writer: &Writer) -> Result<
             Ok(code) => code,
             Err(answer) => return Ok(answer),
         };
+        function = Some(code.entry);
         let stack_pointer = store::stack_pointer(&target.abi);
         let (variable, pin) = if let Some(offset) = store::stack_slot(variable, stack_pointer) {
             (store::slot_name(stack_pointer, offset), None)
@@ -881,6 +888,18 @@ pub fn apply(session: &Session<'_>, request: &Apply, writer: &Writer) -> Result<
         answer["next"] = json!(
             "decompile now shows the applied type where it matches exactly (types applied, marked with their source); pass types false for the text without types."
         );
+        if request.propagate {
+            answer["propagated"] = match function {
+                Some(entry) => {
+                    let after = load(session.root, session.binary_id)?;
+                    super::present::propagation_report(session, &set, &after, entry)
+                }
+                None => json!({
+                    "status": "not_reported",
+                    "reason": "only a signature or a variable type is followed to other functions from here",
+                }),
+            };
+        }
     }
     Ok(answer)
 }

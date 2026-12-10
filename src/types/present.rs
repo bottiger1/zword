@@ -72,8 +72,8 @@ const MAX_LISTED: usize = 64;
 pub const PROPAGATED: &str = "propagated";
 
 const PROPAGATED_NOTE: &str = "Variables with source propagated were not typed by anyone: \
-    the type of a value the set states (a parameter, a result, a member) was carried to the \
-    variables that hold the same value, inside this function and through direct calls \
+    the type of a value the set states (a parameter, a result, a member, a global) was carried \
+    to the variables that hold the same value, inside this function and through direct calls \
     (chain lists each step, the first being the stated type). A variable written with \
     different values, or offered two types, gets none (conflicts lists those). Only pointers \
     to structures and unions are carried.";
@@ -448,9 +448,11 @@ pub(crate) fn apply(
     let body = Arc::new(flow::Body::read(function, entry, pointer_size));
     context.decls = body.decls.clone();
     context.structs = body.structs.clone();
-    // Nothing travels from a set that types no function or variable.
-    let sources =
-        set.kind(store::SIGNATURE).next().is_some() || set.kind(store::VARIABLE).next().is_some();
+    // Nothing travels from a set that types no function, variable or
+    // global.
+    let sources = [store::SIGNATURE, store::VARIABLE, store::GLOBAL]
+        .iter()
+        .any(|kind| set.kind(kind).next().is_some());
     let travelled = set.memo(
         &format!(
             "types.flow/{entry:x}/{artifact}/{}/{}/{}",
@@ -582,6 +584,170 @@ pub(crate) fn apply(
         });
     }
     Some(Applied { edits, summary })
+}
+
+/// Functions [`propagation_report`] looks at.
+pub const MAX_REPORTED: usize = 64;
+
+/// What the types of `after` carry that those of `before` did not (or no
+/// longer), in the functions within [`flow::MAX_DEPTH`] direct calls of
+/// the function at `entry`, either way, as their read-time text shows
+/// them: each variable typed or untyped, each new conflict, and a one-line
+/// summary. At most [`MAX_REPORTED`] functions are looked at, nearest
+/// first; a function whose stored text is not found is not.
+pub(crate) fn propagation_report(
+    session: &crate::onecall::Session<'_>,
+    before: &AnnotationSet,
+    after: &AnnotationSet,
+    entry: u64,
+) -> Value {
+    use flow::World;
+    use std::collections::{BTreeSet, VecDeque};
+    let pointer_bytes = store::config_of(after).map_or(8, |(abi, _)| u64::from(abi.pointer_size));
+    let Some(stored) = flow::Stored::new(session, pointer_bytes) else {
+        return json!({
+            "status": "unavailable",
+            "reason": "the binary has no function index in the store yet",
+        });
+    };
+    // The functions near `entry`, nearest first.
+    let mut queue = VecDeque::from([(entry, 0usize)]);
+    let mut seen = BTreeSet::from([entry]);
+    let mut order = Vec::new();
+    let mut cut = false;
+    while let Some((function, depth)) = queue.pop_front() {
+        if order.len() >= MAX_REPORTED {
+            cut = true;
+            break;
+        }
+        let Some(text) = stored.text(function) else {
+            continue;
+        };
+        order.push(function);
+        if depth >= flow::MAX_DEPTH {
+            continue;
+        }
+        let callers = stored.callers(function).unwrap_or_default();
+        let near = text
+            .body
+            .calls
+            .iter()
+            .map(|call| call.callee)
+            .chain(callers.into_iter().map(|(_, caller)| caller));
+        for next in near {
+            if seen.insert(next) {
+                queue.push_back((next, depth + 1));
+            }
+        }
+    }
+    // (function, variable) -> type, and the conflicts, under one set.
+    type Shown = (BTreeMap<(u64, String), Value>, BTreeSet<(u64, String)>);
+    let shown = |set: &AnnotationSet| -> Shown {
+        let mut typed = BTreeMap::new();
+        let mut conflicts = BTreeSet::new();
+        for &function in &order {
+            let Some((artifact, graph)) = fields::stored_pin(session, function) else {
+                continue;
+            };
+            let Some(lines) = fields::pinned_lines(session, function, &artifact, &graph) else {
+                continue;
+            };
+            let held = fields::class_register(session, function, &lines);
+            let Some(applied) = apply(
+                set,
+                session.binary_id,
+                function,
+                &artifact,
+                &lines,
+                &[],
+                &lines,
+                Some(&stored),
+                held,
+            ) else {
+                continue;
+            };
+            let propagated = &applied.summary["propagated"];
+            for row in propagated["variables"].as_array().into_iter().flatten() {
+                if let Some(variable) = row["variable"].as_str() {
+                    typed.insert((function, variable.to_owned()), row.clone());
+                }
+            }
+            for row in propagated["conflicts"].as_array().into_iter().flatten() {
+                if let Some(variable) = row["variable"].as_str() {
+                    conflicts.insert((function, variable.to_owned()));
+                }
+            }
+        }
+        (typed, conflicts)
+    };
+    let (old, old_conflicts) = shown(before);
+    let (new, new_conflicts) = shown(after);
+    let mut typed = Vec::new();
+    let mut functions = BTreeSet::new();
+    for ((function, variable), row) in &new {
+        if old
+            .get(&(*function, variable.clone()))
+            .map(|old| &old["type"])
+            != Some(&row["type"])
+        {
+            functions.insert(*function);
+            if typed.len() < MAX_LISTED {
+                typed.push(json!({
+                    "function": crate::onecall::hex(*function),
+                    "variable": variable,
+                    "type": row["type"],
+                    "chain": row["chain"],
+                }));
+            }
+        }
+    }
+    let untyped: Vec<Value> = old
+        .keys()
+        .filter(|key| !new.contains_key(key))
+        .take(MAX_LISTED)
+        .map(|(function, variable)| {
+            json!({"function": crate::onecall::hex(*function), "variable": variable})
+        })
+        .collect();
+    let conflicts: Vec<Value> = new_conflicts
+        .difference(&old_conflicts)
+        .take(MAX_LISTED)
+        .map(|(function, variable)| {
+            json!({"function": crate::onecall::hex(*function), "variable": variable})
+        })
+        .collect();
+    let count = new
+        .iter()
+        .filter(|(key, row)| old.get(key).map(|old| &old["type"]) != Some(&row["type"]))
+        .count();
+    let conflict_count = new_conflicts.difference(&old_conflicts).count();
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut out = json!({
+        "summary": format!(
+            "typed {} in {}; {}",
+            plural(count, "variable", "variables"),
+            plural(functions.len(), "function", "functions"),
+            plural(conflict_count, "conflict", "conflicts"),
+        ),
+        "functions_examined": order.len(),
+        "typed": typed,
+        "note": "Read-time only: nothing else was stored. Each listed variable now shows the \
+                 type its chain carries (source propagated), in the functions within a few \
+                 direct calls of this one whose stored text the store holds.",
+    });
+    if !untyped.is_empty() {
+        out["untyped"] = json!(untyped);
+    }
+    if !conflicts.is_empty() {
+        out["conflicts"] = json!(conflicts);
+    }
+    if cut {
+        out["functions_not_examined"] = json!(format!(
+            "at most {MAX_REPORTED} functions are looked at, nearest first"
+        ));
+    }
+    out
 }
 
 /// What [`flow`] found for the function shown.
@@ -1286,6 +1452,10 @@ impl Context<'_> {
 impl flow::Stated for Context<'_> {
     fn variables(&self, entry: u64, artifact: &str) -> HashMap<String, Ty> {
         self.stated_variables(entry, artifact)
+    }
+
+    fn global(&self, address: u64) -> Option<Ty> {
+        self.globals.get(&address).map(|global| global.ty.clone())
     }
 
     fn signature(&self, entry: u64) -> Option<Signature> {

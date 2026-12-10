@@ -82,6 +82,10 @@ pub(crate) struct ApplyTypeRequest {
     pub type_text: Option<String>,
     /// A name for the variable or global.
     pub name: Option<String>,
+    /// Also report the variables the type now types in the functions near
+    /// it (default false).
+    #[serde(default)]
+    pub propagate: bool,
     /// agent (default) or user.
     pub by: Option<String>,
     pub author: Option<String>,

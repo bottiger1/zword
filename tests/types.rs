@@ -311,9 +311,30 @@ fn applied_types_travel_to_other_functions() {
                 feed,
                 "--signature",
                 "void feed(struct Dog *d)",
+                "--propagate",
             ],
         );
         assert_eq!(applied["status"], "applied", "{applied}");
+        // The report lists what the signature now types around it.
+        let report = &applied["propagated"];
+        assert!(
+            report["summary"].as_str().unwrap().starts_with("typed "),
+            "{applied}"
+        );
+        let typed = report["typed"].as_array().unwrap();
+        for (address, _) in shown {
+            if address != feed {
+                assert!(
+                    typed.iter().any(|row| row["function"] == address
+                        && row["type"] == "struct Dog *"
+                        && row["chain"]
+                            .as_array()
+                            .is_some_and(|chain| !chain.is_empty())),
+                    "{file} {address}: {applied}"
+                );
+            }
+        }
+        assert!(report.get("untyped").is_none(), "{applied}");
         for (address, line) in shown {
             let answer = run(&store, &["decompile", &id, address]);
             let text = answer["pseudocode"].as_str().unwrap();

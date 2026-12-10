@@ -13,6 +13,7 @@ use crate::decompile::{
 use crate::types::model::{DefKind, Signature, Ty};
 
 /// A stored line with tokens for its words: `sub_<hex>` is a function,
+/// `g_<hex>` a global,
 /// argument registers are parameters, `vN` and `local_N` locals, words
 /// after `->` fields, known type and keyword words those kinds.
 /// `site`: the call instruction the line cites.
@@ -68,6 +69,9 @@ pub(crate) fn stored(text: &str, site: Option<u64>) -> SourceLine {
                     address: u64::from_str_radix(hex, 16).unwrap(),
                 }),
             )
+        } else if word.starts_with("g_") {
+            // As the printer writes them: the name holds the address.
+            (TokenKind::Global, None)
         } else if text[..start].ends_with("->") {
             (TokenKind::Field, None)
         } else if ["rdi", "rsi", "rdx", "rcx", "r8", "r9"].contains(&word) {
@@ -155,6 +159,7 @@ fn int() -> Ty {
 struct Types {
     signatures: HashMap<u64, Signature>,
     variables: HashMap<u64, HashMap<String, Ty>>,
+    globals: HashMap<u64, Ty>,
 }
 
 impl Types {
@@ -210,6 +215,10 @@ impl Stated for Types {
 
     fn pointee_size(&self, pointer: &Ty) -> Option<u64> {
         (*pointer == named("Dog")).then_some(16)
+    }
+
+    fn global(&self, address: u64) -> Option<Ty> {
+        self.globals.get(&address).cloned()
     }
 }
 
@@ -673,4 +682,68 @@ fn removing_the_stated_type_removes_what_travelled_from_it() {
         .variables
         .insert(0x1000, HashMap::from([("rdi".to_owned(), int())]));
     assert!(solved(&graph, &mut types, 0x1000, MAX_DEPTH).is_empty());
+}
+
+#[test]
+fn globals_and_stores_carry_types() {
+    let lines = [
+        ("void sub_1000(uint64_t rdi) {", None),
+        ("    uint64_t v1 = g_5000;", None),
+        ("    uint64_t v2 = (uint64_t)&g_6000;", None),
+        ("    uint64_t v3 = sub_300();", Some(0x1008)),
+        ("    g_5000 = v3;", None),
+        ("    uint64_t v4 = sub_300();", Some(0x1010)),
+        ("    *(uint64_t*)(rdi + 8) = v4;", None),
+        ("    uint64_t v5 = sub_300();", Some(0x1018)),
+        ("    *(uint64_t*)(rdi + 8) == v5;", None),
+        ("    *(uint64_t*)(rdi + 8) += v5;", None),
+        ("}", None),
+    ];
+    let body = function(0x1000, &lines);
+    assert_eq!(
+        body.vars["v1"].writes,
+        [Write::Global {
+            at: 0x5000,
+            address: false
+        }]
+    );
+    assert_eq!(
+        body.vars["v2"].writes,
+        [Write::Global {
+            at: 0x6000,
+            address: true
+        }]
+    );
+    assert_eq!(body.vars["v3"].sinks, [Sink::Global(0x5000)]);
+    assert_eq!(
+        body.vars["v4"].sinks,
+        [Sink::Store {
+            base: "rdi".into(),
+            offset: 8
+        }]
+    );
+    // A compare and a compound assignment store nothing.
+    assert!(body.vars["v5"].sinks.is_empty());
+    let graph = Graph::default().add(0x1000, &lines);
+    let dog = Ty::Named {
+        kind: DefKind::Struct,
+        name: "Dog".into(),
+    };
+    let mut types = Types::default().sign(0x1000, None, &[named("Dog")]);
+    types.globals.insert(0x5000, named("Dog"));
+    types.globals.insert(0x6000, dog);
+    let found = solved(&graph, &mut types, 0x1000, MAX_DEPTH);
+    assert_eq!(
+        found,
+        [
+            ("v1".into(), named("Dog")),
+            ("v2".into(), named("Dog")),
+            ("v3".into(), named("Dog")),
+            ("v4".into(), named("Dog")),
+        ]
+    );
+    // Without the globals' types only the store travels.
+    let mut types = Types::default().sign(0x1000, None, &[named("Dog")]);
+    let found = solved(&graph, &mut types, 0x1000, MAX_DEPTH);
+    assert_eq!(found, one("v4", named("Dog")));
 }
