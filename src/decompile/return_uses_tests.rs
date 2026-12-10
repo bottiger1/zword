@@ -276,6 +276,20 @@ fn pe_unwind_records_and_exception_ranges_take_no_address() {
     // Without the FuncInfo magic the row is a word like any other.
     let index = CallerIndex::scan(code(), &words(rows), Some(&layout), base);
     assert!(index.may_be_taken(entry));
+    // A row count the data cannot hold (4M rows of 8 bytes in a section
+    // of 0x500) is not read: no row is skipped, and nothing is allocated
+    // for it.
+    let mut huge = magic.clone();
+    huge.retain(|&(offset, _)| offset != 0x314);
+    huge.push((0x314, 1 << 22));
+    let index = CallerIndex::scan(code(), &words(&huge), Some(&layout), base);
+    assert!(index.may_be_taken(entry));
+    // The last row the section holds is still read.
+    let mut fits = magic.clone();
+    fits.retain(|&(offset, _)| offset != 0x314);
+    fits.push((0x314, 0x20));
+    let index = CallerIndex::scan(code(), &words(&fits), Some(&layout), base);
+    assert!(!index.may_be_taken(entry));
 
     // A C scope table: begin and end name the function's code; the filter
     // and the target stay references.

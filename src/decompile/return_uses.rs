@@ -207,6 +207,7 @@ fn pe_range_words(data: &[(u64, Vec<u8>)], pe: &PeLayout) -> HashSet<u64> {
     };
     let rva = |value: u32| pe.image_base.wrapping_add(u64::from(value));
     let mut state_rows = 0usize;
+    let mut maps = HashSet::new();
     let mut row = directory.start;
     let mut rows = 0usize;
     while row.saturating_add(12) <= directory.end && rows < MAX_UNWIND_ROWS {
@@ -268,12 +269,26 @@ fn pe_range_words(data: &[(u64, Vec<u8>)], pe: &PeLayout) -> HashSet<u64> {
         let (Some(count), Some(map)) = (read(function_info + 20), read(function_info + 24)) else {
             continue;
         };
+        // The rows the file holds: a count the map's bytes do not hold
+        // is not read, and a map several tables name is read once.
+        let map = rva(map);
+        let holds = data.iter().any(|(start, bytes)| {
+            map.checked_sub(*start)
+                .zip(u64::from(count).checked_mul(8))
+                .is_some_and(|(offset, length)| {
+                    offset
+                        .checked_add(length)
+                        .is_some_and(|end| end <= bytes.len() as u64)
+                })
+        });
+        if count == 0 || !holds || !maps.insert(map) {
+            continue;
+        }
         let count = count as usize;
         if count > MAX_STATE_ROWS - state_rows {
             break;
         }
         state_rows += count;
-        let map = rva(map);
         for index in 0..count as u64 {
             words.insert(map + 8 * index);
         }
