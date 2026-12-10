@@ -3262,7 +3262,7 @@ fn sync_directory(_directory: &Path) -> Result<()> {
 /// ```
 mod callee_log {
     use std::cell::RefCell;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
 
     use anyhow::{Context, Result, bail, ensure};
@@ -3359,6 +3359,15 @@ mod callee_log {
         /// Encoded after the part owners, which are then written even when
         /// empty, only when there is one.
         stack_reads: BTreeMap<u64, u32>,
+        /// `CalleeSource::symbol_no_result` answers, by function entry or
+        /// import slot (one address is never both). Encoded after the stack
+        /// reads, which are then written even when empty, only when there is
+        /// one.
+        no_results: BTreeMap<u64, String>,
+        /// The same answers for imports, by the import's symbol (without a
+        /// version), which is also the answer. Encoded last; the section
+        /// before it is then written even when empty.
+        import_no_results: BTreeSet<String>,
     }
 
     impl Extension {
@@ -3375,6 +3384,8 @@ mod callee_log {
                 && self.unread_results.is_empty()
                 && self.part_owners.is_empty()
                 && self.stack_reads.is_empty()
+                && self.no_results.is_empty()
+                && self.import_no_results.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3397,7 +3408,9 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let stack = !self.stack_reads.is_empty();
+            let imports = !self.import_no_results.is_empty();
+            let no_results = !self.no_results.is_empty() || imports;
+            let stack = !self.stack_reads.is_empty() || no_results;
             let parts = !self.part_owners.is_empty() || stack;
             let later = !self.unread_results.is_empty() || parts;
             if !self.objc_arc_registers.is_empty()
@@ -3453,6 +3466,15 @@ mod callee_log {
                     push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
                     push_varint(out, u64::from(mask));
                     previous = address;
+                }
+            }
+            if no_results {
+                push_names(out, &self.no_results, entry);
+            }
+            if imports {
+                push_varint(out, self.import_no_results.len() as u64);
+                for name in &self.import_no_results {
+                    push_str(out, name);
                 }
             }
         }
@@ -3581,11 +3603,40 @@ mod callee_log {
                     u32::try_from(input.varint()?)
                         .context("callee answer has an invalid stack read mask")
                 })?;
+                // Empty only when symbol answers follow: one encoding.
                 ensure!(
-                    !answers.is_empty(),
+                    !answers.is_empty() || !input.0.is_empty(),
                     "callee answers have an empty stack read section"
                 );
                 answers
+            };
+            let no_results = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, Reader::string)?;
+                // Empty only when import answers follow: one encoding.
+                ensure!(
+                    !answers.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty symbol result section"
+                );
+                answers
+            };
+            let import_no_results = if input.0.is_empty() {
+                BTreeSet::new()
+            } else {
+                let count = input.varint()?;
+                ensure!(
+                    count != 0 && count <= input.0.len() as u64,
+                    "callee answers have an invalid import symbol result section"
+                );
+                let mut names = BTreeSet::new();
+                for _ in 0..count {
+                    ensure!(
+                        names.insert(input.string()?),
+                        "callee answers repeat an import symbol result"
+                    );
+                }
+                names
             };
             let extension = Self {
                 defined_names,
@@ -3600,6 +3651,8 @@ mod callee_log {
                 unread_results,
                 part_owners,
                 stack_reads,
+                no_results,
+                import_no_results,
             };
             ensure!(
                 !extension.is_empty(),
@@ -4028,6 +4081,21 @@ mod callee_log {
         fn stack_argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
             self.extension.stack_reads.get(&address).copied()
         }
+
+        fn symbol_no_result(&self, callee: &Callee<'_>) -> Option<String> {
+            match *callee {
+                Callee::Address(address) | Callee::Slot(address) => {
+                    self.extension.no_results.get(&address).cloned()
+                }
+                Callee::Import {
+                    name: Some(name), ..
+                } => {
+                    let symbol = name.split_once('@').map_or(name, |(base, _)| base);
+                    self.extension.import_no_results.get(symbol).cloned()
+                }
+                Callee::Import { .. } => None,
+            }
+        }
     }
 
     /// A callee source that records the answers of another.
@@ -4342,6 +4410,29 @@ mod callee_log {
                     .extension
                     .stack_reads
                     .insert(address, mask);
+            }
+            answer
+        }
+
+        fn symbol_no_result(&self, callee: &Callee<'_>) -> Option<String> {
+            let answer = self.inner.symbol_no_result(callee);
+            if let Some(name) = &answer {
+                match *callee {
+                    Callee::Address(address) | Callee::Slot(address) => {
+                        self.log
+                            .borrow_mut()
+                            .extension
+                            .no_results
+                            .insert(address, name.clone());
+                    }
+                    Callee::Import { .. } => {
+                        self.log
+                            .borrow_mut()
+                            .extension
+                            .import_no_results
+                            .insert(name.clone());
+                    }
+                }
             }
             answer
         }

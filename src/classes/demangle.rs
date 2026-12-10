@@ -3160,6 +3160,67 @@ pub fn itanium_call_shape(mangled: &str) -> Option<CallShape> {
     })
 }
 
+/// What the Itanium symbol of a function says of its result when it says
+/// there is none ([`itanium_no_result`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NoResult {
+    /// The symbol encodes a `void` result (a function template's symbol
+    /// carries its result type), or names an `operator delete` or
+    /// `operator delete[]`, which the language declares `void`.
+    Declared,
+    /// A constructor or destructor. The language gives it no result; the
+    /// ABI says whether a register still holds one (none under the generic
+    /// Itanium ABI of x86-64, `this` under the ARM and Fuchsia variants).
+    Structor,
+}
+
+/// Whether the Itanium symbol of a function says the function has no
+/// result, and why. `None` when it does not say so, or is not a function's
+/// symbol, or is a compiler clone (`.isra`, `.part`), whose result the
+/// compiler may have changed.
+pub fn itanium_no_result(mangled: &str) -> Option<NoResult> {
+    begin_call();
+    if mangled.len() > MAX_INPUT_BYTES || !mangled.is_ascii() {
+        return None;
+    }
+    let mut p = Parser::new(mangled.as_bytes());
+    if !p.check(b'_') || !p.check(b'Z') {
+        return None;
+    }
+    let enc = p.encoding(true)?;
+    if !p.at_end() {
+        return None;
+    }
+    let Kind::TypedName(name, ft) = &enc.kind else {
+        return None;
+    };
+    let Kind::Function { ret, .. } = &ft.kind else {
+        return None;
+    };
+    let mut entity = name.clone();
+    while let Kind::FnQual(_, inner) | Kind::LocalName(_, inner) | Kind::DefaultArg(_, inner) =
+        &entity.kind
+    {
+        entity = inner.clone();
+    }
+    match &last_component(&entity).kind {
+        Kind::Ctor(..) | Kind::Dtor(..) => return Some(NoResult::Structor),
+        Kind::Operator(op) if matches!(op.code, "dl" | "da") => return Some(NoResult::Declared),
+        _ => {}
+    }
+    let tpl = signature_template(name);
+    let args: Option<&[N]> = match tpl.as_ref().map(|tpl| &tpl.kind) {
+        Some(Kind::Template(_, args)) => match &args.kind {
+            Kind::ArgList(list) => Some(list.as_slice()),
+            _ => None,
+        },
+        _ => None,
+    };
+    ret.as_ref()
+        .filter(|ret| pass_of(ret, args) == Pass::Void)
+        .map(|_| NoResult::Declared)
+}
+
 // ---------------------------------------------------------------------------
 // MSVC RTTI type descriptor names (mirrors LLVM's MicrosoftDemangle)
 // ---------------------------------------------------------------------------
@@ -4188,6 +4249,36 @@ mod tests {
             }
             let _ = itanium_type(&s[2..]);
             let _ = msvc_type_descriptor(&s[2..]);
+        }
+    }
+
+    #[test]
+    fn symbols_that_say_there_is_no_result() {
+        use NoResult::{Declared, Structor};
+        for (mangled, want) in [
+            ("_ZN3zoo6AnimalC1El", Some(Structor)),
+            ("_ZN3zoo6AnimalC2El", Some(Structor)),
+            ("_ZN3zoo6AnimalD0Ev", Some(Structor)),
+            ("_ZN3zoo6AnimalD2Ev", Some(Structor)),
+            ("_ZN3zoo6AnimalCI2NS_4BaseEEl", Some(Structor)),
+            ("_ZdlPv", Some(Declared)),
+            ("_ZdlPvm", Some(Declared)),
+            ("_ZdaPv", Some(Declared)),
+            ("_ZdlPvSt11align_val_t", Some(Declared)),
+            ("_ZN3zoo6AnimaldlEPv", Some(Declared)),
+            ("_ZSt4swapIiEvRT_S1_", Some(Declared)),
+            ("_Z4pickIvET_v", Some(Declared)),
+            ("_Z4pickIlET_S0_S0_", None),
+            ("_Z4makeIN3zoo4TrioEET_l", None),
+            ("_ZN3zoo6AnimalnwEm", None),
+            ("_ZN3zoo6Animal4walkEl", None),
+            ("_Z1fv", None),
+            ("_ZN3zoo6AnimalD1Ev.part.0", None),
+            ("_ZThn8_N3zoo6AnimalD1Ev", None),
+            ("_ZTVN3zoo6AnimalE", None),
+            ("plain", None),
+        ] {
+            assert_eq!(itanium_no_result(mangled), want, "{mangled}");
         }
     }
 

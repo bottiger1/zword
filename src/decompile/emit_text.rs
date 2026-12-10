@@ -8041,7 +8041,11 @@ fn emit_with(
         .filter(|_| profile.has_readable_declarations())
         .map(|types| types.void_exits().forgotten.clone())
         .unwrap_or_default();
+    let own_symbol = types
+        .filter(|_| profile.has_readable_declarations())
+        .and_then(|types| types.void_exits().own_symbol.clone());
     let void_header = void_return.is_some()
+        || own_symbol.is_some()
         || (!forgotten.is_empty() && matches!(summary.returns, Returns::Nothing));
     if void_header {
         let mut via: Vec<super::library_types::VoidCallee> = forgotten;
@@ -8053,17 +8057,24 @@ fn emit_with(
             }
         }
         let own = void_return.as_ref().and_then(|void| void.own.clone());
-        let by_symbol = own.is_some() || via.iter().any(|callee| callee.by_symbol);
+        let by_symbol =
+            own.is_some() || own_symbol.is_some() || via.iter().any(|callee| callee.by_symbol);
         let mut names: Vec<String> = via.iter().map(|callee| callee.name.clone()).collect();
         names.extend(own.clone());
+        names.extend(own_symbol.clone());
         names.sort();
         names.dedup();
-        let role = match (&own, via.is_empty()) {
-            (Some(own), true) => format!("the function's own prototype ({own}) declares no result"),
-            (Some(own), false) => format!(
+        let role = match (&own_symbol, &own, via.is_empty()) {
+            (Some(own), ..) => format!(
+                "the function's own symbol ({own}) says it returns nothing: a void result it encodes, an operator delete, or a constructor or destructor under the generic Itanium C++ ABI"
+            ),
+            (None, Some(own), true) => {
+                format!("the function's own prototype ({own}) declares no result")
+            }
+            (None, Some(own), false) => format!(
                 "every exit leaves no value or what a void callee left; the function's own prototype ({own}) declares no result"
             ),
-            (None, _) => "every exit leaves no value or what a void callee left".to_owned(),
+            (None, None, _) => "every exit leaves no value or what a void callee left".to_owned(),
         };
         let report = library_types.get_or_insert_with(|| super::library_types::LibraryTypes {
             basis: "inferred".to_owned(),
@@ -8077,7 +8088,10 @@ fn emit_with(
             // A callee whose own text is `void` (the callee-types layer) is
             // inferred: it names the source unless the function's own
             // prototype documents the result.
-            source: if own.is_none() && via.iter().any(|callee| callee.from_body) {
+            source: if own.is_none()
+                && own_symbol.is_none()
+                && via.iter().any(|callee| callee.from_body)
+            {
                 "callee_body"
             } else if by_symbol {
                 "symbol"

@@ -1688,6 +1688,54 @@ impl Image {
         Ok((found, false))
     }
 
+    /// The libraries a little-endian ELF64 image's dynamic section names
+    /// (`DT_NEEDED`), in order. Reads are bounded: at most 256 names of at
+    /// most 256 bytes each; a name that cannot be read is left out.
+    pub(crate) fn elf_needed_libraries(&self) -> Result<Vec<String>> {
+        const MAX_NEEDED: usize = 256;
+        const MAX_NAME_BYTES: u64 = 256;
+        let mut needed = Vec::new();
+        if self.info.format != "elf" || !self.elf_metadata.little_endian_elf64 {
+            return Ok(needed);
+        }
+        let Some((dynamic, endian)) = self.elf_dynamic_bytes()? else {
+            return Ok(needed);
+        };
+        let (mut strings, mut strings_size, mut offsets) = (None, None, Vec::new());
+        for row in dynamic.as_chunks::<16>().0 {
+            match u64_at(row, 0, endian)? {
+                0 => break,
+                1 if offsets.len() < MAX_NEEDED => offsets.push(u64_at(row, 8, endian)?),
+                5 => strings = strings.or(Some(u64_at(row, 8, endian)?)),
+                10 => strings_size = strings_size.or(Some(u64_at(row, 8, endian)?)),
+                _ => {}
+            }
+        }
+        let (Some(strings), Some(strings_size)) = (strings, strings_size) else {
+            return Ok(needed);
+        };
+        for offset in offsets {
+            let Some(length) = strings_size
+                .checked_sub(offset)
+                .map(|left| left.min(MAX_NAME_BYTES))
+            else {
+                continue;
+            };
+            let Some(address) = strings.checked_add(offset) else {
+                continue;
+            };
+            let Ok(bytes) = self.read_elf_metadata(address, length) else {
+                continue;
+            };
+            if let Some(end) = bytes.iter().position(|&byte| byte == 0)
+                && let Ok(name) = std::str::from_utf8(&bytes[..end])
+            {
+                needed.push(name.to_owned());
+            }
+        }
+        Ok(needed)
+    }
+
     /// GOT slots of an ELF64 image whose dynamic relocation binds a symbol
     /// with a well-known noreturn name. Reads are bounded: at most 65,536
     /// relocations, one symbol row and at most 64 name bytes for each.

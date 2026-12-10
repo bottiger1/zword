@@ -14,6 +14,9 @@
 //!   and whose every tail call is to a `void` callee (or whose own
 //!   prototype, found by its symbol, declares no result) is declared
 //!   `void` (`void_return`): its tail calls print as `f(...); return;`.
+//!   A function whose own symbol says it returns nothing (an Itanium
+//!   symbol, see `CalleeSource::symbol_no_result`) leaves no result
+//!   whatever its return registers hold (`forget_own_result`).
 //! - The function's own prototype found by its symbol types its parameters,
 //!   and facts of one type that differ only in `const` keep the plain
 //!   spelling (`library_types`).
@@ -23,6 +26,7 @@
 
 use std::collections::HashMap;
 
+use super::calls::{Callee, CalleeSource};
 use super::hir::{Function, Op, RetLoc, Terminator, ValueId};
 use super::library_types::{VoidCallee, VoidExits};
 use super::summary::{FunctionSummary, Returns};
@@ -149,6 +153,24 @@ pub(crate) fn forget_void_results(
         function.recount();
     }
     forgotten
+}
+
+/// When the function's own symbol says it returns nothing
+/// (`CalleeSource::symbol_no_result`), drop the integer and vector values
+/// its returns show: what is left in those registers is no result. Returns
+/// the symbol's name; nothing changes otherwise.
+pub(crate) fn forget_own_result(
+    function: &mut Function,
+    callees: &dyn CalleeSource,
+) -> Option<String> {
+    let name = callees.symbol_no_result(&Callee::Address(function.entry))?;
+    for block in &mut function.blocks {
+        if let Terminator::Return { values, .. } = &mut block.term {
+            values.retain(|(loc, _)| !matches!(loc, RetLoc::Integer(_) | RetLoc::Vector(_)));
+        }
+    }
+    function.recount();
+    Some(name)
 }
 
 /// Why a function that returns a value under the layers before is declared

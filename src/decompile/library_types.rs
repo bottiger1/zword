@@ -679,6 +679,9 @@ pub struct VoidExits {
     /// The call sites of the image, every one of which ignores the
     /// function's result (the return-types layer, `return_uses`).
     pub unread: Option<super::return_uses::UnreadResult>,
+    /// The function's own Itanium symbol says it returns nothing
+    /// (`readable_declarations::forget_own_result`): its name.
+    pub own_symbol: Option<String>,
 }
 
 impl Typing {
@@ -698,6 +701,12 @@ impl Typing {
     /// function's result (`return_uses::forget_unread_result`).
     pub fn unread_by_callers(&mut self, unread: Option<super::return_uses::UnreadResult>) {
         self.void_exits.unread = unread;
+    }
+
+    /// Record that the function's own symbol says it returns nothing
+    /// (`readable_declarations::forget_own_result`).
+    pub fn own_symbol_no_result(&mut self, name: Option<String>) {
+        self.void_exits.own_symbol = name;
     }
 
     /// The library types the function's text gives the parameters in the
@@ -1135,11 +1144,38 @@ impl<'a> Pass<'a> {
     }
 
     /// The callee when its prototype declares no result (`void`), or, with
-    /// no prototype, when its own text is declared `void` (the callee-types
-    /// layer). The latter only where the return register is no argument
+    /// no prototype, when its Itanium symbols say it returns nothing
+    /// (`CalleeSource::symbol_no_result`) or its own text is declared
+    /// `void` (the callee-types layer). The latter only where the return register is no argument
     /// register (x86-64), so what the callee leaves there is never a value
     /// it was given.
     fn void_callee(&self, call: &RecoveredCall) -> Option<VoidCallee> {
+        // What the callee's symbols say holds whatever else names its
+        // parameters (a signature read from the same symbol says nothing
+        // of the result).
+        let symbol = match (call.import, call.slot, call.target) {
+            (Some(import), ..) => {
+                self.function
+                    .imports
+                    .get(import as usize)
+                    .map(|transfer| Callee::Import {
+                        library: &transfer.target.library.text,
+                        name: transfer.target.name.as_ref().map(|name| name.text.as_str()),
+                        ordinal: transfer.target.ordinal,
+                    })
+            }
+            (None, Some(slot), _) => Some(Callee::Slot(slot)),
+            (None, None, Some(target)) => Some(Callee::Address(target)),
+            _ => None,
+        };
+        if let Some(name) = symbol.and_then(|callee| self.callees.symbol_no_result(&callee)) {
+            return Some(VoidCallee {
+                name,
+                by_symbol: true,
+                from_body: false,
+                by_signature: false,
+            });
+        }
         let Some((signature, _, source)) = self.signature(call) else {
             let body = self.body_of(call)?;
             let x86_64 = matches!(

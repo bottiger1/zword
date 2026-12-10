@@ -610,6 +610,19 @@ pub struct CalleeNames {
     /// structor (`structor_twin`): one body serves both, so it takes no
     /// VTT.
     structor_twins: std::collections::HashSet<Box<str>>,
+    /// ELF x86-64 starts, and import slots, whose every name is an Itanium
+    /// symbol that says the function returns nothing
+    /// (`classes::demangle::itanium_no_result`), with why: `Structor` when
+    /// any of the names is a constructor's or destructor's.
+    no_result: HashMap<u64, crate::classes::demangle::NoResult>,
+    slot_no_result: HashMap<u64, crate::classes::demangle::NoResult>,
+    /// Whether a constructor or destructor leaves no result: the image is
+    /// linked against glibc (`libc.so.6`), whose x86-64 targets compile
+    /// C++ under the generic Itanium ABI. Under its ARM and Fuchsia
+    /// variants they return `this`.
+    structors_void: bool,
+    /// The image is ELF x86-64, whose symbols follow the Itanium C++ ABI.
+    itanium: bool,
     /// Every ELF import slot (relocation-bound GOT entry): a slot not in
     /// `bound_functions` has no body to read.
     elf_slots: BTreeSet<u64>,
@@ -1753,6 +1766,34 @@ impl CalleeSource for CalleeNames {
             )),
             _ => None,
         }
+    }
+
+    fn symbol_no_result(&self, callee: &calls::Callee<'_>) -> Option<String> {
+        let (says, entry) = match *callee {
+            calls::Callee::Address(address) => {
+                (self.no_result.get(&address)?, self.functions.get(&address)?)
+            }
+            calls::Callee::Slot(slot) => (self.slot_no_result.get(&slot)?, self.slots.get(&slot)?),
+            calls::Callee::Import {
+                name: Some(name), ..
+            } => {
+                // An import's name is its symbol, in any ELF x86-64 image.
+                if !self.itanium {
+                    return None;
+                }
+                let symbol = name.split_once('@').map_or(name, |(base, _)| base);
+                if !symbol.starts_with("_Z") {
+                    return None;
+                }
+                let says = crate::classes::demangle::itanium_no_result(symbol)?;
+                return (says == crate::classes::demangle::NoResult::Declared
+                    || self.structors_void)
+                    .then(|| symbol.to_string());
+            }
+            calls::Callee::Import { .. } => return None,
+        };
+        (*says == crate::classes::demangle::NoResult::Declared || self.structors_void)
+            .then(|| entry.name.to_string())
     }
 
     fn defined_name(&self, address: u64) -> Option<String> {
@@ -3986,8 +4027,31 @@ impl Builder {
         go_abi_suffixes(&mut self.candidates, &self.format);
         let bound_functions = self.bound_functions();
         let structor_twins = self.structor_twins();
+        let itanium = self.format == "elf" && image.info.architecture == "x86_64";
+        let no_result = if itanium {
+            no_result_names(
+                self.candidates
+                    .iter()
+                    .map(|(address, _, raw, _)| (*address, raw.as_str())),
+            )
+        } else {
+            HashMap::new()
+        };
+        let structors_void = itanium
+            && image
+                .elf_needed_libraries()
+                .is_ok_and(|needed| needed.iter().any(|library| library == "libc.so.6"));
         self.candidates.dedup_by_key(|candidate| candidate.0);
         self.slots.sort();
+        let slot_no_result = if itanium {
+            no_result_names(
+                self.slots
+                    .iter()
+                    .map(|(address, raw, _)| (*address, raw.as_str())),
+            )
+        } else {
+            HashMap::new()
+        };
         self.darwin_stack_checks.retain(|slot| {
             let index = self.slots.partition_point(|row| row.0 < *slot);
             self.slots[index..]
@@ -4060,6 +4124,10 @@ impl Builder {
             defined_stubs: self.defined_stubs,
             bound_functions,
             structor_twins,
+            no_result,
+            slot_no_result,
+            structors_void,
+            itanium,
             elf_slots: self.elf_slots.into_iter().map(|(slot, _)| slot).collect(),
             data_slots: self
                 .data_slots
@@ -4082,6 +4150,35 @@ impl Builder {
             signatures: None,
         }
     }
+}
+
+/// The addresses whose every name (`(address, raw symbol)`, any order) is
+/// an Itanium symbol that says the function returns nothing, with why:
+/// `Structor` when any of them is a constructor or destructor. A symbol
+/// version (`@GLIBCXX_3.4`) is no part of the name.
+fn no_result_names<'a>(
+    names: impl Iterator<Item = (u64, &'a str)>,
+) -> HashMap<u64, crate::classes::demangle::NoResult> {
+    use crate::classes::demangle::{NoResult, itanium_no_result};
+    let mut found: HashMap<u64, Option<NoResult>> = HashMap::new();
+    for (address, raw) in names {
+        let symbol = raw.split_once('@').map_or(raw, |(base, _)| base);
+        let says = if symbol.starts_with("_Z") {
+            itanium_no_result(symbol)
+        } else {
+            None
+        };
+        let entry = found.entry(address).or_insert(says);
+        *entry = match (*entry, says) {
+            (Some(NoResult::Declared), Some(NoResult::Declared)) => Some(NoResult::Declared),
+            (Some(_), Some(_)) => Some(NoResult::Structor),
+            _ => None,
+        };
+    }
+    found
+        .into_iter()
+        .filter_map(|(address, says)| Some((address, says?)))
+        .collect()
 }
 
 /// Whether `complete` is the complete-object twin of the base-object

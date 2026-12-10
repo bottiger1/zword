@@ -370,9 +370,11 @@ fn declarations_take_parameter_types_from_the_own_symbol() {
         assert!(signature.is_null(), "{signature}");
     }
     // A deleting destructor is a member function: its object comes first.
+    // It has no result (a destructor under the x86-64 Itanium ABI of a
+    // glibc image, and its tail call is one of `operator delete`).
     let path = fixture("hier-gcc-O2");
     let (header, signature) = declaration(&store, path.to_str().unwrap(), "_ZN3DogD0Ev");
-    assert_eq!(header, "uint64_t Dog::~Dog(Dog* rdi) {");
+    assert_eq!(header, "void Dog::~Dog(Dog* rdi) {");
     assert_eq!(
         signature["parameters"],
         serde_json::json!([{

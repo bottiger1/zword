@@ -1376,6 +1376,73 @@ fn a_result_written_for_the_return_alone_survives_unread_callers() {
     }
 }
 
+/// `tests/fixtures/symbol_void` (see its README): a function whose own
+/// Itanium symbol says it returns nothing is `void` whatever it leaves in
+/// RAX, and so is one that tail-calls such a function, through a PLT stub
+/// or as an import; a tail call of a C import that returns a value keeps
+/// the result. A constructor or destructor counts only in an image that
+/// needs glibc, whose C++ ABI on x86-64 returns nothing from them.
+#[test]
+fn a_function_whose_symbol_says_it_returns_nothing_is_void() {
+    // note, Box::Box (exported), Box::~Box, Box::~Box (deleting), relay,
+    // drop, span, keep<long>.
+    let libc = [
+        ("0x1620", false),
+        ("0x1640", true),
+        ("0x1660", true),
+        ("0x1680", true),
+        ("0x16b0", true),
+        ("0x1720", true),
+        ("0x1740", false),
+        ("0x1760", true),
+    ];
+    for (file, functions) in [
+        ("box.so", libc),
+        ("box_noplt.so", libc),
+        (
+            "box_nolibc.so",
+            [
+                ("0x15e0", false),
+                ("0x1600", false),
+                ("0x1620", false),
+                ("0x1640", true),
+                ("0x1670", true),
+                ("0x16e0", true),
+                ("0x1700", false),
+                ("0x1720", true),
+            ],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/symbol_void")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-symbol-void-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", false);
+        for (address, void) in functions {
+            let (_, status, text, _) = rows
+                .iter()
+                .find(|row| row.0 == address)
+                .unwrap_or_else(|| panic!("{file}: no row {address}"));
+            assert_eq!(status, "complete", "{file} {address}: {text}");
+            let header = text
+                .lines()
+                .find(|line| line.ends_with(" {") && line.contains('(') && !line.starts_with(' '))
+                .unwrap_or_else(|| panic!("{file} {address}: {text}"));
+            assert_eq!(
+                header.starts_with("void "),
+                void,
+                "{file} {address}: {text}"
+            );
+            if void {
+                assert!(!text.contains("return note("), "{file} {address}: {text}");
+            }
+        }
+    }
+}
+
 /// `tests/fixtures/stack_objects` (see its README): frame objects of
 /// built code on ELF and on PE.
 #[test]
