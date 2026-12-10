@@ -1600,3 +1600,49 @@ mod native {
         );
     }
 }
+
+/// Says that the function at any entry is a part of another function.
+struct Part;
+
+impl CalleeSource for Part {
+    fn part_owner(&self, _entry: u64) -> Option<super::calls::PartOwner> {
+        Some(super::calls::PartOwner {
+            owner: ENTRY - 0x100,
+            covered: true,
+            kind: super::calls::PartKind::ChainedUnwind,
+        })
+    }
+}
+
+/// A return through a return address the function stored over, through a
+/// copy of RSP, or with RSP moved off its return address, goes where the
+/// function sent it, which the text does not show. A part of another
+/// function starts in that function's frame, where neither says so; nor
+/// does a store next to the return address.
+#[test]
+fn a_return_through_a_moved_return_address_is_unresolved() {
+    // addsd xmm0, xmm1
+    const ADDSD: &[u8] = &[0xf2, 0x0f, 0x58, 0xc1];
+    let unresolved = |run: &Run| {
+        run.function()
+            .issues
+            .iter()
+            .filter(|issue| issue.kind == IssueKind::UnresolvedContinuation)
+            .map(|issue| issue.address.unwrap())
+            .collect::<Vec<_>>()
+    };
+    // addsd; mov rax, rsp; mov [rax], rcx; ret
+    let alias = block(&[ADDSD, &[0x48, 0x89, 0xe0], &[0x48, 0x89, 0x08], RET]);
+    assert_eq!(unresolved(&run(&alias)), [ENTRY + 10]);
+    // addsd; add rsp, 0x28; ret
+    let moved = block(&[ADDSD, &[0x48, 0x83, 0xc4, 0x28], RET]);
+    assert_eq!(unresolved(&run(&moved)), [ENTRY + 8]);
+    let selected = profile::for_graph(dispatcher(), &moved);
+    assert_eq!(
+        unresolved(&run_with_callees(&moved, selected, &Part)),
+        Vec::<u64>::new()
+    );
+    // addsd; mov [rsp+8], rcx; ret: the caller's home space.
+    let home = block(&[ADDSD, &[0x48, 0x89, 0x4c, 0x24, 0x08], RET]);
+    assert_eq!(unresolved(&run(&home)), Vec::<u64>::new());
+}

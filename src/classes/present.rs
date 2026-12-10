@@ -1247,7 +1247,7 @@ mod signature {
             .enumerate()
             .take(MAX_HEADER_LINE)
             .find_map(|(position, line)| Some((position, line, header(line, entry)?)))?;
-        if !matches!(header.return_type, GENERIC | "void") {
+        if !matches!(header.return_type, GENERIC | "void" | "auto") {
             return None;
         }
         // Precedence, one rule for every source of a saved signature
@@ -1327,8 +1327,9 @@ mod signature {
             "symbol": symbol.text,
             "parameters": parameters,
             "inferred_placement": true,
-            // `void` is the decompiler's own reading of the returns, as it
-            // is without this layer; a value's type is not in the symbol.
+            // `void` and `auto` are the decompiler's own reading of the
+            // returns, as they are without this layer; a value's type is
+            // not in the symbol.
             "return_type": if narrow {
                 json!({
                     "type": NARROW,

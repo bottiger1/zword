@@ -34,7 +34,7 @@
 //! body stored. Stack slots are not followed into called functions, whose
 //! own stack arguments start below the return address the call pushes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::mem::Discriminant;
 use std::path::PathBuf;
@@ -42,7 +42,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::analysis::Limits;
 use crate::image::{Image, OwnedSnapshot};
-use crate::ir::{BinaryOp, CallConvention, lift_function_for_schema};
+use crate::ir::{BinaryOp, CallConvention, ControlTarget, Effect, lift_function_for_schema};
 use crate::ssa::Variable;
 
 use super::calls::{
@@ -65,6 +65,10 @@ const LIMITS: Limits = Limits {
 const WORK_BUDGET: u64 = 500_000;
 /// Functions a chain of forwarding wrappers is followed through.
 pub const MAX_DEPTH: usize = 3;
+/// Functions a chain of callees is followed through for what they leave in
+/// the result registers ([`resolve_float_results`]): any function a callee
+/// calls decides that, so the chains are longer than wrapper chains.
+pub const MAX_RESULT_DEPTH: usize = 5;
 /// Function bodies one answer looks at, the queried one included: each
 /// body may forward to many functions, so the depth alone does not bound
 /// the work of one query.
@@ -914,7 +918,26 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
     let graph = crate::analysis::analyze_function(image, entry, LIMITS).ok()?;
     let ir = lift_function_for_schema(&graph, profile.ir_schema);
     let tail_jumps = super::pipeline::GraphSideInfo::from_graph(&graph).tail_jumps;
-    let graph_complete = graph.status == crate::analysis::AnalysisStatus::Complete;
+    // A call through a pointer at a fixed address (an import slot) leaves
+    // the graph partial, but the path goes on after it, and the result
+    // registers after it are what the slot's import leaves
+    // (`xmm_results::result_paths` takes them `via` the slot).
+    let graph_complete = graph.status == crate::analysis::AnalysisStatus::Complete
+        || (!graph.warnings.is_empty()
+            && graph.warnings.iter().all(|warning| {
+                warning
+                    .strip_prefix("unresolved indirect call at 0x")
+                    .and_then(|address| u64::from_str_radix(address, 16).ok())
+                    .is_some_and(|address| {
+                        ir.blocks
+                            .iter()
+                            .flat_map(|block| &block.instructions)
+                            .any(|instruction| {
+                                instruction.address == address
+                                    && super::xmm_results::call_slot(instruction).is_some()
+                            })
+                    })
+            }));
     // The landing pads: code of the function too, lifted on their own.
     let pads = graph.exception_cleanup.as_ref().map(|cleanup| {
         let complete = cleanup.evidence.status == crate::analysis::AnalysisStatus::Complete;
@@ -951,18 +974,77 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
         CallConvention::MicrosoftX64 => Some(super::xmm_results::Abi::Microsoft),
         _ => None,
     };
-    let results = abi.map(|abi| {
+    let build = ssa_build::build(&ir, &options).ok()?;
+    // A part of another function starts in that function's frame.
+    let moved = if image.pe_x64_chained_owner(entry).is_some()
+        || image.elf_x64_cold_part_owner(entry).is_some()
+    {
+        Default::default()
+    } else {
+        super::xmm_results::moved_returns(&build.function)
+    };
+    let pops = abi.map_or_else(Default::default, |_| pops_to_caller(image, &ir));
+    let paths = abi.map(|abi| {
         super::xmm_results::result_paths(
             &ir,
             graph_complete,
             pads.as_ref().map(|(pads, complete)| (pads, *complete)),
             abi,
+            &moved,
+            &pops,
         )
     });
-    let build = ssa_build::build(&ir, &options).ok()?;
     let mut reads = body_reads(&build.function, convention, &tail_jumps);
-    reads.results = results;
+    reads.results = paths;
     Some(reads)
+}
+
+/// The functions `ir` calls into a speculation trap
+/// ([`xmm_results::calls_into_traps`]) that return through the return
+/// address of their caller ([`xmm_results::pops_to_caller`]): each such
+/// call is `ir`'s own return (a return thunk).
+fn pops_to_caller(image: &Image, ir: &crate::ir::FunctionIr) -> BTreeSet<u64> {
+    let profile = super::profile::profile(super::profile::NATIVE_HIR_PROFILE);
+    let traps = super::xmm_results::calls_into_traps(ir);
+    let mut found = BTreeSet::new();
+    for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
+        if !traps.contains(&instruction.address) {
+            continue;
+        }
+        let target = instruction.effects.iter().find_map(|effect| match effect {
+            Effect::Call {
+                target: ControlTarget::Direct { address },
+            }
+            | Effect::AbiCall {
+                target: ControlTarget::Direct { address },
+                ..
+            } => Some(*address),
+            _ => None,
+        });
+        let (Some(target), Some(profile)) = (target, profile) else {
+            continue;
+        };
+        if found.contains(&target) {
+            continue;
+        }
+        let Ok(graph) = crate::analysis::analyze_function(image, target, LIMITS) else {
+            continue;
+        };
+        if graph.status != crate::analysis::AnalysisStatus::Complete {
+            continue;
+        }
+        let routine = lift_function_for_schema(&graph, profile.ir_schema);
+        let options = BuildOptions {
+            work_budget: WORK_BUDGET,
+            ..BuildOptions::default()
+        };
+        if let Ok(build) = ssa_build::build(&routine, &options)
+            && super::xmm_results::pops_to_caller(&build.function, &routine)
+        {
+            found.insert(target);
+        }
+    }
+    found
 }
 
 /// The argument registers the functions of one stored binary read, opened
@@ -1403,7 +1485,7 @@ pub fn is_stack_probe(name: &str) -> bool {
 /// that returns leaves the entry value or what a callee that keeps it
 /// left, and every function it calls keeps it. Otherwise it is unknown: an
 /// instruction of unknown effect, code not found, a callee without an
-/// answer, beyond [`MAX_DEPTH`] steps or [`MAX_BODIES`] bodies. `None`
+/// answer, beyond [`MAX_RESULT_DEPTH`] steps or [`MAX_BODIES`] bodies. `None`
 /// when `entry` has no answer.
 pub fn resolve_float_results(
     entry: u64,
@@ -1437,10 +1519,24 @@ pub fn resolve_float_results(
         }
         let mut unknown = paths.unknown;
         let mut kept = paths.entry;
+        // A call or jump through an import slot: the import's name says
+        // what it leaves (a stack probe keeps the register); any other
+        // slot's is the convention's.
+        for &slot in &paths.slots {
+            if !matches!(import(slot), Some(Import::StackProbe)) {
+                return Some(Fact::Written);
+            }
+            kept |= paths.via.contains(&slot);
+        }
         // Every function it calls or jumps to: one that uses the register
         // makes it use the register; where none does, what a path holds
         // after such a call is what it held before, the entry value.
-        let mut others: Vec<u64> = paths.via.clone();
+        let mut others: Vec<u64> = paths
+            .via
+            .iter()
+            .copied()
+            .filter(|address| !paths.slots.contains(address))
+            .collect();
         for &callee in &paths.callees {
             if !others.contains(&callee) {
                 others.push(callee);
@@ -1461,7 +1557,7 @@ pub fn resolve_float_results(
                 kept |= paths.via.contains(&destination);
                 continue;
             }
-            if chain.len() >= MAX_DEPTH {
+            if chain.len() >= MAX_RESULT_DEPTH {
                 unknown = true;
                 continue;
             }

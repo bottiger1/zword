@@ -536,6 +536,7 @@ fn float_results_are_kept_only_where_nothing_uses_the_register() {
                 unknown,
                 writes,
                 callees: callees.to_vec(),
+                slots: Vec::new(),
             }
         };
     let body = |xmm0: ResultPaths| BodyReads {
@@ -550,8 +551,31 @@ fn float_results_are_kept_only_where_nothing_uses_the_register() {
     // elsewhere; 0x11 keeps or returns what it returns itself; 0x12
     // returns what an import leaves; 0x24 calls a function without an
     // answer; 0x25 calls 0xb and returns only through 0xc; 0x26 calls an
-    // imported stack probe; 0x27 jumps to one.
+    // imported stack probe; 0x27 jumps to one; 0x28 calls one through its
+    // import slot and returns what it leaves; 0x29 calls through a slot
+    // that is no stack probe's.
+    let through_slot = |slot: u64| ResultPaths {
+        via: vec![slot],
+        slots: vec![slot],
+        ..ResultPaths::default()
+    };
+    // 0x50 to 0x53 return what the next one leaves, and 0x54 writes the
+    // register: five functions, the depth followed; 0x56 returns what
+    // 0x55 leaves, and 0x55 0x50's, two more.
     let table = |address: u64| match address {
+        0x50..=0x53 => Some(body(paths(
+            false,
+            false,
+            &[address + 1],
+            false,
+            false,
+            &[address + 1],
+        ))),
+        0x54 => Some(body(paths(true, false, &[], false, true, &[]))),
+        0x55 => Some(body(paths(false, false, &[0x50], false, false, &[0x50]))),
+        0x56 => Some(body(paths(false, false, &[0x55], false, false, &[0x55]))),
+        0x28 => Some(body(through_slot(0x98))),
+        0x29 => Some(body(through_slot(0x97))),
         0xa => Some(body(paths(true, false, &[], false, true, &[]))),
         0xb => Some(body(paths(false, true, &[], false, false, &[]))),
         0xc => Some(body(paths(false, false, &[], false, false, &[]))),
@@ -601,5 +625,10 @@ fn float_results_are_kept_only_where_nothing_uses_the_register() {
     assert_eq!(xmm0(0x25), Some((0, 0)));
     assert_eq!(xmm0(0x26), Some((0, 1)));
     assert_eq!(xmm0(0x27), Some((0, 1)));
+    assert_eq!(xmm0(0x28), Some((0, 1)));
+    assert_eq!(xmm0(0x29), Some((1, 0)));
+    assert_eq!(MAX_RESULT_DEPTH, 5);
+    assert_eq!(xmm0(0x50), Some((1, 0)));
+    assert_eq!(xmm0(0x56), Some((0, 0)));
     assert_eq!(xmm0(0x13), None);
 }

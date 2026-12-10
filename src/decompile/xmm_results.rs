@@ -54,7 +54,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::calls::{ArgPlace, CallTable};
-use super::hir::{Function, Issue, IssueKind, MAX_ISSUES, Terminator};
+use super::hir::{Function, Issue, IssueKind, MAX_ISSUES, Op, RetLoc, Terminator};
+use crate::callee_effects::pointer_slot;
 use crate::ir::{ControlTarget, Effect, FunctionIr, InstructionIr, LiftStatus};
 use crate::ssa::{Variable, effect_variables};
 
@@ -602,7 +603,8 @@ pub(crate) fn returns_across_kept_calls(ir: &FunctionIr, kept: &BTreeSet<u64>, s
     }
 }
 
-/// At each direct call of `ir`, the result registers (bit 0 for XMM0, bit
+/// At each direct call of `ir`, by target, and each call through an import
+/// slot, by slot ([`call_slot`]), the result registers (bit 0 for XMM0, bit
 /// 1 for XMM1 under System V) whose value after the call some path may
 /// read before writing it: an instruction reads it, a later call may take
 /// it as an argument, a return or a jump out of the function may hand it
@@ -620,16 +622,20 @@ pub(crate) fn results_read_after_calls(ir: &FunctionIr, abi: Abi) -> BTreeMap<u6
         .map(|(position, block)| (block.start, position))
         .collect();
     let calls = |instruction: &InstructionIr| {
-        instruction.effects.iter().find_map(|effect| match effect {
-            Effect::Call {
-                target: ControlTarget::Direct { address },
-            }
-            | Effect::AbiCall {
-                target: ControlTarget::Direct { address },
-                ..
-            } => Some(*address),
-            _ => None,
-        })
+        instruction
+            .effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Call {
+                    target: ControlTarget::Direct { address },
+                }
+                | Effect::AbiCall {
+                    target: ControlTarget::Direct { address },
+                    ..
+                } => Some(*address),
+                _ => None,
+            })
+            .or_else(|| call_slot(instruction))
     };
     // Live result registers at each block's start, grown to a fixed point.
     let mut live_in = vec![0u16; ir.blocks.len()];
@@ -724,6 +730,10 @@ pub struct ResultPaths {
     /// direct jumps out of its code, wherever they stand. The first
     /// [`MAX_CALLEES`] of them, with `unknown` set, when there are more.
     pub callees: Vec<u64>,
+    /// Of the whole function: the pointer slots at fixed addresses (import
+    /// slots) it calls or jumps through. What such a call leaves is the
+    /// import's, which only the import's name tells.
+    pub slots: Vec<u64>,
 }
 
 /// Distinct functions one [`ResultPaths`] names in `via` at most.
@@ -739,6 +749,7 @@ impl ResultPaths {
         unknown: false,
         writes: false,
         callees: Vec::new(),
+        slots: Vec::new(),
     };
     const ENTRY: Self = Self {
         written: false,
@@ -747,6 +758,7 @@ impl ResultPaths {
         unknown: false,
         writes: false,
         callees: Vec::new(),
+        slots: Vec::new(),
     };
     const UNKNOWN: Self = Self {
         written: false,
@@ -755,6 +767,7 @@ impl ResultPaths {
         unknown: true,
         writes: false,
         callees: Vec::new(),
+        slots: Vec::new(),
     };
 
     fn via(address: u64) -> Self {
@@ -800,10 +813,16 @@ impl ResultPaths {
 /// [`ResultPaths`] of XMM0 and XMM1 at the returns of `ir` (XMM1 is
 /// followed under System V only; under Microsoft x64 it is unknown). A
 /// direct jump out of the function hands on what its destination leaves;
-/// a jump through a pointer out of it (an import thunk), or a return
-/// through a return address the function overwrote (a retpoline), is the
-/// convention's. Paths that do not return (a call that does not, a trap)
-/// add nothing. A graph that is not complete, or a fixed point not reached
+/// a call or jump through an import slot what the import leaves (`via` the
+/// slot); a jump through another pointer out of it, or a return through a
+/// return address the function overwrote (a retpoline, or a return
+/// `moved` onto a slot the function stores into, [`moved_returns`]), is
+/// the convention's: the registers are written. A return moved onto a slot
+/// it does not store into goes where nothing in the function says: its
+/// paths are unknown. A call of one of `pops` (a routine that returns
+/// through its caller's return address, [`pops_to_caller`]) is the
+/// function's own return, with the registers as they are. Paths that do
+/// not return (a call that does not, a trap) add nothing. A graph that is not complete, or a fixed point not reached
 /// within the pass limit, gives unknown paths; [`ResultPaths::writes`] is
 /// still read from the code found.
 ///
@@ -817,6 +836,8 @@ pub(crate) fn result_paths(
     graph_complete: bool,
     pads: Option<(&FunctionIr, bool)>,
     abi: Abi,
+    moved: &BTreeMap<u64, bool>,
+    pops: &BTreeSet<u64>,
 ) -> [ResultPaths; 2] {
     let registers = match abi {
         Abi::Microsoft => 1,
@@ -824,6 +845,7 @@ pub(crate) fn result_paths(
     };
     let mut writes = 0u16;
     let mut callees: Vec<u64> = Vec::new();
+    let mut slots: Vec<u64> = Vec::new();
     let mut pads_unknown = pads.is_some_and(|(_, complete)| !complete);
     let body: BTreeSet<u64> = ir
         .blocks
@@ -844,6 +866,12 @@ pub(crate) fn result_paths(
         {
             writes |= 0b11;
         }
+        if let Some(slot) = block.instructions.last().and_then(jump_slot)
+            && block.successors.is_empty()
+            && !slots.contains(&slot)
+        {
+            slots.push(slot);
+        }
         for instruction in &block.instructions {
             match step(instruction, ir.schema_version, &Sites::NONE) {
                 Step::Plain {
@@ -860,13 +888,21 @@ pub(crate) fn result_paths(
                         } => Some(*address),
                         _ => None,
                     });
-                    match direct {
-                        Some(address) => {
+                    match (direct, call_slot(instruction)) {
+                        // The function's own return: the routine writes
+                        // nothing.
+                        (Some(address), _) if pops.contains(&address) => {}
+                        (Some(address), _) => {
                             if !callees.contains(&address) {
                                 callees.push(address);
                             }
                         }
-                        None => writes |= 0b11,
+                        (None, Some(slot)) => {
+                            if !slots.contains(&slot) {
+                                slots.push(slot);
+                            }
+                        }
+                        (None, None) => writes |= 0b11,
                     }
                 }
                 Step::Unknown => pads_unknown |= pad,
@@ -893,11 +929,15 @@ pub(crate) fn result_paths(
     // all keep the register says nothing.
     let too_many = callees.len() > MAX_CALLEES;
     callees.truncate(MAX_CALLEES);
+    slots.sort_unstable();
+    let too_many = too_many || slots.len() > MAX_CALLEES;
+    slots.truncate(MAX_CALLEES);
     let with_writes = |mut paths: [ResultPaths; 2]| {
         for (register, slot) in paths.iter_mut().enumerate().take(registers) {
             slot.writes = writes & (1 << register) != 0;
             slot.unknown |= pads_unknown || too_many;
             slot.callees = callees.clone();
+            slot.slots = slots.clone();
         }
         if registers < 2 {
             paths[1] = ResultPaths::UNKNOWN;
@@ -916,11 +956,11 @@ pub(crate) fn result_paths(
         .collect();
     let mut held_in: Vec<Option<[ResultPaths; 2]>> = vec![None; ir.blocks.len()];
     held_in[0] = Some([ResultPaths::ENTRY, ResultPaths::ENTRY]);
-    let mut out = [ResultPaths::default(), ResultPaths::default()];
+    let mut out: [ResultPaths; 2] = Default::default();
     let mut settled = false;
     for _ in 0..MAX_PASSES {
         let mut changed = false;
-        out = [ResultPaths::default(), ResultPaths::default()];
+        out = Default::default();
         for (position, block) in ir.blocks.iter().enumerate() {
             let Some(mut held) = held_in[position].clone() else {
                 continue;
@@ -930,19 +970,13 @@ pub(crate) fn result_paths(
                     // An instruction lifted in part may write a register
                     // its effects do not list. (A call is lifted in part
                     // too: what it leaves is its target's.)
-                    Step::Plain { writes, .. } if instruction.status != LiftStatus::Exact => {
-                        for (register, slot) in held.iter_mut().enumerate() {
-                            *slot = if writes & (1 << register) != 0 {
-                                ResultPaths::WRITTEN
-                            } else {
-                                slot.touched()
-                            };
-                        }
-                    }
                     Step::Plain { writes, .. } => {
+                        let exact = instruction.status == LiftStatus::Exact;
                         for (register, slot) in held.iter_mut().enumerate() {
                             if writes & (1 << register) != 0 {
                                 *slot = ResultPaths::WRITTEN;
+                            } else if !exact {
+                                *slot = slot.touched();
                             }
                         }
                     }
@@ -953,11 +987,27 @@ pub(crate) fn result_paths(
                             }
                             _ => None,
                         });
-                        let left = match target {
-                            Some(ControlTarget::Direct { address }) => ResultPaths::via(*address),
-                            _ => ResultPaths::WRITTEN,
+                        held = match (target, call_slot(instruction)) {
+                            // The function's own return, through a routine
+                            // that pops the address this call pushed.
+                            (Some(ControlTarget::Direct { address }), _)
+                                if pops.contains(address) =>
+                            {
+                                for (slot, value) in out.iter_mut().zip(&held) {
+                                    slot.join(value);
+                                }
+                                held
+                            }
+                            (Some(ControlTarget::Direct { address }), _) => {
+                                let left = ResultPaths::via(*address);
+                                [left.clone(), left]
+                            }
+                            (_, Some(slot)) => {
+                                let left = ResultPaths::via(slot);
+                                [left.clone(), left]
+                            }
+                            _ => [ResultPaths::WRITTEN, ResultPaths::WRITTEN],
                         };
-                        held = [left.clone(), left];
                     }
                     Step::Unknown => {
                         for slot in &mut held {
@@ -973,15 +1023,22 @@ pub(crate) fn result_paths(
                     .any(|effect| matches!(effect, Effect::Return { .. }))
             });
             // A return through an overwritten return address is a jump
-            // through a pointer.
-            let (returns, through_pointer) =
-                if returns && overwrites_return_address(&block.instructions) {
-                    (false, true)
-                } else {
-                    (returns, false)
-                };
+            // through a pointer; one through a slot the function does not
+            // store into goes where nothing here says.
+            let moved_to = last.and_then(|last| moved.get(&last.address).copied());
+            let (returns, through_pointer, elsewhere) = if returns
+                && (overwrites_return_address(&block.instructions) || moved_to == Some(true))
+            {
+                (false, true, false)
+            } else if returns && moved_to == Some(false) {
+                (false, false, true)
+            } else {
+                (returns, false, false)
+            };
             // Jumps out of the function, conditional ones included.
-            let leaves: Vec<ResultPaths> = last
+            let pointer = [ResultPaths::WRITTEN, ResultPaths::WRITTEN];
+            let nowhere = [ResultPaths::UNKNOWN, ResultPaths::UNKNOWN];
+            let leaves: Vec<[ResultPaths; 2]> = last
                 .map(|last| {
                     last.effects
                         .iter()
@@ -990,12 +1047,19 @@ pub(crate) fn result_paths(
                                 ControlTarget::Direct { address }
                                     if !index.contains_key(address) =>
                                 {
-                                    Some(ResultPaths::via(*address))
+                                    let left = ResultPaths::via(*address);
+                                    Some([left.clone(), left])
                                 }
                                 ControlTarget::Indirect { .. }
                                     if condition.is_none() && block.successors.is_empty() =>
                                 {
-                                    Some(ResultPaths::WRITTEN)
+                                    Some(match jump_slot(last) {
+                                        Some(slot) => {
+                                            let left = ResultPaths::via(slot);
+                                            [left.clone(), left]
+                                        }
+                                        None => pointer.clone(),
+                                    })
                                 }
                                 _ => None,
                             },
@@ -1011,10 +1075,11 @@ pub(crate) fn result_paths(
             }
             for left in leaves
                 .iter()
-                .chain(through_pointer.then_some(&ResultPaths::WRITTEN))
+                .chain(through_pointer.then_some(&pointer))
+                .chain(elsewhere.then_some(&nowhere))
             {
-                for slot in &mut out {
-                    slot.join(left);
+                for (slot, value) in out.iter_mut().zip(left) {
+                    slot.join(value);
                 }
             }
             for next in block
@@ -1057,6 +1122,46 @@ pub(crate) fn returns_through_stored_addresses(ir: &FunctionIr) -> Vec<u64> {
         .collect()
 }
 
+/// The calls of `ir` whose return goes into a speculation trap: a block
+/// of only `pause` and `lfence` that jumps to itself. A return thunk and a
+/// retpoline make such a call, and their callee returns elsewhere (through
+/// the address the call pushed popped, or one it stored): the call is
+/// `ir`'s own return, or a jump through a pointer. By instruction address.
+pub(crate) fn calls_into_traps(ir: &FunctionIr) -> Vec<u64> {
+    let trap = |start: u64| {
+        ir.blocks
+            .iter()
+            .find(|block| block.start == start)
+            .is_some_and(|block| {
+                block.successors == [start]
+                    && block.instructions.split_last().is_some_and(|(last, rest)| {
+                        last.effects.iter().any(|effect| {
+                            matches!(
+                                effect,
+                                Effect::Branch {
+                                    target: ControlTarget::Direct { address },
+                                    condition: None,
+                                } if *address == start
+                            )
+                        }) && rest.iter().all(|instruction| {
+                            matches!(instruction.bytes.as_str(), "f390" | "0faee8")
+                        })
+                    })
+            })
+    };
+    ir.blocks
+        .iter()
+        .filter_map(|block| {
+            let last = block.instructions.last()?;
+            let calls = last
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }));
+            (calls && matches!(block.successors[..], [next] if trap(next))).then_some(last.address)
+        })
+        .collect()
+}
+
 /// Whether `instruction` jumps, unconditionally, through a pointer it
 /// loads from `[base + displacement]` (no index): a call through a pointer
 /// in tail position, such as a virtual call. A jump table's dispatch
@@ -1074,10 +1179,183 @@ fn jumps_through_pointer(instruction: &InstructionIr) -> bool {
             } if matches!(
                 location.as_ref(),
                 Location::Memory { address, bits: 64 }
-                    if address.base.is_some() && address.index.is_none() && address.segment.is_none()
+                    if address.base.is_some()
+                        && address.index.is_none()
+                        && address.segment.is_none()
+                        && address.absolute.is_none()
             )
         )
     })
+}
+
+/// The slot a call through a pointer at a fixed address loads its target
+/// from ([`pointer_slot`]).
+pub(crate) fn call_slot(instruction: &InstructionIr) -> Option<u64> {
+    instruction.effects.iter().find_map(|effect| match effect {
+        Effect::Call { target } | Effect::AbiCall { target, .. } => pointer_slot(target),
+        _ => None,
+    })
+}
+
+/// The slot an unconditional jump through a pointer at a fixed address
+/// loads its target from ([`pointer_slot`]).
+fn jump_slot(instruction: &InstructionIr) -> Option<u64> {
+    instruction.effects.iter().find_map(|effect| match effect {
+        Effect::Branch {
+            target,
+            condition: None,
+        } => pointer_slot(target),
+        _ => None,
+    })
+}
+
+/// Whether `instruction` may change what a System V call left in the
+/// result registers (RAX, RDX, XMM0, XMM1): it writes one of them, calls,
+/// or has an effect whose writes are not listed.
+pub(crate) fn may_change_results(instruction: &InstructionIr, schema_version: u32) -> bool {
+    const RESULTS: [&str; 4] = ["rax", "rdx", "xmm0", "xmm1"];
+    let result = |name: &str| RESULTS.contains(&name);
+    instruction.status != LiftStatus::Exact
+        || instruction.effects.iter().any(|effect| match effect {
+            Effect::Call { .. } | Effect::AbiCall { .. } | Effect::Opaque { .. } => true,
+            Effect::BoundedOpaque { registers, .. } => registers.iter().any(|name| result(name)),
+            _ => effect_variables(effect, schema_version).is_none_or(|(_, written)| {
+                written
+                    .iter()
+                    .any(|variable| matches!(variable, Variable::Register { root } if result(root)))
+            }),
+        })
+}
+
+/// The returns of `function` (x86-64) that may go through a return address
+/// other than the one the caller pushed, each with whether something the
+/// function stores may be that address: the function stores into the
+/// eight bytes of its return address (at the entry stack pointer, as an
+/// offset of it however it is computed), anywhere, so each of its returns
+/// may read what it stored (a retpoline does so, a jump through a pointer
+/// the text does not show); or the stack pointer at the return is a known
+/// offset from the entry one other than 0, so the return reads another
+/// slot: one the function stores into, or one it does not (a return
+/// thunk's frame pop, whose return is its caller's).
+pub(crate) fn moved_returns(function: &Function) -> BTreeMap<u64, bool> {
+    let mut found = BTreeMap::new();
+    let Some(sp) = function
+        .vars
+        .iter()
+        .position(|var| matches!(&var.variable, Variable::Register { root } if root == "rsp"))
+    else {
+        return found;
+    };
+    let sp = sp as super::hir::VarId;
+    let offset = |value| super::calls::entry_stack_offset(function, value, sp);
+    // The bytes each store writes, as offsets of the entry stack pointer.
+    let stores: Vec<(i64, i64)> = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.body)
+        .filter_map(|&id| {
+            let Op::Store { addr, v, .. } = &function.value(id).op else {
+                return None;
+            };
+            let bytes = i64::from(function.value(*v).bits.div_ceil(8)).max(1);
+            offset(*addr).map(|start| (start, start.saturating_add(bytes)))
+        })
+        .collect();
+    let stored = |slot: i64| {
+        stores
+            .iter()
+            .any(|&(start, end)| start < slot.saturating_add(8) && end > slot)
+    };
+    let entry_slot = stored(0);
+    for block in &function.blocks {
+        let Terminator::Return {
+            values,
+            target: None,
+            ..
+        } = &block.term
+        else {
+            continue;
+        };
+        let moved = values.iter().find_map(|&(loc, value)| {
+            (loc == RetLoc::Preserved(sp))
+                .then(|| offset(value))
+                .flatten()
+                .filter(|&offset| offset != 0)
+        });
+        let address = block
+            .insn_count
+            .checked_sub(1)
+            .and_then(|last| function.insns.get((block.first_insn + last) as usize))
+            .map(|insn| insn.address);
+        let Some(address) = address else {
+            continue;
+        };
+        if entry_slot {
+            found.insert(address, true);
+        } else if let Some(moved) = moved {
+            found.insert(address, stored(moved));
+        }
+    }
+    found
+}
+
+/// Whether `function` (x86-64) only discards the return address its
+/// caller's call pushed and returns through the one above it: one block,
+/// no store, no call, no register written but RSP, and a return with the
+/// stack pointer eight bytes above the entry one. A return thunk calls
+/// such a routine (`call L; pause; lfence; jmp; L: lea rsp, [rsp + 8];
+/// ret`): the call is the thunk's own return, with every register as it
+/// was.
+pub(crate) fn pops_to_caller(function: &Function, ir: &FunctionIr) -> bool {
+    let Some(sp) = function
+        .vars
+        .iter()
+        .position(|var| matches!(&var.variable, Variable::Register { root } if root == "rsp"))
+    else {
+        return false;
+    };
+    let sp = sp as super::hir::VarId;
+    let [block] = &function.blocks[..] else {
+        return false;
+    };
+    let Terminator::Return {
+        values,
+        target: None,
+        ..
+    } = &block.term
+    else {
+        return false;
+    };
+    let quiet = block.body.iter().all(|&id| {
+        !matches!(
+            function.value(id).op,
+            Op::Store { .. } | Op::Call(_) | Op::OpaqueEffect { .. } | Op::Intrinsic { .. }
+        )
+    }) && ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .all(|instruction| {
+            instruction.status == LiftStatus::Exact
+                && instruction.effects.iter().all(|effect| match effect {
+                    Effect::Call { .. }
+                    | Effect::AbiCall { .. }
+                    | Effect::Opaque { .. }
+                    | Effect::BoundedOpaque { .. } => false,
+                    _ => effect_variables(effect, ir.schema_version).is_some_and(|(_, written)| {
+                        written.iter().all(|variable| match variable {
+                            Variable::Register { root } => root == "rsp",
+                            Variable::Flags => true,
+                            _ => false,
+                        })
+                    }),
+                })
+        });
+    quiet
+        && values.iter().any(|&(loc, value)| {
+            loc == RetLoc::Preserved(sp)
+                && super::calls::entry_stack_offset(function, value, sp) == Some(8)
+        })
 }
 
 /// Whether the block's last instruction returns through a return address
