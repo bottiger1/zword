@@ -7,3 +7,4 @@ strip frame_walk.so
 clang -O2 -shared -fPIC -fvisibility=hidden -o layout_chain.so layout_chain.c
 clang++ -O2 -shared -fPIC -o eh_arms.so eh_arms.cpp
 g++ -O2 -shared -fPIC -o eh_arms_gcc.so eh_arms.cpp
+python3 shared_lsda_gen.py 64 > shared_lsda.s; gcc -shared -nostdlib -Wl,--eh-frame-hdr -o shared_lsda.so shared_lsda.s; rm shared_lsda.s

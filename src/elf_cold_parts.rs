@@ -149,7 +149,10 @@ fn lsda_reads(lsda: &BTreeMap<u64, (u64, u64)>) -> Vec<(u64, Option<u64>, Vec<u6
 /// data area, by the row's start. A table that does not parse, or whose
 /// bytes cannot be read, is left out. Each LSDA is read once, however many
 /// rows name it, so the bytes read are those of the distinct tables: at
-/// most the span up to the last one, and [`MAX_LSDA_BYTES`] past it.
+/// most the span up to the last one, and [`MAX_LSDA_BYTES`] past it. Each
+/// owner keeps only the rows over its own code (the unwinder looks a row up
+/// by an address the unwind row covers), so the rows kept are bounded by
+/// the code and the number of unwind rows, however many rows share a table.
 pub(crate) fn call_site_tables(image: &Image) -> BTreeMap<u64, crate::lsda::CallSiteTable> {
     let facts = image.unwind_facts();
     let mut tables = BTreeMap::new();
@@ -160,6 +163,9 @@ pub(crate) fn call_site_tables(image: &Image) -> BTreeMap<u64, crate::lsda::Call
         for owner in owners {
             if let Some(mut table) = crate::lsda::parse(&bytes, lsda, owner, next) {
                 table.file_offset = file_offset;
+                if let Some(&(end, _)) = facts.lsda.get(&owner) {
+                    table.keep_within(owner, end);
+                }
                 tables.insert(owner, table);
             }
         }
@@ -289,6 +295,28 @@ mod tests {
         assert!(pads >= 1200, "{pads}");
         let (offset, length) = *table.row_bytes.last().unwrap();
         assert!(offset + length > crate::image::MAX_MAPPED_BYTE_READ);
+    }
+
+    /// `tests/fixtures/r3fix/shared_lsda.so`: 64 one-byte functions whose
+    /// unwind rows all name one table of 4,095 one-byte call-site rows.
+    /// Each function keeps the one row over its own byte, not all 4,095:
+    /// the rows kept grow with the code, not with functions times rows.
+    #[test]
+    fn functions_sharing_one_table_keep_only_the_rows_over_their_code() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/r3fix/shared_lsda.so");
+        let image = Image::open(&path).unwrap();
+        let tables = call_site_tables(&image);
+        assert_eq!(tables.len(), 64);
+        for (&owner, table) in &tables {
+            assert_eq!(table.rows.len(), 1, "{owner:#x}");
+            assert_eq!(table.row_bytes.len(), 1, "{owner:#x}");
+            assert_eq!((table.rows[0].start, table.rows[0].end), (owner, owner + 1));
+            // After the header: two omitted encodings, the call-site
+            // encoding and the table length (three bytes, as the assembler
+            // wrote it).
+            assert_eq!(table.row_bytes[0], (6, 4));
+        }
     }
 
     /// Many rows naming one LSDA read it once, bounded by the next distinct

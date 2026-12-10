@@ -64,6 +64,27 @@ pub(crate) struct CallSiteTable {
 }
 
 impl CallSiteTable {
+    /// Keep only the rows over code in `start..end` (a row of no length
+    /// when it lies there): the rows the unwinder can find for an address
+    /// of that range.
+    pub fn keep_within(&mut self, start: u64, end: u64) {
+        let over = |row: &CallSite| {
+            row.start < end && (row.end > start || (row.start == row.end && row.start >= start))
+        };
+        if self.rows.iter().all(over) {
+            return;
+        }
+        let (rows, row_bytes) = self
+            .rows
+            .iter()
+            .zip(&self.row_bytes)
+            .filter(|(row, _)| over(row))
+            .map(|(&row, &bytes)| (row, bytes))
+            .unzip();
+        self.rows = rows;
+        self.row_bytes = row_bytes;
+    }
+
     /// The distinct landing pads, ascending, each with whether every row
     /// that lands there is a cleanup (action 0).
     pub fn landing_pads(&self) -> Vec<(u64, bool)> {
