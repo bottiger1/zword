@@ -12,3 +12,4 @@ g++ -O2 -shared -fPIC -o over_gcc.so over.cpp
 python3 shared_lsda_gen.py 64 > shared_lsda.s; gcc -shared -nostdlib -Wl,--eh-frame-hdr -o shared_lsda.so shared_lsda.s; rm shared_lsda.s
 clang++ -O2 -shared -fPIC -o eh_result.so eh_result.cpp
 g++ -O2 -shared -fPIC -o many.so many.cpp
+python3 budget_gen.py 800 > budget.cpp; g++ -O1 -shared -fPIC -o budget.so budget.cpp; rm budget.cpp

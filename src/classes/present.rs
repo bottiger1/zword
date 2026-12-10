@@ -91,11 +91,26 @@ pub fn finish(
     // The class model needs the reference index, built within the call's
     // budget: when the budget ended first, the layer is left out and the
     // answer says so, rather than showing what the model gives without
-    // the index.
-    if session.references_pending() && shaped.is_object() && shaped.get("classes").is_none() {
-        shaped["classes"] = json!({
-            "status": "preparing",
-            "note": "The class layer (virtual calls, class-typed declarations) is left out: the \
+    // the index. What the layer gives without the index (a signature read
+    // from the function's own symbol) stays, and the answer still says the
+    // rest is left out.
+    if session.references_pending() && shaped.is_object() {
+        let classes = shaped
+            .as_object_mut()
+            .expect("an object")
+            .entry("classes")
+            .or_insert_with(|| json!({}));
+        if let Some(classes) = classes.as_object_mut() {
+            classes.insert("status".into(), json!("preparing"));
+            let key = if classes.contains_key("note") {
+                "left_out"
+            } else {
+                "note"
+            };
+            classes.insert(
+                key.into(),
+                json!(
+                    "The class layer (virtual calls, class-typed declarations) is left out: the \
                      reference index it needs was not built within the time budget. Ask again to \
                      continue building it."
                 ),

@@ -6774,3 +6774,42 @@ fn a_cut_overrider_list_says_at_least_how_many_more() {
     assert!(json.contains("\"overriders_incomplete\":true"), "{answer}");
 }
 
+/// budget.cpp: the class layer of a function whose signature its own
+/// mangled name gives is still left out while the reference index is
+/// being built, and the text says so on every such answer.
+#[test]
+fn the_text_says_the_class_layer_is_left_out_also_for_a_mangled_function() {
+    let cold = Cold::new("r3fix-budget-mangled", &r3fix("budget.so"));
+    let store = cold.store("store");
+    let notice = "// classes: left out (the reference index was not built within the time budget";
+    let mut left_out = 0;
+    let finished = loop {
+        assert!(left_out < 12, "preparation must finish");
+        let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+            .args([
+                "decompile",
+                cold.path.as_str(),
+                "_Z11call_weightP6Animal",
+                "--budget-ms",
+                "0",
+                "--text",
+                "--store",
+            ])
+            .arg(&store)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        if text.trim_start().starts_with('{') {
+            continue;
+        }
+        if text.contains("// virtual") {
+            assert!(!text.contains(notice), "{text}");
+            break text;
+        }
+        assert!(text.starts_with(notice), "{text}");
+        left_out += 1;
+    };
+    assert!(left_out > 0, "{finished}");
+}
+
