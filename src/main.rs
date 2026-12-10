@@ -445,11 +445,16 @@ struct OneCallTarget {
     /// nothing is downloaded. Defaults to ZWORD_SYMBOL_PATH.
     #[arg(long)]
     symbol_path: Option<String>,
-    /// Decompile without searching for or loading a PE's PDB (by default
-    /// one matching the image's GUID and age is loaded from the symbol path
-    /// or the input's directory).
-    #[arg(long)]
+    /// Decompile without searching for a PE's PDB (by default one matching
+    /// the image's GUID and age is looked for on the symbol path and in the
+    /// input's directory and reported, not loaded).
+    #[arg(long, conflicts_with = "pdb")]
     no_pdb: bool,
+    /// Load the matching PDB found for a PE before decompiling (as
+    /// types-load does). It stays loaded: every later answer and sweep row
+    /// of the image prints with it.
+    #[arg(long)]
+    pdb: bool,
     /// The pseudocode budget of a decompile answer, for annotated lines.
     #[arg(skip)]
     annotated_bytes: Option<usize>,
@@ -488,7 +493,7 @@ impl OneCallTarget {
                 .map(|anchor| (anchor.path().to_owned(), anchor)),
             import_roots: Vec::new(),
         };
-        symbols::auto_load(session, &search, &self.store)
+        symbols::auto_load(session, &search, &self.store, self.pdb)
     }
 
     /// Resolve the target, run one task, and print its JSON result with the

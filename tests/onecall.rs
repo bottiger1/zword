@@ -6640,3 +6640,43 @@ fn the_default_text_of_a_partial_function_starts_with_its_reason() {
     assert_eq!(row.lines().next(), Some(first), "{row}");
 }
 
+/// A decompile by path finds a PE's matching PDB beside it and reports it,
+/// and loads it only when asked (`--pdb`): an answer never changes what a
+/// later sweep row of the image prints, so the same sweep export gives the
+/// same rows before and after a decompile, and changes only after `--pdb`.
+#[test]
+fn a_decompile_loads_the_pdb_beside_its_input_only_when_asked() {
+    let pdb = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/types/pdb");
+    let cold = Cold::new(
+        "onecall-pdb-on-request",
+        &fs::read(pdb.join("t64.exe")).unwrap(),
+    );
+    fs::copy(
+        pdb.join("t64.pdb"),
+        Path::new(&cold.path).with_file_name("t64.pdb"),
+    )
+    .unwrap();
+    let before = sweep_export_with(&cold, "store", "before.tsv", &[]);
+    let store = cold.store("store");
+    // `helper` (named by the PDB only).
+    let found = ok(&store, &["decompile", &cold.path, "0x1400011c0"]);
+    assert_eq!(found["pdb"]["state"], "matched", "{found}");
+    assert!(
+        !found["pseudocode"]
+            .as_str()
+            .unwrap()
+            .contains("struct Node"),
+        "{found}"
+    );
+    assert_eq!(sweep_export_with(&cold, "store", "after.tsv", &[]), before);
+    let loaded = ok(&store, &["decompile", &cold.path, "0x1400011c0", "--pdb"]);
+    assert_eq!(loaded["pdb"]["state"], "loaded", "{loaded}");
+    assert!(
+        loaded["pseudocode"]
+            .as_str()
+            .unwrap()
+            .contains("int __cdecl helper(int x, struct Node *n)"),
+        "{loaded}"
+    );
+    assert_ne!(sweep_export_with(&cold, "store", "loaded.tsv", &[]), before);
+}

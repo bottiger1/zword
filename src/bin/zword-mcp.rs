@@ -1769,10 +1769,15 @@ impl State {
         }
     }
 
-    /// The `pdb` reply block of a decompile: find, match and load the PE's
+    /// The `pdb` reply block of a decompile: find, match and (when `load`) load the PE's
     /// PDB from the symbol path, the input's directory (`input`, the
     /// admitted path), or the record's own path inside a configured root.
-    fn auto_pdb(&self, session: &onecall::Session<'_>, input: Option<&str>) -> Option<Value> {
+    fn auto_pdb(
+        &self,
+        session: &onecall::Session<'_>,
+        input: Option<&str>,
+        load: bool,
+    ) -> Option<Value> {
         if self.capsule_lease.is_some() {
             return None;
         }
@@ -1785,7 +1790,7 @@ impl State {
                 .map(|(directory, anchor)| (directory.to_owned(), anchor)),
             import_roots: anchor.into_iter().collect(),
         };
-        zword::types::symbols::auto_load(session, &search, &self.store)
+        zword::types::symbols::auto_load(session, &search, &self.store, load)
     }
 
     /// The `pdb` block of inspect_artifact: what the symbol path holds for
@@ -4059,7 +4064,7 @@ struct DecompileOneCallRequest {
     #[doc = " Apply saved types (define_types, apply_type, load_debug_info):"]
     #[doc = " field names, parameter names, prototypes. Defaults to true."]
     types: Option<bool>,
-    /// PE: load a matching local PDB first (default true); see reply pdb.
+    /// PE: report a local PDB; true loads it (it stays); false skips.
     pdb: Option<bool>,
     /// Accepted for compatibility: the pseudocode has every comment by default.
     #[serde(default)]
@@ -4985,8 +4990,12 @@ impl Zword {
         let readable = tool == "decompile" && arguments["readable"] == true;
         let quiet = readable;
         let verbose = tool == "decompile" && arguments["verbose"] == true;
-        // decompile finds and loads a PE's PDB first (pdb false skips it).
-        let pdb = (tool == "decompile").then(|| arguments["pdb"] != false);
+        // decompile finds a PE's PDB first and loads it only when pdb is
+        // true (pdb false skips the search).
+        let pdb = (tool == "decompile").then(|| match arguments["pdb"].as_bool() {
+            Some(false) => None,
+            load => Some(load == Some(true)),
+        });
         let mut arguments = arguments;
         if !annotate {
             arguments["annotations"] = json!(false);
@@ -5154,11 +5163,12 @@ impl Zword {
                 });
                 session.retry = retry(&binary_id);
                 let pdb = match pdb {
-                    Some(true) => state.auto_pdb(
+                    Some(Some(load)) => state.auto_pdb(
                         &session,
                         target.as_ref().and_then(|target| target.path.as_deref()),
+                        load,
                     ),
-                    Some(false) => Some(zword::types::symbols::disabled()),
+                    Some(None) => Some(zword::types::symbols::disabled()),
                     None => None,
                 };
                 let mut value =
@@ -10767,8 +10777,8 @@ impl Zword {
         if request.types == Some(false) {
             arguments["types"] = json!(false);
         }
-        if request.pdb == Some(false) {
-            arguments["pdb"] = json!(false);
+        if let Some(pdb) = request.pdb {
+            arguments["pdb"] = json!(pdb);
         }
         if request.verbose {
             arguments["verbose"] = json!(true);
@@ -22404,8 +22414,10 @@ mod tests {
         Ok(())
     }
 
-    /// decompile finds a PE's matching PDB beside the input and loads it
-    /// first; pdb false skips it; inspect_artifact reports it.
+    /// decompile finds a PE's matching PDB beside the input and reports it,
+    /// and loads it first only with pdb true (a loaded PDB changes what
+    /// every later answer prints); pdb false skips it; inspect_artifact
+    /// reports it.
     #[tokio::test]
     async fn decompile_loads_the_matching_pdb_beside_the_input() -> Result<()> {
         let scratch = native_fixtures::Scratch::new("mcp-pdb-auto");
@@ -22460,13 +22472,26 @@ mod tests {
             "{}",
             mismatched["pdb"]
         );
-        // The matching PDB: loaded, then a PDB name resolves.
+        // The matching PDB: found, not loaded, until asked for.
         fs::copy(fixtures.join("t64.pdb"), imports.join("t64.pdb"))?;
-        let helper = structured(
+        let found = structured(
             service
                 .decompile(decompile_request(binary(), named("helper")))
                 .await,
         );
+        ensure!(found["pdb"]["state"] == "matched", "{}", found["pdb"]);
+        ensure!(found["pdb"]["next"].is_string(), "{}", found["pdb"]);
+        let text = found["pseudocode"].as_str().unwrap_or_default();
+        ensure!(!text.contains("struct Node"), "{text}");
+        let again = structured(
+            service
+                .decompile(decompile_request(binary(), named("helper")))
+                .await,
+        );
+        ensure!(again["pseudocode"] == found["pseudocode"], "{again}");
+        let mut load = decompile_request(binary(), named("helper"));
+        load.0.pdb = Some(true);
+        let helper = structured(service.decompile(load).await);
         ensure!(helper["pdb"]["state"] == "loaded", "{}", helper["pdb"]);
         ensure!(helper["pdb"]["import"]["match"]["result"] == "match");
         let text = helper["pseudocode"].as_str().unwrap_or_default();

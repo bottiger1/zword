@@ -625,11 +625,22 @@ fn session_record(session: &Session<'_>) -> Result<Option<std::result::Result<Co
     })))
 }
 
-/// Find, match and load the PDB of the session's image before a
-/// decompile. `None` for an image that is not a PE. Never fails the
-/// caller: a failure is reported as state `failed`.
-pub fn auto_load(session: &Session<'_>, search: &Search<'_>, store_root: &Path) -> Option<Value> {
-    match try_auto_load(session, search, store_root) {
+/// The `next` of a matching PDB a decompile found and did not load.
+pub const LOAD_ON_REQUEST: &str = "decompile with pdb true (CLI --pdb) or types-load loads this PDB; it is not loaded \
+     implicitly, since a loaded PDB changes what every later answer and sweep row of the image prints";
+
+/// Find and match the PDB of the session's image before a decompile, and
+/// load it when `load` (the caller asked for it; loading changes what every
+/// later answer and sweep row of the image prints, so it is never
+/// implicit). `None` for an image that is not a PE. Never fails the caller:
+/// a failure is reported as state `failed`.
+pub fn auto_load(
+    session: &Session<'_>,
+    search: &Search<'_>,
+    store_root: &Path,
+    load: bool,
+) -> Option<Value> {
+    match try_auto_load(session, search, store_root, load) {
         Ok(value) => value,
         Err(error) => Some(json!({
             "state": "failed",
@@ -642,6 +653,7 @@ fn try_auto_load(
     session: &Session<'_>,
     search: &Search<'_>,
     store_root: &Path,
+    load: bool,
 ) -> Result<Option<Value>> {
     let record = match session_record(session)? {
         None => return Ok(None),
@@ -668,6 +680,13 @@ fn try_auto_load(
     }
     drop(set);
     let mut located = locate(&record, search);
+    if !load && let Some(found) = &located.found {
+        let mut value = block(&record, located.state.as_str());
+        value["path"] = json!(found.path.display().to_string());
+        value["next"] = json!(LOAD_ON_REQUEST);
+        add_located(&mut value, &located);
+        return Ok(Some(value));
+    }
     let Some(found) = located.found.take() else {
         let mut value = block(&record, located.state.as_str());
         add_located(&mut value, &located);
@@ -721,7 +740,7 @@ fn try_auto_load(
 }
 
 /// The `pdb` block of an inspection: what a search finds, without loading
-/// (decompile loads it). `set` is the binary's annotation set, when the
+/// (decompile loads it when asked). `set` is the binary's annotation set, when the
 /// store holds one. `None` for an image without a PE CodeView record
 /// reader result (not a PE).
 pub fn inspect(
@@ -752,7 +771,7 @@ pub fn inspect(
     let mut value = block(&record, located.state.as_str());
     if let Some(found) = &located.found {
         value["path"] = json!(found.path.display().to_string());
-        value["next"] = json!("decompile loads this PDB (pdb false skips it)");
+        value["next"] = json!(LOAD_ON_REQUEST);
     }
     add_located(&mut value, &located);
     Some(value)
@@ -775,6 +794,7 @@ pub fn shown(block: Value, brief: bool) -> Value {
         "age",
         "path",
         "already_loaded",
+        "next",
         "reason",
         "message",
     ] {
@@ -1049,20 +1069,29 @@ mod tests {
             ..Default::default()
         };
         // No PDB yet.
-        let none = auto_load(&session, &search, &store_root).unwrap();
+        let none = auto_load(&session, &search, &store_root, true).unwrap();
         assert_eq!(none["state"], "not_found", "{none}");
         // A PDB of another build next to the input: reported, not applied.
         fs::copy(fixture("c64.pdb"), input.join("t64.pdb")).unwrap();
-        let mismatched = auto_load(&session, &search, &store_root).unwrap();
+        let mismatched = auto_load(&session, &search, &store_root, true).unwrap();
         assert_eq!(mismatched["state"], "found_mismatched", "{mismatched}");
         assert!(
             annotations::load(&store_root, &snapshot.binary_id)
                 .unwrap()
                 .is_empty()
         );
-        // The matching PDB: loaded through load_debug_info.
+        // The matching PDB: found and left alone unless asked for, then
+        // loaded through load_debug_info.
         fs::copy(fixture("t64.pdb"), input.join("t64.pdb")).unwrap();
-        let loaded = auto_load(&session, &search, &store_root).unwrap();
+        let found = auto_load(&session, &search, &store_root, false).unwrap();
+        assert_eq!(found["state"], "matched", "{found}");
+        assert_eq!(found["next"], LOAD_ON_REQUEST, "{found}");
+        assert!(
+            annotations::load(&store_root, &snapshot.binary_id)
+                .unwrap()
+                .is_empty()
+        );
+        let loaded = auto_load(&session, &search, &store_root, true).unwrap();
         assert_eq!(loaded["state"], "loaded", "{loaded}");
         assert_eq!(loaded["import"]["match"]["result"], "match", "{loaded}");
         assert_eq!(loaded["import"]["provenance"], "debug_info");
@@ -1070,7 +1099,7 @@ mod tests {
         let (_, entry) = set.kind(type_store::DEBUG_FILE).next().unwrap();
         assert_eq!(entry.value["identity"]["pdb_guid"], loaded["guid"]);
         // Again: already loaded, no second import.
-        let again = auto_load(&session, &search, &store_root).unwrap();
+        let again = auto_load(&session, &search, &store_root, false).unwrap();
         assert_eq!(again["already_loaded"], true, "{again}");
         assert_eq!(
             annotations::load(&store_root, &snapshot.binary_id)
