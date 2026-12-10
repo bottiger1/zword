@@ -805,6 +805,37 @@ fn code_two_landing_pads_reach_is_shown_once() {
         "{text}"
     );
 
+    // Pads that go on in the body's own code: the body reaches it too.
+    let mut joined = graph.clone();
+    let cleanup = joined.exception_cleanup.as_mut().unwrap();
+    cleanup.blocks.pop();
+    for block in &mut cleanup.blocks {
+        let last = block.instructions.last_mut().unwrap();
+        last.bytes = format!("eb{:02x}", (JOIN.wrapping_sub(last.address + 2)) as u8);
+        last.successors = vec![JOIN];
+        block.successors = vec![JOIN];
+    }
+    let names: Vec<String> = elf_sections(&joined)
+        .into_iter()
+        .map(|section| section.name)
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "landing_pad_shared_14000100c",
+            "landing_pad_140001020",
+            "landing_pad_140001030"
+        ]
+    );
+    let text = run(&joined).text();
+    assert!(
+        text.contains(
+            "// landing pad code 0x14000100c: code of this function that landing_pad_140001020, landing_pad_140001030 continue in, and that its own body reaches too;"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("only an exception reaches, which"), "{text}");
+
     // A single pad reaching the code keeps it in its own routine.
     graph
         .exception_cleanup

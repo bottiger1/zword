@@ -419,20 +419,37 @@ pub(crate) fn elf_sections(graph: &FunctionGraph) -> Vec<Section> {
             entered.entry(exit.0).or_default().push(section.address);
         }
     }
+    // Code of the function's own body, which its entry reaches.
+    let ordinary: BTreeSet<u64> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .map(|instruction| instruction.address)
+        .collect();
     for section in sections
         .iter_mut()
         .filter(|section| !pads.contains(&section.address))
     {
         let from = entered.get(&section.address).map_or(&[][..], Vec::as_slice);
-        section.notes = vec![
+        let routines = listed(from, |start| {
+            names
+                .get(start)
+                .cloned()
+                .unwrap_or_else(|| format!("0x{start:x}"))
+        });
+        let heading = if ordinary.contains(&section.address) {
             format!(
-                "// landing pad code 0x{:x}: code of this function that only an exception reaches, which {} continue in; shown once, as a routine of its own",
-                section.address,
-                listed(from, |start| names
-                    .get(start)
-                    .cloned()
-                    .unwrap_or_else(|| format!("0x{start:x}")))
-            ),
+                "// landing pad code 0x{:x}: code of this function that {routines} continue in, and that its own body reaches too; shown as a routine of its own",
+                section.address
+            )
+        } else {
+            format!(
+                "// landing pad code 0x{:x}: code of this function that only an exception reaches, which {routines} continue in; shown once, as a routine of its own",
+                section.address
+            )
+        };
+        section.notes = vec![
+            heading,
             "// inferred: it runs in this function's frame after the code of those routines"
                 .to_owned(),
         ];
