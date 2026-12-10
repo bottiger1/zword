@@ -3371,7 +3371,8 @@ mod callee_log {
         /// is one.
         import_no_results: BTreeSet<String>,
         /// `CalleeSource::float_results` answers, by callee entry: the
-        /// written mask, and the kept mask shifted left by 2. Encoded last;
+        /// written mask, the kept mask shifted left by 2 and whether the
+        /// callee returns an integer in bit 4. Encoded last;
         /// the import answers are then written even when empty.
         float_results: BTreeMap<u64, u8>,
     }
@@ -3662,7 +3663,7 @@ mod callee_log {
                 let answers = read_keyed(input, entry, |input| {
                     let answer = input.byte()?;
                     ensure!(
-                        answer < 16 && answer & (answer >> 2) == 0,
+                        answer < 32 && answer & (answer >> 2) & 3 == 0,
                         "callee answer has an invalid float result"
                     );
                     Ok(answer)
@@ -4122,7 +4123,8 @@ mod callee_log {
             let answer = *self.extension.float_results.get(&address)?;
             Some(FloatResults {
                 written: answer & 3,
-                kept: answer >> 2,
+                kept: answer >> 2 & 3,
+                integer: answer & 16 != 0,
             })
         }
 
@@ -4466,11 +4468,12 @@ mod callee_log {
         fn float_results(&self, address: u64, convention: CallConvention) -> Option<FloatResults> {
             let answer = self.inner.float_results(address, convention);
             if let Some(results) = answer {
-                self.log
-                    .borrow_mut()
-                    .extension
-                    .float_results
-                    .insert(address, (results.written & 3) | (results.kept & 3) << 2);
+                self.log.borrow_mut().extension.float_results.insert(
+                    address,
+                    (results.written & 3)
+                        | (results.kept & 3) << 2
+                        | u8::from(results.integer) << 4,
+                );
             }
             answer
         }
@@ -4709,6 +4712,7 @@ mod callee_log_tests {
                     0x9000 => Some(FloatResults {
                         written: 0b01,
                         kept: 0b10,
+                        integer: true,
                     }),
                     0x0800 => Some(FloatResults::default()),
                     _ => None,

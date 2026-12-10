@@ -1841,12 +1841,14 @@ impl CalleeSource for CalleeNames {
                 return Some(super::callee_reads::FloatResults {
                     written: 0b11,
                     kept: 0,
+                    integer: false,
                 });
             }
             Some(Import::StackProbe) => {
                 return Some(super::callee_reads::FloatResults {
                     written: 0,
                     kept: 0b11,
+                    integer: false,
                 });
             }
             None => {}

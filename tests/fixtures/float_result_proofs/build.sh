@@ -13,9 +13,12 @@ printf '\000\000\000\000' |
     dd of="$out/proofs.exe" bs=1 seek=$((pe + 8)) conv=notrunc status=none
 zig cc -target x86_64-linux-gnu -shared -nostdlib -s -Wl,--build-id=none \
     -o "$out/proofs.so" "$here/proofs_elf.s"
-# The shapes of more_elf.s, pads_elf.s and probe_pe.s (see README.md).
+# The shapes of more_elf.s, returns_elf.s, pads_elf.s and probe_pe.s (see
+# README.md).
 zig cc -target x86_64-linux-gnu -shared -nostdlib -s -Wl,--build-id=none \
     -o "$out/more.so" "$here/more_elf.s"
+zig cc -target x86_64-linux-gnu -shared -nostdlib -s -Wl,--build-id=none \
+    -o "$out/returns.so" "$here/returns_elf.s"
 zig cc -target x86_64-linux-gnu -shared -nostdlib -s \
     -Wl,--build-id=none -o "$out/pads.so" "$here/pads_elf.s"
 tmp=$(mktemp -d)
