@@ -39,6 +39,28 @@ pub fn apply_in_worker(limits: &Limits) -> Vec<String> {
     imp::apply_in_worker(limits)
 }
 
+/// End this process when the process `parent` that started it ends, so
+/// that a supervised sweep does not go on after its supervisor is gone.
+/// Linux only; elsewhere nothing is set and this returns false. A parent
+/// that ended before the request ends this process at once.
+pub fn die_with_parent(parent: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: PR_SET_PDEATHSIG takes a signal number; no pointers.
+        let set =
+            unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) } == 0;
+        if set && std::os::unix::process::parent_id() != parent {
+            std::process::exit(1);
+        }
+        set
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = parent;
+        false
+    }
+}
+
 /// How often the parent samples a macOS worker's physical footprint while
 /// it has a call, and while it is idle. Darwin does not enforce
 /// `RLIMIT_DATA`, so this sampling is the memory limit there: a soft bound

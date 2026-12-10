@@ -2415,6 +2415,19 @@ fn parse_focused_args<T: Args>(args: impl Iterator<Item = std::ffi::OsString>) -
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     let (command, store) = parse_command(&args);
+    if let Some(root) = whole_sweep_store(&command) {
+        match std::env::var(zword::sweep::SWEEP_CHILD_ENV) {
+            Err(_) => std::process::exit(supervise_sweep(&args, root)),
+            Ok(_) => {
+                if let Some(parent) = std::env::var(SWEEP_SUPERVISOR_ENV)
+                    .ok()
+                    .and_then(|parent| parent.parse().ok())
+                {
+                    zword::isolation::os_limits::die_with_parent(parent);
+                }
+            }
+        }
+    }
     let result = run_with_store(command, store.as_deref(), &args);
     // A cache entry that named a missing or damaged pack was dropped and
     // the answer rendered again: say so beside the answer.
@@ -2467,6 +2480,73 @@ impl std::fmt::Display for ReadOnlyCapsuleStore {
 }
 
 impl std::error::Error for ReadOnlyCapsuleStore {}
+
+/// The process ID of a supervised sweep's supervisor, in its child's
+/// environment.
+const SWEEP_SUPERVISOR_ENV: &str = "ZWORD_SWEEP_SUPERVISOR";
+
+/// The store of a command that runs a whole sweep in this process. Such a
+/// command runs supervised: see [`supervise_sweep`].
+fn whole_sweep_store(command: &Command) -> Option<&Path> {
+    match command {
+        Command::SweepExport(args) => Some(&args.store),
+        Command::SweepRun {
+            all: true, store, ..
+        } => Some(store),
+        _ => None,
+    }
+}
+
+/// Run this command as a child process and start it again when an
+/// analysis ends it (`zword::sweep::supervise`): the candidate that did is
+/// recorded as failed and the sweep goes on. Returns the exit code.
+fn supervise_sweep(args: &[OsString], root: &Path) -> i32 {
+    let report_error = |error: &dyn std::fmt::Display| {
+        println!(
+            "{}",
+            serde_json::json!({ "status": "error", "message": format!("{error:#}") })
+        );
+        1
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => return report_error(&error),
+    };
+    let supervised = zword::sweep::supervise(
+        root,
+        |generation| {
+            std::process::Command::new(&exe)
+                .args(args.iter().skip(1))
+                .env(zword::sweep::SWEEP_CHILD_ENV, generation.to_string())
+                .env(SWEEP_SUPERVISOR_ENV, std::process::id().to_string())
+                .status()
+        },
+        |restart| {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event": "sweep_restarted",
+                    "restart": restart,
+                    "reason": "the sweep process ended during an analysis; the candidates it \
+                               was analyzing are recorded as failed or analyzed again alone",
+                })
+            );
+        },
+    );
+    match supervised {
+        Ok(supervised) => exit_code(&supervised.status),
+        Err(error) => report_error(&error),
+    }
+}
+
+/// The exit code a shell reports for a child's exit status.
+fn exit_code(status: &std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(status) {
+        return 128 + signal;
+    }
+    status.code().unwrap_or(1)
+}
 
 fn run_with_store(
     mut command: Command,

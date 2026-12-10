@@ -55,17 +55,20 @@ use crate::store::{
 use crate::sweep_results;
 
 pub use crate::sweep_results::{
-    DEADLINE_DIAGNOSTIC_PREFIX, IntegrityEntry, IntegrityPage as SweepIntegrityPage,
-    MAX_TRANSIENT_ATTEMPTS, PANIC_DIAGNOSTIC_PREFIX, RETRIES_EXHAUSTED_DIAGNOSTIC_PREFIX,
-    ResultIntegrity,
+    ABORTED_DIAGNOSTIC_PREFIX, DEADLINE_DIAGNOSTIC_PREFIX, IntegrityEntry,
+    IntegrityPage as SweepIntegrityPage, MAX_TRANSIENT_ATTEMPTS, PANIC_DIAGNOSTIC_PREFIX,
+    RETRIES_EXHAUSTED_DIAGNOSTIC_PREFIX, ResultIntegrity,
 };
 
 #[cfg(test)]
 mod action_pad_tests;
 mod complete;
 mod export;
+mod in_flight;
 mod inventory;
 mod view;
+
+pub use in_flight::{MAX_SWEEP_RESTARTS, SWEEP_CHILD_ENV, Supervised, crashed, supervise};
 
 use inventory::InventoryIndex;
 
@@ -1802,6 +1805,9 @@ pub enum SweepFailureKind {
     RetriesExhausted,
     /// The candidate ran past the caller's per-candidate deadline.
     Deadline,
+    /// The sweep process ended while the candidate was being analyzed (see
+    /// `in_flight`): it is recorded instead of being analyzed again.
+    Aborted,
 }
 
 impl SweepFailureKind {
@@ -1813,6 +1819,8 @@ impl SweepFailureKind {
             Self::RetriesExhausted
         } else if diagnostic.starts_with(DEADLINE_DIAGNOSTIC_PREFIX) {
             Self::Deadline
+        } else if diagnostic.starts_with(ABORTED_DIAGNOSTIC_PREFIX) {
+            Self::Aborted
         } else {
             Self::Analysis
         }
@@ -2995,6 +3003,9 @@ struct CandidateContext {
     /// records nothing afterwards, whatever handle it is given: the sweep
     /// has to be opened again.
     input_failed: OnceLock<String>,
+    /// The candidates being analyzed, on disk, for a writable sweep; see
+    /// [`in_flight`].
+    in_flight: Option<in_flight::InFlight>,
     #[cfg(test)]
     fault: Mutex<Option<FaultHook>>,
     /// Makes [`CandidateContext::attach`] panic, as a malformed index would.
@@ -3067,6 +3078,8 @@ enum Fault {
     /// serializer wraps it. It is shaped as I/O but repeats on every attempt.
     StorageLimit,
     OversizedExportText,
+    /// A stack overflow, which ends the process.
+    StackOverflow,
 }
 
 /// Consecutive transient errors in one slice that mean the store itself is
@@ -3162,6 +3175,25 @@ impl CandidateContext {
         if let Some(cause) = self.input_failed.get() {
             return CandidateOutcome::InputFailed(cause.clone());
         }
+        // A candidate whose analysis ended an earlier process of this sweep
+        // is recorded, not analyzed again.
+        if self
+            .in_flight
+            .as_ref()
+            .is_some_and(|in_flight| in_flight.aborted(index))
+        {
+            return CandidateOutcome::Row(SweepResult::failed(
+                candidate.0,
+                in_flight::aborted_diagnostic(),
+            ));
+        }
+        // Marked before the analysis starts and cleared when it returns,
+        // whatever it returns, so that only an analysis that ends the
+        // process leaves its candidate marked.
+        let _in_flight = self
+            .in_flight
+            .as_ref()
+            .map(|in_flight| in_flight.begin(index));
         let outcome = sweep_results::isolate(|| {
             analyze_candidate(
                 self,
@@ -3735,6 +3767,7 @@ impl SweepRunner {
                         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
                 })
             };
+        let in_flight = writable.then(|| in_flight::InFlight::new(directory.join("claims")));
         Ok(Self {
             root: root.to_owned(),
             directory,
@@ -3752,6 +3785,7 @@ impl SweepRunner {
                 no_published_candidates,
                 attach_panicked: AtomicBool::new(false),
                 input_failed: OnceLock::new(),
+                in_flight,
                 #[cfg(test)]
                 fault: Mutex::new(None),
                 #[cfg(test)]
@@ -3852,11 +3886,29 @@ impl SweepRunner {
             sync_sweep_plan(&self.root, &self.directory)?;
             let _ = self.synced_plan_path.set(());
         }
+        self.recover_in_flight()?;
         if self.batched {
             self.run_batch(max_candidates, open_image)
         } else {
             self.run_legacy_slice(max_candidates, open_image)
         }
+    }
+
+    /// Find the candidates whose analysis ended an earlier process of this
+    /// sweep (see [`in_flight`]), so that they are recorded as failed or
+    /// analyzed alone instead of ending this one too.
+    fn recover_in_flight(&self) -> Result<()> {
+        let Some(in_flight) = &self.context.in_flight else {
+            return Ok(());
+        };
+        in_flight.recover(|| {
+            result_statuses(
+                &self.root,
+                &self.directory,
+                self.addresses.len(),
+                self.batched,
+            )
+        })
     }
 
     fn sync_function_paths(&self, address: u64) -> Result<()> {
@@ -4796,6 +4848,14 @@ fn analyze_candidate(
                     }
                 }
                 serde_json::to_writer(Full, &address)?;
+            }
+            Some(Fault::StackOverflow) => {
+                #[allow(unconditional_recursion)]
+                fn deeper(depth: u64) -> u64 {
+                    let frame = std::hint::black_box([depth; 512]);
+                    deeper(depth + 1).wrapping_add(frame[(depth % 512) as usize])
+                }
+                std::hint::black_box(deeper(0));
             }
             Some(Fault::OversizedExportText) | None => {}
         }

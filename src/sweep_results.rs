@@ -44,6 +44,9 @@ pub const RETRIES_EXHAUSTED_DIAGNOSTIC_PREFIX: &str = "retries_exhausted: ";
 /// Diagnostic prefix of a durable failed row recorded when a candidate ran
 /// past the caller's wall-clock deadline.
 pub const DEADLINE_DIAGNOSTIC_PREFIX: &str = "deadline: ";
+/// Diagnostic prefix of a durable failed row recorded for a candidate whose
+/// analysis was running when its sweep process ended.
+pub const ABORTED_DIAGNOSTIC_PREFIX: &str = "aborted: ";
 /// Attempts, counted across slices and processes, that may end in a transient
 /// store or I/O error before the candidate is recorded as failed.
 pub const MAX_TRANSIENT_ATTEMPTS: u32 = 5;

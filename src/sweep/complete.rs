@@ -786,6 +786,7 @@ impl SweepRunner {
             sync_sweep_plan(&self.root, &self.directory)?;
             let _ = self.synced_plan_path.set(());
         }
+        self.recover_in_flight()?;
         let started = Instant::now();
         let results = self.directory.join("results");
         let count = self.addresses.len();
@@ -2023,7 +2024,7 @@ mod tests {
         LEGACY_V17_SWEEP_PROFILE, LEGACY_V23_SWEEP_PROFILE, LEGACY_V25_SWEEP_PROFILE,
         LEGACY_V26_SWEEP_PROFILE, LEGACY_V32_SWEEP_PROFILE, LEGACY_V39_SWEEP_PROFILE,
         LEGACY_V43_SWEEP_PROFILE, MAX_MANIFEST_BYTES, Manifest, SweepFailureKind, SweepStatus,
-        open_lock, open_sweep, prepare_sweep, profile, profile_id_for, publish_json,
+        in_flight, open_lock, open_sweep, prepare_sweep, profile, profile_id_for, publish_json,
         read_sweep_page, sweep_dir,
     };
     use super::*;
@@ -3420,6 +3421,268 @@ mod tests {
         let row = assert_only_failed(&store, 17, SweepFailureKind::Panic);
         assert!(row.error.unwrap().starts_with("panic: injected fault"));
         store.assert_claims_released(&runner);
+    }
+
+    fn claims_of(store: &Store) -> PathBuf {
+        let claims = sweep_dir(&store.root, &store.binary_id, &store.sweep_id)
+            .unwrap()
+            .join("claims");
+        fs::create_dir_all(&claims).unwrap();
+        claims
+    }
+
+    /// An analysis that ends the process (a stack overflow) left its
+    /// candidate pending, and every resumed sweep died on it again. The
+    /// candidate a dead process was analyzing alone is recorded as failed
+    /// and not analyzed: candidate 2 would panic if it were analyzed, and
+    /// the rest are published as a clean run publishes them.
+    #[test]
+    fn slice_records_the_candidate_a_dead_process_was_analyzing() {
+        let store = Store::new(5);
+        let claims = claims_of(&store);
+        in_flight::leave_dead_journals(&claims, &[2]);
+        let runner = store.runner(fault_at(2, Fault::Panic));
+        let progress = runner.run(6, store.image()).unwrap();
+        assert_eq!((progress.pending, progress.failed), (0, 1));
+        let row = assert_only_failed(&store, 2, SweepFailureKind::Aborted);
+        let diagnostic = row.error.unwrap();
+        assert!(
+            diagnostic.starts_with("aborted: analysis aborted the process"),
+            "{diagnostic}"
+        );
+        store.assert_claims_released(&runner);
+        drop(runner);
+        // The journal stays until the row is published; the next runner
+        // finds the row and removes it. A finished run leaves none of its own.
+        assert_eq!(in_flight::journal_files(&claims).len(), 1);
+        let again = store.runner(None);
+        let progress = again
+            .run(6, || panic!("a finished sweep opens no image"))
+            .unwrap();
+        assert_eq!(progress.processed_this_call, Some(0));
+        drop(again);
+        assert!(in_flight::journal_files(&claims).is_empty());
+    }
+
+    #[test]
+    fn run_records_the_candidate_a_dead_process_was_analyzing() {
+        let store = Store::new(40);
+        let claims = claims_of(&store);
+        in_flight::leave_dead_journals(&claims, &[17]);
+        let runner = store.runner(fault_at(17, Fault::Panic));
+        let options = SweepRunOptions {
+            workers: Some(4),
+            ..SweepRunOptions::default()
+        };
+        let report = store.complete(&runner, &options);
+        assert_eq!(report.stop_reason, SweepStopReason::Finished);
+        assert_eq!((report.published, report.panicked), (41, 0));
+        assert_eq!((report.progress.pending, report.progress.failed), (0, 1));
+        assert_only_failed(&store, 17, SweepFailureKind::Aborted);
+        store.assert_claims_released(&runner);
+        drop(runner);
+        // Only the dead process's journal is left, until the next runner.
+        assert_eq!(in_flight::journal_files(&claims).len(), 1);
+        let again = store.runner(None);
+        store.complete(&again, &options);
+        drop(again);
+        assert!(in_flight::journal_files(&claims).is_empty());
+    }
+
+    /// Candidates a dead process was analyzing together are each analyzed
+    /// again, alone, and recorded as their analysis says.
+    #[test]
+    fn run_analyzes_the_candidates_of_a_dead_process_again() {
+        let store = Store::new(40);
+        let claims = claims_of(&store);
+        in_flight::leave_dead_journals(&claims, &[16, 17, 30]);
+        let runner = store.runner(None);
+        let options = SweepRunOptions {
+            workers: Some(4),
+            ..SweepRunOptions::default()
+        };
+        let report = store.complete(&runner, &options);
+        assert_eq!(report.stop_reason, SweepStopReason::Finished);
+        assert_eq!((report.progress.pending, report.progress.failed), (0, 0));
+        assert_eq!(store.rows(), store.reference_rows());
+        drop(runner);
+        let again = store.runner(None);
+        store.complete(&again, &options);
+        drop(again);
+        assert!(in_flight::journal_files(&claims).is_empty());
+    }
+
+    /// A clean run leaves no journal behind, and journals from a process
+    /// that died between candidates (nothing marked) are removed.
+    #[test]
+    fn a_clean_run_leaves_no_journal() {
+        let store = Store::new(8);
+        let claims = claims_of(&store);
+        let runner = store.runner(None);
+        let options = SweepRunOptions {
+            workers: Some(2),
+            ..SweepRunOptions::default()
+        };
+        store.complete(&runner, &options);
+        assert_eq!(store.rows(), store.reference_rows());
+        drop(runner);
+        assert!(in_flight::journal_files(&claims).is_empty());
+    }
+
+    /// Environment of [`supervised_crash_child`]: the store it sweeps.
+    const CRASH_STORE_ENV: &str = "ZWORD_TEST_CRASH_STORE";
+
+    /// The child process of
+    /// [`a_stack_overflow_in_one_analysis_does_not_end_a_supervised_sweep`]:
+    /// a whole sweep in which candidate 17 overflows the stack. In the first
+    /// process candidate 16 is still being analyzed when that happens, so
+    /// the dead process leaves both marked. Does nothing in a normal run.
+    #[test]
+    fn supervised_crash_child() {
+        let Some(spec) = std::env::var_os(CRASH_STORE_ENV) else {
+            return;
+        };
+        let spec = spec.into_string().unwrap();
+        let parts: Vec<&str> = spec.split('\n').collect();
+        let store = std::mem::ManuallyDrop::new(Store {
+            root: PathBuf::from(parts[0]),
+            binary_id: parts[1].to_owned(),
+            sweep_id: parts[2].to_owned(),
+            snapshot: PathBuf::from(parts[3]),
+            candidates: parts[4].parse().unwrap(),
+        });
+        let first = std::env::var(super::super::SWEEP_CHILD_ENV).unwrap() == "0";
+        let sixteen = Arc::new(AtomicBool::new(false));
+        let runner = store.runner(Some(Arc::new(move |index| match index {
+            16 if first => {
+                sixteen.store(true, Ordering::SeqCst);
+                thread::sleep(Duration::from_secs(60));
+                None
+            }
+            17 => {
+                let waited = Instant::now();
+                while first
+                    && !sixteen.load(Ordering::SeqCst)
+                    && waited.elapsed() < Duration::from_secs(30)
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Some(Fault::StackOverflow)
+            }
+            _ => None,
+        })));
+        store.complete(
+            &runner,
+            &SweepRunOptions {
+                workers: Some(4),
+                ..SweepRunOptions::default()
+            },
+        );
+    }
+
+    /// A stack overflow ends the process, so isolation cannot record it.
+    /// Supervised, the sweep starts again: the first restart analyzes the
+    /// two candidates the dead process had in flight alone, 17 ends that
+    /// process too, the next records 17 as failed, and every other
+    /// candidate is published as a clean run publishes it.
+    #[test]
+    fn a_stack_overflow_in_one_analysis_does_not_end_a_supervised_sweep() {
+        let store = Store::new(40);
+        let claims = claims_of(&store);
+        let spec = [
+            store.root.to_str().unwrap(),
+            &store.binary_id,
+            &store.sweep_id,
+            store.snapshot.to_str().unwrap(),
+            &store.candidates.to_string(),
+        ]
+        .join("\n");
+        let test = format!(
+            "{}::supervised_crash_child",
+            module_path!().split_once("::").unwrap().1
+        );
+        let mut starts = Vec::new();
+        let supervised = super::super::supervise(
+            &store.root,
+            |generation| {
+                starts.push(generation);
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([test.as_str(), "--exact", "--test-threads=1", "--nocapture"])
+                    .env(CRASH_STORE_ENV, &spec)
+                    .env(super::super::SWEEP_CHILD_ENV, generation.to_string())
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(supervised.status.success(), "{supervised:?}");
+        assert_eq!(supervised.restarts, 2);
+        assert_eq!(starts, [0, 1, 2]);
+        let row = assert_only_failed(&store, 17, SweepFailureKind::Aborted);
+        assert!(row.error.unwrap().contains("analysis aborted the process"));
+        // The last process left the journals whose rows it published.
+        let again = store.runner(None);
+        assert_eq!(
+            again
+                .run(6, || panic!("a finished sweep opens no image"))
+                .unwrap()
+                .processed_this_call,
+            Some(0)
+        );
+        drop(again);
+        assert!(in_flight::journal_files(&claims).is_empty());
+    }
+
+    /// A child that ends normally, with an error, or crashes outside any
+    /// analysis is not started again.
+    #[test]
+    fn supervise_starts_again_only_after_a_crash_during_an_analysis() {
+        let store = Store::new(2);
+        let claims = claims_of(&store);
+        let exit = |code: i32| -> std::process::ExitStatus {
+            #[cfg(unix)]
+            {
+                std::os::unix::process::ExitStatusExt::from_raw(code)
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::process::ExitStatusExt::from_raw(code as u32)
+            }
+        };
+        #[cfg(unix)]
+        let crash = exit(libc::SIGABRT);
+        #[cfg(windows)]
+        let crash = exit(0xC000_00FD_u32 as i32);
+        let (ok, failed) = (exit(0), exit(1 << 8));
+        assert!(super::super::crashed(&crash) && !super::super::crashed(&failed));
+        for status in [ok, failed, crash] {
+            let supervised =
+                super::super::supervise(&store.root, |_| Ok(status), |_| panic!("no restart"))
+                    .unwrap();
+            assert_eq!(supervised.restarts, 0);
+        }
+        // A dead journal left before the first start is not new.
+        in_flight::leave_dead_journals(&claims, &[1]);
+        let supervised =
+            super::super::supervise(&store.root, |_| Ok(crash), |_| panic!("no restart")).unwrap();
+        assert_eq!(supervised.restarts, 0);
+        // One left by the child is, once.
+        let mut restarts = Vec::new();
+        super::super::supervise(
+            &store.root,
+            |generation| {
+                if generation == 0 {
+                    in_flight::leave_dead_journals(&claims, &[0]);
+                }
+                Ok(crash)
+            },
+            |n| restarts.push(n),
+        )
+        .unwrap();
+        assert_eq!(restarts, [1]);
     }
 
     #[test]
