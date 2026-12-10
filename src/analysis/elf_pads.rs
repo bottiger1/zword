@@ -181,7 +181,23 @@ pub(super) fn append(image: &Image, graph: &mut FunctionGraph, profile: Analysis
         return;
     };
     let tables = image.elf_x64_call_site_tables();
-    let parts = crate::elf_cold_parts::parts_of(image, entry);
+    // A part attributed by a jump found in the bytes is the function's
+    // only when its ordinary graph enters the part: such a jump may lie
+    // inside another instruction. A landing pad states its boundary.
+    let entered: Vec<u64> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .flat_map(|record| std::iter::once(record.address).chain(record.successors.iter().copied()))
+        .collect();
+    let owners = image.elf_x64_cold_owners();
+    let parts: Vec<(u64, u64)> = crate::elf_cold_parts::parts_of(image, entry)
+        .into_iter()
+        .filter(|&(start, end)| {
+            owners.get(&start).is_some_and(|cold| cold.from_landing_pad)
+                || entered.iter().any(|address| (start..end).contains(address))
+        })
+        .collect();
     let owned: Vec<&crate::lsda::CallSiteTable> = std::iter::once(entry)
         .chain(parts.iter().map(|&(start, _)| start))
         .filter_map(|start| tables.get(&start))

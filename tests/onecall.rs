@@ -5073,3 +5073,16 @@ fn a_parameter_class_record_follows_the_callers_graphs() {
         "{after}"
     );
 }
+
+/// `tests/fixtures/cold_owner`: a cold part attributed to a function only
+/// by bytes of a jump inside one of its instructions is not that
+/// function's, and the function shows none of the part's landing pads.
+#[test]
+fn a_jump_inside_an_instruction_does_not_own_a_cold_part() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cold_owner/owner.so");
+    let cold = Cold::new("onecall-cold-owner", &fs::read(&path).unwrap());
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    let decoy = &rows.iter().find(|row| row.0 == "0x138c").expect("decoy").2;
+    assert!(decoy.contains("decoy()"), "{decoy}");
+    assert!(!decoy.contains("landing_pad_"), "{decoy}");
+}
