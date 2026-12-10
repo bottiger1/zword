@@ -437,6 +437,11 @@ fn read_index(image: &Image, verified_local_handlers: bool, allow_fh4: bool) -> 
             continue;
         }
         let table = (|| {
+            if !image.pe_x64_unwind_owners_read() {
+                return Err(
+                    "the exception directory's rows are not read within the owner evidence limits",
+                );
+            }
             if image.pe_x64_unwind_owner_extent(address) != Some(address..code_end) {
                 return Err("unsupported or malformed PE x64 exception owner");
             }

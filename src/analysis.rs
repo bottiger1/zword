@@ -6028,6 +6028,94 @@ mod tests {
         assert_eq!(decoded.next_ip(0xffff_fffe), 0);
     }
 
+    /// An MSVC switch over `ecx` with a second guarded edge into its
+    /// dispatch (case 0 reloads the selector, checks it again and jumps
+    /// back), in an image whose exception directory lists the function's
+    /// row after `fillers` filler rows. The re-entry is admitted only
+    /// inside the function's row.
+    #[test]
+    fn a_switch_re_entered_past_many_unwind_rows_is_proven_by_its_row() -> Result<()> {
+        use crate::image::test_pe::{FILLERS, IMAGE_BASE, Section, image, open};
+        const ENTRY: u32 = 0x20000;
+        const TABLE: u32 = 0x30000;
+        let lea = 0_u32.wrapping_sub(ENTRY + 0x0e).to_le_bytes();
+        let table = TABLE.to_le_bytes();
+        let [l0, l1, l2, l3] = lea;
+        let [t0, t1, t2, t3] = table;
+        let mut code = vec![
+            0x83, 0xf9, 0x03, // cmp ecx,3
+            0x77, 0x2b, // ja default
+            0x8b, 0xc1, // dispatch: mov eax,ecx
+            0x48, 0x8d, 0x15, l0, l1, l2, l3, // lea rdx,[image base]
+            0x8b, 0x8c, 0x82, t0, t1, t2, t3, // mov ecx,[rdx+rax*4+table]
+            0x48, 0x03, 0xca, // add rcx,rdx
+            0xff, 0xe1, // jmp rcx
+            0x8b, 0xca, // case 0: mov ecx,edx
+            0x83, 0xf9, 0x03, // cmp ecx,3
+            0x77, 0x0f, // ja default
+            0x8b, 0xf8, // mov edi,eax
+            0xeb, 0xe0, // jmp dispatch
+            0xb8, 0x01, 0, 0, 0, 0xc3, // case 1: mov eax,1; ret
+            0x31, 0xc0, 0xc3, // cases 2 and 3: xor eax,eax; ret
+        ];
+        code.resize(0x30, 0xcc);
+        code.extend_from_slice(&[0x83, 0xc8, 0xff, 0xc3]); // default: or eax,-1; ret
+        let mut rows = Vec::new();
+        for case in [0x1a, 0x25, 0x2b, 0x2b] {
+            rows.extend_from_slice(&(ENTRY + case).to_le_bytes());
+        }
+        let sections = [
+            Section {
+                name: ".text",
+                rva: ENTRY,
+                bytes: code,
+                executable: true,
+            },
+            Section {
+                name: ".rdata",
+                rva: TABLE,
+                bytes: rows,
+                executable: false,
+            },
+        ];
+        for fillers in [0, FILLERS] {
+            let bytes = image(&sections, &[(ENTRY, ENTRY + 0x34, None)], fillers);
+            let opened = open(&bytes, &format!("reentry-{fillers}"))?;
+            let entry = IMAGE_BASE + u64::from(ENTRY);
+            let graph = analyze_function(
+                &opened.image,
+                entry,
+                Limits {
+                    max_instructions: 64,
+                    max_blocks: 16,
+                },
+            )?;
+            assert_eq!(
+                graph.status,
+                AnalysisStatus::Complete,
+                "{fillers}: {:?}",
+                graph.warnings
+            );
+            let evidence = graph
+                .blocks
+                .iter()
+                .filter_map(|block| block.instructions.last()?.jump_table.as_ref())
+                .next()
+                .context("the switch")?;
+            assert_eq!(evidence.entries.len(), 4);
+            assert_eq!(
+                evidence.reentry_guards,
+                [crate::jump_table::ReentryGuardEvidence {
+                    compare_address: entry + 0x1c,
+                    guard_address: entry + 0x1f,
+                    bridge_start: entry + 0x21,
+                    reentry_address: entry + 0x23,
+                }]
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn rejects_table_dispatch_when_a_case_jumps_past_the_guard() {
         use crate::jump_table::{Dispatch, JumpTableEntry, JumpTableEvidence};

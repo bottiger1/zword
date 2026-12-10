@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -148,8 +148,9 @@ struct ImageTables {
     /// Every function start a table of the image declares, with the
     /// exclusive end when the table declares one.
     extents: OnceLock<BTreeMap<u64, Option<u64>>>,
-    /// Exact x86-64 PE owner starts eligible for a larger sweep budget.
-    pe_x64_unwind_owners: OnceLock<BTreeMap<u64, u64>>,
+    /// Exact x86-64 PE owner starts eligible for a larger sweep budget;
+    /// `None` when the exception directory is not read whole.
+    pe_x64_unwind_owners: OnceLock<Option<BTreeMap<u64, u64>>>,
     /// Chained AMD64 PE rows by start, with the start of the row each chain
     /// ends at (see [`Image::pe_x64_chained_owner`]).
     pe_x64_chained_owners: OnceLock<BTreeMap<u64, u64>>,
@@ -3563,7 +3564,24 @@ impl Image {
     /// runtime-function row, queried at its exact entry. Ambiguous or
     /// truncated tables and malformed unwind rows cannot authorize larger
     /// per-function analysis limits.
+    ///
+    /// `None` says only that no verified row is known: the rows of a table
+    /// that is not read whole (see [`Self::pe_x64_unwind_owners_read`])
+    /// are all unknown, never absent.
     pub(crate) fn pe_x64_unwind_owner_extent(&self, address: u64) -> Option<Range<u64>> {
+        self.pe_x64_unwind_owners()?
+            .get(&address)
+            .map(|&end| address..end)
+    }
+
+    /// Whether the verified rows of [`Self::pe_x64_unwind_owner_extent`]
+    /// are read: the image is an AMD64 PE image whose exception directory
+    /// is read whole within the owner evidence limits.
+    pub(crate) fn pe_x64_unwind_owners_read(&self) -> bool {
+        self.pe_x64_unwind_owners().is_some()
+    }
+
+    fn pe_x64_unwind_owners(&self) -> Option<&BTreeMap<u64, u64>> {
         const MAX_OWNER_ROWS: usize = 64 * 1024;
         if self.info.format != "pe" || self.info.architecture != "x86_64" {
             return None;
@@ -3571,21 +3589,25 @@ impl Image {
         self.function_evidence
             .pe_x64_unwind_owners
             .get_or_init(|| {
-                let Ok(Some(rows)) =
-                    self.runtime_function_rows(MAX_OWNER_ROWS, RuntimeUnwindRead::VerifiedPeOwners)
-                else {
-                    return BTreeMap::new();
+                let rows = match self
+                    .runtime_function_rows(MAX_OWNER_ROWS, RuntimeUnwindRead::VerifiedPeOwners)
+                {
+                    Ok(Some(rows)) => rows,
+                    // No exception directory: no row.
+                    Ok(None) => return Some(BTreeMap::new()),
+                    Err(_) => return None,
                 };
                 if rows.truncated {
-                    return BTreeMap::new();
+                    return None;
                 }
-                rows.entries
-                    .into_iter()
-                    .filter_map(|row| Some((row.address, row.address.checked_add(row.size?)?)))
-                    .collect()
+                Some(
+                    rows.entries
+                        .into_iter()
+                        .filter_map(|row| Some((row.address, row.address.checked_add(row.size?)?)))
+                        .collect(),
+                )
             })
-            .get(&address)
-            .map(|&end| address..end)
+            .as_ref()
     }
 
     pub(crate) fn pe_x64_overlaps_unwind_owner(&self, range: Range<u64>) -> bool {
@@ -7944,38 +7966,52 @@ fn pe_function_starts<'data>(
     }
     // One read of the page that holds an unwind record answers for every
     // record in it: a read per row used up the metadata read budget on
-    // tables of more than about 65,000 rows.
+    // tables of more than about 32,000 rows. A record that crosses the page
+    // end is read on its own, once. A read the budget refuses is an error,
+    // never a row left out.
     const PAGE_BYTES: u64 = 4096;
     let file_length = data
         .len()
         .map_err(|_| anyhow!("reading the PE file length"))?;
-    let mut unwind_pages: BTreeMap<u64, &'data [u8]> = BTreeMap::new();
-    let mut read_unwind = |rva| -> Result<&'data [u8]> {
+    let unwind_pages: RefCell<BTreeMap<u64, &'data [u8]>> = RefCell::default();
+    let crossing: RefCell<BTreeMap<(u64, u64), &'data [u8]>> = RefCell::default();
+    let read_file = |offset: u64, length: u64| -> Result<&'data [u8]> {
+        let refused = || anyhow!("reading PE unwind record within metadata budget");
+        let page = offset & !(PAGE_BYTES - 1);
+        let at = usize::try_from(offset - page).context("PE unwind record page offset")?;
+        let end = usize::try_from(length)
+            .ok()
+            .and_then(|length| at.checked_add(length))
+            .context("PE unwind record length")?;
+        if end as u64 <= PAGE_BYTES {
+            let cached = unwind_pages.borrow().get(&page).copied();
+            let bytes = match cached {
+                Some(bytes) => bytes,
+                None => {
+                    let length = page
+                        .saturating_add(PAGE_BYTES)
+                        .min(file_length)
+                        .saturating_sub(page);
+                    let bytes = data.read_bytes_at(page, length).map_err(|_| refused())?;
+                    unwind_pages.borrow_mut().insert(page, bytes);
+                    bytes
+                }
+            };
+            if let Some(record) = bytes.get(at..end) {
+                return Ok(record);
+            }
+        }
+        if let Some(&record) = crossing.borrow().get(&(offset, length)) {
+            return Ok(record);
+        }
+        let record = data.read_bytes_at(offset, length).map_err(|_| refused())?;
+        crossing.borrow_mut().insert((offset, length), record);
+        Ok(record)
+    };
+    let read_unwind = |rva| -> Result<&'data [u8]> {
         let offset = mapped_file_offset(segments, address(rva)?, 4, false)
             .context("PE unwind record has no file-backed mapping")?;
-        let page = offset & !(PAGE_BYTES - 1);
-        let bytes = match unwind_pages.get(&page) {
-            Some(bytes) => *bytes,
-            None => {
-                let length = page
-                    .saturating_add(PAGE_BYTES)
-                    .min(file_length)
-                    .saturating_sub(page);
-                let bytes = data
-                    .read_bytes_at(page, length)
-                    .map_err(|_| anyhow!("reading PE unwind record within metadata budget"))?;
-                unwind_pages.insert(page, bytes);
-                bytes
-            }
-        };
-        let at = usize::try_from(offset - page).context("PE unwind record page offset")?;
-        match bytes.get(at..at + 4) {
-            Some(record) => Ok(record),
-            // A record that crosses the page end is read on its own.
-            None => data
-                .read_bytes_at(offset, 4)
-                .map_err(|_| anyhow!("reading PE unwind record within metadata budget")),
-        }
+        read_file(offset, 4)
     };
     let mut previous = None;
     let mut previous_end = 0;
@@ -8008,19 +8044,29 @@ fn pe_function_starts<'data>(
                     bail!("overlapping or empty AMD64 PE exception function range");
                 }
                 previous_end = end_rva;
+                // A record that is not mapped is no owner's; one that is
+                // mapped but does not read leaves the table unread.
+                let unread = Cell::new(false);
                 let read = |rva: u64, length: u64| {
                     if ranges_overlap(rva..rva.checked_add(length)?, directory_rva, size) {
                         return None;
                     }
                     let offset = mapped_file_offset(segments, address(rva).ok()?, length, false)?;
-                    data.read_bytes_at(offset, length).ok()
+                    read_file(offset, length)
+                        .inspect_err(|_| unread.set(true))
+                        .ok()
                 };
                 let executable_handler = |rva| {
                     address(rva)
                         .ok()
                         .is_some_and(|va| mapped_file_offset(segments, va, 1, true).is_some())
                 };
-                if !pe_x64_unwind_info_is_owner(unwind_rva, length, read, executable_handler) {
+                let owner =
+                    pe_x64_unwind_info_is_owner(unwind_rva, length, read, executable_handler);
+                if unread.get() {
+                    bail!("reading AMD64 PE unwind records within metadata budget");
+                }
+                if !owner {
                     continue;
                 }
             }
@@ -10240,6 +10286,146 @@ mod tests {
         result
     }
 
+    /// An image whose exception directory holds a few rows of its own after
+    /// `fillers` filler rows: a leaf function at 0x20000 and a row at
+    /// 0x20010 whose unwind record is chained.
+    fn owner_rows_image(fillers: u32) -> Vec<u8> {
+        use super::test_pe::{Section, image};
+        let mut chained = vec![0x21, 0, 0, 0];
+        for word in [0x20000_u32, 0x20001, 0x21100] {
+            chained.extend_from_slice(&word.to_le_bytes());
+        }
+        let mut data = vec![0_u8; 0x200];
+        data[..chained.len()].copy_from_slice(&chained);
+        data[0x100..0x108].copy_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+        let sections = [
+            Section {
+                name: ".text",
+                rva: 0x20000,
+                bytes: vec![0xc3; 0x20],
+                executable: true,
+            },
+            Section {
+                name: ".rdata",
+                rva: 0x21000,
+                bytes: data,
+                executable: false,
+            },
+        ];
+        image(
+            &sections,
+            &[
+                (0x20000, 0x20001, Some(0x21100)),
+                (0x20010, 0x20011, Some(0x21000)),
+            ],
+            fillers,
+        )
+    }
+
+    #[test]
+    fn verified_owner_rows_are_read_past_a_read_for_every_row() -> Result<()> {
+        use super::test_pe::{FILLER_RVA, FILLERS, IMAGE_BASE, open};
+        for fillers in [0, FILLERS] {
+            let opened = open(&owner_rows_image(fillers), &format!("owners-{fillers}"))?;
+            let image = &opened.image;
+            let leaf = IMAGE_BASE + 0x20000;
+            assert!(image.pe_x64_unwind_owners_read());
+            assert_eq!(image.pe_x64_unwind_owner_extent(leaf), Some(leaf..leaf + 1));
+            assert_eq!(image.pe_x64_unwind_owner_extent(leaf + 0x10), None);
+            let filler = IMAGE_BASE + u64::from(FILLER_RVA + 2 * (FILLERS - 1));
+            assert_eq!(
+                image.pe_x64_unwind_owner_extent(filler),
+                (fillers > 0).then_some(filler..filler + 2)
+            );
+        }
+        Ok(())
+    }
+
+    /// A reader of `bytes` that refuses every read after `left` of them.
+    struct Refusing<'a> {
+        bytes: &'a [u8],
+        left: Cell<usize>,
+        used: Cell<usize>,
+    }
+
+    impl<'a> Refusing<'a> {
+        fn take(&self) -> Result<(), ()> {
+            let left = self.left.get().checked_sub(1).ok_or(())?;
+            self.left.set(left);
+            self.used.set(self.used.get() + 1);
+            Ok(())
+        }
+    }
+
+    impl<'a> ReadRef<'a> for &'a Refusing<'a> {
+        fn len(self) -> Result<u64, ()> {
+            Ok(self.bytes.len() as u64)
+        }
+
+        fn read_bytes_at(self, offset: u64, size: u64) -> Result<&'a [u8], ()> {
+            self.take()?;
+            let start = usize::try_from(offset).map_err(|_| ())?;
+            let end = start
+                .checked_add(usize::try_from(size).map_err(|_| ())?)
+                .ok_or(())?;
+            self.bytes.get(start..end).ok_or(())
+        }
+
+        fn read_bytes_at_until(self, range: Range<u64>, delimiter: u8) -> Result<&'a [u8], ()> {
+            self.take()?;
+            let start = usize::try_from(range.start).map_err(|_| ())?;
+            let end = usize::try_from(range.end).map_err(|_| ())?;
+            let bytes = self.bytes.get(start..end).ok_or(())?;
+            let found = bytes.iter().position(|&byte| byte == delimiter).ok_or(())?;
+            Ok(&bytes[..found])
+        }
+    }
+
+    #[test]
+    fn a_verified_owner_read_the_budget_refuses_is_an_error_not_fewer_rows() -> Result<()> {
+        use super::test_pe::{FILLERS, IMAGE_BASE, open};
+        let bytes = owner_rows_image(FILLERS);
+        let opened = open(&bytes, "refusing")?;
+        let segments = &opened.image.info.segments;
+        let pe = u32::from_le_bytes(bytes[0x3c..0x40].try_into()?) as usize;
+        let exception = pe + 24 + 112 + 8 * pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION;
+        let directory = u64::from(u32::from_le_bytes(
+            bytes[exception..exception + 4].try_into()?,
+        ));
+        let size = u64::from(u32::from_le_bytes(
+            bytes[exception + 4..exception + 8].try_into()?,
+        ));
+        let starts = |left| {
+            let reader = Refusing {
+                bytes: &bytes,
+                left: Cell::new(left),
+                used: Cell::new(0),
+            };
+            let rows = pe_function_starts(
+                &reader,
+                segments,
+                IMAGE_BASE,
+                directory,
+                size,
+                "x86_64",
+                64 * 1024,
+                RuntimeUnwindRead::VerifiedPeOwners,
+            );
+            (rows, reader.used.get())
+        };
+        let (rows, used) = starts(usize::MAX);
+        let rows = rows?.context("the exception directory")?;
+        // The fillers and the leaf; the chained row is no owner.
+        assert_eq!(rows.entries.len(), FILLERS as usize + 1);
+        assert!(!rows.truncated);
+        // One read of the directory and one of each page of unwind records.
+        assert!(used <= 4, "{used} reads");
+        for left in [0, 1, used - 1] {
+            assert!(starts(left).0.is_err(), "{left} reads");
+        }
+        Ok(())
+    }
+
     #[test]
     fn pe_static_table_requires_clean_unambiguous_mapping() -> Result<()> {
         const OPTIONAL: usize = 0x98;
@@ -11045,3 +11231,5 @@ mod tests {
 
 #[cfg(test)]
 mod import_slot_tests;
+#[cfg(test)]
+pub(crate) mod test_pe;
