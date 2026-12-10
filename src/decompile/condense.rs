@@ -300,7 +300,7 @@ impl Planner<'_> {
                     self.tally_nodes(body, depth + 1);
                     self.tally(cond.value, 0);
                 }
-                Node::Loop { body, .. } => self.tally_nodes(body, depth + 1),
+                Node::Loop { body, .. } | Node::Once { body } => self.tally_nodes(body, depth + 1),
                 Node::Switch {
                     sel,
                     cases,
@@ -738,7 +738,9 @@ impl Planner<'_> {
                     self.folds(prelude, depth + 1);
                     self.folds(body, depth + 1);
                 }
-                Node::DoWhile { body, .. } | Node::Loop { body, .. } => self.folds(body, depth + 1),
+                Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
+                    self.folds(body, depth + 1)
+                }
                 Node::Switch { cases, default, .. } => {
                     for case in cases {
                         self.folds(&case.body, depth + 1);
@@ -851,7 +853,7 @@ impl Planner<'_> {
                     self.opaque_notes(prelude, depth + 1);
                     self.opaque_notes(body, depth + 1);
                 }
-                Node::DoWhile { body, .. } | Node::Loop { body, .. } => {
+                Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
                     self.opaque_notes(body, depth + 1)
                 }
                 Node::Switch { cases, default, .. } => {

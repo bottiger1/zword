@@ -648,6 +648,12 @@ impl Parser<'_> {
             for at in continues {
                 self.patch(at);
             }
+            // `do { ... } while (0);` runs once: nothing to test.
+            if self.text(tail).trim_end() == "} while (0);" {
+                self.at += 1;
+                self.close();
+                return Ok(());
+            }
             let condition = self.condition(tail, self.lead(tail) + 9)?;
             if self.lines[tail][condition.end..].trim() != ";" {
                 return err(tail, "a `do`/`while` test without `;`");

@@ -480,7 +480,9 @@ pub(super) fn rotated(facts: &mut Facts<'_>, nodes: &mut Vec<Node>, depth: usize
                 rotated(facts, prelude, depth + 1);
                 rotated(facts, body, depth + 1);
             }
-            Node::DoWhile { body, .. } | Node::Loop { body, .. } => rotated(facts, body, depth + 1),
+            Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
+                rotated(facts, body, depth + 1)
+            }
             Node::Switch { cases, default, .. } => {
                 for case in cases {
                     rotated(facts, &mut case.body, depth + 1);
@@ -698,7 +700,7 @@ pub(super) fn counted(
                 counted(facts, then_, out, depth + 1);
                 counted(facts, else_, out, depth + 1);
             }
-            Node::DoWhile { body, .. } | Node::Loop { body, .. } => {
+            Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
                 counted(facts, body, out, depth + 1)
             }
             Node::Switch { cases, default, .. } => {

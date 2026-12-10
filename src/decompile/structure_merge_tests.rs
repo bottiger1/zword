@@ -149,7 +149,10 @@ fn jumps_to_the_following_label_become_else_arms() {
     ];
     let mut used = vec![false; 8];
     used[5] = true;
-    assert_eq!(fold_forward_jumps(&mut nodes, &mut used, &[false; 8]), 2);
+    assert_eq!(
+        fold_forward_jumps(&mut nodes, &mut used, &[false; 8], true),
+        2
+    );
     // if (a) { X; } else { if (b) { Y; } } T, and L names nothing.
     let inner = Node::If {
         block: 1,
@@ -194,7 +197,7 @@ fn jumps_to_the_following_label_become_else_arms() {
     used[5] = true;
     let mut kept = [false; 8];
     kept[5] = true;
-    assert_eq!(fold_forward_jumps(&mut nodes, &mut used, &kept), 1);
+    assert_eq!(fold_forward_jumps(&mut nodes, &mut used, &kept, true), 1);
     assert!(used[5]);
 }
 
@@ -225,7 +228,10 @@ fn a_jump_out_of_a_nested_arm_takes_the_rest_as_else() {
     ];
     let mut used = vec![false; 8];
     used[5] = true;
-    assert_eq!(fold_forward_jumps(&mut nodes, &mut used, &[false; 8]), 1);
+    assert_eq!(
+        fold_forward_jumps(&mut nodes, &mut used, &[false; 8], true),
+        1
+    );
     // if (a) { X; if (!c) { Y; return; } } else { R; } T
     let expected = Node::If {
         block: 0,
@@ -277,7 +283,10 @@ fn a_tail_one_jump_reaches_moves_to_the_jump() {
     ];
     let mut used = vec![false; 8];
     used[5] = true;
-    assert_eq!(fold_forward_jumps(&mut nodes, &mut used, &[false; 8]), 1);
+    assert_eq!(
+        fold_forward_jumps(&mut nodes, &mut used, &[false; 8], true),
+        1
+    );
     assert_eq!(
         nodes,
         vec![
@@ -294,4 +303,304 @@ fn a_tail_one_jump_reaches_moves_to_the_jump() {
         ]
     );
     assert!(!used[5]);
+}
+
+fn goto(block: u32, target: u32) -> Node {
+    Node::Goto { block, target }
+}
+
+#[test]
+fn a_jump_to_where_an_outer_arm_ends_takes_the_rest_as_else() {
+    // if (a) { X; } else { Y; if (b) { Z; goto L; } W; } L: T
+    let mut nodes = vec![
+        Node::If {
+            block: 0,
+            cond: Cond {
+                value: 10,
+                negate: false,
+            },
+            then_: vec![effect(1)],
+            else_: vec![
+                effect(2),
+                branch(1, 11, vec![effect(3), goto(1, 5)]),
+                effect(4),
+            ],
+        },
+        Node::Label(5),
+        effect(9),
+        Node::Exit { block: 5 },
+    ];
+    let mut used = vec![false; 8];
+    used[5] = true;
+    assert_eq!(
+        fold_forward_jumps(&mut nodes, &mut used, &[false; 8], true),
+        1
+    );
+    assert!(!used[5]);
+    let Node::If { else_, .. } = &nodes[0] else {
+        panic!("{nodes:?}");
+    };
+    assert_eq!(
+        else_[1],
+        Node::If {
+            block: 1,
+            cond: Cond {
+                value: 11,
+                negate: false,
+            },
+            then_: vec![effect(3)],
+            else_: vec![effect(4)],
+        }
+    );
+    assert!(!jumps_to(&nodes, 5));
+}
+
+#[test]
+fn forward_jumps_from_nested_arms_become_breaks() {
+    // if (a) { if (b) { X; goto L; } Y; return; } Z; return; L: T
+    let mut nodes = vec![
+        branch(
+            0,
+            10,
+            vec![
+                branch(1, 11, vec![effect(1), goto(1, 5)]),
+                effect(2),
+                Node::Exit { block: 2 },
+            ],
+        ),
+        effect(3),
+        Node::Exit { block: 3 },
+        Node::Label(5),
+        effect(9),
+        Node::Exit { block: 5 },
+    ];
+    let mut used = vec![false; 8];
+    used[5] = true;
+    let mut once = nodes.clone();
+    assert_eq!(break_forward_jumps(&mut once, &mut used, &[false; 8]), 1);
+    assert!(!used[5]);
+    let Node::Once { body } = &once[0] else {
+        panic!("{once:?}");
+    };
+    assert_eq!(body.len(), 3);
+    assert_eq!(
+        body[0],
+        branch(
+            0,
+            10,
+            vec![
+                branch(1, 11, vec![effect(1), Node::Break { block: 1 }]),
+                effect(2),
+                Node::Exit { block: 2 },
+            ],
+        )
+    );
+    assert_eq!(&once[1..], &nodes[3..]);
+    // A label an indirect jump may reach stays named.
+    let mut used = vec![false; 8];
+    used[5] = true;
+    let mut kept = [false; 8];
+    kept[5] = true;
+    assert_eq!(break_forward_jumps(&mut nodes, &mut used, &kept), 1);
+    assert!(used[5]);
+}
+
+#[test]
+fn a_range_holding_a_break_or_continue_keeps_its_jumps() {
+    // while (true) { if (a) { if (b) goto L; Y; return; } if (c) break; Z; L: T }
+    for leave in [Node::Break { block: 3 }, Node::Continue { block: 3 }] {
+        let body = vec![
+            Node::Label(7),
+            branch(
+                0,
+                10,
+                vec![
+                    branch(1, 11, vec![goto(1, 5)]),
+                    effect(2),
+                    Node::Exit { block: 2 },
+                ],
+            ),
+            branch(3, 12, vec![leave.clone()]),
+            effect(3),
+            Node::Label(5),
+            effect(9),
+        ];
+        let mut nodes = vec![Node::Loop { header: 7, body }];
+        let before = nodes.clone();
+        let mut used = vec![false; 8];
+        used[5] = true;
+        assert_eq!(break_forward_jumps(&mut nodes, &mut used, &[false; 8]), 0);
+        assert_eq!(nodes, before);
+        assert!(used[5]);
+    }
+}
+
+#[test]
+fn a_label_heading_a_loop_body_is_the_loop() {
+    // if (a) { if (b) { X; goto L; } Y; return; } Z; return; do { L: W } while (c);
+    let mut nodes = vec![
+        branch(
+            0,
+            10,
+            vec![
+                branch(1, 11, vec![effect(1), goto(1, 5)]),
+                effect(2),
+                Node::Exit { block: 2 },
+            ],
+        ),
+        effect(3),
+        Node::Exit { block: 3 },
+        Node::DoWhile {
+            latch: 5,
+            body: vec![Node::Label(5), effect(4)],
+            cond: Cond {
+                value: 12,
+                negate: false,
+            },
+        },
+        Node::Exit { block: 6 },
+    ];
+    let mut used = vec![false; 8];
+    used[5] = true;
+    assert_eq!(break_forward_jumps(&mut nodes, &mut used, &[false; 8]), 1);
+    assert!(matches!(&nodes[0], Node::Once { body } if body.len() == 3));
+    assert!(matches!(nodes[1], Node::DoWhile { .. }));
+    assert!(!jumps_to(&nodes, 5));
+}
+
+#[test]
+fn nested_cleanup_jumps_nest_their_blocks() {
+    // if (a) { X; goto F1; } Y; if (b) { if (c) { Z; goto F2; } W; return; }
+    // if (d) { if (e) { V; goto F2; } return; } return; F2: free; F1: return;
+    let mut nodes = vec![
+        branch(0, 10, vec![effect(1), goto(0, 6)]),
+        effect(2),
+        branch(
+            1,
+            11,
+            vec![
+                branch(2, 12, vec![effect(3), goto(2, 5)]),
+                effect(4),
+                Node::Exit { block: 1 },
+            ],
+        ),
+        branch(
+            3,
+            13,
+            vec![
+                branch(4, 14, vec![effect(5), goto(4, 5)]),
+                Node::Exit { block: 3 },
+            ],
+        ),
+        Node::Exit { block: 7 },
+        Node::Label(5),
+        effect(8),
+        Node::Label(6),
+        Node::Exit { block: 6 },
+    ];
+    let mut used = vec![false; 8];
+    used[5] = true;
+    used[6] = true;
+    assert_eq!(break_forward_jumps(&mut nodes, &mut used, &[false; 8]), 3);
+    assert!(!used[5] && !used[6]);
+    // do { if (a) { X; break; } Y; do { ... } while (0); free; } while (0);
+    let Node::Once { body } = &nodes[0] else {
+        panic!("{nodes:?}");
+    };
+    assert!(body.iter().any(|node| matches!(node, Node::Once { .. })));
+    assert!(!jumps_to(&nodes, 5) && !jumps_to(&nodes, 6));
+}
+
+#[test]
+fn an_arm_left_only_by_jumps_and_returns_takes_the_rest_as_else() {
+    // if (a) { X; if (b) { Y; goto L; } return; } Z;
+    // if (c) { V; if (d) { W; goto L; } return; } U; L: T
+    let mut nodes = vec![
+        branch(
+            0,
+            10,
+            vec![
+                effect(1),
+                branch(1, 11, vec![effect(2), goto(1, 5)]),
+                Node::Exit { block: 1 },
+            ],
+        ),
+        effect(3),
+        branch(
+            2,
+            12,
+            vec![
+                effect(4),
+                branch(3, 13, vec![effect(5), goto(3, 5)]),
+                Node::Exit { block: 3 },
+            ],
+        ),
+        effect(6),
+        Node::Label(5),
+        effect(9),
+        Node::Exit { block: 5 },
+    ];
+    let mut used = vec![false; 8];
+    used[5] = true;
+    // Without `beyond` the jumps stay.
+    let mut plain = nodes.clone();
+    assert_eq!(
+        fold_forward_jumps(&mut plain, &mut used.clone(), &[false; 8], false),
+        0
+    );
+    assert_eq!(
+        fold_forward_jumps(&mut nodes, &mut used, &[false; 8], true),
+        2
+    );
+    assert!(!used[5]);
+    assert!(!jumps_to(&nodes, 5));
+    // if (a) { X; if (b) { Y; } else { return; } } else { Z; if (c) { V;
+    // if (d) { W; } else { return; } } else { U; } } L: T
+    let inner = |block, value, first, second| Node::If {
+        block,
+        cond: Cond {
+            value,
+            negate: false,
+        },
+        then_: vec![effect(first)],
+        else_: vec![Node::Exit { block: second }],
+    };
+    let expected = Node::If {
+        block: 0,
+        cond: Cond {
+            value: 10,
+            negate: false,
+        },
+        then_: vec![effect(1), inner(1, 11, 2, 1)],
+        else_: vec![
+            effect(3),
+            Node::If {
+                block: 2,
+                cond: Cond {
+                    value: 12,
+                    negate: false,
+                },
+                then_: vec![effect(4), inner(3, 13, 5, 3)],
+                else_: vec![effect(6)],
+            },
+        ],
+    };
+    assert_eq!(nodes[0], expected, "{nodes:?}");
+    assert_eq!(nodes[1], Node::Label(5));
+}
+
+#[test]
+fn a_range_of_nothing_but_the_jump_is_left_alone() {
+    // if (a) return; goto L; L: T   (L kept for an indirect jump)
+    let mut nodes = vec![
+        branch(0, 10, vec![Node::Exit { block: 0 }]),
+        goto(1, 5),
+        Node::Label(5),
+        Node::Exit { block: 5 },
+    ];
+    let before = nodes.clone();
+    let mut used = vec![false; 8];
+    used[5] = true;
+    assert_eq!(break_forward_jumps(&mut nodes, &mut used, &[false; 8]), 0);
+    assert_eq!(nodes, before);
 }

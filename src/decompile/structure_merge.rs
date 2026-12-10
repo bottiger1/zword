@@ -145,16 +145,21 @@ pub(crate) fn merge_tails(
 /// Each such jump is dropped, innermost lists first and from the label
 /// backwards, so that a chain of them becomes `if ... else if ...`. A label
 /// no jump names any more, and that no indirect jump of the function can
-/// reach (`kept`), is no longer named. Returns the jumps dropped.
+/// reach (`kept`), is no longer named. With `beyond`, the label falling off
+/// the end of a list reaches (through the `if`s holding it) counts as
+/// standing at that end: `if (a) { X; } else { Y; if (c) { Z; goto L; } W;
+/// } L:` is `... if (c) { Z; } else { W; } } L:`. Returns the jumps
+/// dropped.
 pub(crate) fn fold_forward_jumps(
     nodes: &mut Vec<Node>,
     label_used: &mut [bool],
     kept: &[bool],
+    beyond: bool,
 ) -> u32 {
     let mut folded = 0;
     for _ in 0..MAX_FOLD_ROUNDS {
         let before = folded;
-        fold_list(nodes, label_used, 0, &mut folded);
+        fold_list(nodes, None, beyond, label_used, 0, &mut folded);
         drop_jumps_to_next(nodes, None, label_used, 0, &mut folded);
         let mut shared = 0;
         fold_shared_jumps(nodes, 0, &mut shared);
@@ -178,15 +183,121 @@ pub(crate) fn fold_forward_jumps(
     folded
 }
 
-fn fold_list(list: &mut Vec<Node>, label_used: &[bool], depth: usize, folded: &mut u32) {
+fn fold_list(
+    list: &mut Vec<Node>,
+    next: Option<BlockId>,
+    beyond: bool,
+    label_used: &[bool],
+    depth: usize,
+    folded: &mut u32,
+) {
     if depth > MAX_FOLD_DEPTH {
         return;
     }
-    for node in list.iter_mut() {
-        for_each_list(node, |_, inner| {
-            fold_list(inner, label_used, depth + 1, folded)
-        });
+    for index in 0..list.len() {
+        let after = if beyond {
+            label_after(list, index + 1, next, label_used)
+        } else {
+            None
+        };
+        match &mut list[index] {
+            Node::If { then_, else_, .. } => {
+                fold_list(then_, after, beyond, label_used, depth + 1, folded);
+                fold_list(else_, after, beyond, label_used, depth + 1, folded);
+            }
+            node => for_each_list(node, |_, inner| {
+                fold_list(inner, None, beyond, label_used, depth + 1, folded)
+            }),
+        }
     }
+    // Falling off the end of the list reaches `next`: an `if` whose arm
+    // ends in a jump there folds as if the label stood at the end. The
+    // label stands there while the list is folded, and goes again after.
+    let virtual_label = next.filter(|&label| arm_jumps(list, label) > 0);
+    if let Some(label) = virtual_label {
+        list.push(Node::Label(label));
+    }
+    fold_before_labels(list, beyond, label_used, folded);
+    if let Some(label) = virtual_label {
+        let last = list.pop();
+        debug_assert_eq!(last, Some(Node::Label(label)));
+    }
+}
+
+/// Whether control leaves `arm` only by jumps to `label` with only `if`
+/// arms around them, or by statements that never fall through: then
+/// `fall` can make exactly the jumps' paths run off its end.
+fn falls_only_by_jumps(arm: &[Node], label: BlockId) -> bool {
+    let jumps = arm_jumps(arm, label);
+    jumps > 0 && never_falls_through(arm) && all_jumps(arm, label) == jumps
+}
+
+/// Every jump to `label` in `nodes`, however nested.
+fn all_jumps(nodes: &[Node], label: BlockId) -> u32 {
+    nodes
+        .iter()
+        .map(|node| match node {
+            Node::Goto { target, .. } => u32::from(*target == label),
+            Node::If { then_, else_, .. } => all_jumps(then_, label) + all_jumps(else_, label),
+            Node::While { prelude, body, .. } => all_jumps(prelude, label) + all_jumps(body, label),
+            Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
+                all_jumps(body, label)
+            }
+            Node::Switch { cases, default, .. } => {
+                cases
+                    .iter()
+                    .map(|case| all_jumps(&case.body, label))
+                    .sum::<u32>()
+                    + default.as_ref().map_or(0, |body| all_jumps(body, label))
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Rewrite `list`, which never falls through and whose jumps to `label`
+/// stand in `if` arms only (`falls_only_by_jumps`), so that its paths that
+/// jumped to `label` run off its end instead and no other path does: a
+/// last `goto label` goes, a last `if` has its arms rewritten alike, and
+/// jumps before the last node fold with the label standing at the end
+/// (`fold_before_labels`). Only valid where running off the end of `list`
+/// reaches `label`.
+fn fall(list: &mut Vec<Node>, label: BlockId, label_used: &[bool], folded: &mut u32) {
+    let last = list.iter().rposition(|node| {
+        !matches!(
+            node,
+            Node::Stmt(Stmt::MemJoin { .. } | Stmt::HiddenSave { .. })
+        )
+    });
+    if let Some(at) = last {
+        match &mut list[at] {
+            Node::Goto { target, .. } if *target == label => {
+                list.remove(at);
+                *folded += 1;
+            }
+            Node::If { then_, else_, .. } => {
+                for arm in [then_, else_] {
+                    if arm_jumps(arm, label) > 0 {
+                        fall(arm, label, label_used, folded);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if arm_jumps(list, label) > 0 {
+        list.push(Node::Label(label));
+        fold_before_labels(list, true, label_used, folded);
+        let end = list.pop();
+        debug_assert_eq!(end, Some(Node::Label(label)));
+    }
+}
+
+/// `fold_list` for the labels of `list` itself, from the last backwards.
+/// With `beyond`, an arm control leaves only by jumps to the label or for
+/// good (`falls_only_by_jumps`) has its jumps' paths run off its end
+/// (`fall`), and what stands before the label moves to the other arm.
+fn fold_before_labels(list: &mut Vec<Node>, beyond: bool, label_used: &[bool], folded: &mut u32) {
     let mut label_at = list.len();
     while label_at > 0 {
         label_at -= 1;
@@ -207,6 +318,52 @@ fn fold_list(list: &mut Vec<Node>, label_used: &[bool], depth: usize, folded: &m
             };
             let jumps = |arm: &[Node]| matches!(arm.last(), Some(Node::Goto { target, .. }) if *target == label);
             let in_then = jumps(then_);
+            // `if (a) { P; if (c) { Q; goto L; } return; } R; L:` is `if (a)
+            // { P; if (c) { Q; } else { return; } } else { R; } L:`.
+            if beyond
+                && let (by_then, by_else) = (
+                    falls_only_by_jumps(then_, label),
+                    falls_only_by_jumps(else_, label),
+                )
+                && by_then != by_else
+            {
+                let rest: Vec<Node> = list.drain(at + 1..label_at).collect();
+                let Node::If {
+                    block,
+                    cond,
+                    mut then_,
+                    mut else_,
+                } = list.remove(at)
+                else {
+                    unreachable!("an `if` stands here");
+                };
+                if by_then {
+                    fall(&mut then_, label, label_used, folded);
+                    else_.extend(rest);
+                } else {
+                    fall(&mut else_, label, label_used, folded);
+                    then_.extend(rest);
+                }
+                let (negate, then_, else_) = if !shown(&then_) {
+                    (!cond.negate, else_, then_)
+                } else {
+                    (cond.negate, then_, else_)
+                };
+                list.insert(
+                    at,
+                    Node::If {
+                        block,
+                        cond: super::emit::Cond {
+                            value: cond.value,
+                            negate,
+                        },
+                        then_,
+                        else_,
+                    },
+                );
+                label_at = at + 1;
+                continue;
+            }
             // `if (a) { P; if (c) goto L; Q; } else { E; } R; L:` with `Q`
             // never falling through is `if (a) { P; if (!c) { Q; } } else
             // { E; R; } L:`: falling out of the first arm reaches `L`.
@@ -498,6 +655,203 @@ fn inline_single_jump(nodes: &mut Vec<Node>, label_used: &[bool], kept: &[bool])
     true
 }
 
+/// Most `do { ... } while (0)` blocks made per function.
+const MAX_ONCE_BLOCKS: u32 = 256;
+
+/// Forward jumps that `break` can make: `L` stands in a list after every
+/// `goto L` of the tree, each of which lies in that list from index `s` on
+/// with only `if` arms between it and the list. Then `X[s..]; L:` is `do {
+/// X[s..]; } while (0); L:` with each `goto L` a `break`: the jump and the
+/// `break` both go on at `L`, and nothing else changes. A label heading a
+/// loop's body or a `while`'s prelude counts as standing where the loop
+/// does: entering there runs the loop from its start. The range must hold
+/// no `break` or `continue` that would then leave the new block instead of
+/// what held it, and no jump to `L` may come from an indirect jump's
+/// landing. A label an indirect jump may reach (`kept`) stays named.
+/// Labels are tried from the last of each list backwards, so that nested
+/// ranges (a cleanup chain `goto f3; ... f3: ...; f2: ...; f1: ...`) nest
+/// their blocks. Returns the jumps replaced.
+pub(crate) fn break_forward_jumps(
+    nodes: &mut Vec<Node>,
+    label_used: &mut [bool],
+    kept: &[bool],
+) -> u32 {
+    let mut replaced = 0;
+    for _ in 0..MAX_ONCE_BLOCKS {
+        let mut count = vec![0u32; label_used.len()];
+        count_gotos(nodes, &mut count);
+        let mut landed = vec![false; label_used.len()];
+        landing_targets(nodes, &mut landed);
+        let Some((path, start, end, label)) = find_once(nodes, &mut Vec::new(), &count, &landed)
+        else {
+            break;
+        };
+        let list = list_at_mut(nodes, &path);
+        let mut body: Vec<Node> = list.drain(start..end).collect();
+        replaced += to_breaks(&mut body, label);
+        list.insert(start, Node::Once { body });
+        if !kept.get(label as usize).copied().unwrap_or(true) {
+            label_used[label as usize] = false;
+        }
+    }
+    replaced
+}
+
+/// The label a jump reaches by running `node` from its start: the node's
+/// own, or that heading the body of a loop (or the prelude of a `while`)
+/// with nothing printed before it.
+fn heading_label(node: &Node) -> Option<BlockId> {
+    let first = |nodes: &[Node]| {
+        nodes
+            .iter()
+            .find(|node| !matches!(node, Node::Stmt(Stmt::MemJoin { .. })))
+            .and_then(|node| match node {
+                Node::Label(block) => Some(*block),
+                _ => None,
+            })
+    };
+    match node {
+        Node::Label(block) => Some(*block),
+        Node::DoWhile { body, .. } | Node::Loop { body, .. } => first(body),
+        Node::While { prelude, .. } => first(prelude),
+        _ => None,
+    }
+}
+
+fn find_once(
+    list: &[Node],
+    path: &mut Path,
+    count: &[u32],
+    landed: &[bool],
+) -> Option<(Path, usize, usize, BlockId)> {
+    if path.len() > MAX_FOLD_DEPTH {
+        return None;
+    }
+    for end in (1..list.len()).rev() {
+        let Some(label) = heading_label(&list[end]) else {
+            continue;
+        };
+        let jumps = count.get(label as usize).copied().unwrap_or(0);
+        if jumps == 0 || landed.get(label as usize).copied().unwrap_or(true) {
+            continue;
+        }
+        let mut found = 0;
+        let mut start = end;
+        for (index, node) in list[..end].iter().enumerate() {
+            let here = arm_jumps(std::slice::from_ref(node), label);
+            if here > 0 && start == end {
+                start = index;
+            }
+            found += here;
+        }
+        if found == jumps
+            && start < end
+            && !only_jumps(&list[start..end], label)
+            && !captures(&list[start..end], false)
+        {
+            return Some((path.clone(), start, end, label));
+        }
+    }
+    for (index, node) in list.iter().enumerate() {
+        let lists: Vec<(usize, &[Node])> = match node {
+            Node::If { then_, else_, .. } => vec![(0, then_), (1, else_)],
+            Node::While { prelude, body, .. } => vec![(0, prelude), (1, body)],
+            Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
+                vec![(0, body)]
+            }
+            Node::Switch { cases, default, .. } => {
+                let mut lists: Vec<(usize, &[Node])> = cases
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, case)| (slot, case.body.as_slice()))
+                    .collect();
+                if let Some(body) = default {
+                    lists.push((cases.len(), body.as_slice()));
+                }
+                lists
+            }
+            _ => Vec::new(),
+        };
+        for (slot, inner) in lists {
+            path.push((index, slot));
+            if let Some(found) = find_once(inner, path, count, landed) {
+                return Some(found);
+            }
+            path.pop();
+        }
+    }
+    None
+}
+
+/// Whether `nodes` run nothing but jumps to `label` and tests leading to
+/// them: a block around them would only say `break`.
+fn only_jumps(nodes: &[Node], label: BlockId) -> bool {
+    nodes.iter().all(|node| match node {
+        Node::Goto { target, .. } => *target == label,
+        Node::If { then_, else_, .. } => only_jumps(then_, label) && only_jumps(else_, label),
+        Node::Label(_) | Node::Stmt(Stmt::MemJoin { .. }) => true,
+        _ => false,
+    })
+}
+
+/// The jumps to `label` in `nodes` with only `if` arms around them.
+fn arm_jumps(nodes: &[Node], label: BlockId) -> u32 {
+    nodes
+        .iter()
+        .map(|node| match node {
+            Node::Goto { target, .. } => u32::from(*target == label),
+            Node::If { then_, else_, .. } => arm_jumps(then_, label) + arm_jumps(else_, label),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Whether `nodes` hold a `break` that only `if` arms hold, or a
+/// `continue` that no loop does (`in_switch`: inside a switch of the
+/// list, where `break` is the switch's own).
+fn captures(nodes: &[Node], in_switch: bool) -> bool {
+    nodes.iter().any(|node| match node {
+        Node::Break { .. } => !in_switch,
+        Node::Continue { .. } => true,
+        Node::If { then_, else_, .. } => captures(then_, in_switch) || captures(else_, in_switch),
+        Node::Switch { cases, default, .. } => {
+            cases.iter().any(|case| captures(&case.body, true))
+                || default.as_ref().is_some_and(|body| captures(body, true))
+        }
+        _ => false,
+    })
+}
+
+/// Make every jump to `label` that only `if` arms hold a `break`.
+fn to_breaks(nodes: &mut [Node], label: BlockId) -> u32 {
+    let mut made = 0;
+    for node in nodes.iter_mut() {
+        match node {
+            Node::Goto { block, target } if *target == label => {
+                *node = Node::Break { block: *block };
+                made += 1;
+            }
+            Node::If { then_, else_, .. } => {
+                made += to_breaks(then_, label) + to_breaks(else_, label);
+            }
+            _ => {}
+        }
+    }
+    made
+}
+
+/// Mark the targets of the landings of indirect jumps.
+fn landing_targets(nodes: &mut [Node], landed: &mut [bool]) {
+    for node in nodes.iter_mut() {
+        if let Node::Landing { target, .. } = node
+            && let Some(slot) = landed.get_mut(*target as usize)
+        {
+            *slot = true;
+        }
+        for_each_list(node, |_, inner| landing_targets(inner, landed));
+    }
+}
+
 fn count_gotos(nodes: &mut [Node], count: &mut [u32]) {
     for node in nodes.iter_mut() {
         if let Node::Goto { target, .. } = node
@@ -549,7 +903,7 @@ fn find_inlinable(
                     path.pop();
                 }
             }
-            Node::DoWhile { body, .. } | Node::Loop { body, .. } => {
+            Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
                 path.push((index, 0));
                 find_inlinable(body, path, label_used, kept, count, found);
                 path.pop();
@@ -568,7 +922,9 @@ fn jumps_to(nodes: &[Node], label: BlockId) -> bool {
         Node::Goto { target, .. } => *target == label,
         Node::If { then_, else_, .. } => jumps_to(then_, label) || jumps_to(else_, label),
         Node::While { prelude, body, .. } => jumps_to(prelude, label) || jumps_to(body, label),
-        Node::DoWhile { body, .. } | Node::Loop { body, .. } => jumps_to(body, label),
+        Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
+            jumps_to(body, label)
+        }
         Node::Switch { cases, default, .. } => {
             cases.iter().any(|case| jumps_to(&case.body, label))
                 || default.as_ref().is_some_and(|body| jumps_to(body, label))
@@ -586,7 +942,9 @@ fn find_goto(list: &[Node], path: &mut Path, label: BlockId) -> Option<(Path, us
         let lists: Vec<(usize, &[Node])> = match node {
             Node::If { then_, else_, .. } => vec![(0, then_), (1, else_)],
             Node::While { prelude, body, .. } => vec![(0, prelude), (1, body)],
-            Node::DoWhile { body, .. } | Node::Loop { body, .. } => vec![(0, body)],
+            Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
+                vec![(0, body)]
+            }
             Node::Switch { cases, default, .. } => {
                 let mut lists: Vec<(usize, &[Node])> = cases
                     .iter()
@@ -1031,7 +1389,7 @@ fn list_at<'a>(nodes: &'a [Node], path: &[(usize, usize)]) -> &'a [Node] {
                     body
                 }
             }
-            Node::DoWhile { body, .. } | Node::Loop { body, .. } => body,
+            Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => body,
             Node::Switch { cases, default, .. } => match cases.get(slot) {
                 Some(case) => &case.body,
                 None => default.as_deref().expect("a path names the default"),
@@ -1060,7 +1418,7 @@ fn list_at_mut<'a>(nodes: &'a mut Vec<Node>, path: &[(usize, usize)]) -> &'a mut
                     body
                 }
             }
-            Node::DoWhile { body, .. } | Node::Loop { body, .. } => body,
+            Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => body,
             Node::Switch { cases, default, .. } => {
                 if slot < cases.len() {
                     &mut cases[slot].body
@@ -1158,7 +1516,9 @@ fn for_each_list(node: &mut Node, mut visit: impl FnMut(usize, &mut Vec<Node>)) 
             visit(0, prelude);
             visit(1, body);
         }
-        Node::DoWhile { body, .. } | Node::Loop { body, .. } => visit(0, body),
+        Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
+            visit(0, body)
+        }
         Node::Switch { cases, default, .. } => {
             let count = cases.len();
             for (slot, case) in cases.iter_mut().enumerate() {
@@ -1187,6 +1547,7 @@ fn never_falls_through(nodes: &[Node]) -> bool {
             never_falls_through(then_) && never_falls_through(else_)
         }
         Some(Node::Loop { body, .. }) => !breaks(body),
+        Some(Node::Once { body }) => never_falls_through(body) && !breaks(body),
         _ => false,
     }
 }
@@ -1211,7 +1572,9 @@ fn escapes(nodes: &[Node], loops: usize) -> bool {
         Node::While { prelude, body, .. } => {
             escapes(prelude, loops + 1) || escapes(body, loops + 1)
         }
-        Node::DoWhile { body, .. } | Node::Loop { body, .. } => escapes(body, loops + 1),
+        Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
+            escapes(body, loops + 1)
+        }
         _ => false,
     })
 }
@@ -1228,7 +1591,9 @@ fn names_labels(nodes: &[Node], label_used: &[bool]) -> bool {
         Node::While { prelude, body, .. } => {
             names_labels(prelude, label_used) || names_labels(body, label_used)
         }
-        Node::DoWhile { body, .. } | Node::Loop { body, .. } => names_labels(body, label_used),
+        Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
+            names_labels(body, label_used)
+        }
         _ => false,
     })
 }
@@ -1244,7 +1609,9 @@ pub(crate) fn cost(nodes: &[Node]) -> u32 {
                 1 + cost(then_) + if else_cost > 0 { 1 + else_cost } else { 0 }
             }
             Node::While { prelude, body, .. } => 2 + cost(prelude) + cost(body),
-            Node::DoWhile { body, .. } | Node::Loop { body, .. } => 2 + cost(body),
+            Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
+                2 + cost(body)
+            }
             _ => 1,
         })
         .sum()

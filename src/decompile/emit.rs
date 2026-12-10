@@ -141,6 +141,12 @@ pub enum Node {
         header: BlockId,
         body: Vec<Node>,
     },
+    /// `do { body } while (0);`: the body runs once, and a `break` in it
+    /// that no loop or switch of its own holds goes on after it
+    /// (`structure_merge::break_forward_jumps`).
+    Once {
+        body: Vec<Node>,
+    },
     Break {
         block: BlockId,
     },
@@ -299,6 +305,9 @@ pub struct Tree {
     /// The cause of each `goto` the tree holds, in the order the layout
     /// made them; a jump a later pass dropped is not counted.
     pub goto_causes: Vec<GotoCause>,
+    /// Each `goto` the layout made: its block, its target and why; read
+    /// into `goto_causes` once the tree is finished.
+    goto_records: Vec<(BlockId, BlockId, GotoCause)>,
     /// Variable of each value, or `NONE`.
     pub var_of: Vec<u32>,
     pub kind: Vec<Kind>,
@@ -4775,6 +4784,7 @@ fn never_falls_through(nodes: &[Node]) -> bool {
             never_falls_through(then_) && never_falls_through(else_)
         }
         Some(Node::Loop { body, .. }) => !breaks_out(body),
+        Some(Node::Once { body }) => never_falls_through(body) && !breaks_out(body),
         _ => false,
     }
 }
@@ -5044,12 +5054,55 @@ fn build_inner(
         }
     };
     let (base, copies) = base?;
-    if !structured || !copies.contains(&true) {
-        return Ok(base);
+    let tree = if !structured || !copies.contains(&true) {
+        base
+    } else {
+        shared_layout(base, copies, |unshared| {
+            layout(extended, unshared, &mut false)
+        })
+    };
+    Ok(finish(function, tree, structured))
+}
+
+/// The chosen layout with the forward jumps the readable-structure layer
+/// turns into `if`/`else` across the end of a list or into `break`s
+/// (`structure_merge::fold_forward_jumps` past the end of lists,
+/// `break_forward_jumps`), and the causes of the jumps it keeps. This runs
+/// on the layout already chosen: the choice between layouts is made on
+/// the jumps they need, as before.
+fn finish(function: &Function, mut tree: Tree, structured: bool) -> Tree {
+    if structured {
+        let kept = indirect_targets(function);
+        let folded = super::structure_merge::fold_forward_jumps(
+            &mut tree.nodes,
+            &mut tree.label_used,
+            &kept,
+            true,
+        );
+        let broken = super::structure_merge::break_forward_jumps(
+            &mut tree.nodes,
+            &mut tree.label_used,
+            &kept,
+        );
+        tree.stats.gotos = tree.stats.gotos.saturating_sub(folded + broken);
     }
-    Ok(shared_layout(base, copies, |unshared| {
-        layout(extended, unshared, &mut false)
-    }))
+    let made = std::mem::take(&mut tree.goto_records);
+    tree.goto_causes = kept_causes(&tree.nodes, made);
+    tree
+}
+
+/// The blocks an indirect jump or another non-branch terminator may
+/// reach: their labels stay named.
+fn indirect_targets(function: &Function) -> Vec<bool> {
+    let mut kept = vec![false; function.blocks.len()];
+    for block in &function.blocks {
+        if !matches!(block.term, Terminator::Jump(_) | Terminator::Branch { .. }) {
+            for &next in &block.succs {
+                kept[next as usize] = true;
+            }
+        }
+    }
+    kept
 }
 
 /// The tree with the tails `base` copies (other than bare exits) laid out
@@ -5337,15 +5390,9 @@ fn build_layout(
             &mut goto_causes,
         );
         // A label an indirect jump may reach stays named.
-        let mut kept = vec![false; blocks];
-        for block in &function.blocks {
-            if !matches!(block.term, Terminator::Jump(_) | Terminator::Branch { .. }) {
-                for &next in &block.succs {
-                    kept[next as usize] = true;
-                }
-            }
-        }
-        let folded = super::structure_merge::fold_forward_jumps(&mut nodes, &mut label_used, &kept);
+        let kept = indirect_targets(function);
+        let folded =
+            super::structure_merge::fold_forward_jumps(&mut nodes, &mut label_used, &kept, false);
         stats.gotos = (stats.gotos + merged).saturating_sub(folded);
         stats.merged_tails += merged;
     }
@@ -5397,11 +5444,11 @@ fn build_layout(
         .collect();
     image.sort_unstable();
     image.dedup();
-    let goto_causes = kept_causes(&nodes, goto_causes);
     let tree = Tree {
         image,
         nodes,
-        goto_causes,
+        goto_causes: Vec::new(),
+        goto_records: goto_causes,
         var_of: builder.plan.var_of,
         kind: builder.plan.kind,
         vars: builder.plan.vars,
@@ -5431,7 +5478,9 @@ fn kept_causes(nodes: &[Node], made: Vec<(BlockId, BlockId, GotoCause)>) -> Vec<
                     walk(prelude, held);
                     walk(body, held);
                 }
-                Node::DoWhile { body, .. } | Node::Loop { body, .. } => walk(body, held),
+                Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
+                    walk(body, held)
+                }
                 Node::Switch { cases, default, .. } => {
                     for case in cases {
                         walk(&case.body, held);
@@ -5478,7 +5527,9 @@ fn count_nodes_up_to(nodes: &[Node], limit: u32) -> u32 {
                     walk(prelude, limit, count);
                     walk(body, limit, count);
                 }
-                Node::DoWhile { body, .. } | Node::Loop { body, .. } => walk(body, limit, count),
+                Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
+                    walk(body, limit, count)
+                }
                 Node::Switch { cases, default, .. } => {
                     for case in cases {
                         walk(&case.body, limit, count);
@@ -5513,7 +5564,9 @@ fn labels_repeat(nodes: &[Node], label_used: &[bool]) -> bool {
             Node::While { prelude, body, .. } => {
                 walk(prelude, label_used, seen) || walk(body, label_used, seen)
             }
-            Node::DoWhile { body, .. } | Node::Loop { body, .. } => walk(body, label_used, seen),
+            Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
+                walk(body, label_used, seen)
+            }
             Node::Switch { cases, default, .. } => {
                 cases.iter().any(|case| walk(&case.body, label_used, seen))
                     || default

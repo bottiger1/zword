@@ -5108,6 +5108,13 @@ fn compile<'a>(
                 compiled.steps.push(Step::Jump(top));
                 close_loop(compiled, loops);
             }
+            // `do { body } while (0);`: `break` leaves it, and `continue`
+            // (which would go to its test) is not printed in one.
+            Node::Once { body } => {
+                loops.push((None, Vec::new()));
+                compile(body, compiled, loops)?;
+                close_loop(compiled, loops);
+            }
             Node::Break { .. } => {
                 let at = compiled.steps.len();
                 compiled.steps.push(Step::Jump(PATCH));

@@ -5292,6 +5292,7 @@ impl Printer<'_> {
                 self.ends_explicitly(then_) && self.ends_explicitly(else_)
             }
             Some(Node::Loop { body, .. }) => !contains_break(body),
+            Some(Node::Once { body }) => self.ends_explicitly(body) && !contains_break(body),
             _ => false,
         }
     }
@@ -6041,6 +6042,11 @@ impl Printer<'_> {
                     self.block(body, indent + 1);
                     self.plain(indent, "}");
                 }
+                Node::Once { body } => {
+                    self.plain(indent, "do {");
+                    self.block(body, indent + 1);
+                    self.plain(indent, "} while (0);");
+                }
                 Node::Switch {
                     block,
                     sel,
@@ -6345,7 +6351,9 @@ impl Printer<'_> {
                     self.number_all(prelude);
                     self.number_all(body);
                 }
-                Node::DoWhile { body, .. } | Node::Loop { body, .. } => self.number_all(body),
+                Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
+                    self.number_all(body)
+                }
                 Node::Switch { cases, default, .. } => {
                     for case in cases {
                         self.number_all(&case.body);

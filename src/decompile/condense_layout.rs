@@ -80,7 +80,7 @@ fn rewrite(function: &Function, nodes: &mut Vec<Node>, label_used: &[bool], dept
                 rewrite(function, prelude, label_used, depth + 1);
                 rewrite(function, body, label_used, depth + 1);
             }
-            Node::DoWhile { body, .. } | Node::Loop { body, .. } => {
+            Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
                 rewrite(function, body, label_used, depth + 1)
             }
             Node::Switch { cases, default, .. } => {

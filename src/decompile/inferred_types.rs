@@ -1457,7 +1457,9 @@ fn switch_selectors(nodes: &[Node], out: &mut Vec<ValueId>) {
                 switch_selectors(prelude, out);
                 switch_selectors(body, out);
             }
-            Node::DoWhile { body, .. } | Node::Loop { body, .. } => switch_selectors(body, out),
+            Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
+                switch_selectors(body, out)
+            }
             _ => {}
         }
     }
