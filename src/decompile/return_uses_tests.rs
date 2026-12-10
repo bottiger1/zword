@@ -468,6 +468,76 @@ fn floating_point_result_registers_are_recognised() {
     assert!(writes(&[0x0f, 0xff]));
 }
 
+/// A block of instructions given by their bytes, at consecutive addresses
+/// from `start`.
+fn coded(start: u64, successors: &[u64], code: &[&str]) -> crate::ir::IrBlock {
+    let mut address = start;
+    let instructions = code
+        .iter()
+        .map(|hex| {
+            let mut insn = instruction(address, LiftStatus::Exact, Vec::new());
+            insn.bytes = (*hex).into();
+            insn.size = (hex.len() / 2) as u32;
+            address += insn.size as u64;
+            insn
+        })
+        .collect();
+    crate::ir::IrBlock {
+        start,
+        successors: successors.to_vec(),
+        instructions,
+    }
+}
+
+#[test]
+fn a_write_of_rax_only_a_return_observes_is_a_result() {
+    let dedicated = |blocks: Vec<crate::ir::IrBlock>| {
+        let mut ir = straight_line(Vec::new());
+        ir.blocks = blocks;
+        writes_dedicated_result(&ir)
+    };
+    // call; mov eax, ebx; pop rbx; ret: the value kept across the call.
+    assert!(dedicated(vec![coded(
+        0,
+        &[],
+        &["e800000000", "89d8", "5b", "c3"]
+    )]));
+    // xor eax, eax; ret.
+    assert!(dedicated(vec![coded(0, &[], &["31c0", "c3"])]));
+    // mov eax, ebx; jmp; then pop rbx; ret in the next block.
+    assert!(dedicated(vec![
+        coded(0x10, &[0x20], &["89d8", "eb0c"]),
+        coded(0x20, &[], &["5b", "c3"]),
+    ]));
+    // Counter-cases. The call's own result reaches the return.
+    assert!(!dedicated(vec![coded(0, &[], &["e800000000", "c3"])]));
+    // A load (a discarded volatile read).
+    assert!(!dedicated(vec![coded(0, &[], &["8b07", "c3"])]));
+    // A register pop.
+    assert!(!dedicated(vec![coded(0, &[], &["58", "c3"])]));
+    // The value is stored before the return: mov eax, 1; mov [rdi], eax.
+    assert!(!dedicated(vec![coded(
+        0,
+        &[],
+        &["b801000000", "8907", "c3"]
+    )]));
+    // The value is tested in the next block.
+    assert!(!dedicated(vec![
+        coded(0x10, &[0x20], &["89d8", "eb0c"]),
+        coded(0x20, &[], &["85c0", "c3"]),
+    ]));
+    // xor eax, eax whose flags a branch reads.
+    assert!(!dedicated(vec![
+        coded(0x10, &[0x20, 0x14], &["31c0", "7400"]),
+        coded(0x14, &[], &["c3"]),
+        coded(0x20, &[], &["c3"]),
+    ]));
+    // A jump out of the function hands RAX on.
+    assert!(!dedicated(vec![coded(0, &[], &["89d8", "e900010000"])]));
+    // Bytes that do not decode give the conservative answer.
+    assert!(dedicated(vec![coded(0, &[], &["0fff", "c3"])]));
+}
+
 // The layer's change to a function (`forget_unread_result`).
 
 /// A name source that answers the unread-result question, and documents

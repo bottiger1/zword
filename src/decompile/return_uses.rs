@@ -1407,8 +1407,9 @@ pub(crate) fn forget_unread_result(
 /// or not its callers read it. A write that also sets flags counts only in
 /// a block that ends in the return with nothing reading flags after it. A
 /// write that reads memory (a discarded `volatile` read) never counts, nor
-/// does a register pop. Calls, exits other than returns and instructions
-/// that do not decode count as reading RAX.
+/// does a register pop. Calls and exits other than returns count as reading
+/// RAX. An instruction that does not decode, or a pass that does not settle,
+/// gives the conservative answer: the function may return a value.
 pub(crate) fn writes_dedicated_result(ir: &FunctionIr) -> bool {
     #[derive(Clone, Copy, Default)]
     struct Step {
@@ -1441,22 +1442,12 @@ pub(crate) fn writes_dedicated_result(ir: &FunctionIr) -> bool {
         let mut end = End::Falls;
         for insn in &block.instructions {
             let Some(bytes) = crate::ir::decode_hex(insn.bytes.as_str()) else {
-                list.push(Step {
-                    reads: true,
-                    ..Step::default()
-                });
-                end = End::Exit;
-                continue;
+                return true;
             };
             let mut decoder = Decoder::with_ip(64, &bytes, insn.address, DecoderOptions::NONE);
             let instruction = decoder.decode();
             if instruction.code() == Code::INVALID {
-                list.push(Step {
-                    reads: true,
-                    ..Step::default()
-                });
-                end = End::Exit;
-                continue;
+                return true;
             }
             let mut step = Step::default();
             let info = factory.info(&instruction);
@@ -1606,7 +1597,7 @@ pub(crate) fn writes_dedicated_result(ir: &FunctionIr) -> bool {
         changed = false;
         rounds += 1;
         if rounds > ir.blocks.len() + 2 {
-            return false;
+            return true;
         }
         for index in (0..ir.blocks.len()).rev() {
             let live = through(&steps[index], live_out(index, &live_in));
@@ -1625,7 +1616,7 @@ pub(crate) fn writes_dedicated_result(ir: &FunctionIr) -> bool {
         changed = false;
         rounds += 1;
         if rounds > ir.blocks.len() + 2 {
-            return false;
+            return true;
         }
         for index in (0..ir.blocks.len()).rev() {
             if reaches[index] || steps[index].iter().any(|step| step.writes) {
