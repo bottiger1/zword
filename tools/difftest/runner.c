@@ -1,0 +1,424 @@
+/* Differential test runner: runs each function of a test image natively and
+ * runs zword's decompiled text of it (compiled from C), on the same inputs,
+ * and reports where they disagree.
+ *
+ * Linked with tests.c (the generated table: one entry per function, with a
+ * typed invoker that calls an address through the function's own prototype
+ * and calling convention) and with the compiled text units (each defines
+ * t1w_<n>, a wrapper with the same prototype that runs the text).
+ *
+ *     runner IMAGE [--native] [--only N]
+ *
+ * The image (an x86-64 ELF executable or PE DLL linked at a fixed base) is
+ * mapped at its own addresses, so the absolute addresses the text prints are
+ * the image's. Pointer arguments point into four buffers at a fixed address,
+ * refilled before every run; the image's writable memory is restored before
+ * every run. A run's observable result is its return value at the
+ * prototype's width and every byte of the buffers and of the image's
+ * writable memory.
+ *
+ * Output, one line per item, tab-separated:
+ *   N <test> <input> <ret-hex> <changes>   native outcome (with --native)
+ *   D <test> <input> <status> <detail>     text outcome when not `ok`
+ *   S <test> <ok> <mismatch> <crash> <stop> <timeout> <unclaimed> <native-fault>
+ * <changes> lists changed byte runs against the initial state: `b<slot>+<hex
+ * offset>=<hex bytes>` for buffers, `g<hex address>=<hex bytes>` for image
+ * memory, `-` for none. */
+#define _GNU_SOURCE
+#include <elf.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "t1.h"
+
+/* ----------------------------------------------------- shared with zword.h */
+struct zr_regs zr_entry;
+int zr_abi;
+zr_u64 zr_call_return;
+int zr_result_unclaimed;
+int t1_unclaimed;
+uint64_t t1_last_rax, t1_last_rdx;
+unsigned __int128 t1_last_xmm0, t1_last_xmm1;
+
+static sigjmp_buf t1_jump;
+static volatile int t1_armed;
+static const char *t1_stop_reason;
+
+void zr_stop(const char *reason) {
+    t1_stop_reason = reason;
+    if (t1_armed) siglongjmp(t1_jump, 1000);
+    fprintf(stderr, "zr_stop outside a run: %s\n", reason);
+    _exit(3);
+}
+
+/* A call through a pointer the text makes (`(*e)(args)`): the image's
+ * convention, integer arguments. */
+zr_u64 zr_icall(zr_u64 target, zr_u64 n, const zr_u64 *a) {
+    zr_u64 v[8] = {0};
+    for (zr_u64 i = 0; i < n && i < 8; i++) v[i] = a[i + 1];
+    if (n > 8) zr_stop("indirect call with more than 8 arguments");
+    if (zr_abi == ZR_ABI_MS) {
+        typedef zr_u64 __attribute__((ms_abi)) (*msfn)(zr_u64, zr_u64, zr_u64, zr_u64, zr_u64, zr_u64, zr_u64, zr_u64);
+        return ((msfn)target)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+    }
+    typedef zr_u64 (*fn)(zr_u64, zr_u64, zr_u64, zr_u64, zr_u64, zr_u64, zr_u64, zr_u64);
+    return ((fn)target)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+}
+
+zr_u64 zr_read_unknown(zr_u64 id) {
+    (void)id;
+    zr_stop("unknown value");
+}
+
+/* ------------------------------------------------------------------ image */
+struct range {
+    uint64_t start, size;
+    unsigned char *snapshot;
+};
+static struct range writable[32];
+static int nwritable;
+
+static void fail(const char *what) {
+    fprintf(stderr, "runner: %s (%s)\n", what, strerror(errno));
+    exit(2);
+}
+
+static void map_fixed(uint64_t addr, uint64_t size) {
+    uint64_t lo = addr & ~0xfffULL, hi = (addr + size + 0xfff) & ~0xfffULL;
+    void *p = mmap((void *)lo, hi - lo, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                   -1, 0);
+    if (p == MAP_FAILED || (uint64_t)p != lo) fail("cannot map a fixed range");
+}
+
+static void add_writable(uint64_t start, uint64_t size) {
+    if (nwritable == 32) fail("too many writable ranges");
+    writable[nwritable].start = start;
+    writable[nwritable].size = size;
+    writable[nwritable].snapshot = malloc(size);
+    memcpy(writable[nwritable].snapshot, (void *)start, size);
+    nwritable++;
+}
+
+static void load_elf(const unsigned char *f, size_t n) {
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)f;
+    if (eh->e_type != ET_EXEC) fail("the ELF image must be a fixed-address executable");
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)(f + eh->e_phoff);
+    for (int i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type != PT_LOAD) continue;
+        uint64_t lo = ph[i].p_vaddr & ~0xfffULL, hi = (ph[i].p_vaddr + ph[i].p_memsz + 0xfff) & ~0xfffULL;
+        /* Segments may share a page: map each page once. */
+        for (uint64_t pg = lo; pg < hi; pg += 0x1000) {
+            void *p = mmap((void *)pg, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+            if (p == MAP_FAILED && errno != EEXIST) fail("cannot map an ELF segment");
+        }
+        if (ph[i].p_offset + ph[i].p_filesz > n) fail("truncated ELF segment");
+        memcpy((void *)ph[i].p_vaddr, f + ph[i].p_offset, ph[i].p_filesz);
+        if (ph[i].p_flags & PF_W) add_writable(ph[i].p_vaddr, ph[i].p_memsz);
+    }
+    for (int i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type != PT_LOAD || (ph[i].p_flags & PF_W)) continue;
+        uint64_t lo = ph[i].p_vaddr & ~0xfffULL, hi = (ph[i].p_vaddr + ph[i].p_memsz + 0xfff) & ~0xfffULL;
+        int prot = PROT_READ | ((ph[i].p_flags & PF_X) ? PROT_EXEC : 0);
+        /* Leave a page shared with a writable segment writable. */
+        int shared = 0;
+        for (int w = 0; w < nwritable; w++)
+            if (writable[w].start < hi && writable[w].start + writable[w].size > lo) shared = 1;
+        if (!shared) mprotect((void *)lo, hi - lo, prot);
+    }
+}
+
+static void load_pe(const unsigned char *f, size_t n) {
+    uint32_t pe = *(const uint32_t *)(f + 0x3c);
+    if (pe + 0x108 > n || memcmp(f + pe, "PE\0\0", 4)) fail("not a PE image");
+    uint16_t nsec = *(const uint16_t *)(f + pe + 6), opt = *(const uint16_t *)(f + pe + 20);
+    const unsigned char *oh = f + pe + 24;
+    if (*(const uint16_t *)oh != 0x20b) fail("not a PE32+ image");
+    uint64_t base = *(const uint64_t *)(oh + 24);
+    uint32_t image_size = *(const uint32_t *)(oh + 56), headers = *(const uint32_t *)(oh + 60);
+    map_fixed(base, image_size);
+    memcpy((void *)base, f, headers < n ? headers : n);
+    const unsigned char *sh = oh + opt;
+    for (int i = 0; i < nsec; i++, sh += 40) {
+        uint32_t vsize = *(const uint32_t *)(sh + 8), va = *(const uint32_t *)(sh + 12);
+        uint32_t rsize = *(const uint32_t *)(sh + 16), raw = *(const uint32_t *)(sh + 20);
+        uint32_t ch = *(const uint32_t *)(sh + 36);
+        uint32_t copy = rsize < vsize || vsize == 0 ? rsize : vsize;
+        if (raw + copy > n) fail("truncated PE section");
+        memcpy((void *)(base + va), f + raw, copy);
+        if (ch & 0x80000000u) add_writable(base + va, vsize ? vsize : rsize);
+    }
+    sh = oh + opt;
+    for (int i = 0; i < nsec; i++, sh += 40) {
+        uint32_t vsize = *(const uint32_t *)(sh + 8), va = *(const uint32_t *)(sh + 12);
+        uint32_t ch = *(const uint32_t *)(sh + 36);
+        if (ch & 0x80000000u) continue;
+        int prot = PROT_READ | ((ch & 0x20000000u) ? PROT_EXEC : 0);
+        uint64_t lo = (base + va) & ~0xfffULL, hi = (base + va + vsize + 0xfff) & ~0xfffULL;
+        mprotect((void *)lo, hi - lo, prot);
+    }
+}
+
+static void load_image(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) fail("cannot open the image");
+    struct stat st;
+    fstat(fd, &st);
+    unsigned char *f = malloc(st.st_size);
+    if (read(fd, f, st.st_size) != st.st_size) fail("cannot read the image");
+    close(fd);
+    if (st.st_size > 4 && !memcmp(f, "\177ELF", 4)) zr_abi = ZR_ABI_SYSV, load_elf(f, st.st_size);
+    else if (st.st_size > 2 && f[0] == 'M' && f[1] == 'Z') zr_abi = ZR_ABI_MS, load_pe(f, st.st_size);
+    else fail("unknown image format");
+    free(f);
+}
+
+/* ---------------------------------------------------------------- buffers */
+static unsigned char initial[T1_BUF_COUNT][T1_BUF_SIZE];
+static unsigned char native_buf[T1_BUF_COUNT][T1_BUF_SIZE];
+static unsigned char *native_img[32];
+
+static void reset(uint64_t kind, uint64_t seed) {
+    for (int s = 0; s < T1_BUF_COUNT; s++) {
+        t1_fill(initial[s], T1_BUF_SIZE, kind, seed, s);
+        memcpy((void *)T1_BUF_ADDR(s), initial[s], T1_BUF_SIZE);
+    }
+    for (int w = 0; w < nwritable; w++) memcpy((void *)writable[w].start, writable[w].snapshot, writable[w].size);
+    memset((void *)T1_STK_BASE, 0, T1_STK_SIZE);
+}
+
+static void hex(FILE *o, const unsigned char *p, size_t n) {
+    for (size_t i = 0; i < n; i++) fprintf(o, "%02x", p[i]);
+}
+
+/* Changed byte runs of the current state against the initial one. */
+static void changes(FILE *o) {
+    int any = 0;
+    for (int s = 0; s < T1_BUF_COUNT; s++) {
+        const unsigned char *now = (const unsigned char *)T1_BUF_ADDR(s);
+        for (size_t i = 0; i < T1_BUF_SIZE;) {
+            if (now[i] == initial[s][i]) {
+                i++;
+                continue;
+            }
+            size_t j = i;
+            while (j < T1_BUF_SIZE && now[j] != initial[s][j]) j++;
+            fprintf(o, "%sb%d+%zx=", any ? "," : "", s, i);
+            hex(o, now + i, j - i);
+            any = 1;
+            i = j;
+        }
+    }
+    for (int w = 0; w < nwritable; w++) {
+        const unsigned char *now = (const unsigned char *)writable[w].start;
+        for (size_t i = 0; i < writable[w].size;) {
+            if (now[i] == writable[w].snapshot[i]) {
+                i++;
+                continue;
+            }
+            size_t j = i;
+            while (j < writable[w].size && now[j] != writable[w].snapshot[j]) j++;
+            fprintf(o, "%sg%llx=", any ? "," : "", (unsigned long long)(writable[w].start + i));
+            hex(o, now + i, j - i);
+            any = 1;
+            i = j;
+        }
+    }
+    if (!any) fputc('-', o);
+}
+
+static void save_native(void) {
+    for (int s = 0; s < T1_BUF_COUNT; s++) memcpy(native_buf[s], (void *)T1_BUF_ADDR(s), T1_BUF_SIZE);
+    for (int w = 0; w < nwritable; w++) {
+        if (!native_img[w]) native_img[w] = malloc(writable[w].size);
+        memcpy(native_img[w], (void *)writable[w].start, writable[w].size);
+    }
+}
+
+/* The first byte where the current state differs from the native run's, as
+ * `where native=.. text=..` with a few bytes of context; 0 when none. */
+static int memory_differs(char *out, size_t cap) {
+    for (int s = 0; s < T1_BUF_COUNT; s++) {
+        const unsigned char *now = (const unsigned char *)T1_BUF_ADDR(s);
+        for (size_t i = 0; i < T1_BUF_SIZE; i++)
+            if (now[i] != native_buf[s][i]) {
+                size_t a = i & ~7UL;
+                snprintf(out, cap, "b%d+%zx native=%016llx text=%016llx", s, a,
+                         (unsigned long long)*(const uint64_t *)(native_buf[s] + a),
+                         (unsigned long long)*(const uint64_t *)(now + a));
+                return 1;
+            }
+    }
+    for (int w = 0; w < nwritable; w++) {
+        const unsigned char *now = (const unsigned char *)writable[w].start;
+        for (size_t i = 0; i < writable[w].size; i++)
+            if (now[i] != native_img[w][i]) {
+                snprintf(out, cap, "g%llx native=%02x text=%02x", (unsigned long long)(writable[w].start + i),
+                         native_img[w][i], now[i]);
+                return 1;
+            }
+    }
+    return 0;
+}
+
+/* ---------------------------------------------------------------- signals */
+static void on_signal(int sig) {
+    if (t1_armed) siglongjmp(t1_jump, sig);
+    _exit(128 + sig);
+}
+
+static void arm_timer(int ms) {
+    struct itimerval t = {{0, 0}, {ms / 1000, (ms % 1000) * 1000}};
+    setitimer(ITIMER_REAL, &t, 0);
+}
+
+/* Runs one call; returns 0, a signal number, or 1000 for zr_stop. */
+static int guarded(const t1_test *t, void *fn, const uint64_t *args, uint64_t *ret) {
+    int r = sigsetjmp(t1_jump, 1);
+    if (r == 0) {
+        t1_armed = 1;
+        arm_timer(2000);
+        t->invoke(fn, args, ret);
+    }
+    t1_armed = 0;
+    arm_timer(0);
+    return r;
+}
+
+static int same_result(char kind, uint64_t a, uint64_t b) {
+    if (kind == 'f') {
+        uint32_t x = (uint32_t)a, y = (uint32_t)b;
+        /* NaN payloads are unspecified: any NaN is the same result. */
+        if ((x & 0x7f800000u) == 0x7f800000u && (x & 0x7fffffu) && (y & 0x7f800000u) == 0x7f800000u &&
+            (y & 0x7fffffu))
+            return 1;
+        return x == y;
+    }
+    if (kind == 'd') {
+        uint64_t e = 0x7ff0000000000000ULL, m = 0xfffffffffffffULL;
+        if ((a & e) == e && (a & m) && (b & e) == e && (b & m)) return 1;
+    }
+    return a == b;
+}
+
+static void run_test(int index, int native_dump) {
+    const t1_test *t = &t1_tests[index];
+    int ok = 0, mismatch = 0, crash = 0, stop = 0, timeout = 0, unclaimed = 0, native_fault = 0;
+    /* The first bytes of the machine code: an empty body (`ret`) returns
+     * whatever the caller left in the result registers. */
+    const unsigned char *code = (const unsigned char *)(uintptr_t)t->native;
+    printf("B\t%s\t", t->name);
+    for (int i = 0; i < 8; i++) printf("%02x", code[i]);
+    putchar('\n');
+    for (int i = 0; i < t->ninputs; i++) {
+        const uint64_t *in = t->inputs + (size_t)i * (t->nargs + 2);
+        uint64_t kind = in[t->nargs], seed = in[t->nargs + 1];
+        uint64_t nret = 0, dret = 0;
+        reset(kind, seed);
+        int r = guarded(t, (void *)t->native, in, &nret);
+        if (r) {
+            native_fault++;
+            if (native_dump) printf("N\t%s\t%d\tfault-%d\t-\n", t->name, i, r);
+            printf("D\t%s\t%d\tnative_fault\tsignal %d\n", t->name, i, r);
+            continue;
+        }
+        if (native_dump) {
+            printf("N\t%s\t%d\t%llx\t", t->name, i, (unsigned long long)nret);
+            changes(stdout);
+            putchar('\n');
+        }
+        if (!t->text) continue;
+        save_native();
+        reset(kind, seed);
+        t1_unclaimed = 0;
+        zr_result_unclaimed = 0;
+        r = guarded(t, t->text, in, &dret);
+        if (r == 1000) {
+            stop++;
+            printf("D\t%s\t%d\tstop\t%s\n", t->name, i, t1_stop_reason);
+            continue;
+        }
+        if (r == SIGALRM) {
+            timeout++;
+            printf("D\t%s\t%d\ttimeout\t-\n", t->name, i);
+            continue;
+        }
+        if (r) {
+            crash++;
+            printf("D\t%s\t%d\tcrash\tsignal %d native=%llx\n", t->name, i, r, (unsigned long long)nret);
+            continue;
+        }
+        char where[160];
+        int claimed = !(t1_unclaimed || zr_result_unclaimed);
+        if (!claimed) unclaimed++;
+        if (claimed && t->ret != 'v' && !same_result(t->ret, nret, dret)) {
+            mismatch++;
+            printf("D\t%s\t%d\treturn\tnative=%llx text=%llx\n", t->name, i, (unsigned long long)nret,
+                   (unsigned long long)dret);
+        } else if (memory_differs(where, sizeof where)) {
+            mismatch++;
+            printf("D\t%s\t%d\tmemory\t%s\n", t->name, i, where);
+        } else {
+            ok++;
+        }
+    }
+    printf("S\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", t->name, ok, mismatch, crash, stop, timeout, unclaimed,
+           native_fault);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: runner IMAGE [--native] [--only NAME]\n");
+        return 2;
+    }
+    int native_dump = 0;
+    const char *only = 0;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--native")) native_dump = 1;
+        else if (!strcmp(argv[i], "--only") && i + 1 < argc) only = argv[++i];
+    }
+    load_image(argv[1]);
+    for (int s = 0; s < T1_BUF_COUNT; s++) map_fixed(T1_BUF_ADDR(s), T1_BUF_SIZE);
+    map_fixed(T1_STK_BASE, T1_STK_SIZE);
+    static char altstack[1 << 16];
+    stack_t ss = {.ss_sp = altstack, .ss_size = sizeof altstack, .ss_flags = 0};
+    sigaltstack(&ss, 0);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_signal;
+    sa.sa_flags = SA_ONSTACK | SA_NODEFER;
+    int sigs[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, SIGALRM};
+    for (unsigned i = 0; i < sizeof sigs / sizeof *sigs; i++) sigaction(sigs[i], &sa, 0);
+    setvbuf(stdout, 0, _IOFBF, 1 << 16);
+    for (int i = 0; i < t1_ntests; i++) {
+        if (only && strcmp(only, t1_tests[i].name)) continue;
+        /* A text can corrupt the process (a stray store into the runner's
+         * own memory): each function runs in a child of its own. */
+        fflush(stdout);
+        pid_t pid = fork();
+        if (pid == 0) {
+            run_test(i, native_dump);
+            fflush(stdout);
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+            printf("D\t%s\t-\tabort\tstatus %d\n", t1_tests[i].name, status);
+            printf("S\t%s\t0\t0\t1\t0\t0\t0\t0\n", t1_tests[i].name);
+        }
+    }
+    fflush(stdout);
+    return 0;
+}
