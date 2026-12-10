@@ -249,6 +249,9 @@ struct Context<'a> {
     /// What the set states of the function's variables (`vars` before
     /// propagated types join it).
     stated: HashMap<String, Ty>,
+    /// The parameter registers the function's signature types: the
+    /// rewritten header declares them with those types.
+    typed_params: Vec<&'static str>,
 }
 
 /// The fields of the structures the struct-types layer defines above a
@@ -417,6 +420,7 @@ pub(crate) fn apply(
         decls: HashMap::new(),
         structs: fields::LocalStructs::new(),
         stated: HashMap::new(),
+        typed_params: Vec::new(),
     };
     // The function's signature and typed variables, read once per set
     // revision and decompilation artifact.
@@ -433,6 +437,13 @@ pub(crate) fn apply(
     context.vars = loaded.vars.clone();
     context.slots = loaded.slots.clone();
     let signature = loaded.signature.clone();
+    if let Some((_, sig, _)) = &signature {
+        context.typed_params = context
+            .parameter_registers(sig)
+            .into_iter()
+            .map(|(register, _)| register)
+            .collect();
+    }
     context.stated = context
         .vars
         .iter()
@@ -1193,37 +1204,14 @@ impl Context<'_> {
                 // Only a typed variable gets a name here.
                 (TokenKind::Param | TokenKind::Local, _) if self.vars.contains_key(original) => {
                     let shown = self.display(original);
-                    // A pointer the text computes with (`p + k`): the
-                    // type it is shown with would scale the arithmetic, so
-                    // it is cast back to the type the text declares it with
-                    // (an integer, or a pointer of the element it steps by).
-                    if self
-                        .vars
-                        .get(original)
-                        .is_some_and(|var| matches!(var.ty, Ty::Pointer { .. }))
-                        && integer_operand(text, start, start + original.len())
-                    {
-                        let declared = self
-                            .decls
-                            .get(original)
-                            .and_then(|decl| decl.declared.as_ref())
-                            .map_or_else(
-                                || {
-                                    if self.abi.pointer_size == 4 {
-                                        "uint32_t".to_owned()
-                                    } else {
-                                        "uint64_t".to_owned()
-                                    }
-                                },
-                                |declared| declared.spelled(),
-                            );
-                        edits.push(LineEdit {
-                            start,
-                            end: start + original.len(),
-                            text: format!("({declared}){shown}"),
-                            kind: "parameter",
-                            was: original.to_owned(),
-                        });
+                    // A pointer the text computes with (`p + k`, `p[k]`,
+                    // `*p`, `p++`): the type it is shown with would step
+                    // by its own element, so it is cast back to the type
+                    // the text declares it with (an integer, or a pointer
+                    // of the element it steps by), parenthesised; as the
+                    // target of an update, through its address.
+                    if let Some(edit) = self.pointer_use(text, start, original, &shown) {
+                        edits.push(edit);
                         continue;
                     }
                     if shown != original
@@ -1268,6 +1256,64 @@ impl Context<'_> {
 }
 
 impl Context<'_> {
+    /// The edit that shows the typed pointer parameter `ident` at `start`
+    /// of `text` as `shown` cast back to the type the stored text declares
+    /// it with, where the text computes with it ([`pointer_use`]) and that
+    /// type steps otherwise than the variable's: `(uint64_t)r + 0x18`,
+    /// `((uint32_t *)r)[-3]`, `*(uint32_t *)r`, or `(*(uint64_t *)&r)` as
+    /// the target of an update.
+    fn pointer_use(&self, text: &str, start: usize, ident: &str, shown: &str) -> Option<LineEdit> {
+        // Other variables keep the declarations the text gives them.
+        if !self.typed_params.contains(&ident) {
+            return None;
+        }
+        let Ty::Pointer { to, .. } = self.strip(&self.vars.get(ident)?.ty) else {
+            return None;
+        };
+        let end = start + ident.len();
+        let form = pointer_use(text, start, end)?;
+        let declared = self
+            .decls
+            .get(ident)
+            .and_then(|decl| decl.declared.as_ref());
+        // `p->f` names a field of the structure the text declares `p` to
+        // point to; without that declaration there is nothing to cast to.
+        if text[end..].starts_with("->") && !matches!(declared, Some(fields::Declared::Struct(_))) {
+            return None;
+        }
+        let step = declared.map_or(Some(1), |declared| declared.step());
+        // The same element: the text steps as the type does.
+        if matches!(self.strip(&to), Ty::Base { .. }) && step.is_some() && self.size_of(&to) == step
+        {
+            return None;
+        }
+        let spelled = declared.map_or_else(
+            || {
+                if self.abi.pointer_size == 4 {
+                    "uint32_t".to_owned()
+                } else {
+                    "uint64_t".to_owned()
+                }
+            },
+            |declared| declared.spelled(),
+        );
+        let text = match form {
+            PointerUse::Value => format!("({spelled}){shown}"),
+            PointerUse::Indexed => format!("(({spelled}){shown})"),
+            PointerUse::Updated => {
+                let star = if spelled.ends_with('*') { "*" } else { " *" };
+                format!("(*({spelled}{star})&{shown})")
+            }
+        };
+        Some(LineEdit {
+            start,
+            end,
+            text,
+            kind: "parameter",
+            was: ident.to_owned(),
+        })
+    }
+
     /// `local_<hex>`, `&local_<hex>` or `g_<hex>`: a frame slot or a global
     /// the inferred-types layer names in place of `*(T*)(rsp - 0xN)` or
     /// `*(T*)0xADDR`, rewritten on the same rule as that access when its
@@ -1599,14 +1645,44 @@ struct Parser<'a> {
     at: usize,
 }
 
-/// Whether the token at `start..end` of `text` is an operand of a binary
-/// arithmetic or bitwise operator, as the printer writes one (spaces on
-/// both sides; a unary operator has none after it).
-fn integer_operand(text: &str, start: usize, end: usize) -> bool {
+/// How a variable the text computes with is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerUse {
+    /// Its value is computed with: an operand of a binary arithmetic or
+    /// bitwise operator, or read through (`*p`).
+    Value,
+    /// Indexed (`p[k]`, `p->f`): a postfix operator binds tighter than a
+    /// cast, so the cast is parenthesised.
+    Indexed,
+    /// The target of an update (`p += k`, `p++`, `--p`).
+    Updated,
+}
+
+/// How the token at `start..end` of `text` is used, as the printer writes
+/// it (a binary operator has spaces on both sides; a unary one has none
+/// after it), when the text computes with it; `None` for a copy, an
+/// argument, a comparison or a return.
+fn pointer_use(text: &str, start: usize, end: usize) -> Option<PointerUse> {
     const OPERATORS: [&str; 10] = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"];
     let after = &text[end..];
     let before = &text[..start];
-    OPERATORS.iter().any(|operator| {
+    let operand_end = |rest: &str| {
+        rest.ends_with(|last: char| last.is_ascii_alphanumeric() || "_)]".contains(last))
+    };
+    if after.starts_with("++")
+        || after.starts_with("--")
+        || before.ends_with("++")
+        || before.ends_with("--")
+        || OPERATORS.iter().any(|operator| {
+            after
+                .strip_prefix(' ')
+                .and_then(|rest| rest.strip_prefix(operator))
+                .is_some_and(|rest| rest.starts_with("= "))
+        })
+    {
+        return Some(PointerUse::Updated);
+    }
+    let binary = OPERATORS.iter().any(|operator| {
         after
             .strip_prefix(' ')
             .and_then(|rest| rest.strip_prefix(operator))
@@ -1615,12 +1691,20 @@ fn integer_operand(text: &str, start: usize, end: usize) -> bool {
                 .strip_suffix(' ')
                 .and_then(|rest| rest.strip_suffix(operator))
                 .and_then(|rest| rest.strip_suffix(' '))
-                .is_some_and(|rest| {
-                    rest.ends_with(|last: char| {
-                        last.is_ascii_alphanumeric() || "_)]".contains(last)
-                    })
-                })
-    })
+                .is_some_and(operand_end)
+            || before
+                .strip_suffix(' ')
+                .and_then(|rest| rest.strip_suffix('='))
+                .and_then(|rest| rest.strip_suffix(operator))
+                .is_some_and(|rest| rest.ends_with(' '))
+    });
+    if after.starts_with('[') || after.starts_with("->") {
+        return Some(PointerUse::Indexed);
+    }
+    let read = before
+        .strip_suffix('*')
+        .is_some_and(|rest| !operand_end(rest.trim_end()) || rest.trim_end().is_empty());
+    (binary || read).then_some(PointerUse::Value)
 }
 
 fn cast_size(name: &str) -> Option<u64> {
@@ -2406,6 +2490,81 @@ mod tests {
         assert_eq!(
             shown(&set, "    v1 = rdi->field_4;"),
             "    v1 = c->field_4;"
+        );
+    }
+
+    /// A parameter typed as a structure pointer that the text indexes,
+    /// reads through or updates by the element it declares (`uint32_t *`)
+    /// is cast back to that pointer, parenthesised before a postfix
+    /// operator: C would step by the structure. An index that names a
+    /// member, also of a nested structure, is shown as the member.
+    #[test]
+    fn a_typed_parameter_indexed_by_another_element_is_cast_back() {
+        let set = set();
+        let shown = |texts: &[&str]| -> Vec<String> {
+            let lines: Vec<SourceLine> = texts
+                .iter()
+                .map(|text| crate::types::flow::tests::stored(text, None))
+                .collect();
+            let applied = apply(
+                &set,
+                &"a".repeat(64),
+                0x1000,
+                &"b".repeat(64),
+                &lines,
+                &[],
+                &lines,
+                None,
+                None,
+            )
+            .unwrap();
+            texts
+                .iter()
+                .zip(&applied.edits)
+                .skip(1)
+                .map(|(text, edits)| {
+                    let mut out = String::new();
+                    let mut last = 0;
+                    for edit in edits {
+                        out.push_str(&text[last..edit.start]);
+                        out.push_str(&edit.text);
+                        last = edit.end;
+                    }
+                    out.push_str(&text[last..]);
+                    out
+                })
+                .collect()
+        };
+        assert_eq!(
+            shown(&[
+                "uint64_t sub_1000(uint32_t *rdi, uint64_t rsi) {",
+                "    return rdi[-8] + rdi[-3];",
+                "    v1 = rdi[3] + rdi[1];",
+                "    v2 = *rdi + *(rdi + 2);",
+                "    rdi++;",
+                "    rdi += rsi;",
+                "    v3 = rdi;",
+                "}",
+            ]),
+            [
+                "    return ((uint32_t *)c)[-8] + ((uint32_t *)c)[-3];",
+                "    v1 = ((uint32_t *)c)[3] + c->state;",
+                "    v2 = c->fd + *((uint32_t *)c + 2);",
+                "    (*(uint32_t **)&c)++;",
+                "    (*(uint32_t **)&c) += n;",
+                "    v3 = c;",
+                "}",
+            ]
+        );
+        // `uint16_t *`: an index into the nested structure's array names
+        // its element; a negative one is cast.
+        assert_eq!(
+            shown(&[
+                "uint64_t sub_1000(uint16_t *rdi, uint64_t rsi) {",
+                "    v1 = rdi[10] + rdi[-1];",
+                "}",
+            ]),
+            ["    v1 = c->in.b[1] + ((uint16_t *)c)[-1];", "}"]
         );
     }
 

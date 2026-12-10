@@ -17,3 +17,4 @@ versions; the tests name addresses in these builds.
 | `eh_result.so` | `eh_result.cpp` | clang++ -O2 | callres 0x1150: each handler's result goes on through the shared `__cxa_end_catch` block into the body |
 | `many.so` | `many.cpp` | g++ -O2 | call_f 0x3300: a virtual call that twenty classes override |
 | `budget.so` | `budget_gen.py 800` | g++ -O1 | `_Z11call_weightP6Animal`: a virtual call in an image whose reference index takes more than one batch |
+| `pdb_rec.dll`, `pdb_rec.pdb` | `pdb_rec.c` | zig cc 0.17.1 -O1 -g -nostdlib, x86_64-windows-gnu | back, fill, mid: a PDB-typed structure pointer used with byte arithmetic and indexes of another width |

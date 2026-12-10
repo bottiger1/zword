@@ -13,3 +13,4 @@ python3 shared_lsda_gen.py 64 > shared_lsda.s; gcc -shared -nostdlib -Wl,--eh-fr
 clang++ -O2 -shared -fPIC -o eh_result.so eh_result.cpp
 g++ -O2 -shared -fPIC -o many.so many.cpp
 python3 budget_gen.py 800 > budget.cpp; g++ -O1 -shared -fPIC -o budget.so budget.cpp; rm budget.cpp
+zig cc -target x86_64-windows-gnu -O1 -g -shared -nostdlib -o pdb_rec.dll pdb_rec.c; rm -f pdb_rec.lib  # zig 0.17.1, writes pdb_rec.pdb

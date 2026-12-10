@@ -6828,3 +6828,33 @@ fn evidence_answers_carry_the_partial_line() {
     let complete = ok(&store, &["decompile", &cold.path, "0x1150", "--evidence"]);
     assert!(complete.get("partial_line").is_none(), "{complete}");
 }
+
+/// pdb_rec.c (zig cc -O1, PDB beside the DLL): `back` reads
+/// `(r - 1)->b + r[-2].a`, 12 and 32 bytes before `r`, which the text
+/// indexes as `uint32_t` elements. With the PDB's `struct Rec *r` (16
+/// bytes) the indexes are cast back to that element, parenthesised, so C
+/// does not step by the structure; byte arithmetic in `fill` is cast to
+/// the integer the text computes with.
+#[test]
+fn a_pdb_typed_pointer_is_indexed_by_the_element_the_text_steps_by() {
+    let cold = Cold::new("r3fix-pdb-rec", &r3fix("pdb_rec.dll"));
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/r3fix/pdb_rec.pdb"),
+        Path::new(&cold.path).with_file_name("pdb_rec.pdb"),
+    )
+    .unwrap();
+    let store = cold.store("store");
+    let text = |name: &str| {
+        let answer = ok(&store, &["decompile", &cold.path, name, "--pdb"]);
+        answer["pseudocode"].as_str().unwrap().to_owned()
+    };
+    let back = text("back");
+    assert!(back.contains("back(struct Rec *r)"), "{back}");
+    assert!(
+        back.contains("return ((uint32_t *)r)[-8] + ((uint32_t *)r)[-3];"),
+        "{back}"
+    );
+    let fill = text("fill");
+    assert!(fill.contains("(uint64_t)r + "), "{fill}");
+    assert!(!fill.contains("(r + "), "{fill}");
+}

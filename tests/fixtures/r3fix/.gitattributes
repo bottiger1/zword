@@ -1,1 +1,3 @@
 *.so binary
+*.dll binary
+*.pdb binary
