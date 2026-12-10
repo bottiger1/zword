@@ -3351,7 +3351,10 @@ fn sweep_export_rows_show_what_decompile_shows() {
     let use_shape = text(&shown, "0x31c0");
     assert!(
         use_shape.starts_with("uint32_t use_shape(Shape const* rdi) {\n")
-            && use_shape.contains("uint32_t v1 = Shape::slot_2(?);  // virtual, overridden in"),
+            && use_shape.contains(
+                "uint32_t v1 = (**(uint64_t*)(*rdi + 0x10))(?);  // virtual: Shape::slot_2, \
+                 overridden in"
+            ),
         "{use_shape}"
     );
     let raw = text(&stored, "0x31c0");
@@ -5087,9 +5090,10 @@ fn parameter_classes_come_from_vtables_and_callers() {
             shown.contains(" /* points to Dog (inferred: its caller passes one) */, "),
             "{file}: {shown}"
         );
+        // Only the static type is known: the call stays indirect.
         assert!(
-            shown.contains("Dog::slot_3(?) + ")
-                && shown.contains("// virtual, overridden in Puppy"),
+            shown.contains("(**(uint64_t*)(")
+                && shown.contains("// virtual: Dog::slot_3, overridden in Puppy"),
             "{file}: {shown}"
         );
         let register = if file.ends_with(".so") { "rdi" } else { "rcx" };
@@ -5109,23 +5113,23 @@ fn parameter_classes_come_from_vtables_and_callers() {
         );
         assert!(shown.contains("struct Class_Animal;"), "{file}: {shown}");
         assert!(
-            shown.contains("Animal::slot_2(?);  // virtual, overridden in Dog, Cat"),
+            shown.contains(" + 0x10))(?);  // virtual: Animal::slot_2, overridden in Dog, Cat"),
             "{file}: {shown}"
         );
         assert!(
-            shown.contains("// virtual, overridden in Dog, Cat, Puppy"),
+            shown.contains("// virtual: Animal::slot_3, overridden in Dog, Cat, Puppy"),
             "{file}: {shown}"
         );
-        assert!(!shown.contains("(**("), "{file}: {shown}");
         // No indirect call: its parameter is not looked up.
         assert!(!text(relay).contains("/* points to"), "{file}");
         // The Dog entry made, called after other calls.
+        // Constructed before other calls: the class is a static type, and
+        // the call stays indirect.
         let shown = text(entry);
         assert!(
-            shown.contains(" = Dog::slot_4(") || shown.contains("Dog::slot_4("),
+            shown.contains(" + 0x20))(") && shown.contains("  // virtual: Dog::slot_4"),
             "{file}: {shown}"
         );
-        assert!(!shown.contains("(**("), "{file}: {shown}");
         // Methods: `this` from the vtable that holds them, at the base's
         // offset for the table of the second base.
         let shown = text(sound);
@@ -5153,16 +5157,22 @@ fn parameter_classes_come_from_vtables_and_callers() {
             )),
             "{file}: {shown}"
         );
+        // The static type's slot function of its virtual call is a guess
+        // too.
         assert!(
-            shown.contains("// guesses: 1 marked /*~*/ (parameter class 1)\n"),
+            shown.contains(
+                "// guesses: 2 marked /*~*/ (parameter class 1, virtual call target 1)\n"
+            ) && shown.contains("Dog::slot_3/*~*/("),
             "{file}: {shown}"
         );
         assert_eq!(details["readable"]["candidates"]["parameter_class"], 1);
+        assert_eq!(details["readable"]["candidates"]["virtual_target"], 1);
         // Methods and parameters typed by the default view are not
         // guesses.
         for address in [sound, poke] {
             let (_, _, shown, _) = readable.iter().find(|row| row.0 == address).unwrap();
-            assert!(!shown.contains("/*~"), "{file}: {shown}");
+            let declaration = shown.lines().find(|line| line.ends_with(") {")).unwrap();
+            assert!(!declaration.contains("/*~"), "{file}: {shown}");
         }
         // Without the class layer, none of it.
         let bare = sweep_export(&cold, "store", "bare.tsv", false);

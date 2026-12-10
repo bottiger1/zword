@@ -6,14 +6,16 @@
 //! marked inferred:
 //!
 //! - `decompile`: when the page holds indirect calls and the binary has
-//!   classes, `classes.virtual_calls` lists each resolved virtual call; the
-//!   callee expression of a resolved call is printed as the slot function's
-//!   name when the line spells it `(**(T*)(*(T*)X + 0xK))`, otherwise
-//!   `// virtual: Name` is appended to the line; a call printed with a
-//!   static type's slot function that a derived class overrides gets
-//!   `// virtual, overridden in Class`; a call to a slot function
-//!   that the tables do not name (`sub_...`) shows `Class::slot_N`. Lines
-//!   are never added or removed.
+//!   classes, `classes.virtual_calls` lists each resolved virtual call. When
+//!   the object's class is known exactly, the callee expression of the call
+//!   is printed as the slot function's name if the line spells it
+//!   `(**(T*)(*(T*)X + 0xK))`. Otherwise (and when the line spells it some
+//!   other way) the indirect call stays and `// virtual: Name` is appended
+//!   to the line, with `, overridden in Class` when a derived class
+//!   overrides the slot of the object's static type; `--readable` prints
+//!   such a name in place of the callee too, marked as a guess. A call to a
+//!   slot function that the tables do not name (`sub_...`) shows
+//!   `Class::slot_N`. Lines are never added or removed.
 //! - `decompile`, with or without classes: the declaration shows the
 //!   parameter types the function's own Itanium symbol spells when their
 //!   count is the decompiler's and each takes one integer location, and a
@@ -1725,6 +1727,7 @@ fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Ad
     // What the other layers show, before this one changes it.
     let before = texts.clone();
     let mut changed = BTreeSet::new();
+    let mut virtual_guesses = 0usize;
     let mut value = virtual_layer(
         session,
         answer,
@@ -1733,6 +1736,7 @@ fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Ad
         &lines,
         &mut texts,
         &mut changed,
+        readable.then_some(&mut virtual_guesses),
     );
     // The declaration, typed from the function's own mangled symbol.
     let rewritten = changed.len();
@@ -1821,6 +1825,16 @@ fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Ad
             value["readable"] = readable;
         }
         value["fields"] = fields;
+    }
+    if virtual_guesses > 0
+        && let Some(value) = value.as_mut()
+    {
+        let mut guesses = crate::decompile::guesses::Guesses::from_json(&value["readable"]);
+        guesses.add(
+            crate::decompile::guesses::Candidate::VirtualTarget,
+            virtual_guesses,
+        );
+        value["readable"] = guesses.candidates_json();
     }
     let mut addition = Addition {
         pseudocode: None,
@@ -2106,6 +2120,8 @@ pub(super) fn own_slot_call(
 
 /// The virtual calls and slot-function names of the returned lines, written
 /// into `texts`; `None` when the class model adds nothing to this page.
+/// `readable` counts the `--readable` guesses made, in that view.
+#[allow(clippy::too_many_arguments)]
 fn virtual_layer(
     session: &Session<'_>,
     answer: &Value,
@@ -2114,6 +2130,7 @@ fn virtual_layer(
     lines: &[crate::decompile::SourceLine],
     texts: &mut [String],
     changed: &mut BTreeSet<usize>,
+    mut readable: Option<&mut usize>,
 ) -> Option<Value> {
     // Cheap exit: no indirect call and no unnamed call on the page. Lines
     // without call-site evidence (a sweep's decompilation) are searched
@@ -2198,9 +2215,27 @@ fn virtual_layer(
                 continue;
             };
             let name = &call.name;
-            match replace_callee(text, 8 * call.slot as u64, name) {
+            // Only an object whose class is known exactly (its vtable
+            // stored, or its constructor called, before the call) proves
+            // the slot function that runs. Otherwise the call stays the
+            // indirect call the code makes, with the static type's slot
+            // function in a comment; `--readable` prints the name as a
+            // guess.
+            let exact = call.row["dynamic"] == true;
+            let replaced = if exact {
+                replace_callee(text, 8 * call.slot as u64, name)
+            } else if readable.is_some() {
+                let marked = format!("{name}{}", crate::decompile::guesses::MARKER);
+                replace_callee(text, 8 * call.slot as u64, &marked)
+            } else {
+                None
+            };
+            match replaced {
                 Some(replaced) => {
                     *text = replaced;
+                    if !exact && let Some(guessed) = readable.as_deref_mut() {
+                        *guessed += 1;
+                    }
                     // The name is the static type's slot function: say so
                     // when a derived class overrides it, so the line does
                     // not read as a direct call.
@@ -2220,6 +2255,10 @@ fn virtual_layer(
                         text.push_str(", ");
                     }
                     text.push_str(name);
+                    if let Some(note) = overridden_note(&call.row) {
+                        text.push(',');
+                        text.push_str(note.trim_start_matches("virtual,"));
+                    }
                 }
             }
             changed.insert(position);

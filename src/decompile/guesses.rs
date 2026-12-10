@@ -35,7 +35,8 @@
 //!   64-bit parameter compiles to the same code.
 //!
 //! Other layers make guesses of their own in this mode (the class layer
-//! types parameters and `this`); they hand their counts to [`apply`].
+//! types parameters and `this`, and names a virtual call by its object's
+//! static type's slot function); they hand their counts to [`apply`].
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -70,10 +71,13 @@ pub enum Candidate {
     CountedLoop,
     /// `(int32_t)x` for a call argument `(uint64_t)(uint32_t)(int32_t)x`.
     IntArgument,
+    /// A virtual call named by the slot function of its object's static
+    /// type (no class known exactly).
+    VirtualTarget,
 }
 
 impl Candidate {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::LikelyVoid,
         Self::NoNanCompare,
         Self::ParameterClass,
@@ -82,6 +86,7 @@ impl Candidate {
         Self::MemberSymbol,
         Self::CountedLoop,
         Self::IntArgument,
+        Self::VirtualTarget,
     ];
 
     /// The key of the answer's `readable.candidates`.
@@ -95,6 +100,7 @@ impl Candidate {
             Self::MemberSymbol => "member_symbol",
             Self::CountedLoop => "counted_loop",
             Self::IntArgument => "int_argument",
+            Self::VirtualTarget => "virtual_target",
         }
     }
 
@@ -109,6 +115,7 @@ impl Candidate {
             Self::MemberSymbol => "member symbol",
             Self::CountedLoop => "counted loop",
             Self::IntArgument => "int argument",
+            Self::VirtualTarget => "virtual call target",
         }
     }
 

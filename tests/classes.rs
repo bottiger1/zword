@@ -197,13 +197,16 @@ fn virtual_calls_are_named_in_decompile_callees_and_callers() {
         }),
         "{answer}"
     );
-    assert!(text.contains("Animal::describe("), "{text}");
-    assert!(text.contains("Animal::speak("), "{text}");
     // The object's class is only the parameter's static type and Dog
-    // overrides both slots: the lines say the calls dispatch.
-    for name in ["Animal::describe(", "Animal::speak("] {
+    // overrides both slots: the calls stay indirect, and the lines say
+    // which slot of the static type they call and that it is overridden.
+    for name in ["Animal::describe", "Animal::speak"] {
+        assert!(!text.contains(&format!("{name}(")), "{text}");
         let line = text.lines().find(|line| line.contains(name)).unwrap();
-        assert!(line.contains("// virtual, overridden in Dog"), "{line}");
+        assert!(
+            line.contains(&format!("// virtual: {name}, overridden in Dog")),
+            "{line}"
+        );
     }
     let calls = answer["classes"]["virtual_calls"].as_array().unwrap();
     assert_eq!(calls.len(), 2, "{answer}");
@@ -766,6 +769,45 @@ fn a_static_member_returning_a_class_in_memory_has_no_object() {
         assert_eq!(
             signature["parameters"][0]["object_basis"], "scope_is_a_class_and_one_more_location",
             "{signature}"
+        );
+    }
+}
+
+/// A virtual call through `this` of a method whose class only the vtables
+/// holding it give (no class in the image overrides the slot) is a call of
+/// the static type's slot: the default text keeps the indirect call and
+/// names the slot function in a comment; `--readable` prints the name as a
+/// guess.
+#[test]
+fn a_virtual_call_of_a_static_type_stays_indirect() {
+    let scratch = fixtures::Scratch::new("classes-virtual-static");
+    let store = scratch.0.join("store");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/virtual_static");
+    for (file, entry, site, count) in [
+        ("virt.so", "0x16f0", "0x16fb", "rsi"),
+        ("virt.dll", "0x180001120", "0x180001130", "rdx"),
+    ] {
+        let path = dir.join(file);
+        let path = path.to_str().unwrap();
+        let answer = zword(&store, &["decompile", path, entry]);
+        let calls = answer["classes"]["virtual_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1, "{file}: {answer}");
+        assert_eq!(calls[0]["site"], site, "{file}: {answer}");
+        assert_eq!(calls[0]["basis"], "this_of_method", "{file}: {answer}");
+        assert_eq!(calls[0]["dynamic"], false, "{file}: {answer}");
+        let text = answer["pseudocode"].as_str().unwrap();
+        let line = text.lines().find(|line| line.contains(" * ")).unwrap();
+        assert!(
+            line.contains("(**(uint64_t*)(this->vftable + 0x10))(")
+                && line.ends_with(&format!("* {count} + 1;  // virtual: Crate::slot_2")),
+            "{file}: {text}"
+        );
+        let readable = zword(&store, &["decompile", path, entry, "--readable"]);
+        let text = readable["pseudocode"].as_str().unwrap();
+        assert!(text.contains("Crate::slot_2/*~*/("), "{file}: {text}");
+        assert!(
+            text.contains("// guesses: 1 marked /*~*/ (virtual call target 1)"),
+            "{file}: {text}"
         );
     }
 }
