@@ -6,9 +6,9 @@ libraries, stripped). Every function but `entry` is written in assembly:
 the string instructions compilers inline for `memset` and `memcpy`. On PE
 each function first saves rdi and rsi and moves its arguments into the
 System V registers. SHA-256
-`575d0910f9ebb92102aea0925d8200dffce1ace3cb71e6c86c3661623f21d45c`
+`432b6778a9ffcc0c9e8f1b597cf2e63a1ef50ddb762149ec33d5f6951c35d41f`
 (`mem.so`) and
-`5fe2e8b49c80b19e22240823d15a259bb374e8917d476de9cd569119405f9c43`
+`7f822728fc70a44a40dd63a9b19240b0ce6a7e7c5148a0aff8995346a5393f3e`
 (`mem.dll`). Neither is ever run.
 
 | Function | ELF | PE | Code |
@@ -20,3 +20,4 @@ System V registers. SHA-256
 | `copy_words` | 0x1370 | 0x180001080 | `rep movsq`, the third argument elements |
 | `copy_backward` | 0x1380 | 0x1800010a0 | `std`, `rep movsb`, `cld` (a backward copy: not a `memcpy`) |
 | `zero_to_end` | 0x1390 | 0x1800010c0 | `rep stosq` of 0, 4 elements, returning RDI less RCX after it |
+| `zero_then_tail` | 0x13b0 | 0x1800010e0 | `rep stosq` of 0, 4 elements, then a 32-bit zero stored at RDI after it |

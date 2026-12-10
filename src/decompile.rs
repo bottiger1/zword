@@ -92,6 +92,7 @@ pub mod simplify;
 pub mod ssa_build;
 mod stack;
 pub mod stmt;
+mod string_results;
 mod structure;
 #[cfg(test)]
 mod structure_causes_tests;
@@ -3528,7 +3529,11 @@ mod tests {
             built.validate().unwrap();
             let simplify = output.simplify.as_ref().expect("profile 36 simplifies");
             assert_eq!(simplify.limit, None);
-            assert_eq!(simplify.values_before, built.values.len());
+            // Simplification starts after the results of string
+            // instructions are resolved, which adds the end pointers.
+            let mut resolved = built.clone();
+            crate::decompile::string_results::resolve(&mut resolved);
+            assert_eq!(simplify.values_before, resolved.values.len());
             assert_eq!(simplify.values_after, function.values.len());
             values_built += built.values.len();
             values_stored += function.values.len();

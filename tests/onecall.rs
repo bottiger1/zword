@@ -1869,11 +1869,11 @@ fn divisions_print_as_c_operators() {
 /// keep the instruction's form.
 #[test]
 fn inline_string_instructions_print_as_memset_and_memcpy() {
-    for (file, [zero, bytes, ones, mixed, words, backward, end], p0, p1, p2) in [
+    for (file, [zero, bytes, ones, mixed, words, backward, end, tail], p0, p1, p2) in [
         (
             "mem.so",
             [
-                "0x1310", "0x1330", "0x1340", "0x1360", "0x1370", "0x1380", "0x1390",
+                "0x1310", "0x1330", "0x1340", "0x1360", "0x1370", "0x1380", "0x1390", "0x13b0",
             ],
             "rdi",
             "rsi",
@@ -1889,6 +1889,7 @@ fn inline_string_instructions_print_as_memset_and_memcpy() {
                 "0x180001080",
                 "0x1800010a0",
                 "0x1800010c0",
+                "0x1800010e0",
             ],
             "rcx",
             "rdx",
@@ -1930,14 +1931,23 @@ fn inline_string_instructions_print_as_memset_and_memcpy() {
             assert!(text.contains("__x86_string"), "{file} {address}: {text}");
             assert!(!text.contains("inline:"), "{file} {address}: {text}");
         }
-        // RDI after the stores is read: given its value after the call.
+        // RDI and RCX after the stores are read: the start plus the bytes
+        // written, and 0.
         let text = complete_row(&rows, file, end);
         assert!(
             text.contains(&format!("memset({p0}, 0, 0x20); /* inline: rep stosq */\n"))
-                && text.contains(&format!(" = {p0} + 0x20;")),
+                && text.contains(&format!(" {p0} + 0x20;")),
             "{file} {end}: {text}"
         );
         assert!(!text.contains("__x86_string"), "{file} {end}: {text}");
+        // RDI read inside the address of a later store.
+        let text = complete_row(&rows, file, tail);
+        assert!(
+            text.contains(&format!("memset({p0}, 0, 0x20); /* inline: rep stosq */\n"))
+                && text.contains(&format!("*(uint32_t*)({p0} + 0x20) = 0;")),
+            "{file} {tail}: {text}"
+        );
+        assert!(!text.contains("__x86_string"), "{file} {tail}: {text}");
     }
 }
 
@@ -2092,16 +2102,27 @@ fn a_tail_where_both_arms_meet_prints_once() {
 
 /// `tests/fixtures/inline_cmp` (see its README): `repz cmpsb` of a
 /// constant length whose flags are read only as the sign of the result
-/// prints as `memcmp`; one whose count is read keeps the instruction's
-/// form. A `rep stosq` whose count register is read after it prints as
-/// `memset` and the count as 0, whatever the count was.
+/// prints as `memcmp`, as does `repz cmpsq` read only for equality; one
+/// whose count is read, or wider elements read as an order, keep the
+/// instruction's form. A `rep stosq` whose count register is read after
+/// it prints as `memset` and the count as 0, whatever the count was.
 #[test]
 fn repz_cmpsb_prints_as_memcmp_and_rep_stos_leaves_a_zero_count() {
-    for (file, [order, same, left, zero]) in [
-        ("cmp.so", ["0x1310", "0x1330", "0x1350", "0x1360"]),
+    for (file, [order, same, left, zero, same_words, order_words]) in [
+        (
+            "cmp.so",
+            ["0x1320", "0x1340", "0x1360", "0x1370", "0x1380", "0x1390"],
+        ),
         (
             "cmp.dll",
-            ["0x180001000", "0x180001030", "0x180001060", "0x180001080"],
+            [
+                "0x180001000",
+                "0x180001030",
+                "0x180001060",
+                "0x180001080",
+                "0x1800010a0",
+                "0x1800010c0",
+            ],
         ),
     ] {
         let bytes_of = fs::read(
@@ -2136,6 +2157,18 @@ fn repz_cmpsb_prints_as_memcmp_and_rep_stos_leaves_a_zero_count() {
             text.contains(" * 8); /* inline: rep stosq */") && !text.contains("__x86_string"),
             "{file} {zero}: {text}"
         );
+        // Wider elements: equality only.
+        let text = complete_row(&rows, file, same_words);
+        assert!(
+            text.contains(", 0x18); /* inline: repz cmpsq */") && text.contains(" == 0"),
+            "{file} {same_words}: {text}"
+        );
+        let text = complete_row(&rows, file, order_words);
+        assert!(
+            text.contains("__x86_string"),
+            "{file} {order_words}: {text}"
+        );
+        assert!(!text.contains("memcmp"), "{file} {order_words}: {text}");
     }
 }
 

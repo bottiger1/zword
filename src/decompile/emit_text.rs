@@ -281,7 +281,7 @@ const MAX_DF_SOURCES: usize = 64;
 /// Whether the direction flag a string instruction reads is clear on every
 /// path: set to 0 in the function, as the function received it or as a
 /// call left it (both x86-64 conventions clear it on entry and on return).
-fn direction_clear(function: &Function, df: ValueId) -> bool {
+pub(super) fn direction_clear(function: &Function, df: ValueId) -> bool {
     let mut work = vec![df];
     let mut seen = std::collections::HashSet::new();
     while let Some(value) = work.pop() {
@@ -302,13 +302,15 @@ fn direction_clear(function: &Function, df: ValueId) -> bool {
     true
 }
 
-/// The flag results of the `repz cmpsb` instructions that print as
+/// The flag results of the `repz cmps` instructions that print as
 /// `memcmp(rsi, rdi, n)`, with their instruction: a constant count above
 /// zero, the direction flag clear, no other result printed, and every reader
 /// a condition that the sign of `memcmp` decides (`e`, `ne`, `a`, `ae`,
 /// `b`, `be`: the bytes compare as unsigned, the first that differs
-/// decides, and all equal sets ZF). A count of zero would leave the flags
-/// as they were.
+/// decides, and all equal sets ZF). Elements wider than a byte compare as
+/// little-endian integers, so for them only `e` and `ne` (all elements
+/// equal, which is all bytes equal) are `memcmp`'s. A count of zero would
+/// leave the flags as they were.
 fn memcmp_compares(
     function: &Function,
     printed: impl Fn(ValueId) -> bool,
@@ -346,16 +348,17 @@ fn memcmp_compares(
         else {
             continue;
         };
-        if !matches!(
-            effect.as_ref(),
-            Effect::X86String {
-                op: X86StringOp::Compare,
-                element_bits: 8,
-                repeat: X86Repeat::WhileEqual,
-            }
-        ) {
+        let Effect::X86String {
+            op: X86StringOp::Compare,
+            element_bits,
+            repeat: X86Repeat::WhileEqual,
+        } = effect.as_ref()
+        else {
             continue;
-        }
+        };
+        // Wider elements compare as unsigned integers, not as their bytes
+        // in memory order: only equality is `memcmp`'s.
+        let ordered = *element_bits == 8;
         let read_of = |name: &str| {
             reads
                 .iter()
@@ -391,17 +394,19 @@ fn memcmp_compares(
         }
         let Some(flags) = flags else { continue };
         let decided = readers.get(&flags).is_some_and(|readers| {
-            readers.iter().all(|&reader| {
-                matches!(
-                    function.value(reader).op,
+            readers
+                .iter()
+                .all(|&reader| match function.value(reader).op {
                     Op::Cond {
-                        cc: CondCode::X86(
-                            X86Cc::E | X86Cc::Ne | X86Cc::A | X86Cc::Ae | X86Cc::B | X86Cc::Be
-                        ),
+                        cc: CondCode::X86(X86Cc::E | X86Cc::Ne),
                         ..
-                    }
-                )
-            })
+                    } => true,
+                    Op::Cond {
+                        cc: CondCode::X86(X86Cc::A | X86Cc::Ae | X86Cc::B | X86Cc::Be),
+                        ..
+                    } => ordered,
+                    _ => false,
+                })
         });
         if !other && decided {
             found.insert(flags, of);
@@ -3415,9 +3420,14 @@ impl Printer<'_> {
         let Op::Intrinsic { name, args } = &value.op else {
             return;
         };
-        let Some(IntrinsicDef::Effect { reads, .. }) = function.intrinsics.get(*name as usize)
+        let Some(IntrinsicDef::Effect { effect, reads, .. }) =
+            function.intrinsics.get(*name as usize)
         else {
             return;
+        };
+        let bytes = match effect.as_ref() {
+            Effect::X86String { element_bits, .. } => u128::from(element_bits / 8),
+            _ => 1,
         };
         let read_of = |name: &str| {
             reads
@@ -3442,7 +3452,7 @@ impl Printer<'_> {
         line.text.push_str(", ");
         self.operand(line, second, TERNARY + 1);
         line.text.push_str(", ");
-        let count = self.constant(count).unwrap_or(0) & mask(64);
+        let count = (self.constant(count).unwrap_or(0) & mask(64)).wrapping_mul(bytes) & mask(64);
         self.token(
             line,
             &literal(count),
@@ -3451,7 +3461,13 @@ impl Printer<'_> {
             value.basis,
         );
         line.text.push(')');
-        self.trailing = Some(" /* inline: repz cmpsb */".to_owned());
+        let suffix = match bytes {
+            1 => "b",
+            2 => "w",
+            4 => "d",
+            _ => "q",
+        };
+        self.trailing = Some(format!(" /* inline: repz cmps{suffix} */"));
     }
 
     /// The lines that give the registers a `rep stos` / `rep movs` leaves

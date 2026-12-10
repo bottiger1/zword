@@ -21,6 +21,7 @@ void fill_mixed(void *p);
 void copy_words(void *d, const void *s, unsigned long n);
 void copy_backward(void *d, const void *s);
 void *zero_to_end(void *p);
+void zero_then_tail(void *p);
 
 /* memset(p + 0x128, 0, 0x100) as rep stosq. */
 FUNCTION(zero_block,
@@ -41,6 +42,10 @@ FUNCTION(copy_backward, "  std\n  mov $8, %ecx\n  rep movsb\n  cld\n")
 FUNCTION(zero_to_end,
          "  xor %eax, %eax\n  mov $4, %ecx\n  rep stosq\n  mov %rdi, %rax\n"
          "  sub %rcx, %rax\n")
+/* memset(p, 0, 0x20), then a 32-bit zero right after the bytes: the end
+   pointer is read inside the address of a store. */
+FUNCTION(zero_then_tail,
+         "  xor %eax, %eax\n  mov $4, %ecx\n  rep stosq\n  movl $0, (%rdi)\n")
 
 #if defined(_WIN32)
 #define EXPORT __declspec(dllexport)
@@ -56,5 +61,6 @@ EXPORT int entry(void) {
     fill_mixed(block);
     copy_words(block, block + 0x200, 4);
     copy_backward(block + 0x100, block + 0x80);
+    zero_then_tail(block + 0x300);
     return block[3] + *(unsigned char *)zero_to_end(block);
 }

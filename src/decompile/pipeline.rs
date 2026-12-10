@@ -1419,6 +1419,9 @@ pub(crate) fn native(
                     conditions: profile.passes.contains(PassSet::CONDITIONS),
                     aarch64_signed_add: profile.passes.contains(PassSet::AARCH64_SIGNED_ADD),
                 };
+                // The registers a counted `rep stos` / `rep movs` leaves, as
+                // `0` and the start plus the bytes it wrote.
+                super::string_results::resolve(&mut function);
                 let stats = simplify::run(&mut function, &options);
                 let stats = super::pac::run_and_simplify(&mut function, &ir, &options, stats);
                 super::condense_canary::run_and_simplify(&mut function, &options, stats)

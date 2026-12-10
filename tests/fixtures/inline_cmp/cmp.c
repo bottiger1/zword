@@ -19,6 +19,8 @@ int order(const void *a, const void *b);
 int same(const void *a, const void *b);
 long left(const void *a, const void *b);
 unsigned long zero_counted(void *p, const unsigned long *n);
+int same_words(const void *a, const void *b);
+int order_words(const void *a, const void *b);
 
 /* memcmp(a, b, 11) as its sign: seta less setb. */
 FUNCTION(order, "  mov $11, %ecx\n  mov %rdi, %rax\n  mov %rsi, %rdi\n  mov %rax, %rsi\n"
@@ -31,6 +33,11 @@ FUNCTION(left, "  mov $7, %ecx\n  repz cmpsb\n  mov %rcx, %rax\n")
 /* memset(p, 0, *n * 8) as rep stosq, then the count left (0), read twice. */
 FUNCTION(zero_counted, "  mov (%rsi), %rcx\n  xor %eax, %eax\n  rep stosq\n  mov %rcx, %rax\n"
                        "  imul %rcx, %rax\n")
+/* memcmp(a, b, 24) == 0 as repz cmpsq of 3 elements. */
+FUNCTION(same_words, "  mov $3, %ecx\n  repz cmpsq\n  sete %al\n  movzbl %al, %eax\n")
+/* repz cmpsq read as an order: elements compare as integers, not as their
+   bytes in memory order, so not a memcmp. */
+FUNCTION(order_words, "  mov $3, %ecx\n  repz cmpsq\n  seta %al\n  movzbl %al, %eax\n")
 
 #if defined(_WIN32)
 #define EXPORT __declspec(dllexport)
@@ -42,5 +49,6 @@ EXPORT long entry(void) {
     static unsigned char block[64];
     static const unsigned long n = 4;
     return order(block, block + 16) + same(block, block + 32) + left(block, block + 8) +
-           (long)zero_counted(block, &n);
+           (long)zero_counted(block, &n) + same_words(block, block + 8) +
+           order_words(block, block + 24);
 }
