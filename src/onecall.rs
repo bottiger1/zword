@@ -2922,6 +2922,30 @@ fn name_data_symbol(
     );
 }
 
+/// The function whose PE x64 unwind row the row of `function` is chained
+/// to, when `address` lies inside `function` past its start and that
+/// function's graph holds it: an address inside a chained part is asked
+/// about the function the part belongs to.
+fn chained_owner_holding(
+    session: &Session<'_>,
+    index: &FunctionIndex,
+    function: &Function,
+    address: u64,
+) -> Result<Option<Function>> {
+    let owner = match session.kept_image()? {
+        Ok((_, image)) => image.pe_x64_chained_owner(function.address),
+        Err(_) => None,
+    };
+    let Some(owner) = owner.filter(|&owner| owner != function.address) else {
+        return Ok(None);
+    };
+    let owner = match index.containing(owner) {
+        Containing::Inside(found) if found.address == owner => found,
+        _ => return Ok(None),
+    };
+    Ok(probe_body(session, &owner, address)?.then_some(owner))
+}
+
 /// What a subject denotes in the function index.
 struct Resolved {
     /// The function the subject names or contains.
@@ -5526,6 +5550,7 @@ fn decompile_function(
     let address_match;
     let mut index_row = Value::Null;
     let mut body_address = None;
+    let mut unwind_fragment = Value::Null;
     // An image opened to find a declared start, handed to the analysis.
     let mut declared = match (subject, options.assume_entry, options.tables_first) {
         (Subject::Address(address), false, true) => session.table_entry(*address)?,
@@ -5592,8 +5617,23 @@ fn decompile_function(
             };
             index_row = index_summary(&index);
             match resolved.function {
-                Some(function) => {
+                Some(mut function) => {
                     address_match = resolved.address_match;
+                    if let Subject::Address(address) = subject
+                        && *address != function.address
+                        && let Some(owner) =
+                            chained_owner_holding(session, &index, &function, *address)?
+                    {
+                        unwind_fragment = json!({
+                            "address": hex(function.address),
+                            "basis": "pe_chained_unwind",
+                            "note": "The address lies in a part of a function that the \
+                                     exception directory describes with its own row, chained \
+                                     to the function's row; the function is decompiled whole. \
+                                     The part's own start decompiles the part alone.",
+                        });
+                        function = owner;
+                    }
                     function_row = function_json(&index, &function);
                     if let Subject::Address(address) = subject
                         && *address != function.address
@@ -5895,6 +5935,9 @@ fn decompile_function(
     }
     if let Some(matched) = address_match {
         result["address_match"] = json!(matched);
+    }
+    if !unwind_fragment.is_null() {
+        result["unwind_fragment"] = unwind_fragment;
     }
     if !index_row.is_null() {
         result["index"] = index_row;

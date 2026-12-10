@@ -774,6 +774,43 @@ fn chained_unwind_parts_print_as_their_owner_s_part() {
     assert!(lines.any(|line| line.contains("sub_140001060(")), "{slow}");
 }
 
+/// `tests/fixtures/pe_chained/split.exe` (see its README): an address inside
+/// a chained part, past its start, is asked about the function the part
+/// belongs to when that function's graph holds it; otherwise, and at the
+/// part's own start, the part answers as before.
+#[test]
+fn an_address_inside_a_chained_part_decompiles_its_owner() {
+    let bytes =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pe_chained/split.exe"))
+            .unwrap();
+    let cold = Cold::new("onecall-pe-part-inside", &bytes);
+    for (inside, part) in [
+        ("0x140001068", "0x140001064"),
+        ("0x140001079", "0x140001074"),
+    ] {
+        let answer = cold.cold("decompile", &[inside]);
+        settled(&answer);
+        assert_eq!(answer["address"], "0x140001030", "{answer}");
+        assert_eq!(answer["address_match"], "body", "{answer}");
+        assert_eq!(answer["unwind_fragment"]["address"], part, "{answer}");
+        assert_eq!(
+            answer["unwind_fragment"]["basis"], "pe_chained_unwind",
+            "{answer}"
+        );
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert!(text.contains("sub_140001060(7)"), "{text}");
+    }
+    // check's graph leaves for check_slow by a tail jump.
+    let slow = cold.cold("decompile", &["0x14000108e"]);
+    settled(&slow);
+    assert_eq!(slow["address"], "0x140001087", "{slow}");
+    assert!(slow.get("unwind_fragment").is_none(), "{slow}");
+    let start = cold.cold("decompile", &["0x140001064"]);
+    settled(&start);
+    assert_eq!(start["address"], "0x140001064", "{start}");
+    assert!(start.get("unwind_fragment").is_none(), "{start}");
+}
+
 /// `tests/fixtures/elf_cold/cold.so` (see its README): a cold part its
 /// function jumps into prints as one line naming the function. So does a
 /// part entered only from the function's landing pads: the function's text
