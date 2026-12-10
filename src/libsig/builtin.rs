@@ -112,6 +112,15 @@ mod tests {
             };
             assert_eq!(header.object_format, format, "{name}");
             assert!(!header.source.starts_with('/'), "{name}: {}", header.source);
+            // The digest of the archive the set was built from, as
+            // signatures/build.sh records it.
+            let digest = &header.source_sha256;
+            assert!(
+                digest.len() == 64
+                    && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && digest.bytes().any(|byte| byte != b'0'),
+                "{name}: {digest}"
+            );
             assert!(!loaded.set.signatures.is_empty(), "{name}");
         }
         assert_eq!(sets().len(), SETS.len());

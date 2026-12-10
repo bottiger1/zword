@@ -12,6 +12,16 @@ kept here.
 | `compiler_rt-*`, `zigc-*` | zig 0.17.1's compiler_rt and its C library functions (zigc), built by zig for those targets | MIT | `zig-0.17.1-LICENSE.txt` (5c537d6853e005298a285d508cff9ac7192cea23576c840d485b2b586a7ff177) |
 | `zlib-*` | zlib 1.3.1 (`zlib-1.3.1.tar.gz`, SHA-256 9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23), compiled with `zig cc -O2` 0.17.1 | zlib | `zlib-1.3.1-LICENSE.txt` (845efc77857d485d91fb3e0b884aaa929368c717ae8186b66fe1ed2495753243) |
 
+Each set's `set` line records the SHA-256 of the archive it was built from
+(`source_sha256`). To check a shipped set, run `signatures/build.sh` with
+zig 0.17.1 and compare: the function rows (every line after the `set` line)
+are the same in every build, and so are the archive digests of the Linux
+musl, libc++, libc++abi, compiler_rt and zlib sets. The archives of the
+zigc sets and of every Windows set hold bytes that change from build to
+build (two builds on one machine, in the same directory, differ there), so
+their digests name the archives of the build that made the shipped files,
+and their rows are what a rebuild checks.
+
 zig's `compiler_rt` is zig's own implementation of the compiler runtime
 (the routines LLVM's compiler-rt builtins provide), which is what zig links;
 LLVM's compiler-rt sources are not bundled with zig. The musl version is the
