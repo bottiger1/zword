@@ -2105,6 +2105,34 @@ impl Image {
         self.elf_function_symbols(limit, None)
     }
 
+    /// The addresses of up to `limit` functions an ELF image defines in its
+    /// dynamic symbol table, which other modules can call, and whether
+    /// more were left unread.
+    pub(crate) fn elf_exported_functions(&self, limit: usize) -> Result<(Vec<u64>, bool)> {
+        let mut found = Vec::new();
+        if self.info.format != "elf" || !self.elf_metadata.linked_sections {
+            return Ok((found, false));
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object = object::File::parse(&bounded)
+            .map_err(|error| anyhow!(error).context("reading the ELF dynamic symbol table"))?;
+        for symbol in object.dynamic_symbols() {
+            if symbol.kind() != SymbolKind::Text || !symbol.is_definition() {
+                continue;
+            }
+            if found.len() == limit {
+                return Ok((found, true));
+            }
+            found.push(symbol.address());
+        }
+        Ok((found, false))
+    }
+
     pub(crate) fn elf_entry_symbol(&self, entry: u64) -> Result<Option<FunctionSymbol>> {
         Ok(self
             .elf_function_symbols(1, Some(entry))?

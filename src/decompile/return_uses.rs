@@ -358,6 +358,13 @@ impl CallerIndex {
             index
                 .taken
                 .extend(relocations.into_iter().map(|(_, addend)| addend));
+            // Other modules call what the image exports, wherever its
+            // dynamic symbol table lies.
+            let (exported, more) = image.elf_exported_functions(MAX_RELOCATIONS).ok()?;
+            if more {
+                return None;
+            }
+            index.taken.extend(exported);
         }
         index.taken.sort_unstable();
         index.taken.dedup();

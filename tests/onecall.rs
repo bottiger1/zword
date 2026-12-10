@@ -5074,6 +5074,22 @@ fn a_parameter_class_record_follows_the_callers_graphs() {
     );
 }
 
+/// `tests/fixtures/exported_callers`: an exported function's callers
+/// include other modules, also when the dynamic symbol table lies in the
+/// executable segment, so its one caller in the image neither gives its
+/// parameter a class nor makes its result unused.
+#[test]
+fn an_exported_function_has_callers_outside_the_image() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/exported_callers/exported.so");
+    let cold = Cold::new("onecall-exported-callers", &fs::read(&path).unwrap());
+    let rows = sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let poke = &rows.iter().find(|row| row.0 == "0x400").expect("poke").2;
+    assert!(!poke.contains("points to Dog"), "{poke}");
+    assert!(!poke.contains("void poke("), "{poke}");
+    assert!(poke.contains(" poke("), "{poke}");
+}
+
 /// `tests/fixtures/cold_owner`: a cold part attributed to a function only
 /// by bytes of a jump inside one of its instructions is not that
 /// function's, and the function shows none of the part's landing pads.
