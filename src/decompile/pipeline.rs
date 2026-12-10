@@ -160,12 +160,14 @@ fn has_unaccounted_gaps(graph: &FunctionGraph) -> bool {
 
 fn warnings_leave_gaps(status: AnalysisStatus, warnings: &[String]) -> bool {
     status != AnalysisStatus::Complete
-        && (warnings.is_empty()
-            || warnings.iter().any(|warning| {
-                !ACCOUNTED_GRAPH_WARNINGS
-                    .iter()
-                    .any(|prefix| warning.starts_with(prefix))
-            }))
+        && (warnings.is_empty() || warnings.iter().any(|warning| leaves_gap(warning)))
+}
+
+/// Whether a graph warning names a gap the text does not account for.
+pub(crate) fn leaves_gap(warning: &str) -> bool {
+    !ACCOUNTED_GRAPH_WARNINGS
+        .iter()
+        .any(|prefix| warning.starts_with(prefix))
 }
 
 impl GraphSideInfo {

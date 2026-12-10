@@ -142,6 +142,13 @@ fn partial_causes_of_a_stored_sweep() {
     // Unknown values read: "<variable> after <mnemonic of the cause>".
     let mut unknown_reads = BTreeMap::<String, usize>::new();
     let mut sole_unknown_reads = BTreeMap::<String, BTreeSet<u64>>::new();
+    // Rows whose only diagnostic is the partial source IR: what kept it
+    // partial, as "graph: <warning>" for a partial graph and "<mnemonic>:
+    // <effect kinds>" for each instruction that is neither exact nor a
+    // call handing back an integer result, with the rows of each.
+    let mut source_partial = BTreeMap::<String, BTreeSet<u64>>::new();
+    // Every partial row's graph warnings that leave gaps.
+    let mut gaps_all = BTreeMap::<String, BTreeSet<u64>>::new();
     let mut offset = 0;
     loop {
         let page = crate::sweep::read_sweep_page(root, &binary, &sweep, offset, 128).unwrap();
@@ -348,6 +355,78 @@ fn partial_causes_of_a_stored_sweep() {
             for mnemonic in &unmodeled {
                 *mnemonic_functions.entry(mnemonic.clone()).or_default() += 1;
             }
+            // The graph warnings that leave gaps, with the language
+            // handler's address kept (it tells handlers apart).
+            let mut gaps = BTreeSet::new();
+            if graph.status != crate::analysis::AnalysisStatus::Complete {
+                if graph.warnings.is_empty() {
+                    gaps.insert("graph: <no warnings>".to_owned());
+                }
+                for warning in graph
+                    .warnings
+                    .iter()
+                    .filter(|warning| super::pipeline::leaves_gap(warning))
+                {
+                    let handler = warning.contains("language handler at 0x");
+                    let words: Vec<&str> = warning
+                        .split(' ')
+                        .enumerate()
+                        .map(|(index, word)| {
+                            if word.starts_with("0x") && !(handler && index == 6) {
+                                "0x.."
+                            } else {
+                                word
+                            }
+                        })
+                        .collect();
+                    gaps.insert(format!("graph: {}", words.join(" ")));
+                }
+            }
+            for gap in &gaps {
+                gaps_all
+                    .entry(gap.clone())
+                    .or_default()
+                    .insert(result.address);
+            }
+            if groups.len() == 1 && groups.contains("source IR coverage is partial") {
+                let mut keys = gaps.clone();
+                for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
+                    if instruction.status == crate::ir::LiftStatus::Exact
+                        || crate::callee_effects::kept_call(&instruction.effects)
+                            .is_some_and(super::calls::names_integer_result)
+                    {
+                        continue;
+                    }
+                    if let [Effect::AbiCall { convention, .. }] = instruction.effects.as_slice()
+                        && super::calls::names_integer_result(*convention)
+                    {
+                        continue;
+                    }
+                    let kinds: Vec<String> = instruction
+                        .effects
+                        .iter()
+                        .map(|effect| {
+                            let text = format!("{effect:?}");
+                            let end = text.find([' ', '(', '{']).unwrap_or(text.len());
+                            text[..end].to_owned()
+                        })
+                        .collect();
+                    keys.insert(format!(
+                        "{}: {}",
+                        mnemonic_at(Some(instruction.address)),
+                        kinds.join(",")
+                    ));
+                }
+                if keys.is_empty() {
+                    keys.insert("<nothing in the IR>".to_owned());
+                }
+                for key in keys {
+                    source_partial
+                        .entry(key)
+                        .or_default()
+                        .insert(result.address);
+                }
+            }
             if groups.len() == 1 {
                 let group = groups.iter().next().unwrap().clone();
                 if group.starts_with("instruction is not modeled") && unmodeled.len() == 1 {
@@ -452,6 +531,32 @@ fn partial_causes_of_a_stored_sweep() {
             .collect();
         writeln!(report, "{count:>7}  {key}  e.g. {}", list.join(" ")).unwrap();
     }
+    writeln!(
+        report,
+        "\n## rows whose only diagnostic is the partial source IR, by what keeps it partial"
+    )
+    .unwrap();
+    let listed = |report: &mut String, rows: &BTreeMap<String, BTreeSet<u64>>| {
+        let counts: BTreeMap<String, usize> = rows
+            .iter()
+            .map(|(key, set)| (key.clone(), set.len()))
+            .collect();
+        for (key, count) in top(&counts, 80) {
+            let list: Vec<String> = rows[key]
+                .iter()
+                .take(4)
+                .map(|a| format!("{a:#x}"))
+                .collect();
+            writeln!(report, "{count:>7}  {key}  e.g. {}", list.join(" ")).unwrap();
+        }
+    };
+    listed(&mut report, &source_partial);
+    writeln!(
+        report,
+        "\n## partial rows by graph warnings that leave gaps"
+    )
+    .unwrap();
+    listed(&mut report, &gaps_all);
     writeln!(report, "\n## examples").unwrap();
     for (group, addresses) in &examples {
         let list: Vec<String> = addresses.iter().map(|a| format!("{a:#x}")).collect();
