@@ -160,12 +160,14 @@ pub(crate) fn call_site_tables(image: &Image) -> BTreeMap<u64, crate::lsda::Call
         let Some((bytes, file_offset)) = lsda_bytes(image, lsda, next) else {
             continue;
         };
+        // Read once: each owner takes the rows over its own code.
+        let Some(shared) = crate::lsda::parse_shared(&bytes, lsda, next) else {
+            continue;
+        };
         for owner in owners {
-            if let Some(mut table) = crate::lsda::parse(&bytes, lsda, owner, next) {
+            let end = facts.lsda.get(&owner).map(|&(end, _)| end);
+            if let Some(mut table) = shared.of(owner, end) {
                 table.file_offset = file_offset;
-                if let Some(&(end, _)) = facts.lsda.get(&owner) {
-                    table.keep_within(owner, end);
-                }
                 tables.insert(owner, table);
             }
         }

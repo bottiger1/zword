@@ -64,27 +64,6 @@ pub(crate) struct CallSiteTable {
 }
 
 impl CallSiteTable {
-    /// Keep only the rows over code in `start..end` (a row of no length
-    /// when it lies there): the rows the unwinder can find for an address
-    /// of that range.
-    pub fn keep_within(&mut self, start: u64, end: u64) {
-        let over = |row: &CallSite| {
-            row.start < end && (row.end > start || (row.start == row.end && row.start >= start))
-        };
-        if self.rows.iter().all(over) {
-            return;
-        }
-        let (rows, row_bytes) = self
-            .rows
-            .iter()
-            .zip(&self.row_bytes)
-            .filter(|(row, _)| over(row))
-            .map(|(&row, &bytes)| (row, bytes))
-            .unzip();
-        self.rows = rows;
-        self.row_bytes = row_bytes;
-    }
-
     /// The distinct landing pads, ascending, each with whether every row
     /// that lands there is a cleanup (action 0).
     pub fn landing_pads(&self) -> Vec<(u64, bool)> {
@@ -161,8 +140,82 @@ pub(crate) fn parse(
     function: u64,
     next: Option<u64>,
 ) -> Option<CallSiteTable> {
+    parse_shared(bytes, address, next)?.of(function, None)
+}
+
+/// A call-site table read once for every function whose FDE names it: its
+/// rows are offsets from the start of the function's range, as are its
+/// landing pads when LPStart is omitted.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedTable {
+    /// The table read for a function at address 0.
+    table: CallSiteTable,
+    /// The landing pads are offsets from the function's start.
+    pads_relative: bool,
+}
+
+impl SharedTable {
+    /// The table of the function whose FDE range is `function..end`: with
+    /// `end`, only the rows over code of that range (a row of no length
+    /// when it lies there), the rows the unwinder can find for an address
+    /// it covers, found by a binary search of the rows, which ascend.
+    /// `None` when an address of the table does not fit (as [`parse`]).
+    pub(crate) fn of(&self, function: u64, end: Option<u64>) -> Option<CallSiteTable> {
+        if let Some(last) = self.table.rows.last() {
+            function.checked_add(last.end)?;
+        }
+        let kept = match end {
+            Some(end) => {
+                let length = end.saturating_sub(function);
+                self.table.rows.partition_point(|row| row.start < length)
+            }
+            None => self.table.rows.len(),
+        };
+        let rows = self.table.rows[..kept]
+            .iter()
+            .map(|row| CallSite {
+                start: function + row.start,
+                end: function + row.end,
+                landing_pad: row.landing_pad.map(|pad| {
+                    if self.pads_relative {
+                        function.wrapping_add(pad)
+                    } else {
+                        pad
+                    }
+                }),
+                action: row.action,
+            })
+            .collect();
+        Some(CallSiteTable {
+            rows,
+            row_bytes: self.table.row_bytes[..kept].to_vec(),
+            ..self.table.clone_header()
+        })
+    }
+}
+
+impl CallSiteTable {
+    /// The table without its rows.
+    fn clone_header(&self) -> CallSiteTable {
+        CallSiteTable {
+            rows: Vec::new(),
+            row_bytes: Vec::new(),
+            address: self.address,
+            file_offset: self.file_offset,
+            action_table: self.action_table,
+            types: self.types,
+        }
+    }
+}
+
+/// Parse the LSDA in `bytes`, which start at virtual address `address`,
+/// once for every function that names it ([`SharedTable::of`]); `next` and
+/// what makes it `None` as for [`parse`].
+pub(crate) fn parse_shared(bytes: &[u8], address: u64, next: Option<u64>) -> Option<SharedTable> {
+    let function = 0u64;
     let mut cursor = Cursor { bytes, at: 0 };
     let lp_encoding = cursor.u8()?;
+    let pads_relative = lp_encoding == OMIT;
     let lp_start = if lp_encoding == OMIT {
         function
     } else {
@@ -237,7 +290,10 @@ pub(crate) fn parse(
     table.address = address;
     table.action_table = action_table;
     table.types = types;
-    Some(table)
+    Some(SharedTable {
+        table,
+        pads_relative,
+    })
 }
 
 /// Action records followed for one call-site row, at most.
@@ -530,6 +586,55 @@ mod tests {
                 landing_pad: Some(0x3040),
                 action: 0,
             }]
+        );
+    }
+
+    /// A table read once gives each function that names it the rows over
+    /// its own range, placed at its start, with the landing pads relative
+    /// to it; an absolute LPStart keeps them where it says.
+    #[test]
+    fn a_shared_table_gives_each_function_its_own_rows() {
+        let bytes = [
+            0xff, 0xff, 0x01, 0x0c, // header, 12 bytes of rows
+            0x00, 0x02, 0x08, 0x00, // +0..+2 -> pad +8
+            0x04, 0x02, 0x0c, 0x01, // +4..+6 -> pad +0xc, action 1
+            0x40, 0x02, 0x48, 0x00, // +0x40..+0x42 -> pad +0x48
+        ];
+        let shared = parse_shared(&bytes, 0x9000, None).unwrap();
+        let short = shared.of(0x1000, Some(0x1010)).unwrap();
+        assert_eq!(
+            short.rows,
+            [
+                CallSite {
+                    start: 0x1000,
+                    end: 0x1002,
+                    landing_pad: Some(0x1008),
+                    action: 0,
+                },
+                CallSite {
+                    start: 0x1004,
+                    end: 0x1006,
+                    landing_pad: Some(0x100c),
+                    action: 1,
+                },
+            ]
+        );
+        assert_eq!(short.row_bytes, [(4, 4), (8, 4)]);
+        let long = shared.of(0x2000, Some(0x2080)).unwrap();
+        assert_eq!(long.rows.len(), 3);
+        assert_eq!(long.rows[2].landing_pad, Some(0x2048));
+        assert_eq!(
+            shared.of(0x3000, None).unwrap(),
+            parse(&bytes, 0x9000, 0x3000, None).unwrap()
+        );
+        assert!(shared.of(u64::MAX - 0x10, None).is_none());
+        let mut absolute = vec![0x00];
+        absolute.extend_from_slice(&0x5000u64.to_le_bytes());
+        absolute.extend_from_slice(&[0xff, 0x01, 0x04, 0x00, 0x02, 0x10, 0x00]);
+        let shared = parse_shared(&absolute, 0x9000, None).unwrap();
+        assert_eq!(
+            shared.of(0x4000, Some(0x4010)).unwrap().rows[0].landing_pad,
+            Some(0x5010)
         );
     }
 
