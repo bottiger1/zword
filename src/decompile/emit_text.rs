@@ -670,6 +670,11 @@ struct Printer<'a> {
     float_vars: Vec<Option<u16>>,
     /// The next operand is read as a lane: a lane prints as itself.
     float_ok: bool,
+    /// The operands now printed are read as `uint128_t` (C operators,
+    /// zword's helpers): a 128-bit value the text shows as a vector is
+    /// converted (`(uint128_t)v`). Each operand and operation clears it
+    /// for what it prints itself.
+    integer128: bool,
     /// The next dereference reads or writes a lane of this width.
     deref_float: Option<u16>,
     /// The vector type of each 128-bit value and variable
@@ -1117,6 +1122,36 @@ impl Printer<'_> {
 
     /// A value as an operand: its variable, its name, or its expression.
     fn operand(&mut self, line: &mut Line, id: ValueId, min: u8) {
+        let integer = std::mem::replace(&mut self.integer128, false);
+        if integer
+            && self.bits(id) == 128
+            && matches!(self.shown_vector(id, false), vector::Shown::Vector(_))
+        {
+            // A vector read as the 128-bit integer: its bits.
+            let parens = UNARY < min;
+            if parens {
+                line.text.push('(');
+            }
+            self.cast(line, id, "uint128_t");
+            self.operand_in(line, id, UNARY);
+            if parens {
+                line.text.push(')');
+            }
+        } else {
+            self.operand_in(line, id, min);
+        }
+        self.integer128 = integer;
+    }
+
+    /// An operand read as an unsigned integer of its width: a 128-bit
+    /// value the text shows as a vector is converted to `uint128_t`.
+    fn integer_operand(&mut self, line: &mut Line, id: ValueId, min: u8) {
+        let outer = std::mem::replace(&mut self.integer128, true);
+        self.operand(line, id, min);
+        self.integer128 = outer;
+    }
+
+    fn operand_in(&mut self, line: &mut Line, id: ValueId, min: u8) {
         // A lane read where an integer is: its bits.
         if !std::mem::take(&mut self.float_ok)
             && let Some(bits) = self.float_bits(id)
@@ -1155,7 +1190,8 @@ impl Printer<'_> {
             if index > 0 {
                 line.text.push_str(", ");
             }
-            self.operand(line, arg, TERNARY + 1);
+            // zword's helpers take their operands as unsigned integers.
+            self.integer_operand(line, arg, TERNARY + 1);
         }
         line.text.push(')');
     }
@@ -1460,6 +1496,36 @@ impl Printer<'_> {
     /// converts an unsigned value (or a non-negative `int`) to a wider
     /// unsigned type by the same zero extension; and a string or data name
     /// given to a pointer loses its integer cast.
+    /// `id` given to the variable `var`: a 128-bit value of another type
+    /// than the variable's is converted to it, `(uint128_t)v`, `(__m128)x`
+    /// or `_mm_castps_si128(v)`, which keep every bit.
+    fn give_var(&mut self, line: &mut Line, var: VarIx, id: ValueId, dest: Dest, operation: bool) {
+        let have = self.shown_vector(id, operation);
+        let want = match self.vectors.vars.get(var as usize).copied().flatten() {
+            Some(domain) => vector::Shown::Vector(domain),
+            None => vector::Shown::Integer,
+        };
+        let value = self.function.value(id);
+        match (want, have) {
+            (vector::Shown::Integer, vector::Shown::Vector(_)) => {
+                self.cast(line, id, "uint128_t");
+                self.give(line, id, dest, UNARY, operation);
+            }
+            (vector::Shown::Vector(domain), vector::Shown::Integer) => {
+                self.cast(line, id, domain.type_name());
+                self.give(line, id, dest, UNARY, operation);
+            }
+            (vector::Shown::Vector(domain), vector::Shown::Vector(own)) if domain != own => {
+                let name = format!("_mm_cast{}_{}", own.suffix(), domain.suffix());
+                self.token(line, &name, TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                self.give(line, id, dest, TOP, operation);
+                line.text.push(')');
+            }
+            _ => self.give(line, id, dest, TERNARY, operation),
+        }
+    }
+
     fn give(&mut self, line: &mut Line, id: ValueId, dest: Dest, min: u8, operation: bool) {
         // A lane given where an integer is: its bits.
         let lane = if operation {
@@ -2092,6 +2158,12 @@ impl Printer<'_> {
     /// The operation of a value, parenthesised when it binds looser than
     /// `min`.
     fn operation(&mut self, line: &mut Line, id: ValueId, min: u8) {
+        let integer = std::mem::replace(&mut self.integer128, false);
+        self.operation_in(line, id, min);
+        self.integer128 = integer;
+    }
+
+    fn operation_in(&mut self, line: &mut Line, id: ValueId, min: u8) {
         let function = self.function;
         let value = function.value(id);
         let bits = value.bits;
@@ -2152,13 +2224,23 @@ impl Printer<'_> {
         let bits = value.bits;
         match &value.op {
             Op::Const(_) | Op::LiveIn(_) | Op::Unknown { .. } => self.leaf(line, id),
-            Op::Bin(op, a, b) => self.binary(line, id, *op, *a, *b, min),
-            Op::Cmp { pred, a, b } => self.compare(line, id, *pred, *a, *b, min),
+            Op::Bin(op, a, b) => {
+                // C's operators read a 128-bit value as `uint128_t`.
+                let outer = std::mem::replace(&mut self.integer128, bits == 128);
+                self.binary(line, id, *op, *a, *b, min);
+                self.integer128 = outer;
+            }
+            Op::Cmp { pred, a, b } => {
+                let wide = self.bits(*a) == 128;
+                let outer = std::mem::replace(&mut self.integer128, wide);
+                self.compare(line, id, *pred, *a, *b, min);
+                self.integer128 = outer;
+            }
             Op::Not(v) | Op::Neg(v) => {
                 let not = matches!(value.op, Op::Not(_));
                 if bits == 1 && not {
                     self.token(line, "!", TokenKind::Operator, value.origin, value.basis);
-                    self.operand(line, *v, UNARY);
+                    self.integer_operand(line, *v, UNARY);
                 } else if is_standard(bits) || bits == 128 {
                     let narrow = bits < 32;
                     if narrow {
@@ -2166,7 +2248,7 @@ impl Printer<'_> {
                     }
                     let symbol = if not { "~" } else { "-" };
                     self.token(line, symbol, TokenKind::Operator, value.origin, value.basis);
-                    self.operand(line, *v, UNARY);
+                    self.integer_operand(line, *v, UNARY);
                 } else {
                     let name = format!("__{}{bits}", if not { "not" } else { "neg" });
                     self.call_like(line, id, &name, &[*v]);
@@ -2219,11 +2301,11 @@ impl Printer<'_> {
                 let source = is_standard(from) || from == 128;
                 if is_standard(bits) && source && *lo == 0 {
                     self.cast(line, id, &type_name(bits));
-                    self.operand(line, *v, UNARY);
+                    self.integer_operand(line, *v, UNARY);
                 } else if is_standard(bits) && source && from >= 32 {
                     self.cast(line, id, &type_name(bits));
                     line.text.push('(');
-                    self.operand(line, *v, UNARY);
+                    self.integer_operand(line, *v, UNARY);
                     line.text.push(' ');
                     self.token(line, ">>", TokenKind::Operator, value.origin, value.basis);
                     let _ = write!(line.text, " {lo})");
@@ -2233,10 +2315,10 @@ impl Printer<'_> {
                         line.text.push('(');
                     }
                     if *lo == 0 {
-                        self.operand(line, *v, UNARY);
+                        self.integer_operand(line, *v, UNARY);
                     } else {
                         line.text.push('(');
-                        self.operand(line, *v, UNARY);
+                        self.integer_operand(line, *v, UNARY);
                         line.text.push(' ');
                         self.token(line, ">>", TokenKind::Operator, value.origin, value.basis);
                         let _ = write!(line.text, " {lo})");
@@ -2861,7 +2943,10 @@ impl Printer<'_> {
         if self.is_inline(cond.value)
             && let Op::Cmp { pred, a, b } = value.op
         {
+            let wide = self.bits(a) == 128;
+            let outer = std::mem::replace(&mut self.integer128, wide);
             self.compare(line, cond.value, inverted(pred), a, b, min);
+            self.integer128 = outer;
             return;
         }
         // The negation of a floating-point relation is the relation of the
@@ -3345,7 +3430,7 @@ impl Printer<'_> {
                     line.text.push_str(", ");
                 }
                 let _ = write!(line.text, "{name}=");
-                self.operand(line, arg, TERNARY + 1);
+                self.integer_operand(line, arg, TERNARY + 1);
             }
             let source_bits = op.source_bits(*bits, *integer_bits).unwrap_or(*bits);
             if self.source_operand(line, source, source_bits, reads, args, !first) {
@@ -3371,7 +3456,7 @@ impl Printer<'_> {
                     line.text.push_str(", ");
                 }
                 let _ = write!(line.text, "{}=", function.var_name(var));
-                self.operand(line, arg, TERNARY + 1);
+                self.integer_operand(line, arg, TERNARY + 1);
             }
         }
         if let Effect::Aarch64PointerAuth {
@@ -3766,8 +3851,43 @@ impl Printer<'_> {
             return false;
         };
         // One result, the register; the MXCSR the function received.
-        let [(bind, _)] = results else {
+        let [(bind, var)] = results else {
             return false;
+        };
+        // The vector type of the result, and the conversion to the
+        // variable's type where that differs.
+        let made = match op {
+            X86FloatOp::PackedFromSigned => vector::Domain::of_float(*bits),
+            X86FloatOp::PackedWiden => Some(vector::Domain::Pd),
+            X86FloatOp::PackedNarrow => Some(vector::Domain::Ps),
+            _ => Some(vector::Domain::Si),
+        };
+        let held = self.tree.var(*bind) == Some(*var);
+        let (before, after) = match (
+            made,
+            self.vectors.vars.get(*var as usize).copied().flatten(),
+        ) {
+            _ if !held => (None, ""),
+            (Some(own), Some(domain)) if own != domain => (
+                Some(format!("_mm_cast{}_{}", own.suffix(), domain.suffix())),
+                ")",
+            ),
+            (Some(_), None) if self.floats => (Some("(uint128_t)".to_owned()), ""),
+            _ => (None, ""),
+        };
+        let open = |printer: &mut Self, line: &mut Line| {
+            if let Some(text) = &before {
+                let value = printer.function.value(id);
+                let kind = if after.is_empty() {
+                    TokenKind::Type
+                } else {
+                    TokenKind::Intrinsic
+                };
+                printer.token(line, text, kind, value.origin, value.basis);
+                if !after.is_empty() {
+                    line.text.push('(');
+                }
+            }
         };
         let written = match function.value(*bind).op {
             Op::Result { index, .. } => writes.get(usize::from(index)).copied(),
@@ -3802,6 +3922,7 @@ impl Printer<'_> {
             };
             let at = line.text.len();
             let tokens = line.tokens.len();
+            open(self, line);
             self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
             self.vector_source = Some(domain);
@@ -3813,6 +3934,7 @@ impl Printer<'_> {
                 return false;
             }
             line.text.push(')');
+            line.text.push_str(after);
             return true;
         };
         let Some(operand) = read_of(slice.root.as_str()) else {
@@ -3821,6 +3943,7 @@ impl Printer<'_> {
         if slice.low_bit != 0 || self.bits(operand) != 128 {
             return false;
         }
+        open(self, line);
         self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
         line.text.push('(');
         match vector::conversion_source(*op, *bits) {
@@ -3828,6 +3951,7 @@ impl Printer<'_> {
             None => self.operand(line, operand, TOP),
         }
         line.text.push(')');
+        line.text.push_str(after);
         true
     }
 
@@ -3999,9 +4123,9 @@ impl Printer<'_> {
                             if !self.prints_cast_to(narrow, bits) {
                                 self.cast(line, arg, &type_name(bits));
                             }
-                            self.operand(line, narrow, UNARY);
+                            self.integer_operand(line, narrow, UNARY);
                         } else {
-                            self.operand(line, arg, TERNARY + 1);
+                            self.integer_operand(line, arg, TERNARY + 1);
                         }
                         first = false;
                     }
@@ -4426,6 +4550,12 @@ impl Printer<'_> {
             let mut line = Line::new(indent);
             self.var_write(&mut line, var, source.origin, source.basis);
             line.text.push_str(" = ");
+            // A register's bits given to a vector variable.
+            if self.floats
+                && let Some(domain) = self.vectors.vars.get(var as usize).copied().flatten()
+            {
+                self.cast(&mut line, bind, domain.type_name());
+            }
             let text = format!("__result_{}()", function.var_name(register));
             self.token(
                 &mut line,
@@ -4579,7 +4709,7 @@ impl Printer<'_> {
                     Some(bits) if self.floats => self.lane_value(line, *value, bits),
                     _ => {
                         let dest = self.var_dest(*var);
-                        self.give(line, *value, dest, TERNARY, true);
+                        self.give_var(line, *var, *value, dest, true);
                     }
                 }
             }
@@ -4591,7 +4721,7 @@ impl Printer<'_> {
                     Some(bits) if self.floats => self.lane_operand(line, *source, bits, TERNARY),
                     _ => {
                         let dest = self.var_dest(*var);
-                        self.give(line, *source, dest, TERNARY, false);
+                        self.give_var(line, *var, *source, dest, false);
                     }
                 }
             }
@@ -5883,20 +6013,32 @@ impl Printer<'_> {
     fn chained_stores(&mut self, indent: usize, run: &[Node]) {
         let mut line = Line::new(indent);
         let mut last = None;
+        // A vector is stored as its type, as one store is (`effect`).
+        let vector = |printer: &Self, v: ValueId| {
+            (printer.bits(v) == 128)
+                .then(|| printer.vector_domain(v))
+                .flatten()
+        };
         for node in run {
             if let Node::Stmt(Stmt::Effect { value, .. }) = node
                 && let Op::Store { addr, v, .. } = self.function.value(*value).op
             {
                 self.deref_float = self.float_bits(v).filter(|&bits| bits == self.bits(v));
+                self.deref_vector = vector(self, v);
                 self.dereference(&mut line, *value, self.bits(v), addr);
+                self.deref_vector = None;
                 line.text.push_str(" = ");
                 last = Some(v);
             }
         }
         if let Some(v) = last {
-            match self.float_bits(v).filter(|&bits| bits == self.bits(v)) {
-                Some(bits) => self.lane_operand(&mut line, v, bits, TERNARY),
-                None => self.operand(&mut line, v, TERNARY),
+            match (
+                self.float_bits(v).filter(|&bits| bits == self.bits(v)),
+                vector(self, v),
+            ) {
+                (Some(bits), _) => self.lane_operand(&mut line, v, bits, TERNARY),
+                (None, Some(domain)) => self.vector_operand(&mut line, v, domain, TERNARY),
+                (None, None) => self.operand(&mut line, v, TERNARY),
             }
         }
         line.text.push(';');
@@ -7397,6 +7539,7 @@ fn emit_with(
                 Vec::new()
             },
             float_ok: false,
+            integer128: false,
             deref_float: None,
             vectors: if profile.has_readable_text()
                 && matches!(

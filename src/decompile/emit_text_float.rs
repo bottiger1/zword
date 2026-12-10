@@ -950,7 +950,7 @@ impl Printer<'_> {
                         if self.tree.var(a).is_none() && self.bits(v) == 128 =>
                     {
                         self.cite(line, a);
-                        self.operand(line, v, TOP);
+                        self.vector_operand(line, v, super::vector::Domain::Ps, TOP);
                         line.text.push_str("))");
                     }
                     _ => {

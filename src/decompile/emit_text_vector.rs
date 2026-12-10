@@ -66,6 +66,17 @@ impl Domain {
     }
 }
 
+/// The type the text gives a 128-bit value where it is printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shown {
+    /// A vector type.
+    Vector(Domain),
+    /// `uint128_t`.
+    Integer,
+    /// Neither, or not known.
+    Other,
+}
+
 /// The vector type of every value and every variable of the tree.
 #[derive(Debug, Default)]
 pub(super) struct Vectors {
@@ -543,10 +554,18 @@ impl Printer<'_> {
     }
 
     /// `id` read as a vector of type `want`: itself, or the cast intrinsic
-    /// of it where its own type differs (`_mm_castps_si128(v)`).
+    /// of it where its own type differs (`_mm_castps_si128(v)`). A value
+    /// the text shows as an integer (`uint128_t`) is converted with the
+    /// vector cast of g++ and clang, `(__m128)x`, which keeps every bit.
     pub(super) fn vector_operand(&mut self, line: &mut Line, id: ValueId, want: Domain, min: u8) {
-        match self.vector_domain(id) {
-            Some(have) if have != want => {
+        let outer = std::mem::replace(&mut self.integer128, false);
+        self.vector_operand_in(line, id, want, min);
+        self.integer128 = outer;
+    }
+
+    fn vector_operand_in(&mut self, line: &mut Line, id: ValueId, want: Domain, min: u8) {
+        match self.shown_vector(id, false) {
+            Shown::Vector(have) if have != want => {
                 let value = self.function.value(id);
                 let name = format!("_mm_cast{}_{}", have.suffix(), want.suffix());
                 self.token(line, &name, TokenKind::Intrinsic, value.origin, value.basis);
@@ -554,7 +573,156 @@ impl Printer<'_> {
                 self.operand(line, id, TOP);
                 line.text.push(')');
             }
+            Shown::Integer => {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.cast(line, id, want.type_name());
+                self.operand(line, id, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
             _ => self.operand(line, id, min),
+        }
+    }
+
+    /// The type the text gives a 128-bit value printed as an operand (its
+    /// variable, or its expression) or, with `operation`, as the
+    /// expression assigned to its variable: a vector type, `uint128_t` (C
+    /// operators, zword's helpers, a register's entry value, an integer
+    /// load), or [`Shown::Other`] where it is neither or not known.
+    pub(super) fn shown_vector(&self, id: ValueId, operation: bool) -> Shown {
+        let function = self.function;
+        let value = function.value(id);
+        if !self.floats || value.bits != 128 || value.class != Class::Int {
+            return Shown::Other;
+        }
+        if !operation {
+            if let Some(var) = self.tree.var(id) {
+                let elsewhere = self.folded.iter().any(|&(folded, ..)| folded == var)
+                    || self
+                        .substitute
+                        .is_some_and(|returned| returned.var() == var)
+                    || self
+                        .float_vars
+                        .get(var as usize)
+                        .copied()
+                        .flatten()
+                        .is_some()
+                    || self.memcmp_vars.get(var as usize) == Some(&true);
+                if elsewhere {
+                    return Shown::Other;
+                }
+                return match self.vectors.vars.get(var as usize).copied().flatten() {
+                    Some(domain) => Shown::Vector(domain),
+                    None => Shown::Integer,
+                };
+            }
+            if self.float_bits(id).is_some() {
+                return Shown::Other;
+            }
+        }
+        if let Op::LiveIn(var) = value.op {
+            // A parameter is declared with its type; any other register
+            // is the entry value zword's header declares `uint128_t`.
+            let param = self
+                .summary
+                .params
+                .iter()
+                .any(|param| param.place == ParamPlace::Register(var));
+            return match self.vector_domain(id) {
+                Some(domain) if param => Shown::Vector(domain),
+                _ => Shown::Integer,
+            };
+        }
+        if self.vector_form(id) {
+            return self.vector_domain(id).map_or(Shown::Other, Shown::Vector);
+        }
+        match &value.op {
+            Op::Intrinsic { name, .. } => match function.intrinsics.get(*name as usize) {
+                Some(IntrinsicDef::Value {
+                    op: ValueOp::X86Float { op, bits, .. },
+                }) if op.is_packed() && !op.is_packed_conversion() => {
+                    match (
+                        super::float::packed_intrinsic(*op, *bits),
+                        Domain::of_float(*bits),
+                    ) {
+                        (Some(_), Some(domain)) => Shown::Vector(domain),
+                        _ => Shown::Other,
+                    }
+                }
+                Some(IntrinsicDef::Value {
+                    op: ValueOp::PackedBinary { .. },
+                }) => Shown::Integer,
+                _ => Shown::Other,
+            },
+            Op::Bin(..)
+            | Op::Not(_)
+            | Op::Neg(_)
+            | Op::Ext { .. }
+            | Op::Insert { .. }
+            | Op::Extract { .. }
+            | Op::Const(_)
+            | Op::Load { .. }
+            | Op::CallResult { .. }
+            | Op::Unknown { .. } => Shown::Integer,
+            _ => Shown::Other,
+        }
+    }
+
+    /// Whether [`Self::vector_operation`] prints the expression of `id` by
+    /// its vector type.
+    fn vector_form(&self, id: ValueId) -> bool {
+        if !self.floats {
+            return false;
+        }
+        let Some(domain) = self.vector_domain(id) else {
+            return false;
+        };
+        let function = self.function;
+        let value = function.value(id);
+        if value.bits != 128 {
+            return false;
+        }
+        if !self.lane_form
+            && self
+                .vectors
+                .shuffles
+                .get(&id)
+                .is_some_and(|lanes| shuffle_for(lanes, domain).is_some())
+        {
+            return true;
+        }
+        if let Op::Intrinsic { name, args } = &value.op
+            && let Some(IntrinsicDef::Value {
+                op: ValueOp::PackedBinary { op, lane_bits },
+            }) = function.intrinsics.get(*name as usize)
+            && integer_intrinsic(*op, *lane_bits).is_some()
+            && args.len() == 2
+        {
+            return true;
+        }
+        match value.op {
+            Op::Bin(op @ (BinaryOp::And | BinaryOp::Or | BinaryOp::Xor), a, b) => {
+                let negated = |id: ValueId| {
+                    complement_of(function, id).is_some() && self.tree.var(id).is_none()
+                };
+                match (negated(a), negated(b)) {
+                    (false, false) => true,
+                    (true, false) | (false, true) => op == BinaryOp::And,
+                    (true, true) => false,
+                }
+            }
+            Op::Insert { v, .. } if scalar_mask(function, id).is_some() => {
+                !matches!(&function.value(v).op, Op::Intrinsic { args, .. }
+                    if self.tree.var(v).is_some() || self.tree.var(args[0]).is_some())
+            }
+            Op::Const(constant) => constant == 0 && self.tree.var(id).is_none(),
+            Op::Ext { .. } | Op::Insert { .. } => zero_extended(function, id).is_some(),
+            Op::Load { .. } => !emit::big_endian_memory(self.summary.convention),
+            _ => false,
         }
     }
 
@@ -1439,3 +1607,4 @@ pub(super) fn low_lane_source(
         _ => None,
     }
 }
+
