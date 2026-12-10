@@ -1,0 +1,62 @@
+# What a call leaves in the floating-point result registers
+
+`proofs.exe` is a stripped x86-64 PE built from the hand-written
+`proofs_pe.s`, and `proofs.so` a stripped x86-64 ELF shared object built
+from `proofs_elf.s`, both by `build.sh` (zig 0.17.1, LLD). The builds are
+reproducible:
+
+| File | Bytes | SHA-256 |
+| --- | --- | --- |
+| `proofs.exe` | 3,072 | `1fa2d2cf2a853b785bf5faee36bd8d2cd478ec197f585b09b53453f531963f42` |
+| `proofs.so` | 3,168 | `c2405e5ac7098b3b93fb97b03998c40eeddb6234f4cc2d1bd9b868c236cbf3aa` |
+
+Neither is ever run.
+
+A compiler that sees a local callee's code may keep its own value in a
+call-clobbered register across a call that does not write it: GCC's
+`-fipa-ra` (on at `-O1` and above, for ELF and MinGW targets) and every
+caller of MSVC's stack probe `__chkstk`, which keeps all registers but R10
+and R11. After such a call the register holds the caller's value, so a
+call's XMM0 (XMM1 under System V) is the caller's own value only where
+the callee does not use the register at all (writes it nowhere, and calls
+only functions that do not either), and its result where it writes it
+anywhere: a compiler keeps a value there across a call only in the first
+case.
+
+`proofs.exe` (Microsoft x64):
+
+| Function | What reaches the call |
+| --- | --- |
+| `big` `0x140001100` | its parameter `d` in XMM0, across the probe at `0x140001040` |
+| `keep_d` `0x140001130` | its parameter `d` in XMM0, across `count`, which writes only EAX |
+| `handed` `0x140001160` | the result of `get`, which writes XMM0 |
+| `via_pointer` `0x140001180` | what a callee through a pointer left in XMM0 |
+| `via_import` `0x1400011a0` | what the import `GetTickCount`, called through its stub, left in XMM0 |
+| `unproven` `0x1400011c0` | the result of `maybe`, which writes XMM0 on one path and leaves it on the other |
+| `pass_on` `0x140001200` | its second parameter, a double in XMM1, in the same position of `mix` |
+| `both_made` `0x140001230` | (no call) a value made in EAX and one loaded into XMM0, both only for the return |
+| `mixed_return` `0x140001240` | (no call) a double constant on one path, a stored double on the other |
+| `kept_return` `0x140001280` | a double in XMM0 that `keeper` reads, writes EAX and leaves in XMM0, which still holds it at the return |
+| `held_return` `0x1400012a0` | a double in XMM0 that `count` neither reads nor writes, which still holds it at the return |
+| `unrecorded` `0x140001320` | its parameter `d` in XMM0, across `wrapper`, which calls `count`; neither uses XMM0 |
+| `made_after` `0x140001360` | the result of `maker`, which calls `count` and then writes XMM0 |
+| `conv_after` `0x140001390` | the result of `conv`, which writes XMM0 with `cvtdq2ps` (an instruction lifted in part) |
+| `opaque_after` `0x1400013c0` | not known: `restore` runs FXRSTOR, which may write XMM0 or not |
+
+`user` reads what `kept_return` and `held_return` leave in RAX and in XMM0,
+so that neither is taken to return nothing.
+
+`proofs.so` (System V):
+
+| Function | What reaches the call |
+| --- | --- |
+| `keep_b` `0x15c0` | the result of `get` in XMM0 and the parameter `b` in XMM1 |
+| `keep_d` `0x15e0` | the parameter `d` in XMM0, across `count` |
+| `handed` `0x1600` | the result of `get` |
+| `via_pointer` `0x1620` | what a callee through a pointer left |
+| `via_import` `0x1640` | what the import `ext` left |
+| `unproven` `0x1660` | the result of `maybe`, which writes XMM0 on one path and leaves it on the other |
+| `handed_only` `0x1680` | the result of `get`, the fixed double parameter of the variadic `vlog`, which saves XMM1 to XMM7 when AL is not zero |
+| `to_vsum` `0x16a0` | nothing: the variadic `vsum` reads XMM0 only in its register save area, and AL is zero |
+| `join_narrow` `0x16c0` | a float on both paths, read by `use_double` as a double |
+| `join_float` `0x16e0` | a float on both paths, read by `use_float` as a float |

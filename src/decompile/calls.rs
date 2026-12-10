@@ -332,6 +332,22 @@ pub trait CalleeSource {
         None
     }
 
+    /// What a direct call to `address` under `convention` (System V or
+    /// Microsoft x64) leaves in XMM0 and XMM1 (`callee_reads::FloatResults`):
+    /// the callee's own value, or the value the register held before the
+    /// call. A compiler that knows the callee's code may keep a value in a
+    /// result register across a call that does not write it (GCC's
+    /// `-fipa-ra`, MSVC's and clang's `__chkstk`), so only the callee's
+    /// code says which. An import, which no compiler sees into, leaves the
+    /// convention's: written. `None` when nothing is known.
+    fn float_results(
+        &self,
+        _address: u64,
+        _convention: CallConvention,
+    ) -> Option<super::callee_reads::FloatResults> {
+        None
+    }
+
     /// The stack parameters of `convention` that the function of the image
     /// at `address` loads and never stores, as a mask over the slots above
     /// the convention's incoming stack base (bit `k` for the slot `k` words
@@ -1657,6 +1673,29 @@ pub(super) fn read_by_an_instruction(function: &Function, value: ValueId) -> boo
     })
 }
 
+/// [`read_by_an_instruction`], not counting the value `except`.
+fn read_by_another(function: &Function, value: ValueId, except: ValueId) -> bool {
+    function.blocks.iter().any(|block| {
+        let target = |site: &CallSite| matches!(site.target, Target::Indirect { value: target } if target == value);
+        block.body.iter().any(|&id| match &function.value(id).op {
+            _ if id == except => false,
+            Op::Call(site) => target(site),
+            Op::Phi { .. } => false,
+            op => {
+                let mut found = false;
+                op.for_each_operand(|operand| found |= operand == value);
+                found
+            }
+        }) || match &block.term {
+            Terminator::Branch { cond, .. } => *cond == value,
+            Terminator::Switch { sel, .. } => *sel == value,
+            Terminator::IndirectJump { target, .. } => *target == value,
+            Terminator::TailCall { site, .. } => target(site),
+            _ => false,
+        }
+    })
+}
+
 /// Whether what an integer register holds at a call or a return is a
 /// leftover of other work and not a value the function made for that
 /// place: on every path it is the entry value, what a call or an unmodeled
@@ -1686,9 +1725,9 @@ pub(super) fn leftover(function: &Function, value: ValueId, at_return: bool) -> 
             op if op.is_leaf() || matches!(op, Op::CallResult { .. }) => return false,
             // A 32-bit write zero-extends into the register: an
             // instruction that read the 32 bits read the register's value.
+            // The extension itself is no such instruction.
             Op::Ext { signed: false, v }
-                if read_by_an_instruction(function, id) || read_by_an_instruction(function, *v) => {
-            }
+                if read_by_an_instruction(function, id) || read_by_another(function, *v, id) => {}
             _ => {
                 if !read_by_an_instruction(function, id) {
                     return false;
@@ -1745,10 +1784,22 @@ fn float_arguments<'a>(
                 .args
                 .iter()
                 .find(|arg| arg.loc == ArgLoc::Register(var))?;
-            if float_held(function, arg) != Held::Set {
-                return None;
+            let takes = reads >> super::callee_reads::FLOAT_READS_SHIFT & (1 << index) != 0
+                && reads & (1 << index) == 0;
+            match float_held(function, arg) {
+                Held::Set => {}
+                // The callee takes it whatever it holds: the function's
+                // own parameter handed on in its position, or one the text
+                // cannot say, which leaves the function partial rather
+                // than the argument out.
+                Held::Entry if takes => {}
+                Held::Unknown if takes => {
+                    return Some((arg, arg.value, FloatLane::Register, false));
+                }
+                _ => return None,
             }
             let (value, lane) = float_lane(function, arg.value)?;
+            let (value, lane) = against_read(arg, value, lane, reads, index);
             if reads >> super::callee_reads::FLOAT_READS_SHIFT & (1 << index) != 0
                 && reads & (1 << index) == 0
             {
@@ -3284,6 +3335,36 @@ fn arguments(
     (args, source)
 }
 
+/// The value and lane shown for the XMM argument `arg` at `index`, given
+/// its own `value` and `lane` and the callee's reads (`mask`, from
+/// [`CalleeSource::argument_reads`]): where the callee reads the register
+/// at one width and the function wrote a scalar lane of the other, the
+/// whole register is shown, without a width.
+fn against_read(
+    arg: &Arg,
+    value: ValueId,
+    lane: FloatLane,
+    mask: u32,
+    index: usize,
+) -> (ValueId, FloatLane) {
+    use super::callee_reads::{FLOAT_DOUBLE_SHIFT, FLOAT_SINGLE_SHIFT};
+    let read = if index >= 4 {
+        None
+    } else if mask >> FLOAT_DOUBLE_SHIFT & (1 << index) != 0 {
+        Some(FloatLane::Double)
+    } else if mask >> FLOAT_SINGLE_SHIFT & (1 << index) != 0 {
+        Some(FloatLane::Float)
+    } else {
+        None
+    };
+    match read {
+        Some(read) if lane != FloatLane::Register && lane != read => {
+            (arg.value, FloatLane::Register)
+        }
+        _ => (value, lane),
+    }
+}
+
 /// The System V floating-point arguments of a call without a prototype:
 /// XMM0 up to the last register the function wrote for the call, nothing
 /// having read it since (the row-74 rule, `Arg::spare`), or that a direct
@@ -3299,15 +3380,33 @@ fn sysv_float_arguments(
     site: &CallSite,
     callees: &dyn CalleeSource,
 ) -> Vec<RecoveredArg> {
+    let float_registers = super::ssa_build::SYSV_FLOAT_ARGUMENTS
+        .iter()
+        .filter_map(|root| register(function, root))
+        .any(|var| site.args.iter().any(|arg| arg.loc == ArgLoc::Register(var)));
+    if !float_registers {
+        return Vec::new();
+    }
+    let mask = reads_address(function, site, CallConvention::SysvAmd64)
+        .and_then(|address| callees.argument_reads(address, CallConvention::SysvAmd64))
+        .unwrap_or(0);
+    let reads = mask >> super::callee_reads::FLOAT_READS_SHIFT;
     let entries: Vec<Option<(&Arg, ValueId, FloatLane)>> = super::ssa_build::SYSV_FLOAT_ARGUMENTS
         .iter()
-        .map(|root| {
+        .enumerate()
+        .map(|(index, root)| {
             let var = register(function, root)?;
             let arg = site
                 .args
                 .iter()
                 .find(|arg| arg.loc == ArgLoc::Register(var))?;
             match float_held(function, arg) {
+                // A register the callee reads is its argument whatever it
+                // holds: one the text cannot say leaves the function
+                // partial rather than the argument out.
+                Held::Unknown if reads & (1 << index) != 0 => {
+                    Some((arg, arg.value, FloatLane::Register))
+                }
                 Held::Unknown => None,
                 Held::Set => {
                     let (value, lane) = float_lane(function, arg.value)?;
@@ -3326,9 +3425,6 @@ fn sysv_float_arguments(
     if entries.iter().all(Option::is_none) {
         return Vec::new();
     }
-    let reads = reads_address(function, site, CallConvention::SysvAmd64)
-        .and_then(|address| callees.argument_reads(address, CallConvention::SysvAmd64))
-        .map_or(0, |mask| mask >> super::callee_reads::FLOAT_READS_SHIFT);
     let count = entries
         .iter()
         .enumerate()
@@ -3344,6 +3440,7 @@ fn sysv_float_arguments(
         let Some((arg, value, lane)) = *entry else {
             break;
         };
+        let (value, lane) = against_read(arg, value, lane, mask, index);
         let ArgLoc::Register(var) = arg.loc;
         args.push(RecoveredArg {
             place: ArgPlace::Register(var),

@@ -55,7 +55,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::calls::{ArgPlace, CallTable};
 use super::hir::{Function, Issue, IssueKind, MAX_ISSUES, Terminator};
-use crate::ir::{ControlTarget, Effect, FunctionIr, InstructionIr};
+use crate::ir::{ControlTarget, Effect, FunctionIr, InstructionIr, LiftStatus};
 use crate::ssa::{Variable, effect_variables};
 
 /// XMM0 to XMM3: the floating-point argument registers. XMM0 also returns.
@@ -443,6 +443,546 @@ fn handed_results(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
         settled = !changed;
     }
     results
+}
+
+/// At each direct call of `ir`, by the call's address: the callee and the
+/// XMM argument registers of `abi` that hold the function's entry value on
+/// every path to the call, nothing having written them since the entry and
+/// no call having come between.
+pub(crate) fn entry_held_at_calls(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, (u64, u8)> {
+    let all: u8 = ((1u16 << abi.arguments()) - 1) as u8;
+    let index: BTreeMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let mut held_in: Vec<Option<u8>> = vec![None; ir.blocks.len()];
+    if let Some(first) = held_in.first_mut() {
+        *first = Some(all);
+    }
+    let mut found = BTreeMap::new();
+    let mut settled = false;
+    for _ in 0..=MAX_PASSES {
+        let report = settled;
+        let mut changed = false;
+        for (position, block) in ir.blocks.iter().enumerate() {
+            let Some(mut held) = held_in[position] else {
+                continue;
+            };
+            for instruction in &block.instructions {
+                match step(instruction, ir.schema_version, &Sites::NONE) {
+                    Step::Plain { writes, .. } => held &= !(writes as u8),
+                    Step::Call { .. } => {
+                        let target = instruction.effects.iter().find_map(|effect| match effect {
+                            Effect::Call {
+                                target: ControlTarget::Direct { address },
+                            }
+                            | Effect::AbiCall {
+                                target: ControlTarget::Direct { address },
+                                ..
+                            } => Some(*address),
+                            _ => None,
+                        });
+                        if report
+                            && held != 0
+                            && let Some(target) = target
+                        {
+                            found.insert(instruction.address, (target, held));
+                        }
+                        held = 0;
+                    }
+                    Step::Unknown => held = 0,
+                }
+            }
+            for next in block
+                .successors
+                .iter()
+                .filter_map(|start| index.get(start).copied())
+            {
+                let merged = Some(held_in[next].map_or(held, |known| known & held));
+                if merged != held_in[next] {
+                    held_in[next] = merged;
+                    changed = true;
+                }
+            }
+        }
+        if report {
+            break;
+        }
+        if !changed {
+            settled = true;
+        }
+    }
+    if !settled {
+        found.clear();
+    }
+    found
+}
+
+/// List among `sites.returns` the returns that some path reaches with a
+/// value the function wrote to XMM0 before a direct call to one of `kept`,
+/// the callees known to leave XMM0 as it was: the register still holds
+/// that value there, and the builder observes it (Microsoft x64, where a
+/// return observes XMM0 only where it is listed).
+pub(crate) fn returns_across_kept_calls(ir: &FunctionIr, kept: &BTreeSet<u64>, sites: &mut Sites) {
+    if kept.is_empty() {
+        return;
+    }
+    let index: BTreeMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    // (written by the function, and carried across such a call since).
+    let mut state_in: Vec<(bool, bool)> = vec![(false, false); ir.blocks.len()];
+    let mut carried_out = vec![false; ir.blocks.len()];
+    let mut settled = false;
+    for _ in 0..MAX_PASSES {
+        let mut changed = false;
+        for (position, block) in ir.blocks.iter().enumerate() {
+            let (mut written, mut carried) = state_in[position];
+            for instruction in &block.instructions {
+                match step(instruction, ir.schema_version, &Sites::NONE) {
+                    Step::Plain { writes, .. } => {
+                        if writes & 1 != 0 {
+                            (written, carried) = (true, false);
+                        }
+                    }
+                    Step::Call { .. } => {
+                        let target = instruction.effects.iter().find_map(|effect| match effect {
+                            Effect::Call {
+                                target: ControlTarget::Direct { address },
+                            }
+                            | Effect::AbiCall {
+                                target: ControlTarget::Direct { address },
+                                ..
+                            } => Some(*address),
+                            _ => None,
+                        });
+                        if target.is_some_and(|target| kept.contains(&target)) {
+                            carried = written;
+                        } else {
+                            (written, carried) = (false, false);
+                        }
+                    }
+                    Step::Unknown => (written, carried) = (false, false),
+                }
+            }
+            carried_out[position] = carried;
+            for next in block
+                .successors
+                .iter()
+                .filter_map(|start| index.get(start).copied())
+            {
+                let merged = (state_in[next].0 || written, state_in[next].1 || carried);
+                if merged != state_in[next] {
+                    state_in[next] = merged;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            settled = true;
+            break;
+        }
+    }
+    // Without a fixed point, every return may be reached so.
+    for (position, block) in ir.blocks.iter().enumerate() {
+        if let Some(last) = block.instructions.last()
+            && (carried_out[position] || !settled)
+            && last
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Return { .. }))
+        {
+            sites.returns.insert(last.address);
+        }
+    }
+}
+
+/// At each direct call of `ir`, the result registers (bit 0 for XMM0, bit
+/// 1 for XMM1 under System V) whose value after the call some path may
+/// read before writing it: an instruction reads it, a later call may take
+/// it as an argument, a return or a jump out of the function may hand it
+/// on, or an instruction of unknown effect follows.
+pub(crate) fn results_read_after_calls(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
+    let registers: u16 = match abi {
+        Abi::Microsoft => 0b01,
+        Abi::SystemV => 0b11,
+    };
+    let arguments: u16 = (1u16 << abi.arguments()) - 1;
+    let index: BTreeMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let calls = |instruction: &InstructionIr| {
+        instruction.effects.iter().find_map(|effect| match effect {
+            Effect::Call {
+                target: ControlTarget::Direct { address },
+            }
+            | Effect::AbiCall {
+                target: ControlTarget::Direct { address },
+                ..
+            } => Some(*address),
+            _ => None,
+        })
+    };
+    // Live result registers at each block's start, grown to a fixed point.
+    let mut live_in = vec![0u16; ir.blocks.len()];
+    let mut found = BTreeMap::new();
+    let mut settled = false;
+    for _ in 0..=MAX_PASSES {
+        let report = settled;
+        let mut changed = false;
+        for (position, block) in ir.blocks.iter().enumerate().rev() {
+            let mut live = block
+                .successors
+                .iter()
+                .filter_map(|start| index.get(start))
+                .fold(0u16, |live, &next| live | live_in[next]);
+            if block
+                .successors
+                .iter()
+                .any(|start| !index.contains_key(start))
+                || block.successors.is_empty()
+            {
+                // A return or a jump out may hand any of them on.
+                live |= registers;
+            }
+            for instruction in block.instructions.iter().rev() {
+                match step(instruction, ir.schema_version, &Sites::NONE) {
+                    Step::Plain { reads, writes, .. } => live = (live & !writes) | reads,
+                    Step::Call { .. } => {
+                        if report
+                            && let Some(address) = calls(instruction)
+                            && live & registers != 0
+                        {
+                            let mask = (live & registers) as u8;
+                            *found.entry(address).or_insert(0u8) |= mask;
+                        }
+                        live = arguments;
+                    }
+                    Step::Unknown => live = registers | arguments,
+                }
+            }
+            let live = live & (registers | arguments);
+            if live & !live_in[position] != 0 {
+                live_in[position] |= live;
+                changed = true;
+            }
+        }
+        if report {
+            break;
+        }
+        if !changed {
+            settled = true;
+        }
+    }
+    if !settled {
+        // Without a fixed point every direct call is listed.
+        found.clear();
+        for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
+            if matches!(
+                step(instruction, ir.schema_version, &Sites::NONE),
+                Step::Call { .. }
+            ) && let Some(address) = calls(instruction)
+            {
+                *found.entry(address).or_insert(0u8) |= registers as u8;
+            }
+        }
+    }
+    found
+}
+
+/// What a function leaves in one floating-point result register (XMM0,
+/// and XMM1 under System V) where it returns, over all its paths: each
+/// field says that some path returns so.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResultPaths {
+    /// A value an instruction of the function wrote, or one a call through
+    /// a pointer left (the convention's: no compiler knows what such a
+    /// callee preserves).
+    pub written: bool,
+    /// The value the register held at entry.
+    pub entry: bool,
+    /// What a direct call or a direct jump out of the function, to these
+    /// functions, left there.
+    pub via: Vec<u64>,
+    /// Anything else: an instruction whose effect is not modeled, too many
+    /// callees to follow.
+    pub unknown: bool,
+    /// Of the whole function, not of a path: some instruction of the code
+    /// found writes the register, or a call through a pointer (which may
+    /// write it) is made, wherever it stands. Such a function uses the
+    /// register, so no compiler keeps a value there across a call to it.
+    pub writes: bool,
+    /// Of the whole function: the targets of its direct calls, wherever
+    /// they stand. Empty, with `unknown` set, when there are more than
+    /// [`MAX_VIA`].
+    pub callees: Vec<u64>,
+}
+
+/// Distinct functions one [`ResultPaths`] names in `via` at most.
+const MAX_VIA: usize = 8;
+
+impl ResultPaths {
+    const WRITTEN: Self = Self {
+        written: true,
+        entry: false,
+        via: Vec::new(),
+        unknown: false,
+        writes: false,
+        callees: Vec::new(),
+    };
+    const ENTRY: Self = Self {
+        written: false,
+        entry: true,
+        via: Vec::new(),
+        unknown: false,
+        writes: false,
+        callees: Vec::new(),
+    };
+    const UNKNOWN: Self = Self {
+        written: false,
+        entry: false,
+        via: Vec::new(),
+        unknown: true,
+        writes: false,
+        callees: Vec::new(),
+    };
+
+    fn via(address: u64) -> Self {
+        Self {
+            via: vec![address],
+            ..Self::default()
+        }
+    }
+
+    /// After an instruction that may write the register without saying
+    /// so: a path the function wrote stays written (it used the register
+    /// whatever the instruction does); any other is unknown.
+    fn touched(&self) -> Self {
+        Self {
+            written: self.written,
+            entry: false,
+            via: Vec::new(),
+            unknown: self.unknown || self.entry || !self.via.is_empty(),
+            ..Self::default()
+        }
+    }
+
+    /// Add the paths of `other`; whether anything changed.
+    fn join(&mut self, other: &Self) -> bool {
+        let before = self.clone();
+        self.written |= other.written;
+        self.entry |= other.entry;
+        self.unknown |= other.unknown;
+        for &address in &other.via {
+            if !self.via.contains(&address) {
+                self.via.push(address);
+            }
+        }
+        if self.via.len() > MAX_VIA {
+            self.via.clear();
+            self.unknown = true;
+        }
+        self.via.sort_unstable();
+        *self != before
+    }
+}
+
+/// [`ResultPaths`] of XMM0 and XMM1 at the returns of `ir` (XMM1 is
+/// followed under System V only; under Microsoft x64 it is unknown). A
+/// direct jump out of the function hands on what its destination leaves;
+/// a jump through a pointer out of it (an import thunk) is the
+/// convention's. Paths that do not return (a call that does not, a trap)
+/// add nothing. A graph that is not complete, or a fixed point not reached
+/// within the pass limit, gives unknown paths; [`ResultPaths::writes`] is
+/// still read from the code found.
+pub(crate) fn result_paths(ir: &FunctionIr, graph_complete: bool, abi: Abi) -> [ResultPaths; 2] {
+    let registers = match abi {
+        Abi::Microsoft => 1,
+        Abi::SystemV => 2,
+    };
+    let mut writes = 0u16;
+    let mut callees: Vec<u64> = Vec::new();
+    for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
+        match step(instruction, ir.schema_version, &Sites::NONE) {
+            Step::Plain {
+                writes: written, ..
+            } => writes |= written,
+            Step::Call { .. } => {
+                let direct = instruction.effects.iter().find_map(|effect| match effect {
+                    Effect::Call {
+                        target: ControlTarget::Direct { address },
+                    }
+                    | Effect::AbiCall {
+                        target: ControlTarget::Direct { address },
+                        ..
+                    } => Some(*address),
+                    _ => None,
+                });
+                match direct {
+                    Some(address) => {
+                        if !callees.contains(&address) {
+                            callees.push(address);
+                        }
+                    }
+                    None => writes |= 0b11,
+                }
+            }
+            Step::Unknown => {}
+        }
+    }
+    callees.sort_unstable();
+    let too_many = callees.len() > MAX_VIA;
+    let with_writes = |mut paths: [ResultPaths; 2]| {
+        for (register, slot) in paths.iter_mut().enumerate().take(registers) {
+            slot.writes = writes & (1 << register) != 0;
+            if too_many {
+                slot.unknown = true;
+            } else {
+                slot.callees = callees.clone();
+            }
+        }
+        if registers < 2 {
+            paths[1] = ResultPaths::UNKNOWN;
+        }
+        paths
+    };
+    let unknown = [ResultPaths::UNKNOWN, ResultPaths::UNKNOWN];
+    if !graph_complete || ir.blocks.is_empty() {
+        return with_writes(unknown);
+    }
+    let index: BTreeMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let mut held_in: Vec<Option<[ResultPaths; 2]>> = vec![None; ir.blocks.len()];
+    held_in[0] = Some([ResultPaths::ENTRY, ResultPaths::ENTRY]);
+    let mut out = [ResultPaths::default(), ResultPaths::default()];
+    let mut settled = false;
+    for _ in 0..MAX_PASSES {
+        let mut changed = false;
+        out = [ResultPaths::default(), ResultPaths::default()];
+        for (position, block) in ir.blocks.iter().enumerate() {
+            let Some(mut held) = held_in[position].clone() else {
+                continue;
+            };
+            for instruction in &block.instructions {
+                match step(instruction, ir.schema_version, &Sites::NONE) {
+                    // An instruction lifted in part may write a register
+                    // its effects do not list. (A call is lifted in part
+                    // too: what it leaves is its target's.)
+                    Step::Plain { writes, .. } if instruction.status != LiftStatus::Exact => {
+                        for (register, slot) in held.iter_mut().enumerate() {
+                            *slot = if writes & (1 << register) != 0 {
+                                ResultPaths::WRITTEN
+                            } else {
+                                slot.touched()
+                            };
+                        }
+                    }
+                    Step::Plain { writes, .. } => {
+                        for (register, slot) in held.iter_mut().enumerate() {
+                            if writes & (1 << register) != 0 {
+                                *slot = ResultPaths::WRITTEN;
+                            }
+                        }
+                    }
+                    Step::Call { .. } => {
+                        let target = instruction.effects.iter().find_map(|effect| match effect {
+                            Effect::Call { target } | Effect::AbiCall { target, .. } => {
+                                Some(target)
+                            }
+                            _ => None,
+                        });
+                        let left = match target {
+                            Some(ControlTarget::Direct { address }) => ResultPaths::via(*address),
+                            _ => ResultPaths::WRITTEN,
+                        };
+                        held = [left.clone(), left];
+                    }
+                    Step::Unknown => {
+                        for slot in &mut held {
+                            *slot = slot.touched();
+                        }
+                    }
+                }
+            }
+            let last = block.instructions.last();
+            let returns = last.is_some_and(|last| {
+                last.effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Return { .. }))
+            });
+            // Jumps out of the function, conditional ones included.
+            let leaves: Vec<ResultPaths> = last
+                .map(|last| {
+                    last.effects
+                        .iter()
+                        .filter_map(|effect| match effect {
+                            Effect::Branch { target, condition } => match target {
+                                ControlTarget::Direct { address }
+                                    if !index.contains_key(address) =>
+                                {
+                                    Some(ResultPaths::via(*address))
+                                }
+                                ControlTarget::Indirect { .. }
+                                    if condition.is_none() && block.successors.is_empty() =>
+                                {
+                                    Some(ResultPaths::WRITTEN)
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if returns {
+                for (slot, value) in out.iter_mut().zip(&held) {
+                    slot.join(value);
+                }
+            }
+            for left in &leaves {
+                for slot in &mut out {
+                    slot.join(left);
+                }
+            }
+            for next in block
+                .successors
+                .iter()
+                .filter_map(|start| index.get(start).copied())
+            {
+                match &mut held_in[next] {
+                    Some(state) => {
+                        for (slot, value) in state.iter_mut().zip(&held) {
+                            changed |= slot.join(value);
+                        }
+                    }
+                    slot @ None => {
+                        *slot = Some(held.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            settled = true;
+            break;
+        }
+    }
+    if !settled {
+        return with_writes(unknown);
+    }
+    with_writes(out)
 }
 
 /// The return instructions that some path reaches with a value the

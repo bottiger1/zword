@@ -2459,7 +2459,9 @@ fn a_call_with_no_argument_of_its_own_shows_what_the_callee_reads() {
     let source = Reads::new(0b1);
     let printed = text(&native_with(ir, "elf", &source));
     assert!(printed.contains("sub_9000(rdi);"), "{printed}");
-    assert_eq!(source.asked.get(), 1);
+    // Asked twice: once for the XMM registers that still hold the entry
+    // values, once for the integer ones.
+    assert_eq!(source.asked.get(), 2);
     // A second call finds RDI unknown (the first call may have changed
     // it): nothing can be shown for it, whatever the callee reads.
     let ir = program(vec![
@@ -2473,7 +2475,7 @@ fn a_call_with_no_argument_of_its_own_shows_what_the_callee_reads() {
         "{printed}"
     );
     // A caller that sets an argument register shows its own arguments; the
-    // callee's reads are not asked for.
+    // callee's reads are asked for only about the XMM registers.
     let ir = program(vec![
         set("rsi", 5),
         call(CallConvention::SysvAmd64, None),
@@ -2482,7 +2484,7 @@ fn a_call_with_no_argument_of_its_own_shows_what_the_callee_reads() {
     let source = Reads::new(0b111);
     let printed = text(&native_with(ir, "elf", &source));
     assert!(printed.contains("sub_9000(rdi, 5);"), "{printed}");
-    assert_eq!(source.asked.get(), 0);
+    assert_eq!(source.asked.get(), 1);
 }
 
 #[test]

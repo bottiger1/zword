@@ -931,7 +931,8 @@ fn a_direct_callee_decides_a_position_both_its_registers_claim() {
 /// register at entry. A callee through a pointer, one that does not read
 /// the register, and a variadic callee's register save area take nothing.
 /// Where the result meets a loaded float, the float the callee takes is the
-/// join.
+/// join. A double handed to a callee that leaves XMM0 as it was is still
+/// there at the return, where it may be the result.
 #[test]
 fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_call_results");
@@ -996,8 +997,14 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
         assert!(text.contains(line), "{text}");
     }
     // print_made: report takes one double; XMM1 is not its argument.
+    // report leaves XMM0 as it was, so the double is still there at the
+    // return: it or report's result may be the result.
     let (status, text) = answer(&elf, "0x1370");
-    assert_eq!(status, "complete", "{text}");
+    assert_eq!(status, "partial", "{text}");
+    assert!(
+        text.contains("floating-point return value is not rendered (at 0x1390)"),
+        "{text}"
+    );
     assert!(
         text.contains("(rdi, /*double*/ __double_bits((double)*(float*)((uint64_t)rdi + 4)));\n"),
         "{text}"
@@ -1007,6 +1014,206 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
     let (status, text) = answer(&elf, "0x13a0");
     assert_eq!(status, "complete", "{text}");
     assert!(text.contains("(?, /*float*/ (uint32_t)v1);\n"), "{text}");
+}
+
+/// `tests/fixtures/float_result_proofs` (see its README): a direct call's
+/// XMM0 (and XMM1 under System V) is the caller's value where the callee
+/// does not use the register at all (a stack probe, a function GCC's
+/// `-fipa-ra` knows, and what they call), and its result where it writes
+/// it anywhere: a compiler keeps a value there only across a callee that
+/// does not use the register. Where the callee's code does not say (an
+/// instruction of unknown effect), the value is unknown and the function
+/// partial. A call through
+/// a pointer or to an import leaves the convention's result. A double
+/// that such a call keeps and the function returns may be its result or
+/// the call's: the function is partial. A variadic callee's save of
+/// XMM1 to XMM7 under AL is no read of a parameter, its fixed double still
+/// is; a join whose width the callee reads otherwise is shown without one;
+/// a parameter handed on in its own position is shown as the XMM
+/// register; and a function whose returns disagree on a floating-point
+/// result is partial.
+#[test]
+fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_result_proofs");
+    let pe = Cold::new(
+        "onecall-float-proofs-pe",
+        &fs::read(fixture.join("proofs.exe")).unwrap(),
+    );
+    let elf = Cold::new(
+        "onecall-float-proofs-elf",
+        &fs::read(fixture.join("proofs.so")).unwrap(),
+    );
+    // The quiet view: the comment on calls with inferred arguments is not
+    // part of the lines compared.
+    let answer = |cold: &Cold, address: &str| {
+        let answer = cold.cold("decompile", &[address, "--quiet"]);
+        settled(&answer);
+        (
+            answer["status"].as_str().unwrap().to_owned(),
+            answer["pseudocode"].as_str().unwrap().to_owned(),
+        )
+    };
+    let expect = |cold: &Cold, address: &str, status: &str, lines: &[&str], absent: &[&str]| {
+        let (found, text) = answer(cold, address);
+        assert_eq!(found, status, "{address}: {text}");
+        for line in lines {
+            assert!(text.contains(line), "{address}: {line:?} in {text}");
+        }
+        for line in absent {
+            assert!(!text.contains(line), "{address}: no {line:?} in {text}");
+        }
+    };
+    // The parameter, across a probe and across a callee that writes EAX.
+    expect(
+        &pe,
+        "0x140001100",
+        "complete",
+        &["    sub_1400010e0(/*xmm0*/ xmm0, v1 + 0x20);\n"],
+        &["__result_xmm0"],
+    );
+    expect(
+        &pe,
+        "0x140001130",
+        "complete",
+        &["    sub_1400010c0(/*xmm0*/ xmm0, rdx, r8);\n"],
+        &["__result_xmm0"],
+    );
+    // A callee that writes XMM0, one that writes it on one path and keeps
+    // it on the other (it uses the register), one through a pointer, an
+    // import.
+    for address in ["0x140001160", "0x1400011c0", "0x140001180", "0x1400011a0"] {
+        expect(
+            &pe,
+            address,
+            "complete",
+            &["    uint128_t v1 = __result_xmm0();\n    sub_1400010c0(/*xmm0*/ v1);\n"],
+            &[],
+        );
+    }
+    // A callee that calls another, neither using XMM0: the parameter.
+    expect(
+        &pe,
+        "0x140001320",
+        "complete",
+        &["    sub_1400010c0(/*xmm0*/ xmm0);\n"],
+        &["v1 = __result_xmm0();\n    sub_1400010c0"],
+    );
+    // A callee with an instruction that may write XMM0 or not.
+    expect(
+        &pe,
+        "0x1400013c0",
+        "partial",
+        &["    sub_1400010c0(/*xmm0*/ unknown_xmm0_1400013c4);\n"],
+        &["v1 = __result_xmm0();\n    sub_1400010c0"],
+    );
+    // A callee that calls another and then writes XMM0, and one that
+    // writes it with an instruction lifted in part.
+    for address in ["0x140001360", "0x140001390"] {
+        expect(
+            &pe,
+            address,
+            "complete",
+            &["    uint128_t v1 = __result_xmm0();\n    sub_1400010c0(/*xmm0*/ v1);\n"],
+            &["unknown_xmm0"],
+        );
+    }
+    // The second parameter handed on in its position, not RDX.
+    expect(
+        &pe,
+        "0x140001200",
+        "complete",
+        &["    sub_1400011e0(rcx, /*xmm1*/ xmm1, v1 + v1 * 2, "],
+        &["(rcx, rdx"],
+    );
+    // A value made in EAX and one in XMM0, both for the return.
+    expect(
+        &pe,
+        "0x140001230",
+        "partial",
+        &["    return (uint32_t)r8 + 1;\n"],
+        &["/*double*/"],
+    );
+    // A double on one return, nothing on the other.
+    expect(
+        &pe,
+        "0x140001240",
+        "partial",
+        &["floating-point return value is not rendered (at 0x140001261)"],
+        &[],
+    );
+    // A double a callee that keeps XMM0 reads, still there at the return:
+    // the double or the callee's result may be the result. The double
+    // across a callee that does not read it is shown as its argument, and
+    // is no more certain.
+    for (address, at) in [
+        ("0x140001280", "0x140001291"),
+        ("0x1400012a0", "0x1400012b1"),
+    ] {
+        expect(
+            &pe,
+            address,
+            "partial",
+            &[&format!(
+                "floating-point return value is not rendered (at {at})"
+            )],
+            &[],
+        );
+    }
+    // System V: XMM1 is the parameter across get, XMM0 across count.
+    expect(
+        &elf,
+        "0x15c0",
+        "complete",
+        &["    uint128_t v1 = __result_xmm0();\n    sub_1490(?, /*xmm0*/ v1, /*xmm1*/ xmm1);\n"],
+        &["__result_xmm1"],
+    );
+    expect(
+        &elf,
+        "0x15e0",
+        "complete",
+        &["    sub_14b0(?, /*xmm0*/ xmm0);\n"],
+        &["v2 = __result_xmm0"],
+    );
+    for address in ["0x1600", "0x1620", "0x1640", "0x1660"] {
+        expect(
+            &elf,
+            address,
+            "complete",
+            &["    uint128_t v1 = __result_xmm0();\n    sub_14b0(?, /*xmm0*/ v1);\n"],
+            &[],
+        );
+    }
+    // The variadic callee's fixed double, and a variadic callee without one.
+    expect(
+        &elf,
+        "0x1680",
+        "complete",
+        &["    return sub_14e0(1, /*xmm0*/ v1);\n"],
+        &[],
+    );
+    expect(
+        &elf,
+        "0x16a0",
+        "complete",
+        &["    return sub_1530(1, 7);\n"],
+        &[],
+    );
+    // A float join read as a double has no width; read as a float, it is
+    // a float.
+    expect(
+        &elf,
+        "0x16c0",
+        "complete",
+        &["    return sub_15a0(rdi, /*xmm0*/ v1);\n"],
+        &["/*float*/"],
+    );
+    expect(
+        &elf,
+        "0x16e0",
+        "complete",
+        &["    return sub_15b0(rdi, /*float*/ (uint32_t)v1);\n"],
+        &[],
+    );
 }
 
 /// `tests/fixtures/elf_cold/cold.so` (see its README): a cold part its
@@ -2232,7 +2439,7 @@ fn read_only_float_arguments_print_as_literals() {
         ("0x1800010f0", "/*double*/ 0.25 /* 0x180002010 */)"),
         (
             "0x180001130",
-            "sub_180001110(rcx, /*double*/ 3.0 /* 0x180002018 */)",
+            "sub_180001110(/*xmm0*/ xmm0, /*double*/ 3.0 /* 0x180002018 */)",
         ),
     ] {
         let found = text(address);

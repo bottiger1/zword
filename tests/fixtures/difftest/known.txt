@@ -5,8 +5,6 @@ finding fast.c linux O0 fx_bits_write crash
 finding fast.c linux O0 fx_neg_index_stack return
 finding fast.c windows O0 fx_bits_write crash
 finding fast.c windows O0 fx_neg_index_stack return
-finding fast.c windows O1 fx_call_mix return
-finding fast.c windows O2 fx_call_mix return
 finding repro.c linux O0 rp_bits_set crash
 finding repro.c linux O0 rp_div_mem return
 finding repro.c linux O0 rp_neg_index return
@@ -19,7 +17,6 @@ finding repro.c linux O2 rp_sum4_unaligned crash
 finding repro.c windows O0 rp_bits_set crash
 finding repro.c windows O0 rp_div_mem return
 finding repro.c windows O0 rp_neg_index return
-finding repro.c windows O0 rp_unused_stack_double return_register
 finding repro.c windows O1 rp_identity return_void
 finding repro.c windows O1 rp_mul_u32_and return
 finding repro.c windows O1 rp_sum4_unaligned crash
@@ -130,7 +127,7 @@ outcome fast.c windows O1 fx_add8 complete inputs=30 all-ok ce8f896109c4
 outcome fast.c windows O1 fx_bits_write complete inputs=38 all-ok ce8f896109c4
 outcome fast.c windows O1 fx_bool_xor complete inputs=16 all-ok ce8f896109c4
 outcome fast.c windows O1 fx_bump complete inputs=38 all-ok ce8f896109c4
-outcome fast.c windows O1 fx_call_mix complete inputs=38 return=29 4a76f5692c81
+outcome fast.c windows O1 fx_call_mix complete inputs=38 all-ok ce8f896109c4
 outcome fast.c windows O1 fx_clamp01_f complete inputs=28 all-ok ce8f896109c4
 outcome fast.c windows O1 fx_cmp3u complete inputs=38 all-ok ce8f896109c4
 outcome fast.c windows O1 fx_div_by_minus_3 complete inputs=38 all-ok ce8f896109c4
@@ -155,7 +152,7 @@ outcome fast.c windows O2 fx_add8 complete inputs=30 all-ok ce8f896109c4
 outcome fast.c windows O2 fx_bits_write complete inputs=38 all-ok ce8f896109c4
 outcome fast.c windows O2 fx_bool_xor complete inputs=16 all-ok ce8f896109c4
 outcome fast.c windows O2 fx_bump complete inputs=38 all-ok ce8f896109c4
-outcome fast.c windows O2 fx_call_mix complete inputs=38 return=29 4a76f5692c81
+outcome fast.c windows O2 fx_call_mix complete inputs=38 all-ok ce8f896109c4
 outcome fast.c windows O2 fx_clamp01_f complete inputs=28 all-ok ce8f896109c4
 outcome fast.c windows O2 fx_cmp3u complete inputs=38 all-ok ce8f896109c4
 outcome fast.c windows O2 fx_div_by_minus_3 complete inputs=38 all-ok ce8f896109c4
@@ -255,7 +252,7 @@ outcome repro.c windows O0 rp_identity complete inputs=28 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_mul_u32_and complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O0 rp_neg_index complete inputs=42 return=9 8753e304d78d
 outcome repro.c windows O0 rp_sum4_unaligned complete inputs=16 all-ok ce8f896109c4
-outcome repro.c windows O0 rp_unused_stack_double complete/not-run inputs=42 emulator_stopped=2 62a869268ed8
+outcome repro.c windows O0 rp_unused_stack_double partial inputs=42 emulator_stopped=2 62a869268ed8
 outcome repro.c windows O1 rp_bits_set complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_div_mem complete inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_eq_or_unordered complete inputs=28 all-ok ce8f896109c4

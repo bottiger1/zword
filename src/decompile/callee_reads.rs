@@ -92,6 +92,24 @@ pub struct BodyReads {
     /// stack pointer as at entry), by address: their stack parameters are
     /// the slots the body's caller wrote, unless the body stores them.
     pub stack_forwarded: Vec<u64>,
+    /// System V and Microsoft x64: what the body leaves in XMM0 and XMM1
+    /// where it returns (`xmm_results::result_paths`); `None` when that is
+    /// not known.
+    pub results: Option<[super::xmm_results::ResultPaths; 2]>,
+}
+
+/// What a function leaves in the floating-point result registers where it
+/// returns, as masks with bit 0 for XMM0 and bit 1 for XMM1
+/// ([`resolve_float_results`]). A register in neither mask is unknown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FloatResults {
+    /// Registers every return holds a value the function, or a callee it
+    /// is known to leave its own value from, wrote there: after a call,
+    /// the register holds the callee's value.
+    pub written: u8,
+    /// Registers every return holds unchanged from entry: after a call,
+    /// the register holds what it held before.
+    pub kept: u8,
 }
 
 /// System V and Microsoft x64: the bit of [`BodyReads::direct`] for XMM0.
@@ -100,6 +118,16 @@ pub struct BodyReads {
 /// System V, XMM0 to XMM3 (the argument registers) under Microsoft x64.
 /// Floating-point registers are not followed into forwarded functions.
 pub const FLOAT_READS_SHIFT: u32 = 16;
+/// The bit of [`BodyReads::direct`] for XMM0 read as a double: XMM N (N
+/// below 4) is bit `FLOAT_DOUBLE_SHIFT + N`, set when its bit at
+/// [`FLOAT_READS_SHIFT`] is and every read of its entry value as a number
+/// is a scalar double-precision operation (`mulsd`, `ucomisd`,
+/// `cvtsd2ss`). Bit `FLOAT_SINGLE_SHIFT + N` says the same of
+/// single-precision operations. Neither is set when the reads disagree or
+/// one of them has no width (a store, a move, a packed operation).
+pub const FLOAT_DOUBLE_SHIFT: u32 = 24;
+/// See [`FLOAT_DOUBLE_SHIFT`].
+pub const FLOAT_SINGLE_SHIFT: u32 = 28;
 
 impl BodyReads {
     /// The registers the body reads, with each forwarded register counted
@@ -192,7 +220,7 @@ pub fn body_reads(
     };
     let mut operands: Vec<ValueId> = Vec::new();
     // Values the body only stores, decided below.
-    let mut stored: Vec<ValueId> = Vec::new();
+    let mut stored: Vec<(ValueId, ValueId)> = Vec::new();
     for (index, block) in function.blocks.iter().enumerate() {
         for &id in &block.body {
             let Some(value) = function.values.get(id as usize) else {
@@ -238,7 +266,7 @@ pub fn body_reads(
                 Op::Store { mem_in, addr, v } => {
                     operands.push(*mem_in);
                     operands.push(*addr);
-                    stored.push(*v);
+                    stored.push((id, *v));
                 }
                 op => op.for_each_operand(|operand| operands.push(operand)),
             }
@@ -296,9 +324,21 @@ pub fn body_reads(
                 matches!(value.op, Op::LiveIn(var) if usize::from(var) == rax) && used[id]
             })
         });
+    // A System V variadic prologue stores XMM0 to XMM7 into its register
+    // save area only when AL, the number of vector registers its caller
+    // used, is not zero: those stores are no evidence of a parameter. A
+    // fixed floating-point parameter is still read where the body uses it
+    // otherwise, and so is a store of it outside that block.
+    let save_area = if convention == CallConvention::SysvAmd64 {
+        al_gated_vector_stores(function, &stored)
+    } else {
+        Vec::new()
+    };
     if !variadic {
-        for &value in &stored {
-            mark(value, &mut used, &mut work);
+        for &(store, value) in &stored {
+            if !save_area.contains(&store) {
+                mark(value, &mut used, &mut work);
+            }
         }
     }
     // A return hands RAX back to the caller: an argument register's entry
@@ -336,30 +376,28 @@ pub fn body_reads(
     result.forwarded = forwarded;
     (result.stack, result.stack_stored) = stack_reads(function, convention);
     result.stack_forwarded = stack_forwarded(function, convention, tail_jumps);
-    // A System V body that reads AL at entry is variadic: its stores of
-    // XMM0 to XMM7 into its register save area, which AL gates, are no
-    // evidence of a parameter. AL is read through the low part of RAX,
-    // which the marks above have followed by now.
-    let reads_al = var_of("rax").is_some_and(|rax| {
-        function.values.iter().enumerate().any(|(id, value)| {
-            matches!(value.op, Op::LiveIn(var) if usize::from(var) == rax) && used[id]
-        })
-    });
-    match convention {
-        CallConvention::SysvAmd64 if !reads_al => {
-            result.direct |= u32::from(float_reads(function, &used)) << FLOAT_READS_SHIFT;
+    let floats = match convention {
+        CallConvention::SysvAmd64 => float_reads(function, &used, &save_area),
+        CallConvention::MicrosoftX64 => float_reads(function, &used, &save_area) & 0xf,
+        _ => 0,
+    };
+    result.direct |= u32::from(floats) << FLOAT_READS_SHIFT;
+    for index in 0..4u8 {
+        if floats & (1 << index) == 0 {
+            continue;
         }
-        CallConvention::MicrosoftX64 => {
-            result.direct |= u32::from(float_reads(function, &used) & 0xf) << FLOAT_READS_SHIFT;
+        match float_read_width(function, &format!("xmm{index}"), &save_area) {
+            Some(64) => result.direct |= 1 << (FLOAT_DOUBLE_SHIFT + u32::from(index)),
+            Some(32) => result.direct |= 1 << (FLOAT_SINGLE_SHIFT + u32::from(index)),
+            _ => {}
         }
-        _ => {}
     }
     result
 }
 
 /// The XMM0 to XMM7 whose entry value the body reads as a number
 /// (`read_as_number`), among the values `used` marks.
-fn float_reads(function: &Function, used: &[bool]) -> u8 {
+fn float_reads(function: &Function, used: &[bool], ignored: &[ValueId]) -> u8 {
     let mut mask = 0u8;
     for index in 0..8u8 {
         let root = format!("xmm{index}");
@@ -371,13 +409,201 @@ fn float_reads(function: &Function, used: &[bool]) -> u8 {
         let read = function.values.iter().enumerate().any(|(id, value)| {
             matches!(value.op, Op::LiveIn(same) if usize::from(same) == var)
                 && used.get(id).copied().unwrap_or(false)
-                && read_as_number(function, id as ValueId, &root, used, 0)
+                && read_as_number(function, id as ValueId, &root, used, ignored, 0)
         });
         if read {
             mask |= 1 << index;
         }
     }
     mask
+}
+
+/// The stores among `stored` (store, stored value) that a System V
+/// variadic prologue makes into its register save area: a store of the
+/// entry value of an XMM register in a block that only a branch on AL
+/// enters. GCC and clang guard the vector half of the save area so
+/// (`test al, al; je`); AL is the number of vector registers the caller
+/// used, which the convention passes in RAX's low byte.
+fn al_gated_vector_stores(function: &Function, stored: &[(ValueId, ValueId)]) -> Vec<ValueId> {
+    let Some(rax) = function
+        .vars
+        .iter()
+        .position(|var| matches!(&var.variable, Variable::Register { root } if root == "rax"))
+    else {
+        return Vec::new();
+    };
+    // Whether `value` is computed from the entry value of RAX, within a
+    // few operations (the flags of `test al, al` read AL, a part of it).
+    let from_rax = |value: ValueId| {
+        let mut pending = vec![(value, 0u8)];
+        let mut seen = Vec::new();
+        while let Some((id, depth)) = pending.pop() {
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            let op = &function.value(id).op;
+            if matches!(op, Op::LiveIn(var) if usize::from(*var) == rax) {
+                return true;
+            }
+            if depth < 6 && !matches!(op, Op::Phi { .. } | Op::Load { .. }) {
+                op.for_each_operand(|operand| pending.push((operand, depth + 1)));
+            }
+        }
+        false
+    };
+    let gated: Vec<bool> = function
+        .blocks
+        .iter()
+        .map(|block| {
+            let [pred] = block.preds.as_slice() else {
+                return false;
+            };
+            matches!(function.blocks.get(*pred as usize).map(|pred| &pred.term),
+                Some(Terminator::Branch { cond, .. }) if from_rax(*cond))
+        })
+        .collect();
+    let vector_entry = |value: ValueId| match function.value(value).op {
+        Op::Extract { v, .. } => matches!(function.value(v).op, Op::LiveIn(var)
+        if function.vars.get(usize::from(var)).is_some_and(|info| {
+            matches!(&info.variable, Variable::Register { root } if root.starts_with("xmm"))
+        })),
+        Op::LiveIn(var) => function.vars.get(usize::from(var)).is_some_and(
+            |info| matches!(&info.variable, Variable::Register { root } if root.starts_with("xmm")),
+        ),
+        _ => false,
+    };
+    let mut found = Vec::new();
+    let mut parts = Vec::new();
+    for (index, block) in function.blocks.iter().enumerate() {
+        if !gated[index] {
+            continue;
+        }
+        for &id in &block.body {
+            if let Some(&(store, value)) = stored.iter().find(|(store, _)| *store == id)
+                && vector_entry(value)
+            {
+                found.push(store);
+                if matches!(function.value(value).op, Op::Extract { .. }) {
+                    parts.push(value);
+                }
+            }
+        }
+    }
+    // A part of a register stored there is ignored with the stores when
+    // they are all that use it.
+    for part in parts {
+        let only_stored = function.values.iter().enumerate().all(|(id, value)| {
+            let mut uses = false;
+            value.op.for_each_operand(|operand| uses |= operand == part);
+            !uses || found.contains(&(id as ValueId))
+        });
+        if only_stored && !found.contains(&part) {
+            found.push(part);
+        }
+    }
+    found
+}
+
+/// The one width (32 or 64) at which the body reads the entry value of
+/// `root` as a number, when every such read is a scalar operation of that
+/// width: arithmetic, a comparison, a conversion from it. `None` when the
+/// reads disagree or one of them has no width. The uses
+/// [`read_as_number`] does not count as reads are skipped.
+fn float_read_width(function: &Function, root: &str, ignored: &[ValueId]) -> Option<u16> {
+    use crate::ir::{Location, Value, X86FloatOp};
+    let var = function.vars.iter().position(
+        |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
+    )?;
+    let mut width = None;
+    let mut pending: Vec<(ValueId, u8)> = function
+        .values
+        .iter()
+        .enumerate()
+        .filter(|(_, value)| matches!(value.op, Op::LiveIn(same) if usize::from(same) == var))
+        .map(|(id, _)| (id as ValueId, 0))
+        .collect();
+    let mut seen = Vec::new();
+    while let Some((entry, depth)) = pending.pop() {
+        if seen.contains(&entry) {
+            continue;
+        }
+        seen.push(entry);
+        for (id, value) in function.values.iter().enumerate() {
+            if ignored.contains(&(id as ValueId)) {
+                continue;
+            }
+            let mut reads = false;
+            value
+                .op
+                .for_each_operand(|operand| reads |= operand == entry);
+            if !reads {
+                continue;
+            }
+            let here = match &value.op {
+                Op::Phi { .. } if depth < 4 => {
+                    pending.push((id as ValueId, depth + 1));
+                    continue;
+                }
+                // The old value under a partial write of the low lane.
+                Op::Insert { lo: 0, into, v } if *into == entry && *v != entry => continue,
+                Op::Intrinsic { name, .. } => {
+                    let Some(super::hir::IntrinsicDef::Effect { effect, .. }) =
+                        function.intrinsics.get(*name as usize)
+                    else {
+                        return None;
+                    };
+                    let crate::ir::Effect::X86Float {
+                        op,
+                        bits,
+                        register,
+                        source,
+                        first,
+                        ..
+                    } = effect.as_ref()
+                    else {
+                        return None;
+                    };
+                    let from_itself = matches!(source, Value::Read { location }
+                        if matches!(location.as_ref(), Location::Register { slice } if slice.root.as_str() == root));
+                    let kept = first.as_deref().unwrap_or(register);
+                    let operand = kept.root.as_str() == root;
+                    match op {
+                        X86FloatOp::Add
+                        | X86FloatOp::Subtract
+                        | X86FloatOp::Multiply
+                        | X86FloatOp::Divide
+                        | X86FloatOp::Minimum
+                        | X86FloatOp::Maximum
+                        | X86FloatOp::CompareOrdered
+                        | X86FloatOp::CompareUnordered => *bits,
+                        X86FloatOp::SquareRoot
+                        | X86FloatOp::ToSigned
+                        | X86FloatOp::ToSignedTruncate => {
+                            if !from_itself && operand {
+                                continue;
+                            }
+                            *bits
+                        }
+                        X86FloatOp::Widen if from_itself || !operand => 32,
+                        X86FloatOp::Narrow if from_itself || !operand => 64,
+                        X86FloatOp::Widen | X86FloatOp::Narrow | X86FloatOp::FromSigned
+                            if operand && !from_itself =>
+                        {
+                            continue;
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            };
+            if !matches!(here, 32 | 64) || width.is_some_and(|width| width != here) {
+                return None;
+            }
+            width = Some(here);
+        }
+    }
+    width
 }
 
 /// Whether some use of `entry`, the entry value of `root`, reads it as a
@@ -391,10 +617,14 @@ fn read_as_number(
     entry: ValueId,
     root: &str,
     used: &[bool],
+    ignored: &[ValueId],
     depth: usize,
 ) -> bool {
     use crate::ir::{Location, Value, X86FloatOp};
     function.values.iter().enumerate().any(|(id, value)| {
+        if ignored.contains(&(id as ValueId)) {
+            return false;
+        }
         let mut reads = false;
         value.op.for_each_operand(|operand| reads |= operand == entry);
         if !reads {
@@ -404,7 +634,7 @@ fn read_as_number(
             Op::Phi { .. } => {
                 return depth < 4
                     && used.get(id).copied().unwrap_or(false)
-                    && read_as_number(function, id as ValueId, root, used, depth + 1);
+                    && read_as_number(function, id as ValueId, root, used, ignored, depth + 1);
             }
             Op::Insert { lo: 0, into, v } => return *into != entry || *v == entry,
             Op::Intrinsic { name, .. } => name,
@@ -684,14 +914,23 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
     let graph = crate::analysis::analyze_function(image, entry, LIMITS).ok()?;
     let ir = lift_function_for_schema(&graph, profile.ir_schema);
     let tail_jumps = super::pipeline::GraphSideInfo::from_graph(&graph).tail_jumps;
+    let graph_complete = graph.status == crate::analysis::AnalysisStatus::Complete;
     drop(graph);
     let options = BuildOptions {
         work_budget: WORK_BUDGET,
         call_results: true,
         ..BuildOptions::default()
     };
+    let abi = match convention {
+        CallConvention::SysvAmd64 => Some(super::xmm_results::Abi::SystemV),
+        CallConvention::MicrosoftX64 => Some(super::xmm_results::Abi::Microsoft),
+        _ => None,
+    };
+    let results = abi.map(|abi| super::xmm_results::result_paths(&ir, graph_complete, abi));
     let build = ssa_build::build(&ir, &options).ok()?;
-    Some(body_reads(&build.function, convention, &tail_jumps))
+    let mut reads = body_reads(&build.function, convention, &tail_jumps);
+    reads.results = results;
+    Some(reads)
 }
 
 /// The argument registers the functions of one stored binary read, opened
@@ -935,6 +1174,18 @@ impl StoredReads {
         resolve_reads(entry, |address| self.body(address, convention))
     }
 
+    /// What the function at `entry` leaves in XMM0 and XMM1 under
+    /// `convention`; see [`resolve_float_results`]. `import` says which
+    /// addresses reach an import.
+    pub fn float_results(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        import: impl Fn(u64) -> bool,
+    ) -> Option<FloatResults> {
+        resolve_float_results(entry, |address| self.body(address, convention), import)
+    }
+
     /// The stack parameter slots of `convention` that the function at
     /// `entry` loads and never stores ([`BodyReads::stack`]), and those the
     /// functions it jumps to in tail position load; see
@@ -1069,6 +1320,111 @@ pub fn resolve_reads(entry: u64, mut body: impl FnMut(u64) -> Option<BodyReads>)
         Some(mask)
     }
     visit(entry, &mut Vec::new(), &mut limited)
+}
+
+/// What the function at `entry` leaves in XMM0 and XMM1 where it returns,
+/// from [`BodyReads::results`], as a compiler that sees its code reckons
+/// it. A compiler keeps its own value in a call-clobbered register across
+/// a call only when the callee does not use the register at all (GCC's
+/// `-fipa-ra`: "registers not used by any called function"; LLVM's IPRA
+/// likewise; MSVC and clang rely on it only for the stack probe). So a
+/// register is written (after a call it holds the callee's result) when
+/// the function writes it anywhere, calls through a pointer, or calls or
+/// jumps to a function that writes it or that `import` says reaches an
+/// import, which no compiler sees into. It is kept (after a call it holds
+/// the caller's value) when the function writes it nowhere, every path
+/// that returns leaves the entry value or what a callee that keeps it
+/// left, and every function it calls keeps it. Otherwise it is unknown: an
+/// instruction of unknown effect, code not found, a callee without an
+/// answer, beyond [`MAX_DEPTH`] steps or [`MAX_BODIES`] bodies. `None`
+/// when `entry` has no answer.
+pub fn resolve_float_results(
+    entry: u64,
+    mut body: impl FnMut(u64) -> Option<BodyReads>,
+    import: impl Fn(u64) -> bool,
+) -> Option<FloatResults> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Fact {
+        Written,
+        Kept,
+        NoReturn,
+        Unknown,
+    }
+    let mut budget = MAX_BODIES;
+    let mut limited = |address: u64| {
+        budget = budget.checked_sub(1)?;
+        body(address)
+    };
+    fn visit(
+        entry: u64,
+        register: usize,
+        chain: &mut Vec<u64>,
+        body: &mut dyn FnMut(u64) -> Option<BodyReads>,
+        import: &dyn Fn(u64) -> bool,
+    ) -> Option<Fact> {
+        let paths = body(entry)?.results?[register].clone();
+        // The function uses the register: it writes it itself, or calls
+        // through a pointer, somewhere.
+        if paths.writes || paths.written {
+            return Some(Fact::Written);
+        }
+        let mut unknown = paths.unknown;
+        let mut kept = paths.entry;
+        // Every function it calls or jumps to: one that uses the register
+        // makes it use the register; where none does, what a path holds
+        // after such a call is what it held before, the entry value.
+        let mut others: Vec<u64> = paths.via.clone();
+        for &callee in &paths.callees {
+            if !others.contains(&callee) {
+                others.push(callee);
+            }
+        }
+        for destination in others {
+            if import(destination) {
+                return Some(Fact::Written);
+            }
+            // A path back into a function being resolved: it uses the
+            // register only if another of its paths does.
+            if chain.contains(&destination) || destination == entry {
+                kept |= paths.via.contains(&destination);
+                continue;
+            }
+            if chain.len() >= MAX_DEPTH {
+                unknown = true;
+                continue;
+            }
+            chain.push(entry);
+            let fact = visit(destination, register, chain, body, import);
+            chain.pop();
+            match fact {
+                Some(Fact::Written) => return Some(Fact::Written),
+                Some(Fact::Kept) => kept |= paths.via.contains(&destination),
+                Some(Fact::NoReturn) => {}
+                Some(Fact::Unknown) | None => unknown = true,
+            }
+        }
+        Some(if unknown {
+            Fact::Unknown
+        } else if kept {
+            Fact::Kept
+        } else {
+            Fact::NoReturn
+        })
+    }
+    let mut results = FloatResults::default();
+    let mut answered = false;
+    for register in 0..2 {
+        let Some(fact) = visit(entry, register, &mut Vec::new(), &mut limited, &import) else {
+            continue;
+        };
+        answered = true;
+        match fact {
+            Fact::Written => results.written |= 1 << register,
+            Fact::Kept => results.kept |= 1 << register,
+            Fact::NoReturn | Fact::Unknown => {}
+        }
+    }
+    answered.then_some(results)
 }
 
 /// The stack parameter slots the function at `entry` reads: those its

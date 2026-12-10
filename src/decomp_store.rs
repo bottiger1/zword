@@ -3267,6 +3267,7 @@ mod callee_log {
 
     use anyhow::{Context, Result, bail, ensure};
 
+    use crate::decompile::callee_reads::FloatResults;
     use crate::decompile::calls::{
         Callee, CalleeSource, ObjcArcRegister, PartKind, PartOwner, Prototype, Start,
     };
@@ -3365,9 +3366,14 @@ mod callee_log {
         /// one.
         no_results: BTreeMap<u64, String>,
         /// The same answers for imports, by the import's symbol (without a
-        /// version), which is also the answer. Encoded last; the section
-        /// before it is then written even when empty.
+        /// version), which is also the answer. Encoded after the symbol
+        /// answers, which are then written even when empty, only when there
+        /// is one.
         import_no_results: BTreeSet<String>,
+        /// `CalleeSource::float_results` answers, by callee entry: the
+        /// written mask, and the kept mask shifted left by 2. Encoded last;
+        /// the import answers are then written even when empty.
+        float_results: BTreeMap<u64, u8>,
     }
 
     impl Extension {
@@ -3386,6 +3392,7 @@ mod callee_log {
                 && self.stack_reads.is_empty()
                 && self.no_results.is_empty()
                 && self.import_no_results.is_empty()
+                && self.float_results.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3408,7 +3415,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let imports = !self.import_no_results.is_empty();
+            let floats = !self.float_results.is_empty();
+            let imports = !self.import_no_results.is_empty() || floats;
             let no_results = !self.no_results.is_empty() || imports;
             let stack = !self.stack_reads.is_empty() || no_results;
             let parts = !self.part_owners.is_empty() || stack;
@@ -3475,6 +3483,15 @@ mod callee_log {
                 push_varint(out, self.import_no_results.len() as u64);
                 for name in &self.import_no_results {
                     push_str(out, name);
+                }
+            }
+            if floats {
+                push_varint(out, self.float_results.len() as u64);
+                let mut previous = entry;
+                for (&address, &answer) in &self.float_results {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    out.push(answer);
+                    previous = address;
                 }
             }
         }
@@ -3625,8 +3642,9 @@ mod callee_log {
                 BTreeSet::new()
             } else {
                 let count = input.varint()?;
+                // Empty only when float answers follow: one encoding.
                 ensure!(
-                    count != 0 && count <= input.0.len() as u64,
+                    (count != 0 || !input.0.is_empty()) && count <= input.0.len() as u64,
                     "callee answers have an invalid import symbol result section"
                 );
                 let mut names = BTreeSet::new();
@@ -3637,6 +3655,23 @@ mod callee_log {
                     );
                 }
                 names
+            };
+            let float_results = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    let answer = input.byte()?;
+                    ensure!(
+                        answer < 16 && answer & (answer >> 2) == 0,
+                        "callee answer has an invalid float result"
+                    );
+                    Ok(answer)
+                })?;
+                ensure!(
+                    !answers.is_empty(),
+                    "callee answers have an empty float result section"
+                );
+                answers
             };
             let extension = Self {
                 defined_names,
@@ -3653,6 +3688,7 @@ mod callee_log {
                 stack_reads,
                 no_results,
                 import_no_results,
+                float_results,
             };
             ensure!(
                 !extension.is_empty(),
@@ -4082,6 +4118,14 @@ mod callee_log {
             self.extension.stack_reads.get(&address).copied()
         }
 
+        fn float_results(&self, address: u64, _convention: CallConvention) -> Option<FloatResults> {
+            let answer = *self.extension.float_results.get(&address)?;
+            Some(FloatResults {
+                written: answer & 3,
+                kept: answer >> 2,
+            })
+        }
+
         fn symbol_no_result(&self, callee: &Callee<'_>) -> Option<String> {
             match *callee {
                 Callee::Address(address) | Callee::Slot(address) => {
@@ -4419,6 +4463,18 @@ mod callee_log {
             answer
         }
 
+        fn float_results(&self, address: u64, convention: CallConvention) -> Option<FloatResults> {
+            let answer = self.inner.float_results(address, convention);
+            if let Some(results) = answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .float_results
+                    .insert(address, (results.written & 3) | (results.kept & 3) << 2);
+            }
+            answer
+        }
+
         fn symbol_no_result(&self, callee: &Callee<'_>) -> Option<String> {
             let answer = self.inner.symbol_no_result(callee);
             if let Some(name) = &answer {
@@ -4633,6 +4689,48 @@ mod callee_log_tests {
             entries.map(|entry| replay.stack_argument_reads(entry, convention)),
             answers
         );
+        Ok(())
+    }
+
+    /// Float result answers replay from the log, after an empty import
+    /// answer section; a register both written and kept is refused.
+    #[test]
+    fn float_result_answers_round_trip_after_empty_sections() -> Result<()> {
+        use crate::decompile::callee_reads::FloatResults;
+        use crate::ir::CallConvention;
+        struct Floats;
+        impl CalleeSource for Floats {
+            fn float_results(
+                &self,
+                address: u64,
+                _convention: CallConvention,
+            ) -> Option<FloatResults> {
+                match address {
+                    0x9000 => Some(FloatResults {
+                        written: 0b01,
+                        kept: 0b10,
+                    }),
+                    0x0800 => Some(FloatResults::default()),
+                    _ => None,
+                }
+            }
+        }
+        let recording = Recording::new(&Floats);
+        let convention = CallConvention::SysvAmd64;
+        let entries = [0x9000, 0x0800, 0x9100];
+        let answers = entries.map(|entry| recording.float_results(entry, convention));
+        assert_eq!(answers[2], None);
+        let log = recording.into_log();
+        let bytes = log.encode(0x1000)?;
+        let replay = CalleeLog::decode(&bytes, 0x1000)?;
+        assert_eq!(replay, log);
+        assert_eq!(
+            entries.map(|entry| replay.float_results(entry, convention)),
+            answers
+        );
+        let mut invalid = bytes;
+        *invalid.last_mut().unwrap() = 0b0101;
+        assert!(CalleeLog::decode(&invalid, 0x1000).is_err());
         Ok(())
     }
 

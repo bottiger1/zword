@@ -151,6 +151,7 @@ pub(super) fn name_extra_results_with_objc_arc(
         return 0;
     }
     let read = really_read(function, callees);
+    let mut asked = HashMap::new();
     let mut named = Vec::new();
     for (id, value) in function.values.iter().enumerate() {
         let Op::Unknown { var, cause } = value.op else {
@@ -169,7 +170,9 @@ pub(super) fn name_extra_results_with_objc_arc(
             .vars
             .get(usize::from(var))
             .is_some_and(|info| info.bits == value.bits && info.class == value.class);
-        let result = registers.contains(&function.var_name(var).as_str());
+        let root = function.var_name(var);
+        let result = registers.contains(&root.as_str())
+            && callee_writes(function, *call, &root, callees, &mut asked);
         if whole && result {
             named.push((id as ValueId, *call, *block, var));
         }
@@ -182,6 +185,47 @@ pub(super) fn name_extra_results_with_objc_arc(
         function.recount();
     }
     count
+}
+
+/// Whether the callee of `call` leaves its own value in `root` after it
+/// returns. A direct call's XMM0 and XMM1 hold its result only where its
+/// code writes them on every path that returns
+/// (`CalleeSource::float_results`): a compiler that sees that a callee
+/// leaves a register alone may keep its own value there across the call
+/// (GCC's `-fipa-ra`, the stack probe `__chkstk`). A call through a
+/// pointer, and any other register, leaves the convention's.
+fn callee_writes(
+    function: &Function,
+    call: ValueId,
+    root: &str,
+    callees: Option<&dyn CalleeSource>,
+    asked: &mut HashMap<u64, u8>,
+) -> bool {
+    let bit = match root {
+        "xmm0" => 1,
+        "xmm1" => 2,
+        _ => return true,
+    };
+    let Op::Call(site) = &function.value(call).op else {
+        return true;
+    };
+    let (Target::Direct { address }, Some(convention), Some(callees)) =
+        (site.target, site.convention, callees)
+    else {
+        return true;
+    };
+    if !matches!(
+        convention,
+        CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+    ) {
+        return true;
+    }
+    let written = *asked.entry(address).or_insert_with(|| {
+        callees
+            .float_results(address, convention)
+            .map_or(0, |results| results.written)
+    });
+    written & bit != 0
 }
 
 /// Which values something other than a call's candidate argument list

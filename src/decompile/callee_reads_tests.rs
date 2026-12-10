@@ -521,3 +521,76 @@ fn floating_point_argument_registers_read_at_entry_are_read() {
         0b10_1000
     );
 }
+
+#[test]
+fn float_results_are_kept_only_where_nothing_uses_the_register() {
+    use super::super::xmm_results::ResultPaths;
+    // (paths that write, keep the entry value, go through these, are not
+    // known; instructions that write anywhere; direct calls anywhere)
+    let paths =
+        |written: bool, entry: bool, via: &[u64], unknown: bool, writes: bool, callees: &[u64]| {
+            ResultPaths {
+                written,
+                entry,
+                via: via.to_vec(),
+                unknown,
+                writes,
+                callees: callees.to_vec(),
+            }
+        };
+    let body = |xmm0: ResultPaths| BodyReads {
+        results: Some([xmm0, paths(false, false, &[], true, false, &[])]),
+        ..BodyReads::default()
+    };
+    // 0xa writes; 0xb keeps; 0xc never returns; 0xd writes on one path
+    // and keeps on the other; 0xe returns what 0xa or 0xc leave; 0xf
+    // returns what 0xb leaves; 0x20 writes the register, then returns what
+    // 0xb leaves; 0x21 keeps it on its paths but calls 0xa; 0x22 has an
+    // instruction of unknown effect; 0x23 has one and writes the register
+    // elsewhere; 0x11 keeps or returns what it returns itself; 0x12
+    // returns what an import leaves; 0x24 calls a function without an
+    // answer; 0x25 calls 0xb and returns only through 0xc.
+    let table = |address: u64| match address {
+        0xa => Some(body(paths(true, false, &[], false, true, &[]))),
+        0xb => Some(body(paths(false, true, &[], false, false, &[]))),
+        0xc => Some(body(paths(false, false, &[], false, false, &[]))),
+        0xd => Some(body(paths(true, true, &[], false, true, &[]))),
+        0xe => Some(body(paths(
+            false,
+            false,
+            &[0xa, 0xc],
+            false,
+            false,
+            &[0xa, 0xc],
+        ))),
+        0xf => Some(body(paths(false, false, &[0xb], false, false, &[0xb]))),
+        0x20 => Some(body(paths(false, false, &[0xb], false, true, &[0xb]))),
+        0x21 => Some(body(paths(false, true, &[], false, false, &[0xa]))),
+        0x22 => Some(body(paths(false, false, &[], true, false, &[]))),
+        0x23 => Some(body(paths(false, false, &[], true, true, &[]))),
+        0x11 => Some(body(paths(false, true, &[0x11], false, false, &[0x11]))),
+        0x12 => Some(body(paths(false, false, &[0x99], false, false, &[]))),
+        0x24 => Some(body(paths(false, true, &[], false, false, &[0x13]))),
+        0x25 => Some(body(paths(false, false, &[0xc], false, false, &[0xb, 0xc]))),
+        _ => None,
+    };
+    let import = |address: u64| address == 0x99;
+    let xmm0 = |address: u64| {
+        resolve_float_results(address, table, import).map(|found| (found.written, found.kept))
+    };
+    assert_eq!(xmm0(0xa), Some((1, 0)));
+    assert_eq!(xmm0(0xb), Some((0, 1)));
+    assert_eq!(xmm0(0xc), Some((0, 0)));
+    assert_eq!(xmm0(0xd), Some((1, 0)));
+    assert_eq!(xmm0(0xe), Some((1, 0)));
+    assert_eq!(xmm0(0xf), Some((0, 1)));
+    assert_eq!(xmm0(0x20), Some((1, 0)));
+    assert_eq!(xmm0(0x21), Some((1, 0)));
+    assert_eq!(xmm0(0x22), Some((0, 0)));
+    assert_eq!(xmm0(0x23), Some((1, 0)));
+    assert_eq!(xmm0(0x11), Some((0, 1)));
+    assert_eq!(xmm0(0x12), Some((1, 0)));
+    assert_eq!(xmm0(0x24), Some((0, 0)));
+    assert_eq!(xmm0(0x25), Some((0, 0)));
+    assert_eq!(xmm0(0x13), None);
+}

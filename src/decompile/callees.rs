@@ -1801,6 +1801,35 @@ impl CalleeSource for CalleeNames {
         self.reads.as_ref()?.argument_reads(address, convention)
     }
 
+    /// A PLT entry, an import slot or an import's stub is reached through
+    /// a binding no compiler sees into: what it leaves is the convention's.
+    /// An image function leaves what its body does.
+    fn float_results(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::callee_reads::FloatResults> {
+        let import = |address: u64| {
+            self.bound_functions.contains_key(&address)
+                || self.defined_stubs.contains(&address)
+                || self.elf_slots.contains(&address)
+                || self.slots.contains_key(&address)
+                || self
+                    .functions
+                    .get(&address)
+                    .is_some_and(|entry| matches!(entry.source, NameSource::ImportStub))
+        };
+        if import(address) {
+            return Some(super::callee_reads::FloatResults {
+                written: 0b11,
+                kept: 0,
+            });
+        }
+        self.reads
+            .as_ref()?
+            .float_results(address, convention, import)
+    }
+
     fn stack_argument_reads(
         &self,
         address: u64,

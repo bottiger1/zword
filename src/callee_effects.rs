@@ -795,7 +795,9 @@ pub fn parse_warning(prefix: &str, warning: &str) -> Vec<(u64, Vec<String>)> {
 }
 
 fn whole_register(root: &str) -> Option<RegisterSlice> {
-    let bits = if root.starts_with('r') || root.starts_with('x') {
+    let bits = if root.starts_with("xmm") {
+        128
+    } else if root.starts_with('r') || root.starts_with('x') {
         64
     } else {
         return None;

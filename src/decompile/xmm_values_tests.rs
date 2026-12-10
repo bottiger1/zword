@@ -12,7 +12,8 @@
 //! runs on and evaluate the value the text shows for the argument or the
 //! return from the same inputs. The two must be equal bit for bit.
 
-use super::calls::{ArgPlace, FloatLane, NoCallees};
+use super::callee_reads::FloatResults;
+use super::calls::{ArgPlace, CalleeSource, FloatLane, NoCallees};
 use super::hir::{Function, IssueKind, Terminator};
 use super::pipeline::{GraphSideInfo, Output, SsaDocument, native};
 use super::profile::{self, SemanticProfile};
@@ -138,14 +139,39 @@ impl Run {
 }
 
 fn run_with(graph: &FunctionGraph, profile: &'static SemanticProfile) -> Run {
+    run_with_callees(graph, profile, &NoCallees)
+}
+
+fn run_with_callees(
+    graph: &FunctionGraph,
+    profile: &'static SemanticProfile,
+    callees: &dyn CalleeSource,
+) -> Run {
     let options = BuildOptions {
         call_results: true,
         ..BuildOptions::default()
     };
     let ir = lift_function_for_schema(graph, profile.ir_schema);
-    let side = GraphSideInfo::for_semantics(graph, profile, &NoCallees);
+    let side = GraphSideInfo::for_semantics(graph, profile, callees);
     Run {
-        output: native(ir, side, profile, &options, &NoCallees),
+        output: native(ir, side, profile, &options, callees),
+    }
+}
+
+/// A source whose every callee writes XMM0 and XMM1 on every path that
+/// returns: after a direct call they hold its results.
+struct Writes;
+
+impl CalleeSource for Writes {
+    fn float_results(
+        &self,
+        _address: u64,
+        _convention: crate::ir::CallConvention,
+    ) -> Option<FloatResults> {
+        Some(FloatResults {
+            written: 0b11,
+            kept: 0,
+        })
     }
 }
 
@@ -161,6 +187,13 @@ fn run(graph: &FunctionGraph) -> Run {
     let selected = profile::for_graph(dispatcher(), graph);
     assert!(selected.renders_xmm_values(), "{}", selected.id);
     run_with(graph, selected)
+}
+
+/// [`run`], with a source whose callees write their results ([`Writes`]).
+fn run_writing(graph: &FunctionGraph) -> Run {
+    let selected = profile::for_graph(dispatcher(), graph);
+    assert!(selected.renders_xmm_values(), "{}", selected.id);
+    run_with_callees(graph, selected, &Writes)
 }
 
 /// Under the same twin of row 72.
@@ -365,18 +398,51 @@ fn a_register_handed_on_whole_is_shown_under_its_name() {
         &["return sub_140002008(rcx, /*xmm1*/ 0) /* arguments inferred */;"],
     );
     // call; movaps xmm6, xmm0; call; movaps xmm0, xmm6; ret: the first
-    // callee's XMM0 result, kept across the second call and returned.
-    rendered(
-        &block(&[CALL, &[0x0f, 0x28, 0xf0], CALL, &[0x0f, 0x28, 0xc6], RET]),
-        (Return, ENTRY + 13),
-        "/*xmm0*/ uint128_t sub_140001000()",
-        &[
+    // callee's XMM0 result, kept across the second call and returned,
+    // where the callee is known to write XMM0.
+    let graph = block(&[CALL, &[0x0f, 0x28, 0xf0], CALL, &[0x0f, 0x28, 0xc6], RET]);
+    let before = run_before(&graph);
+    assert_eq!(
+        before.float_issues(),
+        [(Return, ENTRY + 13)],
+        "{}",
+        before.text()
+    );
+    let after = run_writing(&graph);
+    assert_eq!(after.float_issues(), [], "{}", after.text());
+    assert_eq!(
+        after.status(),
+        DecompilationStatus::Complete,
+        "{}",
+        after.text()
+    );
+    assert_eq!(after.signature(), "/*xmm0*/ uint128_t sub_140001000()");
+    assert_eq!(
+        after.body(),
+        [
             "sub_140002005(?);",
             "uint128_t v1 = __result_xmm0();",
             "sub_14000200d(?);",
             "return /*xmm0*/ v1;",
-        ],
+        ]
     );
+    // Where nothing says what the callee leaves in XMM0 (a callee GCC's
+    // -fipa-ra knows may leave the caller's value there), the result is
+    // not shown and the function is partial.
+    let after = run(&graph);
+    assert_eq!(
+        after.float_issues(),
+        [(Return, ENTRY + 13)],
+        "{}",
+        after.text()
+    );
+    assert_eq!(
+        after.status(),
+        DecompilationStatus::Partial,
+        "{}",
+        after.text()
+    );
+    assert!(!after.text().contains("__result_xmm0"), "{}", after.text());
 }
 
 #[test]
@@ -635,9 +701,10 @@ fn a_method_hands_this_on_beside_a_float_computed_in_xmm0() {
 fn a_value_that_is_an_argument_on_one_path_and_returned_on_the_other() {
     // movss xmm0, [rcx]; test edx, edx; jz ret; call; ret: the float is
     // the callee's argument where the call runs and the result where it
-    // does not; after the call XMM0 holds what the callee left there. The
-    // definition takes the lane the float path gives: the callee's result
-    // is handed on whole and says nothing against it.
+    // does not; after the call XMM0 holds what the callee left there,
+    // here its result ([`Writes`]). The definition takes the lane the
+    // float path gives: the callee's result is handed on whole and says
+    // nothing against it.
     let graph = graph(&[
         (
             &[&[0xf3, 0x0f, 0x10, 0x01], &[0x85, 0xd2], &[0x74, 0x05]],
@@ -650,7 +717,21 @@ fn a_value_that_is_an_argument_on_one_path_and_returned_on_the_other() {
         run_before(&graph).float_issues(),
         [(Return, ENTRY), (Argument, ENTRY)]
     );
-    let after = run(&graph);
+    // Where nothing says what the callee leaves in XMM0, what the call path
+    // returns is unknown and the function is partial.
+    let unknown = run(&graph);
+    assert_eq!(
+        unknown.status(),
+        DecompilationStatus::Partial,
+        "{}",
+        unknown.text()
+    );
+    assert!(
+        !unknown.text().contains("__result_xmm0"),
+        "{}",
+        unknown.text()
+    );
+    let after = run_writing(&graph);
     assert_eq!(
         after.status(),
         DecompilationStatus::Complete,

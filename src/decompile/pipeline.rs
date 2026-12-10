@@ -1436,6 +1436,270 @@ thread_local! {
 #[path = "pipeline_tests.rs"]
 mod tests;
 
+/// List, among the registers a direct call may take (`Sites::results`),
+/// the XMM argument registers that still hold the function's entry value
+/// at the call and that the callee reads at entry as its argument: under
+/// System V XMM N, under Microsoft x64 XMM N and not the integer register
+/// of position N (`calls::callee_takes_float`). A parameter handed on in
+/// its own position is then the call's argument.
+fn entry_values_handed_on(
+    ir: &FunctionIr,
+    abi: super::xmm_results::Abi,
+    callees: &dyn CalleeSource,
+    sites: &mut super::xmm_results::Sites,
+) {
+    let convention = match abi {
+        super::xmm_results::Abi::SystemV => CallConvention::SysvAmd64,
+        super::xmm_results::Abi::Microsoft => CallConvention::MicrosoftX64,
+    };
+    for (call, (target, held)) in super::xmm_results::entry_held_at_calls(ir, abi) {
+        let Some(reads) = callees.argument_reads(target, convention) else {
+            continue;
+        };
+        let floats = (reads >> super::callee_reads::FLOAT_READS_SHIFT) as u8;
+        let taken = match abi {
+            super::xmm_results::Abi::SystemV => held & floats,
+            super::xmm_results::Abi::Microsoft => held & floats & !(reads as u8) & 0xf,
+        };
+        if taken != 0 {
+            *sites.results.entry(call).or_default() |= taken;
+        }
+    }
+}
+
+/// Returns where XMM0 holds a value that a call shows as its XMM0
+/// argument and whose callee leaves XMM0 as it was (`xmm0_kept`, from
+/// [`keep_floats_across_calls`]). Once a compiler knows the callee keeps
+/// the register, `long f(T *p, double x) { return g(p, x); }` and
+/// `double f(T *p, double x) { g(p, x); return x; }` compile alike: the
+/// value may be the result or only the argument. Each such return gets the
+/// issue of a floating-point result not rendered and the function is
+/// partial; under System V no XMM0 value is then a certain result
+/// (`Function::sysv_float_shared`), so a value the function made in RAX is
+/// shown.
+fn handed_and_kept_returns(
+    function: &mut hir::Function,
+    table: &CallTable,
+    xmm0_kept: &BTreeSet<u64>,
+) {
+    if xmm0_kept.is_empty() {
+        return;
+    }
+    let Some(xmm0) = function.vars.iter().position(
+        |var| matches!(&var.variable, crate::ssa::Variable::Register { root } if root == "xmm0"),
+    ) else {
+        return;
+    };
+    let xmm0 = xmm0 as hir::VarId;
+    // What XMM0 holds at each call to such a callee that shows it.
+    let mut handed: BTreeSet<hir::ValueId> = BTreeSet::new();
+    for &id in function.blocks.iter().flat_map(|block| &block.body) {
+        let Op::Call(site) = &function.value(id).op else {
+            continue;
+        };
+        let Some(call) = table.of_value(id) else {
+            continue;
+        };
+        if !call
+            .target
+            .is_some_and(|target| xmm0_kept.contains(&target))
+            || !call.args.iter().enumerate().any(|(position, arg)| {
+                // Microsoft x64 shows a double in the first position under
+                // the integer register of that position.
+                arg.place == calls::ArgPlace::Register(xmm0)
+                    || (position == 0 && arg.float.is_some())
+            })
+        {
+            continue;
+        }
+        handed.extend(
+            site.args
+                .iter()
+                .filter(|arg| arg.loc == hir::ArgLoc::Register(xmm0))
+                .map(|arg| arg.value),
+        );
+    }
+    if handed.is_empty() {
+        return;
+    }
+    let mut flagged = Vec::new();
+    for block in &function.blocks {
+        let Terminator::Return { values, .. } = &block.term else {
+            continue;
+        };
+        let Some(&(_, value)) = values
+            .iter()
+            .find(|(loc, _)| *loc == hir::RetLoc::Vector(xmm0))
+        else {
+            continue;
+        };
+        // The values the register may hold there, through joins.
+        let mut seen = Vec::new();
+        let mut work = vec![(value, 0u8)];
+        let mut found = false;
+        while let Some((id, depth)) = work.pop() {
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            if handed.contains(&id) {
+                found = true;
+                break;
+            }
+            match &function.value(id).op {
+                Op::Phi { inputs, .. } if depth < 8 && seen.len() < 64 => {
+                    work.extend(inputs.iter().map(|&(_, input)| (input, depth + 1)));
+                }
+                // A join too deep to follow may hold it.
+                Op::Phi { .. } => {
+                    found = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if found {
+            flagged.push(
+                block
+                    .insn_count
+                    .checked_sub(1)
+                    .and_then(|last| function.insns.get((block.first_insn + last) as usize))
+                    .map(|insn| insn.address),
+            );
+        }
+    }
+    if flagged.is_empty() {
+        return;
+    }
+    if function.sysv_float_returns {
+        function.sysv_float_shared = true;
+    }
+    for address in flagged {
+        if function.issues.len() >= hir::MAX_ISSUES {
+            break;
+        }
+        let issue = hir::Issue {
+            kind: IssueKind::FloatReturnNotRendered,
+            address,
+        };
+        if !function.issues.contains(&issue) {
+            function.issues.push(issue);
+        }
+    }
+    if function.status == Status::Complete {
+        function.status = Status::Partial;
+    }
+}
+
+/// A C function returns one type on every path: where one return shows a
+/// floating-point result in XMM0 (`emit::returned_at`) and another shows
+/// an integer or nothing, the text says two things of one result. Each
+/// such other return gets the issue of a floating-point result not
+/// rendered, and the function is partial.
+fn mixed_float_returns(function: &mut hir::Function) {
+    let mut float = false;
+    let mut other = Vec::new();
+    for block in &function.blocks {
+        let Terminator::Return { values, .. } = &block.term else {
+            continue;
+        };
+        let address = block
+            .insn_count
+            .checked_sub(1)
+            .and_then(|last| function.insns.get((block.first_insn + last) as usize))
+            .map(|insn| insn.address);
+        match super::emit::returned_at(function, values) {
+            // Under System V only a value nothing else reads is surely
+            // the result; another one shown is marked uncertain.
+            Some((hir::RetLoc::Vector(var), _)) => {
+                float |= !function.sysv_float_returns
+                    || values.iter().any(|&(loc, value)| {
+                        loc == hir::RetLoc::Vector(var)
+                            && super::emit::sysv_float_result(function, var, value)
+                                == super::emit::FloatResult::Certain
+                    });
+            }
+            _ => other.push(address),
+        }
+    }
+    if !float || other.is_empty() {
+        return;
+    }
+    for address in other {
+        if function.issues.len() >= hir::MAX_ISSUES {
+            break;
+        }
+        let issue = hir::Issue {
+            kind: IssueKind::FloatReturnNotRendered,
+            address,
+        };
+        if !function.issues.contains(&issue) {
+            function.issues.push(issue);
+        }
+    }
+    if function.status == Status::Complete {
+        function.status = Status::Partial;
+    }
+}
+
+/// Add to `kept` the floating-point result registers (XMM0, and XMM1
+/// under System V) that the direct callees of `ir`'s System V and
+/// Microsoft x64 calls leave as they were (`CalleeSource::float_results`):
+/// after such a call the register still holds the caller's value.
+fn keep_floats_across_calls(
+    ir: &FunctionIr,
+    callees: &dyn CalleeSource,
+    kept: &mut Vec<(u64, Vec<String>)>,
+) {
+    use crate::ir::ControlTarget;
+    // Only a callee whose result register the caller may read after the
+    // call is asked about (the System V registers cover Microsoft x64's).
+    let read = super::xmm_results::results_read_after_calls(ir, super::xmm_results::Abi::SystemV);
+    let mut asked = std::collections::BTreeSet::new();
+    for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
+        let [
+            Effect::AbiCall {
+                target: ControlTarget::Direct { address },
+                convention,
+                ..
+            },
+        ] = instruction.effects.as_slice()
+        else {
+            continue;
+        };
+        if !matches!(
+            convention,
+            CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+        ) || !read.contains_key(address)
+            || !asked.insert(*address)
+        {
+            continue;
+        }
+        let Some(results) = callees.float_results(*address, *convention) else {
+            continue;
+        };
+        let roots: Vec<String> = ["xmm0", "xmm1"]
+            .iter()
+            .enumerate()
+            .filter(|&(index, _)| results.kept & (1 << index) != 0)
+            .map(|(_, root)| (*root).to_owned())
+            .collect();
+        if roots.is_empty() {
+            continue;
+        }
+        match kept.iter_mut().find(|(callee, _)| callee == address) {
+            Some((_, registers)) => {
+                for root in roots {
+                    if !registers.contains(&root) {
+                        registers.push(root);
+                    }
+                }
+            }
+            None => kept.push((*address, roots)),
+        }
+    }
+}
+
 /// The starts of other functions Go's function table lists among those a
 /// tail call may enter: the starts left out of `ir` and the destinations of
 /// the graph's tail jumps.
@@ -1509,6 +1773,8 @@ pub(crate) fn native(
     };
     // The IR before any start was left out, kept while some was.
     let mut untrimmed = None;
+    // The callees known to leave XMM0 as it was (`keep_floats_across_calls`).
+    let mut xmm0_kept = BTreeSet::new();
     if calls_pass {
         // Before construction, so that the stored IR is the one the HIR
         // was built from.
@@ -1522,8 +1788,15 @@ pub(crate) fn native(
             side.go_tail_targets = go_tail_targets(&ir, side, callees);
         }
         calls::assume_go_register_abi(&mut ir, side.as_ref());
-        if let Some(side) = side.as_ref() {
+        if let Some(side) = side.as_mut() {
+            keep_floats_across_calls(&ir, callees, &mut side.kept_across_calls);
             crate::callee_effects::keep_across_calls(&mut ir, &side.kept_across_calls);
+            xmm0_kept = side
+                .kept_across_calls
+                .iter()
+                .filter(|(_, registers)| registers.iter().any(|root| root == "xmm0"))
+                .map(|(callee, _)| *callee)
+                .collect();
         }
     }
     let stack_checks = side
@@ -1546,13 +1819,20 @@ pub(crate) fn native(
         super::xmm_results::Abi::Microsoft
     };
     let float_sites = |ir: &FunctionIr| {
-        if sysv_float {
+        let mut sites = if sysv_float {
             super::xmm_results::sites_for(ir, float_abi)
         } else if renders_xmm_values {
             super::xmm_results::sites(ir)
         } else {
-            super::xmm_results::Sites::default()
+            return super::xmm_results::Sites::default();
+        };
+        if calls_pass {
+            entry_values_handed_on(ir, float_abi, callees, &mut sites);
+            if !sysv_float {
+                super::xmm_results::returns_across_kept_calls(ir, &xmm0_kept, &mut sites);
+            }
         }
+        sites
     };
     let sites = float_sites(&ir);
     if let Some(side) = side.as_mut() {
@@ -1779,6 +2059,8 @@ pub(crate) fn native(
                 // returns show are no longer missing from the text.
                 if renders_xmm_values || sysv_float {
                     super::xmm_results::discharge(&ir, &mut function, &table, float_abi);
+                    handed_and_kept_returns(&mut function, &table, &xmm0_kept);
+                    mixed_float_returns(&mut function);
                 }
                 if profile.renders_constant_literals() {
                     table.constants = if profile.has_names() {
