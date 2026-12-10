@@ -7,7 +7,20 @@ fn named(name: &str, offset: i64) -> Held {
         name: name.to_owned(),
         offset,
         converted: false,
+        pointee: None,
     }
+}
+
+/// Only a pointer to an unsigned integer type reads through as the text
+/// reads it: `p[k]` has the type the routine's own load spells.
+#[test]
+fn pointers_to_unsigned_integers_have_elements() {
+    assert_eq!(pointee("uint64_t *"), Some(64));
+    assert_eq!(pointee("uint32_t *"), Some(32));
+    assert_eq!(pointee("uint8_t *"), Some(8));
+    assert_eq!(pointee("int32_t *"), None);
+    assert_eq!(pointee("struct s_1000_1 *"), None);
+    assert_eq!(pointee("uint64_t"), None);
 }
 
 #[test]

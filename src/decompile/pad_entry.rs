@@ -43,6 +43,11 @@
 //! that go on in it agree on. A preserved register a routine never names
 //! holds its entry value throughout.
 //!
+//! A name the text declares a pointer to an unsigned integer type
+//! (`uint64_t *`) is given to the routine as such a pointer, so that it
+//! reads through it as the text does (`p[2]`, `p + 4 /* 0x20 bytes */`);
+//! where it adds bytes to it or reads it as an integer, it converts it.
+//!
 //! An argument register is not preserved, so what a routine sets in it
 //! has no name in the function's text. When every routine that goes on in
 //! a shared one wrote it, the shared routine's calls that read it are
@@ -81,6 +86,10 @@ pub(crate) enum Held {
         name: String,
         offset: i64,
         converted: bool,
+        /// The width of the elements of a pointer the text declares to an
+        /// unsigned integer type (`uint64_t *`): the routine reads it as
+        /// such a pointer, as the function's text does.
+        pointee: Option<u16>,
     },
     /// An argument register the code before wrote, with a value the
     /// function's text does not name: a call that reads it is given what
@@ -153,6 +162,17 @@ fn whole(ty: &str) -> Option<bool> {
     }
 }
 
+/// The width of the elements of a pointer declared with `ty` to an
+/// unsigned integer type of 8 to 64 bits (`uint64_t *`), which `p[k]`
+/// reads with exactly the type of the routine's own `*(uint64_t*)(...)`.
+fn pointee(ty: &str) -> Option<u16> {
+    let element = ty.strip_suffix('*')?.trim_end();
+    ["uint8_t", "uint16_t", "uint32_t", "uint64_t"]
+        .iter()
+        .position(|name| *name == element)
+        .map(|index| 8 << index)
+}
+
 impl Text<'_> {
     /// The register an HIR variable is, by name.
     fn root(&self, var: VarId) -> Option<&str> {
@@ -186,6 +206,7 @@ impl Text<'_> {
                     name: name.clone(),
                     offset: 0,
                     converted,
+                    pointee: pointee(ty),
                 })
             }
             Op::Const(constant) => Some(Held::Const(constant.get() as u64)),
@@ -210,10 +231,12 @@ impl Text<'_> {
                         name,
                         offset,
                         converted,
+                        pointee,
                     }) => Some(Held::Named {
                         name,
                         offset: offset.wrapping_add(step),
                         converted,
+                        pointee,
                     }),
                     _ => self.variable(id),
                 }
@@ -233,6 +256,7 @@ impl Text<'_> {
             return None;
         }
         whole(declared).map(|converted| Held::Named {
+            pointee: pointee(declared),
             name: format!("v{number}"),
             offset: 0,
             converted,
@@ -425,6 +449,7 @@ pub(crate) fn apply(function: &mut Function, entry: &Entry) -> bool {
                 name,
                 offset,
                 converted,
+                pointee,
             } => {
                 let synthetic = function.vars.len() as VarId;
                 function.vars.push(super::hir::Var {
@@ -436,7 +461,7 @@ pub(crate) fn apply(function: &mut Function, entry: &Entry) -> bool {
                 });
                 function
                     .entry_names
-                    .push((synthetic, name.clone(), *converted));
+                    .push((synthetic, name.clone(), *converted, *pointee));
                 if name.starts_with('v') {
                     base = entry.var_number_base;
                 }
@@ -624,13 +649,14 @@ fn left(function: &Function, id: ValueId, placed: bool, depth: usize) -> Option<
     }
     match &value.op {
         Op::LiveIn(var) => {
-            if let Some((_, name, converted)) =
+            if let Some((_, name, converted, pointee)) =
                 function.entry_names.iter().find(|(named, ..)| named == var)
             {
                 return Some(Held::Named {
                     name: name.clone(),
                     offset: 0,
                     converted: *converted,
+                    pointee: *pointee,
                 });
             }
             let placed_sp = placed
@@ -656,10 +682,12 @@ fn left(function: &Function, id: ValueId, placed: bool, depth: usize) -> Option<
                     name,
                     offset,
                     converted,
+                    pointee,
                 } => Held::Named {
                     name,
                     offset: offset.wrapping_add(step),
                     converted,
+                    pointee,
                 },
                 Held::Written => return None,
             })

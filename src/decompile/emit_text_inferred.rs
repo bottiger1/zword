@@ -242,7 +242,9 @@ impl Printer<'_> {
                 }
             }
             Op::LiveIn(var) => {
-                if let Some(width) = self.types.and_then(|types| types.param_signed(var)) {
+                if self.entry_pointee(var).is_some() {
+                    CTy::Other
+                } else if let Some(width) = self.types.and_then(|types| types.param_signed(var)) {
                     CTy::I(width)
                 } else if self.exact_casts
                     && self.types.and_then(|types| types.param_unsigned(var)) == Some(bits)
@@ -258,7 +260,7 @@ impl Printer<'_> {
                     promoted(bits)
                 }
             }
-            _ if self.decls.step(id).is_some() => CTy::Other,
+            _ if self.step(id).is_some() => CTy::Other,
             _ if self.readable_idiom(id) => {
                 if self.types.and_then(|types| types.buffer(id)).is_some() {
                     CTy::Other
@@ -370,9 +372,7 @@ impl Printer<'_> {
         }
         // The exact-casts layer: the address of a named frame slot and a
         // step of a typed pointer print as themselves.
-        if self.exact_casts
-            && (self.decls.taken_slot(id).is_some() || self.decls.step(id).is_some())
-        {
+        if self.exact_casts && (self.decls.taken_slot(id).is_some() || self.step(id).is_some()) {
             return plain;
         }
         match value.op {
@@ -689,6 +689,47 @@ impl Printer<'_> {
         }
     }
 
+    /// The width of the elements of a value of the function a landing
+    /// pad's routine names (`pad_entry`), when that function's text
+    /// declares it a pointer to an unsigned integer type.
+    fn entry_pointee(&self, var: VarId) -> Option<u16> {
+        self.function
+            .entry_names
+            .iter()
+            .find(|(named, ..)| *named == var)
+            .and_then(|(.., pointee)| *pointee)
+    }
+
+    /// A step of a typed pointer: one the layer inferred, or a whole
+    /// number of elements added to such a named entry value.
+    fn step(&self, id: ValueId) -> Option<(ValueId, Step)> {
+        if let Some(step) = self.decls.step(id) {
+            return Some(step);
+        }
+        let value = self.function.value(id);
+        let Op::Bin(op @ (BinaryOp::Add | BinaryOp::Subtract), a, b) = value.op else {
+            return None;
+        };
+        if value.bits != 64 {
+            return None;
+        }
+        let constant = |id: ValueId| match self.function.value(id).op {
+            Op::Const(constant) => Some(constant.get() as u64 as i64),
+            _ => None,
+        };
+        let (base, bytes) = match (constant(a), constant(b)) {
+            (_, Some(bytes)) if op == BinaryOp::Add => (a, bytes),
+            (_, Some(bytes)) => (a, bytes.wrapping_neg()),
+            (Some(bytes), None) if op == BinaryOp::Add => (b, bytes),
+            _ => return None,
+        };
+        let Op::LiveIn(var) = self.function.value(base).op else {
+            return None;
+        };
+        let size = i64::from(self.entry_pointee(var)? / 8);
+        (bytes % size == 0).then_some((base, Step::Elements(bytes / size)))
+    }
+
     /// The structure the pointer `id` points to, when the struct-types
     /// layer declares it a pointer to one.
     pub(super) fn struct_pointer(&self, id: ValueId) -> Option<u16> {
@@ -713,7 +754,10 @@ impl Printer<'_> {
                 self.decls.var(var)
             }
             None => match self.function.value(id).op {
-                Op::LiveIn(register) => self.decls.param(register),
+                Op::LiveIn(register) => self
+                    .entry_pointee(register)
+                    .map(Decl::Pointer)
+                    .or_else(|| self.decls.param(register)),
                 // The cast-types layer: a load of a slot declared a pointer.
                 Op::Load { .. } => self.named_slot_load(id),
                 _ => None,
@@ -945,7 +989,6 @@ impl Printer<'_> {
         }
         self.tree.var(id).is_none()
             && self
-                .decls
                 .step(id)
                 .is_some_and(|(base, _)| self.typed_pointer(base).is_some())
     }
@@ -970,7 +1013,7 @@ impl Printer<'_> {
         if self.tree.var(address).is_some() {
             return false;
         }
-        let Some((base, step)) = self.decls.step(address) else {
+        let Some((base, step)) = self.step(address) else {
             return false;
         };
         if self.typed_pointer(base) != Some(bits) {
@@ -1011,7 +1054,7 @@ impl Printer<'_> {
     /// A step of a typed pointer, in its elements: `p + k`, `p - k`, or a
     /// byte pointer plus an integer, `p + x`. False when `id` is none.
     pub(super) fn pointer_step(&mut self, line: &mut Line, id: ValueId, min: u8) -> bool {
-        let Some((base, step)) = self.decls.step(id) else {
+        let Some((base, step)) = self.step(id) else {
             return false;
         };
         if self.typed_pointer(base).is_none() {

@@ -13,6 +13,7 @@ library, stripped). The build is reproducible.
 | `single` | one try block with one catch clause, `const Failure &` |
 | `any` | one try block whose only clause catches every type and returns |
 | `again` | one try block whose catch of every type rethrows (`throw;`) |
+| `reads` | a handler that reads through a pointer parameter, as the body does |
 
 `std::exception`'s type_info is an import (bound by an `R_X86_64_64`
 relocation); the others are defined in the object. Clang adds a catch of

@@ -1070,7 +1070,7 @@ impl Printer<'_> {
     fn converted_leaf(&mut self, line: &mut Line, id: ValueId, min: u8) {
         let parens = min > UNARY
             && matches!(self.function.value(id).op, Op::LiveIn(var)
-                if self.function.entry_names.iter().any(|(named, _, converted)| *named == var && *converted));
+                if self.function.entry_names.iter().any(|(named, _, converted, pointee)| *named == var && *converted && pointee.is_none()));
         if parens {
             line.text.push('(');
         }
@@ -1109,10 +1109,12 @@ impl Printer<'_> {
                 self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
             }
             Op::LiveIn(var)
-                if let Some((_, name, converted)) =
+                if let Some((_, name, converted, pointee)) =
                     function.entry_names.iter().find(|(named, ..)| named == var) =>
             {
-                if *converted {
+                // A pointer to an integer type is read as one, and where
+                // it is read as an integer the reader converts it.
+                if *converted && pointee.is_none() {
                     self.cast(line, id, "uint64_t");
                 }
                 // A value of the function this routine is part of, by the

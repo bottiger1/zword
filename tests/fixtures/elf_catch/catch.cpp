@@ -134,3 +134,14 @@ extern "C" int again(int value, int *counter) {
     }
     return result;
 }
+
+// A handler that reads through a pointer parameter, as the body does.
+extern "C" unsigned long reads(unsigned long *values, int value) {
+    unsigned long result = values[value & 3];
+    try {
+        result += risky(value);
+    } catch (...) {
+        return values[2];
+    }
+    return result + values[1];
+}

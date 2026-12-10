@@ -1142,10 +1142,11 @@ pub struct Function {
     /// Names the text gives the entry values of some variables instead of
     /// their own (`pad_entry`): an x86-64 ELF landing pad's routine shows
     /// what its function's text calls the values those registers hold
-    /// there, converted to `uint64_t` where the flag is set. Such a
-    /// variable is no parameter. Not stored.
+    /// there, converted to `uint64_t` where the flag is set, or read as a
+    /// pointer to elements of the width given, as that text declares it.
+    /// Such a variable is no parameter. Not stored.
     #[serde(skip)]
-    pub entry_names: Vec<(VarId, String, bool)>,
+    pub entry_names: Vec<(VarId, String, bool, Option<u16>)>,
     /// The number after which the text numbers its variables (`v<n>`):
     /// a landing pad's routine that names variables of its function's
     /// text numbers its own after them. Not stored.
