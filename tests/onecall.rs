@@ -3908,6 +3908,82 @@ fn sweep_export_rows_hold_the_quiet_view_unless_asked_for_the_stored_text() {
     );
 }
 
+/// A sweep row and a one-call `decompile --text` of the same function in
+/// the store the sweep filled print the same text: the PE i386 row is
+/// selected as the one-call answer is, and a sweep's call arguments print
+/// as the strings they point at (the recording of its callee answers
+/// hands those questions on). A cold one-call answer, in a store of its
+/// own, prints the PE i386 rows the same too, and names a slot function
+/// from the class model as the sweep does (the class layer of a cold
+/// answer lacks only what the sweep learns from the callers: the classes
+/// they pass).
+#[test]
+fn sweep_rows_and_one_call_texts_agree() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for (file, expect) in [
+        (
+            "route_i386/strings.dll",
+            Some((
+                "0x10001060",
+                "sub_10001000(\"hello %d\\012\" /* 0x10002012 */, ",
+            )),
+        ),
+        (
+            "this_classes/shapes.dll",
+            Some(("0x1800011e0", "Dog::slot_")),
+        ),
+        ("this_classes/shapes.so", Some(("0x1c80", "Dog::slot_"))),
+    ] {
+        let cold = Cold::new(
+            &format!("sweep-one-call-{}", file.replace('/', "-")),
+            &fs::read(root.join(file)).unwrap(),
+        );
+        let rows = sweep_export_with(&cold, "store", "rows.tsv", &[]);
+        assert!(!rows.is_empty(), "{file}");
+        for (address, _, text, _) in &rows {
+            let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+                .args(["decompile", "--text", "--store"])
+                .arg(cold.store("store"))
+                .args([cold.path.as_str(), address.as_str()])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{file} {address}");
+            let one_call = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(
+                one_call.trim_end(),
+                text.trim_end(),
+                "{file} {address}: one-call text, then the sweep row"
+            );
+        }
+        // A cold one-call answer, in a store of its own.
+        let cold_text = |address: &str| {
+            let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+                .args(["decompile", "--text", "--store"])
+                .arg(cold.store(&format!("cold-{address}")))
+                .args([cold.path.as_str(), address])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{file} {address}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        if file.starts_with("route_i386/") {
+            for (address, _, text, _) in &rows {
+                assert_eq!(
+                    cold_text(address).trim_end(),
+                    text.trim_end(),
+                    "{file} {address}: cold one-call text, then the sweep row"
+                );
+            }
+        }
+        if let Some((address, shown)) = expect {
+            let (_, _, text, _) = rows.iter().find(|row| row.0 == address).unwrap();
+            assert!(text.contains(shown), "{file} {address}: {text}");
+            let text = cold_text(address);
+            assert!(text.contains(shown), "{file} {address} cold: {text}");
+        }
+    }
+}
+
 #[test]
 fn sweep_export_rows_show_what_decompile_shows() {
     let bytes =

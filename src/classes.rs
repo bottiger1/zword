@@ -1113,13 +1113,3 @@ pub(crate) fn remember(binary_id: &str, index_id: &str, with_refs: bool, model: 
     }
     cache.push((key, model));
 }
-
-/// The model this process built last for the binary, whatever its index.
-pub fn latest_model(binary_id: &str) -> Option<Arc<ClassModel>> {
-    let cache = cache().lock().unwrap_or_else(|error| error.into_inner());
-    cache
-        .iter()
-        .rev()
-        .find(|(known, _)| known.0 == binary_id)
-        .map(|(_, model)| model.clone())
-}

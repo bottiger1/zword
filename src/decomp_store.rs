@@ -4124,6 +4124,17 @@ mod callee_log {
             self.inner.constant_literals()
         }
 
+        /// Not recorded either: as `constant_literals`, they decide only
+        /// the text of a call argument's one token (the string or the data
+        /// object it points at).
+        fn string_at(&self, address: u64) -> Option<(String, bool)> {
+            self.inner.string_at(address)
+        }
+
+        fn data_name(&self, address: u64) -> Option<String> {
+            self.inner.data_name(address)
+        }
+
         /// Not recorded either: it decides only the type a Microsoft x64
         /// packed conversion's result is shown as.
         fn xmm0_vector_read(&self, address: u64, lane_bits: u16) -> bool {

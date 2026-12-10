@@ -2205,9 +2205,11 @@ fn virtual_layer(
     if !indirect && !unnamed {
         return None;
     }
-    // Unnamed slot functions alone are named from a model this process
-    // already built; only indirect calls make it read or compute the
-    // function's record (the model and the function's data flow).
+    // Unnamed slot functions alone are named from the class model (built
+    // with the reference index, the same in every process: never only
+    // when this process happened to build it); only indirect calls make
+    // it read or compute the function's record (the model and the
+    // function's data flow).
     let record;
     let model;
     let slot_name: Box<dyn Fn(u64) -> Option<String>> = if indirect {
@@ -2224,7 +2226,7 @@ fn virtual_layer(
                 .map(|position| names[position].1.clone())
         })
     } else {
-        model = super::latest_model(session.binary_id)?;
+        model = super::tools::prepared(session, false).ok()?.ok()?.1;
         if model.is_empty() {
             return None;
         }

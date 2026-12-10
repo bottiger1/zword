@@ -3465,8 +3465,14 @@ fn pinned_selection(
         || crate::decompile::pe_catch::has_continuations(&graph)
         || profile::graph_has_pe_x64_call(&graph)
         || crate::decompile::resource_calls::graph_calls_resource_loader(&graph);
+    // A PE i386 graph gets row 79, which models its calls, as `current()`
+    // selects it (`profile::with_i386_abi`): a sweep row and a one-call
+    // answer print the same text.
     if complete_base && !row_72 && (!macho_arm64 || graph.call_targets.is_empty()) {
-        return Ok(with_call_site_evidence(profile::native()));
+        return Ok(with_call_site_evidence(profile::with_i386_abi(
+            profile::native(),
+            graph,
+        )));
     }
     match graph.architecture.as_str() {
         "cell_ppu" => return Ok(with_call_site_evidence(profile::ppu_condition())),
@@ -3585,7 +3591,7 @@ fn pinned_selection(
     Ok(with_call_site_evidence(if has_recovery {
         profile::go_recovery()
     } else {
-        profile::native()
+        profile::with_i386_abi(profile::native(), graph)
     }))
 }
 
