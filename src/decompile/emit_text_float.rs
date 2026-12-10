@@ -610,6 +610,20 @@ impl Printer<'_> {
                 return;
             }
         }
+        // A register parameter: noted as read for its low lane, and
+        // itself where it is declared that `float` or `double`.
+        let parameter = match value.op {
+            Op::LiveIn(var) if self.tree.var(id).is_none() => Some(var),
+            _ => None,
+        };
+        if let Some(var) = parameter
+            && self.scalar_param(var) == Some(bits)
+        {
+            self.lane_read = Some((id, bits));
+            self.operand(line, id, min);
+            self.lane_read = None;
+            return;
+        }
         let name = if bits == 32 {
             "_mm_cvtss_f32"
         } else {
@@ -617,10 +631,14 @@ impl Printer<'_> {
         };
         self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
         line.text.push('(');
+        if parameter.is_some() {
+            self.lane_read = Some((id, bits));
+        }
         match super::vector::Domain::of_float(bits) {
             Some(domain) => self.vector_operand(line, id, domain, TOP),
             None => self.operand(line, id, TOP),
         }
+        self.lane_read = None;
         line.text.push(')');
     }
 

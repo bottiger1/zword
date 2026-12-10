@@ -85,6 +85,9 @@ pub(super) struct Vectors {
     /// Register parameters declared with a vector type because the text
     /// reads them only as that type ([`Printer::retyped`]).
     pub(super) params: HashMap<VarId, Domain>,
+    /// Register parameters declared `float` (32) or `double` (64) because
+    /// the text reads only their low lane, as that type.
+    pub(super) scalar_params: HashMap<VarId, u16>,
     /// The values that move whole 32-bit lanes of others, with the lanes.
     pub(super) shuffles: HashMap<ValueId, [Lane; 4]>,
 }
@@ -543,6 +546,7 @@ pub(super) fn vectors(function: &Function, tree: &Tree) -> Vectors {
         values,
         vars,
         params: HashMap::new(),
+        scalar_params: HashMap::new(),
         shuffles,
     }
 }
@@ -557,6 +561,9 @@ pub(super) enum Reads {
     /// Read only where a vector of this type is wanted, through the vector
     /// cast `(__m128)v`.
     Only(Domain),
+    /// Read only for its low lane of these bits, as a `float` (32) or a
+    /// `double` (64): `_mm_cvtss_f32(v)`.
+    Lane(u16),
     /// Read in other ways too.
     Mixed,
 }
@@ -566,6 +573,20 @@ impl Reads {
         *self = match (*self, read) {
             (Self::None, Some(domain)) => Self::Only(domain),
             (Self::Only(own), Some(domain)) if own == domain => Self::Only(own),
+            (Self::Lane(bits), Some(domain)) if Domain::of_float(bits) == Some(domain) => {
+                Self::Only(domain)
+            }
+            _ => Self::Mixed,
+        };
+    }
+
+    /// A read of the low lane of `bits`: as a vector of that lane type
+    /// where the others are vector reads.
+    fn add_lane(&mut self, bits: u16) {
+        *self = match *self {
+            Self::None => Self::Lane(bits),
+            Self::Lane(own) if own == bits => Self::Lane(own),
+            Self::Only(domain) if Domain::of_float(bits) == Some(domain) => Self::Only(domain),
             _ => Self::Mixed,
         };
     }
@@ -608,8 +629,14 @@ impl Printer<'_> {
             .map(Domain::type_name)
     }
 
-    /// The vector type of a register parameter, from its entry value.
+    /// The vector type of a register parameter, from its entry value, or
+    /// `float`/`double` for one read only for its low lane.
     pub(super) fn vector_param_type(&self, var: VarId) -> Option<&'static str> {
+        match self.vectors.scalar_params.get(&var) {
+            Some(32) => return Some("float"),
+            Some(64) => return Some("double"),
+            _ => {}
+        }
         let function = self.function;
         (0..function.values.len() as ValueId)
             .find(|&id| matches!(function.value(id).op, Op::LiveIn(v) if v == var))
@@ -657,8 +684,19 @@ impl Printer<'_> {
     /// Note a read of the register parameter `var` through its entry value
     /// `id`.
     pub(super) fn note_param_read(&mut self, var: VarId, id: ValueId) {
+        let lane = self.lane_read.take().filter(|&(at, _)| at == id);
         let read = self.take_vector_read(id);
-        self.reads.params.entry(var).or_default().add(read);
+        let reads = self.reads.params.entry(var).or_default();
+        match lane {
+            Some((_, bits)) => reads.add_lane(bits),
+            None => reads.add(read),
+        }
+    }
+
+    /// The register parameter `var` declared `float` or `double`, of these
+    /// bits.
+    pub(super) fn scalar_param(&self, var: VarId) -> Option<u16> {
+        self.vectors.scalar_params.get(&var).copied()
     }
 
     /// A variable read where no vector is wanted.
@@ -733,6 +771,27 @@ impl Printer<'_> {
                 .find(|&id| matches!(self.function.value(id).op, Op::LiveIn(v) if v == var));
             if entry.is_some_and(|id| self.bits(id) == 128 && self.param_domain(id).is_none()) {
                 vectors.params.insert(var, domain);
+                changed = true;
+            }
+        }
+        // A register parameter read only for its low lane is the `float`
+        // or `double` the convention passes there, as compilers declare it.
+        for (&var, reads) in &self.reads.params {
+            let Reads::Lane(bits) = *reads else {
+                continue;
+            };
+            let entry = (0..self.function.values.len() as ValueId)
+                .find(|&id| matches!(self.function.value(id).op, Op::LiveIn(v) if v == var));
+            if !vectors.scalar_params.contains_key(&var)
+                && entry.is_some_and(|id| {
+                    self.bits(id) == 128
+                        && self
+                            .param_domain(id)
+                            .is_none_or(|domain| Domain::of_float(bits) == Some(domain))
+                })
+            {
+                vectors.params.remove(&var);
+                vectors.scalar_params.insert(var, bits);
                 changed = true;
             }
         }

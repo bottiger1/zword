@@ -702,6 +702,9 @@ struct Printer<'a> {
     /// The variable or entry value about to be printed inside a vector
     /// cast to this type (`vector::Printer::vector_read`).
     vector_read: Option<(ValueId, vector::Domain)>,
+    /// A register parameter's entry value about to be printed for its low
+    /// lane of these bits ([`Self::low_lane`]).
+    lane_read: Option<(ValueId, u16)>,
     /// How this printing read and wrote its variables and register
     /// parameters (`vector::Printer::retyped`).
     reads: vector::ReadLog,
@@ -7792,6 +7795,7 @@ fn emit_with(
             vectors,
             deref_vector: None,
             vector_read: None,
+            lane_read: None,
             reads: vector::ReadLog::new(tree.vars.len()),
             vector_source: None,
             trailing: None,
