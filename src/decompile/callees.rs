@@ -77,7 +77,7 @@ const ARC_CONTRACT_NAMES_VERSION: &str = "callee-names-v11";
 /// graph artifacts and function indexes keep their identifiers. Bump it in
 /// every change that alters what a native profile prints, so results stored
 /// by an earlier build are recomputed instead of served.
-pub const FORK_REVISION: &str = "fork/80";
+pub const FORK_REVISION: &str = "fork/81";
 /// Symbol rows read in all.
 const MAX_SYMBOL_ROWS: usize = 1_000_000;
 /// Name text kept from the symbol tables in all.
@@ -1417,7 +1417,10 @@ impl CalleeNames {
         let symbol = raw.split_once('@').map_or(raw, |(base, _)| base);
         let shape = crate::classes::demangle::itanium_call_shape(symbol)?;
         let least = shape.parameters + usize::from(shape.this == Some(true));
-        let more = usize::from(shape.this.is_none()) + usize::from(shape.hidden_result.is_none());
+        // A VTT the symbol leaves open counts as one more argument.
+        let more = usize::from(shape.this.is_none())
+            + usize::from(shape.hidden_result.is_none())
+            + usize::from(shape.vtt.is_none());
         let row = match more {
             0 => calls::ITANIUM_EXACT_ROW,
             1 => calls::ITANIUM_ONE_MORE_ROW,

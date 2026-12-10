@@ -2969,6 +2969,12 @@ pub struct CallShape {
     /// not encoded (an ordinary function's symbol does not carry it) or is
     /// a class.
     pub hidden_result: Option<bool>,
+    /// Whether a VTT pointer comes after `this`. `Some(false)`: the
+    /// function is not a base-object constructor or destructor (C2, CI2,
+    /// D2, or the C4/D4 that may stand for one), so it takes none.
+    /// `None`: it is one, and it takes a VTT when its class has a virtual
+    /// base, which the symbol does not say.
+    pub vtt: Option<bool>,
 }
 
 /// How a parameter or result type is passed.
@@ -3096,11 +3102,17 @@ pub fn itanium_call_shape(mangled: &str) -> Option<CallShape> {
         || matches!(&name.kind, Kind::FnQual(_, inner) if matches!(inner.kind, Kind::LocalName(..)));
     let scope = prefix_of(&entity);
     let last = last_component(&entity);
-    let (mut this, mut hidden_result) = (None, None);
+    let (mut this, mut hidden_result, mut vtt) = (None, None, Some(false));
     match &last.kind {
-        Kind::Ctor(..) | Kind::Dtor(..) => {
+        Kind::Ctor(kind, _) | Kind::Dtor(kind, _) => {
             this = Some(true);
             hidden_result = Some(false);
+            // The complete-object and deleting variants never take a VTT;
+            // the base-object ones (and the unified ones that may stand for
+            // them) do when the class has a virtual base.
+            if !matches!(kind, 0 | 1) {
+                vtt = None;
+            }
         }
         Kind::Conversion(target) => {
             this = Some(true);
@@ -3144,6 +3156,7 @@ pub fn itanium_call_shape(mangled: &str) -> Option<CallShape> {
         variadic,
         this,
         hidden_result,
+        vtt,
     })
 }
 
@@ -4183,6 +4196,23 @@ mod tests {
         let shape = |m: &str| {
             itanium_call_shape(m).map(|s| (s.parameters, s.variadic, s.this, s.hidden_result))
         };
+        // Base-object constructors and destructors may take a VTT after
+        // `this`; the others never do.
+        let vtt = |m: &str| itanium_call_shape(m).map(|s| s.vtt);
+        for (mangled, want) in [
+            ("_ZN3zoo6AnimalC1El", Some(false)),
+            ("_ZN3zoo6AnimalD0Ev", Some(false)),
+            ("_ZN3zoo6AnimalD1Ev", Some(false)),
+            ("_ZN3zoo6AnimalC2El", None),
+            ("_ZN3zoo6AnimalD2Ev", None),
+            ("_ZN3zoo6AnimalC4El", None),
+            ("_ZN3zoo6AnimalCI2NS_4BaseEEl", None),
+            ("_ZNSoC2EPSt15basic_streambufIcSt11char_traitsIcEE", None),
+            ("_ZNK3zoo6Animal4restEi", Some(false)),
+            ("_Z5plainiPl", Some(false)),
+        ] {
+            assert_eq!(vtt(mangled), Some(want), "{mangled}");
+        }
         let (yes, no) = (Some(true), Some(false));
         for (mangled, want) in [
             // Constructors and destructors: `this`, no result.

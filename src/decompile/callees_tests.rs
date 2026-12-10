@@ -492,6 +492,39 @@ fn a_contradicting_stdcall_byte_count_rejects_the_row() {
 }
 
 #[test]
+fn a_base_object_structor_count_leaves_room_for_a_vtt() {
+    let names = CalleeNames {
+        format: "elf".to_owned(),
+        architecture: "x86_64".to_owned(),
+        ..CalleeNames::default()
+    };
+    let row = |symbol: &str| {
+        names
+            .prototype_for(None, symbol)
+            .map(|prototype| (prototype.parameters, prototype.row))
+    };
+    // The complete-object constructor and destructor take `this` and the
+    // listed parameters, exactly.
+    assert_eq!(
+        row("_ZN3zoo6AnimalC1El"),
+        Some((2, calls::ITANIUM_EXACT_ROW))
+    );
+    assert_eq!(
+        row("_ZN3zoo6AnimalD1Ev"),
+        Some((1, calls::ITANIUM_EXACT_ROW))
+    );
+    // The base-object ones of a class with a virtual base take a VTT
+    // after `this` (rdi = this, rsi = VTT, rdx = the streambuf), which
+    // the symbol does not rule out: at least the listed ones, at most one
+    // more.
+    assert_eq!(
+        row("_ZNSoC2EPSt15basic_streambufIcSt11char_traitsIcEE"),
+        Some((2, calls::ITANIUM_ONE_MORE_ROW))
+    );
+    assert_eq!(row("_ZNSoD2Ev"), Some((1, calls::ITANIUM_ONE_MORE_ROW)));
+}
+
+#[test]
 fn rip_relative_lea_targets_follow_the_intel_encoding() {
     // lea rax, [rip+0x100] at 0x1000: 48 8D 05 00 01 00 00 (SDM: REX.W,
     // 8D /r, ModRM mod=00 reg=000 r/m=101 is RIP+disp32). The next
