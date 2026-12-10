@@ -374,6 +374,7 @@ pub fn indirect_tail_calls(function: &mut Function, side: Option<&GraphSideInfo>
                 link_address: None,
                 assumption: Some(assumption),
                 preserved: Vec::new(),
+                stack: Vec::new(),
             }),
             values: kept,
         };

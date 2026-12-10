@@ -705,6 +705,8 @@ struct Printer<'a> {
     /// The XMM0 lane the header returns and, for the whole register, its
     /// vector type (`None`: `uint128_t`); `None` when it returns no lane.
     header_lane: Option<(FloatLane, Option<vector::Domain>)>,
+    /// The header marks its XMM0 lane as possibly no result (`/*?*/`).
+    header_uncertain: bool,
     /// The returns of `Function::forwarded_returns` whose call the text
     /// does not print in the return (by address): the header cannot be
     /// `auto` there, so each is reported as an unrendered result.
@@ -5466,7 +5468,22 @@ impl Printer<'_> {
                     }
                     _ => None,
                 };
-                let statement = self.void_tail_calls || vector.is_some();
+                // In one whose returns show XMM0, the callee's result is
+                // in XMM0 too: the return gives its lane as the header
+                // declares it, and the call is a statement before it.
+                let scalar = match self.header_lane.filter(|_| self.floats) {
+                    Some((lane @ (FloatLane::Float | FloatLane::Double), _))
+                    | Some((lane @ FloatLane::Register, None))
+                        if self
+                            .calls
+                            .of_block(block)
+                            .is_none_or(|call| call.target != Some(function.entry)) =>
+                    {
+                        Some(lane)
+                    }
+                    _ => None,
+                };
+                let statement = self.void_tail_calls || vector.is_some() || scalar.is_some();
                 if !statement {
                     self.token(line, "return", TokenKind::Keyword, origin, Basis::Assumed);
                     line.text.push(' ');
@@ -5496,6 +5513,18 @@ impl Printer<'_> {
                     line.text.push_str(" /*xmm0*/ (");
                     line.text.push_str(domain.type_name());
                     line.text.push_str(")__result_xmm0()");
+                } else if let Some(lane) = scalar {
+                    line.text.push(' ');
+                    // A System V header whose XMM0 may be no result.
+                    if self.header_uncertain {
+                        line.text.push_str("/*?*/ ");
+                    }
+                    self.float_label(line, lane, "xmm0", origin, None);
+                    line.text.push_str(match lane {
+                        FloatLane::Float => "(uint32_t)__result_xmm0()",
+                        FloatLane::Double => "(uint64_t)__result_xmm0()",
+                        FloatLane::Register => "__result_xmm0()",
+                    });
                 }
                 line.text.push_str("; /* tail call */");
             }
@@ -7234,6 +7263,7 @@ impl Printer<'_> {
                 if uncertain {
                     line.text.push_str("/*?*/ ");
                 }
+                self.header_uncertain = uncertain;
                 self.float_label(&mut line, lane, "xmm0", EMPTY_ORIGIN, None);
                 self.header_lane = Some((lane, vector_returns.flatten()));
                 match lane {
@@ -8296,6 +8326,7 @@ fn emit_with(
             },
             return_dest: Dest::Other,
             header_lane: None,
+            header_uncertain: false,
             unforwarded: Vec::new(),
             auto_vars: Vec::new(),
             pointer_ok: None,

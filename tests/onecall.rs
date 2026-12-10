@@ -1604,10 +1604,16 @@ fn calls_hand_on_results_through_chains_tail_calls_and_return_thunks() {
         &["uint64_t k_i3_tail(uint64_t rdi) {\n    return sub_1cd0(rdi); /* tail call */\n}"],
         &[],
     );
-    // sink reads d in XMM0, which the tail call does not show; the same
-    // call not in tail position shows it.
+    // sink reads d in XMM0. t_direct hands on the d it received, which the
+    // tail call shows; past a keeper the tail call does not show it, and
+    // the same call not in tail position does.
+    expect(
+        "t_direct",
+        "complete",
+        &["    return sub_1d40(rdi + rdi, /*xmm0*/ xmm0); /* tail call */\n"],
+        &[],
+    );
     for (function, at) in [
-        ("t_direct", "0x2022"),
         ("t_after_keeper", "0x2037"),
         ("k_drap", "0x206f"),
         ("k_vla", "0x208f"),
@@ -1827,11 +1833,11 @@ fn a_callee_without_an_xmm0_answer_is_forwarded_only_by_a_tail_jump() {
             "{function}: {text}"
         );
     }
-    // The double l1 reads is not shown in the tail call: partial for that.
-    let fwd = text("r_fwd", "partial");
-    assert!(fwd.contains("auto r_fwd() {"), "{fwd}");
+    // The double l1 reads is the one r_fwd received: the tail call shows it.
+    let fwd = text("r_fwd", "complete");
+    assert!(fwd.contains("auto r_fwd(uint128_t xmm0) {"), "{fwd}");
     assert!(
-        !fwd.contains("floating-point return value is not rendered"),
+        fwd.contains("return sub_1cb0(?, /*xmm0*/ xmm0); /* tail call */"),
         "{fwd}"
     );
 }
@@ -3971,6 +3977,203 @@ fn conditional_jumps_into_parts_of_the_same_function_stay_inside() {
     assert!(text.contains("return sub_140001089("), "{text}");
     assert!(text.contains("/* tail call */"), "{text}");
     assert!(!text.contains("rcx + 7"), "{text}");
+}
+
+/// `tests/fixtures/cond_tails/part_reads.dll` (see the README): a part
+/// with an unchained row of its own that reads a register the function
+/// computed is entered by a tail call, shown with the convention's
+/// arguments only and marked as possibly taking more (`(?)`).
+#[test]
+fn a_part_proven_by_its_own_row_is_called_with_the_conventions_arguments() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cond_tails/part_reads.dll"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-cond-part-reads", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    let text = complete_row(&rows, "part_reads.dll", "0x180001010");
+    assert!(
+        text.contains("return sub_180001030(?); /* tail call */"),
+        "{text}"
+    );
+    let text = complete_row(&rows, "part_reads.dll", "0x180001030");
+    assert!(text.contains("rax"), "{text}");
+}
+
+/// `tests/fixtures/tail_args` (see its README): a tail call passes what an
+/// ordinary call passes. The floating-point parameter the function hands on
+/// is the callee's argument; the stack arguments are what memory holds in
+/// the callee's stack argument slots at the jump (the function's own stack
+/// parameters, or what it stored there); in a function that returns
+/// floating point, the callee's result is XMM0, not RAX; a function whose
+/// every exit is a tail call to a callee that may return a double returns
+/// what the callees return (`auto`). Where a position before the stack
+/// arguments holds nothing known, the call is `(?)`; where a Microsoft x64
+/// function whose returns show nothing may return its callee's float, the
+/// function is partial.
+#[test]
+fn tail_calls_pass_floating_point_and_stack_arguments_and_return_xmm0() {
+    for (file, addresses, regs, last) in [
+        (
+            "targs.so",
+            [
+                "0x1890", "0x18a0", "0x18b0", "0x18d0", "0x18e0", "0x18f0", "0x1900", "0x1910",
+                "0x1930", "0x1940",
+            ],
+            ["rdi", "rsi", "rdx", "rcx", "r8", "r9"].join(", "),
+            "stack_8",
+        ),
+        (
+            "targs.dll",
+            [
+                "0x1800010c0",
+                "0x1800010d0",
+                "0x1800010e0",
+                "0x180001100",
+                "0x180001110",
+                "0x180001120",
+                "0x180001130",
+                "0x180001140",
+                "0x180001160",
+                "0x180001170",
+            ],
+            ["rcx", "rdx", "r8", "r9", "stack_28", "stack_30"].join(", "),
+            "stack_38",
+        ),
+    ] {
+        let [
+            fpass,
+            fcond,
+            fz,
+            fzr,
+            fsel,
+            s7pass,
+            s7last,
+            s7touch,
+            ibasic,
+            s7frame,
+        ] = addresses;
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/tail_args")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-tail-args-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        let elf = file.ends_with(".so");
+        // `return td(a, x);`: the double is handed on in XMM0.
+        let text = complete_row(&rows, file, fpass);
+        assert!(text.contains("auto fpass("), "{file}: {text}");
+        let call = if elf {
+            "return td(rdi, /*xmm0*/ xmm0)"
+        } else {
+            "return td(/*xmm0*/ xmm0)"
+        };
+        assert!(text.contains(call), "{file}: {text}");
+        // The other arm returns a double: so does the tail call, in XMM0.
+        let text = complete_row(&rows, file, fcond);
+        assert!(
+            text.contains("/*double*/ uint64_t fcond("),
+            "{file}: {text}"
+        );
+        let call = if elf {
+            "td(rdi, /*xmm0*/ xmm0); return /*double*/ (uint64_t)__result_xmm0(); /* tail call */"
+        } else {
+            "td(/*xmm0*/ xmm0) /* arguments inferred */; return /*double*/ (uint64_t)__result_xmm0(); /* tail call */"
+        };
+        assert!(text.contains(call), "{file}: {text}");
+        assert!(!text.contains("return td("), "{file}: {text}");
+        let text = complete_row(&rows, file, fz);
+        let pointer = if elf { "rdi" } else { "rcx" };
+        assert!(
+            text.contains(&format!(
+                "tf({pointer}); return /*xmm0*/ __result_xmm0(); /* tail call */"
+            )),
+            "{file}: {text}"
+        );
+        // The zero fzr returns is compared first, which the text takes for
+        // a temporary: under Microsoft x64 its returns show nothing, but
+        // the tail call hands on tf's float, so the function is not
+        // complete. System V shows the zero and the float as maybe results.
+        let row = rows.iter().find(|row| row.0 == fzr).unwrap();
+        if elf {
+            assert_eq!(row.1, "complete", "{file}: {}", row.2);
+            assert!(
+                row.2
+                    .contains("tf(rdi); return /*?*/ /*xmm0*/ __result_xmm0(); /* tail call */"),
+                "{file}: {}",
+                row.2
+            );
+        } else {
+            assert_eq!(row.1, "partial", "{file}: {}", row.2);
+            let answer = cold.cold("decompile", &[fzr, "--quiet"]);
+            settled(&answer);
+            let text = answer["pseudocode"].as_str().unwrap();
+            assert!(
+                text.contains(
+                    "// partial: floating-point return value is not rendered (at 0x180001107)"
+                ),
+                "{file}: {text}"
+            );
+        }
+        // Both exits hand on a float callee's result: not `void`, and each
+        // call shows the float.
+        let text = complete_row(&rows, file, fsel);
+        assert!(text.contains("auto fsel("), "{file}: {text}");
+        assert!(!text.contains("void"), "{file}: {text}");
+        for callee in ["tfa", "tfb"] {
+            assert!(
+                text.lines()
+                    .any(|line| line.contains(&format!("return {callee}("))
+                        && line.contains("/*xmm0*/ xmm0")),
+                "{file}: {text}"
+            );
+        }
+        // The stack arguments the function received are handed on, also
+        // by a jump made after a frame is released.
+        for address in [s7pass, s7frame] {
+            let text = complete_row(&rows, file, address);
+            assert!(
+                text.contains(&format!("return t7({regs}, {last}); /* tail call */")),
+                "{file} {address}: {text}"
+            );
+        }
+        // A slot the function stored into holds what it stored.
+        let text = complete_row(&rows, file, s7last);
+        assert!(text.contains(" = 9;"), "{file}: {text}");
+        let stored = if elf {
+            "*(uint64_t*)(rsp + 8)"
+        } else {
+            "*(uint64_t*)(rsp + 0x38)"
+        };
+        assert!(
+            text.contains(&format!("return t7({regs}, {stored}); /* tail call */")),
+            "{file}: {text}"
+        );
+        // After a call through a pointer the argument registers are not
+        // known: the call lists none of its arguments, `(?)`, whose clause
+        // says it may take what the function received; the stack slots are
+        // not read for it.
+        let text = complete_row(&rows, file, s7touch);
+        assert!(
+            text.contains("return t7(?); /* tail call */"),
+            "{file}: {text}"
+        );
+        assert!(
+            text.contains("a call shown with `(?)` may take arguments this function received"),
+            "{file}: {text}"
+        );
+        assert!(!text.contains("stack_"), "{file}: {text}");
+        // Integers only: as before.
+        let text = complete_row(&rows, file, ibasic);
+        let call = if elf {
+            "return tg(rdi, rsi); /* tail call */"
+        } else {
+            "return tg(rcx, rdx); /* tail call */"
+        };
+        assert!(text.contains(call), "{file}: {text}");
+    }
 }
 
 /// `tests/fixtures/noreturn_chain` (see its README): a call to a routine

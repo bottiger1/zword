@@ -769,8 +769,11 @@ impl Parser<'_> {
         match exit {
             Some(index) => {
                 // A `void` function's tail call is a call statement and
-                // `return;` (readable-declarations layer).
-                let void_tail_call = text.contains("; return; /* tail call */");
+                // `return;` (readable-declarations layer); in one that
+                // returns XMM0, `return` then gives what the call left there.
+                let void_tail_call = text.ends_with("; /* tail call */")
+                    && (text.contains("; return; ")
+                        || text.contains("__result_xmm0(); /* tail call */"));
                 if !(text.starts_with("return") || text.starts_with("__") || void_tail_call) {
                     return err(line, format!("an exit that does not print as one: {text}"));
                 }

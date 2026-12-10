@@ -446,11 +446,16 @@ fn handed_results(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
     results
 }
 
-/// At each direct call of `ir`, by the call's address: the callee and the
-/// XMM argument registers of `abi` that hold the function's entry value on
-/// every path to the call, nothing having written them since the entry and
-/// no call having come between.
-pub(crate) fn entry_held_at_calls(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, (u64, u8)> {
+/// At each direct call of `ir`, and at each jump of `tail_jumps` (by jump
+/// address, the start of the function it enters), by the instruction's
+/// address: the callee and the XMM argument registers of `abi` that hold
+/// the function's entry value on every path to it, nothing having written
+/// them since the entry and no call having come between.
+pub(crate) fn entry_held_at_calls(
+    ir: &FunctionIr,
+    abi: Abi,
+    tail_jumps: &BTreeMap<u64, u64>,
+) -> BTreeMap<u64, (u64, u8)> {
     let all: u8 = ((1u16 << abi.arguments()) - 1) as u8;
     let index: BTreeMap<u64, usize> = ir
         .blocks
@@ -472,6 +477,12 @@ pub(crate) fn entry_held_at_calls(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, (u
                 continue;
             };
             for instruction in &block.instructions {
+                if report
+                    && held != 0
+                    && let Some(&target) = tail_jumps.get(&instruction.address)
+                {
+                    found.insert(instruction.address, (target, held));
+                }
                 match step(instruction, ir.schema_version, &Sites::NONE) {
                     Step::Plain { writes, .. } => held &= !(writes as u8),
                     Step::Call { .. } => {
@@ -1412,7 +1423,7 @@ fn overwrites_return_address(instructions: &[InstructionIr]) -> bool {
 
 /// The return instructions that some path reaches with a value the
 /// function wrote to XMM0 since its entry or its last call.
-fn written_at_returns(ir: &FunctionIr) -> BTreeSet<u64> {
+pub(crate) fn written_at_returns(ir: &FunctionIr) -> BTreeSet<u64> {
     let index: BTreeMap<u64, usize> = ir
         .blocks
         .iter()

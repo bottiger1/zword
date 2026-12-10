@@ -12,6 +12,7 @@ ever run.
 | `parts.so` | `parts_elf.s`, stripped | `42a52a5b7f867e35dce0f41360114e660ffe8ed962e30274b5af7e8dd56aab58` |
 | `parts_sym.so` | `parts_elf.s`, with its symbol table | `00f981a2e9c4eb24851f4d845e495cf4ad23748927684d8373ad2545fc97ddaf` |
 | `parts.exe` | `parts_pe.s` (unwind data written by hand) | `5628ddfd9e6e5e78414aadeea498732a1e79f6a0e0c73a0c52c803e80148c0c5` |
+| `part_reads.dll` | `part_reads_pe.s` (unwind data written by hand) | `a332a4f9cca19d25ebd2dfdb2d7b3551a06b238fab1cc3629564696e8785e144` |
 
 `ctails.so` and `ctails.dll`:
 
@@ -44,3 +45,11 @@ ever run.
 | `leaves` | 0x140001070 | `jne target` with nothing pushed |
 | `falls` | 0x140001080 | `jne target`, and falls through into `target` |
 | `target` | 0x140001089 | a row of its own |
+
+`part_reads.dll`: `squares` (0x180001010) jumps with nothing allocated to
+`squares_part` (0x180001030), which has an unchained row of its own, so the
+row proves a function starts there and the jump is a tail call. The part
+reads EAX, which `squares` computed and no convention passes; the call is
+shown with the convention's arguments only, as for any callee (the
+`microsoft_x64` assumption). MSVC gives such a separated part a chained
+row.

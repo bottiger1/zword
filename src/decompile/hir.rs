@@ -155,6 +155,9 @@ pub enum IssueKind {
     /// where a `long double` result is, and the pseudocode does not show
     /// it (`x87_results`).
     X87ReturnNotRendered,
+    /// A tail call at the address does not show a stack argument its
+    /// callee loads (`calls::tail_stack_arguments`).
+    StackArgumentNotRendered,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -608,6 +611,11 @@ pub struct CallSite {
     /// Passes that renumber or forward values update them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preserved: Vec<Arg>,
+    /// A tail call's stack arguments, slot by slot from the first: what
+    /// memory holds at the jump in the slots its callee reads them from.
+    /// A call's stack arguments are found from the stores before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stack: Vec<ValueId>,
 }
 
 impl CallSite {
@@ -623,6 +631,7 @@ impl CallSite {
             apply(value);
         }
         self.args.iter_mut().for_each(|arg| apply(&mut arg.value));
+        self.stack.iter_mut().for_each(&mut apply);
         apply(&mut self.mem);
         self.preserved
             .iter_mut()
@@ -840,6 +849,7 @@ impl Op {
                     visit(value);
                 }
                 site.args.iter().for_each(|arg| visit(arg.value));
+                site.stack.iter().for_each(|&value| visit(value));
                 visit(site.mem);
             }
             Self::Intrinsic { args, .. } => args.iter().for_each(|&value| visit(value)),
@@ -994,6 +1004,7 @@ impl Terminator {
                     visit(value);
                 }
                 site.args.iter().for_each(|arg| visit(arg.value));
+                site.stack.iter().for_each(|&value| visit(value));
                 visit(site.mem);
                 values.iter().for_each(|&(_, value)| visit(value));
             }
