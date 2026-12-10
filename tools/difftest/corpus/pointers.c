@@ -133,3 +133,48 @@ T1 int64_t pm_two_dim(int32_t i, int32_t j) {
     m[i & 3][(j & 7) % 5] = -1;
     return m[0][0] + m[1][2] + m[3][4] + m[i & 3][0];
 }
+
+/* Frame arrays reached through a pointer that may go below where it
+ * starts: a signed byte index, a struct row, and pointers walked or
+ * lowered by a variable amount. Each may write a[0], which the function
+ * then returns. */
+T1 int32_t pm_frame_char_index(int8_t k) {
+    char a[16];
+    for (int32_t i = 0; i < 16; i++) a[i] = (char)i;
+    char *p = &a[8];
+    p[k >> 4] = 0;
+    return a[0] + a[15];
+}
+struct pm_row { int32_t x, y, z; };
+T1 int32_t pm_frame_struct_row(int32_t k) {
+    struct pm_row s[4] = {{1, 2, 3}, {4, 5, 6}, {7, 8, 9}, {10, 11, 12}};
+    struct pm_row *p = &s[2];
+    p[(k & 3) - 2].y = 0;
+    return s[0].y * 10 + s[3].y;
+}
+T1 int32_t pm_frame_walk_down(uint32_t n) {
+    int32_t a[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    int32_t *p = &a[7];
+    uint32_t m = n % 9;
+    while (m--) *p-- = 0;
+    return a[0];
+}
+T1 int32_t pm_frame_walk_from(uint32_t n, uint32_t k) {
+    int32_t a[8];
+    a[0] = 7;
+    a[7] = 1;
+    int32_t *p = &a[4 + (k & 3)];
+    uint32_t m = n % (6 + (k & 3));
+    while (m--) {
+        *p = 0;
+        p--;
+    }
+    return a[0];
+}
+T1 int32_t pm_frame_lowered(uint32_t k) {
+    int32_t a[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    int32_t *p = &a[7];
+    p -= (k & 7);
+    *p = 0;
+    return a[0];
+}

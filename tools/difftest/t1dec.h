@@ -10,6 +10,11 @@
 #define _MM_MALLOC_H_INCLUDED 1
 #include <immintrin.h>
 
+/* The size type of library prototypes the text declares variables with
+ * (`size_t Size` before a memset); the compiler's own, so a header that
+ * also defines it agrees. */
+typedef __SIZE_TYPE__ size_t;
+
 extern int t1_unclaimed;
 extern unsigned long long t1_last_rax;
 extern unsigned __int128 t1_last_xmm0;
