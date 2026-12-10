@@ -4,9 +4,12 @@
 //! The default text keeps the frame bytes of a function that lets a frame
 //! address go as memory, `*(uint64_t*)(rsp - 0x20)`: nothing bounds what a
 //! pointer to one of them reaches. This view declares the frame as one
-//! structure local instead, `struct frame_f frame /*~*/;`, covering every
-//! frame byte the function's own routine names, from the lowest up to the
-//! entry stack pointer, and spells every one of those bytes through it.
+//! structure local instead, `struct frame_f frame /*~*/;`, from the lowest
+//! stack pointer the function sets (`super::stack_floor`; lower where it
+//! names bytes below it) up to the entry stack pointer, and spells every
+//! frame byte the function names through it. A callee given a frame
+//! address reaches only bytes above the stack pointer at its call, so
+//! those are the frame's too.
 //! The bytes at and above the entry stack pointer are the caller's (the
 //! return address, home and argument slots) and keep their spelling. Every pointer the function
 //! makes from the stack pointer then points into that one C object, however
@@ -64,8 +67,9 @@ enum Kind {
         base: bool,
         reach: i64,
     },
-    /// Any other use of `rsp`: only the register is replaced.
-    Register,
+    /// Any other use of `rsp`: only the register is replaced. `reach` is
+    /// the sum of the constants added to it in the rest of its expression.
+    Register { reach: i64 },
 }
 
 #[derive(Debug, Clone)]
@@ -236,7 +240,9 @@ fn occurrences(index: usize, line: &str, out: &mut Vec<Occurrence>) {
             line: index,
             span: start..end,
             offset: 0,
-            kind: Kind::Register,
+            kind: Kind::Register {
+                reach: constants_added(&line[end..]),
+            },
         };
         let after = &line[end..];
         let signed = after
@@ -430,8 +436,10 @@ fn function_name(line: &str) -> String {
 }
 
 /// Render the frame of the function in `lines` (the declaration at
-/// `declaration`) as one structure local. Returns 1 when it does.
-pub fn apply(lines: &mut Vec<String>, declaration: usize) -> usize {
+/// `declaration`) as one structure local, given the lowest value the
+/// function sets the stack pointer to, from the entry stack pointer
+/// ([`super::stack_floor::lowest_stack_pointer`]). Returns 1 when it does.
+pub fn apply(lines: &mut Vec<String>, declaration: usize, lowest_stack_pointer: i64) -> usize {
     let body = routine(lines, declaration);
     let mut all = Vec::new();
     for index in body.clone() {
@@ -442,7 +450,7 @@ pub fn apply(lines: &mut Vec<String>, declaration: usize) -> usize {
     // spelling. An access running across it, a use of the register that
     // writes it, or any other use of it beside them leaves the text alone.
     let caller = |occurrence: &Occurrence| {
-        !matches!(occurrence.kind, Kind::Register) && occurrence.offset >= 0
+        !matches!(occurrence.kind, Kind::Register { .. }) && occurrence.offset >= 0
     };
     let across = all.iter().any(|occurrence| match &occurrence.kind {
         Kind::Access { bytes, .. } => {
@@ -452,7 +460,7 @@ pub fn apply(lines: &mut Vec<String>, declaration: usize) -> usize {
     });
     let registers: Vec<&Occurrence> = all
         .iter()
-        .filter(|occurrence| matches!(occurrence.kind, Kind::Register))
+        .filter(|occurrence| matches!(occurrence.kind, Kind::Register { .. }))
         .collect();
     let written = registers.iter().any(|occurrence| {
         let after = lines[occurrence.line][occurrence.span.end..].trim_start();
@@ -495,16 +503,18 @@ pub fn apply(lines: &mut Vec<String>, declaration: usize) -> usize {
     if !later.is_empty() || names(lines, "frame") || names(lines, &structure_name) {
         return 0;
     }
-    let named: Vec<&Occurrence> = found
-        .iter()
-        .filter(|occurrence| !matches!(occurrence.kind, Kind::Register))
-        .collect();
-    let lowest = named
+    // The frame reaches down to the lowest stack pointer the function sets
+    // (every byte a callee may reach through a frame address lies above
+    // it), the lowest byte it names (a leaf's red zone) and the lowest
+    // constant added to a stack address in arithmetic.
+    let lowest = found
         .iter()
         .map(|occurrence| match occurrence.kind {
             Kind::Address { reach, .. } => occurrence.offset.min(reach),
-            _ => occurrence.offset,
+            Kind::Register { reach } => reach.min(0),
+            Kind::Access { .. } => occurrence.offset,
         })
+        .chain(std::iter::once(lowest_stack_pointer))
         .min()
         .unwrap_or(-8);
     let top = 0;
@@ -670,7 +680,7 @@ pub fn apply(lines: &mut Vec<String>, declaration: usize) -> usize {
                     (None, false) => format!("((uint64_t)&frame + {})", hex(relative(offset))),
                 }
             }
-            Kind::Register => format!("((uint64_t)&frame + {})", hex(relative(0))),
+            Kind::Register { .. } => format!("((uint64_t)&frame + {})", hex(relative(0))),
         };
         replacements.push((occurrence.line, occurrence.span.clone(), text));
     }

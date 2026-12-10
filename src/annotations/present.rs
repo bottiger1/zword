@@ -270,6 +270,16 @@ pub fn finish_view(
     shape: impl FnOnce(Value) -> Value,
 ) -> Value {
     let page = QuietPage::of(&answer);
+    let lowest_stack_pointer = view
+        .readable
+        .then(|| {
+            crate::decompile::stack_floor::answer_lowest_stack_pointer(
+                session.root,
+                session.binary_id,
+                &answer,
+            )
+        })
+        .flatten();
     let named = if view.annotations && view.names {
         NamesPage::of(&answer)
     } else {
@@ -291,7 +301,7 @@ pub fn finish_view(
         }
     }
     if view.readable {
-        crate::decompile::guesses::apply_answer(&mut shaped);
+        crate::decompile::guesses::apply_answer_framed(&mut shaped, lowest_stack_pointer);
     }
     shaped
 }

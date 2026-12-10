@@ -139,3 +139,73 @@ T1 int32_t sa_frame_char_index(int8_t k) {
     p[k >> 4] = 0;
     return a[0] + a[15];
 }
+
+/* 12. Two callees given &a[4] write and read a[0..3]; the caller names only
+ *    the address (the bytes below the lowest frame byte it names). */
+T1_NOINLINE T1 void sb_fill_around(int32_t *p) {
+    for (int i = -4; i < 4; i++) p[i] = i * 7 + 1;
+}
+T1_NOINLINE T1 int32_t sb_sum_around(int32_t *p) {
+    int32_t s = 0;
+    for (int i = -4; i < 4; i++) s = s * 3 + p[i];
+    return s;
+}
+T1 int32_t sb_two_callees_below(uint32_t v) {
+    int32_t a[8];
+    sb_fill_around(&a[4]);
+    a[4] = (int32_t)v;
+    return sb_sum_around(&a[4]);
+}
+
+/* 13. The caller reads below the address it names with a variable index. */
+T1 int32_t sb_neg_after_callee(uint32_t k) {
+    int32_t a[8];
+    int32_t *p = &a[4];
+    sb_fill_around(p);
+    return p[(int32_t)(k & 7) - 4] + p[0];
+}
+
+/* 14. An array reached only through a variable index (and a loop bound
+ *    the compiler cannot see). */
+T1 int32_t sb_idx_only(uint32_t k, uint32_t n) {
+    int32_t a[16];
+    int32_t s = 0;
+    n = (n & 15) + 1;
+    for (uint32_t i = 0; i < n; i++) a[i] = (int32_t)(i * 3 + k);
+    for (uint32_t i = 0; i < n; i++) s = s * 5 + a[(i * 7 + k) % n];
+    return s;
+}
+
+/* 15. A pointer kept in a volatile frame slot, reloaded, and used with
+ *    negative constant offsets below the address the text names. */
+T1_NOINLINE T1 int32_t sb_nop(int32_t x) { return x + 1; }
+T1 int32_t sb_ptr_var(uint32_t v) {
+    int32_t a[4];
+    int32_t *volatile pp = &a[3];
+    int32_t *p = pp;
+    p[0] = (int32_t)v; p[-1] = (int32_t)v + 1; p[-2] = (int32_t)v + 2; p[-3] = (int32_t)v + 3;
+    int32_t t = sb_nop((int32_t)v);
+    return p[-3] * 7 + p[-2] * 5 + p[-1] * 3 + p[0] + t;
+}
+
+/* 16. 16-byte aligned vector accesses inside the packed frame. */
+#if !defined(_MSC_VER)
+typedef float sb_v4 __attribute__((vector_size(16)));
+T1_NOINLINE T1 void sb_vtouch(sb_v4 *p) { p[0] = p[0] + p[1]; }
+T1 int32_t sb_vec(int32_t x) {
+    sb_v4 a[2];
+    a[0] = (sb_v4){ (float)x, 1, 2, 3 };
+    a[1] = (sb_v4){ 4, 5, 6, (float)x };
+    sb_vtouch(a);
+    return (int32_t)(a[0][0] + a[0][3] + a[1][3]);
+}
+#endif
+
+/* 17. Two adjacent objects and a callee that walks from one into the other. */
+struct sb_two { int64_t a[2]; int64_t b[2]; };
+T1_NOINLINE T1 void sb_walk(int64_t *p, int64_t v) { p[-1] = v; p[-2] = v * 2; }
+T1 int64_t sb_adjacent(int64_t v) {
+    struct sb_two s = { { 1, 2 }, { 3, 4 } };
+    sb_walk(&s.b[0], v);
+    return s.a[0] + s.a[1] * 10 + s.b[0] * 100 + s.b[1] * 1000;
+}

@@ -206,12 +206,24 @@ impl Guesses {
 /// guesses are made only then. `prior` are the guesses other layers made
 /// in these lines. The count line goes before the declaration.
 pub fn apply(lines: &mut Vec<String>, whole: bool, prior: &Guesses) -> Guesses {
+    apply_framed(lines, whole, prior, None)
+}
+
+/// [`apply`] given the lowest value the function sets the stack pointer to
+/// ([`super::stack_floor::lowest_stack_pointer`]); without it the frame is
+/// not guessed.
+pub fn apply_framed(
+    lines: &mut Vec<String>,
+    whole: bool,
+    prior: &Guesses,
+    lowest_stack_pointer: Option<i64>,
+) -> Guesses {
     let mut guesses = prior.clone();
     if whole {
-        if let Some(at) = declaration(lines) {
+        if let (Some(at), Some(lowest)) = (declaration(lines), lowest_stack_pointer) {
             guesses.add(
                 Candidate::StackFrame,
-                super::stack_objects::apply(lines, at),
+                super::stack_objects::apply(lines, at, lowest),
             );
         }
         let unordered = unordered_operands(lines);
@@ -245,6 +257,12 @@ pub fn apply(lines: &mut Vec<String>, whole: bool, prior: &Guesses) -> Guesses {
 /// layer: the guesses of the class layer come from `classes.readable`.
 /// Adds the answer's `readable` object.
 pub fn apply_answer(answer: &mut Value) {
+    apply_answer_framed(answer, None);
+}
+
+/// [`apply_answer`] given the lowest value the function sets the stack
+/// pointer to ([`apply_framed`]).
+pub fn apply_answer_framed(answer: &mut Value, lowest_stack_pointer: Option<i64>) {
     let Some(text) = answer["pseudocode"].as_str() else {
         return;
     };
@@ -253,7 +271,7 @@ pub fn apply_answer(answer: &mut Value) {
         && answer["complete_text"] != false;
     let prior = Guesses::from_json(&answer["classes"]["readable"]);
     let mut lines: Vec<String> = text.split_terminator('\n').map(str::to_owned).collect();
-    let guesses = apply(&mut lines, whole, &prior);
+    let guesses = apply_framed(&mut lines, whole, &prior, lowest_stack_pointer);
     if guesses.total() > 0 {
         let mut out = String::with_capacity(text.len() + 64);
         for line in &lines {

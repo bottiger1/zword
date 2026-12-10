@@ -2861,7 +2861,12 @@ fn conversions_to_int_read_as_signed_print_one_cast() {
 /// reads the function's own text alone.
 #[test]
 fn readable_frames_hold_every_byte_a_frame_address_reaches() {
-    for (file, parameter) in [("repro.O1.elf", "rdi"), ("repro.O1.dll", "rcx")] {
+    // The frame runs from the lowest stack pointer the function sets: the
+    // Microsoft x64 one allocates the callee's home slots below its own.
+    for (file, parameter, below, size) in [
+        ("repro.O1.elf", "rdi", "0xc", "0x28"),
+        ("repro.O1.dll", "rcx", "0x2c", "0x48"),
+    ] {
         let bytes = fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/difftest")
@@ -2889,12 +2894,19 @@ fn readable_frames_hold_every_byte_a_frame_address_reaches() {
             &["--no-annotations", "--readable"],
         ));
         let text = &readable.2;
+        let structure = format!(
+            "struct frame_rp_pass_mid {{\n    uint8_t pad_0[{below}];\n    uint32_t slot_1c;\n    \
+             struct obj_18 obj_18;\n    uint8_t pad_{:x}[0x14];\n}} __attribute__((packed));\n",
+            u64::from_str_radix(&below[2..], 16).unwrap() + 8
+        );
+        let local = format!(
+            "    struct frame_rp_pass_mid frame __attribute__((aligned(16))) /*~*/; \
+             /*~ {size} bytes from rsp - {size} */\n"
+        );
         for line in [
             "struct obj_18 {\n    uint32_t f_0;\n} __attribute__((packed));\n",
-            "struct frame_rp_pass_mid {\n    uint8_t pad_0[0xc];\n    uint32_t slot_1c;\n    \
-             struct obj_18 obj_18;\n    uint8_t pad_14[0x14];\n} __attribute__((packed));\n",
-            "    struct frame_rp_pass_mid frame __attribute__((aligned(16))) /*~*/; \
-             /*~ 0x28 bytes from rsp - 0x28 */\n",
+            structure.as_str(),
+            local.as_str(),
             "    frame.obj_18.f_0 = 1;\n",
             "    rp_clear_prev(&frame.obj_18);\n",
             "    return frame.obj_18.f_0 + frame.slot_1c;\n",

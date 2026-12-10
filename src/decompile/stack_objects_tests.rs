@@ -1,10 +1,16 @@
 //! The `--readable` guess for a function's stack frame (`stack_objects`).
 
-use super::guesses::{Candidate, Guesses, apply};
+use super::guesses::{Candidate, Guesses, apply_framed};
 
+/// The readable text of a function whose lowest stack pointer is the
+/// entry one (a leaf).
 fn readable(text: &str) -> (String, Guesses) {
+    framed(text, Some(0))
+}
+
+fn framed(text: &str, lowest_stack_pointer: Option<i64>) -> (String, Guesses) {
     let mut shown: Vec<String> = text.lines().map(str::to_owned).collect();
-    let guesses = apply(&mut shown, true, &Guesses::default());
+    let guesses = apply_framed(&mut shown, true, &Guesses::default(), lowest_stack_pointer);
     (shown.join("\n"), guesses)
 }
 
@@ -236,6 +242,47 @@ fn the_frame_reaches_as_low_as_an_address_plus_its_constants() {
         text.contains(
             "*(uint32_t*)(((uint64_t)&frame + 0x40) + (uint64_t)(rdi % 6) * 4 - 0x40) = 9;"
         ),
+        "{text}"
+    );
+}
+
+/// `sb_two_callees_below`: callees given `&a[4]` reach `a[0..3]`, bytes
+/// the function never names. The frame reaches down to the lowest stack
+/// pointer the function sets, so those bytes are the frame's too.
+#[test]
+fn the_frame_reaches_down_to_the_lowest_stack_pointer() {
+    let source = "uint64_t f(uint32_t rdi) {\n\
+         \x20   fill_around(rsp - 0x28);\n\
+         \x20   *(uint32_t*)(rsp - 0x28) = rdi;\n\
+         \x20   return sum_around(rsp - 0x28);\n\
+         }";
+    let (text, _) = framed(source, Some(-0x48));
+    assert!(text.contains("/*~ 0x48 bytes from rsp - 0x48 */"), "{text}");
+    assert!(
+        text.contains("    uint8_t pad_0[0x20];\n    struct obj_28 obj_28;\n"),
+        "{text}"
+    );
+    // A stack pointer not known exactly (a variable allocation) leaves the
+    // text alone.
+    let (text, guesses) = framed(source, None);
+    assert_eq!(text, source);
+    assert_eq!(guesses.total(), 0);
+}
+
+/// `sb_idx_only` without a frame pointer: the constants after an
+/// `rsp + <expr>` use say how low it reaches.
+#[test]
+fn constants_after_a_stack_pointer_use_extend_the_frame() {
+    let (text, _) = readable(
+        "uint64_t f(uint64_t rdi) {\n\
+         \x20   *(uint32_t*)(rsp - 4) = 0;\n\
+         \x20   *(uint32_t*)(rsp + (uint64_t)rdi * 4 - 0x48) = 1;\n\
+         \x20   return *(uint32_t*)(rsp - 4);\n\
+         }",
+    );
+    assert!(text.contains("/*~ 0x48 bytes from rsp - 0x48 */"), "{text}");
+    assert!(
+        text.contains("*(uint32_t*)(((uint64_t)&frame + 0x48) + (uint64_t)rdi * 4 - 0x48) = 1;"),
         "{text}"
     );
 }

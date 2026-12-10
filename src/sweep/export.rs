@@ -1416,7 +1416,20 @@ fn write_read_row(
         let mut readable = None;
         if presenter.readable() {
             let mut texts: Vec<String> = rows.map(std::borrow::Cow::into_owned).collect();
-            let guesses = crate::decompile::guesses::apply(&mut texts, true, &prior);
+            let lowest_stack_pointer = result.graph_artifact_id.as_deref().and_then(|graph| {
+                crate::decompile::stack_floor::stored_lowest_stack_pointer(
+                    root,
+                    binary_id,
+                    result.address,
+                    graph,
+                )
+            });
+            let guesses = crate::decompile::guesses::apply_framed(
+                &mut texts,
+                true,
+                &prior,
+                lowest_stack_pointer,
+            );
             for (position, line) in texts.iter().enumerate() {
                 if position != 0 {
                     encoded.write_all(b"\n")?;

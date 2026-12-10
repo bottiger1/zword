@@ -92,6 +92,9 @@ pub mod sccp;
 pub mod simplify;
 pub mod ssa_build;
 mod stack;
+pub mod stack_floor;
+#[cfg(test)]
+mod stack_floor_tests;
 pub mod stack_objects;
 #[cfg(test)]
 mod stack_objects_tests;
