@@ -140,7 +140,7 @@ fn handler_by_data(warnings: &[String]) -> Option<(u64, super::hir::RuntimeHandl
     let provenance = warnings
         .iter()
         .find_map(|warning| warning.strip_prefix(crate::analysis::HANDLER_PROVENANCE_PREFIX))?;
-    let (before, after) = provenance.split_once("identified by its owners' data")?;
+    let (before, after) = provenance.split_once(crate::analysis::HANDLER_BY_OWNER_DATA)?;
     let hex = &before[before.rfind("0x")? + 2..];
     let end = hex
         .find(|c: char| !c.is_ascii_hexdigit())

@@ -1136,8 +1136,8 @@ pub(crate) use mips_delay::{
 };
 #[cfg(test)]
 pub(crate) use pe_seh::HANDLER_KINDS_IN_CURRENT;
-pub(crate) use pe_seh::HANDLER_PROVENANCE_PREFIX;
 pub(crate) use pe_seh::{CONTINUATION_ENTRY_WARNING, DETACHED_WARNING_PREFIX};
+pub(crate) use pe_seh::{HANDLER_BY_OWNER_DATA, HANDLER_PROVENANCE_PREFIX};
 pub(crate) use sparc_delay::{BEFORE_SLOT as SPARC_BEFORE_SLOT, SLOT_END as SPARC_SLOT_END};
 
 trait CodeSource {

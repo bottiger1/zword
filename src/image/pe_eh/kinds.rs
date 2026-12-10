@@ -882,7 +882,8 @@ fn identify_by_owner_data(
                 (
                     kind,
                     format!(
-                        "identified by its owners' data: the handler data of the {} owners that name it decodes as {data}{alone}, so it is taken to be {name} or a routine that reads the data as it does (assumed; its code is not checked)",
+                        "{}: the handler data of the {} owners that name it decodes as {data}{alone}, so it is taken to be {name} or a routine that reads the data as it does (assumed; its code is not checked)",
+                        crate::analysis::HANDLER_BY_OWNER_DATA,
                         owners.len(),
                         alone = if kind == ScopeKind::Fh3 {
                             " with its magic number"

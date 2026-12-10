@@ -344,6 +344,17 @@ pub(crate) const HANDLER_KINDS_IN_CURRENT: bool = true;
 /// not a gap in the function, and a complete function carries it too.
 pub(crate) const HANDLER_PROVENANCE_PREFIX: &str = "Windows language handler provenance: ";
 
+/// In a provenance warning: the handler is identified by its owners' data
+/// alone (`image::pe_eh::kinds`), not by a name or by its code.
+pub(crate) const HANDLER_BY_OWNER_DATA: &str = "identified by its owners' data";
+
+/// The gap of a function whose handler only its owners' data identifies.
+/// Handler data says what a compiler emitted for some handler, not what
+/// the routine named does with an exception: a routine any assembler or
+/// compiler attaches the same data to may catch where the runtime handler
+/// would not. The regions are still shown, as assumed.
+const BY_OWNER_DATA_GAP: &str = "Windows exception metadata: the language handler is identified by its owners' data alone; what its code does with an exception is not checked";
+
 /// The store keeps a warning of at most 512 bytes and refuses a graph that
 /// has a longer one.
 const MAX_WARNING_BYTES: usize = 512;
@@ -427,6 +438,10 @@ pub(super) fn append_by_kind(
                 return;
             }
             Ok(PeOwnerEvidence::Table { table, provenance }) => {
+                if provenance.contains(HANDLER_BY_OWNER_DATA) {
+                    graph.status = AnalysisStatus::Partial;
+                    push_warning(&mut graph.warnings, BY_OWNER_DATA_GAP.to_owned());
+                }
                 push_warning(
                     &mut graph.warnings,
                     bounded(format!("{HANDLER_PROVENANCE_PREFIX}{provenance}")),

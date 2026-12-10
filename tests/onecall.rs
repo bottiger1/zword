@@ -818,10 +818,12 @@ fn an_address_inside_a_chained_part_decompiles_its_owner() {
 /// `tests/fixtures/pe_static_handlers/handlers.exe` (see its README): a
 /// language handler that the image links in itself, which no import or
 /// export names, is identified by the handler data of the functions that
-/// name it. Its owners then read as those of a named handler: a function
-/// with an FH3 cleanup state is complete, and a C scope table's `__except`
-/// shows its continuation. A handler whose owners' data disagree stays
-/// unidentified, and its owners partial.
+/// name it. Its owners then show what that data says, as a named handler's
+/// would (an FH3 cleanup state, a C scope table's `__except` and its
+/// continuation), under an assumption, and stay partial: the data says
+/// what a compiler emitted for some handler, not what the routine does
+/// with an exception. A handler whose owners' data disagree stays
+/// unidentified, and its owners partial without the assumption.
 #[test]
 fn language_handlers_linked_in_are_identified_by_their_owners_data() {
     let bytes = fs::read(
@@ -846,7 +848,7 @@ fn language_handlers_linked_in_are_identified_by_their_owners_data() {
     };
     for owner in ["0x140001090", "0x1400010a0"] {
         let (status, text) = answer(owner);
-        assert_eq!(status, "complete", "{owner}: {text}");
+        assert_eq!(status, "partial", "{owner}: {text}");
         assert!(
             text.contains(&assumed("__CxxFrameHandler3").replace("{}", "140001030")),
             "{owner}: {text}"
@@ -857,7 +859,7 @@ fn language_handlers_linked_in_are_identified_by_their_owners_data() {
         ("0x1400010e0", "0x1400010f1", "0xfffffffe"),
     ] {
         let (status, text) = answer(owner);
-        assert_eq!(status, "complete", "{owner}: {text}");
+        assert_eq!(status, "partial", "{owner}: {text}");
         assert!(
             text.contains(&format!(
                 "__except (1) continues at exception_continuation_{}",
