@@ -6813,3 +6813,18 @@ fn the_text_says_the_class_layer_is_left_out_also_for_a_mangled_function() {
     assert!(left_out > 0, "{finished}");
 }
 
+/// `--evidence` answers keep one row per stored line; a partial function's
+/// `// partial:` line, which every text view starts with, is `partial_line`.
+#[test]
+fn evidence_answers_carry_the_partial_line() {
+    let cold = Cold::new("r3fix-evidence-partial", &r3fix("layout_chain.so"));
+    let store = cold.store("store");
+    let answer = ok(&store, &["decompile", &cold.path, "0x1110", "--evidence"]);
+    let text = ok(&store, &["decompile", &cold.path, "0x1110"]);
+    let first = text["pseudocode"].as_str().unwrap().lines().next().unwrap();
+    assert!(first.starts_with("// partial: "), "{text}");
+    assert_eq!(answer["partial_line"], first, "{answer}");
+    assert!(answer["lines"].is_array(), "{answer}");
+    let complete = ok(&store, &["decompile", &cold.path, "0x1150", "--evidence"]);
+    assert!(complete.get("partial_line").is_none(), "{complete}");
+}

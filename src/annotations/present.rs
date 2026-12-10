@@ -317,7 +317,9 @@ struct QuietPage {
 
 impl QuietPage {
     fn of(answer: &Value) -> Option<Self> {
-        answer["pseudocode"].as_str()?;
+        if !answer["pseudocode"].is_string() && !answer["lines"].is_array() {
+            return None;
+        }
         Some(Self {
             entry: answer.get("address").and_then(parse_hex)?,
             artifact: answer["decompilation"]["artifact_id"].as_str()?.to_owned(),
@@ -348,13 +350,17 @@ impl QuietPage {
 
     /// Start the shaped answer's text (every comment kept) with the
     /// `// partial:` line, as the quiet view does: the text says why it is
-    /// partial in every view.
+    /// partial in every view. An answer with evidence lines (`lines`, one
+    /// row per stored line) carries it as `partial_line` beside them.
     fn head(self, session: &Session<'_>, shaped: &mut Value) {
-        let Some(text) = shaped["pseudocode"].as_str() else {
-            return;
-        };
-        if let Some(line) = self.partial_line(session) {
-            shaped["pseudocode"] = json!(format!("{line}\n{text}"));
+        if let Some(text) = shaped["pseudocode"].as_str() {
+            if let Some(line) = self.partial_line(session) {
+                shaped["pseudocode"] = json!(format!("{line}\n{text}"));
+            }
+        } else if shaped["lines"].is_array()
+            && let Some(line) = self.partial_line(session)
+        {
+            shaped["partial_line"] = json!(line);
         }
     }
 
@@ -365,6 +371,7 @@ impl QuietPage {
     /// A text that does not line up with the stored page is left as it is.
     fn apply(self, session: &Session<'_>, shaped: &mut Value) {
         let Some(text) = shaped["pseudocode"].as_str() else {
+            self.head(session, shaped);
             return;
         };
         let shown: Vec<&str> = text.split_terminator('\n').collect();

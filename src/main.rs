@@ -1818,7 +1818,8 @@ enum Command {
         /// Pseudocode bytes to return before paging, up to 1048576.
         #[arg(long, default_value_t = onecall::DEFAULT_DECOMPILE_BYTES)]
         max_bytes: usize,
-        /// Return source bytes per line and a control address for conditional lines.
+        /// Return source bytes per line and a control address for conditional lines
+        /// (a partial function's `// partial:` line is `partial_line`).
         #[arg(long)]
         evidence: bool,
         /// Treat an address as a function start without building the index.
@@ -1838,9 +1839,8 @@ enum Command {
         class_definition: bool,
         /// A shorter, likelier text. The comments nearly every function
         /// repeats are left out (`/* arguments inferred */`, the address
-        /// after a string literal, the standard clauses of `// assumes:`)
-        /// and a partial function's first page starts with `// partial:
-        /// <reason>`. Where the default text keeps the rendering that is
+        /// after a string literal, the standard clauses of `// assumes:`).
+        /// Where the default text keeps the rendering that is
         /// exact whatever the source was, the likelier one is printed:
         /// likely `void` functions, `a != b` for compares that do not test
         /// for NaNs, parameters and `this` typed with their likeliest class.
