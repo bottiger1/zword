@@ -23,6 +23,10 @@
 //!   code compiles `!=`) prints `a != b /*~*/`, and `!islessgreater(a, b)`
 //!   prints `a == b /*~*/`, unless the function also tests the same
 //!   operands with `isunordered`.
+//! - counted loop: `v = K; while (true) { ...; if (v == C) break;
+//!   v = v + 1; }`, constants K <= C, prints
+//!   `for (v = K; v < C + 1 /*~*/; v = v + 1) { ... }` when `v` is named
+//!   nowhere else and the body does not write it.
 //!
 //! Other layers make guesses of their own in this mode (the class layer
 //! types parameters and `this`); they hand their counts to [`apply`].
@@ -53,15 +57,18 @@ pub enum Candidate {
     ConstructorClass,
     /// The first of several classes whose vtables hold the function.
     ClassCandidate,
+    /// `if (v == C) break; v = v + 1;` at the end of a loop as a `for`.
+    CountedLoop,
 }
 
 impl Candidate {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::LikelyVoid,
         Self::NoNanCompare,
         Self::ParameterClass,
         Self::ConstructorClass,
         Self::ClassCandidate,
+        Self::CountedLoop,
     ];
 
     /// The key of the answer's `readable.candidates`.
@@ -72,6 +79,7 @@ impl Candidate {
             Self::ParameterClass => "parameter_class",
             Self::ConstructorClass => "constructor_class",
             Self::ClassCandidate => "class_candidate",
+            Self::CountedLoop => "counted_loop",
         }
     }
 
@@ -83,6 +91,7 @@ impl Candidate {
             Self::ParameterClass => "parameter class",
             Self::ConstructorClass => "constructor class",
             Self::ClassCandidate => "one of several classes",
+            Self::CountedLoop => "counted loop",
         }
     }
 
@@ -174,6 +183,7 @@ pub fn apply(lines: &mut Vec<String>, whole: bool, prior: &Guesses) -> Guesses {
         }
         guesses.add(Candidate::NoNanCompare, compares);
         guesses.add(Candidate::LikelyVoid, likely_void(lines));
+        guesses.add(Candidate::CountedLoop, counted_loops(lines));
     }
     if let Some(line) = guesses.count_line() {
         let at = declaration(lines).unwrap_or(0);
@@ -628,4 +638,208 @@ fn likely_void(lines: &mut [String]) -> usize {
         *line = text;
     }
     1
+}
+
+/// The counted loops of the whole function `lines`: each
+/// `v = K; while (true) { ...; if (v == C) break; v = v + 1; }` with
+/// constants K <= C becomes `for (v = K; v < C + 1 /*~*/; v = v + 1) {
+/// ... }`, the loop a compiler makes this one from (`T v = K;` declaring
+/// `v` moves into the `for`). Both run the body for
+/// K to C in turn; only the value `v` is left with differs, so `v` must be
+/// named nowhere else but its declaration, never written in the body nor
+/// have its address taken there, and C + 1 must fit its type. A `continue`
+/// (which skips the step in one and not the other) or a label (a way in
+/// past the test) in the loop leaves it as it is. How many changed.
+fn counted_loops(lines: &mut Vec<String>) -> usize {
+    let mut count = 0;
+    let mut at = 1;
+    while at < lines.len() {
+        let Some(found) = counted_loop(lines, at) else {
+            at += 1;
+            continue;
+        };
+        let indent = &lines[at][..lines[at].len() - lines[at].trim_start().len()];
+        let variable = &found.variable;
+        let end = if found.hex {
+            format!("{:#x}", found.last + 1)
+        } else {
+            (found.last + 1).to_string()
+        };
+        let header = format!(
+            "{indent}for ({}{variable} = {}; {variable} < {end} {MARKER}; {variable} = {variable} + 1) {{",
+            found.declared, found.first
+        );
+        lines.drain(found.close - 2..found.close);
+        lines[at] = header;
+        lines.remove(at - 1);
+        count += 1;
+    }
+    count
+}
+
+/// A loop [`counted_loops`] rewrites.
+struct CountedLoop {
+    /// The line of the loop's closing brace.
+    close: usize,
+    variable: String,
+    /// The initial value as the text spells it.
+    first: String,
+    /// The type and a space, when the initialiser declares the variable.
+    declared: String,
+    last: u64,
+    /// Whether the test spells its constant in hex.
+    hex: bool,
+}
+
+/// An unsigned integer constant as the printer writes it, and whether in
+/// hex.
+fn literal(text: &str) -> Option<(u64, bool)> {
+    if let Some(hex) = text.strip_prefix("0x") {
+        if hex.is_empty() || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        return Some((u64::from_str_radix(hex, 16).ok()?, true));
+    }
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some((text.parse().ok()?, false))
+}
+
+/// The largest value of the integer type a declaration line gives
+/// `variable` (`uint32_t v1, v2;`, `int64_t v3 = 0;`), if the line declares
+/// it.
+fn declared_max(line: &str, variable: &str) -> Option<u64> {
+    let (ty, rest) = line.trim_start().split_once(' ')?;
+    let max = match ty {
+        "uint8_t" => u64::from(u8::MAX),
+        "int8_t" => i8::MAX as u64,
+        "uint16_t" => u64::from(u16::MAX),
+        "int16_t" => i16::MAX as u64,
+        "uint32_t" => u64::from(u32::MAX),
+        "int32_t" => i32::MAX as u64,
+        "uint64_t" => u64::MAX,
+        "int64_t" => i64::MAX as u64,
+        _ => return None,
+    };
+    rest.strip_suffix(';')?
+        .split(", ")
+        .any(|item| {
+            item == variable
+                || item
+                    .strip_prefix(variable)
+                    .is_some_and(|after| after.starts_with(" = "))
+        })
+        .then_some(max)
+}
+
+/// Whether the code of `line` writes `variable` or takes its address.
+fn written(line: &str, variable: &str, ranges: &[Range<usize>]) -> bool {
+    identifier_places(line, variable, ranges)
+        .into_iter()
+        .any(|at| {
+            let before = line[..at].trim_end();
+            let after = line[at + variable.len()..].trim_start();
+            (before.ends_with('&') && !before.ends_with("&&"))
+                || before.ends_with("++")
+                || before.ends_with("--")
+                || after.starts_with("++")
+                || after.starts_with("--")
+                || (after.starts_with('=') && !after.starts_with("=="))
+                || ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="]
+                    .iter()
+                    .any(|operator| after.starts_with(operator))
+        })
+}
+
+/// Whether `line` is a label (not a `case` or `default` of a switch).
+fn label(line: &str) -> bool {
+    let text = line.trim();
+    text.ends_with(':')
+        && !text.starts_with("case ")
+        && !text.starts_with("default")
+        && text[..text.len() - 1].bytes().all(ident_byte)
+}
+
+/// The loop of [`counted_loops`] whose `while (true) {` is at `head`.
+fn counted_loop(lines: &[String], head: usize) -> Option<CountedLoop> {
+    let line = &lines[head];
+    let indent = &line[..line.len() - line.trim_start().len()];
+    if line.trim_start() != "while (true) {" {
+        return None;
+    }
+    let close_text = format!("{indent}}}");
+    let close = head
+        + 1
+        + lines[head + 1..]
+            .iter()
+            .position(|line| *line == close_text)?;
+    if close < head + 3 {
+        return None;
+    }
+    let inner = format!("{indent}    ");
+    let test = lines[close - 2].strip_prefix(&inner)?;
+    let step = lines[close - 1].strip_prefix(&inner)?;
+    let (variable, last) = test
+        .strip_prefix("if (")?
+        .strip_suffix(") break;")?
+        .split_once(" == ")?;
+    if variable.is_empty()
+        || variable.as_bytes()[0].is_ascii_digit()
+        || !variable.bytes().all(ident_byte)
+        || step != format!("{variable} = {variable} + 1;")
+    {
+        return None;
+    }
+    let (last, hex) = literal(last)?;
+    // `v = K;`, or `T v = K;` declaring it.
+    let init = lines[head - 1].strip_prefix(indent)?;
+    let mut max = None;
+    let (declared, assigned) = match init.split_once(' ') {
+        Some((ty, rest)) if rest.starts_with(variable) && !ty.starts_with(variable) => {
+            max = Some(declared_max(init, variable)?);
+            (format!("{ty} "), rest)
+        }
+        _ => (String::new(), init),
+    };
+    let first = assigned
+        .strip_prefix(variable)?
+        .strip_prefix(" = ")?
+        .strip_suffix(';')?;
+    if literal(first)?.0 > last {
+        return None;
+    }
+    for (position, text) in lines.iter().enumerate() {
+        let ranges = code_ranges(text);
+        let inside = position > head && position + 2 < close;
+        if inside && (label(text) || !identifier_places(text, "continue", &ranges).is_empty()) {
+            return None;
+        }
+        if identifier_places(text, variable, &ranges).is_empty()
+            || position + 1 == head
+            || position + 2 == close
+            || position + 1 == close
+        {
+            continue;
+        }
+        if inside {
+            if written(text, variable, &ranges) {
+                return None;
+            }
+            continue;
+        }
+        // Outside the loop, only its declaration names it.
+        max = Some(declared_max(text, variable)?);
+    }
+    if last >= max? {
+        return None;
+    }
+    Some(CountedLoop {
+        close,
+        variable: variable.to_owned(),
+        first: first.to_owned(),
+        declared,
+        last,
+        hex,
+    })
 }

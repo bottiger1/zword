@@ -130,3 +130,89 @@ fn guesses_of_other_layers_are_counted_and_pages_get_none() {
     assert_eq!(answer["readable"]["guesses"], 0);
     assert!(answer["readable"]["page"].is_string());
 }
+
+#[test]
+fn counted_loops_read_as_for_loops() {
+    let (text, guesses) = readable(
+        "void f(uint32_t *rdi) {\n\
+         \x20   uint64_t v1;\n\
+         \x20   uint8_t v2;\n\
+         \x20   v1 = 0;\n\
+         \x20   while (true) {\n\
+         \x20       rdi[v1] = 0;\n\
+         \x20       v2 = 3;\n\
+         \x20       while (true) {\n\
+         \x20           g(v1, v2);\n\
+         \x20           if (v2 == 9) break;\n\
+         \x20           v2 = v2 + 1;\n\
+         \x20       }\n\
+         \x20       if (v1 == 0x2c) break;\n\
+         \x20       v1 = v1 + 1;\n\
+         \x20   }\n\
+         }",
+    );
+    assert_eq!(
+        text,
+        "// guesses: 2 marked /*~*/ (counted loop 2)\n\
+         void f(uint32_t *rdi) {\n\
+         \x20   uint64_t v1;\n\
+         \x20   uint8_t v2;\n\
+         \x20   for (v1 = 0; v1 < 0x2d /*~*/; v1 = v1 + 1) {\n\
+         \x20       rdi[v1] = 0;\n\
+         \x20       for (v2 = 3; v2 < 10 /*~*/; v2 = v2 + 1) {\n\
+         \x20           g(v1, v2);\n\
+         \x20       }\n\
+         \x20   }\n\
+         }"
+    );
+    assert_eq!(guesses.count(Candidate::CountedLoop), 2);
+    // An initialiser that declares the counter moves into the `for`.
+    let (text, _) = readable(
+        "void f(void) {\n\
+         \x20   int32_t v1 = 1;\n\
+         \x20   while (true) {\n\
+         \x20       g(v1);\n\
+         \x20       if (v1 == 7) break;\n\
+         \x20       v1 = v1 + 1;\n\
+         \x20   }\n\
+         }",
+    );
+    assert_eq!(
+        text,
+        "// guesses: 1 marked /*~*/ (counted loop 1)\n\
+         void f(void) {\n\
+         \x20   for (int32_t v1 = 1; v1 < 8 /*~*/; v1 = v1 + 1) {\n\
+         \x20       g(v1);\n\
+         \x20   }\n\
+         }"
+    );
+}
+
+#[test]
+fn loops_whose_counter_escapes_stay() {
+    for body in [
+        // Read after the loop: it would see C + 1.
+        "    uint64_t v1;\n    v1 = 0;\n    while (true) {\n        g(v1);\n        if (v1 == 9) break;\n        v1 = v1 + 1;\n    }\n    return v1;\n",
+        // Written in the body.
+        "    uint64_t v1;\n    v1 = 0;\n    while (true) {\n        v1 = g(v1);\n        if (v1 == 9) break;\n        v1 = v1 + 1;\n    }\n",
+        // Its address taken.
+        "    uint64_t v1;\n    v1 = 0;\n    while (true) {\n        g(&v1);\n        if (v1 == 9) break;\n        v1 = v1 + 1;\n    }\n",
+        // A continue skips the step here, not in a for.
+        "    uint64_t v1;\n    v1 = 0;\n    while (true) {\n        if (g(v1)) continue;\n        if (v1 == 9) break;\n        v1 = v1 + 1;\n    }\n",
+        // A label: a way into the body.
+        "    uint64_t v1;\n    v1 = 0;\n    goto label_1;\n    while (true) {\n    label_1:\n        g(v1);\n        if (v1 == 9) break;\n        v1 = v1 + 1;\n    }\n",
+        // C + 1 does not fit the type.
+        "    uint8_t v1;\n    v1 = 0;\n    while (true) {\n        g(v1);\n        if (v1 == 0xff) break;\n        v1 = v1 + 1;\n    }\n",
+        // Starts above the last value.
+        "    uint64_t v1;\n    v1 = 10;\n    while (true) {\n        g(v1);\n        if (v1 == 9) break;\n        v1 = v1 + 1;\n    }\n",
+        // Declared by its initialiser, read after the loop.
+        "    uint64_t v1 = 0;\n    while (true) {\n        g(v1);\n        if (v1 == 9) break;\n        v1 = v1 + 1;\n    }\n    g(v1);\n",
+        // A parameter: its declaration is the function's.
+        "    rdi = 0;\n    while (true) {\n        g(rdi);\n        if (rdi == 9) break;\n        rdi = rdi + 1;\n    }\n",
+    ] {
+        let text = format!("void f(uint64_t rdi) {{\n{body}}}");
+        let (shown, guesses) = readable(&text);
+        assert_eq!(shown, text);
+        assert_eq!(guesses.total(), 0);
+    }
+}
