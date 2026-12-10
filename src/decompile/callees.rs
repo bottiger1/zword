@@ -364,7 +364,7 @@ fn source_digest_before_callee_types(profile: super::profile::ProfileId) -> &'st
     digests.entry(digest).or_insert_with(|| {
         let mut hasher = Sha256::new();
         hasher.update(digest.as_bytes());
-        hasher.update(b" readable-structure/v1");
+        hasher.update(b"\0readable-structure/v1");
         Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
     })
 }
