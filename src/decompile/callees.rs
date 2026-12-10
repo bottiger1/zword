@@ -719,7 +719,10 @@ impl StringSections {
 /// A name as a C-like identifier: characters of C identifiers, `::` between
 /// the parts of a qualified name and `~` that starts a destructor's part.
 /// Every other character becomes one `_`, so a name from the image can
-/// neither end a comment nor start another token.
+/// neither end a comment nor start another token. A name longer than
+/// [`MAX_NAME_BYTES`] is cut and ends in `_h` and eight hexadecimal digits
+/// of the SHA-256 of the whole name, so that names that differ only past
+/// the cut still print differently.
 pub fn c_identifier(name: &str) -> String {
     let mut out = String::new();
     let bytes = name.as_bytes();
@@ -794,6 +797,9 @@ pub fn c_identifier(name: &str) -> String {
         }
         index += 1;
     }
+    if index < bytes.len() {
+        return cut_identifier(name, out);
+    }
     if skipped && out.is_empty() {
         out.push('_');
     }
@@ -806,6 +812,28 @@ pub fn c_identifier(name: &str) -> String {
     if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) {
         out.insert(0, '_');
     }
+    out
+}
+
+/// Bytes of the suffix a cut name ends in: `_h` and eight digits.
+const CUT_SUFFIX_BYTES: usize = 10;
+
+/// [`c_identifier`] of a name cut at [`MAX_NAME_BYTES`]: `out` is its
+/// identifier so far, shortened to leave room for the suffix that tells
+/// the whole name apart.
+fn cut_identifier(name: &str, mut out: String) -> String {
+    out.truncate(MAX_NAME_BYTES - CUT_SUFFIX_BYTES);
+    while out.ends_with([':', '_', '~']) {
+        out.pop();
+    }
+    if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    let digest = Sha256::digest(name.as_bytes());
+    out.push_str(&format!(
+        "_h{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    ));
     out
 }
 

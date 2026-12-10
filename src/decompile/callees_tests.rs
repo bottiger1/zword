@@ -20,6 +20,25 @@ fn printed_names_are_c_identifiers() {
     assert_eq!(c_identifier("__libc_start_main"), "__libc_start_main");
     assert_eq!(c_identifier("x_"), "x_");
     assert!(c_identifier(&"y".repeat(4000)).len() <= MAX_NAME_BYTES);
+    // Names cut at the limit stay distinct: the end says which whole name
+    // it was, the same in every image.
+    let long = |last: &str| format!("std::map<{}, {last}>::insert", "int, ".repeat(60));
+    let (a, b) = (c_identifier(&long("char")), c_identifier(&long("long")));
+    assert_ne!(a, b);
+    assert!(
+        a.len() <= MAX_NAME_BYTES && b.len() <= MAX_NAME_BYTES,
+        "{a}"
+    );
+    assert_eq!(a, c_identifier(&long("char")));
+    assert!(a.starts_with("std::map_int_int_int"), "{a}");
+    let suffix = &a[a.len() - 10..];
+    assert!(
+        suffix.starts_with("_h") && suffix[2..].bytes().all(|b| b.is_ascii_hexdigit()),
+        "{a}"
+    );
+    // A name within the limit is never given the suffix.
+    let short = "f".repeat(MAX_NAME_BYTES);
+    assert_eq!(c_identifier(&short), short);
 }
 
 /// Operator functions keep which operator they are (the Itanium ABI's
