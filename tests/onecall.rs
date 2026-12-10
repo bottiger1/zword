@@ -834,9 +834,19 @@ fn language_handlers_linked_in_are_identified_by_their_owners_data() {
             answer["pseudocode"].as_str().unwrap().to_owned(),
         )
     };
+    // The text says what the identification assumes.
+    let assumed = |runtime: &str| {
+        format!(
+            "the language handler sub_{{}} reads its data as {runtime} does (the data of the functions that name it decodes as that runtime's; its code is not checked)"
+        )
+    };
     for owner in ["0x140001090", "0x1400010a0"] {
         let (status, text) = answer(owner);
         assert_eq!(status, "complete", "{owner}: {text}");
+        assert!(
+            text.contains(&assumed("__CxxFrameHandler3").replace("{}", "140001030")),
+            "{owner}: {text}"
+        );
     }
     for (owner, continuation, value) in [
         ("0x1400010c0", "0x1400010ce", "0xffffffff"),
@@ -852,10 +862,15 @@ fn language_handlers_linked_in_are_identified_by_their_owners_data() {
             "{text}"
         );
         assert!(text.contains(&format!("    return {value};\n")), "{text}");
+        assert!(
+            text.contains(&assumed("__C_specific_handler").replace("{}", "140001040")),
+            "{text}"
+        );
     }
     for owner in ["0x140001100", "0x140001110"] {
         let (status, text) = answer(owner);
         assert_eq!(status, "partial", "{owner}: {text}");
+        assert!(!text.contains("reads its data as"), "{owner}: {text}");
     }
 }
 

@@ -182,6 +182,33 @@ pub enum AssumptionKind {
     /// A store-exclusive retried until it succeeds (LDXR/STXR loop) is the
     /// store of its successful iteration, with status 0; see `atomic`.
     ExclusiveStoreSucceeds,
+    /// The PE x64 language handler at `handler`, which no name identifies
+    /// and whose code is not checked, reads its handler data as `runtime`
+    /// does: the data of every function that names it decodes as that
+    /// runtime's (`image::pe_eh::kinds`, identification by owners' data).
+    LanguageHandlerByData {
+        handler: u64,
+        runtime: RuntimeHandler,
+    },
+}
+
+/// A runtime language handler of the Microsoft x64 exception model.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeHandler {
+    CxxFrameHandler3,
+    CxxFrameHandler4,
+    CSpecificHandler,
+}
+
+impl RuntimeHandler {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::CxxFrameHandler3 => "__CxxFrameHandler3",
+            Self::CxxFrameHandler4 => "__CxxFrameHandler4",
+            Self::CSpecificHandler => "__C_specific_handler",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

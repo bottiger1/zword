@@ -6670,6 +6670,19 @@ impl Printer<'_> {
         {
             parts.push("retried exclusive stores succeed".to_owned());
         }
+        if let Some((handler, runtime)) = function.assumptions.iter().find_map(|known| match known
+            .kind
+        {
+            super::hir::AssumptionKind::LanguageHandlerByData { handler, runtime } => {
+                Some((handler, runtime))
+            }
+            _ => None,
+        }) {
+            parts.push(format!(
+                "the language handler sub_{handler:x} reads its data as {} does (the data of the functions that name it decodes as that runtime's; its code is not checked)",
+                runtime.name()
+            ));
+        }
         if !self.tree.hidden_saves.is_empty() {
             parts.push(format!(
                 "saves of {} not shown",

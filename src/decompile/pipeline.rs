@@ -119,6 +119,37 @@ pub struct GraphSideInfo {
     /// (`pad_entry::apply`). Not stored.
     #[serde(skip)]
     pub(crate) pad_entry: Option<super::pad_entry::Entry>,
+    /// The PE x64 language handler that only its owners' data identifies,
+    /// and the runtime handler it is taken to be (from the graph's handler
+    /// provenance warning). Not stored.
+    #[serde(skip)]
+    pub(crate) handler_by_data: Option<(u64, super::hir::RuntimeHandler)>,
+}
+
+/// The handler a graph's provenance warning says only its owners' data
+/// identifies (`image::pe_eh::kinds::identify_by_owner_data`): the address
+/// written before "identified by its owners' data" and the runtime named
+/// after "taken to be".
+fn handler_by_data(warnings: &[String]) -> Option<(u64, super::hir::RuntimeHandler)> {
+    use super::hir::RuntimeHandler;
+    let provenance = warnings
+        .iter()
+        .find_map(|warning| warning.strip_prefix(crate::analysis::HANDLER_PROVENANCE_PREFIX))?;
+    let (before, after) = provenance.split_once("identified by its owners' data")?;
+    let hex = &before[before.rfind("0x")? + 2..];
+    let end = hex
+        .find(|c: char| !c.is_ascii_hexdigit())
+        .unwrap_or(hex.len());
+    let handler = u64::from_str_radix(&hex[..end], 16).ok()?;
+    let name = after.split_once("taken to be ")?.1;
+    let runtime = [
+        RuntimeHandler::CxxFrameHandler3,
+        RuntimeHandler::CxxFrameHandler4,
+        RuntimeHandler::CSpecificHandler,
+    ]
+    .into_iter()
+    .find(|runtime| name.starts_with(&format!("{} ", runtime.name())))?;
+    Some((handler, runtime))
 }
 
 /// Warnings of a partial graph whose cause is visible in the HIR itself.
@@ -250,6 +281,7 @@ impl GraphSideInfo {
             protected_calls: Vec::new(),
             landing_pad: false,
             pad_entry: None,
+            handler_by_data: handler_by_data(&graph.warnings),
         }
     }
 
@@ -1440,6 +1472,13 @@ fn call_shapes(
     objc_arc_calls: &std::collections::BTreeMap<u64, calls::ObjcArcRegister>,
     arc_contracts: bool,
 ) {
+    if let Some((handler, runtime)) = side.and_then(|side| side.handler_by_data) {
+        let kind = hir::AssumptionKind::LanguageHandlerByData { handler, runtime };
+        if !function.assumptions.iter().any(|known| known.kind == kind) {
+            let id = function.assumptions.len() as super::origin::AssumptionId;
+            function.assumptions.push(hir::Assumption { id, kind });
+        }
+    }
     calls::prepare(function, side);
     super::structure_tail::indirect_tail_calls(function, side);
     super::structure_tail::fragment_exits(function, side);
