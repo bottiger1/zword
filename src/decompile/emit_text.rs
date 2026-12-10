@@ -5129,8 +5129,22 @@ impl Printer<'_> {
             }
             Terminator::TailCall { site, .. } => {
                 // In a `void` function (readable-declarations layer) the
-                // call is a statement and `return;` follows it.
-                let statement = self.void_tail_calls;
+                // call is a statement and `return;` follows it. In one that
+                // returns a vector type, so is a call of another function,
+                // whose declared result C would not convert to the vector:
+                // the return gives what the callee left in XMM0.
+                let vector = match self.header_lane.filter(|_| self.floats) {
+                    Some((FloatLane::Register, Some(domain)))
+                        if self
+                            .calls
+                            .of_block(block)
+                            .is_none_or(|call| call.target != Some(function.entry)) =>
+                    {
+                        Some(domain)
+                    }
+                    _ => None,
+                };
+                let statement = self.void_tail_calls || vector.is_some();
                 if !statement {
                     self.token(line, "return", TokenKind::Keyword, origin, Basis::Assumed);
                     line.text.push(' ');
@@ -5155,6 +5169,11 @@ impl Printer<'_> {
                 if statement {
                     line.text.push_str("; ");
                     self.token(line, "return", TokenKind::Keyword, origin, Basis::Assumed);
+                }
+                if let Some(domain) = vector {
+                    line.text.push_str(" /*xmm0*/ (");
+                    line.text.push_str(domain.type_name());
+                    line.text.push_str(")__result_xmm0()");
                 }
                 line.text.push_str("; /* tail call */");
             }

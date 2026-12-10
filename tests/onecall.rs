@@ -1354,6 +1354,43 @@ fn the_readable_view_marks_its_guesses_and_leaves_the_default_text_alone() {
 }
 
 #[test]
+fn a_tail_call_in_a_function_returning_a_vector_returns_the_register() {
+    for (file, address, call) in [
+        ("tail.so", "0x13d0", "sub_13c0(?, /*xmm0*/ xmm1);"),
+        ("tail.dll", "0x180001010", "sub_180001000(/*xmm0*/ xmm1);"),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/vector_tail")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-vector-tail-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", false);
+        let row = rows
+            .iter()
+            .find(|row| row.0 == address)
+            .unwrap_or_else(|| panic!("{file}: no row {address}"));
+        assert_eq!(row.1, "complete", "{file}: {}", row.2);
+        // The callee returns a float, which C does not convert to the
+        // `__m128` the function returns: the call is a statement and the
+        // return gives the whole register the callee left.
+        assert!(
+            row.2.contains("/*xmm0*/ __m128 scale("),
+            "{file}: {}",
+            row.2
+        );
+        assert!(
+            row.2.contains(&format!(
+                "{call} return /*xmm0*/ (__m128)__result_xmm0(); /* tail call */"
+            )),
+            "{file}: {}",
+            row.2
+        );
+    }
+}
+
+#[test]
 fn conversions_to_int_read_as_signed_print_one_cast() {
     for (file, [below, whole, halve, widen, pass]) in [
         (
