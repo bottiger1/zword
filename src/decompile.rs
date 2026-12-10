@@ -72,6 +72,7 @@ pub mod objc_messages;
 mod objc_messages_tests;
 pub mod origin;
 pub mod pac;
+pub(crate) mod pad_entry;
 #[cfg(test)]
 mod partial_causes_tests;
 pub(crate) mod pe_catch;

@@ -77,3 +77,24 @@ extern "C" int whole(int value, int *counter) try {
 } catch (const Failure &) {
     return -6;
 }
+
+// Cleanups of objects in the frame, the inner one's going on in the
+// outer one's.
+struct Guard {
+    int *where;
+    ~Guard();
+};
+
+__attribute__((noinline)) Guard::~Guard() {
+    where[0] += 1;
+}
+
+extern "C" int guarded(int value, int *counter) {
+    Guard outer{counter};
+    note(counter, risky(value));
+    {
+        Guard inner{counter + 2};
+        note(counter, risky(value + 1));
+    }
+    return counter[1];
+}

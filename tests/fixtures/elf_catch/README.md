@@ -9,6 +9,7 @@ library, stripped). The build is reproducible.
 | `three_clauses` | one try block catching `const zoo::Animal &`, `const char *` and `...` |
 | `nested` | a try block inside another, the inner catch rethrowing (`throw;`) |
 | `whole` | a function-try-block |
+| `guarded` | two objects with destructors in the frame, the inner one's cleanup going on in the outer one's |
 
 `std::exception`'s type_info is an import (bound by an `R_X86_64_64`
 relocation); the others are defined in the object. Clang adds a catch of

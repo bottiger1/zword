@@ -9,6 +9,8 @@
 //! legacy SSA and renderer under the native profile's header and records
 //! which stage ran out.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{
@@ -33,6 +35,7 @@ use super::profile::{self, PassSet, SemanticProfile};
 use super::provenance::{self, Provenance};
 use super::ssa_build::{self, BuildError, BuildOptions, BuildStats};
 use super::summary::{self, FunctionSummary};
+use super::tokens::TokenKind;
 use super::try_regions;
 use super::{
     Decompilation, DecompilationStatus, listing, render, render_with_call_site_evidence, simplify,
@@ -103,6 +106,19 @@ pub struct GraphSideInfo {
     /// for the build at hand, and not stored.
     #[serde(skip)]
     pub(crate) float_sites: super::xmm_results::Sites,
+    /// The calls of an x86-64 ELF function's body an exception table
+    /// protects (`pe_catch::protected_calls`), at which the build records
+    /// the preserved registers. Not stored.
+    #[serde(skip)]
+    pub(crate) protected_calls: Vec<u64>,
+    /// The routine is an x86-64 ELF landing pad's, or code only such pads
+    /// reach: it lists no register parameters (`pad_entry`). Not stored.
+    #[serde(skip)]
+    pub(crate) landing_pad: bool,
+    /// What a landing pad's routine starts with, in its function's terms
+    /// (`pad_entry::apply`). Not stored.
+    #[serde(skip)]
+    pub(crate) pad_entry: Option<super::pad_entry::Entry>,
 }
 
 /// Warnings of a partial graph whose cause is visible in the HIR itself.
@@ -229,6 +245,9 @@ impl GraphSideInfo {
                 })
                 .collect(),
             float_sites: Default::default(),
+            protected_calls: Vec::new(),
+            landing_pad: false,
+            pad_entry: None,
         }
     }
 
@@ -246,6 +265,7 @@ impl GraphSideInfo {
             if profile.has_terminal_noreturn_abi() {
                 side.terminal_noreturn_zero_args = terminal_noreturn_zero_args(graph, callees);
             }
+            side.protected_calls = pe_catch::protected_calls(graph);
             if profile.renders_pe_catch_continuations() && pe_catch::has_continuations(graph) {
                 // The continuations are rendered after the body
                 // (`with_exception_continuations`), each with the warnings
@@ -491,6 +511,12 @@ pub struct Emitted {
     pub calls: CallTable,
     pub summary: FunctionSummary,
     pub tree: Tree,
+    /// The number the text gives each variable of the tree, or 0.
+    pub var_numbers: Vec<u32>,
+    /// The register parameters the header shows: variable, name, type.
+    pub params_shown: Vec<(hir::VarId, String, String)>,
+    /// The type the text declares each variable of the tree with.
+    pub var_types: Vec<Option<String>>,
     pub stats: EmitStats,
     /// The library types the text was printed with (`library_types`).
     pub types: Option<super::library_types::Typing>,
@@ -770,17 +796,180 @@ fn with_exception_continuations(
         .iter()
         .map(|line| line.text.len() + 1)
         .sum();
-    for section in sections {
+    // What the function's protected calls leave in the preserved
+    // registers, as its text shows it (`pad_entry`).
+    let (mut observed, last_var) = match (output.ssa.hir(), output.emitted.as_deref()) {
+        (Some(function), Some(emitted))
+            if sections.iter().any(|section| !section.sites.is_empty()) =>
+        {
+            let text = super::pad_entry::Text {
+                function,
+                tree: &emitted.tree,
+                var_numbers: &emitted.var_numbers,
+                var_types: &emitted.var_types,
+                params_shown: &emitted.params_shown,
+            };
+            (text.observed(), text.last_var_number())
+        }
+        _ => Default::default(),
+    };
+    // Each routine is built once the routines that go on in it are, so
+    // that it starts with what they leave it (`pad_entry::exits`).
+    let mut sections = sections;
+    let count = sections.len();
+    let exits_to: Vec<Vec<u64>> = sections
+        .iter()
+        .map(|section| match &section.graph {
+            Ok(graph) => pe_catch::routine_exits(&graph.warnings)
+                .into_iter()
+                .map(|(start, _)| start)
+                .collect(),
+            Err(_) => Vec::new(),
+        })
+        .collect();
+    // The protected calls of each routine: those of its code whose
+    // exceptions go to a landing pad (`pad_entry::observed_in`).
+    let all_sites: BTreeSet<u64> = sections
+        .iter()
+        .flat_map(|section| section.sites.iter().copied())
+        .collect();
+    let calls_of: Vec<Vec<u64>> = sections
+        .iter()
+        .map(|section| match &section.graph {
+            Ok(graph) => {
+                let mut calls: Vec<u64> = graph
+                    .blocks
+                    .iter()
+                    .flat_map(|block| &block.instructions)
+                    .map(|instruction| instruction.address)
+                    .filter(|address| all_sites.contains(address))
+                    .collect();
+                calls.sort_unstable();
+                calls.dedup();
+                calls
+            }
+            Err(_) => Vec::new(),
+        })
+        .collect();
+    let mut order = Vec::with_capacity(count);
+    let mut done = vec![false; count];
+    while order.len() < count {
+        let before = order.len();
+        for index in 0..count {
+            let section = &sections[index];
+            let waits = (0..count).any(|other| {
+                !done[other]
+                    && other != index
+                    && (exits_to[other].contains(&section.address)
+                        || section
+                            .sites
+                            .iter()
+                            .any(|site| calls_of[other].binary_search(site).is_ok()))
+            });
+            if !done[index] && !waits {
+                done[index] = true;
+                order.push(index);
+            }
+        }
+        if order.len() == before {
+            // Routines that go on in each other: the rest as listed.
+            for (index, done) in done.iter_mut().enumerate() {
+                if !*done {
+                    *done = true;
+                    order.push(index);
+                }
+            }
+        }
+    }
+    let mut prepared: Vec<Prepared> = (0..count).map(|_| Prepared::Cancelled).collect();
+    let mut left: Vec<BTreeMap<u64, Vec<(String, super::pad_entry::Held)>>> =
+        vec![BTreeMap::new(); count];
+    for &index in &order {
+        if super::cancel::ambient_cancelled() {
+            continue;
+        }
+        let section = &mut sections[index];
+        let address = section.address;
+        let graph = match std::mem::replace(&mut section.graph, Err(String::new())) {
+            Ok(graph) => graph,
+            Err(reason) => {
+                prepared[index] = Prepared::Failed(reason);
+                continue;
+            }
+        };
+        let ir = lift_function_for_schema(&graph, profile.ir_schema);
+        let mut side = GraphSideInfo::for_semantics(&graph, profile, callees);
+        let landing_pad = graph.format == "elf";
+        drop(graph);
+        // What the unwinder gives a pad, and what the routines that go on
+        // in this one leave it: every way in must agree.
+        let from_calls =
+            (!section.sites.is_empty()).then(|| super::pad_entry::join(&observed, &section.sites));
+        if let Some(side) = side.as_mut() {
+            side.protected_calls = calls_of[index].clone();
+        }
+        let enterers: Vec<Option<&Vec<(String, super::pad_entry::Held)>>> = (0..count)
+            .filter(|&other| exits_to[other].contains(&address))
+            .map(|other| left[other].get(&address))
+            .collect();
+        let from_routines = (!enterers.is_empty()).then(|| super::pad_entry::join_exits(&enterers));
+        let registers = match (from_calls, from_routines) {
+            (Some(calls), Some(routines)) => calls.zip(routines).map(|(mut calls, routines)| {
+                calls.retain(|entry| routines.contains(entry));
+                calls
+            }),
+            (Some(joined), None) | (None, Some(joined)) => joined,
+            (None, None) => None,
+        };
+        let mut entry = registers
+            .filter(|registers| !registers.is_empty())
+            .map(|registers| super::pad_entry::Entry {
+                registers,
+                var_number_base: last_var,
+            });
+        if let Some(side) = side.as_mut() {
+            side.landing_pad = landing_pad;
+            side.pad_entry = entry.clone();
+        }
+        let again = entry
+            .as_ref()
+            .filter(|entry| !entry.names().is_empty())
+            .map(|_| (ir.clone(), side.clone()));
+        let mut routine = run_lifted(ir, side, profile, callees);
+        // A name the routine prints for one of its own values as well is
+        // left out, and the routine rendered again without it.
+        if let (Some((ir, mut side)), Some(given)) = (again, entry.as_ref()) {
+            let clashes = super::pad_entry::clashes(&routine.decompilation.lines, given);
+            if !clashes.is_empty() {
+                let fewer = given.without(&clashes);
+                if let Some(side) = side.as_mut() {
+                    side.pad_entry = Some(fewer.clone());
+                }
+                entry = Some(fewer);
+                routine = run_lifted(ir, side, profile, callees);
+            }
+        }
+        if let Some(function) = routine.ssa.hir() {
+            left[index] = super::pad_entry::exits(function, entry.as_ref());
+            for (call, held) in super::pad_entry::observed_in(function, entry.as_ref()) {
+                match observed.get_mut(&call) {
+                    Some(known) => known.retain(|entry| held.contains(entry)),
+                    None => {
+                        observed.insert(call, held);
+                    }
+                }
+            }
+        }
+        if landing_pad {
+            section.notes.push(super::pad_entry::note(entry.as_ref()));
+        }
+        let named = entry.map(|entry| entry.names()).unwrap_or_default();
+        prepared[index] = Prepared::Ran(Box::new(routine), named);
+    }
+    for (section, prepared) in sections.into_iter().zip(prepared) {
         let address = section.address;
         for reason in section.open {
             output.decompilation.unknown(Some(address), reason);
-        }
-        if super::cancel::ambient_cancelled() {
-            output.decompilation.unknown(
-                Some(address),
-                "exception continuation is not rendered: cancelled at a stage boundary",
-            );
-            continue;
         }
         let not_rendered = |output: &mut Output, reason: &str| {
             if output.decompilation.lines.len() + 1 < super::MAX_LINES {
@@ -793,17 +982,20 @@ fn with_exception_continuations(
                 format!("exception continuation is not rendered: {reason}"),
             );
         };
-        let graph = match section.graph {
-            Ok(graph) => graph,
-            Err(reason) => {
+        let (routine, named) = match prepared {
+            Prepared::Cancelled => {
+                output.decompilation.unknown(
+                    Some(address),
+                    "exception continuation is not rendered: cancelled at a stage boundary",
+                );
+                continue;
+            }
+            Prepared::Failed(reason) => {
                 not_rendered(&mut output, &reason);
                 continue;
             }
+            Prepared::Ran(routine, named) => (*routine, named),
         };
-        let ir = lift_function_for_schema(&graph, profile.ir_schema);
-        let side = GraphSideInfo::for_semantics(&graph, profile, callees);
-        drop(graph);
-        let routine = run_lifted(ir, side, profile, callees);
         if routine.fallback.is_some()
             || matches!(
                 routine.decompilation.status,
@@ -846,10 +1038,25 @@ fn with_exception_continuations(
             .lines
             .extend(routine.lines.into_iter().map(|mut line| {
                 // The tokens index the routine's own provenance document,
-                // which is not stored.
-                line.tokens = Vec::new();
+                // which is not stored. Those of the function's own names
+                // stay, citing nothing, so that read-time layers see every
+                // place the function's text names them.
+                let text = &line.text;
+                line.tokens.retain(|token| {
+                    matches!(token.kind, TokenKind::Param | TokenKind::Local)
+                        && text
+                            .get(
+                                token.start as usize..token.start as usize + usize::from(token.len),
+                            )
+                            .is_some_and(|word| named.contains(word))
+                });
+                for token in &mut line.tokens {
+                    token.origin = super::origin::EMPTY_ORIGIN;
+                    token.origin_truncated = false;
+                }
                 if line.text.contains(&from) {
                     line.text = line.text.replace(&from, &to);
+                    line.tokens = Vec::new();
                 }
                 line
             }));
@@ -885,6 +1092,14 @@ fn with_exception_continuations(
         }
     }
     output
+}
+
+/// A routine of `with_exception_continuations`, built before the text is
+/// put together.
+enum Prepared {
+    Cancelled,
+    Failed(String),
+    Ran(Box<Output>, BTreeSet<String>),
 }
 
 /// The protected regions of the function's exception tables, for a
@@ -1068,6 +1283,10 @@ fn run_lifted(
     let options = BuildOptions {
         call_results: profile.passes.contains(PassSet::CALLS),
         aarch64_ccmp_flags: profile.has_readable_structure(),
+        observe_preserved: side
+            .as_ref()
+            .map(|side| side.protected_calls.clone())
+            .unwrap_or_default(),
         ..BuildOptions::default()
     };
     let mut output = native(ir, side, profile, &options, callees);
@@ -1395,6 +1614,11 @@ pub(crate) fn native(
     match built {
         Ok(build) => {
             let mut function = build.function;
+            // A landing pad's routine starts in its function's frame, with
+            // what the function's text names there (`pad_entry`).
+            if let Some(entry) = side.as_ref().and_then(|side| side.pad_entry.as_ref()) {
+                super::pad_entry::apply(&mut function, entry);
+            }
             if calls_pass {
                 if only_assumed_calls_are_inexact(&ir, side.as_ref()) {
                     function
@@ -1569,6 +1793,14 @@ pub(crate) fn native(
                     // Its tail calls hand on no result either.
                     summary.returns = summary::Returns::Nothing;
                 }
+                if side.as_ref().is_some_and(|side| side.landing_pad) {
+                    // No caller passes a landing pad's routine anything in a
+                    // register: the unwinder defines only the preserved
+                    // registers, the exception object and the selector.
+                    summary
+                        .params
+                        .retain(|param| !matches!(param.place, summary::ParamPlace::Register(_)));
+                }
                 summary.name = callees
                     .name(function.entry)
                     .map(|name| super::callees::c_identifier(&name));
@@ -1667,6 +1899,9 @@ pub(crate) fn native(
                             calls: table,
                             summary,
                             tree: result.tree,
+                            var_numbers: result.var_numbers,
+                            params_shown: result.params_shown,
+                            var_types: result.var_types,
                             stats: result.stats,
                             types,
                         }));

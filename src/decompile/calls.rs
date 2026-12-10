@@ -2251,6 +2251,7 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
                 mem,
                 link_address: None,
                 assumption: Some(assumption),
+                preserved: Vec::new(),
             }),
             values: kept,
         };

@@ -45,7 +45,7 @@ use super::confidence::Confidence;
 use super::emit::{self, Cond, EmitError, Kind, Node, Stmt, SwitchCase, Tree, TreeStats, VarIx};
 use super::hir::{
     BlockId, BlockKind, Class, CondCode, Elimination, Fate, Function, IntrinsicDef, IssueKind, Op,
-    Pred, RetLoc, Target, Terminator, ValueId, X86Cc,
+    Pred, RetLoc, Target, Terminator, ValueId, VarId, X86Cc,
 };
 use super::limits::Budget;
 use super::listing::issue_reason;
@@ -98,6 +98,13 @@ pub struct EmitStats {
 pub struct Emitted {
     pub decompilation: Decompilation,
     pub tree: Tree,
+    /// The number the text gives each variable of the tree (`v<n>`), or 0
+    /// for one it does not print.
+    pub var_numbers: Vec<u32>,
+    /// The register parameters the header shows: variable, name, type.
+    pub params_shown: Vec<(VarId, String, String)>,
+    /// The type the text declares each variable of the tree with.
+    pub var_types: Vec<Option<String>>,
     /// Instructions no token cites, with what became of each.
     pub elided: Vec<(InsnIx, Elimination)>,
     pub stats: EmitStats,
@@ -571,6 +578,10 @@ struct Printer<'a> {
     /// Printed number of each variable, or zero.
     names: Vec<u32>,
     next_name: u32,
+    /// The register parameters the header shows: variable, name, type.
+    params_shown: Vec<(VarId, String, String)>,
+    /// The type each variable is declared with, once declared.
+    var_types: Vec<Option<String>>,
     declared: Vec<bool>,
     /// Variables declared at the top of the function because some
     /// statement outside the block of their first assignment names them.
@@ -956,6 +967,7 @@ impl Printer<'_> {
                 .map(str::to_owned)
                 .or(inferred.clone())
                 .unwrap_or_else(|| self.type_of(info.bits, info.class));
+            self.var_types[var as usize] = Some(name.clone());
             let basis = if typed.is_some() || inferred.is_some() {
                 Basis::Assumed
             } else {
@@ -1039,6 +1051,22 @@ impl Printer<'_> {
             && !matches!(self.tree.kind.get(id as usize), Some(Kind::Leaf) | None)
     }
 
+    /// A leaf where an operand of precedence `min` is: one printed with a
+    /// conversion (`pad_entry`) is parenthesised where that binds too
+    /// loosely.
+    fn converted_leaf(&mut self, line: &mut Line, id: ValueId, min: u8) {
+        let parens = min > UNARY
+            && matches!(self.function.value(id).op, Op::LiveIn(var)
+                if self.function.entry_names.iter().any(|(named, _, converted)| *named == var && *converted));
+        if parens {
+            line.text.push('(');
+        }
+        self.leaf(line, id);
+        if parens {
+            line.text.push(')');
+        }
+    }
+
     fn leaf(&mut self, line: &mut Line, id: ValueId) {
         let function = self.function;
         let calls = self.calls;
@@ -1066,6 +1094,33 @@ impl Printer<'_> {
                     _ => literal(*constant & mask(value.bits)),
                 };
                 self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
+            }
+            Op::LiveIn(var)
+                if let Some((_, name, converted)) =
+                    function.entry_names.iter().find(|(named, ..)| named == var) =>
+            {
+                if *converted {
+                    self.cast(line, id, "uint64_t");
+                }
+                // A value of the function this routine is part of, by the
+                // name that function's text gives it (`pad_entry`).
+                let number = name
+                    .strip_prefix('v')
+                    .and_then(|number| number.parse::<u32>().ok());
+                let kind = if number.is_some() {
+                    TokenKind::Local
+                } else {
+                    TokenKind::Param
+                };
+                self.token_with(
+                    line,
+                    name,
+                    kind,
+                    value.origin,
+                    value.basis,
+                    number.map(|id| EntityRef::Variable { id }),
+                    None,
+                );
             }
             Op::LiveIn(var) => {
                 let name = self
@@ -1175,7 +1230,7 @@ impl Printer<'_> {
             self.var_read(line, var, id);
         } else if self.function.value(id).op.is_leaf() {
             if !(self.bits(id) == 128 && self.vector_operation(line, id)) {
-                self.leaf(line, id);
+                self.converted_leaf(line, id, min);
             }
         } else {
             self.operation(line, id, min);
@@ -2237,7 +2292,9 @@ impl Printer<'_> {
         let value = function.value(id);
         let bits = value.bits;
         match &value.op {
-            Op::Const(_) | Op::LiveIn(_) | Op::Unknown { .. } => self.leaf(line, id),
+            Op::Const(_) | Op::LiveIn(_) | Op::Unknown { .. } => {
+                self.converted_leaf(line, id, min);
+            }
             Op::Bin(op, a, b) => {
                 // C's operators read a 128-bit value as `uint128_t`.
                 let outer = std::mem::replace(&mut self.integer128, bits == 128);
@@ -6707,7 +6764,7 @@ impl Printer<'_> {
                     .map(|param| type_name(param.bits)),
                 _ => None,
             };
-            line.text.push_str(if float {
+            let ty = if float {
                 match param.place {
                     ParamPlace::Register(var) => self.vector_param_type(var),
                     _ => None,
@@ -6715,13 +6772,19 @@ impl Printer<'_> {
                 .unwrap_or("uint128_t")
             } else {
                 typed.or(inferred.as_deref()).unwrap_or(scalar_type)
-            });
+            };
+            line.text.push_str(ty);
             if !line.text.ends_with('*') {
                 line.text.push(' ');
             }
+            let name = renamed.unwrap_or(&param.name);
+            if let ParamPlace::Register(var) = param.place {
+                self.params_shown
+                    .push((var, name.to_owned(), ty.to_owned()));
+            }
             self.token(
                 &mut line,
-                renamed.unwrap_or(&param.name),
+                name,
                 TokenKind::Param,
                 EMPTY_ORIGIN,
                 Basis::Assumed,
@@ -7053,6 +7116,15 @@ impl Printer<'_> {
                 Some(_) => names.into_iter().map(|name| vec![name]).collect(),
                 None => vec![names],
             };
+            let spelled = ty.clone().unwrap_or_else(|| self.type_of(bits, class));
+            for (var, &number) in self.names.iter().enumerate() {
+                if number != 0
+                    && self.top_declared[var]
+                    && groups.iter().flatten().any(|&name| name == number)
+                {
+                    self.var_types[var] = Some(spelled.clone());
+                }
+            }
             for names in groups {
                 let mut line = Line::new(1);
                 match &ty {
@@ -7531,7 +7603,9 @@ fn emit_with(
             precise_noreturn: profile.has_precise_noreturn(),
             qualified_abi_header: profile.has_qualified_abi_header(),
             names: vec![0; tree.vars.len()],
-            next_name: 0,
+            next_name: function.var_number_base,
+            params_shown: Vec::new(),
+            var_types: vec![None; tree.vars.len()],
             declared: vec![false; tree.vars.len()],
             hoisted,
             // Block zero is the function body, which never ends.
@@ -7671,6 +7745,8 @@ fn emit_with(
         orphans,
         orphan_joins,
         names,
+        params_shown,
+        var_types,
         ..
     } = printer;
     let mut library_types = rendered
@@ -8010,6 +8086,9 @@ fn emit_with(
         Emitted {
             decompilation: result,
             tree,
+            var_numbers: names,
+            params_shown,
+            var_types,
             elided,
             stats,
         },

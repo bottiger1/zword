@@ -162,6 +162,11 @@ pub(crate) struct Section {
     /// x86-64 ELF landing pad whose call-site rows were all decoded. The
     /// function's status is then that of its body.
     pub own_status: bool,
+    /// The call instructions whose exceptions go to this x86-64 ELF
+    /// landing pad, ascending: the protected calls the function's body
+    /// records preserved registers at (`pad_entry`). Empty for any other
+    /// routine.
+    pub sites: Vec<u64>,
 }
 
 /// The filter word of a C scope record (`BeginAddress`, `EndAddress`,
@@ -257,6 +262,7 @@ pub(super) fn sections(graph: &FunctionGraph) -> Vec<Section> {
                 graph,
                 open,
                 own_status: false,
+                sites: Vec::new(),
             }
         })
         .collect()
@@ -346,6 +352,13 @@ pub(crate) fn elf_sections(graph: &FunctionGraph) -> Vec<Section> {
         .iter()
         .enumerate()
         .map(|(index, (&address, name))| {
+            let sites = if pads.contains(&address) {
+                calls_in(graph.blocks.iter().chain(&cleanup.blocks), cleanup, |row| {
+                    row.landing_pad == Some(address)
+                })
+            } else {
+                Vec::new()
+            };
             let graph = if index >= MAX_ELF_PADS {
                 Err(format!(
                     "the function has more than {MAX_ELF_PADS} landing pads"
@@ -389,6 +402,7 @@ pub(crate) fn elf_sections(graph: &FunctionGraph) -> Vec<Section> {
                 graph,
                 open: Vec::new(),
                 own_status: decoded,
+                sites,
             }
         })
         .collect();
@@ -419,10 +433,53 @@ pub(crate) fn elf_sections(graph: &FunctionGraph) -> Vec<Section> {
                     .cloned()
                     .unwrap_or_else(|| format!("0x{start:x}")))
             ),
-            "// inferred: it runs in this function's frame after the code of those routines; any register it reads before writing is what that code left, shown by its name; frame slots are read through the registers that address the frame".to_owned(),
+            "// inferred: it runs in this function's frame after the code of those routines"
+                .to_owned(),
         ];
     }
     sections
+}
+
+/// The call instructions of `blocks` that lie in a protected range of a
+/// call-site row `row` selects, ascending.
+fn calls_in<'b>(
+    blocks: impl Iterator<Item = &'b Block>,
+    cleanup: &ExceptionCleanup,
+    row: impl Fn(&crate::analysis::ExceptionCallSite) -> bool,
+) -> Vec<u64> {
+    let ranges: Vec<(u64, u64)> = cleanup
+        .evidence
+        .call_sites
+        .iter()
+        .filter(|candidate| row(candidate))
+        .map(|row| (row.protected_start, row.protected_end))
+        .collect();
+    let mut calls: Vec<u64> = blocks
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| {
+            instruction.flow == "call"
+                && ranges
+                    .iter()
+                    .any(|&(start, end)| (start..end).contains(&instruction.address))
+        })
+        .map(|instruction| instruction.address)
+        .collect();
+    calls.sort_unstable();
+    calls.dedup();
+    calls
+}
+
+/// The calls of an x86-64 ELF function's own body whose exceptions go to
+/// a landing pad, ascending: where its build records the preserved
+/// registers (`ssa_build::BuildOptions::observe_preserved`). Empty for any
+/// other graph.
+pub(crate) fn protected_calls(graph: &FunctionGraph) -> Vec<u64> {
+    match elf_cleanup(graph) {
+        Some(cleanup) => calls_in(graph.blocks.iter(), cleanup, |row| {
+            row.landing_pad.is_some()
+        }),
+        None => Vec::new(),
+    }
 }
 
 /// The other routines a routine's warnings say it continues in: start
@@ -524,7 +581,7 @@ fn elf_notes(cleanup: &ExceptionCleanup, address: u64, region: Option<String>) -
             chains.len() - MAX_LISTED
         ));
     }
-    notes.push("// inferred: the unwinder enters it in this function's frame with the exception object in rax and its type selector in rdx; any other register it reads before writing is what the call left, shown by its name; frame slots are read through the registers that address the frame".to_owned());
+    notes.push("// inferred: the unwinder enters it in this function's frame with the exception object in rax and its type selector in rdx".to_owned());
     notes
 }
 

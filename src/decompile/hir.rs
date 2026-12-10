@@ -573,6 +573,14 @@ pub struct CallSite {
     /// The convention is an assumption about the callee.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assumption: Option<AssumptionId>,
+    /// What the registers the convention preserves and the stack pointer
+    /// hold before a call an exception table protects (x86-64 ELF): the
+    /// state its landing pad starts in. Observations only: they are no
+    /// operands, so nothing counts them as uses and dead-code elimination
+    /// may remove what only they name, which leaves `ValueId::MAX`.
+    /// Passes that renumber or forward values update them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserved: Vec<Arg>,
 }
 
 impl CallSite {
@@ -589,6 +597,10 @@ impl CallSite {
         }
         self.args.iter_mut().for_each(|arg| apply(&mut arg.value));
         apply(&mut self.mem);
+        self.preserved
+            .iter_mut()
+            .filter(|arg| arg.value != ValueId::MAX)
+            .for_each(|arg| apply(&mut arg.value));
     }
 }
 
@@ -1127,6 +1139,18 @@ pub struct Function {
     /// scalar. Not stored.
     #[serde(skip)]
     pub vector_result_read: bool,
+    /// Names the text gives the entry values of some variables instead of
+    /// their own (`pad_entry`): an x86-64 ELF landing pad's routine shows
+    /// what its function's text calls the values those registers hold
+    /// there, converted to `uint64_t` where the flag is set. Such a
+    /// variable is no parameter. Not stored.
+    #[serde(skip)]
+    pub entry_names: Vec<(VarId, String, bool)>,
+    /// The number after which the text numbers its variables (`v<n>`):
+    /// a landing pad's routine that names variables of its function's
+    /// text numbers its own after them. Not stored.
+    #[serde(skip)]
+    pub var_number_base: u32,
     /// The width of the integer result when it is narrower than the return
     /// register: every return shows a `setcc` byte written over the x87
     /// status word FNSTSW AX left there (`x87_results::narrow_status_returns`),

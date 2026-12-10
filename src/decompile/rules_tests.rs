@@ -60,6 +60,8 @@ impl Sketch {
                 fast_math: false,
                 vector_result_read: false,
                 integer_result_bits: None,
+                entry_names: Vec::new(),
+                var_number_base: 0,
             },
             block: 0,
             current: 0,

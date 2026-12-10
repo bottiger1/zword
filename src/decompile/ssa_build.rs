@@ -64,7 +64,16 @@ pub struct BuildOptions {
     /// exactly the immediate NZCV (readable-structure layer). Without it
     /// the instruction is an intrinsic.
     pub aarch64_ccmp_flags: bool,
+    /// Call instructions, ascending, at which each call records what the
+    /// registers the System V AMD64 convention preserves and the stack
+    /// pointer hold (`CallSite::preserved`): the calls an x86-64 ELF
+    /// exception table protects. The registers are live there, as the
+    /// landing pad may read them.
+    pub observe_preserved: Vec<u64>,
 }
+
+/// The registers a call records in `CallSite::preserved`.
+pub(crate) const OBSERVED_PRESERVED: [&str; 7] = ["rsp", "rbx", "rbp", "r12", "r13", "r14", "r15"];
 
 impl Default for BuildOptions {
     fn default() -> Self {
@@ -74,6 +83,7 @@ impl Default for BuildOptions {
             observe_all_exits: false,
             call_results: false,
             aarch64_ccmp_flags: false,
+            observe_preserved: Vec::new(),
         }
     }
 }
@@ -757,6 +767,10 @@ trait Sink {
 
     fn var(&mut self, variable: &Variable) -> Result<VarId, Stop>;
     fn register(&mut self, root: &str) -> Result<VarId, Stop>;
+    /// A register the collection pass tracks, without tracking it.
+    fn tracked_register(&self, _root: &str) -> Option<VarId> {
+        None
+    }
     fn read(&mut self, var: VarId) -> Result<Val, Stop>;
     /// Read after the MIPS-I slot, before transferring to the callee.
     fn read_after_slot(&mut self, var: VarId) -> Result<Val, Stop>;
@@ -852,6 +866,9 @@ struct Lower<'s, S: Sink> {
     darwin_stack_check: Option<u64>,
     /// `BuildOptions::aarch64_ccmp_flags`.
     ccmp_flags: bool,
+    /// A call of this instruction records the preserved registers
+    /// (`BuildOptions::observe_preserved`).
+    observe: bool,
 }
 
 /// An add or subtract of two constants at `bits` whose A64 flags are
@@ -1890,6 +1907,21 @@ impl<S: Sink> Lower<'_, S> {
         } else {
             self.memory()?.1
         };
+        let mut preserved = Vec::new();
+        if self.observe {
+            for root in OBSERVED_PRESERVED {
+                if let Some(var) = self.sink.tracked_register(root)
+                    && let Some(value) = self.sink.peek(var)?
+                {
+                    preserved.push(Arg {
+                        loc: ArgLoc::Register(var),
+                        value: value.id,
+                        written: false,
+                        spare: false,
+                    });
+                }
+            }
+        }
         let assumption = convention.map(|convention| {
             self.sink
                 .issue(if convention == CallConvention::GoUnresolved {
@@ -1912,6 +1944,7 @@ impl<S: Sink> Lower<'_, S> {
                 mem: memory.id,
                 link_address,
                 assumption,
+                preserved,
             })),
             0,
             Class::Tuple,
@@ -3636,6 +3669,9 @@ struct Plan {
     /// Go's stack-growth call, whose continuation restarts the function:
     /// what follows it keeps nothing the call could have changed.
     restarts: bool,
+    /// A call here records the preserved registers
+    /// (`BuildOptions::observe_preserved`).
+    observe: bool,
 }
 
 const VECTOR_REGISTER_START: usize = 31;
@@ -4010,6 +4046,8 @@ impl<'a> Builder<'a> {
                 fast_math: false,
                 vector_result_read: false,
                 integer_result_bits: None,
+                entry_names: Vec::new(),
+                var_number_base: 0,
             },
             block_phis: vec![Vec::new(); blocks],
             phi_inputs: HashMap::new(),
@@ -4078,6 +4116,11 @@ impl<'a> Builder<'a> {
                     plan.darwin_stack_check =
                         self.darwin_stack_checks.get(&instruction.address).copied();
                 }
+                plan.observe = self
+                    .options
+                    .observe_preserved
+                    .binary_search(&instruction.address)
+                    .is_ok();
                 let mut recorder = Recorder {
                     vars: &mut self.vars,
                     budget: &mut self.budget,
@@ -4113,6 +4156,7 @@ impl<'a> Builder<'a> {
                         objc_arc_call: self.objc_arc_calls.get(&instruction.address).copied(),
                         darwin_stack_check: plan.darwin_stack_check,
                         ccmp_flags: self.options.aarch64_ccmp_flags,
+                        observe: false,
                     }
                     .full(instruction, self.ir.schema_version);
                     match result {
@@ -4141,6 +4185,7 @@ impl<'a> Builder<'a> {
                         objc_arc_call: None,
                         darwin_stack_check: None,
                         ccmp_flags: false,
+                        observe: false,
                     }
                     .unknown(instruction, reason);
                     match result {
@@ -4188,6 +4233,17 @@ impl<'a> Builder<'a> {
 
     /// Reads and bounds that depend on the complete variable set.
     fn resolve_late_reads(&mut self) -> Result<(), Stop> {
+        // A call that records the preserved registers reads every one of
+        // them the function tracks.
+        for plan in self.plans.iter_mut().filter(|plan| plan.observe) {
+            for root in OBSERVED_PRESERVED {
+                if let Some(var) = self.vars.lookup_register(root)
+                    && !plan.uses.contains(&var)
+                {
+                    plan.uses.push(var);
+                }
+            }
+        }
         // Go internal calls read every tracked register the ABI may pass.
         for (index, convention) in std::mem::take(&mut self.go_calls) {
             let plan = &mut self.plans[index as usize];
@@ -4909,6 +4965,7 @@ impl<'a> Builder<'a> {
                 }]
             );
             let ccmp_flags = self.options.aarch64_ccmp_flags;
+            let observe = plan.observe;
             let values = if unknowns != Unknowns::All {
                 Lower {
                     sink: self,
@@ -4918,6 +4975,7 @@ impl<'a> Builder<'a> {
                     objc_arc_call,
                     darwin_stack_check,
                     ccmp_flags,
+                    observe,
                 }
                 .full(instruction, schema_version)
             } else if failed {
@@ -4929,6 +4987,7 @@ impl<'a> Builder<'a> {
                     objc_arc_call: None,
                     darwin_stack_check: None,
                     ccmp_flags: false,
+                    observe: false,
                 }
                 .opaque(instruction, downgraded.unwrap_or("malformed effect"))
                 .map(|()| ControlValues::default())
@@ -4941,6 +5000,7 @@ impl<'a> Builder<'a> {
                     objc_arc_call: None,
                     darwin_stack_check: None,
                     ccmp_flags: false,
+                    observe,
                 }
                 .unknown(instruction, downgraded.unwrap_or("unmodeled instruction"))
             };
@@ -5607,6 +5667,10 @@ impl Sink for Builder<'_> {
         self.vars
             .lookup_register(root)
             .ok_or(Stop::Internal("renaming met a variable collection did not"))
+    }
+
+    fn tracked_register(&self, root: &str) -> Option<VarId> {
+        self.vars.lookup_register(root)
     }
 
     fn read(&mut self, var: VarId) -> Result<Val, Stop> {
