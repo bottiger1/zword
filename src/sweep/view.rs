@@ -180,6 +180,7 @@ impl<'a> Presenter<'a> {
                     session,
                     Tool::Decompile,
                     classes,
+                    self.layers.readable,
                     answer,
                     |answer| answer,
                 )

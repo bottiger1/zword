@@ -61,10 +61,13 @@ const NOTE: &str = "Virtual calls resolved from the class model (RTTI, vtables) 
 
 /// Add class facts to a one-call answer. `shape` turns the full answer
 /// into the requested detail.
+/// With `readable` (the `--readable` view), the class layer also types
+/// parameters by guesses (`fields::apply`), counted in `classes.readable`.
 pub fn finish(
     session: &Session<'_>,
     tool: Tool,
     enabled: bool,
+    readable: bool,
     answer: Value,
     shape: impl FnOnce(Value) -> Value,
 ) -> Value {
@@ -72,7 +75,7 @@ pub fn finish(
         return shape(answer);
     }
     let addition = match tool {
-        Tool::Decompile => decompile(session, &answer),
+        Tool::Decompile => decompile(session, &answer, readable),
         Tool::Callees => callees(session, &answer),
         Tool::Callers => callers(session, &answer),
         _ => None,
@@ -1616,7 +1619,7 @@ fn compute_record(
     })
 }
 
-fn decompile(session: &Session<'_>, answer: &Value) -> Option<Addition> {
+fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Addition> {
     let artifact = answer["decompilation"]["artifact_id"].as_str()?;
     let entry = parse_hex(&answer["address"])?;
     let offset = answer["offset"].as_u64()? as usize;
@@ -1710,13 +1713,43 @@ fn decompile(session: &Session<'_>, answer: &Value) -> Option<Addition> {
     }
     // The fields the function uses through `this`, as members of its
     // class's structure: only for the whole function.
+    // With --readable, also the parameters every caller passes an object
+    // of a class in (at its start), typed as guesses.
+    let guessed: Option<Vec<(u32, String)>> = readable.then(|| {
+        value
+            .as_ref()
+            .and_then(|value| value["parameters"].as_array())
+            .into_iter()
+            .flatten()
+            .filter(|row| row["basis"] == "callers" && row["subobject_offset"] == 0)
+            .filter_map(|row| {
+                Some((
+                    u32::try_from(row["parameter"].as_u64()?).ok()?,
+                    row["class"].as_str()?.to_owned(),
+                ))
+            })
+            .collect()
+    });
     if offset == 0
         && !texts.is_empty()
         && answer["next_offset"].is_null()
-        && let Some(fields) =
-            super::fields::apply(session, entry, &lines, &mut texts, &mut changed, !evidence)
+        && let Some(mut fields) = super::fields::apply(
+            session,
+            entry,
+            &lines,
+            &mut texts,
+            &mut changed,
+            !evidence,
+            guessed.as_deref(),
+        )
     {
         let value = value.get_or_insert_with(|| json!({"applied": true, "substitutions": 0}));
+        if let Some(readable) = fields
+            .as_object_mut()
+            .and_then(|fields| fields.remove("readable"))
+        {
+            value["readable"] = readable;
+        }
         value["fields"] = fields;
     }
     let mut addition = Addition {

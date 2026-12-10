@@ -42,7 +42,11 @@ use serde_json::{Value, json};
 
 use super::{ClassModel, virtual_calls};
 use crate::{
-    decompile::{SourceLine, tokens::TokenKind},
+    decompile::{
+        SourceLine,
+        guesses::{Candidate, Guesses, MARKER},
+        tokens::TokenKind,
+    },
     function_index::FunctionIndex,
     onecall::Session,
 };
@@ -1543,7 +1547,12 @@ pub fn show_full_definitions(full: bool) {
 }
 
 /// The text an access is shown as, and the field it names.
-fn access_text(layout: &Layout, access: &Access, address: bool) -> (String, Option<usize>) {
+fn access_text(
+    layout: &Layout,
+    access: &Access,
+    address: bool,
+    name: &str,
+) -> (String, Option<usize>) {
     let spelling = &access.spelling;
     let pointer = if spelling.ends_with('*') {
         format!("{spelling}*")
@@ -1561,7 +1570,7 @@ fn access_text(layout: &Layout, access: &Access, address: bool) -> (String, Opti
         let text = match field.members.iter().find(|member| member.ty == *spelling) {
             Some(member) => {
                 let amp = if address { "&" } else { "" };
-                format!("{amp}this->{}", member.name)
+                format!("{amp}{name}->{}", member.name)
             }
             None => {
                 let member = field
@@ -1569,7 +1578,7 @@ fn access_text(layout: &Layout, access: &Access, address: bool) -> (String, Opti
                     .iter()
                     .find(|member| Some(member.bytes) == bytes)
                     .unwrap_or(&field.members[0]);
-                format!("{star}({pointer})&this->{}", member.name)
+                format!("{star}({pointer})&{name}->{}", member.name)
             }
         };
         return (text, Some(index));
@@ -1580,7 +1589,7 @@ fn access_text(layout: &Layout, access: &Access, address: bool) -> (String, Opti
     if let Some(index) = inside {
         let field = &layout.fields[index];
         let text = format!(
-            "{star}({pointer})((uint8_t *)&this->{} + {})",
+            "{star}({pointer})((uint8_t *)&{name}->{} + {})",
             field.name(),
             access.offset - field.offset
         );
@@ -1591,7 +1600,10 @@ fn access_text(layout: &Layout, access: &Access, address: bool) -> (String, Opti
     } else {
         format!("+ {:#x}", access.offset)
     };
-    (format!("{star}({pointer})((uint8_t *)this {offset})"), None)
+    (
+        format!("{star}({pointer})((uint8_t *){name} {offset})"),
+        None,
+    )
 }
 
 /// Whether text that follows an expression applies a postfix operator to
@@ -1713,10 +1725,6 @@ fn names(text: &str, name: &str) -> bool {
     })
 }
 
-/// Show the fields the function at `entry` uses through `this` as members
-/// of its class's structure, in `texts` (the shown text of the stored
-/// `lines`, the whole function). The rows of `classes.fields`, with the
-/// definition lines the text prints before the function.
 /// The register [`apply`] shows as `this` of a class in the function at
 /// `entry` whose whole text is `lines`.
 pub(crate) fn class_register(
@@ -1743,6 +1751,34 @@ pub(crate) fn class_register(
     Some(register)
 }
 
+/// A parameter the layer declares as a pointer to a class's structure.
+struct Typing {
+    register: &'static str,
+    /// The name the text gives it: `this`, or the register's.
+    name: &'static str,
+    class: usize,
+    /// The `--readable` guess that chose the class, if one did.
+    guess: Option<Candidate>,
+}
+
+/// Candidate classes of a function several unrelated classes' vtables
+/// hold whose layouts a `--readable` guess compares.
+const MAX_GUESSED_CANDIDATES: usize = 16;
+
+/// Show the fields the function at `entry` uses through `this` as members
+/// of its class's structure, in `texts` (the shown text of the stored
+/// `lines`, the whole function). The rows of `classes.fields`, with the
+/// definition lines the text prints before the function.
+///
+/// With `readable` (the `--readable` view, `crate::decompile::guesses`),
+/// it also makes guesses, each marked `/*~*/` after the parameter:
+/// `this` of a function the model places in no class, when it stores the
+/// vtables of classes at offset 0 of it (the class every other one stored
+/// is a base of) or when the vtables of several unrelated classes hold it
+/// (the one whose fields more of its accesses fit than any other's; the
+/// others stay in the declaration's comment), and each parameter of
+/// `readable` (its number, from 1, and the class every caller passes an
+/// object of, at offset 0). The answer's `readable` counts them.
 pub(super) fn apply(
     session: &Session<'_>,
     entry: u64,
@@ -1750,15 +1786,18 @@ pub(super) fn apply(
     texts: &mut [String],
     changed: &mut BTreeSet<usize>,
     hide_unused: bool,
+    readable: Option<&[(u32, String)]>,
 ) -> Option<Value> {
     if texts.len() != lines.len() {
         return None;
     }
-    // Only a function whose first parameter is the register of `this`
-    // needs the class model.
-    if ["rcx", "rdi"]
-        .iter()
-        .all(|register| header(lines, entry, register).is_none())
+    let parameters = readable.unwrap_or_default();
+    // Only a function whose first parameter is the register of `this`, or
+    // with parameters to type, needs the class model.
+    if parameters.is_empty()
+        && ["rcx", "rdi"]
+            .iter()
+            .all(|register| header(lines, entry, register).is_none())
     {
         return None;
     }
@@ -1767,16 +1806,286 @@ pub(super) fn apply(
         return None;
     }
     let (index, model) = (index.as_ref(), &model);
-    let (class, offset) = function_class(model, index, entry)?;
-    if offset != 0 {
-        return None;
-    }
     let family = family(session, index, model)?;
     let register = family.register;
-    let header = header(lines, entry, register)?;
+    let mut typings = Vec::new();
+    if header(lines, entry, register).is_some() {
+        match function_class(model, index, entry) {
+            Some((class, 0)) => typings.push(Typing {
+                register,
+                name: "this",
+                class,
+                guess: None,
+            }),
+            Some(_) => {}
+            None if readable.is_some() => {
+                if let Some((class, guess)) =
+                    guessed_this(session, &family, model, entry, lines, register)
+                {
+                    typings.push(Typing {
+                        register,
+                        name: "this",
+                        class,
+                        guess: Some(guess),
+                    });
+                }
+            }
+            None => {}
+        }
+    }
+    let registers: &[&'static str] = match (model.architecture.as_str(), model.format.as_str()) {
+        ("x86_64", "pe") => &["rcx", "rdx", "r8", "r9"],
+        ("x86_64", _) => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
+        _ => &[],
+    };
+    for (parameter, class_name) in parameters {
+        let Some(&register) = (*parameter as usize)
+            .checked_sub(1)
+            .and_then(|at| registers.get(at))
+        else {
+            continue;
+        };
+        if typings.iter().any(|typing| typing.register == register) {
+            continue;
+        }
+        let Some(class) = model.class(class_name) else {
+            continue;
+        };
+        typings.push(Typing {
+            register,
+            name: register,
+            class,
+            guess: Some(Candidate::ParameterClass),
+        });
+    }
+    // Without guesses, a declaration the layer cannot type leaves the
+    // text as it is.
+    let strict = readable.is_none();
+    let mut classes: Vec<(usize, Arc<Layout>, BTreeSet<usize>)> = Vec::new();
+    let mut this_layout = None;
+    let mut declaration = None;
+    let mut accesses = 0usize;
+    let mut guesses = Guesses::default();
+    let mut guessed = Vec::new();
+    for typing in &typings {
+        let header = if typing.name == "this" {
+            header(lines, entry, typing.register)
+        } else {
+            parameter_header(lines, entry, typing.register)
+        };
+        let done = header.as_ref().and_then(|header| {
+            let layout = family.layout(session, typing.class)?;
+            let done = rewrite(lines, texts, changed, header, typing, &layout)?;
+            Some((layout, done))
+        });
+        let Some((layout, (used, count))) = done else {
+            if strict {
+                return None;
+            }
+            continue;
+        };
+        declaration = header.map(|header| header.line);
+        accesses += count;
+        if typing.name == "this" {
+            this_layout = Some((layout.clone(), used.len()));
+        }
+        if let Some(guess) = typing.guess {
+            guesses.add(guess, 1);
+            guessed.push(json!({
+                "parameter": typing.register,
+                "struct": layout.struct_name,
+                "class": layout.class_name,
+                "guess": guess.key(),
+            }));
+        }
+        match classes
+            .iter_mut()
+            .find(|(class, ..)| *class == typing.class)
+        {
+            Some((_, _, known)) => known.extend(used),
+            None => classes.push((typing.class, layout, used)),
+        }
+    }
+    let declaration = declaration?;
+    let hidden = if hide_unused {
+        hide_unused_structures(texts, declaration, changed)
+    } else {
+        0
+    };
+    let full = FULL_DEFINITIONS.load(std::sync::atomic::Ordering::Relaxed);
+    let mut lines_before = Vec::new();
+    for (_, layout, used) in &classes {
+        lines_before.extend(definition(layout, used, full));
+    }
+    let mut value = match this_layout {
+        Some((layout, used)) => json!({
+            "struct": layout.struct_name,
+            "class": layout.class_name,
+            "fields_known": layout.fields.len(),
+            "fields_used": used,
+            "accesses": accesses,
+            "functions": layout.functions,
+            "hidden_lines": hidden,
+            "definition": lines_before,
+            "inferred": true,
+            "note": NOTE,
+        }),
+        None => json!({
+            "accesses": accesses,
+            "hidden_lines": hidden,
+            "definition": lines_before,
+            "inferred": true,
+            "note": NOTE,
+        }),
+    };
+    if guesses.total() > 0 {
+        value["readable"] = guesses.candidates_json();
+        value["guessed"] = json!(guessed);
+    }
+    Some(value)
+}
+
+/// The class a `--readable` guess gives `this` (in `register`) of the
+/// function at `entry`, which the model places in no class.
+fn guessed_this(
+    session: &Session<'_>,
+    family: &Family,
+    model: &ClassModel,
+    entry: u64,
+    lines: &[SourceLine],
+    register: &str,
+) -> Option<(usize, Candidate)> {
+    if let Some(class) = stored_class(family, model, lines, register) {
+        return Some((class, Candidate::ConstructorClass));
+    }
+    let candidates = virtual_calls::holder_classes(model, entry)?;
+    let accesses = function_accesses(lines, entry, register)?;
+    // The class with the most fitting accesses, and the most any other
+    // candidate has.
+    let mut best: Option<(usize, usize)> = None;
+    let mut runner_up = 0;
+    for &class in candidates.iter().take(MAX_GUESSED_CANDIDATES) {
+        let Some(layout) = family.layout(session, class) else {
+            continue;
+        };
+        let fits = accesses
+            .iter()
+            .filter(|access| {
+                layout.fields.iter().any(|field| {
+                    field.offset == access.offset
+                        && field
+                            .members
+                            .iter()
+                            .any(|member| member.ty == access.spelling)
+                })
+            })
+            .count();
+        match best {
+            Some((_, most)) if fits <= most => runner_up = runner_up.max(fits),
+            _ => {
+                runner_up = best.map_or(0, |(_, most)| most);
+                best = Some((class, fits));
+            }
+        }
+    }
+    // A tie says nothing about which class it is.
+    best.filter(|&(_, most)| most > runner_up)
+        .map(|(class, _)| (class, Candidate::ClassCandidate))
+}
+
+/// The class whose vtable (its own, at offset 0) the function stores at
+/// offset 0 of the parameter `register`, which it never writes, as a
+/// constructor or destructor does: of the classes stored there, the one
+/// every other is a base of at offset 0.
+fn stored_class(
+    family: &Family,
+    model: &ClassModel,
+    lines: &[SourceLine],
+    register: &str,
+) -> Option<usize> {
+    let written = format!("{register} = ");
+    let targets = [
+        format!("*{register} = "),
+        format!("{register}->field_0 = "),
+        format!("*(uint64_t*){register} = "),
+    ];
+    let mut stored = BTreeSet::new();
+    for line in lines {
+        let text = line.text.trim_start();
+        if text.starts_with(&written) {
+            return None;
+        }
+        let Some(value) = targets
+            .iter()
+            .find_map(|target| text.strip_prefix(target.as_str()))
+        else {
+            continue;
+        };
+        let Some(address) = value
+            .strip_prefix("(uint64_t)&g_")
+            .and_then(|rest| rest.strip_suffix(';'))
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        else {
+            continue;
+        };
+        let Some(&table) = model.by_address.get(&address) else {
+            continue;
+        };
+        let table = &model.vtables[table];
+        if table.offset == 0
+            && table.address == address
+            && let Some(class) = table.class
+        {
+            stored.insert(class);
+        }
+    }
+    stored.iter().copied().find(|&class| {
+        let (bases, _) = family.bases(class);
+        stored
+            .iter()
+            .all(|&other| other == class || bases.contains(&(other, 0)))
+    })
+}
+
+/// The declaration of the function at `entry` with a parameter
+/// `register` (anywhere in the list), and the type it declares it with.
+fn parameter_header(lines: &[SourceLine], entry: u64, register: &str) -> Option<Header> {
+    let (line, start) =
+        lines
+            .iter()
+            .enumerate()
+            .take(MAX_HEADER_LINE)
+            .find_map(|(position, line)| {
+                let ends = parameter_ends(line, entry)?;
+                let &(name, end) = ends.iter().find(|(name, _)| *name == register)?;
+                Some((position, end - name.len()))
+            })?;
+    let text = &lines[line].text;
+    let open = text[..start].rfind(['(', ','])?;
+    let declared = Declared::parse(&text[open + 1..start])?;
+    let end = line + 1 + lines[line + 1..].iter().position(|line| line.text == "}")? + 1;
+    Some(Header {
+        line,
+        end,
+        declared,
+    })
+}
+
+/// Declare the parameter of `typing` as a pointer to `layout`'s
+/// structure in `texts` and show its accesses in the body as members: the
+/// fields used and the number of accesses shown. `None` (and `texts`
+/// unchanged) when a line does not read as expected.
+fn rewrite(
+    lines: &[SourceLine],
+    texts: &mut [String],
+    changed: &mut BTreeSet<usize>,
+    header: &Header,
+    typing: &Typing,
+    layout: &Layout,
+) -> Option<(BTreeSet<usize>, usize)> {
+    let (register, name) = (typing.register, typing.name);
     let shown: Vec<&str> = texts.iter().map(String::as_str).collect();
-    let found = body_occurrences(lines, &shown, &header, register)?;
-    let layout = family.layout(session, class)?;
+    let found = body_occurrences(lines, &shown, header, register)?;
     // The declaration: `T p` becomes `struct Class_X *this`.
     let declaration = &texts[header.line];
     let place = *identifier_places(declaration, register).first()?;
@@ -1789,10 +2098,15 @@ pub(super) fn apply(
     } else {
         ""
     };
+    let marker = if typing.guess.is_some() {
+        format!(" {MARKER}")
+    } else {
+        String::new()
+    };
     let mut new_declaration = declaration.clone();
     new_declaration.replace_range(
         open..place + register.len(),
-        &format!("{lead}struct {} *this", layout.struct_name),
+        &format!("{lead}struct {} *{name}{marker}", layout.struct_name),
     );
     let spelled = header.declared.spelled();
     let mut used = BTreeSet::new();
@@ -1806,7 +2120,7 @@ pub(super) fn apply(
         for occurrence in occurrences.iter().rev() {
             let replacement = match &occurrence.shown {
                 Use::Access { access, address } => {
-                    let (shown, field) = access_text(&layout, access, *address);
+                    let (shown, field) = access_text(layout, access, *address, name);
                     used.extend(field);
                     accesses += 1;
                     if shown.starts_with(['*', '(']) && postfix_follows(&text[occurrence.end..]) {
@@ -1826,17 +2140,17 @@ pub(super) fn apply(
                     match exact {
                         Some(index) => {
                             used.insert(index);
-                            access_text(&layout, access, true).0
+                            access_text(layout, access, true, name).0
                         }
                         None => format!(
-                            "({spelled})this{}",
+                            "({spelled}){name}{}",
                             &text[occurrence.start + register.len()..occurrence.end]
                         ),
                     }
                 }
-                Use::Plain => "this".to_owned(),
-                Use::Typed => format!("({spelled})this"),
-                Use::Postfix => format!("(({spelled})this)"),
+                Use::Plain => name.to_owned(),
+                Use::Typed => format!("({spelled}){name}"),
+                Use::Postfix => format!("(({spelled}){name})"),
             };
             text.replace_range(occurrence.start..occurrence.end, &replacement);
         }
@@ -1848,69 +2162,64 @@ pub(super) fn apply(
         texts[position] = text;
         changed.insert(position);
     }
-    // Structures of the function no expression names any more.
+    Some((used, accesses))
+}
+
+/// Leave out the structures of the function (defined before its
+/// declaration at `declaration`) that no expression names any more: the
+/// number of lines left out.
+fn hide_unused_structures(
+    texts: &mut [String],
+    declaration: usize,
+    changed: &mut BTreeSet<usize>,
+) -> usize {
     let mut hidden = 0usize;
-    if hide_unused {
-        let definitions = local_definitions(texts, header.line);
-        let mut unused: Vec<bool> = vec![true; definitions.len()];
-        // A structure is used by the text outside the definitions or by
-        // the definition of a used one.
-        let outside = |position: usize| {
-            !definitions
-                .iter()
-                .any(|(_, range)| range.contains(&position))
-        };
+    let definitions = local_definitions(texts, declaration);
+    let mut unused: Vec<bool> = vec![true; definitions.len()];
+    // A structure is used by the text outside the definitions or by
+    // the definition of a used one.
+    let outside = |position: usize| {
+        !definitions
+            .iter()
+            .any(|(_, range)| range.contains(&position))
+    };
+    for (number, (name, _)) in definitions.iter().enumerate() {
+        if texts
+            .iter()
+            .enumerate()
+            .any(|(position, text)| outside(position) && names(text, name))
+        {
+            unused[number] = false;
+        }
+    }
+    loop {
+        let mut more = false;
         for (number, (name, _)) in definitions.iter().enumerate() {
-            if texts
-                .iter()
-                .enumerate()
-                .any(|(position, text)| outside(position) && names(text, name))
-            {
+            if !unused[number] {
+                continue;
+            }
+            let needed = definitions.iter().enumerate().any(|(other, (_, range))| {
+                !unused[other] && texts[range.clone()].iter().any(|text| names(text, name))
+            });
+            if needed {
                 unused[number] = false;
+                more = true;
             }
         }
-        loop {
-            let mut more = false;
-            for (number, (name, _)) in definitions.iter().enumerate() {
-                if !unused[number] {
-                    continue;
-                }
-                let needed = definitions.iter().enumerate().any(|(other, (_, range))| {
-                    !unused[other] && texts[range.clone()].iter().any(|text| names(text, name))
-                });
-                if needed {
-                    unused[number] = false;
-                    more = true;
-                }
-            }
-            if !more {
-                break;
-            }
+        if !more {
+            break;
         }
-        for (number, (_, range)) in definitions.iter().enumerate() {
-            if unused[number] {
-                for position in range.clone() {
-                    texts[position] = HIDDEN_LINE.to_owned();
-                    changed.insert(position);
-                    hidden += 1;
-                }
+    }
+    for (number, (_, range)) in definitions.iter().enumerate() {
+        if unused[number] {
+            for position in range.clone() {
+                texts[position] = HIDDEN_LINE.to_owned();
+                changed.insert(position);
+                hidden += 1;
             }
         }
     }
-    let full = FULL_DEFINITIONS.load(std::sync::atomic::Ordering::Relaxed);
-    let definition = definition(&layout, &used, full);
-    Some(json!({
-        "struct": layout.struct_name,
-        "class": layout.class_name,
-        "fields_known": layout.fields.len(),
-        "fields_used": used.len(),
-        "accesses": accesses,
-        "functions": layout.functions,
-        "hidden_lines": hidden,
-        "definition": definition,
-        "inferred": true,
-        "note": NOTE,
-    }))
+    hidden
 }
 
 /// Whether a member type spelled `ty` compiles with the header's
@@ -2295,6 +2604,7 @@ mod tests {
                     spelling: spelling.to_owned(),
                 },
                 address,
+                "this",
             )
             .0
         };

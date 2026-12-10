@@ -24,8 +24,8 @@
 //!   prints `a == b /*~*/`, unless the function also tests the same
 //!   operands with `isunordered`.
 //!
-//! Other layers may make guesses of their own in this mode; they hand
-//! their counts to [`apply`].
+//! Other layers make guesses of their own in this mode (the class layer
+//! types parameters and `this`); they hand their counts to [`apply`].
 
 use std::collections::BTreeMap;
 use std::ops::Range;

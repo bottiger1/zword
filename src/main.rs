@@ -579,10 +579,16 @@ impl OneCallTarget {
         if let Some((tool, detail)) = shape {
             let by_path = target.path.is_some();
             let classes = !self.no_classes;
+            let readable = self.readable;
             let shape = |answer| {
-                zword::classes::present::finish(&session, tool, classes, answer, |answer| {
-                    onecall::shaped(tool, detail, answer, by_path)
-                })
+                zword::classes::present::finish(
+                    &session,
+                    tool,
+                    classes,
+                    readable,
+                    answer,
+                    |answer| onecall::shaped(tool, detail, answer, by_path),
+                )
             };
             let view = zword::annotations::present::View {
                 annotations: !self.no_annotations,
@@ -1815,9 +1821,9 @@ enum Command {
         class_definition: bool,
         /// Prefer the likelier rendering where the default text keeps the
         /// one that is exact whatever the source was: likely `void`
-        /// functions, `a != b` for compares that do not test for NaNs. Each
-        /// guess is marked `/*~*/` and a line before the declaration counts
-        /// them.
+        /// functions, `a != b` for compares that do not test for NaNs,
+        /// parameters and `this` typed with their likeliest class. Each guess
+        /// is marked `/*~*/` and a line before the declaration counts them.
         #[arg(long)]
         readable: bool,
     },

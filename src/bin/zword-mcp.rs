@@ -4067,8 +4067,8 @@ struct DecompileOneCallRequest {
     #[serde(default)]
     verbose: bool,
     /// The likelier rendering where the default keeps the exact one (likely void, a != b for
-    /// compares without NaN tests), each guess marked /*~*/ and counted in a line before the
-    /// declaration and in reply readable. Default false.
+    /// compares without NaN tests, class-typed parameters), each guess marked /*~*/ and counted
+    /// in a line before the declaration and in reply readable. Default false.
     #[serde(default)]
     readable: bool,
 }
@@ -5188,11 +5188,14 @@ impl Zword {
                 }
                 let by_path = path.is_some();
                 let shape_answer = |value: Value| match shape {
-                    Some((tool, detail)) => {
-                        zword::classes::present::finish(&session, tool, classes, value, |value| {
-                            onecall::shaped(tool, detail, value, by_path)
-                        })
-                    }
+                    Some((tool, detail)) => zword::classes::present::finish(
+                        &session,
+                        tool,
+                        classes,
+                        readable && shape.is_some(),
+                        value,
+                        |value| onecall::shaped(tool, detail, value, by_path),
+                    ),
                     None => value,
                 };
                 let view = zword::annotations::present::View {

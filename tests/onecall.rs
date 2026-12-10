@@ -4678,6 +4678,32 @@ fn parameter_classes_come_from_vtables_and_callers() {
             ),
             "{file}: {shown}"
         );
+        // The readable view types the parameters with those classes.
+        let readable = sweep_export_with(&cold, "store", "readable.tsv", &["--readable"]);
+        let register = if file.ends_with(".so") { "rdi" } else { "rcx" };
+        for (address, class, note) in [
+            (groom, "Dog", "its caller passes one"),
+            (poke, "Animal", "all 3 callers pass one"),
+        ] {
+            let (_, _, shown, details) = readable
+                .iter()
+                .find(|row| row.0 == address)
+                .unwrap_or_else(|| panic!("{file}: no row {address}"));
+            assert!(
+                shown.contains(&format!(
+                    "(struct Class_{class} *{register} /*~*/ /* points to {class} (inferred: {note}) */"
+                )),
+                "{file}: {shown}"
+            );
+            assert!(
+                shown.contains("// guesses: 1 marked /*~*/ (parameter class 1)\n"),
+                "{file}: {shown}"
+            );
+            assert_eq!(details["readable"]["candidates"]["parameter_class"], 1);
+        }
+        // Methods typed by the default view are not guesses.
+        let (_, _, shown, _) = readable.iter().find(|row| row.0 == sound).unwrap();
+        assert!(!shown.contains("/*~"), "{file}: {shown}");
         // Without the class layer, none of it.
         let bare = sweep_export(&cold, "store", "bare.tsv", false);
         assert!(
