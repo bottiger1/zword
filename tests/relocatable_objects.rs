@@ -1077,7 +1077,20 @@ fn store_failures_are_not_sealed_into_the_plan() {
     }
     std::fs::write(&snapshot.path, &damaged).unwrap();
     assert!(sweep::prepare_sweep(&store, &snapshot.binary_id, DiscoveryLimits::default()).is_err());
+    let damaged_at = std::fs::metadata(&snapshot.path)
+        .unwrap()
+        .modified()
+        .unwrap();
     std::fs::write(&snapshot.path, &original).unwrap();
+    // The store remembers the damaged file by size and timestamps; on a
+    // filesystem with coarse timestamps the repair can land in the same
+    // tick, so give the repaired file a later one, as a repair would have.
+    std::fs::File::options()
+        .write(true)
+        .open(&snapshot.path)
+        .unwrap()
+        .set_modified(damaged_at + std::time::Duration::from_secs(2))
+        .unwrap();
     let plan =
         sweep::prepare_sweep(&store, &snapshot.binary_id, DiscoveryLimits::default()).unwrap();
     assert_eq!(
