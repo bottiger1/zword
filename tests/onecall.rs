@@ -6394,3 +6394,41 @@ fn a_jump_inside_an_instruction_does_not_own_a_cold_part() {
     assert!(decoy.contains("decoy()"), "{decoy}");
     assert!(!decoy.contains("landing_pad_"), "{decoy}");
 }
+
+/// The text of `address` in `rows` (a sweep's rows), with the file named
+/// on failure.
+fn row_text(rows: &[ExportRow], file: &str, address: &str) -> String {
+    rows.iter()
+        .find(|row| row.0 == address)
+        .unwrap_or_else(|| panic!("{file}: no row {address}"))
+        .2
+        .clone()
+}
+
+fn r3fix(file: &str) -> Vec<u8> {
+    fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/r3fix")
+            .join(file),
+    )
+    .unwrap()
+}
+
+/// A pointer into a frame array that a loop walks down may reach every
+/// slot below where it starts: `wd` and `wdk` (clang -O1) return a[0] at
+/// rsp - 0x28, which the loop writes when n is large enough, so the load
+/// stays memory. `wu` walks the same pointer up from &a[3]: nothing below
+/// it is reached, and a[0] is a variable of its own.
+#[test]
+fn a_pointer_walked_down_a_frame_array_leaves_the_slots_below_it_memory() {
+    let cold = Cold::new("r3fix-frame-walk", &r3fix("frame_walk.so"));
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    for address in ["0x1100", "0x1140"] {
+        let text = row_text(&rows, "frame_walk.so", address);
+        assert!(!text.contains("local_28"), "{address}: {text}");
+        assert!(text.contains("rsp - 0x28"), "{address}: {text}");
+    }
+    let up = row_text(&rows, "frame_walk.so", "0x1180");
+    assert!(up.contains("return local_28;"), "{up}");
+}
+

@@ -1054,13 +1054,15 @@ impl Pass<'_> {
     /// The range of constant offsets, from `frame`, of the pointers the
     /// function computes from `frame` through `reader`: `reader` adds a
     /// variable to `frame` (a pointer to an element at a variable index),
-    /// compares it or subtracts it from another value (no pointer); later
-    /// steps add constants or further variables, and the pointers are
-    /// accessed, compared, passed or kept. Every variable added must be
-    /// proven never negative ([`never_negative`]): one that may be (a
-    /// sign-extended index, say) may point anywhere below the frame
-    /// address too. None for any other use, which could make a pointer below
-    /// the frame address or one the function does not follow.
+    /// compares it or subtracts it from another value (no pointer), or
+    /// joins it into a variable; later steps add constants or further
+    /// variables, and the pointers are accessed, compared, passed, kept or
+    /// joined. Every variable added must be proven never negative
+    /// ([`never_negative`]): one that may be (a sign-extended index, say)
+    /// may point anywhere below the frame address too. A join is followed
+    /// on: a pointer that comes back to it lower (a loop that walks it
+    /// down) has no bound below. None for any other use, which could make a
+    /// pointer below the frame address or one the function does not follow.
     fn derived(&self, reader: ValueId, frame: ValueId) -> Option<(i64, i64)> {
         const MAX_STEPS: usize = 64;
         let function = self.function;
@@ -1070,6 +1072,7 @@ impl Pass<'_> {
         };
         match function.value(reader).op {
             Op::Cmp { .. } => return Some((0, 0)),
+            Op::Phi { .. } => {}
             Op::Bin(BinaryOp::Subtract, a, b) if b == frame && a != frame => return Some((0, 0)),
             Op::Bin(BinaryOp::Add, a, b) if constant(if a == frame { b } else { a }).is_none() => {
                 if !never_negative(function, if a == frame { b } else { a }) {
@@ -1088,7 +1091,11 @@ impl Pass<'_> {
         let mut seen: Vec<(ValueId, i64)> = Vec::new();
         let mut work = vec![(reader, 0i64)];
         while let Some((id, at)) = work.pop() {
-            if seen.contains(&(id, at)) {
+            if let Some(&(_, before)) = seen.iter().find(|&&(known, _)| known == id) {
+                // Reached again: lower, it may go on down each time round.
+                if at < before {
+                    return None;
+                }
                 continue;
             }
             if seen.len() >= MAX_STEPS {
@@ -1120,7 +1127,11 @@ impl Pass<'_> {
                     Op::Bin(BinaryOp::Subtract, a, b) if a == id && b != id => {
                         work.push((reader, at.checked_sub(constant(b)?)?));
                     }
-                    Op::Cmp { .. } | Op::Phi { .. } => record(at),
+                    Op::Cmp { .. } => record(at),
+                    Op::Phi { .. } => {
+                        record(at);
+                        work.push((reader, at));
+                    }
                     Op::Store { addr, v, .. } if v == id && addr != id => record(at),
                     _ if self.passes(reader, id) => record(at),
                     _ => return None,
@@ -1805,11 +1816,24 @@ impl Pass<'_> {
                             if step {
                                 continue;
                             }
-                            // Passed to a call, stored, or joined into a
-                            // variable: the address of one object.
+                            // Joined into a variable: the address of one
+                            // object unless the variable walks down from it.
+                            if matches!(function.value(reader).op, Op::Phi { .. }) {
+                                match self.derived(reader, id) {
+                                    Some((low, _)) if low >= 0 => {
+                                        if !(frame.in_buffer)(id) {
+                                            escapes.push((offset, id));
+                                        }
+                                    }
+                                    Some((low, high)) => arith.push((offset + low, offset + high)),
+                                    None => frame_ok = false,
+                                }
+                                continue;
+                            }
+                            // Passed to a call or stored: the address of one
+                            // object.
                             let kept = match function.value(reader).op {
                                 Op::Store { addr, v, .. } => v == id && addr != id,
-                                Op::Phi { .. } => true,
                                 _ => self.passes(reader, id),
                             };
                             if kept {
