@@ -128,24 +128,40 @@ pub(crate) fn owners(image: &Image) -> BTreeMap<u64, ColdOwner> {
     found
 }
 
+/// The reads [`call_site_tables`] makes for the unwind rows' LSDAs
+/// (`owner -> (_, lsda)`): each distinct LSDA once, in address order, with
+/// the next distinct LSDA (where its bytes end at the latest) and the rows
+/// that name it.
+fn lsda_reads(lsda: &BTreeMap<u64, (u64, u64)>) -> Vec<(u64, Option<u64>, Vec<u64>)> {
+    let mut by_lsda: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for (&owner, &(_, at)) in lsda {
+        by_lsda.entry(at).or_default().push(owner);
+    }
+    let starts: Vec<u64> = by_lsda.keys().copied().collect();
+    by_lsda
+        .into_iter()
+        .zip(starts.iter().skip(1).map(|&next| Some(next)).chain([None]))
+        .map(|((at, owners), next)| (at, next, owners))
+        .collect()
+}
+
 /// The call-site table of every unwind row that names a language-specific
 /// data area, by the row's start. A table that does not parse, or whose
-/// bytes cannot be read, is left out.
+/// bytes cannot be read, is left out. Each LSDA is read once, however many
+/// rows name it, so the bytes read are those of the distinct tables: at
+/// most the span up to the last one, and [`MAX_LSDA_BYTES`] past it.
 pub(crate) fn call_site_tables(image: &Image) -> BTreeMap<u64, crate::lsda::CallSiteTable> {
     let facts = image.unwind_facts();
-    let starts: BTreeSet<u64> = facts.lsda.values().map(|&(_, lsda)| lsda).collect();
     let mut tables = BTreeMap::new();
-    for (&owner, &(_, lsda)) in &facts.lsda {
-        let next = starts
-            .range((std::ops::Bound::Excluded(lsda), std::ops::Bound::Unbounded))
-            .next()
-            .copied();
+    for (lsda, next, owners) in lsda_reads(&facts.lsda) {
         let Some((bytes, file_offset)) = lsda_bytes(image, lsda, next) else {
             continue;
         };
-        if let Some(mut table) = crate::lsda::parse(&bytes, lsda, owner, next) {
-            table.file_offset = file_offset;
-            tables.insert(owner, table);
+        for owner in owners {
+            if let Some(mut table) = crate::lsda::parse(&bytes, lsda, owner, next) {
+                table.file_offset = file_offset;
+                tables.insert(owner, table);
+            }
         }
     }
     tables
@@ -273,5 +289,36 @@ mod tests {
         assert!(pads >= 1200, "{pads}");
         let (offset, length) = *table.row_bytes.last().unwrap();
         assert!(offset + length > crate::image::MAX_MAPPED_BYTE_READ);
+    }
+
+    /// Many rows naming one LSDA read it once, bounded by the next distinct
+    /// LSDA, not once per row up to the read limit.
+    #[test]
+    fn each_lsda_is_read_once_however_many_rows_name_it() {
+        let mut rows = BTreeMap::new();
+        for owner in 0..1000u64 {
+            rows.insert(0x1000 + 0x10 * owner, (0, 0x9000));
+        }
+        rows.insert(0x8000, (0, 0x9100));
+        rows.insert(0x8010, (0, 0x9040));
+        let reads = lsda_reads(&rows);
+        let starts: Vec<(u64, Option<u64>, usize)> = reads
+            .iter()
+            .map(|(at, next, owners)| (*at, *next, owners.len()))
+            .collect();
+        assert_eq!(
+            starts,
+            [
+                (0x9000, Some(0x9040), 1000),
+                (0x9040, Some(0x9100), 1),
+                (0x9100, None, 1),
+            ]
+        );
+        // Every row is parsed from its LSDA's one read.
+        assert_eq!(
+            reads.iter().map(|read| read.2.len()).sum::<usize>(),
+            rows.len()
+        );
+        assert!(reads[1].2 == [0x8010] && reads[2].2 == [0x8000]);
     }
 }
