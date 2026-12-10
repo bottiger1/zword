@@ -92,6 +92,20 @@ pub(crate) fn facts(
         if cie.mid_frame && cie.standard_entry && entry.range > 0 {
             found.cold_parts.insert(start, end);
         }
+        // A row that changes its rules after nothing but no-op
+        // instructions: no instruction of its own set up the frame the
+        // rules then describe, so it runs in a frame entered elsewhere, a
+        // cold part that starts with padding.
+        if !cie.mid_frame
+            && !entry.mid_frame
+            && cie.standard_entry
+            && entry.range > 0
+            && let Some(lead) = entry.lead.filter(|&lead| lead < entry.range && lead <= 15)
+            && read(start, lead as usize)
+                .is_some_and(|code| code.len() as u64 == lead && only_no_ops(&code))
+        {
+            found.cold_parts.insert(start, end);
+        }
     }
     found
 }
@@ -107,6 +121,9 @@ struct Fde {
     /// A rule changes at the first address, before any location advance,
     /// other than a restatement of the entry CFA offset.
     mid_frame: bool,
+    /// The first instruction is a location advance by this many bytes,
+    /// and a rule changes right after it.
+    lead: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,6 +269,45 @@ fn parse_cie(bytes: &[u8]) -> Option<Cie> {
     })
 }
 
+/// Whether `code` is a sequence of x86 no-op instructions: `nop`
+/// (0x90, also with 0x66 prefixes) and the multi-byte `nop` forms
+/// (`0f 1f /0`, with 0x66 prefixes) whose ModRM addressing this reads.
+fn only_no_ops(code: &[u8]) -> bool {
+    let mut at = 0;
+    while at < code.len() {
+        let mut next = at;
+        while code.get(next) == Some(&0x66) {
+            next += 1;
+        }
+        match code.get(next) {
+            Some(0x90) => at = next + 1,
+            Some(0x0f) if code.get(next + 1) == Some(&0x1f) => {
+                let Some(&modrm) = code.get(next + 2) else {
+                    return false;
+                };
+                if modrm & 0x38 != 0 {
+                    return false;
+                }
+                let mode = modrm >> 6;
+                let sib = mode != 3 && modrm & 7 == 4;
+                let displacement = match mode {
+                    0 if modrm & 7 == 5 => 4,
+                    0 if sib && code.get(next + 3).is_some_and(|sib| sib & 7 == 5) => 4,
+                    1 => 1,
+                    2 => 4,
+                    _ => 0,
+                };
+                at = next + 3 + usize::from(sib) + displacement;
+                if at > code.len() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    !code.is_empty()
+}
+
 /// Whether CIE initial instructions after the entry state change a rule
 /// at the first address: anything but a no-op or a restatement of the
 /// entry CFA. An instruction this reader cannot step over counts as a
@@ -355,14 +411,22 @@ fn parse_fde(bytes: &[u8], address: u64, cie: &Cie) -> Option<Fde> {
     }
     // The first instruction that is not a no-op.
     let mut mid_frame = false;
+    let mut advanced = None;
     while cursor.at < end.min(bytes.len()) {
         let opcode = cursor.u8()?;
         mid_frame = match opcode {
             0x00 => continue, // DW_CFA_nop
             // DW_CFA_advance_loc, DW_CFA_set_loc, DW_CFA_advance_loc1/2/4:
             // the first rule change, if any, applies after the start.
-            op if op & 0xc0 == 0x40 => false,
-            0x01..=0x04 => false,
+            op if op & 0xc0 == 0x40 => {
+                advanced = Some(u64::from(op & 0x3f));
+                false
+            }
+            0x02 => {
+                advanced = Some(u64::from(cursor.u8()?));
+                false
+            }
+            0x01 | 0x03 | 0x04 => false,
             // A def_cfa_offset that only restates the entry offset.
             0x0e => cursor.uleb()? != 8,
             // Any other instruction changes a rule at the first address:
@@ -372,12 +436,20 @@ fn parse_fde(bytes: &[u8], address: u64, cie: &Cie) -> Option<Fde> {
         };
         break;
     }
+    // A first advance after which a rule changes at once.
+    let lead = advanced.filter(|&delta| {
+        delta > 0
+            && bytes
+                .get(cursor.at..end.min(bytes.len()))
+                .is_some_and(changes_a_rule)
+    });
     Some(Fde {
         begin,
         range,
         lsda,
         lsda_address,
         mid_frame,
+        lead,
     })
 }
 
@@ -535,6 +607,53 @@ mod tests {
             vec![0x4000, 0x5000, 0x6000]
         );
         assert!(found.cold_parts.is_empty() && found.lsda.is_empty());
+    }
+
+    #[test]
+    fn a_row_whose_rules_change_after_a_no_op_is_a_cold_part() {
+        let cie_at = 0x1000;
+        // advance 1; def_cfa rbp+16; rbx at cfa-56: after one `nop` the
+        // rules describe a frame no instruction of the row set up.
+        let after_nop = fde(0x1100, cie_at, 0x4000, 0x30, &[0x41, 0x0c, 6, 16, 0x83, 7]);
+        // The same rules after `push rbp`: an ordinary prologue.
+        let after_push = fde(0x1200, cie_at, 0x5000, 0x30, &[0x41, 0x0c, 6, 16, 0x83, 7]);
+        // advance 4 over `nopl 0(rax)`; def_cfa_offset 64.
+        let long_nop = fde(0x1300, cie_at, 0x6000, 0x30, &[0x44, 0x0e, 64]);
+        // advance 1 over a `nop`, then another advance: no change at once.
+        let later = fde(0x1400, cie_at, 0x7000, 0x30, &[0x41, 0x41, 0x0e, 16]);
+        let read = |address: u64, limit: usize| -> Option<Vec<u8>> {
+            let code: &[u8] = match address {
+                0x1000 => return Some(cie()),
+                0x1100 => return Some(after_nop.clone()),
+                0x1200 => return Some(after_push.clone()),
+                0x1300 => return Some(long_nop.clone()),
+                0x1400 => return Some(later.clone()),
+                0x4000 | 0x7000 => &[0x90, 0x48, 0x89, 0xc3],
+                0x5000 => &[0x55, 0x48, 0x89, 0xe5],
+                0x6000 => &[0x0f, 0x1f, 0x40, 0x00, 0x48, 0x89, 0xc3],
+                _ => return None,
+            };
+            Some(code[..limit.min(code.len())].to_vec())
+        };
+        let found = facts(
+            &[
+                (0x4000, 0x1100),
+                (0x5000, 0x1200),
+                (0x6000, 0x1300),
+                (0x7000, 0x1400),
+            ],
+            read,
+        );
+        assert_eq!(
+            found.cold_parts.into_iter().collect::<Vec<_>>(),
+            vec![(0x4000, 0x4030), (0x6000, 0x6030)]
+        );
+        assert!(found.fragments.is_empty());
+        assert!(only_no_ops(&[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00]));
+        assert!(only_no_ops(&[0x0f, 0x1f, 0x84, 0x00, 0, 0, 0, 0]));
+        assert!(!only_no_ops(&[0x0f, 0x1f]));
+        assert!(!only_no_ops(&[0x0f, 0x1f, 0x48, 0x00]));
+        assert!(!only_no_ops(&[]));
     }
 
     /// A "zLR" CIE whose initial instructions go on past the entry state,
