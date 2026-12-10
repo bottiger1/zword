@@ -77,7 +77,8 @@ const UNARY: u8 = 12;
 const PRIMARY: u8 = 13;
 /// Longest intrinsic name printed.
 const MAX_LABEL_BYTES: usize = 72;
-/// Registers listed after a `__continue_in_body` (`Printer::handed_over`).
+/// Registers listed after a `__continue_in_body` or `__continue_in`
+/// (`Printer::handed_over`).
 const MAX_HANDED_OVER: usize = 16;
 
 /// Stores one chained assignment holds (`store_chain`): a longer run is
@@ -98,6 +99,9 @@ pub struct EmitStats {
     /// Calls printed as ending their path only because a declared function
     /// starts after them (`Function::assumed_noreturn`).
     pub assumed_noreturn: u32,
+    /// Registers an exit into other code of the function hands over that
+    /// the text has no expression for (`Printer::handed_over`).
+    pub unexpressed_handovers: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -1063,8 +1067,8 @@ impl Printer<'_> {
         let function = self.function;
         for (root, value) in super::emit::handed_over(function, values) {
             if !self.expressible(value) {
-                // Not expected: the tree gives every value the exit shows
-                // a variable where it is not an expression.
+                // The code there may read a value the text cannot show:
+                // the function's text is partial (`unexpressed_handovers`).
                 unnamed += 1;
                 continue;
             }
@@ -1081,6 +1085,7 @@ impl Printer<'_> {
         if more > 0 {
             let _ = write!(line.text, " and {more} more registers");
         }
+        self.stats.unexpressed_handovers += unnamed as u32;
         if unnamed > 0 {
             line.text.push_str(if shown == 0 { " // " } else { "; " });
             let _ = write!(
@@ -1092,8 +1097,9 @@ impl Printer<'_> {
     }
 
     /// Whether `value` prints as an expression: a variable, or an
-    /// operation whose operands do, down to leaves. Results of statements
-    /// (calls, merges, stores) print only as the variable that holds them.
+    /// operation whose operands do, down to leaves (a load's are its
+    /// address). Results of statements (calls, merges, stores) print only
+    /// as the variable that holds them.
     fn expressible(&self, value: ValueId) -> bool {
         const MAX_VALUES: usize = 64;
         let mut pending = vec![value];
@@ -1118,6 +1124,13 @@ impl Printer<'_> {
                     | Op::OpaqueEffect { .. }
             ) {
                 return false;
+            }
+            // A load prints as its address: the memory state it reads is
+            // no operand of the text (the tree places the load where that
+            // state holds).
+            if let Op::Load { addr, .. } = op {
+                pending.push(*addr);
+                continue;
             }
             op.for_each_operand(|operand| pending.push(operand));
         }
@@ -5323,9 +5336,7 @@ impl Printer<'_> {
                 };
                 self.token(line, &text, TokenKind::Keyword, origin, Basis::Derived);
                 line.text.push(';');
-                if body {
-                    self.handed_over(line, values);
-                }
+                self.handed_over(line, values);
                 self.notes(line, condense::NoteHost::Exit(block));
             }
             Terminator::Unrecovered {
@@ -8409,6 +8420,17 @@ fn emit_with(
         result.unknown(
             None,
             format!("{} unknown values are read", stats.live_unknowns),
+        );
+    }
+    if stats.unexpressed_handovers > 0 {
+        result.unknown(
+            None,
+            format!(
+                "{} register{} handed over to other code of the function {} no expression in the text",
+                stats.unexpressed_handovers,
+                if stats.unexpressed_handovers == 1 { "" } else { "s" },
+                if stats.unexpressed_handovers == 1 { "has" } else { "have" },
+            ),
         );
     }
     if limited {

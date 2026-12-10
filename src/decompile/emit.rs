@@ -507,7 +507,7 @@ pub fn terminator_operands(
             target: Some(target),
             targets,
             values,
-        } if targets.is_empty() && body_exit(function, *target) => {
+        } if targets.is_empty() && routine_exit(function, *target) => {
             out.extend(handed_over(function, values).map(|(_, value)| value));
         }
         Terminator::Jump(_) | Terminator::Unrecovered { .. } | Terminator::NoReturn => {}
@@ -576,10 +576,24 @@ pub fn body_exit(function: &Function, target: u64) -> bool {
         .any(|(start, name)| *start == target && name == super::pe_catch::BODY_EXIT_NAME)
 }
 
-/// The registers a routine hands over where it goes on in the body's code,
-/// with their values: each register the routine changed (its value is
-/// not the one it was entered with), apart from the stack pointer. The
-/// body's code there may read any of them.
+/// Whether an exit to `target` goes on in other code of the function: its
+/// body ([`body_exit`]) or another routine (`__continue_in`).
+pub fn routine_exit(function: &Function, target: u64) -> bool {
+    function
+        .routine_exits
+        .iter()
+        .any(|(start, _)| *start == target)
+}
+
+/// The registers a routine hands over where it goes on in the body's code
+/// or in another routine, with their values: each register the routine
+/// changed (its value is not the one it was entered with, nor what a
+/// landing pad's routine started with there in its function's terms,
+/// `pad_entry::keeps_entry`, nor only what calls left in it), apart from
+/// the stack pointer. The code there may read any of them; a register a
+/// routine does not list keeps the value it was entered with (what the
+/// routine before it handed over, or what it held at the throw), or holds
+/// what a call of the routine left in it.
 pub fn handed_over<'a>(
     function: &'a Function,
     values: &'a [(RetLoc, ValueId)],
@@ -596,9 +610,55 @@ pub fn handed_over<'a>(
             return None;
         };
         (!matches!(root.as_str(), "rsp" | "esp" | "sp")
-            && function.value(value).op != Op::LiveIn(var))
+            && function.value(value).op != Op::LiveIn(var)
+            && !left_by_calls(function, var, value)
+            && !super::pad_entry::keeps_entry(function, root, value))
         .then_some((root.as_str(), value))
     })
+}
+
+/// Whether `value` of the register `var` is only what calls left in it
+/// (an unknown that call instructions alone make) or the value it was
+/// entered with, on every path that joins into it: nothing the routine
+/// computed. An unknown another instruction makes is a value the code
+/// there may use.
+fn left_by_calls(function: &Function, var: VarId, value: ValueId) -> bool {
+    const MAX_VALUES: usize = 64;
+    let mut pending = vec![value];
+    let mut seen: Vec<ValueId> = Vec::new();
+    let mut unknown = false;
+    let mut calls: Option<Vec<u32>> = None;
+    while let Some(id) = pending.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        if seen.len() == MAX_VALUES {
+            return false;
+        }
+        seen.push(id);
+        let value = function.value(id);
+        match &value.op {
+            Op::Unknown { .. } => {
+                let calls = calls.get_or_insert_with(|| {
+                    function
+                        .values
+                        .iter()
+                        .filter(|value| matches!(value.op, Op::Call(_)))
+                        .flat_map(|value| function.origins.members(value.origin).iter().copied())
+                        .collect()
+                });
+                let causes = function.origins.members(value.origin);
+                if causes.is_empty() || !causes.iter().all(|cause| calls.contains(cause)) {
+                    return false;
+                }
+                unknown = true;
+            }
+            Op::LiveIn(same) if *same == var => {}
+            Op::Phi { inputs, .. } => pending.extend(inputs.iter().map(|&(_, input)| input)),
+            _ => return false,
+        }
+    }
+    unknown
 }
 
 pub fn returned(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<ValueId> {

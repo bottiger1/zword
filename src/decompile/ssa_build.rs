@@ -4049,6 +4049,7 @@ impl<'a> Builder<'a> {
                 integer_result_bits: None,
                 entry_names: Vec::new(),
                 var_number_base: 0,
+                entry_held: None,
             },
             block_phis: vec![Vec::new(); blocks],
             phi_inputs: HashMap::new(),

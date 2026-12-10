@@ -496,6 +496,7 @@ pub(crate) fn apply(function: &mut Function, entry: &Entry) -> bool {
     if replaced.is_empty() {
         return false;
     }
+    function.entry_held = Some((placed(Some(entry)), entry.registers.clone()));
     function.var_number_base = function.var_number_base.max(base);
     let map = |id: ValueId| replaced.get(&id).copied().unwrap_or(id);
     for value in function.values.iter_mut().take(count) {
@@ -562,6 +563,20 @@ pub(crate) fn exits(
         }
     }
     exits
+}
+
+/// Whether `value`, which a routine built with [`apply`] leaves in the
+/// register `root` at an exit, is what the routine started with there, as
+/// its function's text shows it: the register is then not handed over.
+pub(crate) fn keeps_entry(function: &Function, root: &str, value: ValueId) -> bool {
+    let Some((placed, registers)) = &function.entry_held else {
+        return false;
+    };
+    registers.iter().any(|(name, held)| {
+        name == root
+            && *held != Held::Written
+            && left(function, value, *placed, 0).as_ref() == Some(held)
+    })
 }
 
 /// What `function`, a routine built with `entry` ([`apply`]), recorded at

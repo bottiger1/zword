@@ -1533,7 +1533,7 @@ fn landing_pads_show_the_values_of_their_function() {
     for line in [
         "    Guard::~Guard(&local_20);\n",
         "void landing_pad_2272() {\n",
-        "void landing_pad_2280() {\n    __continue_in(landing_pad_shared_2283);\n}\n",
+        "void landing_pad_2280() {\n    __continue_in(landing_pad_shared_2283); // rbx = rax\n}\n",
         "void landing_pad_shared_2283() {\n",
         "// inferred: registers it reads before writing hold what the code before it left: shown as the text above shows that value where all such code agrees, else by the register's name; rsp is this function's entry stack pointer, as above\n",
     ] {
@@ -6430,5 +6430,55 @@ fn a_pointer_walked_down_a_frame_array_leaves_the_slots_below_it_memory() {
     }
     let up = row_text(&rows, "frame_walk.so", "0x1180");
     assert!(up.contains("return local_28;"), "{up}");
+}
+
+/// A landing pad that goes on in another routine of its function hands
+/// over the registers it changed, as one that goes on in the body does.
+/// eh_arms.cpp `arms` (clang++ -O2): each handler leaves r in rbx (the
+/// caught int plus 1, the caught long plus 2) and goes on through the
+/// shared `__cxa_end_catch` block, after which the body returns rbx * 3;
+/// `cleanup_only`'s pads keep the exception object in rbx for the shared
+/// cleanup that resumes unwinding with it. g++ -O2 keeps r in a frame slot
+/// that its cold part reloads into eax after `__cxa_end_catch`: the body
+/// reads eax, so the exit shows the load.
+#[test]
+fn landing_pads_hand_over_what_they_compute_to_the_routine_they_go_on_in() {
+    let cold = Cold::new("r3fix-eh-arms", &r3fix("eh_arms.so"));
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    let exits = |text: &str, exit: &str| -> Vec<String> {
+        text.lines()
+            .filter(|line| line.contains(exit))
+            .map(str::to_owned)
+            .collect()
+    };
+    let arms = row_text(&rows, "eh_arms.so", "0x1150");
+    // The two catch handlers go on in one routine (the others, where the
+    // selector matches no handler, hand over nothing).
+    let shared: Vec<String> = exits(&arms, "__continue_in(landing_pad_shared_")
+        .into_iter()
+        .filter(|line| !line.trim_start().starts_with("if ("))
+        .collect();
+    assert_eq!(shared.len(), 2, "{arms}");
+    assert!(shared.iter().all(|line| line.contains(" rbx = ")), "{arms}");
+    assert!(
+        shared.iter().any(|line| line.ends_with(" + 1)"))
+            && shared.iter().any(|line| line.ends_with(" + 2)")),
+        "{arms}"
+    );
+    let cleanup = row_text(&rows, "eh_arms.so", "0x11b0");
+    let shared = exits(&cleanup, "__continue_in(landing_pad_shared_");
+    assert!(!shared.is_empty(), "{cleanup}");
+    assert!(
+        shared.iter().all(|line| line.contains(" rbx = ")),
+        "{cleanup}"
+    );
+
+    let cold = Cold::new("r3fix-eh-arms-gcc", &r3fix("eh_arms_gcc.so"));
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    let arms = row_text(&rows, "eh_arms_gcc.so", "0x1230");
+    assert!(!arms.contains("no expression"), "{arms}");
+    let body = exits(&arms, "__continue_in_body(0x1247)");
+    assert!(!body.is_empty(), "{arms}");
+    assert!(body.iter().all(|line| line.contains("rax = ")), "{arms}");
 }
 

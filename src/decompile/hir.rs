@@ -1178,6 +1178,12 @@ pub struct Function {
     /// text numbers its own after them. Not stored.
     #[serde(skip)]
     pub var_number_base: u32,
+    /// What a landing pad's routine starts with in its registers, as its
+    /// function's text shows it (`pad_entry::apply`), and whether its stack
+    /// pointer is placed in that frame: a register it leaves holding the
+    /// same is not handed over. Not stored.
+    #[serde(skip)]
+    pub(crate) entry_held: Option<(bool, Vec<(String, super::pad_entry::Held)>)>,
     /// The width of the integer result when it is narrower than the return
     /// register: every return shows a `setcc` byte written over the x87
     /// status word FNSTSW AX left there (`x87_results::narrow_status_returns`),

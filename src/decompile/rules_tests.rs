@@ -62,6 +62,7 @@ impl Sketch {
                 integer_result_bits: None,
                 entry_names: Vec::new(),
                 var_number_base: 0,
+                entry_held: None,
             },
             block: 0,
             current: 0,
