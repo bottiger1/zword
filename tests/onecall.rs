@@ -2326,6 +2326,60 @@ fn conversions_to_int_read_as_signed_print_one_cast() {
     }
 }
 
+/// `tests/fixtures/difftest/repro.c` `rp_pass_mid`: `a[4]` is given to a
+/// callee that writes `p[-1]`. The default text keeps the frame bytes as
+/// memory; `--readable` declares one object from `a[3]`, the byte the
+/// callee's own text reaches below its pointer.
+#[test]
+fn readable_stack_objects_take_the_bytes_their_callees_touch() {
+    for (file, parameter) in [("repro.O1.elf", "rdi"), ("repro.O1.dll", "rcx")] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/difftest")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-stack-objects-{file}"), &bytes);
+        let find = |rows: &[ExportRow]| {
+            rows.iter()
+                .find(|row| row.2.contains(" rp_pass_mid("))
+                .unwrap_or_else(|| panic!("{file}: no rp_pass_mid"))
+                .clone()
+        };
+        let strict = find(&sweep_export(&cold, "store", "rows.tsv", false));
+        assert!(
+            strict.2.contains("rp_clear_prev(rsp - 0x18)"),
+            "{file}: {}",
+            strict.2
+        );
+        assert!(!strict.2.contains("obj_"), "{file}: {}", strict.2);
+        let readable = find(&sweep_export_with(
+            &cold,
+            "store-readable",
+            "readable.tsv",
+            &["--no-annotations", "--readable"],
+        ));
+        let text = &readable.2;
+        for line in [
+            "struct obj_1c {\n    uint32_t f_0;\n    uint32_t f_4;\n};\n",
+            "    struct obj_1c local_1c /*~*/; /*~ 8 bytes from rsp - 0x1c */\n",
+            "    rp_clear_prev(&local_1c.f_4);\n",
+            "    return local_1c.f_4 + local_1c.f_0;\n",
+        ] {
+            assert!(text.contains(line), "{file}: {text}");
+        }
+        assert!(
+            text.contains(&format!("    local_1c.f_0 = {parameter};\n")),
+            "{file}: {text}"
+        );
+        assert!(!text.contains("rsp - 0x18"), "{file}: {text}");
+        assert_eq!(
+            readable.3["readable"]["candidates"]["stack_object"], 1,
+            "{file}"
+        );
+    }
+}
+
 #[test]
 fn scalar_float_code_prints_as_c_operators() {
     for (file, [clamp, below, not_below, pick_equal, pick_differ, scale]) in [

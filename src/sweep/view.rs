@@ -97,6 +97,10 @@ impl<'a> Presenter<'a> {
     }
 
     /// Whether rows show the `--readable` view.
+    pub(super) fn session(&self) -> &Session<'a> {
+        &self.session
+    }
+
     pub(super) fn readable(&self) -> bool {
         self.layers.readable
     }

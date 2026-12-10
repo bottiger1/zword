@@ -1416,7 +1416,13 @@ fn write_read_row(
         let mut readable = None;
         if presenter.readable() {
             let mut texts: Vec<String> = rows.map(std::borrow::Cow::into_owned).collect();
-            let guesses = crate::decompile::guesses::apply(&mut texts, true, &prior);
+            let session = presenter.session();
+            let guesses = crate::decompile::guesses::apply_with(
+                &mut texts,
+                true,
+                &prior,
+                Some(&|name, index| crate::classes::fields::callee_extent(session, name, index)),
+            );
             for (position, line) in texts.iter().enumerate() {
                 if position != 0 {
                     encoded.write_all(b"\n")?;
