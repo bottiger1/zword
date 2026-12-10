@@ -167,6 +167,11 @@ pub(crate) struct Section {
     /// records preserved registers at (`pad_entry`). Empty for any other
     /// routine.
     pub sites: Vec<u64>,
+    /// The stack-argument bytes the unwinder adds to the stack pointer
+    /// at those of `sites` whose unwind row states some, or leaves them
+    /// unknown (none), before entering the pad
+    /// (`ExceptionCleanupEvidence::stack_arguments`).
+    pub stack_arguments: BTreeMap<u64, Option<u64>>,
 }
 
 /// The filter word of a C scope record (`BeginAddress`, `EndAddress`,
@@ -263,6 +268,7 @@ pub(super) fn sections(graph: &FunctionGraph) -> Vec<Section> {
                 open,
                 own_status: false,
                 sites: Vec::new(),
+                stack_arguments: BTreeMap::new(),
             }
         })
         .collect()
@@ -395,6 +401,13 @@ pub(crate) fn elf_sections(graph: &FunctionGraph) -> Vec<Section> {
             } else {
                 Vec::new()
             };
+            let stack_arguments = cleanup
+                .evidence
+                .stack_arguments
+                .iter()
+                .filter(|known| sites.binary_search(&known.call).is_ok())
+                .map(|known| (known.call, known.bytes))
+                .collect();
             Section {
                 address,
                 name: name.clone(),
@@ -403,6 +416,7 @@ pub(crate) fn elf_sections(graph: &FunctionGraph) -> Vec<Section> {
                 open: Vec::new(),
                 own_status: decoded,
                 sites,
+                stack_arguments,
             }
         })
         .collect();

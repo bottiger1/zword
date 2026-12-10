@@ -118,6 +118,7 @@ fn function(head: &[u8]) -> FunctionGraph {
                 call_sites: Vec::new(),
                 status: AnalysisStatus::Partial,
                 call_targets: Vec::new(),
+                stack_arguments: Vec::new(),
             },
             blocks: vec![detached],
         })),

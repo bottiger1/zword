@@ -77,6 +77,23 @@ pub struct ExceptionCleanupEvidence {
     pub status: AnalysisStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub call_targets: Vec<u64>,
+    /// The calls of an x86-64 ELF function that call-site rows with a
+    /// landing pad cover, at which the unwind row states stack-argument
+    /// bytes other than 0 (`DW_CFA_GNU_args_size`) or none that is known.
+    /// Ascending by call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stack_arguments: Vec<StackArguments>,
+}
+
+/// The stack-argument bytes the unwinder adds to the stack pointer a call
+/// leaves when it enters a landing pad from that call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackArguments {
+    /// The call instruction's address.
+    pub call: u64,
+    /// The bytes; none when the unwind row does not say for certain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,6 +463,7 @@ pub(super) fn append(
             .collect(),
         status: AnalysisStatus::Complete,
         call_targets: Vec::new(),
+        stack_arguments: Vec::new(),
     };
     if has_cleanup_pads {
         unmodeled(

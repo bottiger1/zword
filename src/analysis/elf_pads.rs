@@ -23,7 +23,7 @@ use anyhow::Result;
 use super::{
     AnalysisProfile, AnalysisStatus, CodeSource, ExceptionCallSite, ExceptionClause,
     ExceptionCleanup, ExceptionCleanupEvidence, FunctionGraph, Image, InstructionSet, Limits,
-    NoReturnRules, analyze_seeded, hex, noreturn_calls, push_warning, resume_calls,
+    NoReturnRules, StackArguments, analyze_seeded, hex, noreturn_calls, push_warning, resume_calls,
 };
 
 /// Starts a warning of the detached traversal of a function's landing
@@ -262,6 +262,7 @@ pub(super) fn append(image: &Image, graph: &mut FunctionGraph, profile: Analysis
         call_sites,
         status,
         call_targets: Vec::new(),
+        stack_arguments: Vec::new(),
     };
 
     let mut ranges: BTreeMap<u64, u64> = parts.into_iter().collect();
@@ -363,6 +364,34 @@ pub(super) fn append(image: &Image, graph: &mut FunctionGraph, profile: Analysis
             }
         }
     }
+    // What the unwinder adds to the stack pointer at each protected call
+    // before it enters the call's landing pad.
+    let protected: Vec<(u64, u64)> = evidence
+        .call_sites
+        .iter()
+        .filter(|row| row.landing_pad.is_some())
+        .map(|row| (row.protected_start, row.protected_end))
+        .collect();
+    let calls: BTreeMap<u64, u64> = graph
+        .blocks
+        .iter()
+        .chain(&blocks)
+        .flat_map(|block| &block.instructions)
+        .filter(|record| {
+            matches!(record.flow.as_str(), "call" | "indirect_call")
+                && protected
+                    .iter()
+                    .any(|&(start, end)| (start..end).contains(&record.address))
+        })
+        .map(|record| (record.address, u64::from(record.size)))
+        .collect();
+    evidence.stack_arguments = calls
+        .into_iter()
+        .filter_map(|(call, size)| {
+            let bytes = facts.args_size_at(call, size);
+            (bytes != Some(0)).then_some(StackArguments { call, bytes })
+        })
+        .collect();
     graph.exception_cleanup = Some(Box::new(ExceptionCleanup { evidence, blocks }));
 }
 

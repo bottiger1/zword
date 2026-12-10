@@ -905,6 +905,7 @@ pub(crate) mod tests {
                     ],
                     status: AnalysisStatus::Complete,
                     call_targets: vec![0x1088, 0x11e8],
+                    stack_arguments: Vec::new(),
                 },
                 blocks: vec![
                     Block {

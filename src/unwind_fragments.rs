@@ -20,6 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Bytes read for one CIE or the head of one FDE.
 const ENTRY_BYTES: usize = 256;
+/// Bytes of one FDE whose instructions are read in full.
+const MAX_FDE_BYTES: usize = 1 << 20;
 /// DWARF register number of RSP on x86-64.
 const RSP: u64 = 7;
 /// DWARF register number of the return address column on x86-64.
@@ -44,6 +46,45 @@ pub(crate) struct UnwindFacts {
     pub lsda: BTreeMap<u64, (u64, u64)>,
     /// Every row read, with the exclusive end of its range.
     pub ranges: BTreeMap<u64, u64>,
+    /// The `DW_CFA_GNU_args_size` steps of each row with a language-specific
+    /// data area whose instructions state a size other than 0 or cannot be
+    /// read throughout ([`args_size_steps`]). Rows not listed state 0 at
+    /// every address.
+    pub args_size: BTreeMap<u64, Vec<(u64, Option<u64>)>>,
+}
+
+impl UnwindFacts {
+    /// The bytes of stack arguments a row's `DW_CFA_GNU_args_size` states
+    /// at the `size`-byte call instruction at `address`: what the unwinder
+    /// adds to the stack pointer the call leaves when it enters a landing
+    /// pad of the frame (libgcc's `uw_install_context_1`, LLVM libunwind's
+    /// `setIP`). Both apply the rows before the call's return address.
+    ///
+    /// None when that is not known: no row covers the address, the row's
+    /// instructions could not be read up to it, a restored state disagrees
+    /// with the one it replaces, or the size changes inside the instruction
+    /// (the two unwinders stop one byte apart).
+    pub(crate) fn args_size_at(&self, address: u64, size: u64) -> Option<u64> {
+        let (&start, &end) = self.ranges.range(..=address).next_back()?;
+        if address >= end {
+            return None;
+        }
+        let Some(steps) = self.args_size.get(&start) else {
+            return Some(0);
+        };
+        let after = address.checked_add(size)?;
+        if steps
+            .iter()
+            .any(|&(from, _)| address < from && from < after)
+        {
+            return None;
+        }
+        steps
+            .iter()
+            .take_while(|&&(from, _)| from <= address)
+            .last()
+            .and_then(|&(_, bytes)| bytes)
+    }
 }
 
 /// The facts of `rows` (function start, FDE address). `read(address,
@@ -86,6 +127,25 @@ pub(crate) fn facts(
         {
             found.lsda.insert(start, (end, lsda));
         }
+        if entry.lsda && entry.range > 0 {
+            let whole;
+            let fde_bytes = if entry.length <= bytes.len() {
+                &bytes[..entry.length]
+            } else {
+                whole = read(fde, entry.length.min(MAX_FDE_BYTES)).unwrap_or_default();
+                &whole[..whole.len().min(entry.length)]
+            };
+            let program = fde_bytes.get(entry.program..).unwrap_or_default();
+            let steps = args_size_steps(
+                cie.initial.as_deref(),
+                program,
+                program.len() + entry.program == entry.length,
+                start,
+            );
+            if steps.iter().any(|&(_, bytes)| bytes != Some(0)) {
+                found.args_size.insert(start, steps);
+            }
+        }
         if entry.mid_frame && cie.standard_entry && entry.range > 0 {
             found.fragments.insert(start, end);
         }
@@ -124,6 +184,10 @@ struct Fde {
     /// The first instruction is a location advance by this many bytes,
     /// and a rule changes right after it.
     lead: Option<u64>,
+    /// Bytes of the whole entry, its length field included.
+    length: usize,
+    /// Where its instructions start in those bytes.
+    program: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +206,8 @@ struct Cie {
     /// (other than restating the entry CFA): an FDE under it starts in a
     /// frame entered elsewhere.
     mid_frame: bool,
+    /// Its initial instructions; none when the read cut them off.
+    initial: Option<Vec<u8>>,
 }
 
 struct Cursor<'a> {
@@ -260,12 +326,14 @@ fn parse_cie(bytes: &[u8]) -> Option<Cie> {
     const ENTRY: [u8; 5] = [0x0c, RSP as u8, 8, 0x80 | RETURN_ADDRESS as u8, 1];
     let standard_entry = instructions.starts_with(&ENTRY);
     let mid_frame = standard_entry && changes_a_rule(&instructions[ENTRY.len()..]);
+    let initial = (end <= bytes.len()).then(|| instructions.to_vec());
     Some(Cie {
         pointer_encoding,
         lsda_encoding,
         has_length,
         standard_entry,
         mid_frame,
+        initial,
     })
 }
 
@@ -409,6 +477,7 @@ fn parse_fde(bytes: &[u8], address: u64, cie: &Cie) -> Option<Fde> {
     } else if cie.lsda_encoding.is_some() {
         return None;
     }
+    let program = cursor.at;
     // The first instruction that is not a no-op.
     let mut mid_frame = false;
     let mut advanced = None;
@@ -450,7 +519,122 @@ fn parse_fde(bytes: &[u8], address: u64, cie: &Cie) -> Option<Fde> {
         lsda_address,
         mid_frame,
         lead,
+        length: end,
+        program,
     })
+}
+
+/// The `DW_CFA_GNU_args_size` value in effect from each address on, for a
+/// row starting at `begin` whose CIE has the initial instructions
+/// `initial` (none: not read in full) and whose own are `program`
+/// (`complete`: read to the entry's end). Ascending by address; the first step is at `begin`. None from the
+/// address where the value stops being known:
+///
+/// - an instruction this reader cannot step over, `DW_CFA_set_loc`, or
+///   instructions cut off by the read;
+/// - `DW_CFA_restore_state` to a state whose size differs: libgcc keeps the
+///   size outside the remembered state, LLVM libunwind restores it.
+fn args_size_steps(
+    initial: Option<&[u8]>,
+    program: &[u8],
+    complete: bool,
+    begin: u64,
+) -> Vec<(u64, Option<u64>)> {
+    let Some(initial) = initial else {
+        return vec![(begin, None)];
+    };
+    let mut steps = vec![(begin, Some(0))];
+    let mut size = Some(0);
+    let mut location = begin;
+    let mut remembered: Vec<Option<u64>> = Vec::new();
+    // A step that changes the value at `location`, replacing one made at
+    // the same address.
+    let set = |steps: &mut Vec<(u64, Option<u64>)>, location: u64, size: Option<u64>| {
+        if steps
+            .last()
+            .is_some_and(|last| last.1 != size && last.0 == location)
+        {
+            steps.pop();
+        }
+        if steps.last().is_none_or(|last| last.1 != size) {
+            steps.push((location, size));
+        }
+    };
+    for (bytes, own) in [(initial, false), (program, true)] {
+        let mut cursor = Cursor { bytes, at: 0 };
+        let read = (|| -> Option<()> {
+            while cursor.at < bytes.len() {
+                let opcode = cursor.u8()?;
+                let delta = match opcode {
+                    op if op & 0xc0 == 0x40 => u64::from(op & 0x3f),
+                    0x02 => u64::from(cursor.u8()?),
+                    0x03 => {
+                        let raw = bytes.get(cursor.at..cursor.at.checked_add(2)?)?;
+                        cursor.at += 2;
+                        u64::from(u16::from_le_bytes(raw.try_into().ok()?))
+                    }
+                    0x04 => u64::from(cursor.u32()?),
+                    _ => {
+                        match opcode {
+                            op if op & 0xc0 == 0x80 => {
+                                cursor.uleb()?;
+                            }
+                            op if op & 0xc0 == 0xc0 => {}
+                            0x00 | 0x2d => {}
+                            0x05 | 0x09 | 0x0c | 0x14 | 0x2f => {
+                                cursor.uleb()?;
+                                cursor.uleb()?;
+                            }
+                            0x06 | 0x07 | 0x08 | 0x0d | 0x0e => {
+                                cursor.uleb()?;
+                            }
+                            0x11 | 0x12 | 0x15 => {
+                                cursor.uleb()?;
+                                cursor.sleb()?;
+                            }
+                            0x13 => {
+                                cursor.sleb()?;
+                            }
+                            0x0f => {
+                                cursor.at = cursor.uleb_span()?;
+                            }
+                            0x10 | 0x16 => {
+                                cursor.uleb()?;
+                                cursor.at = cursor.uleb_span()?;
+                            }
+                            0x0a => remembered.push(size),
+                            0x0b => {
+                                let restored = remembered.pop()?;
+                                if restored != size {
+                                    size = None;
+                                    set(&mut steps, location, size);
+                                }
+                            }
+                            0x2e => {
+                                size = Some(cursor.uleb()?);
+                                set(&mut steps, location, size);
+                            }
+                            _ => return None,
+                        }
+                        if cursor.at > bytes.len() {
+                            return None;
+                        }
+                        continue;
+                    }
+                };
+                if !own {
+                    return None;
+                }
+                location = location.checked_add(delta)?;
+            }
+            Some(())
+        })();
+        if read.is_none() || (own && !complete) {
+            set(&mut steps, location, None);
+            return steps;
+        }
+    }
+    steps
 }
 
 #[cfg(test)]
@@ -674,6 +858,18 @@ mod tests {
 
     /// An FDE under a "zLR" CIE with the LSDA at `lsda` (0 for none).
     fn fde_with_lsda(address: u64, cie: u64, begin: u64, range: u32, lsda: u64) -> Vec<u8> {
+        fde_with_program(address, cie, begin, range, lsda, &[])
+    }
+
+    /// As `fde_with_lsda`, with `instructions`.
+    fn fde_with_program(
+        address: u64,
+        cie: u64,
+        begin: u64,
+        range: u32,
+        lsda: u64,
+        instructions: &[u8],
+    ) -> Vec<u8> {
         let mut body = ((address + 4 - cie) as u32).to_le_bytes().to_vec();
         let field = address + 8;
         body.extend(((begin as i64 - field as i64) as i32).to_le_bytes());
@@ -686,6 +882,7 @@ mod tests {
             (lsda as i64 - field as i64) as i32
         };
         body.extend(pointer.to_le_bytes());
+        body.extend(instructions);
         let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
         bytes.extend(body);
         bytes
@@ -727,5 +924,113 @@ mod tests {
             found.without_handlers.into_iter().collect::<Vec<_>>(),
             vec![0x6000]
         );
+    }
+
+    /// The stack-argument bytes a row states at a call: what the unwinder
+    /// adds to the stack pointer the call leaves before entering a landing
+    /// pad. Clang states them around calls whose arguments it pushes.
+    #[test]
+    fn args_size_is_read_at_each_call_of_a_row_with_handlers() {
+        let plain = cold_cie(&[0x0e, 8, 0x0c, 7, 8, 0]);
+        // push rbx; sub rsp,0x10 (rbx saved); args_size 0 at +8; 16 from
+        // +0x1d, before two pushes and the call at +0x3e; 0 again from +0x4a.
+        let pushed = fde_with_program(
+            0x1100,
+            0x1000,
+            0x5000,
+            0x80,
+            0x9000,
+            &[
+                0x41, 0x0e, 16, 0x44, 0x0e, 32, 0x83, 2, 0x43, 0x2e, 0, 0x55, 0x2e, 16, 0x5f, 0x0e,
+                40, 0x42, 0x0e, 48, 0x49, 0x0e, 32, 0x43, 0x2e, 0,
+            ],
+        );
+        // 8 from the start; remembered; 0 from +4; restored at +8, where
+        // the two unwinders disagree; 24 again from +0xc.
+        let restored = fde_with_program(
+            0x1200,
+            0x1000,
+            0x6000,
+            0x40,
+            0x9100,
+            &[0x2e, 8, 0x0a, 0x44, 0x2e, 0, 0x44, 0x0b, 0x44, 0x2e, 24],
+        );
+        // A remembered state restored with the same size changes nothing.
+        let agreed = fde_with_program(
+            0x1300,
+            0x1000,
+            0x7000,
+            0x40,
+            0x9200,
+            &[0x0a, 0x44, 0x0e, 16, 0x44, 0x0b],
+        );
+        // An instruction the reader does not step over (DW_CFA_set_loc).
+        let unread = fde_with_program(
+            0x1400,
+            0x1000,
+            0x8000,
+            0x40,
+            0x9300,
+            &[0x44, 0x01, 0, 0, 0, 0],
+        );
+        // Longer than one read of an entry's head: the rest is read too.
+        let mut long_program = vec![0u8; 300];
+        long_program.extend([0x2e, 32]);
+        let long = fde_with_program(0x1500, 0x1000, 0xa000, 0x40, 0x9400, &long_program);
+        let read = |address: u64, limit: usize| -> Option<Vec<u8>> {
+            let bytes = match address {
+                0x1000 => plain.clone(),
+                0x1100 => pushed.clone(),
+                0x1200 => restored.clone(),
+                0x1300 => agreed.clone(),
+                0x1400 => unread.clone(),
+                0x1500 => long.clone(),
+                _ => return None,
+            };
+            Some(bytes[..bytes.len().min(limit)].to_vec())
+        };
+        let found = facts(
+            &[
+                (0x5000, 0x1100),
+                (0x6000, 0x1200),
+                (0x7000, 0x1300),
+                (0x8000, 0x1400),
+                (0xa000, 0x1500),
+            ],
+            read,
+        );
+        assert_eq!(
+            found.args_size.get(&0x5000),
+            Some(&vec![
+                (0x5000, Some(0)),
+                (0x501d, Some(16)),
+                (0x504a, Some(0))
+            ])
+        );
+        assert_eq!(found.args_size_at(0x5014, 5), Some(0));
+        assert_eq!(found.args_size_at(0x503e, 5), Some(16));
+        assert_eq!(found.args_size_at(0x501d, 5), Some(16));
+        assert_eq!(found.args_size_at(0x504f, 5), Some(0));
+        // A change inside the call instruction.
+        assert_eq!(found.args_size_at(0x501b, 5), None);
+        assert_eq!(
+            found.args_size.get(&0x6000),
+            Some(&vec![
+                (0x6000, Some(8)),
+                (0x6004, Some(0)),
+                (0x6008, None),
+                (0x600c, Some(24))
+            ])
+        );
+        assert_eq!(found.args_size_at(0x6000, 2), Some(8));
+        assert_eq!(found.args_size_at(0x6008, 2), None);
+        assert_eq!(found.args_size_at(0x600c, 2), Some(24));
+        assert!(!found.args_size.contains_key(&0x7000));
+        assert_eq!(found.args_size_at(0x7010, 5), Some(0));
+        assert_eq!(found.args_size_at(0x8000, 2), Some(0));
+        assert_eq!(found.args_size_at(0x8004, 2), None);
+        assert_eq!(found.args_size_at(0xa000, 2), Some(32));
+        // No row covers it.
+        assert_eq!(found.args_size_at(0x9000, 5), None);
     }
 }

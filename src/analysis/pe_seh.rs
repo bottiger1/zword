@@ -170,6 +170,7 @@ pub(super) fn append(
             .collect(),
         status: AnalysisStatus::Complete,
         call_targets: Vec::new(),
+        stack_arguments: Vec::new(),
     };
     if !table.terminations.is_empty() {
         graph.status = AnalysisStatus::Partial;
@@ -553,6 +554,7 @@ pub(super) fn append_by_kind(
             .collect(),
         status: AnalysisStatus::Complete,
         call_targets: Vec::new(),
+        stack_arguments: Vec::new(),
     };
 
     // Continuations inside the owner.

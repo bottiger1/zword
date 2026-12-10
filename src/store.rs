@@ -169,11 +169,13 @@ const PE_UNWIND_IN_CODE_ANALYZER: &str = concat!(
 /// records that table (v6); a part attributed by a jump found in the bytes
 /// adds its call-site table only when the ordinary graph enters it (v7);
 /// calls are proved not to return through deeper chains
-/// (`analysis::NoReturnRules::deep`, v8). Earlier profiles keep
+/// (`analysis::NoReturnRules::deep`, v8); the stack-argument bytes the
+/// unwind rows state at protected calls are recorded (v9). Earlier
+/// profiles keep
 /// `EXTENDED_DISPATCH_ANALYZER`.
 const ELF_X64_EH_ANALYZER: &str = concat!(
     env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-elf-x64-eh-v8"
+    "+reachable-disassembly-elf-x64-eh-v9"
 );
 
 /// Whether a graph of an x86-64 ELF function analysed under `profile` has
@@ -6355,6 +6357,7 @@ mod tests {
                 call_sites: vec![],
                 status: AnalysisStatus::Partial,
                 call_targets: vec![],
+                stack_arguments: Vec::new(),
             },
             blocks: detached,
         }));

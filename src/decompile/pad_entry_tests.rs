@@ -78,3 +78,29 @@ fn an_entry_without_a_name_keeps_the_rest() {
     assert_eq!(fewer.registers.len(), 2);
     assert_eq!(fewer.names(), BTreeSet::from(["v3".to_owned()]));
 }
+
+/// The unwinder enters a pad with the stack pointer the call leaves plus
+/// the stack-argument bytes its unwind row states; unknown bytes leave the
+/// stack pointer undescribed and the other registers as they are.
+#[test]
+fn a_pad_entered_past_pushed_arguments_has_them_popped() {
+    let held = vec![
+        ("rsp".to_owned(), Held::Frame(-0x28)),
+        ("rbx".to_owned(), Held::Frame(-0x10)),
+    ];
+    let mut popped = held.clone();
+    at_pad(&mut popped, Some(16));
+    assert_eq!(
+        popped,
+        vec![
+            ("rsp".to_owned(), Held::Frame(-0x18)),
+            ("rbx".to_owned(), Held::Frame(-0x10)),
+        ]
+    );
+    let mut same = held.clone();
+    at_pad(&mut same, Some(0));
+    assert_eq!(same, held);
+    let mut unknown = held.clone();
+    at_pad(&mut unknown, None);
+    assert_eq!(unknown, vec![("rbx".to_owned(), Held::Frame(-0x10))]);
+}

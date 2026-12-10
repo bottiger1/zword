@@ -991,6 +991,39 @@ fn landing_pads_show_the_values_of_their_function() {
     assert!(pad.contains("    uint64_t v1 = rdi[2];\n"), "{reads}");
 }
 
+/// `tests/fixtures/pushed_args` (see its README): the unwinder pops the
+/// stack arguments a call pushed before it enters the call's landing pad,
+/// so a pad addresses the frame objects of its function from the stack
+/// pointer the function has after the call, not at it.
+#[test]
+fn landing_pads_are_entered_with_pushed_arguments_popped() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pushed_args/pushed.so"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-pushed-args", &bytes);
+    let text = |address: &str| {
+        let answer = cold.cold("decompile", &[address]);
+        settled(&answer);
+        answer["pseudocode"].as_str().unwrap().to_owned()
+    };
+    // The guard is at `rsp + 8` in the body and in the pad: the body's
+    // `local_10`. The call pushed 16 bytes the pad does not see.
+    let pushed = text("0x1850");
+    assert!(
+        pushed.contains("    Guard::~Guard(&local_10);\n"),
+        "{pushed}"
+    );
+    let pad = &pushed[pushed.find("void landing_pad_18ad() {").unwrap()..];
+    assert!(pad.contains("    Guard::~Guard(local_10);\n"), "{pushed}");
+    // A shared pad entered from a call with pushed arguments and from one
+    // without: both give it the same stack pointer.
+    let mixed = text("0x18d0");
+    let pad = &mixed[mixed.find("void landing_pad_193a() {").unwrap()..];
+    assert!(pad.contains("    Guard::~Guard(local_18);\n"), "{mixed}");
+    assert!(!pad.contains("rsp"), "{mixed}");
+}
+
 /// `tests/fixtures/cxx_calls` (see its README): calls through PLT entries
 /// whose relocations bind symbols the object defines are named by those
 /// symbols, printed as the C++ names they decode to, in the callers and in

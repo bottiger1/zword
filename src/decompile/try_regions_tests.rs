@@ -337,6 +337,7 @@ fn evidence(call_sites: Vec<ExceptionCallSite>) -> ExceptionCleanupEvidence {
         call_sites,
         status: AnalysisStatus::Complete,
         call_targets: Vec::new(),
+        stack_arguments: Vec::new(),
     }
 }
 

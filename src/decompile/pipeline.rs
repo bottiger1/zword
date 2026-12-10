@@ -813,6 +813,18 @@ fn with_exception_continuations(
         }
         _ => Default::default(),
     };
+    // The unwinder enters a pad with the stack pointer a call leaves plus
+    // the stack-argument bytes the call's unwind row states.
+    let stack_arguments: BTreeMap<u64, Option<u64>> = sections
+        .iter()
+        .flat_map(|section| &section.stack_arguments)
+        .map(|(&call, &bytes)| (call, bytes))
+        .collect();
+    for (call, held) in &mut observed {
+        if let Some(&bytes) = stack_arguments.get(call) {
+            super::pad_entry::at_pad(held, bytes);
+        }
+    }
     // Each routine is built once the routines that go on in it are, so
     // that it starts with what they leave it (`pad_entry::exits`).
     let mut sections = sections;
@@ -951,7 +963,10 @@ fn with_exception_continuations(
         }
         if let Some(function) = routine.ssa.hir() {
             left[index] = super::pad_entry::exits(function, entry.as_ref());
-            for (call, held) in super::pad_entry::observed_in(function, entry.as_ref()) {
+            for (call, mut held) in super::pad_entry::observed_in(function, entry.as_ref()) {
+                if let Some(&bytes) = stack_arguments.get(&call) {
+                    super::pad_entry::at_pad(&mut held, bytes);
+                }
                 match observed.get_mut(&call) {
                     Some(known) => known.retain(|entry| held.contains(entry)),
                     None => {

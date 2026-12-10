@@ -1850,6 +1850,7 @@ mod tests {
                 call_sites: Vec::new(),
                 status: AnalysisStatus::Partial,
                 call_targets: vec![0x0f00, 0x1800],
+                stack_arguments: Vec::new(),
             },
         }));
         graph

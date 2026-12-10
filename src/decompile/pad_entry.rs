@@ -29,7 +29,8 @@
 //!
 //! The pad's routine is then built with its entry values replaced
 //! ([`apply`]): its stack pointer becomes the function's entry stack
-//! pointer minus the depth at those calls, so that its frame accesses read
+//! pointer minus the depth at those calls, less the stack-argument bytes
+//! the unwinder pops there ([`at_pad`]), so that its frame accesses read
 //! as the function's (`rsp - 0x58`, `local_58`); a register holding a
 //! place in the frame becomes that place, and one holding a named value
 //! prints that name. The routine lists no register parameters: the
@@ -302,6 +303,27 @@ impl Text<'_> {
         }
         observed
     }
+}
+
+/// What `held`, recorded at a protected call, is where the unwinder enters
+/// a landing pad from that call: the stack pointer the call leaves plus the
+/// stack-argument bytes its unwind row states there (`bytes`,
+/// `DW_CFA_GNU_args_size`). The stack pointer is not described when the
+/// row leaves them unknown.
+pub(crate) fn at_pad(held: &mut Vec<(String, Held)>, bytes: Option<u64>) {
+    held.retain_mut(|(root, value)| {
+        if root != "rsp" {
+            return true;
+        }
+        match (bytes, value) {
+            (Some(0), _) => true,
+            (Some(bytes), Held::Frame(depth)) => {
+                *depth = depth.wrapping_add(bytes as i64);
+                true
+            }
+            _ => false,
+        }
+    });
 }
 
 /// What the calls `sites` (call instruction addresses) recorded, joined

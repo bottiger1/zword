@@ -1125,7 +1125,7 @@ pub use macho_cleanup::{
     ExceptionCallSite, ExceptionClause, ExceptionCleanup, ExceptionCleanupEvidence,
     GoPanicRecoveryEvidence, MachoLsdaPersonalityEvidence, MachoLsdaTypeTableEvidence,
     PeCatchClause, PeExceptionScopeEvidence, PeExceptionScopeWitness, PeExceptionTermination,
-    PeFh4Catch, PeFh4Evidence, PeFh4UnwindAction,
+    PeFh4Catch, PeFh4Evidence, PeFh4UnwindAction, StackArguments,
 };
 pub(crate) use mips_delay::{
     BEFORE_SLOT as MIPS_BEFORE_SLOT, LOCAL_CALL as MIPS_LOCAL_CALL, SLOT_END as MIPS_SLOT_END,
@@ -2229,6 +2229,7 @@ fn append_go_panic_recovery(image: &Image, graph: &mut FunctionGraph, index: &Go
                 call_sites: Vec::new(),
                 status: AnalysisStatus::Complete,
                 call_targets,
+                stack_arguments: Vec::new(),
             },
             blocks: vec![path.block],
         }))

@@ -322,6 +322,7 @@ pub(crate) mod tests {
                     call_sites: Vec::new(),
                     status: AnalysisStatus::Complete,
                     call_targets: vec![0x1100],
+                    stack_arguments: Vec::new(),
                 },
                 blocks: vec![Block {
                     start: entry,
