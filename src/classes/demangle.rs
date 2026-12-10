@@ -2971,10 +2971,17 @@ pub struct CallShape {
     pub hidden_result: Option<bool>,
     /// Whether a VTT pointer comes after `this`. `Some(false)`: the
     /// function is not a base-object constructor or destructor (C2, CI2,
-    /// D2, or the C4/D4 that may stand for one), so it takes none.
-    /// `None`: it is one, and it takes a VTT when its class has a virtual
-    /// base, which the symbol does not say.
+    /// D2) or a unified one (C4, D4), so it takes none. `None`: it is a
+    /// base-object one, and it takes a VTT when its class has a virtual
+    /// base, which the symbol does not say. `Some(true)`: a unified one.
     pub vtt: Option<bool>,
+    /// Whether an `int` that says which object the structor builds or
+    /// destroys (GCC's `__in_chrg`) comes after `this`, before the VTT: a
+    /// unified constructor or destructor (C4, D4), which GCC emits with
+    /// `-fdeclone-ctor-dtor` for a class with virtual bases and calls from
+    /// the complete-object, base-object and deleting variants with both
+    /// arguments set (`xor edx, edx; mov esi, 2; jmp D4`).
+    pub in_charge: bool,
 }
 
 /// How a parameter or result type is passed.
@@ -3102,16 +3109,23 @@ pub fn itanium_call_shape(mangled: &str) -> Option<CallShape> {
         || matches!(&name.kind, Kind::FnQual(_, inner) if matches!(inner.kind, Kind::LocalName(..)));
     let scope = prefix_of(&entity);
     let last = last_component(&entity);
-    let (mut this, mut hidden_result, mut vtt) = (None, None, Some(false));
+    let (mut this, mut hidden_result, mut vtt, mut in_charge) = (None, None, Some(false), false);
     match &last.kind {
         Kind::Ctor(kind, _) | Kind::Dtor(kind, _) => {
             this = Some(true);
             hidden_result = Some(false);
-            // The complete-object and deleting variants never take a VTT;
-            // the base-object ones (and the unified ones that may stand for
-            // them) do when the class has a virtual base.
-            if !matches!(kind, 0 | 1) {
-                vtt = None;
+            match kind {
+                // The complete-object, allocating and deleting variants
+                // never take a VTT.
+                0 | 1 | 3 => {}
+                // The unified ones take the in-charge flag and the VTT.
+                4 => {
+                    in_charge = true;
+                    vtt = Some(true);
+                }
+                // The base-object ones take a VTT when the class has a
+                // virtual base.
+                _ => vtt = None,
             }
         }
         Kind::Conversion(target) => {
@@ -3157,6 +3171,7 @@ pub fn itanium_call_shape(mangled: &str) -> Option<CallShape> {
         this,
         hidden_result,
         vtt,
+        in_charge,
     })
 }
 
@@ -4296,13 +4311,19 @@ mod tests {
             ("_ZN3zoo6AnimalD1Ev", Some(false)),
             ("_ZN3zoo6AnimalC2El", None),
             ("_ZN3zoo6AnimalD2Ev", None),
-            ("_ZN3zoo6AnimalC4El", None),
+            ("_ZN3zoo6AnimalC4El", Some(true)),
+            ("_ZN3zoo6AnimalD4Ev", Some(true)),
             ("_ZN3zoo6AnimalCI2NS_4BaseEEl", None),
             ("_ZNSoC2EPSt15basic_streambufIcSt11char_traitsIcEE", None),
             ("_ZNK3zoo6Animal4restEi", Some(false)),
             ("_Z5plainiPl", Some(false)),
         ] {
             assert_eq!(vtt(mangled), Some(want), "{mangled}");
+            assert_eq!(
+                itanium_call_shape(mangled).map(|shape| shape.in_charge),
+                Some(mangled.contains("C4") || mangled.contains("D4")),
+                "{mangled}"
+            );
         }
         let (yes, no) = (Some(true), Some(false));
         for (mangled, want) in [

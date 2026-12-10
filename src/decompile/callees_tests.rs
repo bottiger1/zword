@@ -569,6 +569,17 @@ fn a_base_object_structor_count_leaves_room_for_a_vtt() {
         Some((2, calls::ITANIUM_ONE_MORE_ROW))
     );
     assert_eq!(row("_ZNSoD2Ev"), Some((1, calls::ITANIUM_ONE_MORE_ROW)));
+    // GCC's unified ones (-fdeclone-ctor-dtor) take `this`, the in-charge
+    // flag and the VTT, then the listed parameters, exactly: D1 is
+    // `xor edx, edx; mov esi, 2; jmp D4`.
+    assert_eq!(
+        row("_ZN3zoo6AnimalD4Ev"),
+        Some((3, calls::ITANIUM_EXACT_ROW))
+    );
+    assert_eq!(
+        row("_ZN3zoo6AnimalC4El"),
+        Some((4, calls::ITANIUM_EXACT_ROW))
+    );
     // A base-object structor whose start also carries its complete-object
     // twin shares that body, which takes no VTT.
     let names = CalleeNames {
@@ -597,7 +608,8 @@ fn a_base_object_structor_count_leaves_room_for_a_vtt() {
 fn structor_twins_differ_only_in_the_structor_kind() {
     assert!(structor_twin("_ZN3zoo6AnimalC1El", "_ZN3zoo6AnimalC2El"));
     assert!(structor_twin("_ZN3zoo6AnimalD1Ev", "_ZN3zoo6AnimalD2Ev"));
-    assert!(structor_twin("_ZN3zoo6AnimalD1Ev", "_ZN3zoo6AnimalD4Ev"));
+    // A unified destructor takes two arguments more than D1: no twin.
+    assert!(!structor_twin("_ZN3zoo6AnimalD1Ev", "_ZN3zoo6AnimalD4Ev"));
     // Another structor, another class, or not a base-object one.
     assert!(!structor_twin("_ZN3zoo6AnimalD0Ev", "_ZN3zoo6AnimalD2Ev"));
     assert!(!structor_twin("_ZN3zoo6AnimalC1Ev", "_ZN3zoo6AnimalD2Ev"));

@@ -396,8 +396,8 @@ pub struct CalleeNames {
     /// start a defined function symbol of that name gives. Their argument
     /// reads are that function's.
     bound_functions: HashMap<u64, u64>,
-    /// Base-object constructor and destructor symbols (C2, CI2, D2, C4,
-    /// D4) whose start also carries the complete-object symbol of the same
+    /// Base-object constructor and destructor symbols (C2, CI2, D2) whose
+    /// start also carries the complete-object symbol of the same
     /// structor (`structor_twin`): one body serves both, so it takes no
     /// VTT.
     structor_twins: std::collections::HashSet<Box<str>>,
@@ -1280,7 +1280,10 @@ impl CalleeNames {
         }
         let symbol = raw.split_once('@').map_or(raw, |(base, _)| base);
         let shape = crate::classes::demangle::itanium_call_shape(symbol)?;
-        let least = shape.parameters + usize::from(shape.this == Some(true));
+        let least = shape.parameters
+            + usize::from(shape.this == Some(true))
+            + usize::from(shape.in_charge)
+            + usize::from(shape.vtt == Some(true));
         // A VTT the symbol leaves open counts as one more argument, unless
         // the complete-object structor shares the body.
         let vtt = shape
@@ -3981,7 +3984,8 @@ fn no_result_names<'a>(
 
 /// Whether `complete` is the complete-object twin of the base-object
 /// structor symbol `base`: the same symbol with the structor's `1` where
-/// `base` has `2` or `4` (`C1`/`C2`, `CI1`/`CI2`, `D1`/`D2`, `C1`/`C4`).
+/// `base` has `2` (`C1`/`C2`, `CI1`/`CI2`, `D1`/`D2`). A unified structor
+/// (`C4`, `D4`) is no twin: it takes two arguments more than `C1`.
 fn structor_twin(complete: &str, base: &str) -> bool {
     let (complete, base) = (complete.as_bytes(), base.as_bytes());
     if complete.len() != base.len() {
@@ -3993,7 +3997,7 @@ fn structor_twin(complete: &str, base: &str) -> bool {
     };
     at > 0
         && complete[at] == b'1'
-        && matches!(base[at], b'2' | b'4')
+        && base[at] == b'2'
         && matches!(base[at - 1], b'C' | b'D' | b'I')
         && crate::classes::demangle::itanium_call_shape(std::str::from_utf8(base).unwrap_or(""))
             .is_some_and(|shape| shape.vtt.is_none())

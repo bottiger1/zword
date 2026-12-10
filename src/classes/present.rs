@@ -531,6 +531,30 @@ mod signature {
             }
             (Some(_), false, None) => return Err("object_parameter_unknown"),
         }
+        match &symbol.structor {
+            // A unified constructor or destructor (GCC
+            // -fdeclone-ctor-dtor) takes the in-charge flag and the VTT
+            // after the object.
+            Some(demangle::Structor::Constructor(4) | demangle::Structor::Destructor(4)) => {
+                for spelled in ["int", "void**"] {
+                    typed.push(Typed {
+                        spelled: spelled.to_owned(),
+                        passed: classify(spelled)?,
+                        implicit_this: false,
+                        object_from_class_scope: false,
+                    });
+                }
+            }
+            // A base-object one takes a VTT after the object when its class
+            // has a virtual base, which the symbol does not say: with
+            // parameters after it, which location holds which is not known.
+            Some(demangle::Structor::Constructor(2) | demangle::Structor::Destructor(2))
+                if !symbol.params.is_empty() =>
+            {
+                return Err("vtt_unknown");
+            }
+            _ => {}
+        }
         for spelled in &symbol.params {
             typed.push(Typed {
                 spelled: spelled.trim().to_owned(),
@@ -2497,6 +2521,19 @@ mod tests {
             ["Animal const*", "int"]
         );
         assert_eq!(placed("_ZN6CircleC1Ei", 2).unwrap(), ["Circle*", "int"]);
+        // A unified constructor takes the in-charge flag and the VTT
+        // first; a base-object one may take a VTT, so its parameters'
+        // locations are not known.
+        assert_eq!(
+            placed("_ZN6CircleC4Ei", 4).unwrap(),
+            ["Circle*", "int", "void**", "int"]
+        );
+        assert_eq!(
+            placed("_ZN6CircleD4Ev", 3).unwrap(),
+            ["Circle*", "int", "void**"]
+        );
+        assert_eq!(placed("_ZN6CircleC2Ei", 2), Err("vtt_unknown"));
+        assert_eq!(placed("_ZN6CircleD2Ev", 1).unwrap(), ["Circle*"]);
         assert_eq!(
             placed("_ZNK6Animal8describeEi", 1),
             Err("parameter_count_differs")
