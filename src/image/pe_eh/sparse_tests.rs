@@ -1027,6 +1027,52 @@ fn an_unindexed_exception_directory_flags_every_function() {
     );
 }
 
+/// Discovery reads an exception directory whose rows are out of order in
+/// address order, and leaves out, counting it, a row that ends before it
+/// starts instead of refusing the whole table.
+#[test]
+fn discovery_sorts_the_exception_directory_and_leaves_out_reversed_rows() {
+    let pdata = 0x400
+        + SECTIONS
+            .iter()
+            .take_while(|row| row.0 != ".pdata")
+            .map(|row| row.3 as usize)
+            .sum::<usize>();
+    let starts = |bytes: &[u8], name: &str| {
+        open(bytes, name)
+            .0
+            .runtime_function_rows(1 << 20, crate::image::RuntimeUnwindRead::Ranges)
+            .unwrap()
+            .unwrap()
+    };
+    let intact = starts(&fixture(), "intact-starts");
+    assert!(intact.entries.len() >= 3);
+    assert_eq!(intact.skipped_reversed, 0);
+    let mut bytes = fixture();
+    let (first, second) = bytes[pdata..pdata + 24].split_at_mut(12);
+    first.swap_with_slice(second);
+    let third = pdata + 24;
+    let begin = u32::from_le_bytes(bytes[third..third + 4].try_into().unwrap());
+    bytes[third + 4..third + 8].copy_from_slice(&(begin - 1).to_le_bytes());
+    let changed = starts(&bytes, "reversed-starts");
+    assert_eq!(changed.skipped_reversed, 1);
+    let addresses = |starts: &crate::image::RuntimeStarts| {
+        starts
+            .entries
+            .iter()
+            .map(|start| start.address)
+            .collect::<Vec<_>>()
+    };
+    let expected: Vec<u64> = addresses(&intact)
+        .into_iter()
+        .filter(|&address| address != BASE + u64::from(begin))
+        .collect();
+    assert_eq!(addresses(&changed), expected);
+    let mut sorted = expected.clone();
+    sorted.sort_unstable();
+    assert_eq!(expected, sorted);
+}
+
 /// Not a pass or fail test. Writes the fixture image and the two changed
 /// images of `a_callback_inside_its_owner_is_not_accounted_for` to a
 /// directory, so that a build from before the batch 9 review fixes can be

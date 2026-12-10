@@ -486,6 +486,10 @@ pub(crate) struct RuntimeStarts {
     pub source: RuntimeStartSource,
     pub entries: Vec<RuntimeStart>,
     pub truncated: bool,
+    /// PE x64 exception directory rows left out because they end where or
+    /// before they start: no address lies in such a range, so the system's
+    /// lookup never answers with the row.
+    pub skipped_reversed: usize,
 }
 
 pub(crate) struct RuntimeStart {
@@ -7729,6 +7733,7 @@ fn collect_macho_starts(
         source: RuntimeStartSource::MachOFunctionStarts,
         entries: Vec::new(),
         truncated: false,
+        skipped_reversed: 0,
     };
     while let Some(address) = starts.next()? {
         if result.entries.len() == limit {
@@ -7794,21 +7799,69 @@ fn pe_function_starts<'data>(
         source: RuntimeStartSource::PeExceptionDirectory,
         entries: Vec::with_capacity((read_size / stride) as usize),
         truncated: row_count > limit as u64,
+        skipped_reversed: 0,
+    };
+    let begin_of = |row: &[u8]| u32::from_le_bytes(row[..4].try_into().expect("a row"));
+    let mut rows: Vec<&[u8]> = rows.chunks_exact(stride as usize).collect();
+    if !strict {
+        // Function starts only: a row that ends where or before it starts
+        // covers no address and is left out, counted, instead of refusing
+        // the rows around it. Rows are taken in address order, whatever
+        // order the file has them in. The verified owner read keeps
+        // refusing both, since it vouches for the table as a whole.
+        if stride == 12 {
+            rows.retain(|row| {
+                let reversed =
+                    u32::from_le_bytes(row[4..8].try_into().expect("a row")) <= begin_of(row);
+                result.skipped_reversed += usize::from(reversed);
+                !reversed
+            });
+        }
+        rows.sort_by_key(|row| begin_of(row));
+    }
+    // One read of the page that holds an unwind record answers for every
+    // record in it: a read per row used up the metadata read budget on
+    // tables of more than about 65,000 rows.
+    const PAGE_BYTES: u64 = 4096;
+    let file_length = data
+        .len()
+        .map_err(|_| anyhow!("reading the PE file length"))?;
+    let mut unwind_pages: BTreeMap<u64, &'data [u8]> = BTreeMap::new();
+    let mut read_unwind = |rva| -> Result<&'data [u8]> {
+        let offset = mapped_file_offset(segments, address(rva)?, 4, false)
+            .context("PE unwind record has no file-backed mapping")?;
+        let page = offset & !(PAGE_BYTES - 1);
+        let bytes = match unwind_pages.get(&page) {
+            Some(bytes) => *bytes,
+            None => {
+                let length = page
+                    .saturating_add(PAGE_BYTES)
+                    .min(file_length)
+                    .saturating_sub(page);
+                let bytes = data
+                    .read_bytes_at(page, length)
+                    .map_err(|_| anyhow!("reading PE unwind record within metadata budget"))?;
+                unwind_pages.insert(page, bytes);
+                bytes
+            }
+        };
+        let at = usize::try_from(offset - page).context("PE unwind record page offset")?;
+        match bytes.get(at..at + 4) {
+            Some(record) => Ok(record),
+            // A record that crosses the page end is read on its own.
+            None => data
+                .read_bytes_at(offset, 4)
+                .map_err(|_| anyhow!("reading PE unwind record within metadata budget")),
+        }
     };
     let mut previous = None;
     let mut previous_end = 0;
-    for row in rows.chunks_exact(stride as usize) {
+    for row in rows {
         let begin_rva = u64::from(u32_at(row, 0, 1)?);
         if begin_rva == 0 || previous.is_some_and(|old| begin_rva <= old) {
             bail!("invalid or unsorted PE exception function address");
         }
         previous = Some(begin_rva);
-        let read_unwind = |rva| {
-            let offset = mapped_file_offset(segments, address(rva)?, 4, false)
-                .context("PE unwind record has no file-backed mapping")?;
-            data.read_bytes_at(offset, 4)
-                .map_err(|_| anyhow!("reading PE unwind record within metadata budget"))
-        };
         let (size, fragment) = if stride == 12 {
             let end_rva = u64::from(u32_at(row, 4, 1)?);
             let unwind_rva = u64::from(u32_at(row, 8, 1)?);

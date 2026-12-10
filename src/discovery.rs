@@ -942,6 +942,12 @@ fn discover_core(
                     .warnings
                     .insert("runtime function discovery limit reached");
             }
+            if starts.skipped_reversed != 0 {
+                discovery.warnings.push(format!(
+                    "runtime function table: {} rows that end where or before they start were left out",
+                    starts.skipped_reversed
+                ));
+            }
             for start in starts.entries {
                 let evidence = match starts.source {
                     RuntimeStartSource::MachOFunctionStarts => {
