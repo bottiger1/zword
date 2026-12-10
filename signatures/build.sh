@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build the library signature sets zword ships (signatures/*.zls.gz).
 #
-# usage: signatures/build.sh <zword> [work directory]
+# usage: signatures/build.sh <zword>
 #
 # Sources: the runtimes zig 0.17.1 bundles and builds when it links for a
 # target (musl, LLVM libc++ and libc++abi, zig's compiler_rt and its own C
@@ -14,9 +14,13 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 zword=$1
-work=${2:-$(mktemp -d)}
+# zig's archives name their members by path in its cache, and some of its
+# objects hold paths of the cache too: the archives, and so the source
+# digests the sets record, are the same in every build only in this one
+# directory.
+work=/tmp/zword-signatures
+rm -rf "$work"
 mkdir -p "$work"
-work=$(cd "$work" && pwd)
 zig_version=$(zig version)
 [ "$zig_version" = 0.17.1 ] || { echo "zig 0.17.1 is required, not $zig_version" >&2; exit 1; }
 zlib_version=1.3.1
@@ -37,16 +41,15 @@ archive() { # <target> <driver> <file name>
     [ "$(printf '%s\n' "$found" | grep -c .)" = 1 ] || { echo "expected one $3 for $1: $found" >&2; exit 1; }
     printf '%s\n' "$found"
 }
-# Build a set and compress it without a time stamp. zig's archives name
-# their members by path in its cache, so the archive digest and member
-# paths depend on the work directory: the set names its source by what it
-# is, keeps each member's file name only, and records no source digest.
+# Build a set and compress it without a time stamp. The set names its
+# source by what it is (not its path in the work directory), keeps each
+# member's file name only, and records the SHA-256 of the archive it was
+# built from, which this script rebuilds the same in its work directory.
 set_of() { # <archive> <set name> <version> <output stem> <source label>
     "$zword" libsig-build "$1" --name "$2" --set-version "$3" --output "$work/$4.zls" > "$work/$4.json"
     gawk -v label="$5" 'BEGIN { FS = OFS = "\t" }
         $1 == "set" { for (i = 2; i <= NF; i++) {
-            if ($i ~ /^source=/) $i = "source=" label
-            if ($i ~ /^source_sha256=/) $i = "source_sha256=0000000000000000000000000000000000000000000000000000000000000000" } }
+            if ($i ~ /^source=/) $i = "source=" label } }
         $1 == "f" {
             sub(/.*\//, "", $9)
             # zig defines a COFF weak symbol NAME as .weak.NAME.default.
