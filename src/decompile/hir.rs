@@ -1096,6 +1096,11 @@ pub struct Function {
     /// Each ends a block as an `Unrecovered` exit to its known target.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fragment_exits: Vec<u64>,
+    /// The other routines of the same function this routine continues in
+    /// (`GraphSideInfo::routine_exits`), by start, with their names. Each
+    /// edge there ends a block as an `Unrecovered` exit to that start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routine_exits: Vec<(u64, String)>,
     /// System V AMD64: every return observes XMM0, and one shows what XMM0
     /// holds wherever it may be a floating-point result (`emit::returned_at`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1154,6 +1159,7 @@ impl Function {
         self.assumptions = Vec::new();
         self.issues = Vec::new();
         self.fragment_exits = Vec::new();
+        self.routine_exits = Vec::new();
     }
 
     pub fn var_name(&self, var: VarId) -> String {

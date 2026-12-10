@@ -702,3 +702,118 @@ fn a_partial_elf_landing_pad_says_so_in_its_own_text() {
     );
     assert!(!now.text().contains("\n// partial: "), "{}", now.text());
 }
+
+#[test]
+fn code_two_landing_pads_reach_is_shown_once() {
+    const PAD_A: u64 = ENTRY + 0x20;
+    const PAD_B: u64 = ENTRY + 0x30;
+    const SHARED: u64 = ENTRY + 0x40;
+    let mut graph = elf_function(&MOV_EAX_1);
+    let cleanup = graph.exception_cleanup.as_mut().unwrap();
+    // Two pads that set a register and jump to the same code, which goes
+    // on in the body's epilogue.
+    let pad = |start: u64, head: &[u8]| Block {
+        start,
+        instructions: vec![
+            record(start, head, "next", &[start + 5]),
+            record(
+                start + 5,
+                &[0xeb, (SHARED - (start + 7)) as u8],
+                "branch",
+                &[SHARED],
+            ),
+        ],
+        successors: vec![SHARED],
+    };
+    cleanup.blocks = vec![
+        pad(PAD_A, &MOV_EAX_1),
+        pad(PAD_B, &[0xb8, 0x02, 0x00, 0x00, 0x00]),
+        Block {
+            start: SHARED,
+            instructions: vec![
+                record(SHARED, &MOV_EAX_EBX, "next", &[SHARED + 5]),
+                record(
+                    SHARED + 5,
+                    &[0xeb, (JOIN.wrapping_sub(SHARED + 7)) as u8],
+                    "branch",
+                    &[JOIN],
+                ),
+            ],
+            successors: vec![JOIN],
+        },
+    ];
+    let mut second = cleanup.evidence.call_sites[0].clone();
+    cleanup.evidence.call_sites[0].landing_pad = Some(PAD_A);
+    second.protected_start = ENTRY + 9;
+    second.protected_end = ENTRY + 0xa;
+    second.landing_pad = Some(PAD_B);
+    cleanup.evidence.call_sites.push(second);
+    let sections = elf_sections(&graph);
+    let names: Vec<&str> = sections
+        .iter()
+        .map(|section| section.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "landing_pad_140001020",
+            "landing_pad_140001030",
+            "landing_pad_shared_140001040"
+        ]
+    );
+    // No instruction is in two routines.
+    let mut seen = BTreeSet::new();
+    for section in &sections {
+        let routine = section.graph.as_ref().expect("rendered");
+        for block in &routine.blocks {
+            for instruction in &block.instructions {
+                assert!(
+                    seen.insert(instruction.address),
+                    "{:#x}",
+                    instruction.address
+                );
+            }
+        }
+    }
+    let decompilation = run(&graph);
+    let text = decompilation.text();
+    assert_eq!(
+        decompilation.status,
+        DecompilationStatus::Complete,
+        "{text}"
+    );
+    assert!(
+        decompilation.unknowns.is_empty(),
+        "{:?}",
+        decompilation.unknowns
+    );
+    assert_eq!(
+        text.matches("__continue_in(landing_pad_shared_140001040);")
+            .count(),
+        2,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("landing_pad_shared_140001040(").count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "// landing pad code 0x140001040: code of this function that only an exception reaches, which landing_pad_140001020, landing_pad_140001030 continue in;"
+        ),
+        "{text}"
+    );
+
+    // A single pad reaching the code keeps it in its own routine.
+    graph
+        .exception_cleanup
+        .as_mut()
+        .unwrap()
+        .evidence
+        .call_sites
+        .pop();
+    let sections = elf_sections(&graph);
+    assert_eq!(sections.len(), 1);
+    assert!(!run(&graph).text().contains("__continue_in("));
+}

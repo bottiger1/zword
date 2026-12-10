@@ -400,28 +400,54 @@ pub fn indirect_tail_calls(function: &mut Function, side: Option<&GraphSideInfo>
 /// function it belongs to (`GraphSideInfo::fragment_exits`): each is an
 /// `Unrecovered` jump to its known target, and its continuation is that
 /// function's code at the target, in that function's frame. Such an exit is
-/// no gap: the part's own instructions are all it is. The issue of each
-/// exit is removed, and the function-wide note that an edge leaves the
-/// recovered blocks goes when no other edge does. Returns how many exits
-/// were recorded.
+/// no gap: the part's own instructions are all it is. The same holds for
+/// the exits of a landing pad's routine into another routine of the same
+/// function (`GraphSideInfo::routine_exits`), whose code the text shows
+/// there. The issue of each exit is removed, and the function-wide note
+/// that an edge leaves the recovered blocks goes when no other edge does.
+/// Returns how many exits were recorded.
 pub fn fragment_exits(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
-    let Some(exits) = side
-        .map(|side| &side.fragment_exits)
-        .filter(|exits| !exits.is_empty())
+    let Some(side) =
+        side.filter(|side| !side.fragment_exits.is_empty() || !side.routine_exits.is_empty())
     else {
         return 0;
     };
+    let exits = &side.fragment_exits;
+    let routine = |target: u64| side.routine_exits.iter().any(|(start, _)| *start == target);
     let mut recorded = 0;
+    let mut jumps = Vec::new();
     for block in &function.blocks {
         let Terminator::Unrecovered {
-            target: Some(_),
+            target: Some(target),
             targets,
             ..
         } = &block.term
         else {
             continue;
         };
-        if block.insn_count == 0 || !targets.is_empty() {
+        if !targets.is_empty() {
+            continue;
+        }
+        if routine(*target) {
+            if let Some((_, name)) = side.routine_exits.iter().find(|(start, _)| start == target)
+                && !function
+                    .routine_exits
+                    .iter()
+                    .any(|(start, _)| start == target)
+            {
+                function.routine_exits.push((*target, name.clone()));
+            }
+            if let Some(insn) = (block.first_insn + block.insn_count)
+                .checked_sub(1)
+                .filter(|_| block.insn_count > 0)
+                .and_then(|last| function.insns.get(last as usize))
+            {
+                jumps.push(insn.address);
+            }
+            recorded += 1;
+            continue;
+        }
+        if block.insn_count == 0 {
             continue;
         }
         let last = block.first_insn + block.insn_count - 1;
@@ -437,27 +463,41 @@ pub fn fragment_exits(function: &mut Function, side: Option<&GraphSideInfo>) -> 
         return 0;
     }
     function.fragment_exits.sort_unstable();
+    function.routine_exits.sort_unstable();
     let exits = function.fragment_exits.clone();
+    jumps.extend(&exits);
     function.issues.retain(|issue| {
         !(matches!(
             issue.kind,
             IssueKind::MissingSuccessor | IssueKind::UnresolvedContinuation
         ) && issue
             .address
-            .is_some_and(|address| exits.contains(&address)))
+            .is_some_and(|address| jumps.contains(&address)))
     });
+    let targets: Vec<u64> = function
+        .routine_exits
+        .iter()
+        .map(|(start, _)| *start)
+        .collect();
     let other_edges = function.blocks.iter().any(|block| {
         let last = (block.first_insn + block.insn_count)
             .checked_sub(1)
             .and_then(|last| function.insns.get(last as usize))
             .map(|insn| insn.address);
-        block.kind == super::hir::BlockKind::Leave
+        let to_routine = matches!(
+            &block.term,
+            Terminator::Unrecovered { target: Some(target), targets: none, .. }
+                if none.is_empty() && targets.contains(target)
+        );
+        (block.kind == super::hir::BlockKind::Leave && !to_routine)
             || match &block.term {
                 Terminator::Unrecovered {
                     target: Some(_),
                     targets,
                     ..
-                } if targets.is_empty() => !last.is_some_and(|address| exits.contains(&address)),
+                } if targets.is_empty() => {
+                    !to_routine && !last.is_some_and(|address| exits.contains(&address))
+                }
                 Terminator::Unrecovered { .. } => true,
                 Terminator::IndirectJump { targets, .. } => !targets.is_empty(),
                 _ => false,

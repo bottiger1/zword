@@ -839,13 +839,26 @@ fn try_regions_mark_the_calls_their_landing_pads_cover() {
     let nested = text("0x1e30");
     for line in [
         "// observed: the action chain, in order: Failure (rdx = 2), std::exception (rdx = 1)\n",
-        "        // try region 2 covers the calls of the next line: exceptions from its calls go to landing_pad_1ebb, which catches std::exception\n        __cxa_rethrow(?);\n",
+        "    // try region 2 covers the calls of the next line: exceptions from its calls go to landing_pad_1ebb, which catches std::exception\n    __cxa_rethrow(?);\n",
         "// observed: the action chain, in order: std::exception (rdx = 1), cleanup (rdx = 0)\n",
         "    // catch-all region 3 covers the calls of the next line: ",
         "// landing pad 0x1ec8 (catch or filter, catch-all region 3): ",
     ] {
         assert!(nested.contains(line), "{nested}");
     }
+    // The selector dispatch both pads go on in is shown once.
+    assert_eq!(
+        nested
+            .matches("__continue_in(landing_pad_shared_1e85);")
+            .count(),
+        2,
+        "{nested}"
+    );
+    assert_eq!(
+        nested.matches("landing_pad_shared_1e85(").count(),
+        1,
+        "{nested}"
+    );
     let whole = text("0x1ed0");
     assert!(
         whole.contains("// observed: the action chain, in order: Failure (rdx = 1)\n"),

@@ -236,7 +236,7 @@ pub(super) fn sections(graph: &FunctionGraph) -> Vec<Section> {
                     "the function has more than {MAX_SECTIONS} exception continuations"
                 ))
             } else {
-                routine(graph, cleanup, address, &warnings, graph.status).and_then(|routine| {
+                routine(graph, cleanup, address, &BTreeMap::new(), &warnings, graph.status).and_then(|routine| {
                     spent = spent.saturating_add(routine.instruction_count);
                     if spent > budget {
                         Err(format!(
@@ -323,16 +323,43 @@ pub(crate) fn elf_sections(graph: &FunctionGraph) -> Vec<Section> {
         .iter()
         .filter_map(|row| row.landing_pad)
         .collect();
+    // Code that several pads reach is a routine of its own, shown once,
+    // unless that would make more routines than pads may be.
+    let shared = decode(graph, cleanup)
+        .ok()
+        .and_then(|decoded| routine_starts(&decoded, &pads, MAX_ELF_PADS));
+    let starts = shared.clone().unwrap_or_else(|| pads.clone());
+    let names: BTreeMap<u64, String> = starts
+        .iter()
+        .chain(&pads)
+        .map(|&address| {
+            let name = if pads.contains(&address) {
+                format!("landing_pad_{address:x}")
+            } else {
+                format!("landing_pad_shared_{address:x}")
+            };
+            (address, name)
+        })
+        .collect();
     let regions = super::try_regions::elf(cleanup);
-    pads.into_iter()
+    let mut sections: Vec<Section> = names
+        .iter()
         .enumerate()
-        .map(|(index, address)| {
+        .map(|(index, (&address, name))| {
             let graph = if index >= MAX_ELF_PADS {
                 Err(format!(
                     "the function has more than {MAX_ELF_PADS} landing pads"
                 ))
             } else {
-                routine(graph, cleanup, address, &warnings, status).and_then(|routine| {
+                let others = match &shared {
+                    Some(starts) => names
+                        .iter()
+                        .filter(|(start, _)| starts.contains(start))
+                        .map(|(&start, name)| (start, name.clone()))
+                        .collect(),
+                    None => BTreeMap::new(),
+                };
+                routine(graph, cleanup, address, &others, &warnings, status).and_then(|routine| {
                     spent = spent.saturating_add(routine.instruction_count);
                     if spent > budget {
                         Err(format!(
@@ -343,21 +370,72 @@ pub(crate) fn elf_sections(graph: &FunctionGraph) -> Vec<Section> {
                     }
                 })
             };
-            Section {
-                address,
-                name: format!("landing_pad_{address:x}"),
-                notes: elf_notes(
+            let notes = if pads.contains(&address) {
+                elf_notes(
                     cleanup,
                     address,
                     regions
                         .iter()
                         .find(|region| region.landing_pad == Some(address))
                         .map(super::try_regions::Region::name),
-                ),
+                )
+            } else {
+                Vec::new()
+            };
+            Section {
+                address,
+                name: name.clone(),
+                notes,
                 graph,
                 open: Vec::new(),
                 own_status: decoded,
             }
+        })
+        .collect();
+    // What each shared routine is entered from: the routines that
+    // continue in it.
+    let mut entered: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for section in &sections {
+        for exit in section
+            .graph
+            .as_ref()
+            .map(|routine| routine_exits(&routine.warnings))
+            .unwrap_or_default()
+        {
+            entered.entry(exit.0).or_default().push(section.address);
+        }
+    }
+    for section in sections
+        .iter_mut()
+        .filter(|section| !pads.contains(&section.address))
+    {
+        let from = entered.get(&section.address).map_or(&[][..], Vec::as_slice);
+        section.notes = vec![
+            format!(
+                "// landing pad code 0x{:x}: code of this function that only an exception reaches, which {} continue in; shown once, as a routine of its own",
+                section.address,
+                listed(from, |start| names
+                    .get(start)
+                    .cloned()
+                    .unwrap_or_else(|| format!("0x{start:x}")))
+            ),
+            "// inferred: it runs in this function's frame after the code of those routines; any register it reads before writing is what that code left, shown by its name; frame slots are read through the registers that address the frame".to_owned(),
+        ];
+    }
+    sections
+}
+
+/// The other routines a routine's warnings say it continues in: start
+/// and name (`ROUTINE_EXIT_WARNING_PREFIX`).
+pub(crate) fn routine_exits(warnings: &[String]) -> Vec<(u64, String)> {
+    warnings
+        .iter()
+        .filter_map(|warning| {
+            let rest = warning
+                .strip_prefix(ROUTINE_EXIT_WARNING_PREFIX)?
+                .strip_prefix("0x")?;
+            let (address, name) = rest.split_once(' ')?;
+            Some((u64::from_str_radix(address, 16).ok()?, name.to_owned()))
         })
         .collect()
 }
@@ -450,22 +528,18 @@ fn elf_notes(cleanup: &ExceptionCleanup, address: u64, region: Option<String>) -
     notes
 }
 
-/// The routine that starts at `address`: the block there, or the rest of
-/// the block that holds it, and every block of the function reachable from
-/// it, ordinary or detached, cut wherever another chosen piece starts so
-/// that no instruction is in two blocks.
-fn routine(
-    graph: &FunctionGraph,
-    cleanup: &ExceptionCleanup,
-    address: u64,
-    warnings: &[String],
-    status: AnalysisStatus,
-) -> Result<FunctionGraph, String> {
-    // Every decoded instruction of the function: its block and position.
+/// Every decoded instruction of the function, ordinary or detached: its
+/// block and position.
+type Decoded<'g> = BTreeMap<u64, (&'g Block, usize)>;
+
+fn decode<'g>(
+    graph: &'g FunctionGraph,
+    cleanup: &'g ExceptionCleanup,
+) -> Result<Decoded<'g>, String> {
     let mut by_instruction = BTreeMap::new();
-    let mut by_start = BTreeMap::new();
+    let mut by_start = BTreeSet::new();
     for block in graph.blocks.iter().chain(&cleanup.blocks) {
-        if by_start.insert(block.start, block).is_some() {
+        if !by_start.insert(block.start) {
             return Err(format!("two decoded blocks start at 0x{:x}", block.start));
         }
         for (index, instruction) in block.instructions.iter().enumerate() {
@@ -480,21 +554,138 @@ fn routine(
             }
         }
     }
+    Ok(by_instruction)
+}
+
+/// Prefix of the warning a routine carries for each other routine of the
+/// same function it continues in, followed by `0x<start> <name>`: an x86-64
+/// ELF landing pad whose code goes on in code that another landing pad
+/// reaches too, which is shown once as a routine of its own.
+pub(crate) const ROUTINE_EXIT_WARNING_PREFIX: &str = "continues in the routine at ";
+
+/// The routines of the code behind `pads`: each pad and each start of
+/// code that more than one routine reaches, ascending. A routine stops
+/// where another starts, so that every instruction is shown once. `None`
+/// when more than `limit` routines or rounds would be needed.
+fn routine_starts(decoded: &Decoded, pads: &BTreeSet<u64>, limit: usize) -> Option<BTreeSet<u64>> {
+    let mut starts: BTreeSet<u64> = pads
+        .iter()
+        .copied()
+        .filter(|pad| decoded.contains_key(pad))
+        .collect();
+    for _ in 0..limit {
+        // The routines that reach each piece, and each piece's successors.
+        let mut reached: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+        let mut successors: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for &root in &starts {
+            let mut seen = BTreeSet::from([root]);
+            let mut pending = vec![root];
+            while let Some(piece) = pending.pop() {
+                let next = successors
+                    .entry(piece)
+                    .or_insert_with(|| piece_successors(decoded, piece, &starts));
+                for &successor in next.iter() {
+                    if !starts.contains(&successor) && seen.insert(successor) {
+                        if seen.len() > limit.saturating_mul(64) {
+                            return None;
+                        }
+                        pending.push(successor);
+                    }
+                }
+            }
+            for piece in seen {
+                reached.entry(piece).or_default().insert(root);
+            }
+        }
+        // Where code reached from several routines is entered: a piece
+        // whose predecessor is reached from other routines than it is.
+        let mut entries = BTreeSet::new();
+        for (piece, next) in &successors {
+            let from = &reached[piece];
+            for successor in next {
+                if let Some(to) = reached.get(successor)
+                    && to.len() > 1
+                    && to != from
+                {
+                    entries.insert(*successor);
+                }
+            }
+        }
+        if entries.is_empty() {
+            return Some(starts);
+        }
+        starts.extend(entries);
+        if starts.len() > limit {
+            return None;
+        }
+    }
+    None
+}
+
+/// The successors of the piece of code that starts at `start` when
+/// routines start at `starts`: the next of them inside its block, or the
+/// decoded successors of its block.
+fn piece_successors(decoded: &Decoded, start: u64, starts: &BTreeSet<u64>) -> Vec<u64> {
+    let Some(&(block, index)) = decoded.get(&start) else {
+        return Vec::new();
+    };
+    if let Some(next) = block.instructions[index + 1..]
+        .iter()
+        .map(|instruction| instruction.address)
+        .find(|address| starts.contains(address))
+    {
+        return vec![next];
+    }
+    block
+        .successors
+        .iter()
+        .copied()
+        .filter(|successor| decoded.contains_key(successor))
+        .collect()
+}
+
+/// The routine that starts at `address`: the block there, or the rest of
+/// the block that holds it, and every block of the function reachable from
+/// it, ordinary or detached, cut wherever another chosen piece starts so
+/// that no instruction is in two blocks. It stops at the starts of the
+/// other routines in `others` (start, name): an edge there leaves the
+/// routine, and a warning names it.
+fn routine(
+    graph: &FunctionGraph,
+    cleanup: &ExceptionCleanup,
+    address: u64,
+    others: &BTreeMap<u64, String>,
+    warnings: &[String],
+    status: AnalysisStatus,
+) -> Result<FunctionGraph, String> {
+    let by_instruction = decode(graph, cleanup)?;
     if !by_instruction.contains_key(&address) {
         return Err(format!("no decoded instruction starts at 0x{address:x}"));
     }
+    let stops = |at: &u64| *at != address && others.contains_key(at);
 
     // The starts of the pieces: the continuation and what it reaches. A
     // successor that is not a decoded instruction stays an edge out of the
     // routine, which the pipeline reports where it is.
     let mut starts = BTreeSet::from([address]);
+    let mut exits = BTreeSet::new();
     let mut pending = vec![address];
     while let Some(start) = pending.pop() {
-        let Some(&(block, _)) = by_instruction.get(&start) else {
+        let Some(&(block, index)) = by_instruction.get(&start) else {
             continue;
         };
+        if let Some(stop) = block.instructions[index + 1..]
+            .iter()
+            .map(|instruction| instruction.address)
+            .find(stops)
+        {
+            exits.insert(stop);
+            continue;
+        }
         for &successor in &block.successors {
-            if by_instruction.contains_key(&successor) && starts.insert(successor) {
+            if stops(&successor) {
+                exits.insert(successor);
+            } else if by_instruction.contains_key(&successor) && starts.insert(successor) {
                 if starts.len() > graph.limits.max_blocks {
                     return Err("the continuation reaches more blocks than the graph limit".into());
                 }
@@ -517,7 +708,9 @@ fn routine(
         let cut = rest
             .iter()
             .skip(1)
-            .position(|instruction| starts.contains(&instruction.address))
+            .position(|instruction| {
+                starts.contains(&instruction.address) || stops(&instruction.address)
+            })
             .map(|position| position + 1);
         let (instructions, successors) = match cut {
             Some(end) => (rest[..end].to_vec(), vec![rest[end].address]),
@@ -556,7 +749,15 @@ fn routine(
         blocks,
         exception_cleanup: None,
         call_targets,
-        warnings: warnings.to_vec(),
+        warnings: warnings
+            .iter()
+            .cloned()
+            .chain(
+                exits.iter().map(|exit| {
+                    format!("{ROUTINE_EXIT_WARNING_PREFIX}0x{exit:x} {}", others[exit])
+                }),
+            )
+            .collect(),
     })
 }
 

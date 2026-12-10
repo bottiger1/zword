@@ -92,6 +92,12 @@ pub struct GraphSideInfo {
     /// belongs to, by jump address (see `analysis::fragment_exits`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fragment_exits: Vec<u64>,
+    /// The other routines of the same function this routine continues in,
+    /// by start, with the name the text gives each (an x86-64 ELF landing
+    /// pad that goes on in code shown once, see
+    /// `pe_catch::ROUTINE_EXIT_WARNING_PREFIX`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routine_exits: Vec<(u64, String)>,
     /// Where the function needs a floating-point value its text would not
     /// show (semantic row 74). Derived from the IR by `xmm_results::sites`
     /// for the build at hand, and not stored.
@@ -109,7 +115,7 @@ pub struct GraphSideInfo {
 /// is a tail call, or an unrecovered continuation where the decompiler
 /// cannot show it as one. Each is reported, or assumed and counted, where
 /// it occurs, so none of them makes the whole function partial.
-const ACCOUNTED_GRAPH_WARNINGS: [&str; 12] = [
+const ACCOUNTED_GRAPH_WARNINGS: [&str; 13] = [
     "unresolved indirect call at ",
     "unresolved indirect branch at ",
     "interrupt or exception at ",
@@ -127,6 +133,9 @@ const ACCOUNTED_GRAPH_WARNINGS: [&str; 12] = [
     // is reported in the pad's routine, or the pad is reported as not
     // rendered.
     crate::analysis::LANDING_PAD_WARNING_PREFIX,
+    // A landing pad's routine that continues in code shown once as another
+    // routine: the text names it there.
+    pe_catch::ROUTINE_EXIT_WARNING_PREFIX,
 ];
 
 fn has_unaccounted_gaps(graph: &FunctionGraph) -> bool {
@@ -184,6 +193,7 @@ impl GraphSideInfo {
                     u64::from_str_radix(&rest[..end], 16).ok()
                 })
                 .collect(),
+            routine_exits: pe_catch::routine_exits(&graph.warnings),
             tail_targets: Vec::new(),
             go_tail_targets: Vec::new(),
             darwin_stack_checks: Default::default(),

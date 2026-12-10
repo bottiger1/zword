@@ -4992,6 +4992,30 @@ impl Printer<'_> {
                 target: Some(target),
                 targets,
                 ..
+            } if targets.is_empty()
+                && self
+                    .function
+                    .routine_exits
+                    .iter()
+                    .any(|(start, _)| start == target) =>
+            {
+                // A landing pad going on in code shown once as another
+                // routine of this function, in this function's frame.
+                let name = self
+                    .function
+                    .routine_exits
+                    .iter()
+                    .find(|(start, _)| start == target)
+                    .map_or_else(String::new, |(_, name)| name.clone());
+                let text = format!("__continue_in({name})");
+                self.token(line, &text, TokenKind::Keyword, origin, Basis::Derived);
+                line.text.push(';');
+                self.notes(line, condense::NoteHost::Exit(block));
+            }
+            Terminator::Unrecovered {
+                target: Some(target),
+                targets,
+                ..
             } if targets.is_empty() && {
                 let info = &self.function.blocks[block as usize];
                 (info.first_insn + info.insn_count)

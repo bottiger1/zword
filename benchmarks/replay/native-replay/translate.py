@@ -503,7 +503,7 @@ ZW_FAMILIES = [
     (re.compile(r"__repeat_lane_lane_bits(\d+)_(\d+)$"), lambda m: f"(a) zw_repeat({m.group(1)}, {m.group(2)}, (a))"),
 ]
 ZW_EFFECT = re.compile(r"__((?:x86|aarch64|arm32)_\w+)$")
-ZW_STOPS = {"__opaque", "__unknown_continuation", "__jump_indirect", "__jump_unrecovered", "__continue_in_parent", "__trap", "__no_fallthrough",
+ZW_STOPS = {"__opaque", "__unknown_continuation", "__jump_indirect", "__jump_unrecovered", "__continue_in_parent", "__continue_in", "__trap", "__no_fallthrough",
             "__switch", "__unrecovered_call", "__invalid_exit", "__invalid_statement", "__invalid_intrinsic",
             "__invalid_operand", "__invalid_leaf", "__slot_address"}
 UNCERTAIN = "ZR_UNCERTAIN_ARGUMENT"
