@@ -187,10 +187,30 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
                 registers.sort();
                 registers.dedup();
             }
+            // From IR schema 67 a load of MXCSR writes it: the decoder
+            // names no MXCSR register.
+            if schema_version >= super::X86_MXCSR_IR_SCHEMA_VERSION
+                && loads_mxcsr(instruction)
+                && let [Effect::BoundedOpaque { registers, .. }] = effects.as_mut_slice()
+            {
+                registers.extend(["mxcsr".to_owned(), "mxcsr_status".to_owned()]);
+                registers.sort();
+                registers.dedup();
+            }
             (status, effects)
         }
         lifted => lifted,
     }
+}
+
+/// Whether an instruction loads MXCSR, rounding control and exception
+/// flags included: LDMXCSR and VLDMXCSR. (FXRSTOR and XRSTOR load it too;
+/// they are left unbounded.)
+pub(super) fn loads_mxcsr(instruction: &Instruction) -> bool {
+    matches!(
+        instruction.mnemonic(),
+        Mnemonic::Ldmxcsr | Mnemonic::Vldmxcsr
+    )
 }
 
 fn lift_core(instruction: &Instruction) -> Option<Vec<Effect>> {
@@ -1094,6 +1114,30 @@ mod tests {
             of: bit(5),
             df: Some(false),
         }
+    }
+
+    /// From IR schema 67 a load of MXCSR writes it, so the SSE operations
+    /// after it do not read its entry value; earlier schemas keep the
+    /// decoder's (empty) register list. A store of it writes memory only.
+    #[test]
+    fn mxcsr_loads_write_mxcsr_from_schema_67() {
+        let registers = |bytes: &[u8], schema| match lift_at(bytes, schema).effects.as_slice() {
+            [Effect::BoundedOpaque { registers, .. }] => registers.clone(),
+            other => panic!("{bytes:02x?}: {other:?}"),
+        };
+        let mxcsr = vec!["mxcsr".to_owned(), "mxcsr_status".to_owned()];
+        let current = super::super::X86_MXCSR_IR_SCHEMA_VERSION;
+        let before = super::super::X86_SSE4_ROUND_IR_SCHEMA_VERSION;
+        // ldmxcsr [rsp+8]; vldmxcsr [rax]
+        for bytes in [
+            &[0x0f, 0xae, 0x54, 0x24, 0x08][..],
+            &[0xc5, 0xf8, 0xae, 0x10],
+        ] {
+            assert_eq!(registers(bytes, current), mxcsr, "{bytes:02x?}");
+            assert!(registers(bytes, before).is_empty(), "{bytes:02x?}");
+        }
+        // stmxcsr [rsp+8]
+        assert!(registers(&[0x0f, 0xae, 0x5c, 0x24, 0x08], current).is_empty());
     }
 
     fn bounded(bytes: &[u8]) -> (Vec<String>, Vec<String>, bool, bool) {

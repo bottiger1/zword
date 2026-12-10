@@ -2516,6 +2516,38 @@ fn sse_packed_operations_print_as_their_intrinsics() {
     }
 }
 
+/// `tests/fixtures/mxcsr_set` (see its README): a conversion after the
+/// function loads MXCSR itself does not run under the default rounding
+/// control, so the text neither assumes that MXCSR nor prints the
+/// conversion as a C cast made under it. A function that leaves MXCSR alone
+/// keeps both.
+#[test]
+fn a_function_that_loads_mxcsr_does_not_assume_its_default() {
+    for (file, set, plain) in [
+        ("csr.so", "0x1370", "0x13a0"),
+        ("csr.dll", "0x180001000", "0x180001040"),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/mxcsr_set")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-mxcsr-set-{file}"), &bytes);
+        let text = |address: &str| {
+            let answer = cold.cold("decompile", &[address]);
+            settled(&answer);
+            answer["pseudocode"].as_str().unwrap().to_owned()
+        };
+        let set = text(set);
+        assert!(!set.contains("default MXCSR"), "{file}: {set}");
+        assert!(!set.contains("(float)xmm0"), "{file}: {set}");
+        let plain = text(plain);
+        assert!(plain.contains("default MXCSR"), "{file}: {plain}");
+        assert!(plain.contains("(float)xmm0"), "{file}: {plain}");
+    }
+}
+
 /// `tests/fixtures/sse4_round` (see its README): ROUNDSS and ROUNDSD print
 /// as the C rounding function their immediate selects, and PMOVSX and
 /// PMOVZX as their extension intrinsics, reading only the bytes a memory

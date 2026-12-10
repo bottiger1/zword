@@ -163,6 +163,10 @@ pub(crate) const X86_SSE4_IR_SCHEMA_VERSION: u32 = 65;
 /// 65's bit-vector expressions, with their VEX.128 forms (x86-64 ELF and
 /// PE32+ graphs).
 pub(crate) const X86_SSE4_ROUND_IR_SCHEMA_VERSION: u32 = 66;
+/// LDMXCSR and VLDMXCSR, still opaque, write MXCSR (`mxcsr` and
+/// `mxcsr_status`): the SSE operations after them do not read its entry
+/// value (x86-64 ELF and PE32+ graphs).
+pub(crate) const X86_MXCSR_IR_SCHEMA_VERSION: u32 = 67;
 
 pub use crate::x86_32_abi::{I386Basis, I386Call, I386Kind};
 
@@ -219,6 +223,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | X87_IR_SCHEMA_VERSION
             | X86_SSE4_IR_SCHEMA_VERSION
             | X86_SSE4_ROUND_IR_SCHEMA_VERSION
+            | X86_MXCSR_IR_SCHEMA_VERSION
     )
 }
 
@@ -4620,15 +4625,17 @@ fn vex_candidate(record: &InstructionRecord) -> bool {
             || record.bytes[..2].eq_ignore_ascii_case("c5"))
 }
 
-/// Whether IR schema 61 to 66 lifts an instruction of this x86-64
-/// graph (ELF or PE) that the native schema leaves opaque: a packed
+/// Whether IR schema 61 to 67 lifts an instruction of this x86-64
+/// graph (ELF or PE) that the native schema leaves opaque, or treats one
+/// differently: a packed
 /// arithmetic operation, compare mask or approximation, a packed integer
 /// instruction of schema 62, a VEX.128 or FMA3 instruction of schema 63, an
 /// x87 instruction of schema 64, a lane shift by a register count, an
 /// extension or an SSSE3 to SSE4.2 integer instruction of schema 65, a
-/// ROUNDSS or ROUNDSD of schema 66, or (for an ELF graph, which no earlier
-/// row lifts them for) a packed conversion. Such a graph selects the x86
-/// rows, which lift with schema 66.
+/// ROUNDSS or ROUNDSD of schema 66, an LDMXCSR or VLDMXCSR, which writes
+/// MXCSR from schema 67, or (for an ELF graph, which no earlier row lifts
+/// them for) a packed conversion. Such a graph selects the x86 rows, which
+/// lift with schema 67.
 pub(crate) fn graph_has_x86_packed_arithmetic(graph: &FunctionGraph) -> bool {
     graph.architecture == "x86_64"
         && matches!(graph.format.as_str(), "pe" | "elf")
@@ -4666,6 +4673,7 @@ pub(crate) fn graph_has_x86_packed_arithmetic(graph: &FunctionGraph) -> bool {
                         || x86_simd::lift_round(&instruction).is_some()
                         || x86_simd::lift_packed_convert(&instruction).is_some()
                         || x86_vex::lifts(&instruction)
+                        || x86_core::loads_mxcsr(&instruction)
                         || (x87 && x86_x87::lifts(&instruction)))
             })
 }

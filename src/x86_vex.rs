@@ -460,7 +460,7 @@ fn lift_fused(instruction: &Instruction) -> Option<Vec<Effect>> {
 pub(super) fn lifts(instruction: &Instruction) -> bool {
     instruction.encoding() == EncodingKind::VEX
         && lift(instruction, |legacy| {
-            super::x86_core::lift(legacy, super::X86_SSE4_ROUND_IR_SCHEMA_VERSION)
+            super::x86_core::lift(legacy, super::X86_MXCSR_IR_SCHEMA_VERSION)
         })
         .is_some()
 }
