@@ -27,6 +27,19 @@
 //! `switch (p->field)`: `cmp dword [rdi + 0xe8], 6; ja ...; mov eax, dword
 //! [rdi + 0xe8]`.
 //!
+//! A reload past stores counts too when every store between the two memory
+//! states is a plain store that writes none of the selector's bytes by the
+//! aliasing rules the emitter folds loads with (`condense_alias`): the same
+//! base at other offsets, or a slot of the function's own frame, below every
+//! frame address it lets go of, against an address not computed from the
+//! stack pointer. A slot of the frame below the entry stack pointer also
+//! misses a selector read through the entry value of another register plus
+//! a constant, which the caller computed before the frame existed. The
+//! frame cases rest on an assumption, which the function's `// assumes:`
+//! line states (`Switch::frame_reload`): nothing reaches a frame slot
+//! through a pointer the function did not make from the frame address. Compilers emit this for a `switch (p->field)` whose
+//! spills fall between the test and the dispatch.
+//!
 //! The case labels are then exactly the values the guard admits, so the
 //! switch needs no default: no other value reaches it. What the switch
 //! takes for granted is what the jump table evidence does: memory at the
@@ -36,9 +49,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::ir::BinaryOp;
+use crate::ir::{BinaryOp, CallConvention};
 use crate::jump_table::{JumpTableEvidence, SelectorProof};
 
+use super::condense_alias::Aliasing;
 use super::hir::{BlockId, Function, Op, Pred, Terminator, ValueId};
 
 /// Most selector values one recovered switch covers.
@@ -64,6 +78,9 @@ pub struct Switch {
     pub image: Vec<(u64, u8)>,
     /// The evidence takes something beyond its bytes for granted.
     pub assumed: bool,
+    /// The selector the dispatch loads again is taken to be the compared
+    /// one past stores to the function's own frame (see above).
+    pub frame_reload: bool,
 }
 
 /// The switches of a function, by dispatch block.
@@ -198,6 +215,11 @@ struct Evaluate<'a> {
     narrower: &'a [ValueId],
     /// A load that reads the same bytes as the selector also is it.
     reloaded: bool,
+    /// Decides which stores leave the selector's bytes alone, for a load
+    /// in a later memory state (`reloaded_past_stores`).
+    aliasing: &'a Aliasing,
+    /// A load counted as the selector past a store to the frame.
+    frame_reload: bool,
     value: u128,
     table: &'a HashMap<u64, u8>,
     /// The table bytes read so far, by address.
@@ -216,6 +238,15 @@ impl Evaluate<'_> {
                 .any(|&low| id == low || (self.reloaded && same_load(self.function, id, low)))
         {
             return Some(self.value & mask(self.function.value(id).bits));
+        }
+        if self.reloaded {
+            for &earlier in std::iter::once(&self.sel).chain(self.narrower) {
+                if let Some(frame) = reloaded_past_stores(self.function, self.aliasing, id, earlier)
+                {
+                    self.frame_reload |= frame;
+                    return Some(self.value & mask(self.function.value(id).bits));
+                }
+            }
         }
         if let Some(&known) = self.memo.get(&id) {
             return Some(known);
@@ -318,6 +349,80 @@ fn same_load(function: &Function, a: ValueId, b: ValueId) -> bool {
         }
         _ => false,
     }
+}
+
+/// Most memory states `reloaded_past_stores` follows back.
+const MAX_STORES_PAST: usize = 64;
+
+/// Whether the load `later` reads the bytes the load `earlier` read: one
+/// width, an address with the same expression, and between the two
+/// memory states only plain stores `aliasing` shows write none of those
+/// bytes (`Aliasing::store_misses_load`), through joins whose every input
+/// leads back that way. `Some(true)` when one of the stores is to the
+/// function's own frame, which rests on an assumption.
+fn reloaded_past_stores(
+    function: &Function,
+    aliasing: &Aliasing,
+    later: ValueId,
+    earlier: ValueId,
+) -> Option<bool> {
+    let (Some(left), Some(right)) = (
+        function.values.get(later as usize),
+        function.values.get(earlier as usize),
+    ) else {
+        return None;
+    };
+    let (
+        Op::Load {
+            mem: later_mem,
+            addr: later_addr,
+        },
+        Op::Load {
+            mem: earlier_mem,
+            addr: earlier_addr,
+        },
+    ) = (&left.op, &right.op)
+    else {
+        return None;
+    };
+    if left.bits != right.bits
+        || later_mem == earlier_mem
+        || !same_expression(function, *later_addr, *earlier_addr, &mut 0)
+    {
+        return None;
+    }
+    let mut frame = false;
+    let mut work = vec![*later_mem];
+    let mut seen = vec![*later_mem];
+    while let Some(mem) = work.pop() {
+        if mem == *earlier_mem {
+            continue;
+        }
+        if seen.len() > MAX_STORES_PAST {
+            return None;
+        }
+        let next: Vec<ValueId> = match &function.values.get(mem as usize)?.op {
+            Op::Store { mem_in, .. } if aliasing.store_misses_load(function, mem, earlier) => {
+                frame |= aliasing.private_stack_access(function, mem);
+                vec![*mem_in]
+            }
+            Op::Store { mem_in, .. }
+                if aliasing.frame_store_misses_entry_load(function, mem, earlier) =>
+            {
+                frame = true;
+                vec![*mem_in]
+            }
+            Op::Phi { inputs, .. } => inputs.iter().map(|&(_, input)| input).collect(),
+            _ => return None,
+        };
+        for input in next {
+            if !seen.contains(&input) {
+                seen.push(input);
+                work.push(input);
+            }
+        }
+    }
+    Some(frame)
 }
 
 /// Whether two values compute the same thing from the same inputs: equal
@@ -492,6 +597,7 @@ fn recover_one(
     dispatch: BlockId,
     evidence: &JumpTableEvidence,
     reloaded: bool,
+    aliasing: &Aliasing,
 ) -> Result<Switch, Refusal> {
     // The HIR rule below proves a condition on an incoming branch.
     evidence.default_address.ok_or(Refusal::NoGuard)?;
@@ -550,6 +656,7 @@ fn recover_one(
     let table = table_bytes(evidence).ok_or(Refusal::Table)?;
     let narrower = narrower(function, sel, reloaded);
     let mut read = BTreeMap::new();
+    let mut frame_reload = false;
     let mut cases = Vec::new();
     for value in 0..=high {
         let row = match rounded {
@@ -565,6 +672,8 @@ fn recover_one(
             sel,
             narrower: &narrower,
             reloaded,
+            aliasing,
+            frame_reload: false,
             value: u128::from(value),
             table: &table,
             read: std::mem::take(&mut read),
@@ -573,6 +682,7 @@ fn recover_one(
         };
         let address = evaluate.eval(*target).ok_or(Refusal::Destination)?;
         read = evaluate.read;
+        frame_reload |= evaluate.frame_reload;
         if address != u128::from(expected) {
             return Err(Refusal::Destination);
         }
@@ -589,10 +699,11 @@ fn recover_one(
         cases,
         image: read.into_iter().collect(),
         // Every case was evaluated from the compared value itself, or from
-        // a load of the same bytes in the same memory state, so a reloaded
-        // selector is shown; a register kept across a call is assumed of
-        // every call the text shows.
+        // a load of the same bytes in the same memory state or past stores
+        // that miss them, so a reloaded selector is shown; a register kept
+        // across a call is assumed of every call the text shows.
         assumed: evidence.assumes_beyond(true),
+        frame_reload,
     })
 }
 
@@ -602,8 +713,9 @@ pub fn recover(
     function: &Function,
     jump_tables: &[(u64, JumpTableEvidence)],
     reloaded: bool,
+    convention: Option<CallConvention>,
 ) -> Switches {
-    recover_with_refusals(function, jump_tables, reloaded).0
+    recover_with_refusals(function, jump_tables, reloaded, convention).0
 }
 
 /// As `recover`, with the reason each other indirect jump that has
@@ -612,8 +724,10 @@ pub fn recover_with_refusals(
     function: &Function,
     jump_tables: &[(u64, JumpTableEvidence)],
     reloaded: bool,
+    convention: Option<CallConvention>,
 ) -> (Switches, HashMap<BlockId, Refusal>) {
     let mut switches = Switches::new();
+    let mut aliasing = None;
     let mut refusals = HashMap::new();
     for (index, block) in function.blocks.iter().enumerate() {
         if !matches!(&block.term, Terminator::IndirectJump { targets, .. } if !targets.is_empty())
@@ -631,7 +745,8 @@ pub fn recover_with_refusals(
             refusals.insert(index as BlockId, Refusal::NoEvidence);
             continue;
         };
-        match recover_one(function, index as BlockId, evidence, reloaded) {
+        let aliasing = aliasing.get_or_insert_with(|| Aliasing::new(function, convention));
+        match recover_one(function, index as BlockId, evidence, reloaded, aliasing) {
             Ok(switch) => {
                 switches.insert(index as BlockId, switch);
             }

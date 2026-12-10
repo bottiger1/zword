@@ -562,6 +562,9 @@ struct Printer<'a> {
     calls: &'a CallTable,
     summary: &'a FunctionSummary,
     tree: &'a Tree,
+    /// Switches whose dispatch reloads the selector past stores to the
+    /// function's own frame (`switch::Switch::frame_reload`).
+    frame_reloads: usize,
     lines: Vec<SourceLine>,
     bytes: usize,
     limited: bool,
@@ -6383,6 +6386,16 @@ impl Printer<'_> {
             .collect();
         // What the text rests on, in one line.
         let mut parts = Vec::new();
+        match self.frame_reloads {
+            0 => {}
+            1 => parts.push(
+                "stores to the function's own frame between the switch's test and its dispatch leave its selector unchanged"
+                    .to_owned(),
+            ),
+            count => parts.push(format!(
+                "stores to the function's own frame between each of {count} switches' test and dispatch leave its selector unchanged"
+            )),
+        }
         if let Some(first) = assumed.first() {
             parts.push(format!(
                 "{} at {} call{} with inferred arguments",
@@ -7509,8 +7522,12 @@ fn emit_with(
     record: bool,
     types: Option<&super::library_types::Typing>,
 ) -> Result<(Emitted, Option<Recorded>), EmitError> {
-    let (switches, refusals) =
-        switch::recover_with_refusals(function, jump_tables, profile.has_reloaded_selector());
+    let (switches, refusals) = switch::recover_with_refusals(
+        function,
+        jump_tables,
+        profile.has_reloaded_selector(),
+        summary.convention,
+    );
     let tree = emit::build_declared(
         function,
         calls,
@@ -7695,6 +7712,10 @@ fn emit_with(
             calls,
             summary,
             tree: &tree,
+            frame_reloads: switches
+                .values()
+                .filter(|switch| switch.frame_reload)
+                .count(),
             lines: Vec::new(),
             bytes: 0,
             limited: false,

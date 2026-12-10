@@ -734,7 +734,7 @@ fn case_labels_merge_runs_of_three_or_more_values() {
 /// 0x30: rax = rcx + 7; return
 /// 0x100: rax = 0; return
 /// ```
-fn reloaded_dispatch(store_between: bool) -> FunctionIr {
+fn reloaded_dispatch(store_between: Option<(&str, i64)>) -> FunctionIr {
     let mut ir = table_dispatch();
     ir.blocks[0] = block(
         0,
@@ -746,8 +746,8 @@ fn reloaded_dispatch(store_between: bool) -> FunctionIr {
         ],
     );
     let mut dispatch_block = Vec::new();
-    if store_between {
-        dispatch_block.push(store(based("rsi", 0), constant(9)));
+    if let Some((base, offset)) = store_between {
+        dispatch_block.push(store(based(base, offset), constant(9)));
     }
     dispatch_block.push(write("rcx", load(based("rdi", 0xe8))));
     dispatch_block.push(dispatch("rcx"));
@@ -757,7 +757,7 @@ fn reloaded_dispatch(store_between: bool) -> FunctionIr {
 
 #[test]
 fn a_selector_loaded_again_from_the_guarded_field_is_a_switch() {
-    let ir = reloaded_dispatch(false);
+    let ir = reloaded_dispatch(None);
     let layer =
         crate::decompile::profile::with_reloaded_selector(crate::decompile::profile::native());
     assert!(layer.has_reloaded_selector());
@@ -787,10 +787,79 @@ fn a_selector_loaded_again_from_the_guarded_field_is_a_switch() {
 fn a_store_between_guard_and_reload_keeps_the_indirect_jump() {
     // The store may write the field: the reload need not be the value the
     // guard compared.
-    let ir = reloaded_dispatch(true);
+    let ir = reloaded_dispatch(Some(("rsi", 0)));
     let layer =
         crate::decompile::profile::with_reloaded_selector(crate::decompile::profile::native());
     // The indirect jump follows the store and the reload, at 5.
+    let output = run_profile(
+        &ir,
+        Some(pe_side(5, evidence(&[0x10, 0x20, 0x10, 0x30]))),
+        layer,
+    );
+    let source = text(&output);
+    assert!(!source.contains("switch ("), "{source}");
+    assert!(source.contains("__jump_indirect"), "{source}");
+}
+
+#[test]
+fn a_store_to_the_frame_or_beside_the_field_before_the_reload_leaves_a_switch() {
+    let layer =
+        crate::decompile::profile::with_reloaded_selector(crate::decompile::profile::native());
+    // A spill to the function's own frame, whose address nothing is given:
+    // taken to leave the field alone, which the header says.
+    let ir = reloaded_dispatch(Some(("rsp", 0x10)));
+    let output = run_profile(
+        &ir,
+        Some(pe_side(5, evidence(&[0x10, 0x20, 0x10, 0x30]))),
+        layer,
+    );
+    let source = text(&output);
+    check_citations("reloaded_dispatch", &output);
+    assert!(source.contains("switch ("), "{source}");
+    assert!(source.contains("case 0: case 2:"), "{source}");
+    assert!(!source.contains("__jump_indirect"), "{source}");
+    assert!(
+        source.contains("// assumes: stores to the function's own frame between the switch's test and its dispatch leave its selector unchanged"),
+        "{source}"
+    );
+    traces(&ir, &output);
+
+    // A slot below the entry stack pointer, in a frame whose address is
+    // stored, still misses a field read through an argument.
+    let mut ir = reloaded_dispatch(Some(("rsp", -0x20)));
+    ir.blocks[0].instructions[0] = block(
+        0,
+        &[],
+        vec![store(
+            based("rsi", 8),
+            add(read("rsp"), constant(0x40u64.wrapping_neg())),
+        )],
+    )
+    .instructions
+    .remove(0);
+    let output = run_profile(
+        &ir,
+        Some(pe_side(5, evidence(&[0x10, 0x20, 0x10, 0x30]))),
+        layer,
+    );
+    let source = text(&output);
+    assert!(source.contains("switch ("), "{source}");
+    assert!(source.contains("own frame"), "{source}");
+
+    // Eight bytes at another offset of the same base miss the field's
+    // bytes: no assumption.
+    let ir = reloaded_dispatch(Some(("rdi", 0xe0)));
+    let output = run_profile(
+        &ir,
+        Some(pe_side(5, evidence(&[0x10, 0x20, 0x10, 0x30]))),
+        layer,
+    );
+    let source = text(&output);
+    assert!(source.contains("switch ("), "{source}");
+    assert!(!source.contains("own frame"), "{source}");
+
+    // A store over the field's bytes keeps the indirect jump.
+    let ir = reloaded_dispatch(Some(("rdi", 0xe4)));
     let output = run_profile(
         &ir,
         Some(pe_side(5, evidence(&[0x10, 0x20, 0x10, 0x30]))),

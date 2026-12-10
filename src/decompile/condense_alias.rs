@@ -356,6 +356,41 @@ impl Aliasing {
 }
 
 impl Aliasing {
+    /// Whether the plain store `store` is wholly below the entry stack
+    /// pointer, in the frame this function made after it was entered, and
+    /// the plain load `load` reads through the entry value of another
+    /// register plus a constant. The caller computed that value before
+    /// the frame existed: an object it can name lies at or above the
+    /// caller's stack pointer, so reaching the new frame from it is
+    /// outside the language, whatever addresses the frame lets go of.
+    pub(crate) fn frame_store_misses_entry_load(
+        &self,
+        function: &Function,
+        store: ValueId,
+        load: ValueId,
+    ) -> bool {
+        if self.is_rmw(store)
+            || self.is_rmw(load)
+            || !matches!(function.value(load).op, Op::Load { .. })
+            || !matches!(function.value(store).op, Op::Store { .. })
+        {
+            return false;
+        }
+        let (Some((load_addr, _)), Some((store_addr, store_bytes))) =
+            (access(function, load), access(function, store))
+        else {
+            return false;
+        };
+        let (Some((load_base, _)), Some((store_base, store_at))) =
+            (split(function, load_addr), split(function, store_addr))
+        else {
+            return false;
+        };
+        matches!(store_base, Base::Entry(var) if Some(var) == self.sp)
+            && store_at + store_bytes <= 0
+            && matches!(load_base, Base::Entry(var) if Some(var) != self.sp)
+    }
+
     /// [`store_misses_load`](Self::store_misses_load), and under the
     /// readable-declarations layer also an access relative to the entry
     /// stack pointer against one at a constant address of 0x10000 or more:
