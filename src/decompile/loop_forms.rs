@@ -619,21 +619,34 @@ pub(super) fn step_var(facts: &Facts<'_>, statement: &Stmt) -> Option<u32> {
     .then_some(var)
 }
 
-/// Whether the condition, printed in place, reads `var`.
-fn reads_var(facts: &Facts<'_>, id: ValueId, var: u32, depth: usize) -> bool {
-    if depth > 16 {
-        return false;
+/// Depth of the expressions [`reads_var`] follows.
+const MAX_READ_DEPTH: usize = 16;
+
+/// Whether the value, printed in place, reads `var`: `None` when the
+/// expression is deeper than [`MAX_READ_DEPTH`] and the answer is not
+/// known. A caller that would move code past the read takes that as a
+/// read.
+fn reads_var(facts: &Facts<'_>, id: ValueId, var: u32, depth: usize) -> Option<bool> {
+    if depth > MAX_READ_DEPTH {
+        return None;
     }
     if let Some(read) = facts.var(id) {
-        return read == var;
+        return Some(read == var);
     }
     let value = facts.function.value(id);
     if value.op.is_leaf() {
-        return false;
+        return Some(false);
     }
-    let mut found = false;
+    let mut found = Some(false);
     value.op.for_each_operand(|operand| {
-        found = found || reads_var(facts, operand, var, depth + 1);
+        if found == Some(true) {
+            return;
+        }
+        match reads_var(facts, operand, var, depth + 1) {
+            Some(true) => found = Some(true),
+            Some(false) => {}
+            None => found = None,
+        }
     });
     found
 }
@@ -661,14 +674,14 @@ fn assigns(facts: &Facts<'_>, statement: &Stmt, var: u32) -> Option<(u32, bool)>
         } => {
             let mut read = false;
             facts.function.value(value).op.for_each_operand(|operand| {
-                read = read || reads_var(facts, operand, var, 1);
+                read = read || reads_var(facts, operand, var, 1) != Some(false);
             });
             Some((written, read))
         }
         Stmt::Copy {
             var: written,
             source,
-        } => Some((written, reads_var(facts, source, var, 0))),
+        } => Some((written, reads_var(facts, source, var, 0) != Some(false))),
         _ => None,
     }
 }
@@ -726,7 +739,7 @@ pub(super) fn counted(
                         Node::Label(block) => !facts.label_used[*block as usize],
                         _ => false,
                     })
-                    && reads_var(facts, cond.value, var, 0)
+                    && reads_var(facts, cond.value, var, 0) == Some(true)
                     && !continues(body)
                 {
                     candidate = Some((*header, var));
@@ -780,4 +793,55 @@ fn initialiser(facts: &Facts<'_>, nodes: &[Node], index: usize, var: u32) -> Opt
         }
     }
     Some(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decompile::rules::tests::Sketch;
+
+    /// The facts of `function`, whose values print as `var_of` says.
+    fn facts<'a>(function: &'a Function, var_of: &'a [u32]) -> Facts<'a> {
+        Facts {
+            function,
+            var_of,
+            kind: &[],
+            label_used: &[],
+            loops: HashMap::new(),
+            block_of: Vec::new(),
+            budget: 1000,
+        }
+    }
+
+    #[test]
+    fn a_read_too_deep_to_follow_counts_as_a_read() {
+        let mut sketch = Sketch::new();
+        let x = sketch.int(64);
+        let one = sketch.k(1, 64);
+        let mut shallow = x;
+        for _ in 0..3 {
+            shallow = sketch.bin(BinaryOp::Add, shallow, one, 64);
+        }
+        let mut deep = x;
+        for _ in 0..(MAX_READ_DEPTH + 4) {
+            deep = sketch.bin(BinaryOp::Add, deep, one, 64);
+        }
+        let other = sketch.int(64);
+        let function = sketch.finish();
+        let mut var_of = vec![NONE; function.values.len()];
+        var_of[x as usize] = 7;
+        var_of[other as usize] = 8;
+        let facts = facts(&function, &var_of);
+        assert_eq!(reads_var(&facts, shallow, 7, 0), Some(true));
+        assert_eq!(reads_var(&facts, other, 7, 0), Some(false));
+        // Given up: not known, and an initialiser is not moved past it.
+        assert_eq!(reads_var(&facts, deep, 7, 0), None);
+        let statement = Stmt::Assign {
+            var: 3,
+            value: deep,
+        };
+        assert_eq!(assigns(&facts, &statement, 7), Some((3, true)));
+        // The same expression reads no other variable either way.
+        assert_eq!(reads_var(&facts, deep, 9, 0), None);
+    }
 }
