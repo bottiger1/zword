@@ -515,7 +515,7 @@ gets a new version.
 
 `PROTO_DB_DIGEST` feeds the callee-source digest (`decompile::callees::source_digest`),
 which every native artifact manifest records under `dependencies.callee_sources`
-and every non-legacy sweep profile key records as `callee_sources`. Replacing the
+and every sweep profile key records as `callee_sources`. Replacing the
 Wine-derived rows (`c12b3517…` to `7f567d92…`) therefore moved every such artifact
 ID and sweep ID even where no row the code reads changed.
 
@@ -583,7 +583,7 @@ zword-protogen bench                                # lookup latency
 after `PROTO_DB_DIGEST`. This fork changes what native profiles print without
 adding a profile for each change; bumping the revision in such a change moves
 every native artifact's `callee_sources` dependency, its semantic cache name and
-every non-legacy sweep ID, so results stored by an earlier build are computed
+every sweep ID, so results stored by an earlier build are computed
 again. Graph artifacts and function indexes do not depend on it and are reused.
 Legacy profiles carry no callee-source digest and are not affected (their output
 does not change with the fork's changes either). A bump moves the identifiers

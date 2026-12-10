@@ -33,7 +33,7 @@ mod batch;
 const SEMANTIC_FORMAT: &str = "dalvik_pseudocode";
 const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LINES: usize = 16_384;
-const MAX_ROW_BYTES: usize = 8 * 1024;
+const MAX_ROW_BYTES: usize = 16 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const MAX_PACK_METHODS: usize = 128;
 // One worker can stage four separately readable packs for a shared barrier.
@@ -42,63 +42,12 @@ pub const MAX_PAGE: usize = 64;
 /// Maximum encoded size of the page's line array.
 pub const MAX_PAGE_BYTES: usize = 32 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Profile {
-    V1,
-    V2,
-    V3,
-    V4,
-}
-
-impl Profile {
-    pub(crate) const CURRENT: Self = Self::V4;
-
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::V1 => crate::with_fork_revision!("dalvik_pseudocode-v1"),
-            Self::V2 => crate::with_fork_revision!("dalvik_pseudocode-v2"),
-            Self::V3 => crate::with_fork_revision!("dalvik_pseudocode-v3"),
-            Self::V4 => crate::with_fork_revision!("dalvik_pseudocode-v4"),
-        }
-    }
-
-    pub(crate) fn from_name(name: &str) -> Result<Self> {
-        match name {
-            crate::with_fork_revision!("dalvik_pseudocode-v1") => Ok(Self::V1),
-            crate::with_fork_revision!("dalvik_pseudocode-v2") => Ok(Self::V2),
-            crate::with_fork_revision!("dalvik_pseudocode-v3") => Ok(Self::V3),
-            crate::with_fork_revision!("dalvik_pseudocode-v4") => Ok(Self::V4),
-            _ => anyhow::bail!("unsupported DEX sweep profile"),
-        }
-    }
-
-    pub(crate) fn schema_version(self) -> u32 {
-        match self {
-            Self::V1 => 1,
-            Self::V2 => 2,
-            Self::V3 => 3,
-            Self::V4 => 4,
-        }
-    }
-
-    fn coverage(self) -> &'static str {
-        match self {
-            Self::V1 => "Inferred instruction-level Dalvik pseudocode v1",
-            Self::V2 => "Inferred instruction-level Dalvik pseudocode v2",
-            Self::V3 => "Inferred instruction-level Dalvik pseudocode v3",
-            Self::V4 => {
-                "Inferred instruction-level Dalvik pseudocode v4 with bounded array payloads"
-            }
-        }
-    }
-
-    fn max_row_bytes(self) -> usize {
-        match self {
-            Self::V1 | Self::V2 => MAX_ROW_BYTES,
-            Self::V3 | Self::V4 => 16 * 1024,
-        }
-    }
-}
+/// The profile name a DEX sweep plan records.
+pub(crate) const PLAN_NAME: &str = crate::with_fork_revision!("dalvik_pseudocode-v4");
+/// The schema version of the artifacts this store writes.
+pub(crate) const SCHEMA_VERSION: u32 = 4;
+const COVERAGE: &str =
+    "Inferred instruction-level Dalvik pseudocode v4 with bounded array payloads";
 
 #[derive(Debug, Serialize)]
 pub struct DexPseudocodeArtifact {
@@ -224,62 +173,17 @@ pub(crate) fn sweep_inventory_with_snapshot(
         .collect())
 }
 
-pub(crate) fn build_legacy_sweep_batch_with_snapshot(
-    cache: &DexInputCache,
-    root: &Path,
-    binary_id: &str,
-    selectors: &[(u32, u32)],
-    path: &Path,
-    profile: Profile,
-) -> Result<Vec<Result<DexPseudocodeArtifact>>> {
-    validate_binary_id(binary_id)?;
-    let directory = object_directory(root, binary_id, false)?;
-    let snapshot = load_sweep_input(cache, &directory, binary_id, path)?;
-    let inventory = snapshot.inventory()?;
-    Ok(selectors
-        .iter()
-        .map(|&(class_index, method_index)| {
-            let index = inventory
-                .binary_search_by_key(&(class_index, method_index), DexMethodLocator::selector)
-                .map_err(|_| {
-                    anyhow::anyhow!("DEX method selector is outside the sweep inventory")
-                })?;
-            let locator = &inventory[index];
-            build_artifact(
-                root,
-                &directory,
-                binary_id,
-                class_index as usize,
-                method_index,
-                profile,
-                |metadata| {
-                    metadata.input_size = snapshot.bytes.len() as u64;
-                    render(&snapshot.bytes, metadata, Some(locator), profile)
-                },
-            )
-        })
-        .collect())
-}
-
 pub(crate) fn build_sweep_batch_with_snapshot(
     cache: &DexInputCache,
     root: &Path,
     binary_id: &str,
     selectors: &[(u32, u32)],
     path: &Path,
-    profile: Profile,
     opened_locks: Option<Vec<Result<SweepMethodLock>>>,
 ) -> Result<Vec<Result<DexPseudocodeArtifact>>> {
-    let (mut artifacts, publication) = stage_sweep_batch_with_snapshot(
-        cache,
-        root,
-        binary_id,
-        selectors,
-        path,
-        profile,
-        opened_locks,
-    )?
-    .into_parts();
+    let (mut artifacts, publication) =
+        stage_sweep_batch_with_snapshot(cache, root, binary_id, selectors, path, opened_locks)?
+            .into_parts();
     if let Err(error) = sync_sweep_artifact_wave([&publication]) {
         for artifact in artifacts.iter_mut().filter(|artifact| artifact.is_ok()) {
             *artifact = Err(publication_error(&error));
@@ -338,7 +242,6 @@ pub(crate) fn stage_sweep_batch_with_snapshot(
     binary_id: &str,
     selectors: &[(u32, u32)],
     path: &Path,
-    profile: Profile,
     opened_locks: Option<Vec<Result<SweepMethodLock>>>,
 ) -> Result<StagedDexArtifacts> {
     validate_binary_id(binary_id)?;
@@ -362,12 +265,8 @@ pub(crate) fn stage_sweep_batch_with_snapshot(
     // lock, so a concurrent publisher cannot be missed.
     let shared_packs = opened_locks
         .as_ref()
-        .filter(|locks| {
-            locks
-                .iter()
-                .all(|lock| matches!(lock, Ok(SweepMethodLock::Acquired(_))))
-        })
-        .map(|_| batch::shared_packs(root, &directory, profile))
+        .filter(|locks| locks.iter().all(Result::is_ok))
+        .map(|_| batch::shared_packs(root, &directory))
         .transpose()?;
     let mut opened_locks = opened_locks.into_iter().flatten();
     let mut order: Vec<_> = selectors
@@ -396,12 +295,11 @@ pub(crate) fn stage_sweep_batch_with_snapshot(
                     anyhow::anyhow!("DEX method selector is outside the sweep inventory")
                 })?;
             let selector = (class_index as usize, method_index);
-            let method = MethodPaths::new(&directory, selector, profile);
+            let method = MethodPaths::new(&directory, selector);
             let lock = match opened_lock {
-                Some(opened) => opened?.acquire()?,
+                Some(opened) => opened?.0,
                 None => {
-                    let file =
-                        open_method_lock(&MethodPaths::lock_path(&directory, selector, profile))?;
+                    let file = open_method_lock(&MethodPaths::lock_path(&directory, selector))?;
                     file.lock()?;
                     file
                 }
@@ -413,23 +311,17 @@ pub(crate) fn stage_sweep_batch_with_snapshot(
                 &method,
                 binary_id,
                 selector,
-                profile,
                 shared_packs.as_deref(),
             )? {
                 reused_artifact = true;
                 return Ok(artifact);
             }
-            let mut metadata = new_metadata(binary_id, selector, profile);
+            let mut metadata = new_metadata(binary_id, selector);
             metadata.input_size = snapshot.bytes.len() as u64;
-            let lines = render(
-                &snapshot.bytes,
-                &mut metadata,
-                Some(&inventory[index]),
-                profile,
-            )?;
+            let lines = render(&snapshot.bytes, &mut metadata, Some(&inventory[index]))?;
             if writer
                 .as_ref()
-                .is_some_and(|writer| !writer.can_append(lines.len(), profile))
+                .is_some_and(|writer| !writer.can_append(lines.len()))
                 && let Some(previous) = writer.take()
             {
                 packs.push((previous, std::mem::take(&mut aliases)));
@@ -438,7 +330,7 @@ pub(crate) fn stage_sweep_batch_with_snapshot(
                 Some(writer) => writer,
                 None => writer.insert(batch::Writer::new(root)?),
             };
-            let artifact = writer.append(metadata, &lines, profile, &mut scratch)?;
+            let artifact = writer.append(metadata, &lines, &mut scratch)?;
             aliases.push(artifacts.len());
             Ok(artifact)
         })();
@@ -453,7 +345,7 @@ pub(crate) fn stage_sweep_batch_with_snapshot(
         if aliases.is_empty() {
             continue;
         }
-        match writer.link(&directory, profile, &aliases, &mut artifacts) {
+        match writer.link(&directory, &aliases, &mut artifacts) {
             Ok(installed) => linked |= installed,
             Err(error) => {
                 for index in &aliases {
@@ -466,7 +358,7 @@ pub(crate) fn stage_sweep_batch_with_snapshot(
     let mut results: Vec<_> = ordinals.into_iter().zip(artifacts).collect();
     results.sort_unstable_by_key(|(ordinal, _)| *ordinal);
     let shared_directory_to_sync = if linked || reused_artifact {
-        batch::shared_directory(&directory, profile, false)?
+        batch::shared_directory(&directory, false)?
     } else {
         None
     };
@@ -480,54 +372,22 @@ pub(crate) fn stage_sweep_batch_with_snapshot(
     })
 }
 
-pub(crate) enum SweepMethodLock {
-    Opened(File),
-    Acquired(File),
-}
-
-impl SweepMethodLock {
-    fn acquire(self) -> Result<File> {
-        match self {
-            Self::Opened(file) => {
-                file.lock()?;
-                Ok(file)
-            }
-            Self::Acquired(file) => Ok(file),
-        }
-    }
-}
-
-pub(crate) fn open_sweep_method_locks(
-    root: &Path,
-    binary_id: &str,
-    selectors: impl Iterator<Item = (u32, u32)>,
-    profile: Profile,
-) -> Result<Vec<Result<SweepMethodLock>>> {
-    validate_binary_id(binary_id)?;
-    let directory = object_directory(root, binary_id, false)?;
-    Ok(selectors
-        .map(|(class_index, method_index)| {
-            let selector = (class_index as usize, method_index);
-            open_method_lock(&MethodPaths::lock_path(&directory, selector, profile))
-                .map(SweepMethodLock::Opened)
-        })
-        .collect())
-}
+/// A held method lock of a sweep worker.
+pub(crate) struct SweepMethodLock(File);
 
 pub(crate) fn try_lock_sweep_methods(
     root: &Path,
     binary_id: &str,
     selectors: impl Iterator<Item = (u32, u32)>,
-    profile: Profile,
 ) -> Result<Option<Vec<Result<SweepMethodLock>>>> {
     validate_binary_id(binary_id)?;
     let directory = object_directory(root, binary_id, false)?;
     let mut locks = Vec::with_capacity(selectors.size_hint().0);
     for (class_index, method_index) in selectors {
         let selector = (class_index as usize, method_index);
-        let lock = match open_method_lock(&MethodPaths::lock_path(&directory, selector, profile)) {
+        let lock = match open_method_lock(&MethodPaths::lock_path(&directory, selector)) {
             Ok(file) => match file.try_lock() {
-                Ok(()) => Ok(SweepMethodLock::Acquired(file)),
+                Ok(()) => Ok(SweepMethodLock(file)),
                 Err(fs::TryLockError::WouldBlock) => return Ok(None),
                 Err(fs::TryLockError::Error(error)) => Err(error.into()),
             },
@@ -588,14 +448,12 @@ fn build(
 ) -> Result<DexPseudocodeArtifact> {
     validate_binary_id(binary_id)?;
     let directory = object_directory(root, binary_id, false)?;
-    let profile = Profile::CURRENT;
     build_artifact(
         root,
         &directory,
         binary_id,
         class_index,
         method_index,
-        profile,
         |metadata| {
             let (input, input_size) = open_input(&directory, path)?;
             metadata.input_size = input_size;
@@ -613,13 +471,12 @@ fn build(
                 Ok(Vec::new())
             } else if let Some(cache) = cache {
                 let snapshot = cache.load(input, input_size, binary_id)?;
-                render(&snapshot.bytes, metadata, None, profile)
+                render(&snapshot.bytes, metadata, None)
             } else {
                 render(
                     &read_verified(input, input_size, binary_id)?,
                     metadata,
                     None,
-                    profile,
                 )
             }
         },
@@ -632,27 +489,26 @@ fn build_artifact(
     binary_id: &str,
     class_index: usize,
     method_index: u32,
-    profile: Profile,
     render_lines: impl FnOnce(&mut DexPseudocodeMetadata) -> Result<Vec<DalvikPseudocodeLine>>,
 ) -> Result<DexPseudocodeArtifact> {
     let selector = (class_index, method_index);
-    let method = MethodPaths::new(directory, selector, profile);
-    let lock = open_method_lock(&MethodPaths::lock_path(directory, selector, profile))?;
+    let method = MethodPaths::new(directory, selector);
+    let lock = open_method_lock(&MethodPaths::lock_path(directory, selector))?;
     lock.lock()?;
     if let Some((artifact, shared)) =
-        load_published(root, directory, &method, binary_id, selector, profile, None)?
+        load_published(root, directory, &method, binary_id, selector, None)?
     {
         if shared {
-            let pack_directory = batch::shared_directory(directory, profile, false)?
+            let pack_directory = batch::shared_directory(directory, false)?
                 .context("missing Dalvik shared-pack directory")?;
             sync_directory(&pack_directory)?;
         }
         sync_directory(directory)?;
         return Ok(artifact);
     }
-    let mut metadata = new_metadata(binary_id, selector, profile);
+    let mut metadata = new_metadata(binary_id, selector);
     let lines = render_lines(&mut metadata)?;
-    publish(root, directory, &method.lookup, metadata, lines, profile)
+    publish(root, directory, &method.lookup, metadata, lines)
 }
 
 struct MethodPaths {
@@ -661,23 +517,17 @@ struct MethodPaths {
 }
 
 impl MethodPaths {
-    fn new(directory: &Path, (class_index, method_index): (usize, u32), profile: Profile) -> Self {
-        let version = profile.schema_version();
-        let stem = format!("dex-pseudocode-v{version}-{class_index}-{method_index}");
+    fn new(directory: &Path, (class_index, method_index): (usize, u32)) -> Self {
+        let stem = format!("dex-pseudocode-v{SCHEMA_VERSION}-{class_index}-{method_index}");
         Self {
             lookup: directory.join(format!("{stem}.id")),
             pack: directory.join(format!("{stem}.dexpack")),
         }
     }
 
-    fn lock_path(
-        directory: &Path,
-        (class_index, method_index): (usize, u32),
-        profile: Profile,
-    ) -> PathBuf {
-        let version = profile.schema_version();
+    fn lock_path(directory: &Path, (class_index, method_index): (usize, u32)) -> PathBuf {
         directory.join(format!(
-            "dex-pseudocode-v{version}-{class_index}-{method_index}.lock"
+            "dex-pseudocode-v{SCHEMA_VERSION}-{class_index}-{method_index}.lock"
         ))
     }
 }
@@ -708,7 +558,6 @@ fn load_published(
     method: &MethodPaths,
     binary_id: &str,
     selector: (usize, u32),
-    profile: Profile,
     shared_packs: Option<&[batch::SharedPack]>,
 ) -> Result<Option<(DexPseudocodeArtifact, bool)>> {
     let (class_index, method_index) = selector;
@@ -721,21 +570,15 @@ fn load_published(
             let artifact_id = String::from_utf8(bytes)?;
             validate_binary_id(&artifact_id)?;
             let mut file = checked_file(
-                &artifact_path(directory, class_index, method_index, &artifact_id, profile),
+                &artifact_path(directory, class_index, method_index, &artifact_id),
                 OpenOptions::new().read(true),
             )?;
-            let path = artifact_path(directory, class_index, method_index, &artifact_id, profile);
+            let path = artifact_path(directory, class_index, method_index, &artifact_id);
             trust::admit_local_cached_file(root, &path, &file)?;
             let (payload_bytes, encoded) =
                 semantic_pack::read_manifest(&mut file, MAX_MANIFEST_BYTES)?;
-            let manifest = validate_manifest(
-                &encoded,
-                payload_bytes,
-                binary_id,
-                selector,
-                &artifact_id,
-                profile,
-            )?;
+            let manifest =
+                validate_manifest(&encoded, payload_bytes, binary_id, selector, &artifact_id)?;
             let artifact = DexPseudocodeArtifact {
                 artifact_id,
                 metadata: manifest.metadata,
@@ -752,7 +595,7 @@ fn load_published(
             let packs = match shared_packs {
                 Some(packs) => packs,
                 None => {
-                    scanned = batch::shared_packs(root, directory, profile)?;
+                    scanned = batch::shared_packs(root, directory)?;
                     &scanned
                 }
             };
@@ -763,14 +606,7 @@ fn load_published(
     let Some((_, artifact_id, _, payload_bytes, encoded)) = packed else {
         return Ok(None);
     };
-    let manifest = validate_manifest(
-        &encoded,
-        payload_bytes,
-        binary_id,
-        selector,
-        &artifact_id,
-        profile,
-    )?;
+    let manifest = validate_manifest(&encoded, payload_bytes, binary_id, selector, &artifact_id)?;
     let artifact = DexPseudocodeArtifact {
         artifact_id,
         metadata: manifest.metadata,
@@ -781,17 +617,16 @@ fn load_published(
 fn new_metadata(
     binary_id: &str,
     (class_index, method_index): (usize, u32),
-    profile: Profile,
 ) -> DexPseudocodeMetadata {
     DexPseudocodeMetadata {
-        schema_version: profile.schema_version(),
+        schema_version: SCHEMA_VERSION,
         semantic_format: SEMANTIC_FORMAT.into(),
         binary_id: binary_id.to_owned(),
         class_index,
         method_index,
         input_size: 0,
         status: "unsupported".into(),
-        coverage: profile.coverage().into(),
+        coverage: COVERAGE.into(),
         diagnostics: Vec::new(),
         method: None,
         code_item: None,
@@ -836,7 +671,6 @@ fn render(
     bytes: &[u8],
     metadata: &mut DexPseudocodeMetadata,
     locator: Option<&DexMethodLocator>,
-    profile: Profile,
 ) -> Result<Vec<DalvikPseudocodeLine>> {
     let mut rows = Vec::new();
     let visit = |row| {
@@ -884,21 +718,16 @@ fn render(
         .and_then(|end| bytes.get(start..end))
         .context("Dalvik code interval lies outside the snapshot")?;
     let complete = result.issue.is_none() && decoded == item.instruction_code_units;
-    let references = match profile {
-        Profile::V1 => None,
-        Profile::V2 | Profile::V3 | Profile::V4 => {
-            Some(DalvikReferences::parse(bytes).map_err(anyhow::Error::msg)?)
-        }
-    };
+    let references = DalvikReferences::parse(bytes).map_err(anyhow::Error::msg)?;
     let analysis = dalvik_pseudocode::render(
         code,
         item,
         method,
         &rows,
         complete,
-        references.as_ref(),
-        matches!(profile, Profile::V3 | Profile::V4).then_some(bytes),
-        profile == Profile::V4,
+        Some(&references),
+        Some(bytes),
+        true,
     );
     metadata.status = if result.status == DexStatus::Failed {
         "failed".into()
@@ -917,7 +746,6 @@ fn publish(
     lookup: &Path,
     metadata: DexPseudocodeMetadata,
     lines: Vec<DalvikPseudocodeLine>,
-    profile: Profile,
 ) -> Result<DexPseudocodeArtifact> {
     let staging = Materialization::new(root)?;
     let temporary = staging.directory().join("artifact");
@@ -928,7 +756,7 @@ fn publish(
             .open(&temporary)?,
     );
     let mut scratch = EncodeScratch::default();
-    let (metadata, payload_bytes) = encode(&mut output, metadata, &lines, profile, &mut scratch)?;
+    let (metadata, payload_bytes) = encode(&mut output, metadata, &lines, &mut scratch)?;
     let artifact_id = digest(&scratch.manifest);
     semantic_pack::append_manifest(&mut output, payload_bytes, &scratch.manifest)?;
     output.flush()?;
@@ -940,7 +768,6 @@ fn publish(
         metadata.class_index,
         metadata.method_index,
         &artifact_id,
-        profile,
     );
     match fs::hard_link(&temporary, &destination) {
         Ok(()) => {}
@@ -952,7 +779,6 @@ fn publish(
                 metadata.class_index,
                 metadata.method_index,
                 &artifact_id,
-                profile,
             )
             .context("checking existing Dalvik pseudocode artifact")?;
         }
@@ -985,7 +811,6 @@ fn encode(
     output: &mut impl Write,
     mut metadata: DexPseudocodeMetadata,
     lines: &[DalvikPseudocodeLine],
-    profile: Profile,
     scratch: &mut EncodeScratch,
 ) -> Result<(DexPseudocodeMetadata, u64)> {
     let EncodeScratch {
@@ -1002,7 +827,7 @@ fn encode(
         let start = chunk.len();
         serde_json::to_writer(&mut *chunk, line)?;
         let row_bytes = chunk.len() - start;
-        if metadata.line_count == MAX_LINES || row_bytes > profile.max_row_bytes() {
+        if metadata.line_count == MAX_LINES || row_bytes > MAX_ROW_BYTES {
             chunk.truncate(start);
             if metadata.status == "complete" {
                 metadata.status = "partial".to_owned();
@@ -1091,31 +916,14 @@ pub fn page(
     ensure!(limit != 0, "Dalvik pseudocode page limit must be positive");
     validate_binary_id(binary_id)?;
     let directory = object_directory(root, binary_id, false)?;
-    let open = |profile| {
-        open_artifact(
-            root,
-            &directory,
-            binary_id,
-            class_index,
-            method_index,
-            artifact_id,
-            profile,
-        )
-    };
-    let mut profiles = [Profile::V4, Profile::V3, Profile::V2].into_iter();
-    let (mut input, manifest, payload_start, profile) = loop {
-        let Some(profile) = profiles.next() else {
-            let (input, manifest, payload_start) = open(Profile::V1)?;
-            break (input, manifest, payload_start, Profile::V1);
-        };
-        match open(profile) {
-            Err(error) if is_not_found(&error) => {}
-            result => {
-                let (input, manifest, payload_start) = result?;
-                break (input, manifest, payload_start, profile);
-            }
-        }
-    };
+    let (mut input, manifest, payload_start) = open_artifact(
+        root,
+        &directory,
+        binary_id,
+        class_index,
+        method_index,
+        artifact_id,
+    )?;
     let limit = limit.min(MAX_PAGE);
     let end = offset
         .saturating_add(limit)
@@ -1149,7 +957,7 @@ pub fn page(
         let take_rows = end - chunk.first_row - start_row;
         for row in rows.skip(start_row).take(take_rows) {
             ensure!(
-                (1..=profile.max_row_bytes()).contains(&row.len()),
+                (1..=MAX_ROW_BYTES).contains(&row.len()),
                 "invalid Dalvik pseudocode row size"
             );
             encoded_bytes += row.len() + 1;
@@ -1175,15 +983,13 @@ pub fn page(
                 "invalid Dalvik pseudocode row coordinates"
             );
             ensure!(
-                (!line.handler_reachable
-                    || (matches!(profile, Profile::V3 | Profile::V4) && item.tries_size != 0))
+                (!line.handler_reachable || item.tries_size != 0)
                     && line.exception_region.as_ref().is_none_or(|region| {
-                        matches!(profile, Profile::V3 | Profile::V4)
-                            && region.valid_saved_region(
-                                item,
-                                manifest.metadata.input_size,
-                                line.unit_offset,
-                            )
+                        region.valid_saved_region(
+                            item,
+                            manifest.metadata.input_size,
+                            line.unit_offset,
+                        )
                     }),
                 "invalid Dalvik exception region evidence"
             );
@@ -1211,21 +1017,20 @@ fn open_artifact(
     class_index: usize,
     method_index: u32,
     artifact_id: &str,
-    profile: Profile,
 ) -> Result<(File, Manifest, u64)> {
     validate_binary_id(artifact_id)?;
     let selector = (class_index, method_index);
     let loose = checked_file(
-        &artifact_path(directory, class_index, method_index, artifact_id, profile),
+        &artifact_path(directory, class_index, method_index, artifact_id),
         OpenOptions::new().read(true),
     );
     let (input, payload_start, payload_bytes, encoded) = match loose {
         Err(error) if is_not_found(&error) => {
-            let method = MethodPaths::new(directory, selector, profile);
+            let method = MethodPaths::new(directory, selector);
             let packed = match batch::open(root, &method.pack, selector, Some(artifact_id)) {
                 Ok(packed) => Some(packed),
                 Err(error) if is_not_found(&error) => {
-                    let packs = batch::shared_packs(root, directory, profile)?;
+                    let packs = batch::shared_packs(root, directory)?;
                     batch::open_shared(root, &packs, selector, Some(artifact_id))?
                 }
                 Err(error) => return Err(error),
@@ -1240,21 +1045,14 @@ fn open_artifact(
         }
         result => {
             let mut input = result?;
-            let path = artifact_path(directory, class_index, method_index, artifact_id, profile);
+            let path = artifact_path(directory, class_index, method_index, artifact_id);
             trust::admit_local_cached_file(root, &path, &input)?;
             let (payload_bytes, encoded) =
                 semantic_pack::read_manifest(&mut input, MAX_MANIFEST_BYTES)?;
             (input, 0, payload_bytes, encoded)
         }
     };
-    let manifest = validate_manifest(
-        &encoded,
-        payload_bytes,
-        binary_id,
-        selector,
-        artifact_id,
-        profile,
-    )?;
+    let manifest = validate_manifest(&encoded, payload_bytes, binary_id, selector, artifact_id)?;
     Ok((input, manifest, payload_start))
 }
 
@@ -1264,7 +1062,6 @@ fn validate_manifest(
     binary_id: &str,
     (class_index, method_index): (usize, u32),
     artifact_id: &str,
-    profile: Profile,
 ) -> Result<Manifest> {
     ensure!(
         digest(encoded) == artifact_id,
@@ -1273,9 +1070,9 @@ fn validate_manifest(
     let manifest: Manifest = serde_json::from_slice(encoded)?;
     let metadata = &manifest.metadata;
     ensure!(
-        metadata.schema_version == profile.schema_version()
+        metadata.schema_version == SCHEMA_VERSION
             && metadata.semantic_format == SEMANTIC_FORMAT
-            && metadata.coverage == profile.coverage()
+            && metadata.coverage == COVERAGE
             && metadata.binary_id == binary_id
             && metadata.class_index == class_index
             && metadata.method_index == method_index
@@ -1345,11 +1142,9 @@ fn artifact_path(
     class_index: usize,
     method_index: u32,
     artifact_id: &str,
-    profile: Profile,
 ) -> PathBuf {
-    let version = profile.schema_version();
     directory.join(format!(
-        "dex-pseudocode-v{version}-{class_index}-{method_index}-{artifact_id}.bin"
+        "dex-pseudocode-v{SCHEMA_VERSION}-{class_index}-{method_index}-{artifact_id}.bin"
     ))
 }
 
@@ -1390,7 +1185,7 @@ mod tests {
     }
 
     #[test]
-    fn v4_rebuilds_array_pseudocode_and_old_v3_pin_stays_readable() -> Result<()> {
+    fn v4_renders_array_pseudocode_and_pages_it_offline() -> Result<()> {
         let staging = Materialization::new(&crate::store::trust::tests::scratch("dex-pseudocode"))?;
         let root = staging.directory();
         let path = root.join("sample.dex");
@@ -1404,29 +1199,12 @@ mod tests {
         fs::write(&path, bytes)?;
         let snapshot = snapshot_input(&path, root, default_max_input_bytes())?;
         let binary_id = &snapshot.binary_id;
-        let mut old = build_sweep_batch_with_snapshot(
-            &DexInputCache::default(),
-            root,
-            binary_id,
-            &[(0, 0)],
-            &snapshot.path,
-            Profile::V3,
-            None,
-        )?;
-        let old = old.pop().context("missing V3 sweep artifact")??;
-        assert_eq!(old.metadata.schema_version, 3);
-        assert_eq!(old.metadata.status, "partial");
-
         let current = build_with_snapshot(root, binary_id, 0, 0, &snapshot.path)?;
         assert_eq!(current.metadata.schema_version, 4);
         assert_eq!(current.metadata.status, "complete");
-        assert_ne!(old.artifact_id, current.artifact_id);
         fs::remove_file(&snapshot.path)?;
 
-        let old_page = page(root, binary_id, 0, 0, &old.artifact_id, 0, 64)?;
         let current_page = page(root, binary_id, 0, 0, &current.artifact_id, 0, 64)?;
-        assert_eq!(old_page.artifact.metadata.schema_version, 3);
-        assert_eq!(old_page.lines[0].text, "opaque fill-array-data;");
         assert_eq!(current_page.artifact.metadata.schema_version, 4);
         assert_eq!(current_page.lines.len(), 3);
         assert_eq!(current_page.next_offset, None);
@@ -1550,7 +1328,6 @@ mod tests {
             &sweep.binary_id,
             &[(0, 1), (0, 2), (0, 0)],
             &sweep.path,
-            Profile::CURRENT,
             None,
         )?;
         let object = object_directory(&sweep_root, &sweep.binary_id, false)?;
@@ -1569,7 +1346,7 @@ mod tests {
             )?;
             let packed = result?;
             assert_eq!(packed.artifact_id, artifact.artifact_id);
-            let paths = MethodPaths::new(&object, (0, method_index), Profile::CURRENT);
+            let paths = MethodPaths::new(&object, (0, method_index));
             assert_eq!(paths.pack.is_file(), cfg!(windows));
             assert!(!paths.lookup.exists());
             let mut offset = 0;
@@ -1602,10 +1379,10 @@ mod tests {
         }
 
         #[cfg(windows)]
-        fs::remove_file(MethodPaths::new(&object, (0, 0), Profile::CURRENT).pack)?;
+        fs::remove_file(MethodPaths::new(&object, (0, 0)).pack)?;
         #[cfg(not(windows))]
         {
-            let shared = batch::shared_packs(&sweep_root, &object, Profile::CURRENT)?;
+            let shared = batch::shared_packs(&sweep_root, &object)?;
             assert_eq!(shared.len(), 1);
             fs::remove_file(&shared[0].path)?;
         }
@@ -1615,7 +1392,6 @@ mod tests {
             &sweep.binary_id,
             &[(0, 1), (0, 0)],
             &sweep.path,
-            Profile::CURRENT,
             None,
         )?;
         for (result, (method_index, expected)) in recovered.into_iter().zip(pins) {
@@ -1642,7 +1418,6 @@ mod tests {
                 &invalid.binary_id,
                 &[(0, 0)],
                 &invalid.path,
-                Profile::CURRENT,
                 None,
             )
             .is_err()
@@ -1660,22 +1435,17 @@ mod tests {
         let snapshot = snapshot_input(&path, root, default_max_input_bytes())?;
         let binary_id = &snapshot.binary_id;
         let object = object_directory(root, binary_id, false)?;
-        let profile = Profile::CURRENT;
-        let open =
-            |method| open_method_lock(&MethodPaths::lock_path(&object, (0, method), profile));
+        let open = |method| open_method_lock(&MethodPaths::lock_path(&object, (0, method)));
         let busy = open(1)?;
         busy.lock()?;
-        assert!(
-            try_lock_sweep_methods(root, binary_id, [(0, 0), (0, 1)].into_iter(), profile)?
-                .is_none()
-        );
+        assert!(try_lock_sweep_methods(root, binary_id, [(0, 0), (0, 1)].into_iter())?.is_none());
         let first = open(0)?;
         first.try_lock()?;
         drop(first);
         drop(busy);
 
         let selectors = [(0, 1), (0, 0)];
-        let locks = try_lock_sweep_methods(root, binary_id, selectors.into_iter(), profile)?
+        let locks = try_lock_sweep_methods(root, binary_id, selectors.into_iter())?
             .context("free method locks could not be acquired")?;
         let (artifacts, publication) = stage_sweep_batch_with_snapshot(
             &DexInputCache::default(),
@@ -1683,7 +1453,6 @@ mod tests {
             binary_id,
             &selectors,
             &snapshot.path,
-            profile,
             Some(locks),
         )?
         .into_parts();
@@ -1711,7 +1480,6 @@ mod tests {
         fs::write(&path, fixture(148))?;
         let snapshot = snapshot_input(&path, root, default_max_input_bytes())?;
         let binary_id = &snapshot.binary_id;
-        let profile = Profile::CURRENT;
         let object = object_directory(root, binary_id, false)?;
         let cache = DexInputCache::default();
         let stage = |method| {
@@ -1721,7 +1489,6 @@ mod tests {
                 binary_id,
                 &[(0, method)],
                 &snapshot.path,
-                profile,
                 None,
             )
         };
@@ -1736,10 +1503,10 @@ mod tests {
                     .context("missing staged artifact")??
                     .artifact_id,
             );
-            let aliases = MethodPaths::new(&object, (0, method), profile);
+            let aliases = MethodPaths::new(&object, (0, method));
             assert_eq!(aliases.pack.is_file(), cfg!(windows));
             assert_eq!(
-                batch::shared_packs(root, &object, profile)?.len(),
+                batch::shared_packs(root, &object)?.len(),
                 if cfg!(windows) {
                     0
                 } else {
@@ -1761,12 +1528,12 @@ mod tests {
         let expected = if cfg!(windows) {
             vec![object.clone()]
         } else {
-            let shared = batch::shared_directory(&object, profile, false)?
+            let shared = batch::shared_directory(&object, false)?
                 .context("missing shared-pack directory")?;
             vec![shared, object.clone()]
         };
         crate::store::SYNCED_DIRECTORIES.with(|recorded| *recorded.borrow_mut() = Some(Vec::new()));
-        let targeted = build_artifact(root, &object, binary_id, 0, 0, profile, |_| {
+        let targeted = build_artifact(root, &object, binary_id, 0, 0, |_| {
             bail!("targeted request did not reuse the existing pack")
         })?;
         assert_eq!(targeted.artifact_id, pins[0]);
@@ -1784,8 +1551,7 @@ mod tests {
                 publication.directory_to_sync.as_deref(),
                 Some(object.as_path())
             );
-            let contender =
-                open_method_lock(&MethodPaths::lock_path(&object, (0, method), profile))?;
+            let contender = open_method_lock(&MethodPaths::lock_path(&object, (0, method)))?;
             assert!(matches!(
                 contender.try_lock(),
                 Err(fs::TryLockError::WouldBlock)
@@ -1876,13 +1642,7 @@ mod tests {
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(artifact_path(
-                &directory,
-                0,
-                0,
-                artifact_id,
-                Profile::CURRENT,
-            ))?;
+            .open(artifact_path(&directory, 0, 0, artifact_id))?;
         let (manifest_offset, _) = semantic_pack::read_manifest(&mut file, MAX_MANIFEST_BYTES)?;
         file.seek(SeekFrom::Start(0))?;
         file.write_all(b"!")?;

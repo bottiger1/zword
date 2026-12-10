@@ -24,50 +24,14 @@ use crate::{
     sweep_results::{Isolated, isolate, isolate_member},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Profile {
-    V1,
-    V2,
-    V3,
-}
+/// The profile name a CIL sweep plan records.
+pub(crate) const PLAN_NAME: &str = crate::with_fork_revision!("cil_pseudocode-v3");
+/// The schema version of the artifacts this store writes.
+pub(crate) const SCHEMA_VERSION: u32 = 3;
+const COVERAGE: &str = "inferred instruction-level CIL pseudocode v3 with bounded stack analysis";
 
-impl Profile {
-    pub(crate) const CURRENT: Self = Self::V3;
-
-    pub(crate) const fn name(self) -> &'static str {
-        match self {
-            Self::V1 => crate::with_fork_revision!("cil_pseudocode-v1"),
-            Self::V2 => crate::with_fork_revision!("cil_pseudocode-v2"),
-            Self::V3 => crate::with_fork_revision!("cil_pseudocode-v3"),
-        }
-    }
-
-    pub(crate) fn from_name(name: &str) -> Result<Self> {
-        [Self::V1, Self::V2, Self::V3]
-            .into_iter()
-            .find(|profile| profile.name() == name)
-            .context("unsupported CIL sweep profile")
-    }
-
-    pub(crate) fn schema_version(self) -> u32 {
-        match self {
-            Self::V1 => 1,
-            Self::V2 => 2,
-            Self::V3 => 3,
-        }
-    }
-
-    fn coverage(self) -> &'static str {
-        match self {
-            Self::V1 => "inferred instruction-level CIL pseudocode v1 with bounded stack analysis",
-            Self::V2 => "inferred instruction-level CIL pseudocode v2 with bounded stack analysis",
-            Self::V3 => "inferred instruction-level CIL pseudocode v3 with bounded stack analysis",
-        }
-    }
-
-    fn stem(self, token: u32) -> String {
-        format!("cil-pseudocode-v{}-{token:08x}", self.schema_version())
-    }
+fn stem(token: u32) -> String {
+    format!("cil-pseudocode-v{SCHEMA_VERSION}-{token:08x}")
 }
 
 const SEMANTIC_FORMAT: &str = "cil_pseudocode";
@@ -179,17 +143,10 @@ pub fn build_with_snapshot(
 ) -> Result<CilPseudocodeArtifact> {
     validate_binary_id(binary_id)?;
     let directory = object_directory(root, binary_id, false)?;
-    build_method(
-        root,
-        &directory,
-        binary_id,
-        token,
-        Profile::CURRENT,
-        |metadata| {
-            let snapshot = VerifiedSnapshot::read(&directory, binary_id, path, true)?;
-            Ok(snapshot.render(metadata, &OnceCell::new(), Profile::CURRENT))
-        },
-    )
+    build_method(root, &directory, binary_id, token, |metadata| {
+        let snapshot = VerifiedSnapshot::read(&directory, binary_id, path, true)?;
+        Ok(snapshot.render(metadata, &OnceCell::new()))
+    })
 }
 
 pub(crate) fn sweep_inventory_with_snapshot(
@@ -218,7 +175,6 @@ pub(crate) fn build_pseudocode_batch_with_snapshot(
     binary_id: &str,
     tokens: &[u32],
     path: &Path,
-    profile: Profile,
 ) -> Result<Vec<Isolated<Result<CilPseudocodeArtifact>>>> {
     ensure!(
         tokens.len() <= MAX_BATCH_METHODS,
@@ -240,7 +196,7 @@ pub(crate) fn build_pseudocode_batch_with_snapshot(
             // Whether this member reached a shared step that panicked.
             let repeated = Cell::new(false);
             let member = isolate_member(|| {
-                build_method(root, &directory, binary_id, token, profile, |metadata| {
+                build_method(root, &directory, binary_id, token, |metadata| {
                     // Run one shared step, or report the panic it already had.
                     let shared = |work: &mut dyn FnMut()| -> Result<()> {
                         if shared_panic.borrow().is_none()
@@ -271,7 +227,7 @@ pub(crate) fn build_pseudocode_batch_with_snapshot(
                             parsed.get_or_init(|| PseudocodeInput::parse(bytes));
                         })?;
                     }
-                    Ok(input.render(metadata, &parsed, profile))
+                    Ok(input.render(metadata, &parsed))
                 })
             });
             match member {
@@ -297,10 +253,9 @@ fn build_method(
     directory: &Path,
     binary_id: &str,
     token: u32,
-    profile: Profile,
     analyze: impl FnOnce(&mut CilPseudocodeMetadata) -> Result<Vec<CilPseudocodeLine>>,
 ) -> Result<CilPseudocodeArtifact> {
-    let stem = profile.stem(token);
+    let stem = stem(token);
     let lookup = directory.join(format!("{stem}.id"));
     let lock_path = directory.join(format!("{stem}.lock"));
     let lock = match OpenOptions::new()
@@ -322,8 +277,7 @@ fn build_method(
             trust::admit_local_cached_file(root, &lookup, &lookup_file)?;
             lookup_file.take(65).read_to_end(&mut bytes)?;
             let artifact_id = String::from_utf8(bytes)?;
-            let (_, manifest) =
-                open_artifact(root, directory, binary_id, token, &artifact_id, profile)?;
+            let (_, manifest) = open_artifact(root, directory, binary_id, token, &artifact_id)?;
             return Ok(CilPseudocodeArtifact {
                 artifact_id,
                 metadata: manifest.metadata,
@@ -334,20 +288,20 @@ fn build_method(
     }
 
     let mut metadata = CilPseudocodeMetadata {
-        schema_version: profile.schema_version(),
+        schema_version: SCHEMA_VERSION,
         semantic_format: SEMANTIC_FORMAT.to_owned(),
         binary_id: binary_id.to_owned(),
         token,
         input_size: 0,
         status: "unsupported".to_owned(),
-        coverage: profile.coverage().to_owned(),
+        coverage: COVERAGE.to_owned(),
         diagnostics: Vec::new(),
         source: None,
         decoded_bytes: 0,
         line_count: 0,
     };
     let lines = analyze(&mut metadata)?;
-    publish(root, directory, &lookup, metadata, lines, profile)
+    publish(root, directory, &lookup, metadata, lines)
 }
 
 struct VerifiedSnapshot {
@@ -412,7 +366,6 @@ impl VerifiedSnapshot {
         &'a self,
         metadata: &mut CilPseudocodeMetadata,
         parsed: &OnceCell<Result<PseudocodeInput<'a>>>,
-        profile: Profile,
     ) -> Vec<CilPseudocodeLine> {
         metadata.input_size = self.input_size;
         let Some(bytes) = self.bytes.as_deref() else {
@@ -424,8 +377,7 @@ impl VerifiedSnapshot {
         match parsed.get_or_init(|| PseudocodeInput::parse(bytes)) {
             Ok(input) => match input.method(metadata.token) {
                 Ok((method, signature)) => {
-                    let context = (profile != Profile::V1).then_some(input);
-                    return render(bytes, method, signature, metadata, context, profile);
+                    return render(bytes, method, signature, metadata, input);
                 }
                 Err(error) => record_error(metadata, &error),
             },
@@ -445,8 +397,7 @@ fn render(
     method: ClrMethod,
     signature: Option<CilStackSignature>,
     metadata: &mut CilPseudocodeMetadata,
-    context: Option<&PseudocodeInput<'_>>,
-    profile: Profile,
+    input: &PseudocodeInput<'_>,
 ) -> Vec<CilPseudocodeLine> {
     metadata.source = Some(CilPseudocodeSource::from_method(&method, signature));
     if let Some(error) = method.body_error {
@@ -478,7 +429,7 @@ fn render(
             .push("CIL code interval lies outside the snapshot".into());
         return Vec::new();
     };
-    let analysis = cil_pseudocode::render(code, &body, signature, context, profile == Profile::V3);
+    let analysis = cil_pseudocode::render(code, &body, signature, Some(input), true);
     metadata.status = analysis.status.to_string();
     if method.body_status == "partial" && metadata.status == "complete" {
         metadata.status = "partial".to_owned();
@@ -494,7 +445,6 @@ fn publish(
     lookup: &Path,
     mut metadata: CilPseudocodeMetadata,
     lines: Vec<CilPseudocodeLine>,
-    profile: Profile,
 ) -> Result<CilPseudocodeArtifact> {
     let staging = Materialization::new(root)?;
     let temporary = staging.directory().join("artifact");
@@ -568,7 +518,7 @@ fn publish(
     drop(output);
 
     let metadata = manifest.metadata;
-    let destination = artifact_path(directory, metadata.token, &artifact_id, profile);
+    let destination = artifact_path(directory, metadata.token, &artifact_id);
     match fs::hard_link(&temporary, &destination) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
@@ -578,7 +528,6 @@ fn publish(
                 &metadata.binary_id,
                 metadata.token,
                 &artifact_id,
-                profile,
             )
             .context("checking existing CIL pseudocode artifact")?;
         }
@@ -630,25 +579,7 @@ pub fn page(
     ensure!(limit != 0, "CIL pseudocode page limit must be positive");
     validate_binary_id(binary_id)?;
     let directory = object_directory(root, binary_id, false)?;
-    let mut opened = open_artifact(
-        root,
-        &directory,
-        binary_id,
-        token,
-        artifact_id,
-        Profile::CURRENT,
-    );
-    for profile in [Profile::V2, Profile::V1] {
-        if !opened.as_ref().is_err_and(|error| {
-            error
-                .downcast_ref::<io::Error>()
-                .is_some_and(|error| error.kind() == ErrorKind::NotFound)
-        }) {
-            break;
-        }
-        opened = open_artifact(root, &directory, binary_id, token, artifact_id, profile);
-    }
-    let (mut input, manifest) = opened?;
+    let (mut input, manifest) = open_artifact(root, &directory, binary_id, token, artifact_id)?;
     let limit = limit.min(MAX_PAGE);
     let end = offset
         .saturating_add(limit)
@@ -728,10 +659,9 @@ fn open_artifact(
     binary_id: &str,
     token: u32,
     artifact_id: &str,
-    profile: Profile,
 ) -> Result<(File, Manifest)> {
     validate_binary_id(artifact_id)?;
-    let path = artifact_path(directory, token, artifact_id, profile);
+    let path = artifact_path(directory, token, artifact_id);
     let mut input = checked_file(&path, OpenOptions::new().read(true))?;
     trust::admit_local_cached_file(root, &path, &input)?;
     let (payload_bytes, encoded) = semantic_pack::read_manifest(&mut input, MAX_MANIFEST_BYTES)?;
@@ -742,9 +672,9 @@ fn open_artifact(
     let manifest: Manifest = serde_json::from_slice(&encoded)?;
     let metadata = &manifest.metadata;
     ensure!(
-        metadata.schema_version == profile.schema_version()
+        metadata.schema_version == SCHEMA_VERSION
             && metadata.semantic_format == SEMANTIC_FORMAT
-            && metadata.coverage == profile.coverage()
+            && metadata.coverage == COVERAGE
             && metadata.binary_id == binary_id
             && metadata.token == token
             && matches!(
@@ -800,8 +730,8 @@ fn open_artifact(
     Ok((input, manifest))
 }
 
-fn artifact_path(directory: &Path, token: u32, artifact_id: &str, profile: Profile) -> PathBuf {
-    directory.join(format!("{}-{artifact_id}.bin", profile.stem(token)))
+fn artifact_path(directory: &Path, token: u32, artifact_id: &str) -> PathBuf {
+    directory.join(format!("{}-{artifact_id}.bin", stem(token)))
 }
 
 #[cfg(test)]
@@ -831,7 +761,6 @@ mod tests {
             binary_id,
             &[second, first],
             &snapshot.path,
-            Profile::CURRENT,
         )?
         .into_iter()
         .map(|member| match member {
@@ -849,7 +778,6 @@ mod tests {
             binary_id,
             &[first, second],
             &snapshot.path,
-            Profile::CURRENT,
         )?
         .into_iter()
         .map(|member| match member {
@@ -865,7 +793,6 @@ mod tests {
                 binary_id,
                 &[first, second + 1],
                 &snapshot.path,
-                Profile::CURRENT,
             )
             .is_err()
         );
@@ -884,13 +811,13 @@ mod tests {
         let directory = object_directory(root, binary_id, false)?;
         let count = MAX_PAGE + 1;
         let metadata = CilPseudocodeMetadata {
-            schema_version: Profile::V1.schema_version(),
+            schema_version: SCHEMA_VERSION,
             semantic_format: SEMANTIC_FORMAT.into(),
             binary_id: binary_id.clone(),
             token,
             input_size: count as u64,
             status: "complete".into(),
-            coverage: Profile::V1.coverage().into(),
+            coverage: COVERAGE.into(),
             diagnostics: Vec::new(),
             source: Some(CilPseudocodeSource {
                 method_name: Some("Example".into()),
@@ -925,19 +852,9 @@ mod tests {
             &directory.join("example.id"),
             metadata,
             lines,
-            Profile::V1,
         )?;
         let id = artifact.artifact_id.as_str();
-        let legacy = artifact_path(&directory, token, id, Profile::V1);
-        let mislabeled = artifact_path(&directory, token, id, Profile::V2);
-        fs::hard_link(&legacy, &mislabeled)?;
-        let error = page(root, binary_id, token, id, 0, 1).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("invalid CIL pseudocode artifact metadata")
-        );
-        fs::remove_file(mislabeled)?;
+        let stored = artifact_path(&directory, token, id);
         fs::remove_file(source)?;
         fs::remove_file(snapshot.path)?;
         let mut offset = 0;
@@ -967,7 +884,7 @@ mod tests {
         );
         assert!(page(root, binary_id, token + 1, id, 0, 1).is_err());
 
-        let mut file = OpenOptions::new().read(true).write(true).open(legacy)?;
+        let mut file = OpenOptions::new().read(true).write(true).open(stored)?;
         let (manifest_offset, _) = semantic_pack::read_manifest(&mut file, MAX_MANIFEST_BYTES)?;
         file.seek(SeekFrom::Start(0))?;
         file.write_all(b"~")?;

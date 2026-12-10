@@ -360,21 +360,12 @@ pub(crate) fn sweep_pins(
     let (directory, manifest) = open_sweep_page_manifest(root, binary_id, sweep_id)?;
     let count = manifest.candidate_count();
     let results = directory.join("results");
-    let index = manifest
-        .has_batch_results()
-        .then(|| sweep_results::scan_for_store(root, &results, count))
-        .transpose()?;
+    let index = sweep_results::scan_for_store(root, &results, count)?;
     let mut pins = std::collections::HashMap::with_capacity(count);
     for offset in (0..count).step_by(MAX_SWEEP_PAGE_ENTRIES) {
         let end = (offset + MAX_SWEEP_PAGE_ENTRIES).min(count);
-        for entry in read_sweep_entries(
-            root,
-            &directory,
-            &manifest,
-            &results,
-            offset..end,
-            index.as_ref(),
-        )? {
+        for entry in read_sweep_entries(root, &directory, &manifest, &results, offset..end, &index)?
+        {
             let Some(result) = entry.result else {
                 return Ok(None);
             };
@@ -1236,10 +1227,7 @@ fn write_sweep(
     );
     let count = manifest.candidate_count();
     let results = directory.join("results");
-    let index = manifest
-        .has_batch_results()
-        .then(|| sweep_results::scan_for_store(root, &results, count))
-        .transpose()?;
+    let index = sweep_results::scan_for_store(root, &results, count)?;
     let cache = crate::onecall::IndexCache::default();
     // The class layer reads the methods of each class from the sweep's
     // artifacts.
@@ -1261,14 +1249,8 @@ fn write_sweep(
             let mut previous = None;
             for offset in (0..count).step_by(MAX_SWEEP_PAGE_ENTRIES) {
                 let end = (offset + MAX_SWEEP_PAGE_ENTRIES).min(count);
-                let entries = read_sweep_entries(
-                    root,
-                    &directory,
-                    &manifest,
-                    &results,
-                    offset..end,
-                    index.as_ref(),
-                )?;
+                let entries =
+                    read_sweep_entries(root, &directory, &manifest, &results, offset..end, &index)?;
                 let mut page = Vec::with_capacity(entries.len());
                 for entry in entries {
                     let address = entry.candidate.address;

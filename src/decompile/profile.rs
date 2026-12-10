@@ -1876,14 +1876,6 @@ pub(crate) fn aarch64_vector_compare_add() -> &'static SemanticProfile {
     &NATIVE[(AARCH64_VECTOR_COMPARE_ADD_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
-pub(crate) fn r5900_conditional_move() -> &'static SemanticProfile {
-    &NATIVE[(R5900_CONDITIONAL_MOVE_PROFILE - NATIVE_HIR_PROFILE) as usize]
-}
-
-pub(crate) fn r5900_float_memory() -> &'static SemanticProfile {
-    &NATIVE[(R5900_FLOAT_MEMORY_PROFILE - NATIVE_HIR_PROFILE) as usize]
-}
-
 pub(crate) fn r5900_quadword_memory() -> &'static SemanticProfile {
     &NATIVE[(R5900_QUADWORD_MEMORY_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
@@ -1922,6 +1914,7 @@ pub(crate) fn macho_cleanup_branch_dit() -> &'static SemanticProfile {
     &NATIVE[(MACHO_CLEANUP_BRANCH_DIT_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
+#[cfg(test)]
 pub(crate) fn macho_arc() -> &'static SemanticProfile {
     &NATIVE[(MACHO_ARC_CLEANUP_DIT_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }

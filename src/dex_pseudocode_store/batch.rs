@@ -8,20 +8,12 @@ const MAX_DATA_BYTES: u64 = 1024 * 1024 * 1024;
 // Deliberately reject a pathologically fragmented or hostile store.
 const MAX_SHARED_PACKS: usize = 65_536;
 
-fn shared_directory_name(profile: Profile) -> String {
-    format!("dex-sweep-packs-v{}", profile.schema_version())
+fn shared_directory_name() -> String {
+    format!("dex-sweep-packs-v{SCHEMA_VERSION}")
 }
 
-pub(super) fn shared_directory(
-    directory: &Path,
-    profile: Profile,
-    create: bool,
-) -> Result<Option<PathBuf>> {
-    match crate::sweep_results::checked_directory(
-        directory,
-        &shared_directory_name(profile),
-        create,
-    ) {
+pub(super) fn shared_directory(directory: &Path, create: bool) -> Result<Option<PathBuf>> {
+    match crate::sweep_results::checked_directory(directory, &shared_directory_name(), create) {
         Ok(path) => Ok(Some(path)),
         Err(error) if !create && is_not_found(&error) => Ok(None),
         Err(error) => Err(error),
@@ -43,16 +35,12 @@ impl SharedPack {
 
 /// Shared sweep packs are additive to the original per-method aliases. Their
 /// own directory keeps fresh-process reads independent of method lock count.
-pub(super) fn shared_packs(
-    root: &Path,
-    directory: &Path,
-    profile: Profile,
-) -> Result<Vec<SharedPack>> {
-    let Some(shared) = shared_directory(directory, profile, false)? else {
+pub(super) fn shared_packs(root: &Path, directory: &Path) -> Result<Vec<SharedPack>> {
+    let Some(shared) = shared_directory(directory, false)? else {
         return Ok(Vec::new());
     };
     trust::admit_local_cached_directory(root, &shared)?;
-    let prefix = format!("dex-sweep-pack-v{}-", profile.schema_version());
+    let prefix = format!("dex-sweep-pack-v{SCHEMA_VERSION}-");
     let mut packs = Vec::new();
     for entry in fs::read_dir(shared)? {
         let entry = entry?;
@@ -187,11 +175,10 @@ impl Writer {
         &mut self,
         metadata: DexPseudocodeMetadata,
         lines: &[DalvikPseudocodeLine],
-        profile: Profile,
         scratch: &mut EncodeScratch,
     ) -> Result<DexPseudocodeArtifact> {
         let start = self.position;
-        let (metadata, payload_bytes) = encode(self, metadata, lines, profile, scratch)?;
+        let (metadata, payload_bytes) = encode(self, metadata, lines, scratch)?;
         let artifact_id = digest(&scratch.manifest);
         self.write_all(&scratch.manifest)?;
         self.entries.push(Entry {
@@ -208,9 +195,9 @@ impl Writer {
         })
     }
 
-    pub(super) fn can_append(&self, line_count: usize, profile: Profile) -> bool {
-        let method_bound = line_count.min(MAX_LINES) as u64 * (profile.max_row_bytes() as u64 + 1)
-            + MAX_MANIFEST_BYTES;
+    pub(super) fn can_append(&self, line_count: usize) -> bool {
+        let method_bound =
+            line_count.min(MAX_LINES) as u64 * (MAX_ROW_BYTES as u64 + 1) + MAX_MANIFEST_BYTES;
         self.entries.len() < MAX_PACK_METHODS && method_bound <= MAX_DATA_BYTES - self.position
     }
 
@@ -233,7 +220,6 @@ impl Writer {
     pub(super) fn link(
         mut self,
         directory: &Path,
-        profile: Profile,
         aliases: &[usize],
         artifacts: &mut [Result<DexPseudocodeArtifact>],
     ) -> Result<bool> {
@@ -243,7 +229,7 @@ impl Writer {
             let _ = index_id;
             let mut linked = false;
             for (entry, index) in self.entries.iter().zip(aliases) {
-                let method = MethodPaths::new(directory, entry.selector(), profile);
+                let method = MethodPaths::new(directory, entry.selector());
                 match io_stats::timed(Op::Link, || fs::hard_link(&self.path, &method.pack)) {
                     Ok(()) => linked = true,
                     Err(error) => {
@@ -265,7 +251,7 @@ impl Writer {
                 .last()
                 .context("empty Dalvik shared pack")?
                 .selector();
-            let shared = shared_directory(directory, profile, true)?
+            let shared = shared_directory(directory, true)?
                 .context("Dalvik shared-pack directory is missing")?;
             // The parent must durably name the directory before any pack link can
             // be published inside it. The wave barrier syncs pack links before
@@ -273,11 +259,7 @@ impl Writer {
             sync_directory(directory)?;
             let name = format!(
                 "dex-sweep-pack-v{}-{}-{}-{}-{}-{index_id}.dexpack",
-                profile.schema_version(),
-                first.0,
-                first.1,
-                last.0,
-                last.1,
+                SCHEMA_VERSION, first.0, first.1, last.0, last.1,
             );
             let destination = shared.join(name);
             match io_stats::timed(Op::Link, || fs::hard_link(&self.path, &destination)) {
@@ -429,20 +411,18 @@ mod tests {
     fn a_full_resident_group_has_independently_addressable_members() -> Result<()> {
         let staging = Materialization::new(&crate::store::trust::tests::scratch("dex-batch"))?;
         let mut writer = Writer::new(staging.directory())?;
-        let profile = Profile::CURRENT;
         let binary_id = digest(b"fixture");
         let mut artifacts = Vec::new();
         let mut scratch = EncodeScratch::default();
         for method in 0..MAX_PACK_METHODS as u32 {
-            assert!(writer.can_append(0, profile));
+            assert!(writer.can_append(0));
             artifacts.push(writer.append(
-                new_metadata(&binary_id, (0, method), profile),
+                new_metadata(&binary_id, (0, method)),
                 &[],
-                profile,
                 &mut scratch,
             )?);
         }
-        assert!(!writer.can_append(0, profile));
+        assert!(!writer.can_append(0));
         writer.seal()?;
         for (method, artifact) in artifacts.into_iter().enumerate() {
             let selector = (0, method as u32);
@@ -452,8 +432,7 @@ mod tests {
                 selector,
                 Some(&artifact.artifact_id),
             )?;
-            let manifest =
-                validate_manifest(&encoded, payload_bytes, &binary_id, selector, &id, profile)?;
+            let manifest = validate_manifest(&encoded, payload_bytes, &binary_id, selector, &id)?;
             assert_eq!(manifest.metadata.method_index, method as u32);
         }
         Ok(())
@@ -462,12 +441,11 @@ mod tests {
     #[test]
     fn a_method_with_a_larger_byte_bound_uses_a_new_pack() -> Result<()> {
         let staging = Materialization::new(&crate::store::trust::tests::scratch("dex-batch"))?;
-        let profile = Profile::CURRENT;
         let mut writer = Writer::new(staging.directory())?;
-        assert!(writer.can_append(MAX_LINES, profile));
+        assert!(writer.can_append(MAX_LINES));
         writer.position = MAX_DATA_BYTES - MAX_MANIFEST_BYTES;
-        assert!(writer.can_append(0, profile));
-        assert!(!writer.can_append(1, profile));
+        assert!(writer.can_append(0));
+        assert!(!writer.can_append(1));
         Ok(())
     }
 
@@ -476,19 +454,18 @@ mod tests {
     fn shared_pack_overlap_requires_a_pinned_artifact_id() -> Result<()> {
         let staging = Materialization::new(&crate::store::trust::tests::scratch("dex-batch"))?;
         let directory = staging.directory();
-        let profile = Profile::CURRENT;
         let binary_id = digest(b"fixture");
         let mut ids = Vec::new();
         for diagnostic in ["first", "second"] {
             let mut writer = Writer::new(directory)?;
-            let mut metadata = new_metadata(&binary_id, (0, 7), profile);
+            let mut metadata = new_metadata(&binary_id, (0, 7));
             metadata.diagnostics.push(diagnostic.into());
-            let artifact = writer.append(metadata, &[], profile, &mut EncodeScratch::default())?;
+            let artifact = writer.append(metadata, &[], &mut EncodeScratch::default())?;
             let mut artifacts = vec![Ok(artifact)];
-            assert!(writer.link(directory, profile, &[0], &mut artifacts)?);
+            assert!(writer.link(directory, &[0], &mut artifacts)?);
             ids.push(artifacts.pop().context("missing artifact")??.artifact_id);
         }
-        let packs = shared_packs(staging.directory(), directory, profile)?;
+        let packs = shared_packs(staging.directory(), directory)?;
         assert_eq!(packs.len(), 2);
         assert!(open_shared(staging.directory(), &packs, (0, 7), None).is_err());
         for id in ids {
@@ -504,31 +481,24 @@ mod tests {
     fn a_gap_in_one_pack_range_does_not_hide_a_later_method() -> Result<()> {
         let staging = Materialization::new(&crate::store::trust::tests::scratch("dex-batch"))?;
         let directory = staging.directory();
-        let profile = Profile::CURRENT;
         let binary_id = digest(b"fixture");
         let mut first = Writer::new(directory)?;
         let mut staged = Vec::new();
         let mut scratch = EncodeScratch::default();
         for method in [1, 3] {
             staged.push(Ok(first.append(
-                new_metadata(&binary_id, (0, method), profile),
+                new_metadata(&binary_id, (0, method)),
                 &[],
-                profile,
                 &mut scratch,
             )?));
         }
-        assert!(first.link(directory, profile, &[0, 1], &mut staged)?);
+        assert!(first.link(directory, &[0, 1], &mut staged)?);
         let mut second = Writer::new(directory)?;
-        let middle = second.append(
-            new_metadata(&binary_id, (0, 2), profile),
-            &[],
-            profile,
-            &mut scratch,
-        )?;
+        let middle = second.append(new_metadata(&binary_id, (0, 2)), &[], &mut scratch)?;
         let middle_id = middle.artifact_id.clone();
         let mut staged = vec![Ok(middle)];
-        assert!(second.link(directory, profile, &[0], &mut staged)?);
-        let packs = shared_packs(staging.directory(), directory, profile)?;
+        assert!(second.link(directory, &[0], &mut staged)?);
+        let packs = shared_packs(staging.directory(), directory)?;
         assert_eq!(packs.len(), 2);
         let (_, id, _, _, _) = open_shared(staging.directory(), &packs, (0, 2), None)?
             .context("middle method was hidden by a range gap")?;
@@ -544,22 +514,20 @@ mod tests {
         fs::write(&input, crate::dex_store::tests::fixture(148))?;
         let snapshot = crate::store::snapshot_input(&input, root, default_max_input_bytes())?;
         let binary_id = snapshot.binary_id;
-        let profile = Profile::CURRENT;
         let object = object_directory(root, &binary_id, false)?;
         let mut writer = Writer::new(root)?;
         let artifact = writer.append(
-            new_metadata(&binary_id, (0, 7), profile),
+            new_metadata(&binary_id, (0, 7)),
             &[],
-            profile,
             &mut EncodeScratch::default(),
         )?;
         writer.seal()?;
-        let legacy = MethodPaths::new(&object, (0, 7), profile).pack;
+        let legacy = MethodPaths::new(&object, (0, 7)).pack;
         fs::hard_link(&writer.path, &legacy)?;
         sync_directory(&object)?;
         let wrong_selector = open(root, &legacy, (0, 8), None).unwrap_err();
         assert!(!is_not_found(&wrong_selector));
-        assert!(shared_directory(&object, profile, false)?.is_none());
+        assert!(shared_directory(&object, false)?.is_none());
         assert_eq!(
             page(root, &binary_id, 0, 7, &artifact.artifact_id, 0, 1)?
                 .artifact

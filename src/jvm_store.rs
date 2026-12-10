@@ -34,36 +34,10 @@ const MANIFEST_DIGEST_BYTES: u64 = 32;
 const CLASS_BUDGET_MESSAGE: &str = "Java class exceeds the 64 MiB pseudocode budget";
 pub const MAX_PAGE: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Profile {
-    V1,
-    V2,
-}
-
-impl Profile {
-    pub(crate) const CURRENT: Self = Self::V2;
-
-    pub(crate) fn version(self) -> u32 {
-        match self {
-            Self::V1 => 1,
-            Self::V2 => 2,
-        }
-    }
-
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::V1 => crate::with_fork_revision!("jvm_pseudocode-v1"),
-            Self::V2 => crate::with_fork_revision!("jvm_pseudocode-v2"),
-        }
-    }
-
-    pub(crate) fn from_name(name: &str) -> Result<Self> {
-        [Self::V1, Self::V2]
-            .into_iter()
-            .find(|profile| profile.name() == name)
-            .context("unrecognized JVM sweep profile")
-    }
-}
+/// The schema version of the packs this store writes.
+pub(crate) const VERSION: u32 = 2;
+/// The profile name a JVM sweep plan records.
+pub(crate) const PLAN_NAME: &str = crate::with_fork_revision!("jvm_pseudocode-v2");
 
 #[derive(Debug, Serialize)]
 pub struct JvmArtifact {
@@ -183,37 +157,29 @@ fn build(
 ) -> Result<JvmArtifact> {
     validate_binary_id(binary_id)?;
     let directory = object_directory(root, binary_id, false)?;
-    let profile = Profile::CURRENT;
-    build_method(
-        root,
-        &directory,
-        binary_id,
-        method_index,
-        profile,
-        |metadata| {
-            let (input, size) = open_snapshot(&directory, path)?;
-            metadata.input_size = size;
-            if size > MAX_CLASS_BYTES {
-                verify_large_snapshot(input, size, binary_id)?;
-                metadata.diagnostics.push(CLASS_BUDGET_MESSAGE.into());
-                return Ok(Vec::new());
+    build_method(root, &directory, binary_id, method_index, |metadata| {
+        let (input, size) = open_snapshot(&directory, path)?;
+        metadata.input_size = size;
+        if size > MAX_CLASS_BYTES {
+            verify_large_snapshot(input, size, binary_id)?;
+            metadata.diagnostics.push(CLASS_BUDGET_MESSAGE.into());
+            return Ok(Vec::new());
+        }
+        let cached;
+        let loaded;
+        let bytes = match cache {
+            Some(cache) => {
+                cached = cache.verified_bytes(input, size, binary_id, path)?;
+                cached.as_slice()
             }
-            let cached;
-            let loaded;
-            let bytes = match cache {
-                Some(cache) => {
-                    cached = cache.verified_bytes(input, size, binary_id, path)?;
-                    cached.as_slice()
-                }
-                None => {
-                    loaded = read_verified(input, size, binary_id)?;
-                    loaded.as_slice()
-                }
-            };
-            let input = jvm::pseudocode_input(bytes, method_index, MAX_LINES);
-            Ok(render(bytes, metadata, input, profile))
-        },
-    )
+            None => {
+                loaded = read_verified(input, size, binary_id)?;
+                loaded.as_slice()
+            }
+        };
+        let input = jvm::pseudocode_input(bytes, method_index, MAX_LINES);
+        Ok(render(bytes, metadata, input))
+    })
 }
 
 pub(crate) fn sweep_method_count(
@@ -239,7 +205,6 @@ pub(crate) fn build_sweep_batch(
     binary_id: &str,
     method_indices: &[usize],
     path: &Path,
-    profile: Profile,
 ) -> Result<Vec<Isolated<JvmArtifact>>> {
     ensure!(
         method_indices.len() <= MAX_BATCH_ROWS,
@@ -276,25 +241,18 @@ pub(crate) fn build_sweep_batch(
         .iter()
         .map(|&method_index| {
             let built = isolate_member(|| {
-                build_method(
-                    root,
-                    &directory,
-                    binary_id,
-                    method_index,
-                    profile,
-                    |metadata| {
-                        metadata.input_size = size;
-                        let Some((bytes, class)) = &class else {
-                            metadata.diagnostics.push(CLASS_BUDGET_MESSAGE.into());
-                            return Ok(Vec::new());
-                        };
-                        let input = match class {
-                            Ok(class) => class.pseudocode_input(method_index, MAX_LINES),
-                            Err(error) => Err(error.clone()),
-                        };
-                        Ok(render(bytes, metadata, input, profile))
-                    },
-                )
+                build_method(root, &directory, binary_id, method_index, |metadata| {
+                    metadata.input_size = size;
+                    let Some((bytes, class)) = &class else {
+                        metadata.diagnostics.push(CLASS_BUDGET_MESSAGE.into());
+                        return Ok(Vec::new());
+                    };
+                    let input = match class {
+                        Ok(class) => class.pseudocode_input(method_index, MAX_LINES),
+                        Err(error) => Err(error.clone()),
+                    };
+                    Ok(render(bytes, metadata, input))
+                })
             });
             match built {
                 Isolated::Built(artifact) => artifact.map(Isolated::Built),
@@ -309,24 +267,23 @@ fn build_method(
     directory: &Path,
     binary_id: &str,
     method_index: usize,
-    profile: Profile,
     analyze: impl FnOnce(&mut JvmMetadata) -> Result<Vec<JvmPseudocodeLine>>,
 ) -> Result<JvmArtifact> {
     ensure!(
         method_index < usize::from(u16::MAX),
         "JVM method index out of range"
     );
-    let pack = pack_path(directory, method_index, profile);
-    if let Some(saved) = existing(root, &pack, binary_id, method_index, profile)? {
+    let pack = pack_path(directory, method_index);
+    if let Some(saved) = existing(root, &pack, binary_id, method_index)? {
         return Ok(saved);
     }
     let lock = open_checked_lock(&pack.with_extension("lock"))?;
     lock.lock()?;
-    if let Some(saved) = existing(root, &pack, binary_id, method_index, profile)? {
+    if let Some(saved) = existing(root, &pack, binary_id, method_index)? {
         return Ok(saved);
     }
     let mut metadata = JvmMetadata {
-        schema_version: profile.version(),
+        schema_version: VERSION,
         semantic_format: FORMAT.to_owned(),
         coverage: COVERAGE.to_owned(),
         binary_id: binary_id.to_owned(),
@@ -383,7 +340,6 @@ fn render(
     bytes: &[u8],
     metadata: &mut JvmMetadata,
     input: Result<JvmPseudocodeInput<'_>, JvmError>,
-    profile: Profile,
 ) -> Vec<JvmPseudocodeLine> {
     let input = match input {
         Ok(input) => input,
@@ -405,7 +361,7 @@ fn render(
         return Vec::new();
     }
     let code_shape_invalid = input.method.code.is_some() == declares_no_code;
-    let mut result = jvm_pseudocode::render(bytes, &input, profile == Profile::V2);
+    let mut result = jvm_pseudocode::render(bytes, &input, true);
     if code_shape_invalid {
         result.status = "failed";
         result.diagnostics.insert(
@@ -494,7 +450,7 @@ fn publish(
     output.flush()?;
     output.get_ref().sync_all()?;
     drop(output);
-    // The profile and method select one immutable pack. The manifest hash is the
+    // The schema version and method select one immutable pack. The manifest hash is the
     // client pin, so a second mutable lookup record is unnecessary.
     fs::hard_link(&temporary, path).context("publishing the JVM pseudocode pack")?;
     Ok(JvmArtifact {
@@ -614,19 +570,13 @@ fn open_pinned_pack(
     method_index: usize,
     artifact_id: &str,
 ) -> Result<(File, Manifest, String)> {
-    let mut mismatch = false;
-    let mut missing = None;
-    for profile in [Profile::V2, Profile::V1] {
-        let path = pack_path(directory, method_index, profile);
-        match open_pack(root, &path, binary_id, method_index, profile) {
-            Ok(pack) if pack.2 == artifact_id => return Ok(pack),
-            Ok(_) => mismatch = true,
-            Err(error) if is_missing(&error) => missing = Some(error),
-            Err(error) => return Err(error),
-        }
-    }
-    ensure!(!mismatch, "JVM pseudocode artifact pin does not match");
-    Err(missing.unwrap_or_else(|| anyhow::anyhow!("JVM pseudocode artifact is missing")))
+    let path = pack_path(directory, method_index);
+    let pack = open_pack(root, &path, binary_id, method_index)?;
+    ensure!(
+        pack.2 == artifact_id,
+        "JVM pseudocode artifact pin does not match"
+    );
+    Ok(pack)
 }
 
 fn is_missing(error: &anyhow::Error) -> bool {
@@ -640,9 +590,8 @@ fn existing(
     path: &Path,
     binary_id: &str,
     method_index: usize,
-    profile: Profile,
 ) -> Result<Option<JvmArtifact>> {
-    match open_pack(root, path, binary_id, method_index, profile) {
+    match open_pack(root, path, binary_id, method_index) {
         Ok((_, manifest, artifact_id)) => Ok(Some(JvmArtifact {
             artifact_id,
             metadata: manifest.metadata,
@@ -657,7 +606,6 @@ fn open_pack(
     path: &Path,
     binary_id: &str,
     method_index: usize,
-    profile: Profile,
 ) -> Result<(File, Manifest, String)> {
     let mut file = checked_file(path, OpenOptions::new().read(true))?;
     trust::admit_local_cached_file(root, path, &file)?;
@@ -676,7 +624,7 @@ fn open_pack(
     let manifest: Manifest = serde_json::from_slice(&bytes)?;
     let meta = &manifest.metadata;
     ensure!(
-        meta.schema_version == profile.version()
+        meta.schema_version == VERSION
             && meta.semantic_format == FORMAT
             && meta.coverage == COVERAGE
             && meta.binary_id == binary_id
@@ -761,11 +709,8 @@ fn open_pack(
     Ok((file, manifest, format!("{checksum:x}")))
 }
 
-fn pack_path(directory: &Path, method_index: usize, profile: Profile) -> PathBuf {
-    directory.join(format!(
-        "jvm-pseudocode-v{}-{method_index}.bin",
-        profile.version()
-    ))
+fn pack_path(directory: &Path, method_index: usize) -> PathBuf {
+    directory.join(format!("jvm-pseudocode-v{VERSION}-{method_index}.bin"))
 }
 
 #[cfg(test)]
@@ -806,7 +751,6 @@ mod tests {
                 id,
                 &[0],
                 &saved.path,
-                Profile::CURRENT,
             )?);
             let targeted = snapshot_input(&source, &targeted_root, MAX_CLASS_BYTES)?;
             let artifact = build_with_snapshot(&targeted_root, id, 0, &targeted.path)?;
@@ -816,10 +760,7 @@ mod tests {
             let wrong_path = saved.path.with_file_name("different.class");
             fs::write(&wrong_path, vec![0; saved.size as usize])?;
             assert!(sweep_method_count(&cache, &sweep_root, id, &wrong_path).is_err());
-            assert!(
-                build_sweep_batch(&cache, &sweep_root, id, &[0], &wrong_path, Profile::CURRENT)
-                    .is_err()
-            );
+            assert!(build_sweep_batch(&cache, &sweep_root, id, &[0], &wrong_path).is_err());
         }
         Ok(())
     }
@@ -852,15 +793,6 @@ mod tests {
         );
         let id = &saved.binary_id;
         let pin = &artifact.artifact_id;
-        let legacy = built(build_sweep_batch(
-            &cache,
-            root,
-            id,
-            &[0],
-            &saved.path,
-            Profile::V1,
-        )?);
-        let legacy_pin = &legacy[0].artifact_id;
         fs::remove_file(source)?;
         fs::rename(&saved.path, root.join("offline.class"))?;
         let viewed = page(root, id, 0, pin, 63, 64)?;
@@ -870,7 +802,7 @@ mod tests {
             assert_eq!(row.opcode, bytes[row.file_offset]);
         }
         assert!(page(root, id, 0, &"0".repeat(64), 0, 1).is_err());
-        let path = pack_path(&object_directory(root, id, false)?, 0, Profile::CURRENT);
+        let path = pack_path(&object_directory(root, id, false)?, 0);
         let mut pack = OpenOptions::new().read(true).write(true).open(path)?;
         pack.write_all(b"!")?;
         assert!(
@@ -885,12 +817,6 @@ mod tests {
         pack.write_all(&[0; MANIFEST_DIGEST_BYTES as usize])?;
         assert!(
             build()
-                .unwrap_err()
-                .to_string()
-                .contains("manifest digest mismatch")
-        );
-        assert!(
-            page(root, id, 0, legacy_pin, 0, 1)
                 .unwrap_err()
                 .to_string()
                 .contains("manifest digest mismatch")

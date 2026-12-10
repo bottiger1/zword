@@ -12,8 +12,8 @@ use sha2::{Digest, Sha256};
 
 use crate::dex_pseudocode_store::{
     DexArtifactPublication, DexInputCache, DexPseudocodeArtifact, MAX_PACK_METHODS,
-    MAX_SWEEP_STAGE_METHODS, Profile, SweepMethodLock, build_legacy_sweep_batch_with_snapshot,
-    build_sweep_batch_with_snapshot, open_sweep_method_locks, stage_sweep_batch_with_snapshot,
+    MAX_SWEEP_STAGE_METHODS, PLAN_NAME, SCHEMA_VERSION, SweepMethodLock,
+    build_sweep_batch_with_snapshot, stage_sweep_batch_with_snapshot,
     sweep_inventory_with_snapshot, sync_sweep_artifact_wave, try_lock_sweep_methods,
 };
 use crate::dex_store::checked_file;
@@ -22,8 +22,8 @@ use crate::store::{Materialization, is_redirect, object_directory, trust, valida
 use crate::sweep::{SweepResultStatus, SweepStatus, publish_json, read_json_for_store};
 use crate::sweep_results::{
     self, BatchRecord, Isolated, ResultIndex, StagedBatch, checked_directory,
-    claim_adjacent_groups_with_hint, claim_batch_with_hint, is_transient, isolate_whole_batch,
-    open_checked_lock, transient_member,
+    claim_adjacent_groups_with_hint, is_transient, isolate_whole_batch, open_checked_lock,
+    transient_member,
 };
 
 pub const MAX_SWEEP_SLICE_METHODS: usize = sweep_results::MAX_BATCH_ROWS;
@@ -40,10 +40,11 @@ const MAX_RESIDENT_WORKER_METHODS: usize = if cfg!(target_os = "macos") {
     MAX_PACK_METHODS
 };
 
+/// How a plan stores its result rows: in contiguous bundles claimed by
+/// range. The only layout; the plan names it.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ResultStorage {
-    ContiguousV1,
     ContiguousV2,
 }
 
@@ -61,8 +62,7 @@ struct Plan {
     profile: String,
     method_count: usize,
     inventory_sha256: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    result_storage: Option<ResultStorage>,
+    result_storage: ResultStorage,
 }
 
 impl Plan {
@@ -70,13 +70,14 @@ impl Plan {
         Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
     }
 
-    fn validate(&self) -> Result<Profile> {
+    fn validate(&self) -> Result<()> {
         ensure!(
             self.method_count <= MAX_SWEEP_METHODS,
             "DEX sweep requires a bounded inventory of at most {MAX_SWEEP_METHODS} methods"
         );
         validate_binary_id(&self.inventory_sha256).context("invalid DEX sweep inventory digest")?;
-        Profile::from_name(&self.profile)
+        ensure!(self.profile == PLAN_NAME, "unsupported DEX sweep profile");
+        Ok(())
     }
 }
 
@@ -187,24 +188,6 @@ pub fn prepare_with_snapshot(
     binary_id: &str,
     path: &Path,
 ) -> Result<Progress> {
-    prepare_profile(
-        cache,
-        root,
-        binary_id,
-        path,
-        Profile::CURRENT,
-        Some(ResultStorage::ContiguousV2),
-    )
-}
-
-fn prepare_profile(
-    cache: &DexInputCache,
-    root: &Path,
-    binary_id: &str,
-    path: &Path,
-    profile: Profile,
-    result_storage: Option<ResultStorage>,
-) -> Result<Progress> {
     validate_binary_id(binary_id)?;
     let selectors = sweep_inventory_with_snapshot(cache, root, binary_id, path)?;
     ensure!(
@@ -221,31 +204,15 @@ fn prepare_profile(
         inventory.extend_from_slice(&class_index.to_le_bytes());
         inventory.extend_from_slice(&method_index.to_le_bytes());
     }
-    let mut plan = Plan {
+    let plan = Plan {
         binary_id: binary_id.to_owned(),
-        profile: profile.name().to_owned(),
+        profile: PLAN_NAME.to_owned(),
         method_count,
         inventory_sha256: format!("{:x}", Sha256::digest(&inventory)),
-        result_storage,
+        result_storage: ResultStorage::ContiguousV2,
     };
     plan.validate()?;
-    let mut sweep_id = plan.id()?;
-    let predecessors: &[Option<ResultStorage>] = match result_storage {
-        Some(ResultStorage::ContiguousV2) => &[Some(ResultStorage::ContiguousV1), None],
-        Some(ResultStorage::ContiguousV1) => &[None],
-        None => &[],
-    };
-    if !predecessors.is_empty() && !sweep_exists(root, binary_id, &sweep_id)? {
-        for &previous in predecessors {
-            plan.result_storage = previous;
-            let previous_id = plan.id()?;
-            if sweep_exists(root, binary_id, &previous_id)? {
-                sweep_id = previous_id;
-                break;
-            }
-            plan.result_storage = result_storage;
-        }
-    }
+    let sweep_id = plan.id()?;
     let directory = sweep_directory(root, binary_id, &sweep_id, true)?;
     checked_directory(&directory, "claims", true)?;
     checked_directory(&directory, "results", true)?;
@@ -295,7 +262,6 @@ fn prepare_profile(
 pub struct Runner {
     root: PathBuf,
     plan: Plan,
-    profile: Profile,
     inventory: Vec<u8>,
     sweep_id: String,
     directory: PathBuf,
@@ -356,7 +322,7 @@ impl Runner {
             "invalid DEX sweep plan file"
         );
         let plan: Plan = read_json_for_store(root, &manifest, MAX_PLAN_BYTES)?;
-        let profile = plan.validate()?;
+        plan.validate()?;
         ensure!(
             plan.id()? == sweep_id && plan.binary_id == binary_id,
             "DEX sweep plan digest or binary ID mismatch"
@@ -365,7 +331,6 @@ impl Runner {
         Ok(Self {
             root: root.to_owned(),
             plan,
-            profile,
             inventory,
             sweep_id: sweep_id.to_owned(),
             directory,
@@ -405,14 +370,10 @@ impl Runner {
             let mut processed = claims.rows.len();
             if processed != 0 {
                 let path = open()?;
-                if self.uses_range_claims() {
-                    if let Some(locks) = self.try_lock_methods(&claims.rows)? {
-                        self.run_claims(cache, &results, &path, &claims.rows, Some(locks))?;
-                    } else {
-                        processed = 0;
-                    }
+                if let Some(locks) = self.try_lock_methods(&claims.rows)? {
+                    self.run_claims(cache, &results, &path, &claims.rows, Some(locks))?;
                 } else {
-                    self.run_claims(cache, &results, &path, &claims.rows, None)?;
+                    processed = 0;
                 }
             }
             drop(claims);
@@ -456,11 +417,7 @@ impl Runner {
         );
         let results = checked_directory(&self.directory, "results", true)?;
         let claims_dir = checked_directory(&self.directory, "claims", true)?;
-        let wave_limit = if self.plan.result_storage.is_some() {
-            resident_wave_limit()
-        } else {
-            MAX_SWEEP_SLICE_METHODS
-        };
+        let wave_limit = resident_wave_limit();
         let workers = workers.min((wave_limit / MAX_SWEEP_SLICE_METHODS).max(1));
         let methods_per_worker = MAX_RESIDENT_WORKER_METHODS.min(wave_limit / workers);
         let methods_per_worker = if methods_per_worker < MAX_SWEEP_SLICE_METHODS {
@@ -496,16 +453,11 @@ impl Runner {
                 Some(path) => path,
                 slot => slot.insert(open.take().expect("snapshot opener is used once")()?),
             };
-            let prelocked = if self.uses_range_claims() {
-                let Some(locks) = self.try_lock_methods(&claims.rows)? else {
-                    break self.statuses(&results)?;
-                };
-                Some(locks)
-            } else {
-                None
+            let Some(locks) = self.try_lock_methods(&claims.rows)? else {
+                break self.statuses(&results)?;
             };
+            let prelocked = Some(locks);
             if max_total.is_some_and(|limit| limit > MAX_SWEEP_SLICE_METHODS)
-                && self.plan.result_storage.is_some()
                 && claims.rows.len() <= methods_per_worker
             {
                 let mut staged = self.stage_claims(
@@ -527,21 +479,7 @@ impl Runner {
                 let path = path.as_path();
                 let results = results.as_path();
 
-                let mut opened_locks = if let Some(locks) = prelocked {
-                    Some(locks.into_iter())
-                } else if cfg!(target_os = "linux") {
-                    Some(
-                        open_sweep_method_locks(
-                            &self.root,
-                            &self.plan.binary_id,
-                            claims.rows.iter().map(|(index, _)| self.selector(*index)),
-                            self.profile,
-                        )?
-                        .into_iter(),
-                    )
-                } else {
-                    None
-                };
+                let mut opened_locks = prelocked.map(Vec::into_iter);
                 let (groups, worker_error) = thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(workers);
                     for batch in claims.rows.chunks(methods_per_worker) {
@@ -613,10 +551,6 @@ impl Runner {
         Ok(progress)
     }
 
-    fn uses_range_claims(&self) -> bool {
-        matches!(self.plan.result_storage, Some(ResultStorage::ContiguousV2))
-    }
-
     fn claim_methods(
         &self,
         claims_dir: &Path,
@@ -624,26 +558,14 @@ impl Runner {
         max_methods: usize,
         hint: &mut Vec<Option<SweepResultStatus>>,
     ) -> Result<ClaimedMethods> {
-        if self.uses_range_claims() {
-            let (rows, range_locks) =
-                claim_adjacent_groups_with_hint(claims_dir, max_methods, hint, || {
-                    self.statuses(results)
-                })?;
-            Ok(ClaimedMethods {
-                rows: rows.into_iter().map(|index| (index, None)).collect(),
-                _range_locks: range_locks,
-            })
-        } else {
-            let rows =
-                claim_batch_with_hint(claims_dir, 0, max_methods, hint, || self.statuses(results))?;
-            Ok(ClaimedMethods {
-                rows: rows
-                    .into_iter()
-                    .map(|(index, lock)| (index, Some(lock)))
-                    .collect(),
-                _range_locks: Vec::new(),
-            })
-        }
+        let (rows, range_locks) =
+            claim_adjacent_groups_with_hint(claims_dir, max_methods, hint, || {
+                self.statuses(results)
+            })?;
+        Ok(ClaimedMethods {
+            rows: rows.into_iter().map(|index| (index, None)).collect(),
+            _range_locks: range_locks,
+        })
     }
 
     fn try_lock_methods(
@@ -654,7 +576,6 @@ impl Runner {
             &self.root,
             &self.plan.binary_id,
             claims.iter().map(|(index, _)| self.selector(*index)),
-            self.profile,
         )
     }
 
@@ -696,13 +617,12 @@ impl Runner {
         let publications = RefCell::new(Vec::new());
         let artifacts = isolate_whole_batch(&selectors, |selectors| {
             let opened_locks = opened_locks.borrow_mut().take();
-            let opened_locks = if opened_locks.is_none() && self.uses_range_claims() {
+            let opened_locks = if opened_locks.is_none() {
                 Some(
                     try_lock_sweep_methods(
                         &self.root,
                         &self.plan.binary_id,
                         selectors.iter().copied(),
-                        self.profile,
                     )?
                     .context("DEX sweep artifact locks are busy while retrying a batch")?,
                 )
@@ -710,23 +630,12 @@ impl Runner {
                 opened_locks
             };
             match artifact_sync {
-                ArtifactSync::Immediate if self.plan.result_storage.is_none() => {
-                    build_legacy_sweep_batch_with_snapshot(
-                        cache,
-                        &self.root,
-                        &self.plan.binary_id,
-                        selectors,
-                        path,
-                        self.profile,
-                    )
-                }
                 ArtifactSync::Immediate => build_sweep_batch_with_snapshot(
                     cache,
                     &self.root,
                     &self.plan.binary_id,
                     selectors,
                     path,
-                    self.profile,
                     opened_locks,
                 ),
                 ArtifactSync::AfterWave => {
@@ -736,7 +645,6 @@ impl Runner {
                         &self.plan.binary_id,
                         selectors,
                         path,
-                        self.profile,
                         opened_locks,
                     )?;
                     let (artifacts, publication) = staged.into_parts();
@@ -771,7 +679,7 @@ impl Runner {
         }
         let mut staged_batches = Vec::new();
         for group in batches.chunks(sweep_results::MAX_DEX_RUN_ROWS / MAX_SWEEP_SLICE_METHODS) {
-            if self.plan.result_storage.is_some() && contiguous_result_run(group) {
+            if contiguous_result_run(group) {
                 staged_batches.push(sweep_results::stage_dex_result_run(
                     results,
                     group.iter().flatten(),
@@ -833,7 +741,7 @@ impl Runner {
             artifact.metadata.binary_id == self.plan.binary_id
                 && artifact.metadata.class_index == class_index as usize
                 && artifact.metadata.method_index == method_index
-                && artifact.metadata.schema_version == self.profile.schema_version()
+                && artifact.metadata.schema_version == SCHEMA_VERSION
                 && artifact.metadata.semantic_format == "dalvik_pseudocode",
             "unexpected DEX pseudocode artifact for class {class_index} method {method_index}"
         );
@@ -850,35 +758,15 @@ impl Runner {
     }
 
     fn statuses(&self, results: &Path) -> Result<Vec<Option<SweepResultStatus>>> {
-        match self.plan.result_storage {
-            Some(_) => sweep_results::scan_dex_bundle_statuses_for_store(
-                &self.root,
-                results,
-                self.plan.method_count,
-            ),
-            None => sweep_results::scan_batch_statuses_for_store(
-                &self.root,
-                results,
-                self.plan.method_count,
-                0,
-            ),
-        }
+        sweep_results::scan_dex_bundle_statuses_for_store(
+            &self.root,
+            results,
+            self.plan.method_count,
+        )
     }
 
     fn result_index(&self, results: &Path) -> Result<ResultIndex> {
-        match self.plan.result_storage {
-            Some(_) => sweep_results::scan_dex_bundles_for_store(
-                &self.root,
-                results,
-                self.plan.method_count,
-            ),
-            None => sweep_results::scan_batches_for_store(
-                &self.root,
-                results,
-                self.plan.method_count,
-                0,
-            ),
-        }
+        sweep_results::scan_dex_bundles_for_store(&self.root, results, self.plan.method_count)
     }
 
     fn summarize(
@@ -1121,20 +1009,6 @@ fn sweep_directory(root: &Path, binary_id: &str, sweep_id: &str, create: bool) -
     checked_directory(&sweeps, sweep_id, create)
 }
 
-fn sweep_exists(root: &Path, binary_id: &str, sweep_id: &str) -> Result<bool> {
-    match sweep_directory(root, binary_id, sweep_id, false) {
-        Ok(_) => Ok(true),
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error),
-    }
-}
-
 fn bounded_message(message: &str) -> String {
     message.chars().take(512).collect()
 }
@@ -1200,10 +1074,10 @@ mod tests {
         );
         let plan = Plan {
             binary_id: binary_id.clone(),
-            profile: Profile::CURRENT.name().to_owned(),
+            profile: PLAN_NAME.to_owned(),
             method_count: 0,
             inventory_sha256: format!("{:x}", Sha256::digest([])),
-            result_storage: None,
+            result_storage: ResultStorage::ContiguousV2,
         };
         let sweep_id = plan.id()?;
         let directory = sweep_directory(root, &binary_id, &sweep_id, true)?;
@@ -1478,93 +1352,6 @@ mod tests {
     }
 
     #[test]
-    fn old_sweeps_resume_with_their_original_profile_and_pins() -> Result<()> {
-        let (_test_root, scratch) = test_materialization()?;
-        let root = scratch.directory();
-        let source = root.join("example.dex");
-        fs::write(&source, crate::dex::tests::fixture())?;
-        let snapshot = snapshot_input(&source, root, default_max_input_bytes())?;
-        let id = &snapshot.binary_id;
-        let cache = DexInputCache::default();
-        let current = prepare_with_snapshot(&cache, root, id, &snapshot.path)?;
-        let current = Runner::open(root, id, &current.sweep_id)?;
-        assert_eq!(
-            current
-                .run_with_snapshot(&cache, 2, || Ok(snapshot.path.clone()))?
-                .pending,
-            0
-        );
-        let new_page = current.read_page(0, 2)?;
-
-        for profile in [Profile::V1, Profile::V2, Profile::V3] {
-            let legacy = prepare_profile(&cache, root, id, &snapshot.path, profile, None)?;
-            assert_ne!(current.sweep_id, legacy.sweep_id);
-            let original = Runner::open(root, id, &legacy.sweep_id)?;
-            assert_eq!(
-                original
-                    .run_with_snapshot(&cache, 1, || Ok(snapshot.path.clone()))?
-                    .pending,
-                1
-            );
-            let resumed = Runner::open(root, id, &legacy.sweep_id)?;
-            assert_eq!(
-                resumed
-                    .run_with_snapshot(&cache, 2, || Ok(snapshot.path.clone()))?
-                    .pending,
-                0
-            );
-
-            let old_page = resumed.read_page(0, 2)?;
-            for (old, new) in old_page.entries.iter().zip(&new_page.entries) {
-                let (class_index, method_index) = (old.class_index as usize, old.method_index);
-                let old_id = old.result.as_ref().unwrap().artifact_id.as_deref().unwrap();
-                let new_id = new.result.as_ref().unwrap().artifact_id.as_deref().unwrap();
-                assert_eq!(old_id == new_id, profile == Profile::CURRENT);
-                let old_page =
-                    dex_pseudocode_store::page(root, id, class_index, method_index, old_id, 0, 2)?;
-                let new_page =
-                    dex_pseudocode_store::page(root, id, class_index, method_index, new_id, 0, 2)?;
-                assert_eq!(
-                    old_page.artifact.metadata.schema_version,
-                    profile.schema_version()
-                );
-                assert_eq!(
-                    new_page.artifact.metadata.schema_version,
-                    Profile::CURRENT.schema_version()
-                );
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn preparing_again_preserves_an_existing_prior_sweep() -> Result<()> {
-        for prior in [None, Some(ResultStorage::ContiguousV1)] {
-            let (_test_root, scratch) = test_materialization()?;
-            let root = scratch.directory();
-            let source = root.join("example.dex");
-            fs::write(&source, crate::dex::tests::fixture())?;
-            let snapshot = snapshot_input(&source, root, default_max_input_bytes())?;
-            let id = &snapshot.binary_id;
-            let cache = DexInputCache::default();
-            let existing =
-                prepare_profile(&cache, root, id, &snapshot.path, Profile::CURRENT, prior)?;
-            let runner = Runner::open(root, id, &existing.sweep_id)?;
-            assert_eq!(runner.profile, Profile::V4);
-            let partial = runner.run_with_snapshot(&cache, 1, || Ok(snapshot.path.clone()))?;
-            assert_eq!(partial.pending, 1);
-            let prepared = prepare_with_snapshot(&cache, root, id, &snapshot.path)?;
-            assert_eq!(prepared.sweep_id, existing.sweep_id);
-            assert_eq!(prepared.pending, 1);
-            assert_eq!(
-                Runner::open(root, id, &prepared.sweep_id)?.profile,
-                Profile::V4
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
     fn adjacent_claims_track_transient_attempts_per_method() -> Result<()> {
         let (_test_root, scratch) = test_materialization()?;
         let directory = scratch.directory();
@@ -1645,12 +1432,10 @@ mod tests {
         let cache = DexInputCache::default();
         let plan = prepare_with_snapshot(&cache, root, id, &snapshot.path)?;
         let runner = Runner::open(root, id, &plan.sweep_id)?;
-        assert!(runner.uses_range_claims());
         let object = object_directory(root, id, false)?;
-        let artifact_lock = open_checked_lock(&object.join(format!(
-            "dex-pseudocode-v{}-0-1.lock",
-            Profile::CURRENT.schema_version()
-        )))?;
+        let artifact_lock = open_checked_lock(
+            &object.join(format!("dex-pseudocode-v{}-0-1.lock", SCHEMA_VERSION)),
+        )?;
         artifact_lock.lock()?;
 
         let bounded = runner.run_with_snapshot(&cache, 2, || Ok(snapshot.path.clone()))?;
@@ -1677,17 +1462,10 @@ mod tests {
         let snapshot = snapshot_input(&source, root, default_max_input_bytes())?;
         let id = &snapshot.binary_id;
         let cache = DexInputCache::default();
-        let plan = prepare_profile(
-            &cache,
-            root,
-            id,
-            &snapshot.path,
-            Profile::CURRENT,
-            Some(ResultStorage::ContiguousV1),
-        )?;
+        let plan = prepare_with_snapshot(&cache, root, id, &snapshot.path)?;
         let runner = Runner::open(root, id, &plan.sweep_id)?;
         let claims = checked_directory(&runner.directory, "claims", false)?;
-        let held = open_checked_lock(&claims.join("0.lock"))?;
+        let held = open_checked_lock(&claims.join("range-0.lock"))?;
         held.lock()?;
 
         let halted = runner.run_to_completion_with_snapshot_until(
@@ -1697,6 +1475,12 @@ mod tests {
             || true,
         )?;
         assert_eq!((halted.pending, halted.processed_this_call), (2, Some(0)));
+        let busy = runner.run_to_completion_with_snapshot(&cache, 2, || {
+            panic!("the pending methods are already claimed")
+        })?;
+        assert_eq!((busy.pending, busy.processed_this_call), (2, Some(0)));
+        drop(held);
+
         let mut at_wave_boundary = 0;
         let progress = runner.run_to_completion_with_snapshot_until(
             &cache,
@@ -1710,16 +1494,11 @@ mod tests {
         assert_eq!(at_wave_boundary, 2);
         assert_eq!(
             (progress.pending, progress.processed_this_call),
-            (1, Some(1))
+            (0, Some(2))
         );
-        let busy = runner.run_to_completion_with_snapshot(&cache, 2, || {
-            panic!("the pending method is already claimed")
-        })?;
-        assert_eq!((busy.pending, busy.processed_this_call), (1, Some(0)));
-        drop(held);
 
         let restarted = Runner::open(root, id, &plan.sweep_id)?;
-        let done = restarted.run_with_snapshot(&cache, 1, || Ok(snapshot.path.clone()))?;
+        let done = restarted.progress()?;
         assert_eq!((done.pending, done.complete, done.unsupported), (0, 1, 1));
         let page = restarted.read_page(0, 2)?;
         for entry in page.entries {
@@ -1791,10 +1570,7 @@ mod tests {
         assert_eq!(
             barriers,
             Some(vec![
-                object.join(format!(
-                    "dex-sweep-packs-v{}",
-                    Profile::CURRENT.schema_version()
-                )),
+                object.join(format!("dex-sweep-packs-v{}", SCHEMA_VERSION)),
                 object,
                 results,
             ])
@@ -1894,10 +1670,7 @@ mod tests {
         drop(locked);
 
         let object = object_directory(root, binary_id, false)?;
-        let blocked = object.join(format!(
-            "dex-pseudocode-v{}-0-1.lock",
-            Profile::CURRENT.schema_version()
-        ));
+        let blocked = object.join(format!("dex-pseudocode-v{}-0-1.lock", SCHEMA_VERSION));
         fs::create_dir(&blocked)?;
         let error = runner
             .run_with_snapshot(&cache, 2, || Ok(snapshot.path.clone()))

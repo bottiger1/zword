@@ -155,13 +155,7 @@ pub fn build_pseudocode_with_snapshot(
     let snapshot = WasmSnapshot::open(root, binary_id, path)?;
     let writer = PackedWriter::new(root, binary_id, &snapshot)?;
     let artifact = writer.pseudocode(index, |emit| {
-        wasm::visit_pseudocode(
-            path,
-            &snapshot.bytes,
-            index,
-            crate::wasm_pseudocode::Profile::CURRENT,
-            emit,
-        )
+        wasm::visit_pseudocode(path, &snapshot.bytes, index, emit)
     })?;
     writer.commit()?;
     Ok(artifact)
@@ -181,7 +175,6 @@ pub(crate) fn build_pseudocode_batch_with_snapshot(
     binary_id: &str,
     indices: &[u32],
     path: &Path,
-    profile: crate::wasm_pseudocode::Profile,
 ) -> Result<Vec<Isolated<Result<WasmPseudocodeArtifact>>>> {
     let snapshot = WasmSnapshot::open(root, binary_id, path)?;
     let prepared = wasm::prepare_pseudocode_batch(path, &snapshot.bytes, indices)?;
@@ -195,7 +188,7 @@ pub(crate) fn build_pseudocode_batch_with_snapshot(
         .map(|(index, function)| {
             isolate_member(|| {
                 writer.pseudocode(index, |emit| {
-                    wasm::visit_prepared_pseudocode(&snapshot.bytes, function, profile, emit)
+                    wasm::visit_prepared_pseudocode(&snapshot.bytes, function, emit)
                 })
             })
         })

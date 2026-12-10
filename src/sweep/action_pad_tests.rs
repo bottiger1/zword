@@ -78,20 +78,6 @@ impl Store {
         }
     }
 
-    fn prepare_as(&self, name: &str) -> Result<SweepProgress> {
-        prepare_sweep_profile(
-            &self.root,
-            &self.binary_id,
-            DiscoveryLimits::default(),
-            profile(name),
-            Some(&self.snapshot),
-            || {
-                ImageSource::resolve_in_store(&self.root, &self.snapshot)
-                    .map(SweepPlanImage::Stored)
-            },
-        )
-    }
-
     fn finish(&self, sweep: &str) -> Result<SweepProgress> {
         loop {
             let progress = run_sweep_slice(&self.root, &self.binary_id, sweep, 32)?;
@@ -142,7 +128,7 @@ impl Drop for Store {
 }
 
 /// The fixture with its `LC_BUILD_VERSION` platform changed from macOS to
-/// iOS: not a desktop executable, so it takes another sweep profile.
+/// iOS: not a desktop executable.
 fn mobile_fixture() -> Vec<u8> {
     let mut bytes = FIXTURE.to_vec();
     let commands = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
@@ -170,7 +156,7 @@ fn sources(page: &references::ReferencePage) -> Vec<(u64, u64)> {
         .collect()
 }
 
-/// One class of Mach-O arm64 input, swept under its default profile.
+/// One class of Mach-O arm64 input, swept under its profile.
 fn check_class(bytes: &[u8]) -> Result<()> {
     let store = Store::import(bytes);
     let limits = DiscoveryLimits::default();
@@ -268,115 +254,11 @@ fn check_class(bytes: &[u8]) -> Result<()> {
 
 #[test]
 fn desktop_macho_action_pads_are_decoded() -> Result<()> {
-    assert!(thin_macho_aes_sweep_header(FIXTURE));
     check_class(FIXTURE)
-}
-
-#[test]
-fn v99_keeps_the_key_of_v94_but_its_semantics() {
-    let v94 = profile(MACHO_AARCH64_AES_ACTION_PAD_SWEEP_PROFILE);
-    let v99 = profile(MACHO_READABLE_SWEEP_PROFILE);
-    assert!(MACHO_READABLE_SWEEP_PROFILE.contains("+image-sweep-v99+"));
-    assert!(is_sealed_profile(MACHO_READABLE_SWEEP_PROFILE));
-    let readable = semantic_profiles::profile(v99.semantic_profile).unwrap();
-    assert!(readable.is_readable());
-    assert_eq!(
-        semantic_profiles::without_readable(readable).id,
-        v94.semantic_profile
-    );
-    let mut expected = v94;
-    expected.name = v99.name.clone();
-    expected.semantic_profile = v99.semantic_profile;
-    assert_eq!(v99, expected);
 }
 
 #[test]
 fn other_macho_action_pads_are_decoded() -> Result<()> {
     let bytes = mobile_fixture();
-    assert!(!thin_macho_aes_sweep_header(&bytes));
     check_class(&bytes)
-}
-
-#[test]
-fn action_pad_profiles_keep_the_keys_of_the_profiles_they_follow() {
-    for (earlier, action_pads) in [
-        (
-            MACHO_DARWIN_STACK_CHECK_X12_SWEEP_PROFILE,
-            MACHO_ACTION_PAD_SWEEP_PROFILE,
-        ),
-        (
-            MACHO_AARCH64_AES_SWEEP_PROFILE,
-            MACHO_AARCH64_AES_ACTION_PAD_SWEEP_PROFILE,
-        ),
-    ] {
-        let mut expected = profile(earlier);
-        expected.name = action_pads.to_owned();
-        assert_eq!(profile(action_pads), expected);
-        assert!(is_sealed_profile(action_pads));
-    }
-    assert!(MACHO_ACTION_PAD_SWEEP_PROFILE.contains("+image-sweep-v93+"));
-    assert!(MACHO_AARCH64_AES_ACTION_PAD_SWEEP_PROFILE.contains("+image-sweep-v94+"));
-}
-
-#[test]
-fn current_profiles_keep_system_semantics() -> Result<()> {
-    let limits = DiscoveryLimits::default();
-    for (bytes, action_pads, system, current) in [
-        (
-            FIXTURE.to_vec(),
-            MACHO_AARCH64_AES_ACTION_PAD_SWEEP_PROFILE,
-            THIN_MACHO_AARCH64_SYSTEM_SWEEP_PROFILE,
-            THIN_MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
-        ),
-        (
-            mobile_fixture(),
-            MACHO_ACTION_PAD_SWEEP_PROFILE,
-            MACHO_AARCH64_SYSTEM_SWEEP_PROFILE,
-            MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
-        ),
-    ] {
-        let earlier = profile(action_pads);
-        let system_key = profile(system);
-        let current_key = profile(current);
-        assert_eq!(
-            system_key.ir_schema_version,
-            crate::ir::AARCH64_SYSTEM_IR_SCHEMA_VERSION
-        );
-        assert_ne!(system_key.semantic_profile, earlier.semantic_profile);
-        assert_eq!(system_key.function_limits, earlier.function_limits);
-        assert_eq!(system_key.ssa_schema_version, earlier.ssa_schema_version);
-        let mut expected_current = system_key.clone();
-        expected_current.name = current.to_owned();
-        assert_eq!(current_key, expected_current);
-        assert!(is_sealed_profile(system) && is_sealed_profile(current));
-
-        let store = Store::import(&bytes);
-        let old = store.prepare_as(system)?;
-        let default = prepare_sweep(&store.root, &store.binary_id, limits)?;
-        // Both plan v117 now (v111 and v110 before); those keep their ids.
-        assert_eq!(
-            default.sweep_id,
-            profile_id_for(
-                limits,
-                &latest_semantic_key(profile(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE))
-            )?
-        );
-        assert_ne!(
-            default.sweep_id,
-            profile_id_for(limits, &latest_semantic_key(current_key))?
-        );
-        let interrupted = run_sweep_slice(&store.root, &store.binary_id, &old.sweep_id, 2)?;
-        assert!(interrupted.pending > 0);
-        assert_eq!(store.finish(&default.sweep_id)?.failed, 0);
-        assert_eq!(store.finish(&old.sweep_id)?.failed, 0);
-
-        store.make_writable();
-        fs::remove_file(&store.snapshot)?;
-        batch_pack::clear_caches();
-        let offline = prepare_sweep(&store.root, &store.binary_id, limits)?;
-        assert_eq!(offline.sweep_id, default.sweep_id);
-    }
-    assert!(MACHO_AARCH64_SYSTEM_SWEEP_PROFILE.contains("+image-sweep-v96+"));
-    assert!(THIN_MACHO_AARCH64_SYSTEM_SWEEP_PROFILE.contains("+image-sweep-v97+"));
-    Ok(())
 }

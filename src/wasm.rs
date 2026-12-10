@@ -5,7 +5,7 @@ use std::{
     path::Path,
 };
 
-use crate::wasm_pseudocode::{Control, Profile as PseudocodeProfile};
+use crate::wasm_pseudocode::Control;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use wasmparser::{
@@ -337,17 +337,15 @@ pub(crate) fn visit_pseudocode(
     path: &Path,
     bytes: &[u8],
     index: u32,
-    profile: PseudocodeProfile,
     emit: impl FnMut(WasmPseudocodeLine) -> Result<()>,
 ) -> Result<WasmPseudocodeSummary> {
     let prepared = select_function(path, bytes, index, 0, MAX_OPERATORS);
-    visit_prepared_pseudocode(bytes, prepared, profile, emit)
+    visit_prepared_pseudocode(bytes, prepared, emit)
 }
 
 pub(crate) fn visit_prepared_pseudocode(
     bytes: &[u8],
     prepared: PreparedWasmFunction<'_>,
-    profile: PseudocodeProfile,
     mut emit: impl FnMut(WasmPseudocodeLine) -> Result<()>,
 ) -> Result<WasmPseudocodeSummary> {
     let PreparedWasmFunction { mut page, body } = prepared;
@@ -361,7 +359,7 @@ pub(crate) fn visit_prepared_pseudocode(
         let result = (|| -> Result<()> {
             let mut validator = target.into_validator(Default::default());
             let mut reader = prepare_operators(&mut page, &mut validator, body)?;
-            let mut flow = Control::new(validator.resources(), index, profile)?;
+            let mut flow = Control::new(validator.resources(), index)?;
             let mut operator_index = 0;
             while !reader.eof() && operator_index < MAX_OPERATORS {
                 let (operator, byte_offset) = reader.read_with_offset()?;
@@ -916,35 +914,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn float_profile_keeps_original_bytes_and_legacy_opaque_line() {
+    fn float_constants_render_with_their_original_bytes() {
         let path = Path::new("float.wasm");
         let module = [
             0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 0x60, 0, 1, 0x7c, 3, 2, 1, 0, 10, 13, 1, 11, 0,
             0x44, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x0b,
         ];
-        let build = |profile| {
-            let mut lines = Vec::new();
-            let summary = visit_pseudocode(path, &module, 0, profile, |line| {
-                lines.push(line);
-                Ok(())
-            })
-            .unwrap();
-            (summary, lines)
-        };
-        let (old, before) = build(PseudocodeProfile::V1);
-        let (new, after) = build(PseudocodeProfile::V2);
-        assert_eq!(old.status, WasmStatus::Partial);
+        let mut after = Vec::new();
+        let new = visit_pseudocode(path, &module, 0, |line| {
+            after.push(line);
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(new.status, WasmStatus::Complete);
-        assert_eq!(
-            (old.unmodeled_operator_count, new.unmodeled_operator_count),
-            (1, 0)
-        );
-        assert_eq!(before.len(), after.len());
-        for (left, right) in before.iter().zip(&after) {
-            assert_eq!(left.source.byte_offset, right.source.byte_offset);
-            assert_eq!(left.source.byte_size, right.source.byte_size);
-            assert_eq!(left.bytes, right.bytes);
-        }
+        assert_eq!(new.unmodeled_operator_count, 0);
         assert_eq!(after[0].text, "push(f64_bits(0x8000000000000000));");
         assert_eq!(after[0].bytes.as_deref(), Some("440000000000000080"));
     }
@@ -960,23 +943,17 @@ pub(crate) mod tests {
             let batch = prepare_pseudocode_batch(path, bytes, &indices).unwrap();
             for (index, prepared) in indices.into_iter().zip(batch) {
                 let mut batch_lines = Vec::new();
-                let batch_summary = visit_prepared_pseudocode(
-                    bytes,
-                    prepared,
-                    PseudocodeProfile::CURRENT,
-                    |line| {
-                        batch_lines.push(line);
-                        Ok(())
-                    },
-                )
+                let batch_summary = visit_prepared_pseudocode(bytes, prepared, |line| {
+                    batch_lines.push(line);
+                    Ok(())
+                })
                 .unwrap();
                 let mut single_lines = Vec::new();
-                let single_summary =
-                    visit_pseudocode(path, bytes, index, PseudocodeProfile::CURRENT, |line| {
-                        single_lines.push(line);
-                        Ok(())
-                    })
-                    .unwrap();
+                let single_summary = visit_pseudocode(path, bytes, index, |line| {
+                    single_lines.push(line);
+                    Ok(())
+                })
+                .unwrap();
                 let report = |summary: WasmPseudocodeSummary, lines| {
                     serde_json::json!([
                         summary.status,
@@ -1010,9 +987,7 @@ pub(crate) mod tests {
         assert_eq!(sweep_inventory(path, &bytes).unwrap(), (3, 0));
         let batch = prepare_pseudocode_batch(path, &bytes, &[0, 2]).unwrap();
         for (index, prepared) in [0, 2].into_iter().zip(batch) {
-            let summary =
-                visit_prepared_pseudocode(&bytes, prepared, PseudocodeProfile::CURRENT, |_| Ok(()))
-                    .unwrap();
+            let summary = visit_prepared_pseudocode(&bytes, prepared, |_| Ok(())).unwrap();
             assert_eq!(summary.status, WasmStatus::Complete);
             assert_eq!(summary.function.unwrap().index, index);
         }

@@ -14,7 +14,7 @@ use crate::sweep_results::{
     isolate_batch, open_checked_lock, transient_member,
 };
 use crate::wasm::WasmStatus;
-use crate::wasm_pseudocode::Profile;
+use crate::wasm_pseudocode::PLAN_NAME;
 use crate::wasm_store::{
     WasmPseudocodeArtifact, build_pseudocode_batch_with_snapshot, sweep_inventory_with_snapshot,
 };
@@ -107,7 +107,7 @@ pub fn prepare_with_snapshot(root: &Path, binary_id: &str, path: &Path) -> Resul
         sweep_inventory_with_snapshot(root, binary_id, path)?;
     let plan = Plan {
         binary_id: binary_id.to_owned(),
-        profile: Profile::CURRENT.plan_name().to_owned(),
+        profile: PLAN_NAME.to_owned(),
         function_count,
         imported_function_count,
     };
@@ -180,8 +180,10 @@ impl Runner {
             (1..=MAX_SWEEP_SLICE_FUNCTIONS).contains(&max_functions),
             "Wasm sweep slice budget must be 1..={MAX_SWEEP_SLICE_FUNCTIONS}"
         );
-        let profile = Profile::from_plan(&self.plan.profile)
-            .context("unsupported Wasm sweep profile; prepare the current profile")?;
+        ensure!(
+            self.plan.profile == PLAN_NAME,
+            "unsupported Wasm sweep profile; prepare the current profile"
+        );
         let results = child_directory(&self.directory, "results", true)?;
         let claims_dir = child_directory(&self.directory, "claims", true)?;
         let claims = claim_batch(
@@ -201,7 +203,6 @@ impl Runner {
                     &self.plan.binary_id,
                     indices,
                     &path,
-                    profile,
                 )
             })?;
             let failed = |diagnostic| FunctionResult {
@@ -501,7 +502,7 @@ mod tests {
         );
         let plan = Plan {
             binary_id: binary_id.clone(),
-            profile: Profile::CURRENT.plan_name().to_owned(),
+            profile: PLAN_NAME.to_owned(),
             function_count: 0,
             imported_function_count: 0,
         };

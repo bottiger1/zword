@@ -9,33 +9,8 @@ const MAX_TABLE_TARGETS: u32 = 64;
 // chunk full of these tables fits the pack's existing byte bound.
 const MAX_WIDE_TABLE_TARGETS: u32 = 512;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Profile {
-    V1,
-    V2,
-    V3,
-}
-
-impl Profile {
-    pub(crate) const CURRENT: Self = Self::V3;
-
-    pub(crate) fn plan_name(self) -> &'static str {
-        match self {
-            Self::V1 => crate::with_fork_revision!("wasm_pseudocode-v1"),
-            Self::V2 => crate::with_fork_revision!("wasm_pseudocode-v2"),
-            Self::V3 => crate::with_fork_revision!("wasm_pseudocode-v3"),
-        }
-    }
-
-    pub(crate) fn from_plan(name: &str) -> Option<Self> {
-        match name {
-            crate::with_fork_revision!("wasm_pseudocode-v1") => Some(Self::V1),
-            crate::with_fork_revision!("wasm_pseudocode-v2") => Some(Self::V2),
-            crate::with_fork_revision!("wasm_pseudocode-v3") => Some(Self::V3),
-            _ => None,
-        }
-    }
-}
+/// The profile name a Wasm sweep plan records.
+pub(crate) const PLAN_NAME: &str = crate::with_fork_revision!("wasm_pseudocode-v3");
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -66,15 +41,10 @@ pub(crate) struct Control {
     frames: Vec<Frame>,
     results: usize,
     opaque_control: bool,
-    profile: Profile,
 }
 
 impl Control {
-    pub(crate) fn new(
-        resources: &impl WasmModuleResources,
-        index: u32,
-        profile: Profile,
-    ) -> Result<Self> {
+    pub(crate) fn new(resources: &impl WasmModuleResources, index: u32) -> Result<Self> {
         Ok(Self {
             frames: vec![Frame {
                 kind: Kind::Function,
@@ -82,7 +52,6 @@ impl Control {
             }],
             results: function_type(resources, index)?.results().len(),
             opaque_control: false,
-            profile,
         })
     }
 
@@ -144,9 +113,7 @@ impl Control {
                     labels.join(", ")
                 ))
             }
-            Operator::BrTable { targets }
-                if self.profile == Profile::V3 && targets.len() <= MAX_WIDE_TABLE_TARGETS =>
-            {
+            Operator::BrTable { targets } if targets.len() <= MAX_WIDE_TABLE_TARGETS => {
                 let mut text = String::with_capacity(targets.len() as usize * 6 + 40);
                 text.push_str("branch_table_depths(pop(), [");
                 for (index, depth) in targets.targets().enumerate() {
@@ -192,20 +159,17 @@ impl Control {
                     ty.results().len()
                 ))
             }
-            Operator::MemoryCopy { dst_mem, src_mem } if self.profile == Profile::V3 => {
+            Operator::MemoryCopy { dst_mem, src_mem } => {
                 // The intrinsic checks both ranges before copying and supports overlap.
                 Some(format!(
                     "memory_copy(memory[{dst_mem}], memory[{src_mem}], top(2), top(1), top(0)); pop_n(3);"
                 ))
             }
-            Operator::MemoryFill { mem } if self.profile == Profile::V3 => Some(format!(
+            Operator::MemoryFill { mem } => Some(format!(
                 "memory_fill(memory[{mem}], top(2), top(1), top(0)); pop_n(3);"
             )),
             Operator::Unreachable => Some("trap();".to_owned()),
-            _ => crate::wasm_scalar::render(op).or_else(|| match self.profile {
-                Profile::V1 => None,
-                Profile::V2 | Profile::V3 => crate::wasm_scalar::render_float(op),
-            }),
+            _ => crate::wasm_scalar::render(op).or_else(|| crate::wasm_scalar::render_float(op)),
         };
         if self.frames.len() != after {
             self.opaque_control = true;

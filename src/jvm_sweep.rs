@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::{
     dex_store::{checked_file, digest},
     jvm_archive::{self, ClassMember, MemberIssue},
-    jvm_store::{FORMAT, JvmInputCache, Profile, build_sweep_batch},
+    jvm_store::{FORMAT, JvmInputCache, PLAN_NAME, VERSION, build_sweep_batch},
     store::{object_directory, trust, validate_binary_id},
     sweep::{SweepResultStatus, SweepStatus, publish_json},
     sweep_results::{
@@ -229,20 +229,11 @@ pub fn prepare_with_snapshot(
     binary_id: &str,
     path: &Path,
 ) -> Result<Progress> {
-    let profile = Profile::CURRENT;
     let parent = plans_directory(root, binary_id, true)?;
-    let version = profile.version();
-    let pointer = parent.join(format!("current-v{version}.json"));
+    let pointer = parent.join(format!("current-v{VERSION}.json"));
     let prepared = || -> Result<Option<Progress>> {
         match read_checked::<String>(root, &pointer, 1024) {
-            Ok(id) => {
-                let runner = Runner::open(root, binary_id, &id)?;
-                ensure!(
-                    runner.profile == profile,
-                    "JVM sweep current pointer profile mismatch"
-                );
-                Ok(Some(runner.progress()?))
-            }
+            Ok(id) => Ok(Some(Runner::open(root, binary_id, &id)?.progress()?)),
             Err(error)
                 if error
                     .downcast_ref::<io::Error>()
@@ -256,14 +247,14 @@ pub fn prepare_with_snapshot(
     if let Some(progress) = prepared()? {
         return Ok(progress);
     }
-    let lock = open_checked_lock(&parent.join(format!("prepare-v{version}.lock")))?;
+    let lock = open_checked_lock(&parent.join(format!("prepare-v{VERSION}.lock")))?;
     lock.lock()?;
     if let Some(progress) = prepared()? {
         return Ok(progress);
     }
     let plan = Plan {
         binary_id: binary_id.to_owned(),
-        profile: profile.name().into(),
+        profile: PLAN_NAME.into(),
         classes: jvm_archive::inventory(cache, root, binary_id, path)?,
     };
     let inventory = plan.inventory()?;
@@ -279,7 +270,6 @@ pub fn prepare_with_snapshot(
         Runner {
             root: root.to_owned(),
             plan,
-            profile,
             inventory,
             directory,
             sweep_id: sweep_id.clone(),
@@ -292,7 +282,6 @@ pub fn prepare_with_snapshot(
 pub struct Runner {
     root: PathBuf,
     plan: Plan,
-    profile: Profile,
     inventory: Inventory,
     directory: PathBuf,
     sweep_id: String,
@@ -358,12 +347,11 @@ impl Runner {
             plan.binary_id == binary_id && plan.id()? == sweep_id,
             "JVM sweep plan pin mismatch"
         );
-        let profile = Profile::from_name(&plan.profile)?;
+        ensure!(plan.profile == PLAN_NAME, "unrecognized JVM sweep profile");
         let inventory = plan.inventory()?;
         Ok(Self {
             root: root.to_owned(),
             plan,
-            profile,
             inventory,
             directory,
             sweep_id: sweep_id.to_owned(),
@@ -410,7 +398,7 @@ impl Runner {
             let methods: Vec<_> = group.iter().map(|(_, _, method)| *method).collect();
             // A panic in one method becomes that row's failure only.
             let artifacts = isolate_batch(&methods, |methods| {
-                build_sweep_batch(cache, &self.root, binary_id, methods, &path, self.profile)
+                build_sweep_batch(cache, &self.root, binary_id, methods, &path)
             })?;
             for ((row, ordinal, method_index), artifact) in group.iter().copied().zip(artifacts) {
                 let artifact = match artifact {
@@ -436,7 +424,7 @@ impl Runner {
                 ensure!(
                     metadata.binary_id == binary_id
                         && metadata.method_index == method_index
-                        && metadata.schema_version == self.profile.version()
+                        && metadata.schema_version == VERSION
                         && metadata.semantic_format == FORMAT,
                     "JVM decompilation does not match the claimed method"
                 );
@@ -672,7 +660,7 @@ mod tests {
         );
         let plan = Plan {
             binary_id: binary_id.clone(),
-            profile: Profile::CURRENT.name().to_owned(),
+            profile: PLAN_NAME.to_owned(),
             classes: Vec::new(),
         };
         let sweep_id = plan.id()?;

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::cil_pseudocode_store::{
-    CilPseudocodeArtifact, Profile, build_pseudocode_batch_with_snapshot,
+    CilPseudocodeArtifact, PLAN_NAME, SCHEMA_VERSION, build_pseudocode_batch_with_snapshot,
     sweep_inventory_with_snapshot,
 };
 use crate::store::{is_redirect, object_directory, validate_binary_id};
@@ -36,12 +36,13 @@ impl Plan {
         Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
     }
 
-    fn validate(&self) -> Result<Profile> {
+    fn validate(&self) -> Result<()> {
         ensure!(
             self.method_count <= MAX_SWEEP_METHODS,
             "CIL sweep requires a bounded inventory of at most {MAX_SWEEP_METHODS} MethodDefs"
         );
-        Profile::from_name(&self.profile)
+        ensure!(self.profile == PLAN_NAME, "unsupported CIL sweep profile");
+        Ok(())
     }
 }
 
@@ -132,7 +133,7 @@ pub fn prepare_with_snapshot(root: &Path, binary_id: &str, path: &Path) -> Resul
     validate_binary_id(binary_id)?;
     let plan = Plan {
         binary_id: binary_id.to_owned(),
-        profile: Profile::CURRENT.name().to_owned(),
+        profile: PLAN_NAME.to_owned(),
         method_count: sweep_inventory_with_snapshot(root, binary_id, path)?,
     };
     plan.validate()?;
@@ -155,7 +156,6 @@ pub fn prepare_with_snapshot(root: &Path, binary_id: &str, path: &Path) -> Resul
 pub struct Runner {
     root: PathBuf,
     plan: Plan,
-    profile: Profile,
     sweep_id: String,
     directory: PathBuf,
 }
@@ -170,7 +170,7 @@ impl Runner {
             "invalid CIL sweep plan file"
         );
         let plan: Plan = read_json_for_store(root, &manifest, MAX_PLAN_BYTES)?;
-        let profile = plan.validate()?;
+        plan.validate()?;
         ensure!(
             plan.id()? == sweep_id && plan.binary_id == binary_id,
             "CIL sweep plan digest or binary ID mismatch"
@@ -178,7 +178,6 @@ impl Runner {
         Ok(Self {
             root: root.to_owned(),
             plan,
-            profile,
             sweep_id: sweep_id.to_owned(),
             directory,
         })
@@ -223,7 +222,6 @@ impl Runner {
                     &self.plan.binary_id,
                     tokens,
                     &path,
-                    self.profile,
                 )
             })?;
             let failed = |diagnostic| MethodResult {
@@ -281,7 +279,7 @@ impl Runner {
         ensure!(
             artifact.metadata.binary_id == self.plan.binary_id
                 && artifact.metadata.token == token
-                && artifact.metadata.schema_version == self.profile.schema_version(),
+                && artifact.metadata.schema_version == SCHEMA_VERSION,
             "unexpected CIL pseudocode artifact for MethodDef {token:#010x}"
         );
         validate_binary_id(&artifact.artifact_id)?;
@@ -500,7 +498,7 @@ mod tests {
         );
         let plan = Plan {
             binary_id: binary_id.clone(),
-            profile: Profile::CURRENT.name().to_owned(),
+            profile: PLAN_NAME.to_owned(),
             method_count: 0,
         };
         let sweep_id = plan.id()?;
@@ -535,7 +533,7 @@ mod tests {
         object_directory(root, &binary_id, true)?;
         let plan = Plan {
             binary_id: binary_id.clone(),
-            profile: Profile::CURRENT.name().to_owned(),
+            profile: PLAN_NAME.to_owned(),
             method_count: 0,
         };
         let sweep_id = plan.id()?;
@@ -574,7 +572,7 @@ mod tests {
         object_directory(root, &binary_id, true).unwrap();
         let plan = Plan {
             binary_id: binary_id.clone(),
-            profile: Profile::V1.name().to_owned(),
+            profile: PLAN_NAME.to_owned(),
             method_count: 2,
         };
         let sweep_id = plan.id().unwrap();

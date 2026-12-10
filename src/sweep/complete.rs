@@ -637,9 +637,8 @@ impl SweepRunner {
         capture: Option<CapturedDraftSnapshot>,
     ) -> Result<(SweepRunReport, Option<StagedPseudocodeExport>)> {
         let mut export = self
-            .export_plan
-            .as_ref()
-            .filter(|_| self.containers)
+            .containers
+            .then_some(&self.export_plan)
             .and_then(|plan| {
                 let pack_dir =
                     crate::batch_pack::directory(&self.root, &self.summary.binary_id).ok()?;
@@ -737,7 +736,6 @@ impl SweepRunner {
         // Reserve the extra thread for fresh plans with at least two full
         // publication groups and another group to overlap their work.
         let pipeline = export.is_some()
-            && self.batched
             && options.max_candidates.is_none()
             && workers > 1
             && self.addresses.len() > 2 * MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES;
@@ -768,7 +766,7 @@ impl SweepRunner {
     ) -> Result<SweepRunReport> {
         ensure!(
             self.writable,
-            "legacy sweep is read-only; prepare a sweep with the current analysis profile"
+            "this sweep was planned under another key; prepare the sweep again"
         );
         self.ensure_signatures_current()?;
         ensure!(
@@ -1814,12 +1812,11 @@ impl SweepRunner {
             },
         ) = self.assemble_publication(group, export.is_some(), None)?;
         let mut claims = claims.into_iter();
-        let publication_rows =
-            if self.containers && self.batched && rows.len() > MAX_SWEEP_SLICE_CANDIDATES {
-                rows.len()
-            } else {
-                MAX_SWEEP_SLICE_CANDIDATES
-            };
+        let publication_rows = if self.containers && rows.len() > MAX_SWEEP_SLICE_CANDIDATES {
+            rows.len()
+        } else {
+            MAX_SWEEP_SLICE_CANDIDATES
+        };
         // The capsule draft's archive file sync is already deferred.
         // Keep ordinary tee buffering and its final validation in this case.
         let mut early = if rows.len() <= publication_rows && !inline_draft_barriers(&self.root) {
@@ -2015,11 +2012,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::super::{
-        Fault, FaultHook, LEGACY_V12_SWEEP_PROFILE, LEGACY_V13_SWEEP_PROFILE,
-        LEGACY_V17_SWEEP_PROFILE, LEGACY_V23_SWEEP_PROFILE, LEGACY_V25_SWEEP_PROFILE,
-        LEGACY_V26_SWEEP_PROFILE, LEGACY_V32_SWEEP_PROFILE, LEGACY_V39_SWEEP_PROFILE,
-        LEGACY_V43_SWEEP_PROFILE, MAX_MANIFEST_BYTES, Manifest, SweepFailureKind, SweepStatus,
-        in_flight, open_lock, open_sweep, prepare_sweep, profile, profile_id_for, publish_json,
+        Fault, FaultHook, SweepFailureKind, SweepStatus, in_flight, open_lock, prepare_sweep,
         read_sweep_page, sweep_dir,
     };
     use super::*;
@@ -3223,63 +3216,6 @@ mod tests {
             }
         }
 
-        /// The same discovery under an older writable profile, as a store
-        /// written by an earlier release holds it. Returns the sweep ID.
-        fn legacy_plan(&self, name: &str) -> String {
-            let (_, manifest) = open_sweep(&self.root, &self.binary_id, &self.sweep_id).unwrap();
-            let profile = profile(name);
-            let id = profile_id_for(manifest.discovery.limits, &profile).unwrap();
-            assert_ne!(id, self.sweep_id);
-            let directory = sweep_dir(&self.root, &self.binary_id, &id).unwrap();
-            fs::create_dir_all(directory.join("results")).unwrap();
-            fs::create_dir_all(directory.join("claims")).unwrap();
-            publish_json(
-                &directory.join("manifest.json"),
-                &Manifest {
-                    sweep_id: id.clone(),
-                    profile_version: Some(name.to_owned()),
-                    profile: Some(profile),
-                    ..manifest
-                },
-                MAX_MANIFEST_BYTES,
-            )
-            .unwrap();
-            id
-        }
-
-        /// The pack file name and bytes of every graph and decompilation
-        /// the sweep's rows pin, whichever layout stores them.
-        fn pinned_packs(&self, sweep_id: &str) -> Vec<(String, Vec<u8>)> {
-            let mut packs = Vec::new();
-            for index in 0..self.candidates {
-                let page =
-                    read_sweep_page(&self.root, &self.binary_id, sweep_id, index, 1).unwrap();
-                let Some(row) = page.entries.into_iter().next().unwrap().result else {
-                    continue;
-                };
-                let (root, binary, address) = (&self.root, &self.binary_id, row.address);
-                if let Some(id) = &row.graph_artifact_id {
-                    let pack =
-                        crate::store::export_function_pack(root, binary, address, id, 1 << 24);
-                    packs.push((format!("{address:016x}/manifest-{id}.pack"), pack.unwrap()));
-                }
-                if let Some(id) = &row.decompilation_artifact_id {
-                    let pack = crate::decomp_store::export_decompilation_pack(
-                        root,
-                        binary,
-                        address,
-                        id,
-                        1 << 24,
-                    );
-                    packs.push((
-                        format!("{address:016x}/decompilation-{id}.pack"),
-                        pack.unwrap(),
-                    ));
-                }
-            }
-            packs
-        }
-
         /// The path below the store and the bytes of every graph and
         /// semantic pack, and of every file in one sweep's result directory.
         fn artifacts(&self, sweep_id: &str) -> Vec<(PathBuf, Vec<u8>)> {
@@ -4300,63 +4236,6 @@ mod tests {
         assert_eq!(*lock(&panicking.live), 0);
     }
 
-    /// Older writable profiles keep their own result layout, rows, and
-    /// artifacts when they are finished by a run instead of the slice loop.
-    #[test]
-    fn older_profiles_finish_with_the_rows_and_artifacts_of_the_slice_loop() {
-        for name in [
-            LEGACY_V12_SWEEP_PROFILE,
-            LEGACY_V13_SWEEP_PROFILE,
-            LEGACY_V26_SWEEP_PROFILE,
-            LEGACY_V43_SWEEP_PROFILE,
-        ] {
-            let sliced = Store::new(40);
-            let sweep_id = sliced.legacy_plan(name);
-            let runner = SweepRunner::open(&sliced.root, &sliced.binary_id, &sweep_id).unwrap();
-            let mut calls = 0;
-            while runner.run(32, sliced.image()).unwrap().pending != 0 {
-                calls += 1;
-            }
-            assert_eq!(calls, 1, "{name}");
-            let expected = sliced.rows_of(&sweep_id);
-            assert!(expected.iter().all(|row| row != "null"));
-            let sliced_packs = sliced.pinned_packs(&sweep_id);
-
-            let store = Store::new(40);
-            assert_eq!(store.legacy_plan(name), sweep_id);
-            let runner = SweepRunner::open(&store.root, &store.binary_id, &sweep_id).unwrap();
-            let options = SweepRunOptions {
-                workers: Some(3),
-                ..SweepRunOptions::default()
-            };
-            let report = store.complete(&runner, &options);
-            assert_eq!(report.stop_reason, SweepStopReason::Finished, "{name}");
-            assert_eq!((report.published, report.progress.failed), (41, 0));
-            assert_eq!(store.rows_of(&sweep_id), expected, "{name}");
-
-            let (sliced, run) = (sliced.artifacts(&sweep_id), store.artifacts(&sweep_id));
-            let results = |files: &[(PathBuf, Vec<u8>)]| {
-                files
-                    .iter()
-                    .filter(|(path, _)| path.starts_with("sweeps"))
-                    .count()
-            };
-            if name == LEGACY_V12_SWEEP_PROFILE {
-                // One result file per candidate, so the whole store matches.
-                assert_eq!(results(&run), 41);
-                assert_eq!(run, sliced, "{name}");
-            } else {
-                // Rows are grouped into batches as they finish, and the
-                // packs of each batch share one container. Every pinned
-                // graph and semantic pack has the same ID and the same bytes.
-                assert!(results(&run) < 41);
-                let (expected, packs) = (sliced_packs, store.pinned_packs(&sweep_id));
-                assert_eq!(packs.len(), 82, "{name}");
-                assert!(packs == expected, "{name}");
-            }
-        }
-    }
-
     #[test]
     fn an_abandoned_analysis_stops_before_saving_a_semantic_pack() {
         let semantic_packs = |store: &Store| {
@@ -4452,72 +4331,6 @@ mod tests {
                     .is_empty()
             );
         }
-    }
-
-    #[test]
-    fn republishing_individual_results_after_a_partial_attempt_succeeds() {
-        let store = Store::new(2);
-        let sweep_id = store.legacy_plan(LEGACY_V12_SWEEP_PROFILE);
-        let runner = SweepRunner::open(&store.root, &store.binary_id, &sweep_id).unwrap();
-        assert!(!runner.batched);
-        let row = |index: usize| {
-            let diagnostic = format!("deadline: test row {index}");
-            (
-                index,
-                SweepResult::failed(runner.addresses[index].0, diagnostic),
-            )
-        };
-        // An attempt that linked the first record and then failed.
-        runner.publish_rows(&[row(0)], None, &mut None).unwrap();
-        // The retry publishes the whole batch again.
-        runner
-            .publish_rows(&[row(0), row(1), row(2)], None, &mut None)
-            .unwrap();
-        let rows = store.rows_of(&sweep_id);
-        for (index, stored) in rows.iter().enumerate() {
-            assert!(
-                stored.contains(&format!("deadline: test row {index}")),
-                "{stored}"
-            );
-        }
-        assert_eq!(runner.progress().unwrap().failed, 3);
-    }
-
-    /// Writes older-profile plans into an existing store so that two builds
-    /// of the engine can be compared on a real artifact. It does nothing
-    /// unless `ZWORD_LEGACY_PLAN_STORE` names the store. `ZWORD_LEGACY_PLAN_IDS`
-    /// holds the binary ID and the prepared current sweep ID, separated by a
-    /// space. Prints one `v<N> <sweep ID>` line per plan.
-    #[test]
-    #[ignore = "cross-build comparison harness driven by environment variables"]
-    fn legacy_plan_harness() {
-        let Some(root) = std::env::var_os("ZWORD_LEGACY_PLAN_STORE").map(PathBuf::from) else {
-            return;
-        };
-        let ids = std::env::var("ZWORD_LEGACY_PLAN_IDS").unwrap();
-        let (binary_id, sweep_id) = ids.split_once(' ').unwrap();
-        let store = Store {
-            snapshot: PathBuf::new(),
-            root: root.clone(),
-            binary_id: binary_id.to_owned(),
-            sweep_id: sweep_id.to_owned(),
-            candidates: 0,
-        };
-        for (version, name) in [
-            (12, LEGACY_V12_SWEEP_PROFILE),
-            (13, LEGACY_V13_SWEEP_PROFILE),
-            (17, LEGACY_V17_SWEEP_PROFILE),
-            (23, LEGACY_V23_SWEEP_PROFILE),
-            (25, LEGACY_V25_SWEEP_PROFILE),
-            (26, LEGACY_V26_SWEEP_PROFILE),
-            (32, LEGACY_V32_SWEEP_PROFILE),
-            (39, LEGACY_V39_SWEEP_PROFILE),
-            (43, LEGACY_V43_SWEEP_PROFILE),
-        ] {
-            println!("v{version} {}", store.legacy_plan(name));
-        }
-        // The store belongs to the caller.
-        std::mem::forget(store);
     }
 
     #[test]
