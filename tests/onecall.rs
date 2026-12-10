@@ -4135,6 +4135,67 @@ fn a_later_call_reuses_the_import_and_accepts_the_binary_id() {
     assert_eq!(third["strings"][0]["functions"][0]["name"], "main");
 }
 
+/// `--budget-ms` bounds the class layer of `decompile` too: the reference
+/// index it needs is built within the call's budget, and while it is not
+/// finished the layer is left out and the answer says so.
+#[test]
+fn the_class_layer_builds_its_reference_index_within_the_budget() {
+    // `mov rbx, rdi`, 600 calls to one-byte functions, `mov rax, rbx; ret`:
+    // a function with a parameter (which the class layer looks up) in an
+    // image whose reference scan takes three batches of 256 functions.
+    let count = 600usize;
+    let first_target = 3 + 5 * count + 4;
+    let mut code = vec![0x48, 0x89, 0xfb];
+    for index in 0..count {
+        let next = 3 + 5 * (index + 1);
+        code.push(0xe8);
+        code.extend_from_slice(&((first_target + index - next) as u32).to_le_bytes());
+    }
+    code.extend_from_slice(&[0x48, 0x89, 0xd8, 0xc3]);
+    code.extend(std::iter::repeat_n(0xc3, count));
+    let cold = Cold::new("onecall-class-budget", &fixtures::elf64_code(&code));
+    let unbounded = cold.cold("decompile", &["0x1000"]);
+    settled(&unbounded);
+    assert!(unbounded.get("classes").is_none(), "{unbounded}");
+
+    let store = cold.store("store");
+    let args = [
+        "decompile",
+        cold.path.as_str(),
+        "0x1000",
+        "--budget-ms",
+        "0",
+    ];
+    let mut rounds = 0;
+    let mut left_out = 0;
+    let finished = loop {
+        rounds += 1;
+        assert!(rounds < 12, "preparation must finish");
+        let result = ok(&store, &args);
+        if result["status"] == "preparing" {
+            continue;
+        }
+        if result["classes"]["status"] == "preparing" {
+            left_out += 1;
+            assert!(
+                result["classes"]["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not built within the time budget"),
+                "{result}"
+            );
+            assert_eq!(result["pseudocode"], unbounded["pseudocode"]);
+            continue;
+        }
+        break result;
+    };
+    // The first call builds the function index; the next two each scan
+    // one batch, and the third finishes the scan.
+    assert_eq!(left_out, 2, "{finished}");
+    assert!(finished.get("classes").is_none(), "{finished}");
+    assert_eq!(finished["pseudocode"], unbounded["pseudocode"]);
+}
+
 #[test]
 fn a_spent_budget_returns_preparing_and_repeating_the_call_completes() {
     // 600 calls to 600 one-byte functions. The reference scan decodes 256

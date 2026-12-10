@@ -33,8 +33,7 @@ const NO_RTTI: &str = "No RTTI was found. Images built without RTTI (-fno-rtti, 
 
 /// The function index and the class model for a session. The reference
 /// index adds constructors and tables without RTTI; it is built within the
-/// session's budget when `with_refs` (and may answer `preparing`),
-/// otherwise without a deadline. The model is read from the store when a process built
+/// session's budget and may answer `preparing`. The model is read from the store when a process built
 /// it before for the same inputs ([`super::persist`]), and built (and
 /// stored) otherwise.
 pub(crate) fn prepared(
@@ -53,10 +52,11 @@ pub(crate) fn prepared(
         return Ok(obtain(session, &index, Some(&refs))?.map(|model| (index, model)));
     }
     // The model is always the one built with the reference index, which
-    // is built here when the store has none (a decode-only scan, whatever
-    // the session's budget): what the class layer shows must not depend on
-    // whether something stored the index before. Only an image whose
-    // index cannot be built gets the model without it.
+    // is built here within the session's budget when the store has none:
+    // what the class layer shows must not depend on whether something
+    // stored the index before. When the budget ends first the layer is left
+    // out (and the answer says so); only an image whose index cannot be
+    // built gets the model without it.
     if let Some(model) = super::cached_exact(session.binary_id, index.index_id(), true) {
         return Ok(Ok((index, model)));
     }
@@ -67,35 +67,24 @@ pub(crate) fn prepared(
         Ok(refs) => refs,
         Err(response) => return Ok(Err(response)),
     };
-    Ok(obtain(session, &index, refs.as_ref())?.map(|model| (index, model)))
+    Ok(obtain(session, &index, refs.as_deref())?.map(|model| (index, model)))
 }
 
-/// The binary's reference index: stored, or built now without a deadline.
-/// `Ok(Ok(None))` when it cannot be built.
+/// The binary's reference index: stored, or built now within the
+/// session's budget. `Ok(Ok(None))` when it cannot be built; a preparing
+/// answer when the budget ended first, which the session remembers so
+/// that the answer says the class layer was left out.
 fn references(
     session: &Session<'_>,
     index: &FunctionIndex,
-) -> Result<std::result::Result<Option<crate::quick_refs::QuickRefs>, Value>> {
-    if let Ok(crate::quick_refs::Stored::Ready(refs)) =
-        crate::quick_refs::load(session.root, session.binary_id, index.index_id())
-    {
-        return Ok(Ok(Some(refs)));
-    }
-    let (snapshot, image) = match session.image()? {
-        Ok((snapshot, image)) => (snapshot.clone(), image.clone()),
-        Err(message) => return Ok(Err(unsupported(session, message))),
-    };
-    match crate::quick_refs::build(
-        session.root,
-        session.binary_id,
-        &snapshot,
-        &image,
-        index,
-        None,
-        &|_| {},
-    ) {
-        Ok(crate::quick_refs::BuildOutcome::Ready(refs)) => Ok(Ok(Some(refs))),
-        _ => Ok(Ok(None)),
+) -> Result<std::result::Result<Option<Arc<crate::quick_refs::QuickRefs>>, Value>> {
+    match session.references(index, 1, 2, &|_| Value::Null)? {
+        Ok(refs) => Ok(Ok(Some(refs))),
+        Err(response) if response["status"] == "preparing" => {
+            session.note_references_pending();
+            Ok(Err(response))
+        }
+        Err(_) => Ok(Ok(None)),
     }
 }
 

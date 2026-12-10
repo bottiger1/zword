@@ -88,6 +88,18 @@ pub fn finish(
     {
         addition.apply(&mut shaped);
     }
+    // The class model needs the reference index, built within the call's
+    // budget: when the budget ended first, the layer is left out and the
+    // answer says so, rather than showing what the model gives without
+    // the index.
+    if session.references_pending() && shaped.is_object() && shaped.get("classes").is_none() {
+        shaped["classes"] = json!({
+            "status": "preparing",
+            "note": "The class layer (virtual calls, class-typed declarations) is left out: the \
+                     reference index it needs was not built within the time budget. Ask again to \
+                     continue building it.",
+        });
+    }
     shaped
 }
 

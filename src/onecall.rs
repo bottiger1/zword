@@ -947,6 +947,9 @@ pub struct Session<'a> {
     /// The indexes this call built (or waited for while another thread of
     /// this process built them), with the milliseconds each took.
     built: RefCell<Vec<(&'static str, u64)>>,
+    /// A read-time layer needed the reference index and the budget ended
+    /// before it was built.
+    references_pending: Cell<bool>,
 }
 
 /// The stored lines (with their tokens and call sites) that a
@@ -1061,6 +1064,7 @@ impl<'a> Session<'a> {
             worked: Cell::new(false),
             returned: RefCell::new(None),
             built: RefCell::new(Vec::new()),
+            references_pending: Cell::new(false),
         }
     }
 
@@ -1082,6 +1086,16 @@ impl<'a> Session<'a> {
                 .map(|(name, ms)| (name.to_string(), json!(ms)))
                 .collect::<serde_json::Map<String, Value>>(),
         }))
+    }
+
+    /// Remember that a read-time layer was left out because the reference
+    /// index was not built within the budget.
+    pub(crate) fn note_references_pending(&self) {
+        self.references_pending.set(true);
+    }
+
+    pub(crate) fn references_pending(&self) -> bool {
+        self.references_pending.get()
     }
 
     fn record_built(&self, index: &'static str, started: Instant) {
