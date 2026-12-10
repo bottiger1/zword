@@ -1427,16 +1427,13 @@ fn a_return_hands_on_what_its_callee_returns() {
     }
     // i1 and w1 hand on chains past the depth limit, opaque_int and
     // opaque what follows FXRSTOR: nothing says what they leave in XMM0,
-    // which they may keep, and none reads XMM0 as an argument. XMM0 may
-    // then hold the function's own double: the callee's result is not
-    // the function's alone, after a call or in tail position.
+    // which they may keep. A function that calls one and returns may then
+    // return its own double: the callee's result is not the function's
+    // alone.
     for (function, at) in [
         ("k_int_ret", "0x1ae7"),
-        ("k_int_tail", "0x1b10"),
         ("k_opaque_int", "0x1b07"),
         ("k_dbl_ret", "0x1af7"),
-        ("k_dbl_tail", "0x1b20"),
-        ("k_opaque_tail", "0x1b30"),
     ] {
         expect(
             &returns,
@@ -1447,14 +1444,30 @@ fn a_return_hands_on_what_its_callee_returns() {
             )],
         );
     }
-    // A return of what a callee through a pointer leaves: the
-    // convention's, the callee's whole result.
-    expect(
-        &returns,
-        "k_ptr_ret",
-        "complete",
-        &["auto sub_1b40(uint64_t rdi, uint64_t rsi) {\n    return (*rdi)(rsi);\n}"],
-    );
+    // A compiler jumps to a callee in tail position only where the source
+    // returns its result: the function returns the callee's whole result,
+    // whatever its type. So does a return of what a callee through a
+    // pointer leaves, the convention's.
+    for (function, line) in [
+        (
+            "k_int_tail",
+            "auto sub_1b10() {\n    return sub_1a60(?); /* tail call */\n",
+        ),
+        (
+            "k_dbl_tail",
+            "auto sub_1b20() {\n    return sub_1ad0(?); /* tail call */\n}",
+        ),
+        (
+            "k_opaque_tail",
+            "auto sub_1b30() {\n    return sub_19e0(?); /* tail call */\n}",
+        ),
+        (
+            "k_ptr_ret",
+            "auto sub_1b40(uint64_t rdi, uint64_t rsi) {\n    return (*rdi)(rsi);\n}",
+        ),
+    ] {
+        expect(&returns, function, "complete", &[line]);
+    }
     // __chkstk through its import slot keeps the parameter in XMM0.
     expect(
         &probe,
@@ -1486,7 +1499,7 @@ fn a_function_that_hands_on_whole_results_returns_auto() {
             "{function}: {text}"
         );
         assert!(text.contains(line), "{function}: {line:?} in {text}");
-        let forwards = function == "k_ptr_tail";
+        let forwards = ["k_ptr_tail", "k_two", "k_int_dbl"].contains(&function);
         assert_eq!(text.contains("auto "), forwards, "{function}: {text}");
     };
     expect(
@@ -1494,13 +1507,10 @@ fn a_function_that_hands_on_whole_results_returns_auto() {
         "complete",
         "auto sub_1720(uint64_t rdi) {\n    return ((**(uint64_t*)(rdi + 0x10))(?)); /* tail call */\n}",
     );
-    // Direct callees past the depth limit, which may keep XMM0.
-    for (function, at) in [
-        ("k_two", "0x1734"),
-        ("k_int_dbl", "0x1744"),
-        ("k_dbl_rdx", "0x1759"),
-        ("k_mixed", "0x178b"),
-    ] {
+    // Tail jumps hand on the callee's whole result.
+    expect("k_two", "complete", "auto sub_1730(uint32_t rdi) {\n");
+    expect("k_int_dbl", "complete", "auto sub_1740(uint32_t rdi) {\n");
+    for (function, at) in [("k_dbl_rdx", "0x1759"), ("k_mixed", "0x178b")] {
         expect(
             function,
             "partial",
@@ -1551,18 +1561,23 @@ fn calls_hand_on_results_through_chains_tail_calls_and_return_thunks() {
         }
     };
     // h3 keeps w3's double across note, and is shown to leave a double;
-    // made_kept keeps a double it made across count.
+    // made_kept keeps a double it made across count; k_h1_tail jumps to h1
+    // in tail position.
     for (function, line) in [
+        (
+            "k_h1_tail",
+            "auto k_h1_tail(uint64_t rdi) {\n    return sub_1c20(rdi); /* tail call */\n}",
+        ),
         ("k_h3", "auto k_h3(uint32_t rdi) {\n"),
         ("k_made", "auto k_made(uint32_t rdi, uint64_t rsi) {\n"),
     ] {
         expect(function, "complete", &[line], &["uint64_t k_"]);
     }
     // h1, h_after and i1 have no XMM0 answer (h1 and h_after leave either
-    // register as the result, i1 is a chain past the depth limit) and read
-    // no XMM0 argument: if they keep XMM0, what it held (what fill left, or
-    // what the function received) is the result.
-    for function in ["k_h1", "k_h1_tail", "k_h_after", "k_i1"] {
+    // register as the result, i1 is a chain past the depth limit), and the
+    // function calls them and returns: if they keep XMM0, what it held
+    // (what fill left) is the result.
+    for function in ["k_h1", "k_h_after", "k_i1"] {
         expect(
             function,
             "partial",
@@ -1766,14 +1781,14 @@ fn stack_pops_and_kept_xmm0_exits_leave_the_return_unclaimed() {
 }
 
 /// `tests/fixtures/float_result_proofs/kept.so` (see its README): a
-/// return that hands on a callee nothing says anything of XMM0 about is
-/// no forwarding, whatever XMM0 holds entering it (a double from an
-/// earlier call, one the function wrote, or the one it received): GCC's
-/// `-fipa-ra` keeps that double across an int callee. A callee shown to
-/// read XMM0 as its argument is handed the double, and its result is the
-/// function's either way.
+/// function that calls a callee nothing says anything of XMM0 about and
+/// returns its result is no forwarding, whatever XMM0 holds entering it
+/// (a double from an earlier call, one the function wrote, or the one it
+/// received) and whatever the callee reads: GCC's `-fipa-ra` keeps that
+/// double across an int callee. A tail jump to the callee is one: a
+/// compiler emits it only where the source returns the callee's result.
 #[test]
-fn a_callee_without_an_xmm0_answer_is_forwarded_only_when_handed_xmm0() {
+fn a_callee_without_an_xmm0_answer_is_forwarded_only_by_a_tail_jump() {
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_result_proofs/kept.so");
     let cold = Cold::new("onecall-float-kept-elf", &fs::read(path).unwrap());
@@ -1792,6 +1807,8 @@ fn a_callee_without_an_xmm0_answer_is_forwarded_only_when_handed_xmm0() {
         "v_write",
         "v_through",
         "v_entry",
+        "r_keep",
+        "r_keep2",
     ] {
         let text = text(function, "partial");
         assert!(
@@ -1800,7 +1817,9 @@ fn a_callee_without_an_xmm0_answer_is_forwarded_only_when_handed_xmm0() {
         );
         assert!(!text.contains("auto "), "{function}: no auto in {text}");
     }
-    // rx stores its argument, then hands on a chain past the depth limit.
+    // Tail jumps to dd1 (a double chain past the limit), to rx (which
+    // stores its argument and jumps on to dd1) and to l1 (an int chain
+    // past the limit that reads its double argument).
     for function in ["wrap_call", "wrap_read_call"] {
         let text = text(function, "complete");
         assert!(
@@ -1808,6 +1827,13 @@ fn a_callee_without_an_xmm0_answer_is_forwarded_only_when_handed_xmm0() {
             "{function}: {text}"
         );
     }
+    // The double l1 reads is not shown in the tail call: partial for that.
+    let fwd = text("r_fwd", "partial");
+    assert!(fwd.contains("auto r_fwd() {"), "{fwd}");
+    assert!(
+        !fwd.contains("floating-point return value is not rendered"),
+        "{fwd}"
+    );
 }
 
 /// `tests/fixtures/float_result_proofs/slots.exe` (see its README): a

@@ -1,7 +1,8 @@
 # gcc 13.3 -O2 -fPIC -fno-stack-protector -fcf-protection=none -masm=intel -S
 # of the C below (-fipa-ra keeps a double in XMM0 across an int callee
 # whose XMM0 nothing answers: a chain past the depth limit, or an
-# instruction of unknown effect; dd1 is a double chain past the limit).
+# instruction of unknown effect; dd1 is a double chain past the limit,
+# l1 an int chain past the limit that reads its double argument).
 # The CFI directives stay: the frame table marks each function start.
 #
 #   #define LOCAL static __attribute__((noinline, noclone))
@@ -37,6 +38,16 @@
 #   LOCAL double rx(double x) { T[2] = x; return dd1(x); }
 #   double wrap_read(double x) { return rx(x); }
 #   double wrap_read_call(double x) { G = 7; return rx(x * 2.0); }
+#   LOCAL long l7(double x) { return (long)x * 3; }
+#   LOCAL long l6(double x) { G++; return l7(x); }
+#   LOCAL long l5(double x) { G++; return l6(x); }
+#   LOCAL long l4(double x) { G++; return l5(x); }
+#   LOCAL long l3(double x) { G++; return l4(x); }
+#   LOCAL long l2(double x) { G++; return l3(x); }
+#   LOCAL long l1(double x) { G += (long)x; return l2(x); }
+#   double r_keep(double d) { G = l1(d); return d; }
+#   double r_keep2(double d) { l1(d); return d; }
+#   long r_fwd(double d) { return l1(d); }
 	.intel_syntax noprefix
 	.text
 	.p2align 4
@@ -269,6 +280,84 @@ rx:
 .LFE27:
 	.size	rx, .-rx
 	.p2align 4
+	.type	l7, @function
+l7:
+.LFB30:
+	.cfi_startproc
+	cvttsd2si	rax, xmm0
+	lea	rax, [rax+rax*2]
+	ret
+	.cfi_endproc
+.LFE30:
+	.size	l7, .-l7
+	.p2align 4
+	.type	l6, @function
+l6:
+.LFB31:
+	.cfi_startproc
+	mov	rax, QWORD PTR G@GOTPCREL[rip]
+	add	QWORD PTR [rax], 1
+	jmp	l7
+	.cfi_endproc
+.LFE31:
+	.size	l6, .-l6
+	.p2align 4
+	.type	l5, @function
+l5:
+.LFB32:
+	.cfi_startproc
+	mov	rax, QWORD PTR G@GOTPCREL[rip]
+	add	QWORD PTR [rax], 1
+	jmp	l6
+	.cfi_endproc
+.LFE32:
+	.size	l5, .-l5
+	.p2align 4
+	.type	l4, @function
+l4:
+.LFB33:
+	.cfi_startproc
+	mov	rax, QWORD PTR G@GOTPCREL[rip]
+	add	QWORD PTR [rax], 1
+	jmp	l5
+	.cfi_endproc
+.LFE33:
+	.size	l4, .-l4
+	.p2align 4
+	.type	l3, @function
+l3:
+.LFB34:
+	.cfi_startproc
+	mov	rax, QWORD PTR G@GOTPCREL[rip]
+	add	QWORD PTR [rax], 1
+	jmp	l4
+	.cfi_endproc
+.LFE34:
+	.size	l3, .-l3
+	.p2align 4
+	.type	l2, @function
+l2:
+.LFB35:
+	.cfi_startproc
+	mov	rax, QWORD PTR G@GOTPCREL[rip]
+	add	QWORD PTR [rax], 1
+	jmp	l3
+	.cfi_endproc
+.LFE35:
+	.size	l2, .-l2
+	.p2align 4
+	.type	l1, @function
+l1:
+.LFB36:
+	.cfi_startproc
+	mov	rax, QWORD PTR G@GOTPCREL[rip]
+	cvttsd2si	rdx, xmm0
+	add	QWORD PTR [rax], rdx
+	jmp	l2
+	.cfi_endproc
+.LFE36:
+	.size	l1, .-l1
+	.p2align 4
 	.globl	h_deep
 	.type	h_deep, @function
 h_deep:
@@ -303,11 +392,11 @@ mix_ptr:
 .LFB19:
 	.cfi_startproc
 	cmp	rdi, 5
-	jg	.L27
+	jg	.L34
 	jmp	rsi
 	.p2align 4,,10
 	.p2align 3
-.L27:
+.L34:
 	sub	rsp, 8
 	.cfi_def_cfa_offset 16
 	call	ia
@@ -324,17 +413,17 @@ mix_two:
 .LFB21:
 	.cfi_startproc
 	cmp	rdi, 5
-	jg	.L35
+	jg	.L42
 	cmp	rdi, -5
-	jl	.L36
+	jl	.L43
 	jmp	wdeep
 	.p2align 4,,10
 	.p2align 3
-.L36:
+.L43:
 	jmp	dg
 	.p2align 4,,10
 	.p2align 3
-.L35:
+.L42:
 	call	ia
 	ret
 	.cfi_endproc
@@ -429,6 +518,40 @@ wrap_read_call:
 	.cfi_endproc
 .LFE29:
 	.size	wrap_read_call, .-wrap_read_call
+	.p2align 4
+	.globl	r_keep
+	.type	r_keep, @function
+r_keep:
+.LFB37:
+	.cfi_startproc
+	call	l1
+	mov	rdx, QWORD PTR G@GOTPCREL[rip]
+	mov	QWORD PTR [rdx], rax
+	ret
+	.cfi_endproc
+.LFE37:
+	.size	r_keep, .-r_keep
+	.p2align 4
+	.globl	r_keep2
+	.type	r_keep2, @function
+r_keep2:
+.LFB38:
+	.cfi_startproc
+	call	l1
+	ret
+	.cfi_endproc
+.LFE38:
+	.size	r_keep2, .-r_keep2
+	.p2align 4
+	.globl	r_fwd
+	.type	r_fwd, @function
+r_fwd:
+.LFB39:
+	.cfi_startproc
+	jmp	l1
+	.cfi_endproc
+.LFE39:
+	.size	r_fwd, .-r_fwd
 	.globl	T
 	.bss
 	.align 32

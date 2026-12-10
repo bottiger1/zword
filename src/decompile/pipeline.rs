@@ -1897,12 +1897,7 @@ fn unknown_float_returns(
             );
         }
     }
-    let mut reads_xmm0 = |address: u64| {
-        callees
-            .argument_reads(address, CallConvention::SysvAmd64)
-            .is_some_and(|mask| mask >> super::callee_reads::FLOAT_READS_SHIFT & 1 != 0)
-    };
-    let (forwarded, own) = forwarded_returns(function, ir, table, &mut answer, &mut reads_xmm0);
+    let (forwarded, own) = forwarded_returns(function, ir, table, &mut answer);
     let mut open = |address: u64| answer(address).is_none_or(|results| results.kept & 1 == 0);
     if !own.is_empty() {
         // An exit whose callee keeps (or may keep) XMM0 leaves there what
@@ -2464,14 +2459,13 @@ fn ambiguous_returns(
 /// where XMM0 may hold what the function had (its own double under GCC's
 /// `-fipa-ra`, say, or the one it received), not a result of the
 /// callee's: the callee is shown to keep XMM0, or nothing says what it
-/// does with XMM0 (`answer`) and the callee is not shown to read XMM0 as
-/// an argument (`reads_xmm0`). The function then forwards nothing.
+/// does with XMM0 (`answer`) and the exit calls it and returns rather than
+/// jumping to it. The function then forwards nothing.
 fn forwarded_returns(
     function: &hir::Function,
     ir: &FunctionIr,
     table: &CallTable,
     answer: &mut dyn FnMut(u64) -> Option<super::callee_reads::FloatResults>,
-    reads_xmm0: &mut dyn FnMut(u64) -> bool,
 ) -> (Vec<hir::BlockId>, Vec<Option<u64>>) {
     let declared = |recovered: Option<&calls::RecoveredCall>| {
         recovered.is_some_and(|recovered| recovered.arity == Source::Prototype)
@@ -2543,11 +2537,12 @@ fn forwarded_returns(
             unknown |= may;
         }
         // Nothing says what the callee does with XMM0: it may keep it, and
-        // then the function returns what XMM0 held before the call, unless
-        // the call passes that on (`return deep(x)` with a double `x`),
-        // when the callee's result is the function's either way. A call
-        // through a pointer (an import's slot too) leaves the convention's:
-        // no compiler sees what it calls.
+        // then a function that calls it and returns may return what XMM0
+        // held before the call, whatever the callee reads. A compiler jumps
+        // to a callee in tail position only where the source returns the
+        // callee's result (or neither returns one), so a tail jump hands on
+        // the whole result. A call through a pointer (an import's slot too)
+        // leaves the convention's: no compiler sees what it calls.
         let unanswered = !declared(recovered)
             && match target {
                 Target::Direct { address } => {
@@ -2555,14 +2550,8 @@ fn forwarded_returns(
                 }
                 Target::Indirect { .. } => false,
             };
-        // Passed on: the callee is shown to read XMM0 as its first
-        // floating-point argument (a register the text shows as an
-        // inferred argument may be none).
-        let passed_on = match target {
-            Target::Direct { address } => reads_xmm0(address),
-            Target::Indirect { .. } => false,
-        };
-        if !may || (unanswered && !passed_on) {
+        let tail = matches!(block.term, Terminator::TailCall { .. });
+        if !may || (unanswered && !tail) {
             kept.push(
                 block
                     .insn_count

@@ -1171,8 +1171,9 @@ fn readable_declarations_keep_a_result_another_callee_may_pass_through() {
 fn readable_declarations_type_parameters_by_the_functions_own_symbol() {
     // A statically linked function its symbol names `free`: its own
     // declaration types rdi, which it hands to a callee of no prototype.
-    // Nothing says what that callee leaves in XMM0, which it may keep, so
-    // its result is not the function's whole one: no `auto`.
+    // It calls that callee and returns; nothing says what the callee
+    // leaves in XMM0, which it may keep, so its result is not the
+    // function's whole one: no `auto`.
     let mut program = Program::new();
     program
         .copy("rbx", "rdi")
