@@ -2187,14 +2187,15 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
         };
     for index in 0..function.blocks.len() {
         let block = &function.blocks[index];
-        if block.insn_count == 0 {
-            continue;
-        }
-        let last = block.first_insn + block.insn_count - 1;
-        let Some(insn) = function.insns.get(last as usize) else {
+        // The stub of a conditional jump's taken arm stands for the jump
+        // when the graph names that jump as a tail jump: the arm is the
+        // tail call.
+        let stub = block.insn_count == 0;
+        let Some(insn) = exit_insn(function, index, tail_jumps) else {
             continue;
         };
         let (target, values, convention, fresh) = match &block.term {
+            _ if stub && !matches!(block.term, Terminator::Unrecovered { .. }) => continue,
             // A jump through an observed import slot.
             Terminator::IndirectJump {
                 target,
@@ -2387,6 +2388,10 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
             })
             .collect();
         left_by_jump |= matches!(target, Target::Direct { .. });
+        if stub {
+            // The arm now ends in a call of the function it leaves for.
+            function.blocks[index].kind = BlockKind::Code;
+        }
         let assumption = assumption(function, convention);
         function.blocks[index].term = Terminator::TailCall {
             site: Box::new(CallSite {
@@ -2461,6 +2466,78 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
         function.recount();
     }
     converted
+}
+
+/// The instruction of the tail call that ends block `index`: the block's
+/// last instruction, or for a conditional tail jump's taken arm (an empty
+/// block, see [`prepare`]) the jump that ends its only predecessor.
+pub(crate) fn tail_call_insn(function: &Function, index: usize) -> Option<InsnIx> {
+    let block = function.blocks.get(index)?;
+    if let Some(last) = block.insn_count.checked_sub(1) {
+        return Some(block.first_insn + last);
+    }
+    let [pred] = block.preds[..] else {
+        return None;
+    };
+    let pred = function.blocks.get(pred as usize)?;
+    match pred.term {
+        Terminator::Branch { then_, .. } if then_ as usize == index => {
+            Some(pred.first_insn + pred.insn_count.checked_sub(1)?)
+        }
+        _ => None,
+    }
+}
+
+/// The instruction by which block `index` leaves: its last one, or for the
+/// stub of a conditional tail jump's taken arm the jump
+/// ([`conditional_tail_jump`]).
+pub(crate) fn exit_insn<'f>(
+    function: &'f Function,
+    index: usize,
+    tail_jumps: &[u64],
+) -> Option<&'f super::hir::Insn> {
+    let block = function.blocks.get(index)?;
+    match block.insn_count.checked_sub(1) {
+        Some(last) => function.insns.get((block.first_insn + last) as usize),
+        None => conditional_tail_jump(function, index, tail_jumps),
+    }
+}
+
+/// The conditional jump whose taken arm is the empty block `index` (the
+/// stub of a destination outside the recovered blocks), when the graph
+/// names that jump as a tail jump (`tail_jumps`) and the stub's only
+/// predecessor ends in it.
+fn conditional_tail_jump<'f>(
+    function: &'f Function,
+    index: usize,
+    tail_jumps: &[u64],
+) -> Option<&'f super::hir::Insn> {
+    let block = &function.blocks[index];
+    if block.kind != BlockKind::Leave {
+        return None;
+    }
+    let Terminator::Unrecovered {
+        target: Some(destination),
+        targets,
+        ..
+    } = &block.term
+    else {
+        return None;
+    };
+    let [pred] = block.preds[..] else {
+        return None;
+    };
+    let pred = function.blocks.get(pred as usize)?;
+    let Terminator::Branch { then_, .. } = pred.term else {
+        return None;
+    };
+    if !targets.is_empty() || then_ as usize != index || pred.insn_count == 0 {
+        return None;
+    }
+    let insn = function
+        .insns
+        .get((pred.first_insn + pred.insn_count - 1) as usize)?;
+    (tail_jumps.contains(&insn.address) && block.start == *destination).then_some(insn)
 }
 
 /// Replace a named integer call result with an unknown register value when
@@ -4427,16 +4504,10 @@ pub(super) fn recover_with_objc_arc(
             sites.push((Some(id), index as BlockId, instruction, site, frame));
         }
         if let Terminator::TailCall { site, .. } = &block.term
-            && block.insn_count > 0
+            && let Some(instruction) = tail_call_insn(function, index)
         {
             let frame = frame_for(site.convention);
-            sites.push((
-                None,
-                index as BlockId,
-                block.first_insn + block.insn_count - 1,
-                site,
-                frame,
-            ));
+            sites.push((None, index as BlockId, instruction, site, frame));
         }
     }
     let further = further_positions(function);

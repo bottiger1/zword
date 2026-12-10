@@ -288,10 +288,7 @@ pub fn body_reads(
                 targets,
                 values,
             } if targets.is_empty()
-                && block
-                    .insn_count
-                    .checked_sub(1)
-                    .and_then(|last| function.insns.get((block.first_insn + last) as usize))
+                && super::calls::exit_insn(function, index, tail_jumps)
                     .is_some_and(|insn| tail_jumps.contains(&insn.address)) =>
             {
                 // A register the body never names still holds its entry
@@ -704,10 +701,7 @@ fn stack_forwarded(
                 targets,
                 values,
             } if targets.is_empty()
-                && block
-                    .insn_count
-                    .checked_sub(1)
-                    .and_then(|last| function.insns.get((block.first_insn + last) as usize))
+                && super::calls::exit_insn(function, index, tail_jumps)
                     .is_some_and(|insn| tail_jumps.contains(&insn.address))
                 && (named || !super::calls::unnamed_may_change(function, index))
                 && super::calls::in_tail_position(function, values, convention) =>
