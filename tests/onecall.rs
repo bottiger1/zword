@@ -1513,15 +1513,16 @@ fn landing_pads_show_the_values_of_their_function() {
         .unwrap_or_else(|| panic!("{three}"))..];
     assert!(pad.contains("__continue_in_body(0x20b9);"), "{three}");
     assert!(
-        pad.contains("    uint64_t v2 = __cxa_begin_catch(rax)")
-            && pad.contains("    note(rsi, (uint32_t)(int8_t)*(uint8_t*)v2)"),
+        pad.contains("    uint64_t v1 = __cxa_begin_catch(rax)")
+            && pad.contains("    note(rsi, (uint32_t)(int8_t)*(uint8_t*)v1)"),
         "{three}"
     );
     // Each handler sets r14, which the body's code there returns, to its
-    // own value (`mov r14d, imm`).
+    // own value (`mov r14d, imm`); rax holds only what `__cxa_end_catch`,
+    // which returns nothing, left there.
     for value in ["0xfffffffe", "0xfffffffd", "0xfffffffc"] {
         assert!(
-            pad.contains(&format!("__continue_in_body(0x20b9); // r14 = {value}, ")),
+            pad.contains(&format!("__continue_in_body(0x20b9); // r14 = {value}\n")),
             "{three}"
         );
     }
@@ -1570,7 +1571,7 @@ fn landing_pads_show_the_values_of_their_function() {
     let end_catch = pad.find("__cxa_end_catch(").unwrap();
     assert!(pad.find("rdi[2]").unwrap() < end_catch, "{reads}");
     assert!(
-        pad.contains("    __continue_in_body(0x23a3); // ") && pad.contains(", r14 = v1\n"),
+        pad.contains("    __continue_in_body(0x23a3); // r14 = v1\n"),
         "{reads}"
     );
 }
@@ -6680,3 +6681,76 @@ fn a_decompile_loads_the_pdb_beside_its_input_only_when_asked() {
     );
     assert_ne!(sweep_export_with(&cold, "store", "loaded.tsv", &[]), before);
 }
+
+/// The registers an exit hands over are one parallel assignment: printed
+/// so that reading them in order gives the same, a register assigned only
+/// after every entry that reads what it held. What a call left in rax is
+/// not listed when the callee returns nothing (`__cxa_end_catch`, an
+/// imported destructor), and no such call's result is assigned.
+/// eh_result.cpp `callres` (clang++ -O2): each pad keeps the exception
+/// object in rbx and goes on with f's result in rax; the shared block
+/// moves that result into rbx before `__cxa_end_catch`, and the body
+/// returns rbx * 3.
+#[test]
+fn handover_lists_read_in_order_and_leave_out_void_results() {
+    fn check(file: &str, text: &str) {
+        for line in text.lines().filter(|line| line.contains("__continue_in")) {
+            let Some((_, list)) = line.split_once(" // ") else {
+                continue;
+            };
+            let list = list.split("; ").next().unwrap();
+            let entries: Vec<(&str, &str)> = list
+                .split(", ")
+                .filter_map(|entry| entry.split_once(" = "))
+                .collect();
+            for (index, (_, value)) in entries.iter().enumerate() {
+                for (root, _) in &entries[..index] {
+                    let reads = value
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .any(|word| word == *root);
+                    assert!(!reads, "{file}: {line}\n{text}");
+                }
+            }
+        }
+        for line in text.lines() {
+            let assigned = line.split_once(" = ").map(|(_, value)| value);
+            let void_call = |value: &str| {
+                let callee = value.split('(').next().unwrap_or("");
+                callee == "__cxa_end_catch"
+                    || callee.contains("Guard")
+                        && (callee.contains('~') || callee.contains("GuardD"))
+            };
+            assert!(!assigned.is_some_and(void_call), "{file}: {line}\n{text}");
+        }
+    }
+    let cold = Cold::new("r3fix-eh-result", &r3fix("eh_result.so"));
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    let callres = row_text(&rows, "eh_result.so", "0x1150");
+    check("eh_result.so", &callres);
+    let pads: Vec<&str> = callres
+        .lines()
+        .filter(|line| line.contains("__continue_in(landing_pad_shared_11a0)"))
+        .collect();
+    assert_eq!(pads.len(), 2, "{callres}");
+    assert!(
+        pads.iter()
+            .all(|line| line.contains("// rbx = rax, rax = ")),
+        "{callres}"
+    );
+    let body: Vec<&str> = callres
+        .lines()
+        .filter(|line| line.contains("__continue_in_body(0x1169)"))
+        .collect();
+    assert!(!body.is_empty(), "{callres}");
+    assert!(
+        body.iter()
+            .all(|line| line.contains(" rbx = ") && !line.contains("rax = ")),
+        "{callres}"
+    );
+    let cold = Cold::new("r3fix-eh-arms-order", &r3fix("eh_arms.so"));
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    for address in ["0x1150", "0x11b0"] {
+        check("eh_arms.so", &row_text(&rows, "eh_arms.so", address));
+    }
+}
+

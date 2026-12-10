@@ -1958,6 +1958,7 @@ fn call_shapes(
     if arc_contracts {
         calls::forget_void_results(function, callees);
     }
+    calls::void_handovers(function, callees);
 }
 
 /// The native pipeline with explicit build options. Tests use it to reach

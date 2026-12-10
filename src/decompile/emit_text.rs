@@ -1055,16 +1055,20 @@ impl Printer<'_> {
 
     /// A recovered call can end a block without a recorded continuation.
     /// Its transfer bytes are evidence for the call, not a trap instruction.
-    /// The registers a routine hands over where it goes on in the body's
-    /// code (`__continue_in_body`), as `// rax = 1, rbx = v2`: each the
-    /// routine changed (its value is not the one it was entered with),
-    /// apart from the stack pointer. The body's code there may read any of
-    /// them: none is left out, up to [`MAX_HANDED_OVER`].
+    /// The registers a routine hands over where it goes on in other code of
+    /// the function (`__continue_in_body`, `__continue_in`), as
+    /// `// rbx = rax, rax = v2`: each the routine changed, apart from the
+    /// stack pointer (`emit::handed_over`). The code there may read any of
+    /// them: none is left out, up to [`MAX_HANDED_OVER`]. The list is one
+    /// parallel assignment written so that reading it in order gives the
+    /// same: a register is assigned only after every entry that reads what
+    /// it held at the exit. Entries that read each other's registers in a
+    /// cycle have no such order and count with those the text cannot
+    /// express.
     fn handed_over(&mut self, line: &mut Line, values: &[(RetLoc, ValueId)]) {
-        let mut shown = 0usize;
-        let mut more = 0usize;
-        let mut unnamed = 0usize;
         let function = self.function;
+        let mut unnamed = 0usize;
+        let mut pending: Vec<(&str, ValueId, Vec<String>)> = Vec::new();
         for (root, value) in super::emit::handed_over(function, values) {
             if !self.expressible(value) {
                 // The code there may read a value the text cannot show:
@@ -1072,10 +1076,25 @@ impl Printer<'_> {
                 unnamed += 1;
                 continue;
             }
-            if shown == MAX_HANDED_OVER {
-                more += 1;
-                continue;
-            }
+            pending.push((root, value, self.entry_reads(value)));
+        }
+        let mut ordered = Vec::with_capacity(pending.len());
+        while !pending.is_empty() {
+            let free = (0..pending.len()).find(|&index| {
+                let root = pending[index].0;
+                !pending.iter().enumerate().any(|(other, (_, _, reads))| {
+                    other != index && reads.iter().any(|read| read == root)
+                })
+            });
+            let Some(index) = free else {
+                unnamed += pending.len();
+                break;
+            };
+            ordered.push(pending.remove(index));
+        }
+        let mut shown = 0usize;
+        let more = ordered.len().saturating_sub(MAX_HANDED_OVER);
+        for (root, value, _) in ordered.into_iter().take(MAX_HANDED_OVER) {
             line.text.push_str(if shown == 0 { " // " } else { ", " });
             line.text.push_str(root);
             line.text.push_str(" = ");
@@ -1085,7 +1104,8 @@ impl Printer<'_> {
         if more > 0 {
             let _ = write!(line.text, " and {more} more registers");
         }
-        self.stats.unexpressed_handovers += unnamed as u32;
+        // Registers left out of the text count as unexpressed as well.
+        self.stats.unexpressed_handovers += (unnamed + more) as u32;
         if unnamed > 0 {
             line.text.push_str(if shown == 0 { " // " } else { "; " });
             let _ = write!(
@@ -1094,6 +1114,42 @@ impl Printer<'_> {
                 if unnamed == 1 { "" } else { "s" }
             );
         }
+    }
+
+    /// The registers whose entry values `value` prints with: the leaves of
+    /// its expression down to the variables that hold values (a load's
+    /// operand is its address), as `expressible` walks it.
+    fn entry_reads(&self, value: ValueId) -> Vec<String> {
+        const MAX_VALUES: usize = 64;
+        let mut pending = vec![value];
+        let mut seen = 0usize;
+        let mut reads: Vec<String> = Vec::new();
+        while let Some(id) = pending.pop() {
+            if self.tree.var(id).is_some() {
+                continue;
+            }
+            seen += 1;
+            if seen > MAX_VALUES {
+                break;
+            }
+            let op = &self.function.value(id).op;
+            match op {
+                Op::LiveIn(var) => {
+                    if let Some(Variable::Register { root }) = self
+                        .function
+                        .vars
+                        .get(usize::from(*var))
+                        .map(|var| &var.variable)
+                        && !reads.contains(root)
+                    {
+                        reads.push(root.clone());
+                    }
+                }
+                Op::Load { addr, .. } => pending.push(*addr),
+                _ => op.for_each_operand(|operand| pending.push(operand)),
+            }
+        }
+        reads
     }
 
     /// Whether `value` prints as an expression: a variable, or an

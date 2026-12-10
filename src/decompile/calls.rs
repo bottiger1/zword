@@ -2502,6 +2502,74 @@ pub(super) fn forget_void_results(function: &mut Function, callees: &dyn CalleeS
     changed
 }
 
+/// Leave out of the registers an exit hands over to other code of the
+/// function (`Function::routine_exits`) each that holds the integer
+/// result of a direct call whose callee returns nothing: a documented
+/// void import (`CalleeSource::returns_void`) or one its Itanium symbol
+/// says is void (`CalleeSource::symbol_no_result`). What such a call
+/// leaves in the register is no value of the callee's, and the code there
+/// does not read it. Returns how many were left out.
+pub(super) fn void_handovers(function: &mut Function, callees: &dyn CalleeSource) -> u32 {
+    if function.routine_exits.is_empty() {
+        return 0;
+    }
+    let mut void_calls: HashMap<ValueId, bool> = HashMap::new();
+    let mut is_void = |function: &Function, value: ValueId| -> bool {
+        let Op::CallResult {
+            call,
+            loc: RetLoc::Integer(_),
+        } = function.value(value).op
+        else {
+            return false;
+        };
+        *void_calls.entry(call).or_insert_with(|| {
+            let Op::Call(site) = &function.value(call).op else {
+                return false;
+            };
+            let Target::Direct { address } = site.target else {
+                return false;
+            };
+            let callee = Callee::Address(address);
+            callees.returns_void(&callee) || callees.symbol_no_result(&callee).is_some()
+        })
+    };
+    let exits: Vec<u64> = function
+        .routine_exits
+        .iter()
+        .map(|(start, _)| *start)
+        .collect();
+    let mut dropped = 0;
+    for index in 0..function.blocks.len() {
+        let Terminator::Unrecovered {
+            target: Some(target),
+            targets,
+            values,
+        } = &function.blocks[index].term
+        else {
+            continue;
+        };
+        if !targets.is_empty() || !exits.contains(target) {
+            continue;
+        }
+        let keep: Vec<bool> = values
+            .iter()
+            .map(|&(_, value)| !is_void(function, value))
+            .collect();
+        if keep.iter().all(|keep| *keep) {
+            continue;
+        }
+        if let Terminator::Unrecovered { values, .. } = &mut function.blocks[index].term {
+            let mut kept = keep.iter();
+            values.retain(|_| *kept.next().unwrap_or(&true));
+            dropped += keep.iter().filter(|keep| !**keep).count() as u32;
+        }
+    }
+    if dropped > 0 {
+        function.recount();
+    }
+    dropped
+}
+
 /// Give every tail call an argument for each argument register of its
 /// convention that the function never names: the register reaches the
 /// callee with its entry value, so it is placed and not a gap. Without it,

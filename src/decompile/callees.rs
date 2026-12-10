@@ -1424,6 +1424,17 @@ fn objc_arc_runtime_returns_void(library: Option<&str>, symbol: &str) -> bool {
     library == Some("/usr/lib/libobjc.A.dylib") && symbol == "_objc_release"
 }
 
+/// The Itanium C++ ABI declares these runtime functions `void`; an ELF
+/// import is bound by its name (without a version), so the name is the
+/// proof.
+fn itanium_runtime_returns_void(symbol: &str) -> bool {
+    let symbol = symbol.split_once('@').map_or(symbol, |(base, _)| base);
+    matches!(
+        symbol,
+        "__cxa_end_catch" | "__cxa_free_exception" | "__cxa_guard_release" | "__cxa_guard_abort"
+    )
+}
+
 /// An indirect symbol gives only a name. Use its undefined-symbol library
 /// ordinal only when every row of that exact name agrees; one missing or
 /// contradictory ordinal makes the library unknown.
@@ -1768,7 +1779,8 @@ impl CalleeSource for CalleeNames {
             matches!(
                 entry.source,
                 NameSource::ImportStub | NameSource::ImportSlot
-            ) && objc_arc_runtime_returns_void(entry.library.as_deref(), &entry.raw)
+            ) && (objc_arc_runtime_returns_void(entry.library.as_deref(), &entry.raw)
+                || self.itanium && itanium_runtime_returns_void(&entry.raw))
         })
     }
 
