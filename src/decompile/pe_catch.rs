@@ -488,7 +488,7 @@ fn calls_in<'b>(
     let mut calls: Vec<u64> = blocks
         .flat_map(|block| &block.instructions)
         .filter(|instruction| {
-            instruction.flow == "call"
+            matches!(instruction.flow.as_str(), "call" | "indirect_call")
                 && ranges
                     .iter()
                     .any(|&(start, end)| (start..end).contains(&instruction.address))

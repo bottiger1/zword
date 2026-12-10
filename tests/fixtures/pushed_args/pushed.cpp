@@ -36,3 +36,12 @@ long mixed(long x) {
     long b = one(x);
     return a + b;
 }
+
+struct Sink {
+    virtual long eight(long a, long b, long c, long d, long e, long f, long g, long h) = 0;
+};
+
+long virtual_only(Sink *sink, long x) {
+    Guard guard(&counter);
+    return sink->eight(x, 1, 2, 3, 4, 5, 6, x + 7);
+}
