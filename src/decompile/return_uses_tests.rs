@@ -541,6 +541,7 @@ fn unread(calls: &[u64], jumps: &[u64]) -> Option<UnreadResult> {
         calls: calls.to_vec(),
         jumps: jumps.to_vec(),
         float_handed_on: false,
+        lifecycle: Vec::new(),
         via: Vec::new(),
     })
 }

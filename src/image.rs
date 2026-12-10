@@ -1622,6 +1622,21 @@ impl Image {
     /// loader stores `load base + addend` in the slot, and the addresses of
     /// this image assume a load base of zero.
     pub(crate) fn elf_relative_relocations(&self, limit: usize) -> Result<(Vec<(u64, u64)>, bool)> {
+        let (rows, more) = self.elf_relative_relocation_rows(limit)?;
+        Ok((
+            rows.into_iter()
+                .map(|(_, slot, addend)| (slot, addend))
+                .collect(),
+            more,
+        ))
+    }
+
+    /// [`elf_relative_relocations`](Self::elf_relative_relocations) with the
+    /// address of each relocation's row: `(row, slot, addend)`.
+    pub(crate) fn elf_relative_relocation_rows(
+        &self,
+        limit: usize,
+    ) -> Result<(Vec<(u64, u64, u64)>, bool)> {
         const RELA_BYTES: u64 = 24;
         let mut found = Vec::new();
         if self.info.format != "elf" || !self.elf_metadata.little_endian_elf64 {
@@ -1655,14 +1670,18 @@ impl Image {
                 .checked_add(row * RELA_BYTES)
                 .context("ELF relocation table address overflow")?;
             let bytes = self.read_elf_metadata(start, batch * RELA_BYTES)?;
-            for entry in bytes.chunks_exact(RELA_BYTES as usize) {
+            for (index, entry) in bytes.chunks_exact(RELA_BYTES as usize).enumerate() {
                 if u64_at(entry, 8, endian)? != relative {
                     continue;
                 }
                 if found.len() == limit {
                     return Ok((found, true));
                 }
-                found.push((u64_at(entry, 0, endian)?, u64_at(entry, 16, endian)?));
+                found.push((
+                    start + index as u64 * RELA_BYTES,
+                    u64_at(entry, 0, endian)?,
+                    u64_at(entry, 16, endian)?,
+                ));
             }
             row += batch;
         }

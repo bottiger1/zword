@@ -1255,6 +1255,35 @@ fn a_register_a_callee_zeroes_is_no_argument_of_it() {
     }
 }
 
+/// `tests/fixtures/lifecycle_void` (see its README): a function the
+/// loader calls from an ELF lifecycle array, and nothing else may call,
+/// leaves no result; one whose address is also held elsewhere keeps its.
+#[test]
+fn a_function_only_the_lifecycle_arrays_call_is_void() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lifecycle_void/life.so"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-lifecycle-void", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", false);
+    for (address, header) in [
+        ("0x1400", "uint64_t note("),
+        ("0x1420", "void setup("),
+        ("0x1440", "void teardown("),
+        ("0x1460", "uint64_t hooked("),
+    ] {
+        let (_, status, text, _) = rows
+            .iter()
+            .find(|row| row.0 == address)
+            .unwrap_or_else(|| panic!("no row {address}"));
+        assert_eq!(status, "complete", "{address}: {text}");
+        assert!(
+            text.lines().any(|line| line.starts_with(header)),
+            "{address}: {text}"
+        );
+    }
+}
+
 /// `tests/fixtures/stack_objects` (see its README): frame objects of
 /// built code on ELF and on PE.
 #[test]

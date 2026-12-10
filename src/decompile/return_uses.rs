@@ -28,6 +28,12 @@
 //!   relative relocation's addend, and the image's entry point. A function
 //!   whose address may be taken has callers the image does not show (a
 //!   callback, a virtual method, an export), so it gets no answer.
+//! - every slot of an ELF image's `.preinit_array`, `.init_array` and
+//!   `.fini_array` that holds the entry (`Image::elf_lifecycle_starts`):
+//!   the loader calls each entry of these arrays and ignores what it
+//!   returns, so such a slot is a call site that reads no result, and
+//!   neither the slot's word nor its relocation (nor that relocation's
+//!   addend word in the table) takes the address.
 //!
 //! At each call site the instructions after the call are followed on every
 //! path (both arms of a branch, direct jumps, at most [`MAX_STEPS`]
@@ -107,6 +113,10 @@ pub struct UnreadResult {
     /// answered only if it never writes those registers itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub float_handed_on: bool,
+    /// The ELF lifecycle array slots that hold the entry, ascending: the
+    /// loader calls it from each and ignores the result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifecycle: Vec<u64>,
     /// The entries of the other functions the result reaches, ascending:
     /// a caller of each returns it, or each jumps to the entry; none of
     /// their own callers reads it (see the module documentation).
@@ -126,6 +136,8 @@ pub struct CallerIndex {
     jumps: Vec<(u64, u64)>,
     /// Addresses some instruction or datum may take, sorted.
     taken: Vec<u64>,
+    /// `(entry, slot)` of every ELF lifecycle array slot, sorted.
+    lifecycle: Vec<(u64, u64)>,
     /// The unwind table's rows: start, exclusive end and the entry of the
     /// function the row belongs to (`None` when that is not known), sorted
     /// by start and disjoint.
@@ -146,6 +158,7 @@ pub struct CallerIndex {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Local {
     calls: Vec<u64>,
+    lifecycle: Vec<u64>,
     /// Jumps to the entry inside the function's own rows, or in no row.
     jumps: Vec<u64>,
     /// Some jump to the entry lies in no row of the unwind table: only the
@@ -338,7 +351,42 @@ impl CallerIndex {
             .map(|segment| segment.address)
             .min()
             .unwrap_or(0);
-        let mut index = Self::scan(code, &data, pe.as_ref(), lowest);
+        // The loader calls the functions of the ELF lifecycle arrays and
+        // ignores their results: their slots are no references. Arrays
+        // that cannot be read leave their slots taking addresses.
+        let lifecycle: Vec<(u64, u64)> = if pe.is_none() {
+            image
+                .elf_lifecycle_starts()
+                .unwrap_or_default()
+                .entries
+                .iter()
+                .filter_map(|start| Some((start.address, start.slot?)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let slots: HashSet<u64> = lifecycle.iter().map(|&(_, slot)| slot).collect();
+        let relocations = if pe.is_none() {
+            let (rows, more) = image.elf_relative_relocation_rows(MAX_RELOCATIONS).ok()?;
+            if more {
+                return None;
+            }
+            rows
+        } else {
+            Vec::new()
+        };
+        // The slots' words, and the addends of the relocations that fill
+        // them where the relocation table lies in a data segment.
+        let mut skipped = slots.clone();
+        skipped.extend(
+            relocations
+                .iter()
+                .filter(|(_, slot, _)| slots.contains(slot))
+                .map(|(row, _, _)| row + 16),
+        );
+        let mut index = Self::scan_skipping(code, &data, pe.as_ref(), lowest, &skipped);
+        index.lifecycle = lifecycle;
+        index.lifecycle.sort_unstable();
         if let Some(entry) = image.info.entry {
             index.taken.push(entry);
         }
@@ -351,13 +399,12 @@ impl CallerIndex {
                 .taken
                 .extend(rows.into_iter().map(|(address, _)| address));
         } else {
-            let (relocations, more) = image.elf_relative_relocations(MAX_RELOCATIONS).ok()?;
-            if more {
-                return None;
-            }
-            index
-                .taken
-                .extend(relocations.into_iter().map(|(_, addend)| addend));
+            index.taken.extend(
+                relocations
+                    .into_iter()
+                    .filter(|(_, slot, _)| !slots.contains(slot))
+                    .map(|(_, _, addend)| addend),
+            );
             // Other modules call what the image exports, wherever its
             // dynamic symbol table lies.
             let (exported, more) = image.elf_exported_functions(MAX_RELOCATIONS).ok()?;
@@ -421,6 +468,18 @@ impl CallerIndex {
         data: &[(u64, Vec<u8>)],
         pe: Option<&PeLayout>,
         lowest: u64,
+    ) -> Self {
+        Self::scan_skipping(code, data, pe, lowest, &HashSet::new())
+    }
+
+    /// [`scan`](Self::scan), with the eight-byte data words at `skipped`
+    /// taking no address (ELF lifecycle array slots).
+    fn scan_skipping(
+        code: Vec<(u64, Vec<u8>)>,
+        data: &[(u64, Vec<u8>)],
+        pe: Option<&PeLayout>,
+        lowest: u64,
+        skipped: &HashSet<u64>,
     ) -> Self {
         let ranges: Vec<Range<u64>> = code
             .iter()
@@ -516,7 +575,9 @@ impl CallerIndex {
             let mut offset = 0usize;
             while offset + 4 <= bytes.len() {
                 let address = start.wrapping_add(offset as u64);
-                if let Some(value) = bytes.get(offset..offset + 8) {
+                if let Some(value) = bytes.get(offset..offset + 8)
+                    && !skipped.contains(&address)
+                {
                     let value = u64::from_le_bytes(value.try_into().expect("eight bytes"));
                     if executable(value) {
                         taken.push(value);
@@ -590,6 +651,7 @@ impl CallerIndex {
             calls: root.calls.clone(),
             jumps: root.jumps.clone(),
             float_handed_on: root.float_handed_on,
+            lifecycle: root.lifecycle.clone(),
             via: root
                 .via
                 .iter()
@@ -719,7 +781,11 @@ impl CallerIndex {
             return None;
         }
         let sites = targeted(&self.calls, entry);
-        if sites.is_empty() || sites.len() > MAX_CALL_SITES {
+        let lifecycle: Vec<u64> = targeted(&self.lifecycle, entry)
+            .iter()
+            .map(|&(_, slot)| slot)
+            .collect();
+        if (sites.is_empty() && lifecycle.is_empty()) || sites.len() > MAX_CALL_SITES {
             return None;
         }
         let jumps = targeted(&self.jumps, entry);
@@ -771,6 +837,7 @@ impl CallerIndex {
         listed.dedup();
         Some(Local {
             calls,
+            lifecycle,
             jumps: listed,
             open_jumps,
             float_handed_on,

@@ -8100,7 +8100,32 @@ fn emit_with(
                 .iter()
                 .map(|call| format!("0x{call:x}"))
                 .collect(),
-            role: if unread.via.is_empty() {
+            role: if !unread.lifecycle.is_empty() {
+                format!(
+                    "the loader calls it from the ELF lifecycle array slot{} {} and ignores the result; every call in the image ({sites} site{}) overwrites the result registers before reading them{}; nothing else in the image may take the function's address",
+                    if unread.lifecycle.len() == 1 { "" } else { "s" },
+                    unread
+                        .lifecycle
+                        .iter()
+                        .map(|slot| format!("0x{slot:x}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    if sites == 1 { "" } else { "s" },
+                    if unread.via.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " or hands them on to the callers of {}, whose results are unread in the same way",
+                            unread
+                                .via
+                                .iter()
+                                .map(|via| format!("0x{via:x}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    }
+                )
+            } else if unread.via.is_empty() {
                 format!(
                     "every call in the image ({sites} site{}) overwrites the result registers before reading them, and nothing in the image may take the function's address",
                     if sites == 1 { "" } else { "s" }
