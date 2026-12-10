@@ -492,6 +492,39 @@ fn a_contradicting_stdcall_byte_count_rejects_the_row() {
 }
 
 #[test]
+fn a_signature_scope_files_output_under_the_names_digest() {
+    let root = std::env::temp_dir().join(format!(
+        "zword-callees-scope-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let id = "ab".repeat(32);
+    // The store applies none; the names were read under some.
+    assert_eq!(library_signature_digest(&root, &id), None);
+    let names = CalleeNames {
+        signatures: Some("sha256:read".to_owned()),
+        ..CalleeNames::default()
+    };
+    {
+        let _scope = SignatureScope::enter(&names);
+        assert_eq!(
+            library_signature_digest(&root, &id).as_deref(),
+            Some("sha256:read")
+        );
+        let without = CalleeNames::default();
+        {
+            let _inner = SignatureScope::enter(&without);
+            assert_eq!(library_signature_digest(&root, &id), None);
+        }
+        assert_eq!(
+            library_signature_digest(&root, &id).as_deref(),
+            Some("sha256:read")
+        );
+    }
+    assert_eq!(library_signature_digest(&root, &id), None);
+}
+
+#[test]
 fn a_base_object_structor_count_leaves_room_for_a_vtt() {
     let names = CalleeNames {
         format: "elf".to_owned(),

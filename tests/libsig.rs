@@ -599,3 +599,54 @@ fn the_mcp_tools_apply_list_and_show_signatures() {
     );
     assert_eq!(result["isError"], true, "{result}");
 }
+
+/// A sweep planned before signatures were applied does not run after:
+/// its rows would mix texts named with and without them.
+#[test]
+fn a_sweep_planned_under_other_signatures_does_not_run() {
+    let scratch = fixtures::Scratch::new("libsig-sweep-plan");
+    let store = scratch.0.join("store");
+    let (binary, set_file) = inputs(&scratch.0.join("inputs"));
+    let imported = zword(&store, &["import", binary.to_str().unwrap()]);
+    let id = imported["binary_id"].as_str().unwrap().to_owned();
+    let prepared = zword(&store, &["sweep-prepare", &id]);
+    let sweep = prepared["sweep_id"].as_str().unwrap().to_owned();
+    zword(
+        &store,
+        &[
+            "libsig-apply",
+            &id,
+            "--set-file",
+            set_file.to_str().unwrap(),
+            "--no-build-system",
+        ],
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+        .env("ZWORD_LIBRARY_SIGNATURES", "0")
+        .args([
+            "sweep-run",
+            &id,
+            &sweep,
+            "--all",
+            "--workers",
+            "1",
+            "--store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("running zword");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("library signatures changed after this sweep was planned"),
+        "{stdout}"
+    );
+    // A sweep planned now runs.
+    let prepared = zword(&store, &["sweep-prepare", &id]);
+    let current = prepared["sweep_id"].as_str().unwrap().to_owned();
+    assert_ne!(current, sweep);
+    zword(
+        &store,
+        &["sweep-run", &id, &current, "--all", "--workers", "1"],
+    );
+}

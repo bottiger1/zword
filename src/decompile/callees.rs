@@ -140,6 +140,9 @@ fn feeding_rows(
 /// signatures keeps its digests. The same applied rows give the same
 /// digest in any store.
 pub fn library_signature_digest(root: &Path, binary_id: &str) -> Option<String> {
+    if let Some(captured) = CAPTURED_SIGNATURES.with(|captured| captured.borrow().clone()) {
+        return captured;
+    }
     let applied = crate::libsig::stored::load(root, binary_id)
         .ok()
         .flatten()?;
@@ -158,10 +161,52 @@ pub fn library_signature_digest(root: &Path, binary_id: &str) -> Option<String> 
     {
         return known.clone();
     }
-    let mut rows: Vec<(u64, &str)> = feeding_rows(&applied)
+    let digest = applied_digest(&applied);
+    let mut digests = digests
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if digests.len() >= 64 {
+        digests.clear();
+    }
+    digests.insert(key, digest.clone());
+    digest
+}
+
+thread_local! {
+    /// The digest [`library_signature_digest`] answers on this thread
+    /// while a [`SignatureScope`] is held.
+    static CAPTURED_SIGNATURES: std::cell::RefCell<Option<Option<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While held, [`library_signature_digest`] answers on this thread the
+/// digest of the signatures a set of names was read from: what is stored
+/// with text those names rendered is filed under their digest, whatever
+/// is applied meanwhile.
+pub(crate) struct SignatureScope(Option<Option<String>>);
+
+impl SignatureScope {
+    pub(crate) fn enter(names: &CalleeNames) -> Self {
+        Self(
+            CAPTURED_SIGNATURES
+                .with(|captured| captured.borrow_mut().replace(names.signatures.clone())),
+        )
+    }
+}
+
+impl Drop for SignatureScope {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        CAPTURED_SIGNATURES.with(|captured| *captured.borrow_mut() = previous);
+    }
+}
+
+/// [`library_signature_digest`] of one applied revision.
+fn applied_digest(applied: &crate::libsig::stored::Applied) -> Option<String> {
+    let mut rows: Vec<(u64, &str)> = feeding_rows(applied)
         .map(|(address, name, _)| (address, name))
         .collect();
-    let digest = (!rows.is_empty()).then(|| {
+    (!rows.is_empty()).then(|| {
         rows.sort_unstable();
         let mut sets: Vec<&str> = applied.doc.sets.iter().map(|set| set.id.as_str()).collect();
         sets.sort_unstable();
@@ -179,15 +224,7 @@ pub fn library_signature_digest(root: &Path, binary_id: &str) -> Option<String> 
             hasher.update([0]);
         }
         format!("sha256:{:x}", hasher.finalize())
-    });
-    let mut digests = digests
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if digests.len() >= 64 {
-        digests.clear();
-    }
-    digests.insert(key, digest.clone());
-    digest
+    })
 }
 
 /// The callee-source digest of a native profile for one stored binary:
@@ -613,6 +650,9 @@ pub struct CalleeNames {
     /// The set of each start a library signature names
     /// (`NameSource::Signature`).
     signature_sets: HashMap<u64, Box<str>>,
+    /// The [`library_signature_digest`] of the applied signatures these
+    /// names were read from (`None`: none name a start).
+    signatures: Option<String>,
 }
 
 /// Rows of the image's runtime function tables read for
@@ -1210,12 +1250,14 @@ impl CalleeNames {
     /// Name the starts the binary's applied library signatures name and no
     /// table of the image does (see [`feeding_rows`]).
     fn add_signature_matches(&mut self, root: &Path, binary_id: &str) {
-        if library_signature_digest(root, binary_id).is_none() {
-            return;
-        }
         let Ok(Some(applied)) = crate::libsig::stored::load(root, binary_id) else {
             return;
         };
+        // The digest of the very revision the names come from.
+        self.signatures = applied_digest(&applied);
+        if self.signatures.is_none() {
+            return;
+        }
         for (address, raw, set) in feeding_rows(&applied) {
             if self.functions.contains_key(&address) {
                 continue;
@@ -3990,6 +4032,7 @@ impl Builder {
             runtime_starts: Vec::new(),
             address_book: super::names::AddressBook::default(),
             signature_sets: HashMap::new(),
+            signatures: None,
         }
     }
 }

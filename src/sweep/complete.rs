@@ -771,6 +771,7 @@ impl SweepRunner {
             self.writable,
             "legacy sweep is read-only; prepare a sweep with the current analysis profile"
         );
+        self.ensure_signatures_current()?;
         ensure!(
             options.max_candidates != Some(0),
             "sweep candidate budget must be at least 1"

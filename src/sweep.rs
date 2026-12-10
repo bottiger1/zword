@@ -2963,6 +2963,9 @@ pub struct SweepRunner {
     synced_object_path: OnceLock<()>,
     summary: SweepProgress,
     writable: bool,
+    /// The digest of the library signatures a native plan was made under
+    /// (`None` for a legacy plan): it runs only while they are applied.
+    planned_signatures: Option<Option<String>>,
     batched: bool,
     /// Publish packs in one container per result batch instead of files per
     /// function. See [`SweepRunner::use_function_files`].
@@ -3428,6 +3431,11 @@ impl SweepRunner {
         let addresses = manifest.addresses(root, &directory, 0..manifest.candidate_count())?;
         // The binary's library signatures give a plan its own id, not
         // another profile.
+        let planned_signatures = manifest
+            .profile
+            .as_ref()
+            .filter(|key| key.callee_sources.is_some())
+            .map(|key| key.library_signatures.clone());
         let planned = manifest.profile.clone().map(|mut key| {
             key.library_signatures = None;
             key
@@ -3755,6 +3763,7 @@ impl SweepRunner {
             export_plan: seal.zip(manifest.inventory).map(export::ExportPlan::new),
             summary,
             writable,
+            planned_signatures,
             batched,
             // Sweeps that publish one result file per candidate keep one
             // pack file per artifact, as the releases that wrote them did.
@@ -3802,6 +3811,23 @@ impl SweepRunner {
     /// transient errors in one batched slice mean the store is unavailable:
     /// the slice publishes the rows analyzed before them, records no
     /// exhausted retries, and returns an error.
+    /// A plan made under other library signatures than the binary's
+    /// current ones would mix texts named by both.
+    pub(crate) fn ensure_signatures_current(&self) -> Result<()> {
+        if let Some(planned) = &self.planned_signatures {
+            ensure!(
+                *planned
+                    == crate::decompile::callees::library_signature_digest(
+                        &self.root,
+                        &self.summary.binary_id
+                    ),
+                "the binary's library signatures changed after this sweep was planned; \
+                 prepare a new sweep"
+            );
+        }
+        Ok(())
+    }
+
     pub fn run(
         &self,
         max_candidates: usize,
@@ -3815,6 +3841,7 @@ impl SweepRunner {
             self.writable,
             "legacy sweep is read-only; prepare a sweep with the current analysis profile"
         );
+        self.ensure_signatures_current()?;
         #[cfg(windows)]
         {
             sweep_results::admit_private_write_directory(&self.directory)?;
@@ -4830,6 +4857,10 @@ fn analyze_candidate(
             Some(cache) => callees::for_sweep(root, binary_id, image, cache),
             None => callees::for_binary(root, binary_id, Some(image)),
         });
+        // What this candidate stores is filed under the digest of the
+        // library signatures its names were read from, even if others are
+        // applied while it runs.
+        let _signatures = callees.as_deref().map(callees::SignatureScope::enter);
         let semantic_profile = match callees.as_deref() {
             Some(callees) => {
                 semantic_profiles::for_graph_with_callees(semantic_profile, &graph, callees)
