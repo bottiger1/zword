@@ -5385,10 +5385,13 @@ impl Printer<'_> {
                     Basis::Derived,
                 );
                 if self.assumed_noreturn(block) {
-                    // Only the layout says the call does not return.
+                    // Only the layout says the call does not return: a
+                    // declared function starts after it, or after a call
+                    // of the callee that it rests on.
                     self.stats.assumed_noreturn += 1;
-                    line.text
-                        .push_str("(); /* assumed: a declared function starts after the call */");
+                    line.text.push_str(
+                        "(); /* assumed: only the layout shows the call does not return */",
+                    );
                 } else {
                     line.text.push_str("(); /* inferred after call */");
                 }
@@ -6851,7 +6854,7 @@ impl Printer<'_> {
             .count();
         if assumed_noreturn > 0 {
             parts.push(format!(
-                "{assumed_noreturn} call{} followed by the start of a function the image declares do{} not return",
+                "{assumed_noreturn} call{} that a declared function starts after (in the caller or down the callee's calls) do{} not return",
                 if assumed_noreturn == 1 { "" } else { "s" },
                 if assumed_noreturn == 1 { "es" } else { "" },
             ));
@@ -8430,6 +8433,18 @@ fn emit_with(
                 stats.unexpressed_handovers,
                 if stats.unexpressed_handovers == 1 { "" } else { "s" },
                 if stats.unexpressed_handovers == 1 { "has" } else { "have" },
+            ),
+        );
+    }
+    if stats.assumed_noreturn > 0 {
+        result.unknown(
+            None,
+            format!(
+                "{} call{} end{} {} path only because of the layout (a declared function starting after a call)",
+                stats.assumed_noreturn,
+                if stats.assumed_noreturn == 1 { "" } else { "s" },
+                if stats.assumed_noreturn == 1 { "s" } else { "" },
+                if stats.assumed_noreturn == 1 { "its" } else { "their" },
             ),
         );
     }

@@ -8,5 +8,6 @@ versions; the tests name addresses in these builds.
 | file | source | build | functions |
 |---|---|---|---|
 | `frame_walk.so` (stripped) | `frame_walk.c`, `frame_walk_up.s` | clang -O1 | wd 0x1100, wdk 0x1140, wu 0x1180: a pointer into a frame array walked down (wd, wdk) and up (wu) in a loop |
+| `layout_chain.so` | `layout_chain.c` | clang -O2 | h 0x1100, g 0x1110, c 0x1120, c2 0x1130, d 0x1150: calls that only the layout ends (a declared function starts after them), through a chain |
 | `eh_arms.so` | `eh_arms.cpp` | clang++ -O2 | arms 0x1150, cleanup_only 0x11b0: a try/catch in each arm whose handlers go on in one shared routine |
 | `eh_arms_gcc.so` | `eh_arms.cpp` | g++ -O2 | arms 0x1230 and its cold part 0x1100 |

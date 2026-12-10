@@ -469,7 +469,7 @@ These print where zword could not recover the meaning; a reader or a compiler mu
 | `__jump_unrecovered(0x...)` | a jump to a target outside the recovered function |
 | `__switch(selector); /* n cases */` | a multiway branch whose cases are not structured |
 | `__no_fallthrough(); /* inferred after call */` | the recovered graph has no recorded continuation for a call. This synthetic line has no instruction-byte citation. |
-| `__no_fallthrough(); /* assumed: a declared function starts after the call */` | the same, where nothing about the callee shows that it does not return: a function the image declares starts right after the call, where a compiler places nothing after a call that returns. The `// assumes:` line counts such calls, and `decompilation.confidence.assumed_noreturn_calls` too, which keeps `min` at most `medium`. |
+| `__no_fallthrough(); /* assumed: only the layout shows the call does not return */` | the same, where only the layout shows that the call does not return: a function the image declares starts right after the call (a compiler places nothing after a call that returns), or the callee is shown not to return only because such a start follows one of its own calls. A heuristic: the `// assumes:` line counts such calls, `decompilation.confidence.assumed_noreturn_calls` too (which keeps `min` at most `medium`), and the function is partial. |
 | `__trap();` | a decoded trap or halt in current output. Historical saved profiles can also use this spelling after a call with no recorded continuation. |
 | `__unrecovered_call()` | a call whose target and arguments are not recovered |
 | `__invalid_*` | an emitter invariant failed; the decompilation is not `complete` |

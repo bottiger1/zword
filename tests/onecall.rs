@@ -3286,28 +3286,32 @@ fn calls_that_never_return_through_deep_chains_end_their_paths() {
         // A proven call is not marked as assumed.
         assert!(!text.contains("/* assumed:"), "{file} {xallocate}: {text}");
         assert!(!text.contains("report("), "{file} {xallocate}: {text}");
-        let text = complete_row(&rows, file, escape);
+        let row = rows.iter().find(|row| row.0 == escape).unwrap();
+        let text = row.2.clone();
         assert!(!text.contains("report("), "{file} {escape}: {text}");
         // The PE call is followed by an `int3`, which a call that returns
         // may also be followed by: that path ends in the trap.
         if file == "chain.so" {
             assert_eq!(ends(&text), 1, "{file} {escape}: {text}");
             // No evidence about the callee: only the layout ends the path,
-            // and the text says it assumes so.
+            // a heuristic. The text says it assumes so, and the function is
+            // not complete.
             assert!(
                 text.contains(
-                    "__no_fallthrough(); /* assumed: a declared function starts after the call */"
+                    "__no_fallthrough(); /* assumed: only the layout shows the call does not return */"
                 ),
                 "{file} {escape}: {text}"
             );
             assert!(
                 text.contains(
-                    "1 call followed by the start of a function the image declares does not return"
+                    "1 call that a declared function starts after (in the caller or down the callee's calls) does not return"
                 ),
                 "{file} {escape}: {text}"
             );
+            assert_eq!(row.1, "partial", "{file} {escape}: {text}");
         } else {
             assert!(text.contains("__trap();"), "{file} {escape}: {text}");
+            assert_eq!(row.1, "complete", "{file} {escape}: {text}");
         }
         // The report of the failed first probe is reached only from its own
         // test.
@@ -6430,6 +6434,35 @@ fn a_pointer_walked_down_a_frame_array_leaves_the_slots_below_it_memory() {
     }
     let up = row_text(&rows, "frame_walk.so", "0x1180");
     assert!(up.contains("return local_28;"), "{up}");
+}
+
+/// `h` returns; `g` calls it and then reaches `__builtin_unreachable()`, so
+/// only the layout (`c` starts right after the call) says the call ends
+/// g's path. `c` calls `g`, whose proof rests on that same layout, and
+/// `c2` calls `c`, which returns on another path. Each of the three ends a
+/// path on a heuristic: the text says it assumes so and the function is
+/// partial. `d` makes no call and stays complete.
+#[test]
+fn a_call_only_the_layout_ends_leaves_its_function_partial_down_a_chain() {
+    let cold = Cold::new("r3fix-layout-chain", &r3fix("layout_chain.so"));
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    for address in ["0x1110", "0x1120", "0x1130"] {
+        let row = rows.iter().find(|row| row.0 == address).unwrap();
+        assert!(
+            row.2
+                .contains("/* assumed: only the layout shows the call does not return */"),
+            "{address}: {}",
+            row.2
+        );
+        assert!(
+            !row.2.contains("/* inferred after call */"),
+            "{address}: {}",
+            row.2
+        );
+        assert_eq!(row.1, "partial", "{address}: {}", row.2);
+    }
+    let row = rows.iter().find(|row| row.0 == "0x1150").unwrap();
+    assert_eq!(row.1, "complete", "{}", row.2);
 }
 
 /// A landing pad that goes on in another routine of its function hands

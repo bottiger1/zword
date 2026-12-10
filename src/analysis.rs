@@ -30,6 +30,19 @@ pub const NORETURN_WARNING_PREFIX: &str = "noreturn: ";
 /// (`NoReturnRules::deep`). The decompiler prints such a call as assumed.
 pub const DECLARED_START_AFTER_CALL: &str =
     "starts right after it (inferred: nothing of the caller follows the call)";
+/// The end of a no-return warning whose evidence rests on the layout
+/// further down: a callee shown not to return only because a declared
+/// function starts after one of its calls, or a call site whose only sign
+/// that nothing follows the call is a declared function starting there.
+/// The decompiler prints such a call as assumed, as it does
+/// [`DECLARED_START_AFTER_CALL`].
+pub const LAYOUT_ONLY_NORETURN: &str = "(assumed: only the layout shows it)";
+
+/// Whether no-return evidence rests on the layout alone (see
+/// [`DECLARED_START_AFTER_CALL`] and [`LAYOUT_ONLY_NORETURN`]).
+pub fn layout_only_noreturn(evidence: &str) -> bool {
+    evidence.contains(DECLARED_START_AFTER_CALL) || evidence.contains(LAYOUT_ONLY_NORETURN)
+}
 /// Prefix of the warning that records why a direct jump's target is not
 /// traversed: it is the start of another function.
 pub const TAIL_JUMP_WARNING_PREFIX: &str = "tail jump: ";
@@ -3174,7 +3187,7 @@ fn noreturn_calls_with_strength(
                             ));
                         }
                         let next = address.checked_add(u64::from(record.size))?;
-                        let Some((mut reason, needs_call_site)) =
+                        let Some((mut reason, needs_call_site, mut assumed)) =
                             noreturn_target(image, target, isa, rules)
                         else {
                             let start = declared_function_after(image, isa, next)
@@ -3187,11 +3200,16 @@ fn noreturn_calls_with_strength(
                             ));
                         };
                         if needs_call_site {
-                            reason = format!("{reason}, and {}", dead_fallthrough(image, isa, next)?);
+                            let (site, layout) = dead_fallthrough(image, isa, next)?;
+                            assumed |= layout;
+                            reason = format!("{reason}, and {site}");
+                        }
+                        if assumed {
+                            reason = format!("{reason} {LAYOUT_ONLY_NORETURN}");
                         }
                         Some((
                             format!("call at 0x{address:x} to 0x{target:x}: {reason}"),
-                            !needs_call_site,
+                            !needs_call_site && !assumed,
                         ))
                     })
                 }
@@ -3249,20 +3267,21 @@ fn raises_catchable(evidence: &str) -> bool {
     .any(|word| evidence.contains(word))
 }
 
-/// Why a call to `target` does not return, if evidence says so, and whether
+/// Why a call to `target` does not return, if evidence says so, whether
 /// that evidence also needs the call site to show that nothing continues
-/// after the call (see [`NoReturnProof::call_free`]).
+/// after the call (see [`NoReturnProof::call_free`]), and whether it rests
+/// on the layout ([`NoReturnProof::assumed`]).
 fn noreturn_target(
     image: &Image,
     target: u64,
     isa: InstructionSet,
     rules: NoReturnRules,
-) -> Option<(String, bool)> {
+) -> Option<(String, bool, bool)> {
     if let Some(name) = image.noreturn_names().entries.get(&target) {
-        return Some((format!("{name} does not return"), false));
+        return Some((format!("{name} does not return"), false, false));
     }
     if let Some((slot, name)) = import_stub(image, target, isa) {
-        return Some((noreturn_import_reason(slot, &name), false));
+        return Some((noreturn_import_reason(slot, &name), false, false));
     }
     if rules.depth == 0 {
         return None;
@@ -3279,7 +3298,7 @@ fn noreturn_target(
                 proof.instructions
             )
         };
-        (reason, !proof.stands_alone())
+        (reason, !proof.stands_alone(), proof.assumed)
     })
 }
 
@@ -3473,6 +3492,10 @@ pub(crate) struct NoReturnProof {
     /// function that itself never returns (GNU `xalloc_die`: `error`,
     /// then `abort`).
     pub grounded: bool,
+    /// A path of the traversed code ends in a call that only the layout
+    /// shows not to return ([`layout_only_noreturn`]): the proof is a
+    /// heuristic too, whatever else it says.
+    pub assumed: bool,
 }
 
 impl NoReturnProof {
@@ -3487,11 +3510,16 @@ impl NoReturnProof {
 /// a continuation of the calling function: no executable byte is there, or
 /// a table of the image declares a function start there, or a trap is
 /// there. Alignment padding (NOPs) before the start or the trap is skipped.
-fn dead_fallthrough(image: &Image, isa: InstructionSet, next: u64) -> Option<String> {
+/// The flag says the evidence is the layout alone (a declared start): a
+/// heuristic, unlike a trap or the end of the code.
+fn dead_fallthrough(image: &Image, isa: InstructionSet, next: u64) -> Option<(String, bool)> {
     /// Padding skipped: one alignment unit of either architecture.
     const MAX_PADDING: u64 = 16;
     if !image.is_executable_address(next) {
-        return Some(format!("no executable byte follows the call at 0x{next:x}"));
+        return Some((
+            format!("no executable byte follows the call at 0x{next:x}"),
+            false,
+        ));
     }
     let extents = image.function_extents();
     let bytes = image.read_code(next, MAX_PADDING as usize + 15).ok()?;
@@ -3499,8 +3527,9 @@ fn dead_fallthrough(image: &Image, isa: InstructionSet, next: u64) -> Option<Str
     while offset <= MAX_PADDING {
         let cursor = next.checked_add(offset)?;
         if extents.contains_key(&cursor) {
-            return Some(format!(
-                "a declared function starts at 0x{cursor:x}, after the call"
+            return Some((
+                format!("a declared function starts at 0x{cursor:x}, after the call"),
+                true,
             ));
         }
         let rest = bytes.get(offset as usize..)?;
@@ -3513,7 +3542,7 @@ fn dead_fallthrough(image: &Image, isa: InstructionSet, next: u64) -> Option<Str
                 };
                 match instruction.mnemonic() {
                     Mnemonic::Int3 | Mnemonic::Ud2 => {
-                        return Some(format!("a trap follows the call at 0x{cursor:x}"));
+                        return Some((format!("a trap follows the call at 0x{cursor:x}"), false));
                     }
                     Mnemonic::Nop if instruction.len() != 0 => offset += instruction.len() as u64,
                     _ => return None,
@@ -3523,7 +3552,7 @@ fn dead_fallthrough(image: &Image, isa: InstructionSet, next: u64) -> Option<Str
                 let word = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?);
                 // UDF #imm16, or BRK #imm16.
                 if word >> 16 == 0 || word & 0xffe0_001f == 0xd420_0000 {
-                    return Some(format!("a trap follows the call at 0x{cursor:x}"));
+                    return Some((format!("a trap follows the call at 0x{cursor:x}"), false));
                 }
                 if word != 0xd503_201f {
                     return None;
@@ -3534,7 +3563,7 @@ fn dead_fallthrough(image: &Image, isa: InstructionSet, next: u64) -> Option<Str
                 let word = variant.word(rest.get(..4)?.try_into().ok()?);
                 // `trap` (tw 31,0,0), as compilers emit for unreachable code.
                 if word == 0x7fe0_0008 {
-                    return Some(format!("a trap follows the call at 0x{cursor:x}"));
+                    return Some((format!("a trap follows the call at 0x{cursor:x}"), false));
                 }
                 // The TOC restore slot after a 64-bit call: nop, or
                 // ld r2,24(r1) (ELFv2) or ld r2,40(r1) (ELFv1).
@@ -3755,7 +3784,12 @@ fn proves_no_return(
         // The deep rules weigh only the calls that stay reachable once the
         // evidence has ended paths: code past a call that does not return
         // (the next function, say) is not the callee's.
-        let (all_strong, ends_somewhere) = if rules.deep {
+        let layout = |address: &u64| {
+            noreturn
+                .get(address)
+                .is_some_and(|evidence| layout_only_noreturn(evidence))
+        };
+        let (all_strong, ends_somewhere, assumed) = if rules.deep {
             let ended: Vec<u64> = graph
                 .blocks
                 .iter()
@@ -3766,9 +3800,14 @@ fn proves_no_return(
             (
                 ended.iter().all(|address| !weak.contains(address)),
                 !ended.is_empty(),
+                ended.iter().any(layout),
             )
         } else {
-            (weak.is_empty(), !noreturn.is_empty())
+            (
+                weak.is_empty(),
+                !noreturn.is_empty(),
+                noreturn.keys().any(layout),
+            )
         };
         let explained = graph.warnings.iter().all(|warning| {
             warning.starts_with(NORETURN_WARNING_PREFIX)
@@ -3820,6 +3859,7 @@ fn proves_no_return(
             instructions: graph.instruction_count,
             call_free,
             grounded,
+            assumed,
         })
     })();
     image.record_noreturn_proof(target, key, proof);

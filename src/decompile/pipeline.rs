@@ -251,7 +251,7 @@ impl GraphSideInfo {
             assumed_noreturn: graph
                 .warnings
                 .iter()
-                .filter(|warning| warning.contains(crate::analysis::DECLARED_START_AFTER_CALL))
+                .filter(|warning| crate::analysis::layout_only_noreturn(warning))
                 .filter_map(|warning| {
                     let rest = warning
                         .strip_prefix(crate::analysis::NORETURN_WARNING_PREFIX)?
