@@ -126,19 +126,20 @@ pub fn clean_commit(value: &str) -> Option<String> {
     Some(value[..value.len().min(12)].to_ascii_lowercase())
 }
 
-/// Files and directories whose contents a build reads: the manifest, the
-/// build script and everything the sources include.
-pub const SOURCE_ROOTS: &[&str] = &[
-    "Cargo.toml",
-    "Cargo.lock",
-    "build.rs",
-    "src",
-    "signatures",
-    "docs",
-    "scripts",
-    "LICENSE",
-    "README.md",
-];
+/// Files and directories every build reads: the manifest, the lock file,
+/// the build script and the sources. The files the sources embed
+/// ([`embedded_files`]) are added to them.
+pub const SOURCE_ROOTS: &[&str] = &["Cargo.toml", "Cargo.lock", "build.rs", "src"];
+
+/// [`SOURCE_ROOTS`] and the files the sources under `src` embed, relative
+/// to `root`, sorted and without repeats.
+pub fn source_entries(root: &Path) -> Vec<String> {
+    let mut entries: Vec<String> = SOURCE_ROOTS.iter().map(|&entry| entry.to_owned()).collect();
+    entries.extend(embedded_files(root));
+    entries.sort();
+    entries.dedup();
+    entries
+}
 
 /// `unknown, fork/N, source <digest>` for a tree that names no commit.
 fn untracked_identity() -> String {
@@ -146,7 +147,8 @@ fn untracked_identity() -> String {
         return "unknown".to_owned();
     };
     let root = Path::new(&manifest);
-    for entry in SOURCE_ROOTS {
+    let entries = source_entries(root);
+    for entry in &entries {
         if root.join(entry).exists() {
             println!("cargo:rerun-if-changed={entry}");
         }
@@ -155,9 +157,10 @@ fn untracked_identity() -> String {
         .ok()
         .and_then(|text| fork_revision(&text))
         .unwrap_or_else(|| "fork/?".to_owned());
+    let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
     format!(
         "unknown, {revision}, source {:016x}",
-        source_digest(root, SOURCE_ROOTS)
+        source_digest(root, &entries)
     )
 }
 
@@ -168,42 +171,108 @@ pub fn fork_revision(text: &str) -> Option<String> {
     Some(text[start..start + length].to_owned())
 }
 
-/// FNV-1a over every regular file under `entries` of `root`, in order of
-/// path: each file adds its path relative to `root` (with `/`), a zero byte,
-/// its length as 8 little-endian bytes and its bytes. Missing entries add
-/// nothing; modification times do not count.
-pub fn source_digest(root: &Path, entries: &[&str]) -> u64 {
-    fn collect(path: &Path, files: &mut Vec<PathBuf>) {
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            return;
-        };
-        if meta.is_file() {
-            files.push(path.to_path_buf());
-        } else if meta.is_dir()
-            && let Ok(read) = std::fs::read_dir(path)
-        {
+/// The regular files below `path` (itself, when it is one), symbolic links
+/// to files followed. Links to directories are not entered, so a cycle of
+/// links cannot recur.
+fn files_under(path: &Path, files: &mut Vec<PathBuf>) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.is_dir() {
+        if let Ok(read) = std::fs::read_dir(path) {
             for entry in read.flatten() {
-                collect(&entry.path(), files);
+                files_under(&entry.path(), files);
+            }
+        }
+    } else if std::fs::metadata(path).is_ok_and(|target| target.is_file()) {
+        files.push(path.to_path_buf());
+    }
+}
+
+/// Every file an `include_bytes!` or `include_str!` of a Rust source under
+/// `root/src` names by a string literal, relative to `root` with `/`; one
+/// outside `root` is named by its absolute path.
+pub fn embedded_files(root: &Path) -> Vec<String> {
+    let mut sources = Vec::new();
+    files_under(&root.join("src"), &mut sources);
+    let base = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut found = Vec::new();
+    for source in sources {
+        if source.extension().is_none_or(|extension| extension != "rs") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&source) else {
+            continue;
+        };
+        let directory = source.parent().unwrap_or(root);
+        for literal in included_literals(&text) {
+            let Ok(path) = std::fs::canonicalize(directory.join(&literal)) else {
+                continue;
+            };
+            let name = match path.strip_prefix(&base) {
+                Ok(relative) => slashed(relative),
+                Err(_) => path.to_string_lossy().into_owned(),
+            };
+            found.push(name);
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// The string literals that `include_bytes!(` and `include_str!(` open
+/// with in `text`, escapes left as written.
+pub fn included_literals(text: &str) -> Vec<String> {
+    let mut literals = Vec::new();
+    for marker in ["include_bytes!", "include_str!"] {
+        let mut rest = text;
+        while let Some(at) = rest.find(marker) {
+            rest = &rest[at + marker.len()..];
+            let Some(open) = rest.trim_start().strip_prefix('(') else {
+                continue;
+            };
+            let Some(quoted) = open.trim_start().strip_prefix('"') else {
+                continue;
+            };
+            if let Some(end) = quoted.find('"') {
+                literals.push(quoted[..end].to_owned());
             }
         }
     }
+    literals
+}
+
+fn slashed(relative: &Path) -> String {
+    relative
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// FNV-1a over every regular file under `entries` of `root` (symbolic
+/// links to files followed), in order of path: each file adds its path
+/// relative to `root` (with `/`), a zero byte, its length as 8
+/// little-endian bytes and its bytes. Missing entries add nothing;
+/// modification times do not count.
+pub fn source_digest(root: &Path, entries: &[&str]) -> u64 {
     let mut files = Vec::new();
     for entry in entries {
-        collect(&root.join(entry), &mut files);
+        files_under(&root.join(entry), &mut files);
     }
     let mut named: Vec<(String, PathBuf)> = files
         .into_iter()
-        .filter_map(|path| {
-            let relative = path.strip_prefix(root).ok()?;
-            let name = relative
-                .components()
-                .map(|part| part.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            Some((name, path))
+        .map(|path| {
+            let name = match path.strip_prefix(root) {
+                Ok(relative) => slashed(relative),
+                Err(_) => path.to_string_lossy().into_owned(),
+            };
+            (name, path)
         })
         .collect();
     named.sort();
+    named.dedup();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut add = |bytes: &[u8]| {
         for &byte in bytes {

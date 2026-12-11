@@ -11,7 +11,10 @@ mod build_script;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use build_script::{SOURCE_ROOTS, clean_commit, commit_watch_paths, fork_revision, source_digest};
+use build_script::{
+    SOURCE_ROOTS, clean_commit, commit_watch_paths, embedded_files, fork_revision,
+    included_literals, source_digest, source_entries,
+};
 
 /// A fresh directory laid out like a `.git` directory.
 fn git_dir(name: &str) -> PathBuf {
@@ -159,4 +162,67 @@ fn the_source_digest_follows_contents_and_names_not_times() {
     fs::write(root.join("notes.txt"), "x").unwrap();
     assert_eq!(source_digest(&root, SOURCE_ROOTS), before);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn included_literals_are_found_across_whitespace() {
+    let text = "const A: &[u8] = include_bytes!(\"../a.bin\");\n\
+                let b = include_str!(\n    \"b.txt\",\n);\n\
+                // include_bytes! with no literal: include_bytes!(concat!(\"x\"))\n";
+    assert_eq!(included_literals(text), vec!["../a.bin", "b.txt"]);
+}
+
+#[test]
+fn embedded_files_and_linked_files_count_in_the_digest() {
+    let root =
+        std::env::temp_dir().join(format!("zword-build-script-embed-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src").join("inner")).unwrap();
+    fs::create_dir_all(root.join("tests").join("fixtures")).unwrap();
+    fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+    fs::write(
+        root.join("src").join("inner").join("lib.rs"),
+        "const F: &[u8] = include_bytes!(\"../../tests/fixtures/blob\");\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests").join("fixtures").join("blob"), "one").unwrap();
+    fs::write(root.join("tests").join("fixtures").join("other"), "x").unwrap();
+    assert_eq!(embedded_files(&root), vec!["tests/fixtures/blob"]);
+    assert!(source_entries(&root).contains(&"tests/fixtures/blob".to_owned()));
+    let digest = |root: &Path| {
+        let entries = source_entries(root);
+        let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
+        source_digest(root, &entries)
+    };
+    let first = digest(&root);
+    fs::write(root.join("tests").join("fixtures").join("other"), "y").unwrap();
+    assert_eq!(digest(&root), first);
+    fs::write(root.join("tests").join("fixtures").join("blob"), "two").unwrap();
+    let second = digest(&root);
+    assert_ne!(second, first);
+    #[cfg(unix)]
+    {
+        // A source reached through a symbolic link counts by its contents.
+        let target = root.join("linked.rs");
+        fs::write(&target, "fn linked() {}\n").unwrap();
+        std::os::unix::fs::symlink(&target, root.join("src").join("linked.rs")).unwrap();
+        let third = digest(&root);
+        assert_ne!(third, second);
+        fs::write(&target, "fn linked() { }\n").unwrap();
+        assert_ne!(digest(&root), third);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_tree_embeds_its_fixtures_and_signatures() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let entries = source_entries(root);
+    assert!(entries.iter().any(|entry| entry.starts_with("signatures/")));
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.starts_with("tests/fixtures/"))
+    );
+    assert!(entries.contains(&"src".to_owned()));
 }
