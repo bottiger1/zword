@@ -5243,7 +5243,9 @@ fn build_inner(
 /// (`structure_merge::fold_forward_jumps` past the end of lists,
 /// `break_forward_jumps`), and the causes of the jumps it keeps. This runs
 /// on the layout already chosen: the choice between layouts is made on
-/// the jumps they need, as before.
+/// the jumps they need, as before. The tests of `while (true)` loops are
+/// taken out last (`loop_tests`), once nothing looks for those loops'
+/// `break`s.
 fn finish(function: &Function, mut tree: Tree, structured: bool) -> Tree {
     if structured {
         let kept = indirect_targets(function);
@@ -5260,6 +5262,7 @@ fn finish(function: &Function, mut tree: Tree, structured: bool) -> Tree {
         );
         tree.stats.gotos = tree.stats.gotos.saturating_sub(folded + broken);
     }
+    super::loop_tests::tested(&mut tree.nodes);
     let made = std::mem::take(&mut tree.goto_records);
     tree.goto_causes = kept_causes(&tree.nodes, made);
     tree
