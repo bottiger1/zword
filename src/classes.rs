@@ -69,6 +69,8 @@ pub const MAX_HELD: usize = 64;
 /// Code and data bytes read for the references to the functions vtables
 /// hold ([`entered_elsewhere`]).
 const MAX_SCAN_BYTES: u64 = 512 * 1024 * 1024;
+/// PE exports read to end tables at the data they name.
+const MAX_EXPORTS: usize = 65_536;
 /// Binary models one process keeps.
 const MAX_CACHED_MODELS: usize = 8;
 const READ_WINDOW: usize = 64 * 1024;
@@ -176,7 +178,8 @@ pub struct Vtable {
     pub header: Option<u64>,
     pub slots: Vec<SlotTarget>,
     /// Why the slots end: `non_code_word`, `next_table`, `slot_bound`,
-    /// `unreadable`.
+    /// `unreadable`, or other data they ran into ([`end_tables`]):
+    /// `section_end`, `next_symbol`, `referenced`.
     pub end: &'static str,
     pub source: Source,
     /// Functions that write the address point (from the reference index).
@@ -780,6 +783,9 @@ pub(crate) struct Symbols {
     pub imports: HashMap<u64, String>,
     /// Function names by address (raw, as the tables spell them).
     pub functions: Vec<(u64, String)>,
+    /// The address of every name other than an import's: where an object
+    /// or a function starts.
+    pub starts: BTreeSet<u64>,
 }
 
 impl Symbols {
@@ -787,10 +793,14 @@ impl Symbols {
         let mut data: HashMap<u64, Vec<String>> = HashMap::new();
         let mut imports = HashMap::new();
         let mut functions = Vec::new();
+        let mut starts = BTreeSet::new();
         for ordinal in 0..index.name_count() {
             let name = index.name(ordinal);
             if name.inferred_from.is_some() || name.name.is_empty() {
                 continue;
+            }
+            if !matches!(name.kind, NameKind::Import | NameKind::ImportThunk) {
+                starts.insert(name.address);
             }
             let text = if macho {
                 name.name.strip_prefix('_').unwrap_or(name.name)
@@ -821,6 +831,7 @@ impl Symbols {
             data,
             imports,
             functions,
+            starts,
         }
     }
 }
@@ -871,11 +882,115 @@ pub fn build(image: &Image, index: &FunctionIndex, refs: Option<&QuickRefs>) -> 
     itanium::symbol_members(&symbols, &mut model);
     if let Some(refs) = refs {
         stores(image, &data, refs, index, &mut model);
-        model.finish();
     }
-    model.entered_elsewhere =
-        refs.and_then(|refs| entered_elsewhere(image, &data, &symbols, index, refs, &model));
+    let ends_known = end_tables(image, &data, &symbols, refs, &mut model);
+    model.finish();
+    model.entered_elsewhere = refs
+        .filter(|_| ends_known)
+        .and_then(|refs| entered_elsewhere(image, &data, &symbols, index, refs, &model));
     model
+}
+
+/// The end of the section (or segment) holding `address`: no table runs
+/// past it.
+fn section_end(image: &Image, address: u64) -> u64 {
+    image
+        .info
+        .segments
+        .iter()
+        .filter(|segment| {
+            segment.address <= address && address - segment.address < segment.memory_size
+        })
+        .map(|segment| segment.address.saturating_add(segment.memory_size))
+        .min()
+        .unwrap_or(address)
+}
+
+/// End each vtable before other data that its slots ran into: at the end
+/// of its section (`section_end`), at the first address past its address
+/// point that a symbol or export names (`next_symbol`), and at the first
+/// one a relocation or, with the reference index, code takes the address
+/// of or writes (`referenced`). A slot past that is no slot of the table.
+/// False when the exports of a PE image were not all read.
+fn end_tables(
+    image: &Image,
+    data: &Data,
+    symbols: &Symbols,
+    refs: Option<&QuickRefs>,
+    model: &mut ClassModel,
+) -> bool {
+    let mut spans: Vec<(u64, u64)> = model
+        .vtables
+        .iter()
+        .map(|table| {
+            (
+                table.address,
+                table.address.wrapping_add(8 * table.slots.len() as u64),
+            )
+        })
+        .filter(|&(start, end)| start < end)
+        .collect();
+    spans.sort_unstable();
+    let interior = |value: u64| {
+        let after = spans.partition_point(|&(start, _)| start < value);
+        after > 0 && value < spans[after - 1].1
+    };
+    let mut starts: BTreeMap<u64, &'static str> = symbols
+        .starts
+        .iter()
+        .copied()
+        .filter(|&address| interior(address))
+        .map(|address| (address, "next_symbol"))
+        .collect();
+    // PE exports of data (the function index names only code).
+    let mut complete = true;
+    if image.info.format == "pe" {
+        match image.pe_export_addresses(MAX_EXPORTS) {
+            Ok((addresses, cut)) => {
+                complete = !cut;
+                for address in addresses {
+                    if interior(address) {
+                        starts.entry(address).or_insert("next_symbol");
+                    }
+                }
+            }
+            Err(_) => complete = false,
+        }
+    }
+    for &value in data.relative.values() {
+        if interior(value) {
+            starts.entry(value).or_insert("referenced");
+        }
+    }
+    if let Some(refs) = refs {
+        for ordinal in 0..refs.len() {
+            let row = refs.row(ordinal);
+            if matches!(
+                row.kind,
+                RefKind::DataAddress
+                    | RefKind::ImmediateAddress
+                    | RefKind::DataWrite
+                    | RefKind::DataReadWrite
+            ) && interior(row.target)
+            {
+                starts.entry(row.target).or_insert("referenced");
+            }
+        }
+    }
+    for table in &mut model.vtables {
+        let mut cut = (section_end(image, table.address), "section_end");
+        if let Some((&at, &why)) = starts.range(table.address.saturating_add(1)..).next()
+            && at < cut.0
+        {
+            cut = (at, why);
+        }
+        let keep = usize::try_from(cut.0.saturating_sub(table.address) / 8).unwrap_or(usize::MAX);
+        if keep < table.slots.len() {
+            table.slots.truncate(keep);
+            table.end = cut.1;
+        }
+    }
+    complete
 }
 
 /// The functions vtable slots hold that may be entered, or named, other
@@ -1192,17 +1307,7 @@ fn entered_elsewhere(
     // section the table starts in, may be other data: a function there is
     // held by no proven table.
     for table in &model.vtables {
-        let section_end = image
-            .info
-            .segments
-            .iter()
-            .filter(|segment| {
-                segment.address <= table.address
-                    && table.address - segment.address < segment.memory_size
-            })
-            .map(|segment| segment.address.saturating_add(segment.memory_size))
-            .min()
-            .unwrap_or(table.address);
+        let section_end = section_end(image, table.address);
         let referenced = inside
             .range(table.address.saturating_add(1)..)
             .next()

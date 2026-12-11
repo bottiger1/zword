@@ -3118,6 +3118,24 @@ impl Image {
         Ok((image_base, page))
     }
 
+    /// The address of each export of a PE image that is not forwarded, code
+    /// or data, and whether `limit` cut the list.
+    pub(crate) fn pe_export_addresses(&self, limit: usize) -> Result<(Vec<u64>, bool)> {
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        let (image_base, page) =
+            crate::pe_metadata::read_exports_for_discovery(file.try_clone()?, limit)?;
+        let addresses = page
+            .records
+            .iter()
+            .filter(|export| export.forwarder.is_none())
+            .filter_map(|export| image_base.checked_add(u64::from(export.target_rva)))
+            .collect();
+        Ok((addresses, page.next_offset.is_some()))
+    }
+
     /// Function entries of a PE32+ image's control-flow guard function table,
     /// with the file offset of each row, and whether `limit` cut the table.
     /// The table and its row size come from the load configuration
