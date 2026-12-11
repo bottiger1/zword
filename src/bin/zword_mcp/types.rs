@@ -109,6 +109,11 @@ pub(crate) struct LoadDebugInfoRequest {
     /// Read and report only (default false).
     #[serde(default)]
     pub dry_run: bool,
+    /// Import type definitions only, no signatures, variables or globals
+    /// (default false); allowed from a debug file of another build (such
+    /// as a rebuild of nearby source), whose entries are marked forced.
+    #[serde(default)]
+    pub types_only: bool,
     /// agent (default) or user.
     pub by: Option<String>,
     pub author: Option<String>,
