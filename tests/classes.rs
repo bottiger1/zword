@@ -890,6 +890,13 @@ fn this_is_proven_only_for_functions_vtables_alone_enter() {
             "struct Class_Square *this /* this: Square (proven",
         ),
         ("proofs.dll", "0x180001060", "/* this: Box + 0x10 (proven"),
+        // Box's primary table runs into its table for Named, of the same
+        // group: all its slots are, also stripped.
+        (
+            "proofs.so",
+            "0xb20",
+            "struct Class_Box *this /* this: Box (proven",
+        ),
     ];
     for (file, address, expected) in proven {
         let text = proof_text(&store, file, address, false);
@@ -900,9 +907,10 @@ fn this_is_proven_only_for_functions_vtables_alone_enter() {
     // data holds (on PE, the exported `peekers` right after Box's table
     // for Named, which ends there): the class is evidence only, and
     // `this` stays untyped.
-    // Nothing gives the extent of a stripped ELF image's tables or of a
-    // vftable past its first slot: what follows may be other data, so
-    // every function there is evidence only too.
+    // Nothing gives the extent of a stripped ELF image's tables (but for
+    // tables another of the same group follows: Box's) or of a vftable
+    // past its first slot: what follows may be other data, so every
+    // function there is evidence only too.
     let entered = [
         ("proofs-tables.so", "0xb40", "Shape"),
         ("proofs-tables.so", "0xb60", "Shape"),
@@ -911,7 +919,6 @@ fn this_is_proven_only_for_functions_vtables_alone_enter() {
         ("proofs.dll", "0x180001020", "Shape"),
         ("proofs.dll", "0x180001030", "Shape"),
         ("proofs.so", "0xb10", "Shape"),
-        ("proofs.so", "0xb20", "Box"),
         ("proofs.so", "0xb50", "Square"),
         ("proofs.dll", "0x180001010", "Shape"),
     ];
@@ -1042,5 +1049,47 @@ fn an_exported_table_after_a_vtable_is_no_slot() {
             "{file}: {text}"
         );
         assert!(!text.contains("(proven"), "{file}: {text}");
+    }
+}
+
+/// `tests/fixtures/vtable_groups` (see its README): the slots of a table
+/// that run straight into a further table of the same class's vtable
+/// group are slots, so a function only they hold has a proven `this` in
+/// a stripped image. The group's last table, a class with a virtual base,
+/// and a table followed by data shaped like another class's table header
+/// prove nothing.
+#[test]
+fn tables_of_one_group_reach_the_next() {
+    let scratch = fixtures::Scratch::new("classes-vtable-groups");
+    let store = scratch.0.join("store");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vtable_groups");
+    let text = |file: &str, address: &str| {
+        let path = dir.join(file);
+        let answer = zword(&store, &["decompile", path.to_str().unwrap(), address]);
+        answer["pseudocode"].as_str().unwrap().to_string()
+    };
+    for address in ["0xc00", "0xc10"] {
+        let shown = text("groups.so", address);
+        assert!(
+            shown.contains(
+                "struct Class_M *this /* this: M (proven: only vtables of M and of classes \
+                 derived from it hold the function"
+            ),
+            "{address}: {shown}"
+        );
+    }
+    for (file, address, class) in [
+        ("groups.so", "0xc60", "M"),
+        ("groups.so", "0xb80", "N"),
+        ("groups.so", "0xbc0", "N"),
+        ("shaped.so", "0x9f0", "X"),
+        ("shaped.so", "0xa10", "X"),
+    ] {
+        let shown = text(file, address);
+        assert!(
+            shown.contains(&format!("// this: Class_{class} inferred ({class}")),
+            "{file} {address}: {shown}"
+        );
+        assert!(!shown.contains("(proven"), "{file} {address}: {shown}");
     }
 }

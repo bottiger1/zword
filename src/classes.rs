@@ -75,6 +75,8 @@ const MAX_EXPORTS: usize = 65_536;
 const MAX_OBJECTS: usize = 1 << 20;
 /// Symbols starting at or before a table checked for one covering it.
 const MAX_COVERING: usize = 64;
+/// Classes of one hierarchy checked for virtual bases.
+const MAX_HIERARCHY: usize = 1024;
 /// Binary models one process keeps.
 const MAX_CACHED_MODELS: usize = 8;
 const READ_WINDOW: usize = 64 * 1024;
@@ -1030,6 +1032,70 @@ fn end_tables(
 /// may hold functions nothing else enters, never miss one that something
 /// does. `None` for an image other than PE or ELF x86-64, or one whose
 /// data, code or reference index is not read whole.
+/// Whether the words read as `table`'s slots end exactly where the header
+/// of another table of the same Itanium vtable group starts, so that they
+/// are all inside that one object (the linker places no other data inside
+/// an object). A group holds the tables of one class: the next header must
+/// name the same typeinfo object, with a nonzero offset-to-top (a
+/// secondary table: a group starts with its primary one, so a second copy
+/// of the class's group cannot be the one that follows), and the class
+/// must have no virtual base anywhere in its hierarchy (a construction
+/// vtable group, `_ZTC`, names the typeinfo of a class with one, and
+/// virtual bases put offsets between the tables).
+fn same_group_follows(data: &Data, model: &ClassModel, table: &Vtable) -> bool {
+    let (Source::ItaniumRtti, "next_table", Some(class), Some(header)) =
+        (table.source, table.end, table.class, table.header)
+    else {
+        return false;
+    };
+    let Some(next_address) = (table.slots.len() as u64)
+        .checked_mul(8)
+        .and_then(|bytes| table.address.checked_add(bytes))
+        .and_then(|end| end.checked_add(16))
+    else {
+        return false;
+    };
+    let Some(&next) = model.by_address.get(&next_address) else {
+        return false;
+    };
+    let next = &model.vtables[next];
+    next.source == Source::ItaniumRtti
+        && next.offset != 0
+        && next.header == Some(next_address - 8)
+        && data.pointer(header).is_some()
+        && data.pointer(header) == data.pointer(next_address - 8)
+        && no_virtual_base(model, class)
+}
+
+/// Whether no class in the hierarchy of `class` (itself and every base,
+/// all read) has a virtual base.
+fn no_virtual_base(model: &ClassModel, class: usize) -> bool {
+    let mut seen = vec![class];
+    let mut work = vec![class];
+    while let Some(next) = work.pop() {
+        let class = &model.classes[next];
+        if class.bases_partial {
+            return false;
+        }
+        for base in &class.bases {
+            let Some(found) = base.class else {
+                return false;
+            };
+            if base.virtual_base {
+                return false;
+            }
+            if !seen.contains(&found) {
+                if seen.len() >= MAX_HIERARCHY {
+                    return false;
+                }
+                seen.push(found);
+                work.push(found);
+            }
+        }
+    }
+    true
+}
+
 fn entered_elsewhere(
     image: &Image,
     data: &Data,
@@ -1312,6 +1378,8 @@ fn entered_elsewhere(
     // and that data may be entered only through a pointer into its
     // middle, so no reference need mark where it starts):
     // - the sized symbol of a vtable group (ELF `_ZTV`, `_ZTC`) covers it;
+    // - the words read run straight into another table of the same
+    //   vtable group ([`same_group_follows`]);
     // - it is the first slot of an MSVC table (a vftable has one).
     // Another table's header after the words read ends the table but says
     // nothing of the words before it. Slots past those known, or past the
@@ -1343,6 +1411,8 @@ fn entered_elsewhere(
             .unwrap_or(usize::MAX);
             let count = if let Some(end) = object_end(table.address) {
                 usize::try_from(end.saturating_sub(table.address) / 8).unwrap_or(usize::MAX)
+            } else if same_group_follows(data, model, table) {
+                read
             } else if table.source == Source::MsvcRtti {
                 1
             } else {
