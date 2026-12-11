@@ -2,7 +2,7 @@
 //! bottom of the frame it allocates, which every byte its callees may
 //! reach through a frame address lies above (`stack_objects`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use iced_x86::{
     Code, Decoder, DecoderOptions, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register,
@@ -54,11 +54,15 @@ fn slot(register: Register) -> Option<usize> {
 /// known exactly at every instruction of every block (a variable
 /// allocation, an alignment of the stack pointer, a block the walk from the
 /// entry does not reach, or an indirect jump that is no tail jump leave it
-/// unknown).
+/// unknown). `mov eax, N; call f; sub rsp, rax` allocates N bytes only
+/// where the graph records `f` as the Microsoft x64 stack probe
+/// ([`crate::analysis::STACK_PROBE_WARNING_PREFIX`]); after any other
+/// call RAX is unknown.
 pub fn lowest_stack_pointer(graph: &FunctionGraph) -> Option<i64> {
     if graph.architecture != "x86_64" {
         return None;
     }
+    let probes = crate::analysis::stack_probe_targets(graph);
     let blocks: BTreeMap<u64, &[InstructionRecord]> = graph
         .blocks
         .iter()
@@ -103,7 +107,7 @@ pub fn lowest_stack_pointer(graph: &FunctionGraph) -> Option<i64> {
             {
                 return None;
             }
-            state = step(state, &instruction, &decoded, &mut info)?;
+            state = step(state, &instruction, &decoded, &probes, &mut info)?;
             lowest = lowest.min(state.rsp()?);
             decoded.push(instruction);
         }
@@ -166,6 +170,7 @@ fn step(
     state: State,
     instruction: &Instruction,
     before: &[Instruction],
+    probes: &BTreeSet<u64>,
     info: &mut InstructionInfoFactory,
 ) -> Option<State> {
     let rsp = state.rsp()?;
@@ -265,7 +270,7 @@ fn step(
                         instruction.op1_kind() == OpKind::Register
                             && instruction.op1_register() == Register::RAX
                     })
-                    .and_then(|()| Some(rsp - probed_size(before)?))
+                    .and_then(|()| Some(rsp - probed_size(before, probes)?))
             })?;
             next.set(Register::RSP, Some(known));
         } else if slot(register).is_some() {
@@ -275,13 +280,13 @@ fn step(
     Some(next)
 }
 
-/// The constant `mov eax, N` (or `mov rax, N`) right before a call right
-/// before `sub rsp, rax`.
-fn probed_size(before: &[Instruction]) -> Option<i64> {
+/// The constant `mov eax, N` (or `mov rax, N`) right before a direct call
+/// of a stack probe in `probes` right before `sub rsp, rax`.
+fn probed_size(before: &[Instruction], probes: &BTreeSet<u64>) -> Option<i64> {
     let [.., set, call] = before else {
         return None;
     };
-    if !matches!(call.code(), Code::Call_rel32_64 | Code::Call_rm64) {
+    if call.code() != Code::Call_rel32_64 || !probes.contains(&call.near_branch_target()) {
         return None;
     }
     match set.code() {

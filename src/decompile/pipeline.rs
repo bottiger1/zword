@@ -137,6 +137,41 @@ pub struct GraphSideInfo {
 /// identifies (`image::pe_eh::kinds::identify_by_owner_data`): the address
 /// written before "identified by its owners' data" and the runtime named
 /// after "taken to be".
+/// The registers each direct callee hands back, from the graph's
+/// evidence: the summaries of the callees' code
+/// ([`crate::callee_effects::CALLEE_PRESERVES_WARNING_PREFIX`]) and the
+/// stack probe's contract ([`crate::analysis::STACK_PROBE_WARNING_PREFIX`]),
+/// under which `sub rsp, rax` after the call subtracts what the function
+/// put in RAX: a fixed frame when that is a constant.
+fn kept_across_calls(graph: &FunctionGraph) -> Vec<(u64, Vec<String>)> {
+    let mut kept: Vec<(u64, Vec<String>)> = graph
+        .warnings
+        .iter()
+        .flat_map(|warning| {
+            crate::callee_effects::parse_warning(
+                crate::callee_effects::CALLEE_PRESERVES_WARNING_PREFIX,
+                warning,
+            )
+        })
+        .collect();
+    for (probe, roots) in crate::analysis::stack_probes(graph) {
+        let at = match kept.iter().position(|(callee, _)| *callee == probe) {
+            Some(at) => at,
+            None => {
+                kept.push((probe, Vec::new()));
+                kept.len() - 1
+            }
+        };
+        let registers = &mut kept[at].1;
+        for root in roots {
+            if !registers.contains(&root) {
+                registers.push(root);
+            }
+        }
+    }
+    kept
+}
+
 fn handler_by_data(warnings: &[String]) -> Option<(u64, super::hir::RuntimeHandler)> {
     use super::hir::RuntimeHandler;
     let provenance = warnings
@@ -169,7 +204,7 @@ fn handler_by_data(warnings: &[String]) -> Option<(u64, super::hir::RuntimeHandl
 /// is a tail call, or an unrecovered continuation where the decompiler
 /// cannot show it as one. Each is reported, or assumed and counted, where
 /// it occurs, so none of them makes the whole function partial.
-const ACCOUNTED_GRAPH_WARNINGS: [&str; 13] = [
+const ACCOUNTED_GRAPH_WARNINGS: [&str; 14] = [
     "unresolved indirect call at ",
     "unresolved indirect branch at ",
     "interrupt or exception at ",
@@ -181,6 +216,7 @@ const ACCOUNTED_GRAPH_WARNINGS: [&str; 13] = [
     crate::callee_effects::CALLEE_WRITES_WARNING_PREFIX,
     crate::callee_effects::CALLEE_OVERWRITES_PRESERVED_WARNING_PREFIX,
     crate::x86_32_abi::CALLEE_STACK_WARNING_PREFIX,
+    crate::analysis::STACK_PROBE_WARNING_PREFIX,
     // Evidence about the function's language handler, not a gap.
     crate::analysis::HANDLER_PROVENANCE_PREFIX,
     // The detached traversal of an x86-64 ELF function's landing pads: each
@@ -266,16 +302,7 @@ impl GraphSideInfo {
             go_tail_targets: Vec::new(),
             darwin_stack_checks: Default::default(),
             terminal_noreturn_zero_args: Vec::new(),
-            kept_across_calls: graph
-                .warnings
-                .iter()
-                .flat_map(|warning| {
-                    crate::callee_effects::parse_warning(
-                        crate::callee_effects::CALLEE_PRESERVES_WARNING_PREFIX,
-                        warning,
-                    )
-                })
-                .collect(),
+            kept_across_calls: kept_across_calls(graph),
             callee_outputs: graph
                 .warnings
                 .iter()

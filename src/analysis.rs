@@ -23,6 +23,13 @@ const MAX_INSTRUCTIONS_PER_BLOCK: usize = 256;
 const HARD_MAX_INSTRUCTIONS: usize = 250_000;
 const HARD_MAX_BLOCKS: usize = 20_000;
 const MAX_WARNINGS: usize = 128;
+/// Prefix of the warning that names a direct callee of an x86-64 PE
+/// function whose code is the Microsoft x64 stack probe
+/// (`libid::is_msvc_x64_stack_probe`): evidence about a callee, not a gap.
+/// Each callee is listed with the registers outside the convention's
+/// preserved set that the function names and the probe hands back, RAX
+/// always among them.
+pub const STACK_PROBE_WARNING_PREFIX: &str = "stack probe: ";
 /// Prefix of the warning that records why a call has no fallthrough edge.
 pub const NORETURN_WARNING_PREFIX: &str = "noreturn: ";
 /// The end of a no-return warning whose only evidence is the layout: a
@@ -1947,6 +1954,28 @@ fn append_go_panic_recovery(image: &Image, graph: &mut FunctionGraph, index: &Go
     push_warning(&mut graph.warnings, warning);
 }
 
+/// The direct callees a graph's [`STACK_PROBE_WARNING_PREFIX`] warnings
+/// name, each with the registers the function names that the probe hands
+/// back.
+pub fn stack_probes(graph: &FunctionGraph) -> Vec<(u64, Vec<String>)> {
+    graph
+        .warnings
+        .iter()
+        .flat_map(|warning| {
+            crate::callee_effects::parse_warning(STACK_PROBE_WARNING_PREFIX, warning)
+        })
+        .collect()
+}
+
+/// The direct callees a graph's [`STACK_PROBE_WARNING_PREFIX`] warnings
+/// name.
+pub fn stack_probe_targets(graph: &FunctionGraph) -> BTreeSet<u64> {
+    stack_probes(graph)
+        .into_iter()
+        .map(|(target, _)| target)
+        .collect()
+}
+
 /// Record which registers outside the image convention's preserved set
 /// each direct callee hands back unchanged (see [`crate::callee_effects`]),
 /// for the registers this function's own instructions name. The summary is
@@ -2025,6 +2054,27 @@ fn annotate_callee_preserves(
             || (root.starts_with('x')
                 && aarch64_callee_register(root).is_some_and(|register| arm & (1 << register) != 0))
     };
+    // The Microsoft x64 stack probe hands back every register and the
+    // stack pointer as they were (`libid::is_msvc_x64_stack_probe`): RAX,
+    // the size `sub rsp, rax` subtracts after the call, and every other
+    // volatile register this function names.
+    let mut probes = BTreeMap::new();
+    if convention == CallConvention::MicrosoftX64 {
+        for &target in &targets {
+            if crate::libid::is_msvc_x64_helper(
+                image,
+                target,
+                crate::libid::MsvcX64Helper::StackProbe,
+            ) {
+                let registers: Vec<String> = ["rax", "rcx", "rdx", "r8", "r9", "r10", "r11"]
+                    .into_iter()
+                    .filter(|root| *root == "rax" || named(root))
+                    .map(str::to_owned)
+                    .collect();
+                probes.insert(target, registers);
+            }
+        }
+    }
     let mut kept = BTreeMap::new();
     let mut written = BTreeMap::new();
     let mut overwrites = BTreeMap::new();
@@ -2078,6 +2128,7 @@ fn annotate_callee_preserves(
         (CALLEE_PRESERVES_WARNING_PREFIX, &kept),
         (CALLEE_WRITES_WARNING_PREFIX, &written),
         (CALLEE_OVERWRITES_PRESERVED_WARNING_PREFIX, &overwrites),
+        (STACK_PROBE_WARNING_PREFIX, &probes),
     ] {
         for warning in crate::callee_effects::warnings(prefix, summaries) {
             push_warning(&mut graph.warnings, warning);
