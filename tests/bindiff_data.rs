@@ -456,7 +456,10 @@ fn named_pairs(
     view: &str,
     extra: &[&str],
 ) -> Vec<(String, String)> {
-    let (old_names, new_names) = (symbols(old), symbols(new));
+    // A stripped build (`_les_`) is named by the build it was linked
+    // with symbols from (`_le_`): the same addresses.
+    let named = |path: &str| symbols(&path.replace("_les_", "_le_"));
+    let (old_names, new_names) = (named(old), named(new));
     let mut args = vec!["diff", old, new, "--view", view, "--limit", "256"];
     args.extend_from_slice(extra);
     let answer = zword(store, &args);
@@ -595,7 +598,15 @@ fn a_thread_local_variable_is_compared_by_which_it_is_and_its_initial_value() {
     let scratch = Scratch::new("bindiff-data-tls");
     let store = scratch.0.join("store");
     for optimisation in ["O0", "O2"] {
-        for model in ["gd_{}.so", "ie_{}.so", "ld_{}.so", "le_{}.elf"] {
+        for model in [
+            "gd_{}.so",
+            "ie_{}.so",
+            "ld_{}.so",
+            "desc_{}.so",
+            "ldesc_{}.so",
+            "le_{}.elf",
+            "les_{}.elf",
+        ] {
             let build =
                 |edit: &str| fixture(&format!("tls_{optimisation}_{}", model.replace("{}", edit)));
             let base = build("base");
@@ -603,15 +614,21 @@ fn a_thread_local_variable_is_compared_by_which_it_is_and_its_initial_value() {
             // The same build: the reader pairs, and is never changed.
             let same = named_pairs(&store, &base, &base, "changed", &[]);
             assert!(same.is_empty(), "{case}: {same:?}");
-            // Another variable read, or another initial value: never
+            // Another variable read, or another initial value, of a
+            // variable or of an element read with an index: never
             // identical, with names or without.
-            for edit in ["tread", "tval"] {
+            for (edit, reader) in [
+                ("tread", "t_tls"),
+                ("tval", "t_tls"),
+                ("tz", "t_zero"),
+                ("tarr", "t_arr"),
+            ] {
                 let new = build(edit);
                 for extra in [&[][..], &["--no-names"][..]] {
                     let identical = named_pairs(&store, &base, &new, "identical", extra);
                     assert!(
-                        !identical.iter().any(|(old, _)| old == "t_tls"),
-                        "{case} {edit} {extra:?}: t_tls is identical"
+                        !identical.iter().any(|(old, _)| old == reader),
+                        "{case} {edit} {extra:?}: {reader} is identical"
                     );
                 }
             }

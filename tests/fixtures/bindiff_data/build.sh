@@ -39,14 +39,18 @@ for o in O0 O2; do
 done
 # Thread-local variables read in each model: general-dynamic (gd),
 # initial-exec (ie) and local-dynamic (ld) shared objects, a local-exec
-# (le) executable; EDIT_tread reads another variable, EDIT_tval changes
-# an initial value.
+# (le) executable, stripped too (les), and descriptors (desc, ldesc for
+# hidden variables); EDIT_tread reads another variable, EDIT_tval and
+# EDIT_tz change an initial value, EDIT_tarr an element of an array.
 Z="zig cc -target x86_64-linux-gnu -fno-sanitize=all -g0 -nostdlib -Wl,--build-id=none"
 for o in O0 O2; do
-  for e in base tread tval; do
+  for e in base tread tval tz tarr; do
     $Z -$o -fPIC -shared -DEDIT_$e -o tls_${o}_gd_$e.so tls_def.c tls_use.c
     $Z -$o -fPIC -shared -ftls-model=initial-exec -DEDIT_$e -o tls_${o}_ie_$e.so tls_def.c tls_use.c
     $Z -$o -fPIC -shared -ftls-model=local-dynamic -DEDIT_$e -o tls_${o}_ld_$e.so tls_local.c
+    $Z -$o -fPIC -shared -mtls-dialect=gnu2 -DEDIT_$e -o tls_${o}_desc_$e.so tls_def.c tls_use.c
+    $Z -$o -fPIC -shared -mtls-dialect=gnu2 -DEDIT_$e -o tls_${o}_ldesc_$e.so tls_local.c
     $Z -$o -fno-pic -static -ftls-model=local-exec -DEDIT_$e -o tls_${o}_le_$e.elf tls_def.c tls_use.c tls_exe.c
+    $Z -$o -fno-pic -static -ftls-model=local-exec -Wl,-s -DEDIT_$e -o tls_${o}_les_$e.elf tls_def.c tls_use.c tls_exe.c
   done
 done
