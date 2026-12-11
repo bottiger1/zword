@@ -379,18 +379,9 @@ fn shipped_sets_name_a_static_musl_program_once_applied() {
     // malloc calls a function longer than the 64 bytes the set records of
     // it: another function with the same first bytes would match too.
     assert!(!names.contains(&"malloc"), "{names:?}");
-    // free reads a thread-local variable: that field cannot be confirmed,
-    // so its match is only evidence.
-    assert!(!names.contains(&"free"), "{names:?}");
-    let all = zword(&store, &["libsig-matches", &id, "--all"]);
-    assert!(
-        all["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["name"] == "free" && row["tentative"] == true),
-        "{all}"
-    );
+    // free reads a thread-local variable: the static program's
+    // thread-local block confirms it.
+    assert!(names.contains(&"free"), "{names:?}");
     assert!(
         matches["sets"]
             .as_array()

@@ -78,11 +78,35 @@ fn now_ms() -> u64 {
 }
 
 /// The image's bytes for the matcher.
-struct ImageMemory<'a>(&'a Image, crate::decompile::callees::CalleeNames);
+struct ImageMemory<'a>(
+    &'a Image,
+    crate::decompile::callees::CalleeNames,
+    crate::image::BaseAndTls,
+    HashMap<u64, String>,
+);
 
 impl Memory for ImageMemory<'_> {
+    fn image_base(&self) -> u64 {
+        self.2.0
+    }
+
+    fn tls_block(&self) -> Option<matcher::TlsBlock> {
+        let (start, init, size, thread_pointer) = self.2.1?;
+        Some(matcher::TlsBlock {
+            start,
+            init,
+            size,
+            thread_pointer,
+        })
+    }
+
+    /// The import a table binds the slot to, or the symbol a loader-bound
+    /// slot's dynamic relocation names (data imports too).
     fn import_slot(&self, address: u64) -> Option<String> {
-        self.1.slot(address).map(str::to_owned)
+        self.1
+            .slot(address)
+            .or_else(|| self.3.get(&address).map(String::as_str))
+            .map(str::to_owned)
     }
 
     fn code(&self, address: u64, len: usize) -> Option<Vec<u8>> {
@@ -433,6 +457,8 @@ pub fn apply(session: &Session<'_>, options: &ApplyOptions) -> Result<Value> {
     let memory = ImageMemory(
         &image,
         crate::decompile::callees::CalleeNames::build(&image, None),
+        image.base_and_tls(),
+        image.elf_symbol_slots(1 << 20),
     );
     let (mut rows, counts, finished) =
         matcher::run(&matcher_index, &memory, &candidates, &names, &table, || {

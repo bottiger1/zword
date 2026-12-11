@@ -20,8 +20,9 @@ use sha2::{Digest, Sha256};
 
 use super::format::{
     Arch, Content, Field, FieldForm, MAX_ALIASES, MAX_CONTENT, MAX_FIELDS, MAX_FUNCTION_BYTES,
-    MAX_HEADER_ITEMS, MAX_REFS, MAX_SIGNATURES, MAX_STRING_REF, Mask, PREFIX_BYTES, RefKind,
-    Reference, SetHeader, SigSet, Signature, apply_masks, masked_hash, normalize_masks,
+    MAX_HEADER_ITEMS, MAX_POINTERS, MAX_REFS, MAX_SIGNATURES, MAX_STRING_REF, Mask, PREFIX_BYTES,
+    Pointer, RefKind, Reference, SetHeader, SigSet, Signature, apply_masks, masked_hash,
+    normalize_masks,
 };
 
 /// Bytes of one input file read at most.
@@ -524,6 +525,9 @@ struct Place<'data> {
     starts: Vec<u64>,
     /// Section byte ranges relocations set, sorted by start.
     relocated: Vec<(u64, u64)>,
+    /// What the section's address-sized relocations store, by offset: a
+    /// named symbol less the adjust, in a pointer form.
+    pointers: Vec<(u64, FieldForm, i64, String)>,
 }
 
 impl<'a, 'data> Places<'a, 'data> {
@@ -560,11 +564,15 @@ impl<'a, 'data> Places<'a, 'data> {
                 let section = file.section_by_index(index).ok()?;
                 let data = section.data().ok()?;
                 let mut relocated = Vec::new();
+                let mut pointers = Vec::new();
                 for (count, (offset, relocation)) in section.relocations().enumerate() {
                     // Bytes a relocation sets cannot all be known: a
                     // section with too many is not described.
                     if count >= MAX_RELOCATIONS {
                         return None;
+                    }
+                    if let Some(pointer) = data_pointer(file, format, data, offset, &relocation) {
+                        pointers.push(pointer);
                     }
                     let (start, bits) = relocation_mask(arch, format, raw_type(relocation.flags()))
                         .unwrap_or((0, Vec::new()));
@@ -572,12 +580,14 @@ impl<'a, 'data> Places<'a, 'data> {
                     relocated.push((from, from.saturating_add(bits.len() as u64)));
                 }
                 relocated.sort_unstable();
+                pointers.sort_unstable_by_key(|pointer| pointer.0);
                 Some(Place {
                     kind: section.kind(),
                     size: section.size(),
                     data,
                     starts: all.get(&index).cloned().unwrap_or_default(),
                     relocated,
+                    pointers,
                 })
             })
             .as_ref()
@@ -594,8 +604,8 @@ impl<'a, 'data> Places<'a, 'data> {
             | SectionKind::ReadOnlyData
             | SectionKind::ReadOnlyDataWithRel
             | SectionKind::ReadOnlyString => false,
-            SectionKind::Data => true,
-            SectionKind::UninitializedData => {
+            SectionKind::Data | SectionKind::Tls => true,
+            SectionKind::UninitializedData | SectionKind::UninitializedTls => {
                 let end = Self::end(place, offset, size);
                 let count = u32::try_from(end.checked_sub(offset)?).ok()?;
                 return (count > 0).then_some(Content::Zero(count));
@@ -619,11 +629,28 @@ impl<'a, 'data> Places<'a, 'data> {
                 (!set).then_some(*byte)
             })
             .collect();
-        bytes.iter().any(Option::is_some).then_some(Content::Bytes {
+        let pointers: Vec<Pointer> = place
+            .pointers
+            .iter()
+            .filter(|(at, form, _, _)| *at >= offset && at + form.width() as u64 <= end)
+            .filter(|(at, form, _, _)| {
+                let from = (at - offset) as usize;
+                bytes[from..from + form.width()].iter().all(Option::is_none)
+            })
+            .take(MAX_POINTERS)
+            .map(|(at, form, adjust, target)| Pointer {
+                offset: (at - offset) as u32,
+                form: *form,
+                adjust: *adjust,
+                target: target.clone(),
+            })
+            .collect();
+        (bytes.iter().any(Option::is_some) || !pointers.is_empty()).then_some(Content::Bytes {
             writable,
             bytes,
             // A size past u32 is not known.
             size: u32::try_from(whole).ok(),
+            pointers,
         })
     }
 
@@ -640,6 +667,46 @@ impl<'a, 'data> Places<'a, 'data> {
         };
         next.min(place.size)
     }
+}
+
+/// What a relocation in data stores, when it is an address of a named
+/// symbol: (offset, form, adjust, name), the place being the symbol's
+/// start, so that the stored value less the symbol's address is `-adjust`.
+fn data_pointer(
+    file: &object::File<'_>,
+    format: &str,
+    data: &[u8],
+    offset: u64,
+    relocation: &object::Relocation,
+) -> Option<(u64, FieldForm, i64, String)> {
+    let RelocationTarget::Symbol(index) = relocation.target() else {
+        return None;
+    };
+    let symbol = file.symbol_by_index(index).ok()?;
+    if symbol.kind() == SymbolKind::Section {
+        return None;
+    }
+    let name = symbol
+        .name()
+        .ok()
+        .filter(|name| !name.is_empty() && !name.starts_with(".L") && name.len() <= 4096)?;
+    let at = usize::try_from(offset).ok()?;
+    let implicit = |width: usize| -> Option<i64> {
+        let field = data.get(at..at.checked_add(width)?)?;
+        Some(match width {
+            8 => i64::from_le_bytes(field.try_into().ok()?),
+            _ => i64::from(i32::from_le_bytes(field.try_into().ok()?)),
+        })
+    };
+    let (form, addend) = match (format, raw_type(relocation.flags())) {
+        ("elf", Some(1)) => (FieldForm::Abs64, relocation.addend()),
+        ("elf", Some(10)) => (FieldForm::Abs32, relocation.addend()),
+        ("coff", Some(1)) => (FieldForm::Abs64, implicit(8)?),
+        ("coff", Some(2)) => (FieldForm::Abs32, implicit(4)?),
+        ("coff", Some(3)) => (FieldForm::Rva32, implicit(4)?),
+        _ => return None,
+    };
+    Some((offset, form, addend.checked_neg()?, name.to_owned()))
 }
 
 /// What the relocated field at `at` of `body` addresses, for an exact
@@ -680,12 +747,15 @@ fn field(
         ("elf", Some(10)) => (FieldForm::Abs32, relocation.addend(), Some(0)),
         ("elf", Some(1)) => (FieldForm::Abs64, relocation.addend(), Some(0)),
         ("elf", Some(9 | 41 | 42)) => (FieldForm::Got, relocation.addend(), None),
+        ("elf", Some(23)) => (FieldForm::TpOff32, relocation.addend(), Some(0)),
         ("coff", Some(typ @ 4..=9)) => {
             let extra = i64::from(typ) - 4;
             (FieldForm::Pc32, implicit(4)? - 4 - extra, Some(4 + extra))
         }
         ("coff", Some(1)) => (FieldForm::Abs64, implicit(8)?, Some(0)),
         ("coff", Some(2)) => (FieldForm::Abs32, implicit(4)?, Some(0)),
+        ("coff", Some(3)) => (FieldForm::Rva32, implicit(4)?, Some(0)),
+        ("coff", Some(11)) => (FieldForm::SecRel32, implicit(4)?, Some(0)),
         _ => return None,
     };
     let name = symbol

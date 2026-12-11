@@ -267,6 +267,10 @@ struct MachoCleanupIndex {
     data_in_code: Vec<Range<u64>>,
 }
 
+/// An image's RVA base and static thread-local block (see
+/// [`Image::base_and_tls`]).
+pub(crate) type BaseAndTls = (u64, Option<(u64, u64, u64, u64)>);
+
 /// One loader-bound import slot of an ELF or Mach-O image (see
 /// [`Image::import_slots`]). File offsets locate the table rows read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3426,6 +3430,124 @@ impl Image {
     /// configuration directory names (`SecurityCookie`, at offset 88 of
     /// `IMAGE_LOAD_CONFIG_DIRECTORY64` in `winnt.h`), when the directory is
     /// long enough to hold it and the field is set.
+    /// The address the image's RVAs are relative to (a PE image's
+    /// preferred base; 0 elsewhere) and its static thread-local block as
+    /// (address of the initialisation image, its length, the block's
+    /// length, the thread pointer's distance past the block's start for an
+    /// ELF image), for an x86-64 ELF or PE image that declares one.
+    pub(crate) fn base_and_tls(&self) -> BaseAndTls {
+        self.read_base_and_tls().unwrap_or((0, None))
+    }
+
+    /// Every pointer slot an x86-64 ELF image's dynamic relocations bind
+    /// to an undefined symbol (`GLOB_DAT`, `JUMP_SLOT`, `64`), by slot
+    /// address, read in full past the relative relocations that come first;
+    /// at most `limit`.
+    pub(crate) fn elf_symbol_slots(&self, limit: usize) -> std::collections::HashMap<u64, String> {
+        self.read_elf_symbol_slots(limit).unwrap_or_default()
+    }
+
+    fn read_elf_symbol_slots(
+        &self,
+        limit: usize,
+    ) -> Result<std::collections::HashMap<u64, String>> {
+        use object::{Object, ObjectSymbol, ObjectSymbolTable, RelocationFlags, RelocationTarget};
+        let mut slots = std::collections::HashMap::new();
+        if self.info.format != "elf" || self.info.architecture != "x86_64" {
+            return Ok(slots);
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object::File::Elf64(image) = object::File::parse(&bounded)? else {
+            return Ok(slots);
+        };
+        let (Some(relocations), Some(symbols)) =
+            (image.dynamic_relocations(), image.dynamic_symbol_table())
+        else {
+            return Ok(slots);
+        };
+        for (address, relocation) in relocations {
+            if slots.len() >= limit {
+                break;
+            }
+            let RelocationFlags::Elf { r_type } = relocation.flags() else {
+                continue;
+            };
+            if !matches!(r_type.0, 1 | 6 | 7) || relocation.addend() != 0 {
+                continue;
+            }
+            let RelocationTarget::Symbol(index) = relocation.target() else {
+                continue;
+            };
+            let Ok(symbol) = symbols.symbol_by_index(index) else {
+                continue;
+            };
+            if symbol.is_undefined()
+                && let Ok(name) = symbol.name()
+                && !name.is_empty()
+            {
+                slots.insert(address, name.to_owned());
+            }
+        }
+        Ok(slots)
+    }
+
+    fn read_base_and_tls(&self) -> Result<BaseAndTls> {
+        use object::read::elf::ProgramHeader;
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        Ok(match object::File::parse(&bounded)? {
+            object::File::Elf64(image) => {
+                let endian = image.endian();
+                let tls = image
+                    .elf_program_headers()
+                    .iter()
+                    .find(|header| header.p_type(endian) == object::elf::PT_TLS)
+                    .map(|header| {
+                        let size = header.p_memsz(endian);
+                        let align = header.p_align(endian).max(1);
+                        (
+                            header.p_vaddr(endian),
+                            header.p_filesz(endian).min(size),
+                            size,
+                            size.div_ceil(align).saturating_mul(align),
+                        )
+                    });
+                (0, tls)
+            }
+            object::File::Pe64(image) => {
+                let endian = object::LittleEndian;
+                let base = image.nt_headers().optional_header.image_base.get(endian);
+                let tls = image
+                    .data_directories()
+                    .get(pe::IMAGE_DIRECTORY_ENTRY_TLS)
+                    .filter(|tls| tls.virtual_address.get(endian) != 0)
+                    .and_then(|tls| {
+                        let bytes = image
+                            .section_table()
+                            .pe_data_at(&bounded, tls.virtual_address.get(endian))?;
+                        let word = |at: usize| -> Option<u64> {
+                            Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
+                        };
+                        let (start, end) = (word(0)?, word(8)?);
+                        let zero = u32::from_le_bytes(bytes.get(32..36)?.try_into().ok()?);
+                        let init = end.checked_sub(start)?;
+                        Some((start, init, init.checked_add(u64::from(zero))?, 0))
+                    });
+                (base, tls)
+            }
+            _ => (0, None),
+        })
+    }
+
     pub(crate) fn pe_security_cookie(&self) -> Option<u64> {
         self.read_pe_security_cookie().ok().flatten()
     }
