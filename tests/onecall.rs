@@ -2933,6 +2933,10 @@ fn return_types_the_code_leaves_open_are_not_proven() {
             ],
         ),
         (
+            "stored_sysv_gcc.so",
+            &[("poke", "proven", ""), ("keep", "proven", "")],
+        ),
+        (
             "hidden_elf.so",
             &[(
                 "make",
