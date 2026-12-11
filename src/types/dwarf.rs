@@ -1361,6 +1361,8 @@ struct RawDef {
     enumerators: Vec<(String, Attr<'static>)>,
     target: Option<RefOrSig>,
     cut: bool,
+    /// The linkage name of the first member function it declares.
+    member_linkage: Option<String>,
 }
 
 struct RawGlobal {
@@ -2092,6 +2094,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     enumerators: Vec::new(),
                     target,
                     cut: false,
+                    member_linkage: None,
                 });
                 if kind != DefKind::Typedef {
                     frame.def = Some(self.defs.len() - 1);
@@ -2270,6 +2273,16 @@ impl<'a, 'l> Ctx<'a, 'l> {
                         if let Some(n) = &own {
                             let q = self.qualified(n);
                             self.note_scope(d, u, &q);
+                        }
+                        // A member function the type declares: its linkage
+                        // name spells the type as mangled.
+                        if let Some(di) = parent.def
+                            && self.defs[di].member_linkage.is_none()
+                        {
+                            self.defs[di].member_linkage = self
+                                .rd
+                                .name(u, attrs, at::LINKAGE_NAME)
+                                .or_else(|| self.rd.name(u, attrs, at::MIPS_LINKAGE_NAME));
                         }
                     }
                 }
@@ -2796,6 +2809,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
             td.size = rd.size;
             td.align = rd.align;
             td.declaration_only = rd.decl;
+            td.member_linkage = rd.member_linkage;
             if rd.kind == DefKind::Typedef || rd.kind == DefKind::Enum {
                 if rd.target.is_some() || rd.kind == DefKind::Typedef {
                     td.target = Some(self.ty_opt(rd.target, 0));
@@ -3574,6 +3588,15 @@ fn same_def(a: &TypeDef, b: &TypeDef) -> bool {
         && a.target == b.target
         && a.declaration_only == b.declaration_only
         && a.pack == b.pack
+        && mangled_scope(a) == mangled_scope(b)
+}
+
+/// The type as its member functions' linkage names spell it (`U<1l>` where
+/// the name says `U<1>`): two types of one name and layout differ when it
+/// differs. None when it is not known.
+fn mangled_scope(def: &TypeDef) -> Option<Option<String>> {
+    let linkage = def.member_linkage.as_deref()?;
+    Some(crate::classes::demangle::itanium_symbol(linkage).and_then(|symbol| symbol.scope))
 }
 
 #[cfg(test)]
