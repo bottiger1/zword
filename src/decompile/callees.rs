@@ -1772,6 +1772,12 @@ impl CalleeSource for CalleeNames {
             == Some(0xcc)
     }
 
+    fn declared_end(&self, entry: u64) -> Option<u64> {
+        self.reads
+            .as_ref()
+            .and_then(|reads| reads.declared_end(entry))
+    }
+
     fn start(&self, address: u64) -> Option<calls::Start> {
         let Some(entry) = self.functions.get(&address) else {
             // A stub or function of another image of a dyld cache.

@@ -1111,6 +1111,19 @@ impl StoredReads {
         self.image()?.read_code(address, 1).ok()?.first().copied()
     }
 
+    /// The end the image's tables declare for the function at `entry`: a
+    /// sized symbol or unwind row, else the range of its ELF frame
+    /// description.
+    pub(super) fn declared_end(&self, entry: u64) -> Option<u64> {
+        let image = self.image()?;
+        image
+            .function_extents()
+            .get(&entry)
+            .copied()
+            .flatten()
+            .or_else(|| image.unwind_facts().ranges.get(&entry).copied())
+    }
+
     fn image(&self) -> Option<&Image> {
         self.image
             .get_or_init(|| {

@@ -25,6 +25,7 @@ proven return type, except the counter-cases at the end.
 | `wrap.dll` | 0x180001000 | `jmp [__imp_puts]` | a `void` wrapper that tail-calls `puts` is the import stub's jump, which takes the import's name and prototype |
 | `leaf.dll` | `install` | a store, then a jump to a leaf at a 4-byte boundary after `int3` (MSVC `/O1`), with no unwind entry | the leaf sets RAX for its own return |
 | `adjacent.dll` | `vi` | two stores, then `jmp` to the very next address, where the linker placed the leaf `zz_geti` (no `int3` between) | the leaf sets RAX for its own return |
+| `tail.dll` | `vc`, `vd` | `cmp; mov; jg zz_geti; ret`, and stores then `jmp zz_getj` to the very next address | the unnamed leaves, past each function's own code and entered only by its jump, set RAX for their own returns |
 | `pair_gcc.so` (gcc 13.3) | `r_ll`, `r_dd` | `lea rax, ...; lea rdx, ...; ret`, and `mulsd xmm1; addsd xmm0; ret` | System V returns `struct { long a, b; }` in RAX:RDX and `struct { double x, y; }` in XMM0:XMM1; the text shows one register |
 | `hidden_elf.so` (assembled) | `make` | `mov rcx, rdi; ...; call blend; mov rax, rcx; ret` | a result returned in memory, its pointer kept in RCX across a leaf the IR does not summarize: the text shows no value, yet RAX holds one |
 

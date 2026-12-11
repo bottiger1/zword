@@ -5350,8 +5350,14 @@ impl Printer<'_> {
                     // XMM0's value, under the type its writer's width gives.
                     line.text
                         .push_str(if target.is_some() { ", " } else { " " });
-                    // A System V return whose XMM0 may be no result.
-                    if emit::float_return_uncertain(function, values) {
+                    // A System V return whose XMM0 may be no result, or
+                    // half of a two-register one.
+                    if emit::float_return_uncertain(function, values)
+                        || function
+                            .return_claim
+                            .as_ref()
+                            .is_some_and(super::return_type::Claim::pair)
+                    {
                         line.text.push_str("/*?*/ ");
                     }
                     let header = self.header_lane.filter(|_| self.floats);
@@ -7269,12 +7275,10 @@ impl Printer<'_> {
         }
         // A return type the code alone does not decide: the header claims
         // none (`return_type::Claim::mark`).
-        if function
-            .return_claim
-            .as_ref()
-            .is_some_and(|claim| claim.mark)
-            && (float_lanes.is_empty() || integer_returns || returns == "void")
-        {
+        if function.return_claim.as_ref().is_some_and(|claim| {
+            claim.mark
+                && (float_lanes.is_empty() || integer_returns || returns == "void" || claim.pair())
+        }) {
             line.text.push_str("/*?*/ ");
         }
         let returns = match float_lanes.first() {
