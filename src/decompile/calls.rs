@@ -3151,6 +3151,29 @@ pub fn entry_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Opt
     }
 }
 
+/// Whether `value` is an address on the stack at an offset not proved: not
+/// an entry stack offset itself, but a sum or difference with one among
+/// its parts. A sum too deep to follow counts as one.
+fn unplaced_stack_address(function: &Function, value: ValueId, sp: VarId) -> bool {
+    let mut work = vec![value];
+    let mut visited = 0;
+    while let Some(id) = work.pop() {
+        visited += 1;
+        if visited > 64 {
+            return true;
+        }
+        if entry_stack_offset(function, id, sp).is_some() {
+            return true;
+        }
+        if let Some(Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b)) =
+            function.values.get(id as usize).map(|value| &value.op)
+        {
+            work.extend([*a, *b]);
+        }
+    }
+    false
+}
+
 /// Stack bytes the function itself reads back or whose address it uses as
 /// a value. A slot among them is a local, not an outgoing argument.
 pub(crate) struct Frame {
@@ -3161,6 +3184,9 @@ pub(crate) struct Frame {
     load_states: Vec<ValueId>,
     /// Entry-relative offsets whose address is used as a value.
     escaped: BTreeSet<i64>,
+    /// The lowest entry-relative offset to which a part that is not a
+    /// constant is added: every byte from there up may be reached.
+    indexed: Option<i64>,
 }
 
 impl Frame {
@@ -3177,6 +3203,16 @@ impl Frame {
             .is_some()
     }
 
+    /// Whether an address of the slot is used as a value, or a stack
+    /// address plus a variable part may reach it: the slot may be read or
+    /// written other than as an outgoing argument.
+    fn reached(&self, offset: i64, bytes: i64) -> bool {
+        self.escapes_slot(offset, bytes)
+            || self
+                .indexed
+                .is_some_and(|base| offset.saturating_add(bytes) > base)
+    }
+
     pub(crate) fn new(function: &Function, sp: VarId) -> Self {
         Self::without(function, sp, &HashSet::new())
     }
@@ -3190,6 +3226,7 @@ impl Frame {
             loaded: Vec::new(),
             load_states: Vec::new(),
             escaped: BTreeSet::new(),
+            indexed: None,
         };
         let escape = |frame: &mut Self, id: ValueId| {
             if let Some(offset) = entry_stack_offset(function, id, sp)
@@ -3222,6 +3259,17 @@ impl Frame {
                 Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b)
                     if matches!(function.value(*b).op, Op::Const(_))
                         || matches!(function.value(*a).op, Op::Const(_)) => {}
+                // A stack address plus a variable part reaches the bytes
+                // above it, not only the address itself.
+                Op::Bin(BinaryOp::Add, a, b) => {
+                    for operand in [*a, *b] {
+                        if let Some(offset) = entry_stack_offset(function, operand, sp) {
+                            frame.indexed =
+                                Some(frame.indexed.map_or(offset, |base| base.min(offset)));
+                        }
+                        escape(&mut frame, operand);
+                    }
+                }
                 op => op.for_each_operand(|operand| escape(&mut frame, operand)),
             }
         }
@@ -3237,7 +3285,7 @@ impl Frame {
     /// no use of it.
     fn passes_only(&self, function: &Function, store: ValueId, offset: i64, bytes: i64) -> bool {
         let end = offset.saturating_add(bytes);
-        !self.escapes_slot(offset, bytes)
+        !self.reached(offset, bytes)
             && !self
                 .loaded
                 .iter()
@@ -3256,7 +3304,7 @@ impl Frame {
             .loaded
             .iter()
             .any(|&(start, bytes)| start < end && offset < start.saturating_add(bytes))
-            && !self.escapes_slot(offset, bytes)
+            && !self.reached(offset, bytes)
     }
 }
 
@@ -4617,7 +4665,7 @@ impl SlotWalk<'_> {
                         }
                     }
                 }
-            } else if self.mips_o32 {
+            } else if self.mips_o32 || unplaced_stack_address(function, *addr, self.frame.sp) {
                 // An unproved address could change any earlier stack argument.
                 break;
             }

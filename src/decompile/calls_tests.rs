@@ -2466,6 +2466,84 @@ fn a_stack_argument_every_path_stores_alike_is_shown() {
     assert!(dropped(&output), "{printed}");
 }
 
+/// `[rsp + rax*8 + displacement]`: a stack address at an offset no
+/// constant gives.
+fn indexed_stack(displacement: i64) -> crate::ir::EffectiveAddress {
+    use crate::decompile::ssa_build::tests::slice;
+    let mut parts = based("rsp", displacement).into_parts();
+    parts.index = Some(slice("rax", 0, 64));
+    parts.scale = 8;
+    crate::ir::EffectiveAddress::from(parts)
+}
+
+/// [`joined_slot_call`] storing 5 on both arms, with `effect` after the
+/// store of the first arm.
+fn joined_with(effect: Effect) -> FunctionIr {
+    use crate::decompile::ssa_build::tests::instruction;
+    let mut ir = joined_slot_call(5, 5);
+    let arm = &mut ir.blocks[1].instructions;
+    arm[1].address = 5;
+    arm.insert(1, instruction(4, LiftStatus::Exact, vec![effect]));
+    ir
+}
+
+#[test]
+fn a_store_at_an_unplaced_stack_offset_ends_what_the_slots_are_known_to_hold() {
+    let decompiled = |ir: FunctionIr| {
+        native_with(
+            ir,
+            "pe",
+            &StackReads {
+                stack: 0b1,
+                registers: 0b1111,
+            },
+        )
+    };
+    let dropped = |output: &crate::decompile::pipeline::Output| {
+        output.decompilation.unknowns.iter().any(|unknown| {
+            unknown
+                .reason
+                .starts_with("stack argument of a call is not rendered")
+        })
+    };
+    // Straight line: the slot holds 5, then a store through an index may
+    // overwrite it before the call.
+    let straight = |aliasing: bool| {
+        let mut effects = vec![adjust("rsp", -0x38), store(based("rsp", 0x20), constant(5))];
+        if aliasing {
+            effects.push(store(indexed_stack(0x20), constant(9)));
+        }
+        effects.extend([
+            set("r9", 4),
+            set("r8", 3),
+            set("rdx", 2),
+            set("rcx", 1),
+            call(CallConvention::MicrosoftX64, None),
+            adjust("rsp", 0x38),
+            ret(),
+        ]);
+        program(effects)
+    };
+    let output = decompiled(straight(false));
+    let printed = text(&output);
+    assert!(printed.contains("sub_9000(1, 2, 3, 4, 5)"), "{printed}");
+    let output = decompiled(straight(true));
+    let printed = text(&output);
+    assert!(!printed.contains("sub_9000(1, 2, 3, 4, 5)"), "{printed}");
+    assert!(dropped(&output), "{printed}");
+    // A join: both arms store 5, one then stores through an index.
+    let output = decompiled(joined_with(store(indexed_stack(0x20), constant(9))));
+    let printed = text(&output);
+    assert!(!printed.contains("sub_9000(1, 2, 3, 4, 5)"), "{printed}");
+    assert!(dropped(&output), "{printed}");
+    // A store through another pointer is no stack store.
+    let printed = text(&decompiled(joined_with(store(
+        based("rdx", 0x20),
+        constant(9),
+    ))));
+    assert!(printed.contains("sub_9000(1, 2, 3, 4, 5)"), "{printed}");
+}
+
 /// `sub_9000(1, 2, 3, 4, 5)` under Microsoft x64, then a load of the
 /// fifth argument's slot into RAX, after a store of 9 there when
 /// `rewrite`.
