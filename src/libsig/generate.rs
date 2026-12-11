@@ -11,7 +11,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use iced_x86::{Decoder, DecoderOptions, Instruction};
+use iced_x86::{Decoder, DecoderOptions, Instruction, OpKind};
 use object::{
     Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget, SectionIndex,
     SectionKind, SymbolKind, read::archive::ArchiveFile,
@@ -348,6 +348,16 @@ fn add_object(
         list.sort_by_key(|(offset, _)| *offset);
         relocations.insert(group.section, list);
     }
+    // The name each function start goes by, for calls the assembler
+    // resolved without a relocation.
+    let start_names: HashMap<(SectionIndex, u64), String> = groups
+        .iter()
+        .map(|group| {
+            let mut names = group.names.clone();
+            sort_names(&mut names);
+            ((group.section, group.address), names[0].1.clone())
+        })
+        .collect();
     for group in groups {
         if group.size == 0 {
             skip(counts, "no_size");
@@ -421,6 +431,21 @@ fn add_object(
             }
         }
         normalize_masks(&mut masks, group.size as u32);
+        if arch == Arch::X86_64
+            && let Some(list) = &mut fields
+        {
+            match resolved_branches(body, &masks, |offset| {
+                start_names
+                    .get(&(group.section, group.address.wrapping_add(offset)))
+                    .cloned()
+            }) {
+                Some(found) if list.len() + found.len() <= MAX_FIELDS => {
+                    list.extend(found);
+                    list.sort_by_key(|field| field.offset);
+                }
+                _ => fields = None,
+            }
+        }
         // Strings first, then calls, then data; one reference per target.
         refs.sort_by_key(|item: &Reference| {
             let rank = match item.kind {
@@ -435,13 +460,7 @@ fn add_object(
         refs.truncate(MAX_REFS);
         refs.sort_by_key(|item| item.offset);
         let mut names = group.names;
-        names.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then(a.1.starts_with('_').cmp(&b.1.starts_with('_')))
-                .then(a.1.len().cmp(&b.1.len()))
-                .then(a.1.cmp(&b.1))
-        });
-        names.dedup_by(|a, b| a.1 == b.1);
+        sort_names(&mut names);
         let mut names = names.into_iter().map(|(_, name)| name);
         let name = names.next().expect("a group has a name");
         let aliases: Vec<String> = names.take(MAX_ALIASES).collect();
@@ -800,6 +819,64 @@ fn raw_type(flags: RelocationFlags) -> Option<u32> {
         RelocationFlags::Coff { typ } => Some(u32::from(typ.0)),
         _ => None,
     }
+}
+
+/// A function's names, the one it goes by first: global before weak before
+/// local, then without a leading `_`, then shortest.
+fn sort_names(names: &mut Vec<(u8, String)>) {
+    names.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.starts_with('_').cmp(&b.1.starts_with('_')))
+            .then(a.1.len().cmp(&b.1.len()))
+            .then(a.1.cmp(&b.1))
+    });
+    names.dedup_by(|a, b| a.1 == b.1);
+}
+
+/// Fields for the direct calls and jumps out of x86-64 `body` that the
+/// assembler resolved (a static function in the same section): no
+/// relocation masks their displacement. Each names the function it
+/// reaches, `name_at` giving the name at a section offset from the
+/// body's start. `None` when one cannot be described: a short jump out of
+/// the body, or a target that is no function start.
+fn resolved_branches(
+    body: &[u8],
+    masks: &[Mask],
+    name_at: impl Fn(u64) -> Option<String>,
+) -> Option<Vec<Field>> {
+    let masked = |at: u64| {
+        masks.iter().any(|mask| {
+            at >= u64::from(mask.offset) && at < u64::from(mask.offset) + mask.bits.len() as u64
+        })
+    };
+    let mut decoder = Decoder::with_ip(64, body, 0, DecoderOptions::NONE);
+    let mut instruction = Instruction::default();
+    let mut out = Vec::new();
+    while decoder.can_decode() {
+        decoder.decode_out(&mut instruction);
+        if instruction.op_count() == 0
+            || instruction.op0_kind() != OpKind::NearBranch64
+            || instruction.near_branch_target() < body.len() as u64
+        {
+            continue;
+        }
+        let end = instruction.next_ip();
+        if instruction.len() < 5 {
+            return None;
+        }
+        let at = end - 4;
+        if (at..end).any(masked) {
+            continue;
+        }
+        out.push(Field {
+            form: FieldForm::Pc32,
+            offset: u32::try_from(at).ok()?,
+            adjust: 4,
+            content: None,
+            target: Some(name_at(instruction.near_branch_target())?),
+        });
+    }
+    Some(out)
 }
 
 /// Start and end of each instruction of a linear decode of `body`.

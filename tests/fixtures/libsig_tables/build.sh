@@ -24,7 +24,15 @@ for copy in 0 1; do
     gcc -O2 -fno-pie -no-pie -DCOPYONLY=$copy prog10.c lib10.a -o $out.elf
     strip $out.elf
 done
+gcc -O2 -fno-pie -c lib13.c -o lib13.o
+gcc -O2 -fno-pie -c lib13a.c -o lib13a.o
+rm -f lib13.a; ar rcs lib13.a lib13.o lib13a.o
+for copy in 0 1; do
+    out=prog13-copy; [ $copy = 1 ] && out=prog13
+    gcc -O2 -fno-pie -no-pie -DCOPY=$copy prog13.c prog13x.c lib13.a -o $out.elf
+    strip $out.elf
+done
 cl /nologo /c /O2 /GS- lib9.c
 lib /nologo lib9.obj
 cl /nologo /O2 /GS- prog9.c lib9.lib
-rm -f lib6.o lib8.o lib10.o lib9.obj prog9.obj
+rm -f lib6.o lib8.o lib10.o lib13.o lib13a.o lib9.obj prog9.obj

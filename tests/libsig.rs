@@ -977,6 +977,10 @@ fn tables_of_other_functions_do_not_confirm_a_copy() {
         // Tables equal in their first 64 bytes, different after.
         ("prog10.elf", "lib10.a", &["lib_lookup"]),
         ("prog10-copy.elf", "lib10.a", &["lib_lookup"]),
+        // A call the assembler resolved, to a static helper over another
+        // callee.
+        ("prog13.elf", "lib13.a", &["lib_entry"]),
+        ("prog13-copy.elf", "lib13.a", &["lib_entry"]),
     ] {
         let (_, _, listed) = fixture_matches(&scratch, "libsig_tables", program, library);
         let rows = listed["rows"].as_array().unwrap();
@@ -992,6 +996,13 @@ fn tables_of_other_functions_do_not_confirm_a_copy() {
                     .is_some_and(|row| row["exact"] != true && row["shown"] != true),
                 "{program} {name}: {listed}"
             );
+            // The library's own code, through its static helper.
+            if program == "prog13.elf" {
+                assert!(
+                    found.len() == 2 && found[1]["exact"] == true,
+                    "{program} {name}: {listed}"
+                );
+            }
         }
     }
 }

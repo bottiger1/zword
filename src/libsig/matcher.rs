@@ -10,6 +10,7 @@ use std::{
     sync::Arc,
 };
 
+use iced_x86::{Decoder, DecoderOptions, Instruction, OpKind};
 use serde::{Deserialize, Serialize};
 
 use super::format::{Arch, MAX_FUNCTION_BYTES, RefKind, SigSet, Signature, masked_hash};
@@ -76,6 +77,9 @@ pub struct Index {
     canonical: HashMap<String, String>,
     /// The sets' data records by name (`None`: two sets disagree).
     data: HashMap<String, Option<super::format::Content>>,
+    /// Name (and alias) to the set and object file of each signature
+    /// defining it.
+    definers: HashMap<String, Vec<(u16, String)>>,
     pub signatures: usize,
     pub too_short: usize,
 }
@@ -99,6 +103,7 @@ impl Index {
             groups: Vec::new(),
             canonical: HashMap::new(),
             data: HashMap::new(),
+            definers: HashMap::new(),
             signatures: 0,
             too_short: 0,
         };
@@ -128,6 +133,14 @@ impl Index {
                         .canonical
                         .entry(normalize(name).to_owned())
                         .or_insert_with(|| canonical.clone());
+                    let definers = index
+                        .definers
+                        .entry(normalize(name).to_owned())
+                        .or_default();
+                    let definer = (set_index, signature.member.clone());
+                    if !definers.contains(&definer) {
+                        definers.push(definer);
+                    }
                 }
                 if signature.solid_bytes() < MIN_SOLID_BYTES {
                     index.too_short += 1;
@@ -354,6 +367,38 @@ struct Hit {
     /// x86-64: code (not padding, not another start) follows the
     /// signature's last byte, so the function is longer than the signature.
     continues: bool,
+    /// x86-64: a direct call or jump leaves the body through a displacement
+    /// no field describes (one the assembler resolved), so the code's
+    /// bytes do not say what it calls.
+    escapes: bool,
+}
+
+/// Whether a direct call or jump in x86-64 `body` leaves it through a
+/// displacement that no 32-bit field describes.
+fn escaping_branch(body: &[u8], fields: Option<&[super::format::Field]>) -> bool {
+    let mut decoder = Decoder::with_ip(64, body, 0, DecoderOptions::NONE);
+    let mut instruction = Instruction::default();
+    while decoder.can_decode() {
+        decoder.decode_out(&mut instruction);
+        if instruction.op_count() == 0
+            || instruction.op0_kind() != OpKind::NearBranch64
+            || instruction.near_branch_target() < body.len() as u64
+        {
+            continue;
+        }
+        // A 32-bit displacement ends the instruction.
+        let end = instruction.next_ip();
+        let described = instruction.len() >= 5
+            && fields.is_some_and(|fields| {
+                fields
+                    .iter()
+                    .any(|field| field.form.width() == 4 && u64::from(field.offset) + 4 == end)
+            });
+        if !described {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the bytes after a matched body begin padding or a function: int3,
@@ -412,13 +457,16 @@ pub fn run(
                     .map(|(entry, bytes)| {
                         let (loaded, signature) = index.signature(entry);
                         let end = address.saturating_add(u64::from(signature.len));
-                        let continues = loaded.set.header.arch == Some(Arch::X86_64)
+                        let x86 = loaded.set.header.arch == Some(Arch::X86_64);
+                        let continues = x86
                             && starts.binary_search(&end).is_err()
                             && !x86_boundary(memory.code(end, 8).as_deref());
+                        let escapes = x86 && escaping_branch(&bytes, signature.fields.as_deref());
                         Hit {
                             entry,
                             bytes,
                             continues,
+                            escapes,
                         }
                     })
                     .collect(),
@@ -685,9 +733,14 @@ fn fields_verdict(
     if arch != Arch::X86_64 || !fields_cover_masks(signature, fields) {
         return Verdict::Unknown;
     }
-    let mut verdict = Verdict::Holds;
+    let mut verdict = if hit.escapes {
+        Verdict::Unknown
+    } else {
+        Verdict::Holds
+    };
     for field in fields {
-        let check = |target| field_check(index, memory, target, field, holding, own_names);
+        let check =
+            |target| field_check(index, memory, target, field, hit.entry, holding, own_names);
         let found = match field_target(address, &hit.bytes, field) {
             None => Verdict::Unknown,
             Some(Place::At(target)) => check(target),
@@ -857,6 +910,7 @@ fn field_check(
     memory: &dyn Memory,
     target: u64,
     field: &super::format::Field,
+    from: u32,
     holding: &HashMap<u64, Vec<u32>>,
     own_names: &HashMap<u64, Vec<String>>,
 ) -> Verdict {
@@ -883,12 +937,27 @@ fn field_check(
             index.same_name(name, expected)
                 || (slot.as_deref() == Some(name) && import_name(expected) == name)
         };
+        // A function the field's own object file defines (a static one
+        // too, which other objects may name alike) is that object's.
+        let (from_set, _) = index.entries[from as usize];
+        let (_, from_signature) = index.signature(from);
+        let own = index
+            .definers
+            .get(normalize(expected))
+            .is_some_and(|definers| {
+                definers
+                    .iter()
+                    .any(|(set, member)| *set == from_set && *member == from_signature.member)
+            });
         let confirmed = holding.get(&target).is_some_and(|entries| {
             entries.iter().any(|&entry| {
                 let (_, signature) = index.signature(entry);
-                std::iter::once(&signature.name)
-                    .chain(&signature.aliases)
-                    .any(|name| index.same_name(name, expected))
+                (!own
+                    || (index.entries[entry as usize].0 == from_set
+                        && signature.member == from_signature.member))
+                    && std::iter::once(&signature.name)
+                        .chain(&signature.aliases)
+                        .any(|name| index.same_name(name, expected))
             })
         });
         if confirmed || have.iter().any(|name| named(name)) {
@@ -1314,9 +1383,23 @@ mod tests {
 
     /// A function body: 40 distinct bytes with a `call rel32` at 10 and a
     /// `lea rdi, [rip+disp]` field at 20.
+    /// 40 bytes of code, different for each tag: a call at 9 (its
+    /// displacement at 10) and a 32-bit immediate at 20, no other branch
+    /// out of the body.
     fn body(tag: u8) -> Vec<u8> {
-        let mut body: Vec<u8> = (0..40u8).map(|byte| byte.wrapping_mul(7) ^ tag).collect();
-        body[9] = 0xe8;
+        let mut body = Vec::new();
+        let imm = |at: u8| at.wrapping_mul(7) ^ tag;
+        body.extend([0xb8, imm(1), imm(2), imm(3), imm(4)]);
+        body.extend([0xb0, imm(6), 0xb0, imm(8)]);
+        // Calling its own start until a test writes the displacement.
+        body.push(0xe8);
+        body.extend((-14i32).to_le_bytes());
+        body.extend([0xb0, imm(15), 0xb0, imm(17), 0x90]);
+        body.extend([0xb8, imm(20), imm(21), imm(22), imm(23)]);
+        for at in (24..38).step_by(2) {
+            body.extend([0xb0, imm(at + 1)]);
+        }
+        body.extend([0x90, 0xc3]);
         body
     }
 
@@ -1489,6 +1572,59 @@ mod tests {
     /// table with the recorded bytes, `outer` calls `inner`. The code of
     /// `inner` addressing another table is refuted, and a caller of a
     /// start that is not exact is not exact either.
+    #[test]
+    fn a_call_the_assembler_resolved_is_checked_through_its_field() {
+        use crate::libsig::format::{Field, FieldForm};
+        // inner at 0x1000; outer at 0x1040 calls it with a displacement no
+        // relocation set: a literal part of outer's signature.
+        let mut inner_body = vec![0x90; 32];
+        inner_body[..4].copy_from_slice(&[0x8d, 0x04, 0x3f, 0x48]);
+        inner_body[31] = 0xc3;
+        let mut outer_body = vec![0x90; 32];
+        outer_body[9] = 0xe8;
+        outer_body[10..14].copy_from_slice(&(0x1000i32 - 0x104e).to_le_bytes());
+        outer_body[31] = 0xc3;
+        let mut data = vec![0u8; 0x80];
+        data[..32].copy_from_slice(&inner_body);
+        data[0x40..0x60].copy_from_slice(&outer_body);
+        let memory = Bytes { base: 0x1000, data };
+        let call = Field {
+            form: FieldForm::Pc32,
+            offset: 10,
+            adjust: 4,
+            content: None,
+            target: Some("inner".into()),
+        };
+        let outer_exact = |signatures: Vec<Signature>| {
+            let index = Index::new(vec![set(signatures)], Arch::X86_64);
+            let (rows, _, _) = run(
+                &index,
+                &memory,
+                &[0x1000, 0x1040],
+                &HashMap::new(),
+                &HashMap::new(),
+                || true,
+            );
+            let at = |address: u64| rows.iter().find(|row| row.address == address).unwrap();
+            assert!(at(0x1000).exact, "{:?}", at(0x1000));
+            at(0x1040).exact
+        };
+        let mut inner = signature("inner", &inner_body, Vec::new(), Vec::new());
+        inner.fields = Some(Vec::new());
+        let mut outer = signature("outer", &outer_body, Vec::new(), Vec::new());
+        // A set written before such calls were recorded: no field.
+        outer.fields = Some(Vec::new());
+        assert!(!outer_exact(vec![inner.clone(), outer.clone()]));
+        outer.fields = Some(vec![call]);
+        assert!(outer_exact(vec![inner.clone(), outer.clone()]));
+        // The callee is the one outer's object defines: another object's
+        // function of that name at the place does not confirm it.
+        let mut own = signature("inner", &[0xcc; 32], Vec::new(), Vec::new());
+        own.fields = Some(Vec::new());
+        inner.member = "u.o".into();
+        assert!(!outer_exact(vec![inner, own, outer]));
+    }
+
     #[test]
     fn exact_matches_check_every_field_and_callees_recursively() {
         use crate::libsig::format::{Content, Field, FieldForm};
