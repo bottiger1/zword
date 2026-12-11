@@ -423,6 +423,8 @@ fn stack_slots_loaded_past_their_low_32_bits_are_wide() {
     ]);
     let found = reads(&ir, CallConvention::MicrosoftX64);
     assert_eq!(found.stack_wide, 0b110);
+    // Every load is past the low 16 bits of its slot.
+    assert_eq!(found.stack_wide_narrow, [0b111, 0b111]);
     // An exit to a destination the body does not know may read every slot
     // the body did not store; a tail jump to a body without an answer may
     // too.
@@ -455,11 +457,54 @@ fn stack_slots_loaded_past_their_low_32_bits_are_wide() {
     .into_iter()
     .collect();
     let all = (1u32 << MAX_STACK_ARGUMENTS) - 1;
-    let widths = |entry| resolve_stack_widths(entry, |address| bodies.get(&address).cloned());
+    let widths = |entry| {
+        resolve_stack_widths(entry, |address| bodies.get(&address).cloned())
+            .map(|widths| widths as u32)
+    };
     assert_eq!(widths(0x10), Some(all & !1));
     assert_eq!(widths(0x20), Some(all));
     assert_eq!(widths(0x40), Some(all & !1));
     assert_eq!(widths(0x50), None);
+}
+
+#[test]
+fn stack_slots_loaded_only_in_their_low_bytes_are_narrow() {
+    use crate::decompile::ssa_build::tests::memory;
+    let load = |displacement: i64, bits: u16| Value::Read {
+        location: Box::new(memory(based("rsp", displacement), bits)),
+    };
+    // Microsoft x64: an 8-bit load of slot 0, a 16-bit load of slot 1, a
+    // 32-bit load of slot 2, a byte load of the second byte of slot 3.
+    let ir = program(vec![
+        write("rax", load(0x28, 8)),
+        write("rdx", load(0x30, 16)),
+        write("r8", load(0x38, 32)),
+        write("r9", load(0x41, 8)),
+        ret(),
+    ]);
+    let found = reads(&ir, CallConvention::MicrosoftX64);
+    assert_eq!(found.stack_wide, 0b1000);
+    assert_eq!(found.stack_wide_narrow, [0b1110, 0b1100]);
+    let widths = resolve_stack_widths(0x10, |_| Some(found.clone())).unwrap();
+    let within = |slot, bits| crate::decompile::callee_reads::stack_slot_within(widths, slot, bits);
+    assert!(within(0, 8) && within(0, 16) && within(0, 32));
+    assert!(!within(1, 8) && within(1, 16) && within(1, 32));
+    assert!(!within(2, 8) && !within(2, 16) && within(2, 32));
+    assert!(!within(3, 8) && !within(3, 16) && !within(3, 32));
+    // A slot not loaded is within every width; one an unknown exit may
+    // reach is within none.
+    assert!(within(4, 8));
+    let handed = BodyReads {
+        unknown_exit: true,
+        ..found
+    };
+    let widths = resolve_stack_widths(0x10, |_| Some(handed.clone())).unwrap();
+    assert!(!crate::decompile::callee_reads::stack_slot_within(
+        widths, 4, 8
+    ));
+    assert!(!crate::decompile::callee_reads::stack_slot_within(
+        widths, 0, 32
+    ));
 }
 
 #[test]

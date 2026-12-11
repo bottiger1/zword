@@ -412,12 +412,13 @@ pub trait CalleeSource {
         false
     }
 
-    /// The stack parameters of `convention` that the function of the image
-    /// at `address` may load more than the low 32 bits of, as a mask as for
-    /// `stack_argument_reads`: an upper bound (a slot loaded only through
-    /// a 32-bit load at its start is not in it; a slot the function may
-    /// hand on to code that is not known is). `None` when nothing is known.
-    fn stack_argument_widths(&self, _address: u64, _convention: CallConvention) -> Option<u32> {
+    /// The widths the function of the image at `address` loads its stack
+    /// parameters of `convention` at, packed as
+    /// `callee_reads::resolve_stack_widths` gives them: which slots it may
+    /// load past their low 32 bits, an upper bound (a slot the function
+    /// may hand on to code that is not known is one), and which it loads
+    /// only within their low 16 or 8 bits. `None` when nothing is known.
+    fn stack_argument_widths(&self, _address: u64, _convention: CallConvention) -> Option<u64> {
         None
     }
 
@@ -1962,10 +1963,10 @@ pub struct RecoveredCall {
     #[serde(skip)]
     pub(crate) narrow_stack: bool,
     /// The positions in `args` of stack arguments the caller wrote only
-    /// the low 32 bits of, which the callee reads no more of: the text
-    /// marks them `/*low 32*/`.
+    /// the low bits of (32, 16 or 8, beside each), which the callee reads
+    /// no more of: the text marks them `/*low 32*/`.
     #[serde(skip)]
-    pub(crate) low_stack: Vec<usize>,
+    pub(crate) low_stack: Vec<(usize, u32)>,
     /// The selector stub does not prove the method's full arity, but x0 is
     /// still its receiver. Keep that one observed input in the text.
     #[serde(skip)]
@@ -4502,8 +4503,8 @@ fn ordered_arguments(
 /// The position in `args` of the first stack argument (System V or
 /// Microsoft x64) whose value is narrower than its slot, unless the callee
 /// reads no more of it than was written: a declared parameter no wider than
-/// the store, or, for a 32-bit store, a direct callee whose loads of the
-/// slot take only its low 32 bits (`CalleeSource::stack_argument_widths`).
+/// the store, or a direct callee whose loads of the slot take only its low
+/// 8, 16 or 32 bits, as the store wrote (`CalleeSource::stack_argument_widths`).
 /// A store narrower than the slot leaves the bytes above it as they were,
 /// which nothing here knows. Also the positions before it that the second
 /// rule admits, which the text marks with the width the callee reads
@@ -4514,7 +4515,7 @@ fn narrow_stack_argument(
     args: &[RecoveredArg],
     prototype: Option<Prototype>,
     callees: &dyn CalleeSource,
-) -> (Option<usize>, Vec<usize>) {
+) -> (Option<usize>, Vec<(usize, u32)>) {
     use super::protos::{DataModel, RowId, TypeKind, by_row_id};
     let Some(convention) = site.convention else {
         return (None, Vec::new());
@@ -4569,8 +4570,9 @@ fn narrow_stack_argument(
             reads_address(function, site, convention)
                 .and_then(|address| callees.stack_argument_widths(address, convention))
         });
-        if bits == 32 && index < 32 && widths.is_some_and(|widths| widths & (1 << index) == 0) {
-            low.push(position);
+        if widths.is_some_and(|widths| super::callee_reads::stack_slot_within(widths, index, bits))
+        {
+            low.push((position, bits));
         } else {
             return (Some(position), low);
         }
@@ -4691,8 +4693,9 @@ fn first_slot_offset(
 /// finds in a slot the stores for this call leave unknown a value this
 /// function stored there for an earlier call: the destination may take it
 /// as an argument the text does not show. Walking back from the call
-/// through stores, joins and calls, each earlier call's own stored slots
-/// (`stack_slots`) are compared with this call's.
+/// through stores, joins and calls, each earlier direct call's own stored
+/// slots (`stack_slots`) are compared with this call's: a compiler that
+/// knows that callee's code may rely on it leaving them as they were.
 fn stale_stack_slots(
     function: &Function,
     site: &CallSite,
@@ -4736,6 +4739,13 @@ fn stale_stack_slots(
         };
         match &value.op {
             Op::Store { mem_in, .. } => work.push(*mem_in),
+            // A callee reached through a pointer is one no compiler sees
+            // into: the stack argument slots it was given are its own
+            // (Microsoft x64 and System V alike), so nothing a caller left
+            // there is still an argument after it returns.
+            Op::Call(earlier) if matches!(earlier.target, Target::Indirect { .. }) => {
+                work.push(earlier.mem);
+            }
             Op::Call(earlier) => {
                 calls += 1;
                 if calls > MAX_CALLS {

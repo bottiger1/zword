@@ -532,6 +532,91 @@ pub(crate) fn entry_held_at_calls(
     found
 }
 
+/// Before each instruction of `ir`, by its address: the XMM argument
+/// registers of `abi` that hold the function's entry value on every path
+/// to it, nothing having written them since the entry and every call
+/// between being one whose callee leaves them as they were (`kept`: by
+/// callee, or by the import slot a call goes through, the registers it
+/// keeps). Empty when the analysis does not settle.
+pub(crate) fn entry_held_before(
+    ir: &FunctionIr,
+    abi: Abi,
+    kept: &BTreeMap<u64, u8>,
+) -> BTreeMap<u64, u8> {
+    let all: u8 = ((1u16 << abi.arguments()) - 1) as u8;
+    let index: BTreeMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let mut held_in: Vec<Option<u8>> = vec![None; ir.blocks.len()];
+    if let Some(first) = held_in.first_mut() {
+        *first = Some(all);
+    }
+    let mut found = BTreeMap::new();
+    let mut settled = false;
+    for _ in 0..=MAX_PASSES {
+        let report = settled;
+        let mut changed = false;
+        for (position, block) in ir.blocks.iter().enumerate() {
+            let Some(mut held) = held_in[position] else {
+                continue;
+            };
+            for instruction in &block.instructions {
+                if report {
+                    found.insert(instruction.address, held);
+                }
+                match step(instruction, ir.schema_version, &Sites::NONE) {
+                    Step::Plain { writes, .. } => held &= !(writes as u8),
+                    Step::Call { .. } => {
+                        let target = instruction
+                            .effects
+                            .iter()
+                            .find_map(|effect| match effect {
+                                Effect::Call {
+                                    target: ControlTarget::Direct { address },
+                                }
+                                | Effect::AbiCall {
+                                    target: ControlTarget::Direct { address },
+                                    ..
+                                } => Some(*address),
+                                _ => None,
+                            })
+                            .or_else(|| call_slot(instruction));
+                        held &= target
+                            .and_then(|target| kept.get(&target))
+                            .copied()
+                            .unwrap_or(0);
+                    }
+                    Step::Unknown => held = 0,
+                }
+            }
+            for next in block
+                .successors
+                .iter()
+                .filter_map(|start| index.get(start).copied())
+            {
+                let merged = Some(held_in[next].map_or(held, |known| known & held));
+                if merged != held_in[next] {
+                    held_in[next] = merged;
+                    changed = true;
+                }
+            }
+        }
+        if report {
+            break;
+        }
+        if !changed {
+            settled = true;
+        }
+    }
+    if !settled {
+        found.clear();
+    }
+    found
+}
+
 /// List among `sites.returns` the returns that some path reaches with a
 /// value the function wrote to XMM0 before a direct call to one of `kept`,
 /// the callees known to leave XMM0 as it was: the register still holds

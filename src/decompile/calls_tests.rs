@@ -2380,7 +2380,7 @@ fn a_slot_stored_for_an_earlier_call_may_reach_a_destination_handed_the_stack() 
     // k(a, b, c, d, 5, 6) at 0x8000, then sub_9000(1, 2, 3, 4) with no
     // store of its own: the destination 0x9000 hands its stack on to may
     // take the 5 and 6 still in the slots.
-    let ir = |stores: bool| {
+    let earlier = |stores: bool, target: ControlTarget| {
         let mut effects = vec![adjust("rsp", -0x38)];
         if stores {
             effects.extend([
@@ -2390,7 +2390,7 @@ fn a_slot_stored_for_an_earlier_call_may_reach_a_destination_handed_the_stack() 
         }
         effects.extend([
             Effect::AbiCall {
-                target: ControlTarget::Direct { address: 0x8000 },
+                target,
                 convention: CallConvention::MicrosoftX64,
                 link_address: None,
                 go_evidence: None,
@@ -2405,8 +2405,19 @@ fn a_slot_stored_for_an_earlier_call_may_reach_a_destination_handed_the_stack() 
         ]);
         program(effects)
     };
+    let ir = |stores: bool| earlier(stores, ControlTarget::Direct { address: 0x8000 });
     let output = native_with(ir(true), "pe", &HandsOn);
     assert!(dropped(&output), "{}", text(&output));
+    // An earlier callee reached through a pointer owns the slots it was
+    // given: no compiler relies on what it leaves there.
+    let through = earlier(
+        true,
+        ControlTarget::Indirect {
+            value: load(based("rax", 0x28)),
+        },
+    );
+    let output = native_with(through, "pe", &HandsOn);
+    assert!(!dropped(&output), "{}", text(&output));
     // Nothing stored for the earlier call: no value of this function is
     // left in a slot.
     let output = native_with(ir(false), "pe", &HandsOn);
@@ -2428,6 +2439,8 @@ fn a_slot_stored_for_an_earlier_call_may_reach_a_destination_handed_the_stack() 
 struct Widths {
     stack: u32,
     wide: Option<u32>,
+    /// The slots loaded only within their low 8 bits.
+    narrow: u32,
 }
 
 impl CalleeSource for Widths {
@@ -2439,8 +2452,15 @@ impl CalleeSource for Widths {
         (address == 0x9000).then_some(self.stack)
     }
 
-    fn stack_argument_widths(&self, address: u64, _convention: CallConvention) -> Option<u32> {
-        self.wide.filter(|_| address == 0x9000)
+    fn stack_argument_widths(&self, address: u64, _convention: CallConvention) -> Option<u64> {
+        const ALL: u32 = (1 << MAX_STACK_ARGUMENTS) - 1;
+        self.wide.filter(|_| address == 0x9000).map(|wide| {
+            crate::decompile::callee_reads::pack_stack_widths(
+                wide,
+                ALL & !self.narrow,
+                ALL & !self.narrow,
+            )
+        })
     }
 }
 
@@ -2482,6 +2502,7 @@ fn a_stack_argument_written_in_part_is_shown_only_where_the_callee_reads_that_pa
     let output = decompiled(&Widths {
         stack: 0b11,
         wide: Some(0),
+        narrow: 0,
     });
     let printed = text(&output);
     assert!(
@@ -2496,10 +2517,12 @@ fn a_stack_argument_written_in_part_is_shown_only_where_the_callee_reads_that_pa
         &Widths {
             stack: 0b11,
             wide: Some(0b10),
+            narrow: 0,
         } as &dyn CalleeSource,
         &Widths {
             stack: 0b11,
             wide: None,
+            narrow: 0,
         },
         &NoCallees,
     ] {
@@ -2508,6 +2531,59 @@ fn a_stack_argument_written_in_part_is_shown_only_where_the_callee_reads_that_pa
         assert!(!printed.contains(", 6)"), "{printed}");
         assert!(dropped(&output), "{printed}");
     }
+}
+
+#[test]
+fn a_stack_argument_written_as_a_byte_is_shown_where_the_callee_reads_a_byte() {
+    use crate::decompile::ssa_build::tests::memory;
+    // sub_9000(1, 2, 3, 4, 5, 6) with `mov byte [rsp+0x28], 6`.
+    let ir = program(vec![
+        adjust("rsp", -0x38),
+        store(based("rsp", 0x20), constant(5)),
+        Effect::Write {
+            destination: memory(based("rsp", 0x28), 8),
+            value: Value::Constant { value: 6, bits: 8 },
+            zero_extend_upper: false,
+        },
+        set("r9", 4),
+        set("r8", 3),
+        set("rdx", 2),
+        set("rcx", 1),
+        call(CallConvention::MicrosoftX64, None),
+        adjust("rsp", 0x38),
+        ret(),
+    ]);
+    let decompiled = |narrow: u32| {
+        native_with(
+            ir.clone(),
+            "pe",
+            &Widths {
+                stack: 0b11,
+                wide: Some(0),
+                narrow,
+            },
+        )
+    };
+    let dropped = |output: &crate::decompile::pipeline::Output| {
+        output.decompilation.unknowns.iter().any(|unknown| {
+            unknown
+                .reason
+                .starts_with("stack argument of a call is not rendered")
+        })
+    };
+    let output = decompiled(0b10);
+    let shown = text(&output);
+    assert!(
+        shown.contains("sub_9000(1, 2, 3, 4, 5, /*low 8*/ 6)"),
+        "{shown}"
+    );
+    assert!(!dropped(&output), "{shown}");
+    // A callee that loads the slot at 32 bits takes bytes the caller did
+    // not write.
+    let output = decompiled(0);
+    let partial = text(&output);
+    assert!(!partial.contains(", 6)"), "{partial}");
+    assert!(dropped(&output), "{partial}");
 }
 
 /// `sub_9000(1, 2, 3, 4, 5, 6, 7, 8)` under System V when `registers`,
@@ -3154,21 +3230,32 @@ fn a_register_an_earlier_call_kept_may_stand_where_a_received_float_is_handed_on
     // A loc that may change RCX leaves nothing the call shows there.
     let output = decompiled(ir(false), &["xmm0"]);
     assert!(float_passthroughs(&output).is_empty(), "{}", text(&output));
+    // A loc that may change XMM0 leaves no float f received in it.
+    let output = decompiled(ir(false), &["rcx"]);
+    assert!(float_passthroughs(&output).is_empty(), "{}", text(&output));
 }
 
 #[test]
 fn a_received_float_under_an_integer_the_function_uses_for_itself_may_be_handed_on() {
     // f(x, b, s) { return g(x, b << s); } with x a double: RCX holds the
-    // shift count at the call, which f computed for the shift, and XMM0
-    // is untouched: the first argument may be XMM0.
+    // shift count at the call (x86 takes it in CL), and XMM0 is untouched:
+    // the first argument may be XMM0.
     let ir = |uses_rcx: bool| {
         let mut effects = Vec::new();
         if uses_rcx {
             effects.push(store(based("rsp", 8), read("rcx")));
         }
         effects.extend([
-            write("rcx", add(read("r8"), constant(1))),
-            write("rdx", add(read("rdx"), read("rcx"))),
+            write("rcx", read("r8")),
+            write(
+                "rdx",
+                Value::Binary {
+                    op: crate::ir::BinaryOp::X86ShiftLeft,
+                    left: Box::new(read("rdx")),
+                    right: Box::new(crate::decompile::ssa_build::tests::read_bits("rcx", 8)),
+                    bits: 64,
+                },
+            ),
             call(CallConvention::MicrosoftX64, None),
             ret(),
         ]);
@@ -3183,6 +3270,20 @@ fn a_received_float_under_an_integer_the_function_uses_for_itself_may_be_handed_
     );
     // f uses RCX's entry value itself: it received an integer there.
     let output = native_with(ir(true), "pe", &Unbound(false));
+    assert!(float_passthroughs(&output).is_empty(), "{}", text(&output));
+    // A value the caller computes and uses elsewhere too (an object whose
+    // method it calls) is set for the call: RCX is the argument there.
+    let output = native_with(
+        program(vec![
+            write("rcx", load(based("rdx", 8))),
+            write("rax", load(based("rcx", 0))),
+            write("rdx", constant(1)),
+            call(CallConvention::MicrosoftX64, None),
+            ret(),
+        ]),
+        "pe",
+        &Unbound(false),
+    );
     assert!(float_passthroughs(&output).is_empty(), "{}", text(&output));
 }
 

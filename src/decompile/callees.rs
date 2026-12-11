@@ -2024,7 +2024,7 @@ impl CalleeSource for CalleeNames {
         &self,
         address: u64,
         convention: crate::ir::CallConvention,
-    ) -> Option<u32> {
+    ) -> Option<u64> {
         let address = match self.bound_functions.get(&address) {
             Some(&function) => function,
             None if self.elf_slots.contains(&address)

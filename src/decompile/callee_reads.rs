@@ -107,6 +107,9 @@ pub struct BodyReads {
     /// of, by the same bits: a load wider than 32 bits, or one that does
     /// not start at the slot.
     pub stack_wide: u32,
+    /// As [`Self::stack_wide`], for loads past the low 8 and the low 16
+    /// bits of a slot.
+    pub stack_wide_narrow: [u32; 2],
     /// Whether some exit jumps through a pointer to a destination the body
     /// does not know, which may load any stack argument the body's caller
     /// wrote (the reads above are a lower bound there).
@@ -423,7 +426,15 @@ pub fn body_reads(
     result.forwarded = forwarded;
     moved.sort_unstable();
     result.moved = moved;
-    (result.stack, result.stack_stored, result.stack_wide) = stack_reads(function, convention);
+    (
+        result.stack,
+        result.stack_stored,
+        [
+            result.stack_wide_narrow[0],
+            result.stack_wide_narrow[1],
+            result.stack_wide,
+        ],
+    ) = stack_reads(function, convention);
     result.unknown_exit = unknown_exit;
     result.stack_forwarded = stack_forwarded(function, convention, tail_jumps);
     let floats = match convention {
@@ -767,17 +778,17 @@ fn stack_forwarded(
 
 /// The stack parameter slots of `convention` a built function loads and
 /// never stores (see [`BodyReads::stack`]), and those it stores.
-fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32, u32) {
+fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32, [u32; 3]) {
     let (Some(base), Some(root)) = (incoming_stack_base(convention), stack_pointer(convention))
     else {
-        return (0, 0, 0);
+        return (0, 0, [0; 3]);
     };
     let Some(sp) = function
         .vars
         .iter()
         .position(|var| matches!(&var.variable, Variable::Register { root: name } if name == root))
     else {
-        return (0, 0, 0);
+        return (0, 0, [0; 3]);
     };
     let offsets = entry_offsets(function, sp);
     let word = stack_argument_slot_bytes(convention);
@@ -787,8 +798,8 @@ fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32, u3
     // it reads goes back to the entry through stores that write other
     // bytes only.
     let mut fresh = 0u32;
-    // Slots a load reads more than the low 32 bits of.
-    let mut wide = 0u32;
+    // Slots a load reads more than the low 8, 16 and 32 bits of.
+    let mut wide = [0u32; 3];
     let slot_of = |addr: ValueId| {
         let relative = offsets
             .get(addr as usize)
@@ -807,13 +818,15 @@ fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32, u3
                 .and_then(|offset| offset.checked_sub(base))
         {
             let bytes = i64::from(value.bits.div_ceil(8)).max(1);
-            if relative % word != 0 || bytes > 4 {
-                let first = relative.div_euclid(word).max(0);
-                let last = (relative + bytes - 1)
-                    .div_euclid(word)
-                    .min(MAX_STACK_ARGUMENTS as i64 - 1);
-                for slot in first..=last {
-                    wide |= 1 << slot;
+            for (wide, low) in wide.iter_mut().zip([1, 2, 4]) {
+                if relative % word != 0 || bytes > low {
+                    let first = relative.div_euclid(word).max(0);
+                    let last = (relative + bytes - 1)
+                        .div_euclid(word)
+                        .min(MAX_STACK_ARGUMENTS as i64 - 1);
+                    for slot in first..=last {
+                        *wide |= 1 << slot;
+                    }
                 }
             }
         }
@@ -1461,8 +1474,8 @@ impl StoredReads {
     }
 
     /// The stack parameter slots of `convention` the function at `entry`
-    /// may load more than the low 32 bits of; see [`resolve_stack_widths`].
-    pub fn stack_argument_widths(&self, entry: u64, convention: CallConvention) -> Option<u32> {
+    /// may load past their low bits; see [`resolve_stack_widths`].
+    pub fn stack_argument_widths(&self, entry: u64, convention: CallConvention) -> Option<u64> {
         resolve_stack_widths(entry, |address| self.body(address, convention))
     }
 
@@ -1807,28 +1820,30 @@ pub fn resolve_stack_reads(
 /// has an exit to a destination it does not know, or where a function it
 /// jumps to has no answer or lies past the depth: an upper bound, unlike
 /// the reads. `None` when `entry` itself has no answer. At most
-/// [`MAX_BODIES`] bodies are asked.
+/// [`MAX_BODIES`] bodies are asked for each width.
+///
+/// Packed as [`pack_stack_widths`]: the slots past the low 32 bits in bits
+/// 0 to 31, and, from bit 32 and bit 48, the slots known to be loaded
+/// within their low 16 and low 8 bits ([`BodyReads::stack_wide_narrow`]
+/// inverted), so that an answer that knows only the 32-bit mask says no
+/// narrower slot is known.
 pub fn resolve_stack_widths(
     entry: u64,
     mut body: impl FnMut(u64) -> Option<BodyReads>,
-) -> Option<u32> {
+) -> Option<u64> {
     const ALL: u32 = (1 << MAX_STACK_ARGUMENTS) - 1;
-    let mut budget = MAX_BODIES;
-    let mut limited = |address: u64| {
-        budget = budget.checked_sub(1)?;
-        body(address)
-    };
     fn visit(
         entry: u64,
+        pick: fn(&BodyReads) -> u32,
         chain: &mut Vec<u64>,
         body: &mut dyn FnMut(u64) -> Option<BodyReads>,
     ) -> Option<u32> {
         let reads = body(entry)?;
         let own = ALL & !reads.stack_stored;
         if reads.unknown_exit {
-            return Some(own | reads.stack_wide);
+            return Some(own | pick(&reads));
         }
-        let mut mask = reads.stack_wide;
+        let mut mask = pick(&reads);
         if reads.stack_forwarded.is_empty() {
             return Some(mask);
         }
@@ -1840,12 +1855,42 @@ pub fn resolve_stack_widths(
             if chain.contains(&destination) {
                 continue;
             }
-            mask |= visit(destination, chain, body).unwrap_or(ALL) & own;
+            mask |= visit(destination, pick, chain, body).unwrap_or(ALL) & own;
         }
         chain.pop();
         Some(mask)
     }
-    visit(entry, &mut Vec::new(), &mut limited)
+    let mut resolve = |pick: fn(&BodyReads) -> u32| {
+        let mut budget = MAX_BODIES;
+        let mut limited = |address: u64| {
+            budget = budget.checked_sub(1)?;
+            body(address)
+        };
+        visit(entry, pick, &mut Vec::new(), &mut limited)
+    };
+    let wide = resolve(|reads| reads.stack_wide)?;
+    let wide16 = resolve(|reads| reads.stack_wide_narrow[1]).unwrap_or(ALL);
+    let wide8 = resolve(|reads| reads.stack_wide_narrow[0]).unwrap_or(ALL);
+    Some(pack_stack_widths(wide, wide16, wide8))
+}
+
+/// An answer of [`resolve_stack_widths`] from the slots loaded past their
+/// low 32, 16 and 8 bits.
+pub fn pack_stack_widths(wide32: u32, wide16: u32, wide8: u32) -> u64 {
+    const ALL: u32 = (1 << MAX_STACK_ARGUMENTS) - 1;
+    u64::from(wide32) | u64::from(!wide16 & ALL) << 32 | u64::from(!wide8 & ALL) << 48
+}
+
+/// Whether an answer of [`resolve_stack_widths`] says every load of stack
+/// parameter `slot` reads only within its low `bits` (8, 16 or 32) bits.
+pub fn stack_slot_within(widths: u64, slot: usize, bits: u32) -> bool {
+    slot < MAX_STACK_ARGUMENTS
+        && match bits {
+            32 => widths & (1 << slot) == 0,
+            16 => widths >> 32 & (1 << slot) != 0,
+            8 => widths >> 48 & (1 << slot) != 0,
+            _ => false,
+        }
 }
 
 /// Whether the function at `entry`, or one it jumps to in tail position

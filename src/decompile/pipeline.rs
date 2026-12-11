@@ -1966,11 +1966,14 @@ fn dropped_stack_arguments(
 /// still holds what the function received, and the position's integer
 /// argument is this function's own entry value, which the function only
 /// hands on; or, while the function never uses its own entry value of the
-/// position as an integer, a value its code uses for a purpose of its own
-/// (a shift count) or what an earlier call was handed in that register and
-/// left there. Past the
-/// positions shown, the first call leaves the XMM register of each as the
-/// function received it: the function is partial where it reads that
+/// position as an integer, the count of its own shift in RCX (x86 takes it
+/// in CL) or what an earlier call was handed in that register and left
+/// there. The XMM register counts as still holding what the function
+/// received only where nothing has written it on any path to the call and
+/// every call between is known to leave it (`entry_xmm`, by instruction
+/// address: `xmm_results::entry_held_before`). Past the positions shown,
+/// where the XMM register of a position still holds what the function
+/// received: the function is partial where it reads that
 /// register as a number itself, and the call is otherwise
 /// `RecoveredCall::float_unshown`. System V: XMM0 still holds what the function
 /// received (no call can come before this one, and the function does not
@@ -1988,6 +1991,7 @@ fn unknown_float_passthroughs(
     function: &mut hir::Function,
     table: &mut CallTable,
     callees: &dyn CalleeSource,
+    entry_xmm: &BTreeMap<u64, u8>,
 ) {
     use crate::decompile::hir::{ArgLoc, Op};
     let mut sites: Vec<(
@@ -2116,21 +2120,25 @@ fn unknown_float_passthroughs(
                 })
         };
         let integers = ["rcx", "rdx", "r8", "r9"];
+        // The XMM argument registers that hold the function's entry value
+        // at the call on every path (`xmm_results::entry_held_before`).
+        let held_xmm = |index: usize| {
+            function
+                .insns
+                .get(call.instruction as usize)
+                .and_then(|insn| entry_xmm.get(&insn.address))
+                .is_some_and(|held| held & (1 << index) != 0)
+        };
         let found = match convention {
             // Past the positions shown, an XMM register still holding what
-            // the function received may be an argument too: the call is
-            // the first, so nothing has changed it. The text says the call
+            // the function received may be an argument too: nothing has
+            // changed it since the entry. The text says the call
             // may take one (`RecoveredCall::float_unshown`), and the
             // function is partial when it read that register as a number.
             CallConvention::MicrosoftX64
                 if call.args.len() < 4
-                    && first()
                     && (call.args.len()..4).any(|index| {
-                        let kept = var_of(&format!("xmm{index}")).is_none_or(|xmm| {
-                            at_call(xmm).is_none_or(|value| {
-                                matches!(function.value(value).op, Op::LiveIn(held) if held == xmm)
-                            })
-                        });
+                        let kept = held_xmm(index);
                         let shown = var_of(integers[index]).is_some_and(shows);
                         kept && !shown && {
                             if !reads_float(index) {
@@ -2150,17 +2158,13 @@ fn unknown_float_passthroughs(
                     let Some(int) = var_of(root) else {
                         return false;
                     };
-                    // A register the function never names holds what it
-                    // received.
-                    let xmm = var_of(&format!("xmm{index}"));
                     let handed = at_call(int).filter(|&value| {
                         matches!(function.value(value).op, Op::LiveIn(held) if held == int)
                     });
-                    let float_kept = xmm.is_none_or(|xmm| {
-                        at_call(xmm).is_none_or(|value| {
-                            matches!(function.value(value).op, Op::LiveIn(held) if held == xmm)
-                        })
-                    });
+                    // XMM of the position still holds what the function
+                    // received on every path: nothing wrote it, and every
+                    // call between leaves it as it was (`kept_across_calls`).
+                    let float_kept = held_xmm(index);
                     // An integer the function never uses as one, so
                     // nothing says it received an integer there.
                     let unused = |value: hir::ValueId| {
@@ -2194,13 +2198,13 @@ fn unknown_float_passthroughs(
                                     || unused(id as hir::ValueId)
                             })
                     };
-                    // A value the function's code uses for a purpose of
-                    // its own (a shift count, a loop counter), while the
-                    // function never uses its own entry value of the
-                    // position as an integer: the register may be left
-                    // over from that use.
+                    // RCX holding a count the function's own shift takes,
+                    // which x86 requires in CL, while the function never
+                    // uses its own entry value of RCX as an integer: the
+                    // register may be set for the shift, not the call.
                     let reused = || {
-                        at_call(int).is_some_and(used)
+                        index == 0
+                            && at_call(int).is_some_and(|value| shift_count(function, value))
                             && function.values.iter().enumerate().all(|(id, entry)| {
                                 !matches!(entry.op, Op::LiveIn(held) if held == int)
                                     || unused(id as hir::ValueId)
@@ -2258,6 +2262,51 @@ fn unknown_float_passthroughs(
     for call in &mut table.calls {
         call.float_unshown = unshown.contains(&call.instruction);
     }
+}
+
+/// Whether `value` is the count of a shift or rotation (the count operand
+/// of an x86 shift), directly or through the cuts and masks a compiler
+/// makes of a count (`cl`, `& 0x3f`).
+fn shift_count(function: &hir::Function, value: hir::ValueId) -> bool {
+    use crate::decompile::hir::Op;
+    use crate::ir::BinaryOp;
+    let mut counts = vec![value];
+    let mut index = 0;
+    while index < counts.len() && counts.len() <= 8 {
+        let count = counts[index];
+        index += 1;
+        for (id, other) in function.values.iter().enumerate() {
+            match other.op {
+                Op::Bin(
+                    BinaryOp::X86ShiftLeft
+                    | BinaryOp::X86ShiftRight
+                    | BinaryOp::X86ShiftArithmeticRight
+                    | BinaryOp::ShiftLeft
+                    | BinaryOp::ShiftRight
+                    | BinaryOp::ShiftArithmeticRight
+                    | BinaryOp::RotateLeft
+                    | BinaryOp::RotateRight,
+                    _,
+                    by,
+                ) if by == count => return true,
+                Op::Bin(BinaryOp::And, a, b)
+                    if (a == count && matches!(function.value(b).op, Op::Const(_)))
+                        || (b == count && matches!(function.value(a).op, Op::Const(_))) =>
+                {
+                    counts.push(id as hir::ValueId);
+                }
+                Op::Ext { .. } | Op::Extract { .. } => {
+                    let mut operand = false;
+                    other.op.for_each_operand(|input| operand |= input == count);
+                    if operand {
+                        counts.push(id as hir::ValueId);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Whether `value` is an integer argument of a call other than `call`
@@ -3787,6 +3836,9 @@ pub(crate) fn native(
     let mut untrimmed = None;
     // The callees known to leave XMM0 as it was (`keep_floats_across_calls`).
     let mut xmm0_kept = BTreeSet::new();
+    // The XMM argument registers each callee is known to leave as they
+    // were, as bits (XMM0 to XMM3).
+    let mut xmm_kept: BTreeMap<u64, u8> = BTreeMap::new();
     if calls_pass {
         // Before construction, so that the stored IR is the one the HIR
         // was built from.
@@ -3808,6 +3860,21 @@ pub(crate) fn native(
                 .iter()
                 .filter(|(_, registers)| registers.iter().any(|root| root == "xmm0"))
                 .map(|(callee, _)| *callee)
+                .collect();
+            xmm_kept = side
+                .kept_across_calls
+                .iter()
+                .map(|(callee, registers)| {
+                    let bits = registers
+                        .iter()
+                        .filter_map(|root| {
+                            ["xmm0", "xmm1", "xmm2", "xmm3"]
+                                .iter()
+                                .position(|name| name == root)
+                        })
+                        .fold(0u8, |bits, index| bits | 1 << index);
+                    (*callee, bits)
+                })
                 .collect();
         }
     }
@@ -4141,7 +4208,12 @@ pub(crate) fn native(
                     );
                 }
                 dropped_stack_arguments(&mut function, &table, callees);
-                unknown_float_passthroughs(&mut function, &mut table, callees);
+                let entry_xmm = super::xmm_results::entry_held_before(
+                    &ir,
+                    super::xmm_results::Abi::Microsoft,
+                    &xmm_kept,
+                );
+                unknown_float_passthroughs(&mut function, &mut table, callees, &entry_xmm);
                 if profile.renders_constant_literals() {
                     table.constants = if profile.has_names() {
                         super::names::resolve(

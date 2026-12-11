@@ -3405,7 +3405,7 @@ mod callee_log {
         /// `CalleeSource::stack_argument_widths` answers, by function
         /// entry. Encoded last; the stack hand-ons are then written even
         /// when empty.
-        stack_widths: BTreeMap<u64, u32>,
+        stack_widths: BTreeMap<u64, u64>,
     }
 
     impl Extension {
@@ -3589,7 +3589,7 @@ mod callee_log {
                 let mut previous = entry;
                 for (&address, &mask) in &self.stack_widths {
                     push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
-                    push_varint(out, u64::from(mask));
+                    push_varint(out, mask);
                     previous = address;
                 }
             }
@@ -3918,9 +3918,7 @@ mod callee_log {
                 let mut previous = entry;
                 for _ in 0..count {
                     let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
-                    let mask = u32::try_from(input.varint()?).map_err(|_| {
-                        anyhow::anyhow!("callee answers have an invalid stack width")
-                    })?;
+                    let mask = input.varint()?;
                     ensure!(
                         widths.insert(address, mask).is_none(),
                         "callee answers repeat a stack width"
@@ -4433,7 +4431,7 @@ mod callee_log {
             self.extension.stack_hand_ons.contains(&address)
         }
 
-        fn stack_argument_widths(&self, address: u64, _convention: CallConvention) -> Option<u32> {
+        fn stack_argument_widths(&self, address: u64, _convention: CallConvention) -> Option<u64> {
             self.extension.stack_widths.get(&address).copied()
         }
     }
@@ -4826,7 +4824,7 @@ mod callee_log {
             answer
         }
 
-        fn stack_argument_widths(&self, address: u64, convention: CallConvention) -> Option<u32> {
+        fn stack_argument_widths(&self, address: u64, convention: CallConvention) -> Option<u64> {
             let answer = self.inner.stack_argument_widths(address, convention);
             if let Some(mask) = answer {
                 self.log
@@ -5376,10 +5374,10 @@ mod callee_log_tests {
                 &self,
                 address: u64,
                 _convention: crate::ir::CallConvention,
-            ) -> Option<u32> {
+            ) -> Option<u64> {
                 match address {
                     0x6000 => Some(0),
-                    0x9008 => Some(0b101),
+                    0x9008 => Some(0b101 | 1 << 50),
                     _ => None,
                 }
             }
@@ -5392,7 +5390,7 @@ mod callee_log_tests {
             })
         };
         let answers = ask(&recording);
-        assert_eq!(answers, [Some(0), None, Some(0b101)]);
+        assert_eq!(answers, [Some(0), None, Some(0b101 | 1 << 50)]);
         let log = recording.into_log();
         let bytes = log.encode(0x1000)?;
         let replay = CalleeLog::decode(&bytes, 0x1000)?;
