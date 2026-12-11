@@ -586,6 +586,10 @@ def value_from_bits(ctype, bits):
         return f"(({t})(uint128_t)({bits}))"
     if t.endswith("*"):
         return f"(({ctype})(uintptr_t)(uint64_t)({bits}))"
+    # A bool argument is the low byte of its register (System V and
+    # Microsoft x64 leave the rest unspecified).
+    if t in ("_Bool", "bool"):
+        return f"(({ctype})(uint8_t)({bits}))"
     return f"(({ctype})({bits}))"
 
 
@@ -1074,7 +1078,18 @@ def zword_text(zword_bin, store, image, name):
             shown, was = (re.split(r",\s*", side[side.index("(") + 1:side.rindex(")")])
                           for side in (n["shown"], n["was"]))
             if len(shown) == len(was):
-                for a, b in zip(shown, was):
+                # Floating-point parameters are the XMM registers in order,
+                # the others the rest in order (System V lists the integer
+                # registers first whatever the prototype's order).
+                def floating(decl):
+                    return re.match(r"\s*(const\s+)?(float|double)\s+\w+\s*$", decl) is not None
+
+                def xmm(decl):
+                    return re.search(r"\bxmm\d+\s*$", decl) is not None
+
+                pairs = (list(zip([a for a in shown if floating(a)], [b for b in was if xmm(b)]))
+                         + list(zip([a for a in shown if not floating(a)], [b for b in was if not xmm(b)])))
+                for a, b in pairs:
                     ma, mb = re.search(r"(\w+)\s*$", a), re.search(r"(\w+)\s*$", b)
                     if ma and mb and ma.group(1) != mb.group(1):
                         renames[ma.group(1)] = mb.group(1)

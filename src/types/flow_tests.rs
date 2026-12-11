@@ -74,7 +74,11 @@ pub(crate) fn stored(text: &str, site: Option<u64>) -> SourceLine {
             (TokenKind::Global, None)
         } else if text[..start].ends_with("->") {
             (TokenKind::Field, None)
-        } else if ["rdi", "rsi", "rdx", "rcx", "r8", "r9"].contains(&word) {
+        } else if ["rdi", "rsi", "rdx", "rcx", "r8", "r9"].contains(&word)
+            || word.strip_prefix("xmm").is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+            })
+        {
             (TokenKind::Param, None)
         } else if ["return", "if", "while", "do", "for", "else", "struct"].contains(&word) {
             (TokenKind::Keyword, None)

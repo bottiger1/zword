@@ -28,7 +28,12 @@
 //!   of another signedness is, and a frame slot that debug information
 //!   names like a parameter keeps its own name (`local_10 = n;`), read
 //!   through as the pointer type that reaches it
-//!   (`((struct holder *)local_10)->flags`);
+//!   (`((struct holder *)local_10)->flags`), as is a value the text
+//!   declares as an integer (`((struct holder *)v1)->flags`); a `float` or
+//!   `double` parameter is its XMM register (System V: the next one;
+//!   Microsoft x64: the one of its position), shown by its name where the
+//!   text reads the register as the value and as its bits where it reads
+//!   the bits (`(uint32_t)((uint128_t)__float_bits(f)) >> 0x17`);
 //! - a debug-info signature's name is shown for function tokens that have
 //!   no annotated name;
 //! - `p->field_N`, a field of a structure the struct-types layer inferred
@@ -981,16 +986,43 @@ impl Context<'_> {
     }
 
     /// The argument register of each parameter of `signature` passed in
-    /// one, with the parameter's index.
+    /// one, with the parameter's index: a `float` or `double` in its XMM
+    /// register on x86-64 (System V: the next one; Microsoft x64: the one
+    /// of its position).
     fn parameter_registers(&self, signature: &Signature) -> Vec<(&'static str, usize)> {
+        const XMM: [&str; 8] = [
+            "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+        ];
         let registers = store::argument_registers(&self.abi);
         let positional = self.abi.name.starts_with("win64") && !self.abi.name.contains("arm");
+        let x86 = matches!(self.abi.name, "sysv-x86_64" | "win64");
         let mut next = 0;
+        let mut next_float = 0;
         let mut out = Vec::new();
         for (index, (_, ty)) in signature.params.iter().enumerate() {
             let integer = integer_class(ty, &self.abi, &self.resolvers, 0);
             let slot = if positional { index } else { next };
             if !integer {
+                let scalar = matches!(
+                    self.strip(ty),
+                    Ty::Base {
+                        encoding: Encoding::Float,
+                        size: 4 | 8,
+                        ..
+                    }
+                );
+                if x86 && scalar {
+                    let register = if positional {
+                        XMM[..4].get(index)
+                    } else {
+                        next_float += 1;
+                        XMM.get(next_float - 1)
+                    };
+                    if let Some(register) = register {
+                        out.push((*register, index));
+                    }
+                    continue;
+                }
                 if positional {
                     continue;
                 }
@@ -1044,18 +1076,27 @@ impl Context<'_> {
         }
     }
 
-    /// `ident` shown as a pointer of its type `ty`: a frame slot the text
-    /// declares as an integer (`uint64_t local_10;`, where unoptimized
-    /// code keeps a pointer argument) is converted to it,
-    /// `((struct holder *)local_10)`.
+    /// `ident` shown as a pointer of its type `ty`: a frame slot or a
+    /// value the text declares as an integer (`uint64_t local_10;`, where
+    /// unoptimized code keeps a pointer argument; `uint64_t v1;` holding a
+    /// copy of one) is converted to it, `((struct holder *)local_10)`,
+    /// `((struct holder *)v1)->flags`.
     fn typed_base(&self, ident: &str, ty: Option<&Ty>) -> String {
         let shown = self.display(ident);
-        let slot = shown == ident && (ident.starts_with("local_") || ident.starts_with("home_"));
-        let integer = self
+        let value = ident
+            .strip_prefix('v')
+            .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()));
+        let slot =
+            shown == ident && (ident.starts_with("local_") || ident.starts_with("home_") || value);
+        // A value counts only as the text declares it.
+        let integer = match self
             .decls
             .get(ident)
             .and_then(|decl| decl.declared.as_ref())
-            .is_none_or(|declared| matches!(declared, fields::Declared::Integer(_)));
+        {
+            Some(declared) => matches!(declared, fields::Declared::Integer(_)),
+            None => !value,
+        };
         match ty.map(|ty| self.strip(ty)) {
             Some(Ty::Pointer { to, size, .. }) if slot && integer => {
                 let pointer = Ty::Pointer {
@@ -1315,6 +1356,12 @@ impl Context<'_> {
                     // An integer the prototype declares with another
                     // signedness or width than the text computes with is
                     // converted where the value it holds would differ.
+                    // A `float` or `double` the text reads as the bits of
+                    // its register (`uint128_t xmm0`) is shown as its bits.
+                    if let Some(edit) = self.float_use(start, original, &shown) {
+                        edits.push(edit);
+                        continue;
+                    }
                     if let Some(edit) = self.integer_use(text, start, original, &shown) {
                         edits.push(edit);
                         continue;
@@ -1414,6 +1461,43 @@ impl Context<'_> {
             start,
             end,
             text,
+            kind: "parameter",
+            was: ident.to_owned(),
+        })
+    }
+
+    /// The edit that shows the typed `float` or `double` parameter `ident`
+    /// (an XMM register) at `start` as the bits of `shown`, converted to
+    /// the integer type the stored text declares the register with, where
+    /// the text reads the register as bits (`uint128_t xmm0`):
+    /// `(uint32_t)((uint128_t)__float_bits(f)) >> 0x17`. Where the stored
+    /// text declares it as the value (`float xmm0`), the name alone is it.
+    fn float_use(&self, start: usize, ident: &str, shown: &str) -> Option<LineEdit> {
+        if !self.typed_params.contains(&ident) || !ident.starts_with("xmm") {
+            return None;
+        }
+        let ty = self.strip(&self.vars.get(ident)?.ty);
+        let bits = match ty {
+            Ty::Base {
+                encoding: Encoding::Float,
+                size: 4,
+                ..
+            } => "__float_bits",
+            Ty::Base {
+                encoding: Encoding::Float,
+                size: 8,
+                ..
+            } => "__double_bits",
+            _ => return None,
+        };
+        let spelled = self.stored_params.get(ident)?;
+        if !matches!(self.read_of(spelled)?, Read::Integer { .. }) {
+            return None;
+        }
+        Some(LineEdit {
+            start,
+            end: start + ident.len(),
+            text: format!("(({spelled}){bits}({shown}))"),
             kind: "parameter",
             was: ident.to_owned(),
         })
@@ -3320,6 +3404,147 @@ mod tests {
                 "}",
             ]
         );
+    }
+
+    /// The edits of `applied` applied to `texts`, the header left out.
+    fn edited(texts: &[&str], applied: &Applied) -> Vec<String> {
+        texts
+            .iter()
+            .zip(&applied.edits)
+            .skip(1)
+            .map(|(text, edits)| {
+                let mut out = String::new();
+                let mut last = 0;
+                for edit in edits {
+                    out.push_str(&text[last..edit.start]);
+                    out.push_str(&edit.text);
+                    last = edit.end;
+                }
+                out.push_str(&text[last..]);
+                out
+            })
+            .collect()
+    }
+
+    /// A value the text declares as an integer that holds a typed pointer
+    /// is read through as that pointer, as a frame slot is: the member
+    /// does not contradict the declaration.
+    #[test]
+    fn an_integer_value_holding_a_typed_pointer_is_converted() {
+        let set = set();
+        let texts = [
+            "uint64_t sub_1000(uint64_t rdi, uint32_t rsi) {",
+            "    uint64_t v1;",
+            "    v1 = rdi;",
+            "    *(uint32_t*)(v1 + 4) = rsi;",
+            "    return 0;",
+            "}",
+        ];
+        let lines: Vec<SourceLine> = texts
+            .iter()
+            .map(|text| crate::types::flow::tests::stored(text, None))
+            .collect();
+        let applied = apply(
+            &set,
+            &"a".repeat(64),
+            0x1000,
+            &"b".repeat(64),
+            &lines,
+            &[],
+            &lines,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            edited(&texts, &applied),
+            [
+                "    uint64_t v1;",
+                "    v1 = c;",
+                "    ((struct conn *)v1)->state = n;",
+                "    return 0;",
+                "}",
+            ]
+        );
+    }
+
+    /// A `float` or `double` parameter is its XMM register: by its name
+    /// where the text reads the register as the value (`float xmm0`), as
+    /// its bits where it reads the bits (`uint128_t xmm0`).
+    #[test]
+    fn a_typed_float_parameter_is_its_register() {
+        let mut set = set();
+        let abi = Abi::SYSV_X86_64;
+        for (entry_key, prototype) in [
+            ("0x2000", "long fbits(float f)"),
+            ("0x3000", "long fcmp(float f, long k)"),
+            ("0x4000", "long dmix(long a, double d, double e)"),
+        ] {
+            let (name, sig) = c::parse_prototype(
+                prototype,
+                &abi,
+                &crate::types::store::SetResolver::new(&set),
+            )
+            .unwrap();
+            set.insert_for_tests(
+                store::SIGNATURE,
+                entry_key,
+                entry(store::signature_to_json(Some(&name), &sig, store::DECLARED)),
+            );
+        }
+        for (address, texts, expected) in [
+            (
+                0x2000,
+                &[
+                    "uint64_t sub_2000(uint128_t xmm0) {",
+                    "    return (uint32_t)xmm0 >> 0x17;",
+                    "}",
+                ][..],
+                &[
+                    "    return (uint32_t)((uint128_t)__float_bits(f)) >> 0x17;",
+                    "}",
+                ][..],
+            ),
+            (
+                0x3000,
+                &[
+                    "uint64_t sub_3000(uint64_t rdi, float xmm0) {",
+                    "    return (uint8_t)((float)(int64_t)rdi > xmm0);",
+                    "}",
+                ][..],
+                &["    return (uint8_t)((float)(int64_t)k > f);", "}"][..],
+            ),
+            (
+                0x4000,
+                &[
+                    "uint64_t sub_4000(uint64_t rdi, uint128_t xmm0, double xmm1) {",
+                    "    return rdi + (xmm0 ^ 1) + (uint64_t)xmm1;",
+                    "}",
+                ][..],
+                &[
+                    "    return a + (((uint128_t)__double_bits(d)) ^ 1) + (uint64_t)e;",
+                    "}",
+                ][..],
+            ),
+        ] {
+            let lines: Vec<SourceLine> = texts
+                .iter()
+                .map(|text| crate::types::flow::tests::stored(text, None))
+                .collect();
+            let applied = apply(
+                &set,
+                &"a".repeat(64),
+                address,
+                &"b".repeat(64),
+                &lines,
+                &[],
+                &lines,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(edited(texts, &applied), expected, "{texts:?}");
+        }
     }
 
     /// Accesses through a variable the text declares as a typed pointer
