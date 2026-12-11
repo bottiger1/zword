@@ -191,6 +191,14 @@ pub struct Coverage {
     /// step drops are still counted. Absent when there are none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub goto_causes: BTreeMap<String, u32>,
+    /// The `switch` statements printed from equality chains rather than
+    /// from jump tables, for measurement. Absent when there are none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub chain_switches: u32,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
