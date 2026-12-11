@@ -671,6 +671,9 @@ struct Printer<'a> {
     assumes: Option<(usize, Vec<AssumedPart>)>,
     /// A folded call was not printed by its reader.
     fold_failed: bool,
+    /// The node list being printed is a `while`'s prelude: a call folded
+    /// at its end is read by the loop's test.
+    test_follows: bool,
     /// Types from known prototypes (`library_types`).
     types: Option<&'a super::library_types::Rendered<'a>>,
     /// The readable-text layer (`readable_text`): implicit conversions,
@@ -6277,6 +6280,7 @@ impl Printer<'_> {
                         Node::Label(block) => self.tree.label_used[*block as usize],
                         _ => true,
                     });
+                    let reader = reader.or(self.test_follows.then_some(usize::MAX));
                     let bound = binds
                         .iter()
                         .find_map(|&bind| self.tree.var(bind).map(|var| (bind, var)));
@@ -6418,7 +6422,14 @@ impl Printer<'_> {
                     body,
                 } => {
                     let (waiting, mark) = (self.hidden.len(), self.lines.len());
+                    let pending = self.folded.len();
+                    let outer = std::mem::replace(&mut self.test_follows, true);
                     self.nodes(prelude, indent);
+                    self.test_follows = outer;
+                    let into_test: Vec<ValueId> = self.folded[pending.min(self.folded.len())..]
+                        .iter()
+                        .map(|&(_, effect, _)| effect)
+                        .collect();
                     if self.record {
                         // What the prelude runs without printing is part of
                         // each test; what waited before the loop runs once.
@@ -6441,6 +6452,12 @@ impl Printer<'_> {
                     line.text.push_str(" (");
                     self.condition(&mut line, *cond);
                     line.text.push_str(") {");
+                    // A call folded into the test that the test did not
+                    // print fails the fold.
+                    let before = self.folded.len();
+                    self.folded
+                        .retain(|&(_, effect, _)| !into_test.contains(&effect));
+                    self.fold_failed |= self.folded.len() != before;
                     self.push(line);
                     self.block(body, indent + 1);
                     self.plain(indent, "}");
@@ -8126,7 +8143,7 @@ fn emit_with(
         profile.has_reloaded_selector(),
         summary.convention,
     );
-    let tree = emit::build_declared(
+    let mut tree = emit::build_declared(
         function,
         calls,
         summary.convention,
@@ -8167,6 +8184,20 @@ fn emit_with(
         }
     }
     let condensed = condense::plan(function, calls, &tree, summary.convention);
+    // `while (true) { v = f(); if (!v) break; ... }` is `while (f()) { ... }`
+    // when the plan folds the call into the test. The plain printing that
+    // follows a failed fold prints the tree as it was.
+    let tested = {
+        let quiet = |statement: &Stmt| {
+            condensed.silent(statement)
+                || matches!(statement, Stmt::Effect { value, .. } if condensed.folds(*value))
+        };
+        super::loop_tests::testable(&tree.nodes, &quiet).then(|| {
+            let mut nodes = tree.nodes.clone();
+            super::loop_tests::tested_with(&mut nodes, &quiet);
+            nodes
+        })
+    };
     let rendered = types.map(|types| types.for_tree(function, &tree));
     let in_buffer = |value| {
         rendered
@@ -8302,7 +8333,10 @@ fn emit_with(
     } else {
         vector::Vectors::default()
     };
-    let print = |hoisted: Vec<bool>, condensed: condense::Plan, vectors: vector::Vectors| {
+    let print = |hoisted: Vec<bool>,
+                 condensed: condense::Plan,
+                 vectors: vector::Vectors,
+                 nodes: &[Node]| {
         let memcmp = memcmp_compares(function, |result| tree.var(result).is_some());
         let mut printer = Printer {
             ir,
@@ -8348,6 +8382,7 @@ fn emit_with(
             condensed,
             folded: Vec::new(),
             fold_failed: false,
+            test_follows: false,
             top_declared: vec![false; tree.vars.len()],
             header_end: 0,
             assumes: None,
@@ -8411,17 +8446,17 @@ fn emit_with(
             memcmp,
             char_literal: None,
         };
-        printer.number_all(&tree.nodes);
+        printer.number_all(nodes);
         printer.header();
-        match printer.trailing_return(&tree.nodes) {
+        match printer.trailing_return(nodes) {
             // A `void` function's last statement `return;` is its closing
             // brace: the brace cites the return and stands for it.
             Some((at, block)) => {
-                printer.nodes(&tree.nodes[..at], 1);
+                printer.nodes(&nodes[..at], 1);
                 printer.closing_return(block);
             }
             None => {
-                printer.nodes(&tree.nodes, 1);
+                printer.nodes(nodes, 1);
                 printer.plain(0, "}");
             }
         }
@@ -8437,17 +8472,27 @@ fn emit_with(
     // A printing that is given up is released before the next one starts:
     // its lines and tokens are as large as the ones that replace them, and
     // a large function would otherwise hold both at once.
+    let mut printed: &[Node] = tested.as_deref().unwrap_or(&tree.nodes);
+    let mut printed_tested = tested.is_some();
     let mut printer = print(
         vec![false; tree.vars.len()],
         condensed.clone(),
         vectors.clone(),
+        printed,
     );
     if printer.fold_failed {
         // A fold the plan made did not print: print without folds.
         drop(printer);
         let mut plain = condensed;
         plain.fold.iter_mut().for_each(|fold| *fold = false);
-        printer = print(vec![false; tree.vars.len()], plain, vectors.clone());
+        printed = &tree.nodes;
+        printed_tested = false;
+        printer = print(
+            vec![false; tree.vars.len()],
+            plain,
+            vectors.clone(),
+            printed,
+        );
     }
     if printer.escaped.contains(&true) {
         // The rest of the first printing ends with this block.
@@ -8455,7 +8500,7 @@ fn emit_with(
             let first = printer;
             (first.escaped, first.condensed)
         };
-        printer = print(hoisted, plan, vectors);
+        printer = print(hoisted, plan, vectors, printed);
     }
     // A `uint128_t` variable or parameter that the text reads only as one
     // vector type is declared as that type: the text is printed again with
@@ -8472,10 +8517,10 @@ fn emit_with(
         let escaped = std::mem::take(&mut printer.escaped);
         let kept = std::mem::replace(&mut printer.vectors, retyped.clone());
         drop(printer);
-        let next = print(hoisted.clone(), condensed.clone(), retyped);
+        let next = print(hoisted.clone(), condensed.clone(), retyped, printed);
         if next.fold_failed || next.escaped != escaped {
             drop(next);
-            printer = print(hoisted, condensed, kept);
+            printer = print(hoisted, condensed, kept, printed);
             break;
         }
         printer = next;
@@ -8819,6 +8864,9 @@ fn emit_with(
             Elimination::Forwarded
         };
         elided.push((index as InsnIx, reason));
+    }
+    if let Some(nodes) = tested.filter(|_| printed_tested) {
+        tree.nodes = nodes;
     }
     Ok((
         Emitted {
