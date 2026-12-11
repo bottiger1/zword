@@ -2,7 +2,7 @@
 //! constants and data places from a fresh decode of both bodies, and a line
 //! diff of the two pseudocode texts with addresses normalised.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -168,6 +168,28 @@ fn data_places(
     }
     out.sort();
     out.dedup();
+    out
+}
+
+/// The addresses of the data places of one body whose keys `other` does
+/// not have, as [`data_places`] counts them.
+fn differing_places(decoded: &Decoded, keys: &[(u8, u64)], other: &[(u8, u64)]) -> HashSet<u64> {
+    let mut counts: HashMap<(u8, u64), usize> = HashMap::new();
+    for key in other {
+        *counts.entry(*key).or_default() += 1;
+    }
+    let mut out = HashSet::new();
+    for (reference, key) in decoded.references.iter().zip(keys) {
+        if reference.kind.is_transfer() || !matches!(key.0 & !UNPROVEN, 5 | 6 | 7 | 9) {
+            continue;
+        }
+        match counts.get_mut(key) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => {
+                out.insert(reference.target);
+            }
+        }
+    }
     out
 }
 
@@ -367,14 +389,15 @@ fn listed(items: Vec<String>) -> Value {
     })
 }
 
-/// Blocks and references of a pair.
+/// Blocks and references of a pair, and the addresses of each side's
+/// data places the other side has nothing compared equal to (old, new).
 pub(crate) fn code(
     diff: &Diff,
     pairs: &PairMap,
     old: &PairSide<'_>,
     new: &PairSide<'_>,
     isa: Isa,
-) -> Value {
+) -> (Value, [HashSet<u64>; 2]) {
     let old_resolver = Resolver::new(old.features, old.index);
     let new_resolver = Resolver::new(new.features, new.index);
     let old_decoded = decode(old, isa);
@@ -417,7 +440,11 @@ pub(crate) fn code(
         references(&old_decoded, old, &old_resolver, &labeller, false);
     let [new_calls, new_strings, new_constants] =
         references(&new_decoded, new, &new_resolver, &labeller, true);
-    json!({
+    let differing = [
+        differing_places(&old_decoded, &old_keys, &new_keys),
+        differing_places(&new_decoded, &new_keys, &old_keys),
+    ];
+    let value = json!({
         "blocks": blocks(&old_decoded, &old_tokens, &new_decoded, &new_tokens),
         "calls": {
             "added": listed(minus(&new_calls, &old_calls)),
@@ -440,7 +467,8 @@ pub(crate) fn code(
             "new": listed(unproven_references(&new_decoded, new, &new_resolver, &new_keys)),
         },
         "instructions": {"old": old_decoded.instructions.len(), "new": new_decoded.instructions.len()},
-    })
+    });
+    (value, differing)
 }
 
 /// One pseudocode line and, per token, the addresses of the instructions
@@ -458,6 +486,8 @@ pub(crate) struct OperandAddresses {
     by_instruction: HashMap<u64, (Vec<u64>, Vec<u64>)>,
     /// Every address an operand names.
     targets: Vec<u64>,
+    /// The data places the other build has nothing compared equal to.
+    differing: HashSet<u64>,
 }
 
 /// Most displacements combined with the targets when a line's
@@ -542,8 +572,11 @@ impl OperandAddresses {
 /// Rewrites the addresses in pseudocode of one build so the text of two
 /// builds compares: a function becomes its pair label, an address inside
 /// the function `L<n>`, a string its quoted text, other mapped addresses
-/// `data_<n>`, and the offset into a data name `off_<n>`, numbered by
-/// first use. A number is rewritten only where the instructions the
+/// `data_<n>`, and the offset from the address of a data name or label
+/// `off_<n>`, numbered by first use. Data and offsets are renamed only
+/// where the place compares equal to one of the other build (the same
+/// bytes, moved); a place the comparison lists as differing stays as
+/// printed. A number is rewritten only where the instructions the
 /// decompiler printed it from use it as an address: a constant that
 /// equals an address used elsewhere, or that falls in a mapped range,
 /// stays a number, as decompile shows it.
@@ -557,8 +590,8 @@ pub(crate) struct Normaliser<'a> {
     offsets: HashMap<u64, String>,
     data_names: Option<HashMap<&'a str, u64>>,
     /// The address last written as a label on the current line, and where
-    /// its label ends in the output.
-    last: Option<(usize, u64)>,
+    /// its label starts and ends in the output.
+    last: Option<(usize, usize, u64)>,
     next_label: usize,
     next_data: usize,
     next_offset: usize,
@@ -646,6 +679,11 @@ impl<'a> Normaliser<'a> {
             return None;
         } else if let Some(text) = string_at(self.side.image, value) {
             format!("{text:?}")
+        } else if self.addresses.differing.contains(&value) {
+            // A place the data comparison found different (another field
+            // or element) stays as decompile prints it, so the text shows
+            // the difference.
+            return None;
         } else {
             self.next_data += 1;
             format!("data_{}", self.next_data)
@@ -717,12 +755,21 @@ impl<'a> Normaliser<'a> {
                     continue;
                 }
                 let from = instructions_at(start).map(<[u64]>::to_vec);
-                let offset = parsed.and_then(|(value, label, named)| {
-                    (!label && !named)
-                        .then(|| self.name_offset(&out, value, from.as_deref()))
-                        .flatten()
-                });
+                // An offset is printed in hex or, when small, in decimal:
+                // both read the same way, so two builds name it alike.
+                let number = match parsed {
+                    Some((value, false, false)) => Some(value),
+                    Some(_) => None,
+                    None => word
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit())
+                        .then(|| word.parse().ok())
+                        .flatten(),
+                };
+                let offset =
+                    number.and_then(|value| self.name_offset(&out, value, from.as_deref()));
                 let is_offset = offset.is_some();
+                let label_start = out.len();
                 match offset.or_else(|| {
                     parsed.and_then(|(value, label, named)| {
                         self.address(value, label, named, from.as_deref())
@@ -731,7 +778,7 @@ impl<'a> Normaliser<'a> {
                     Some(text) => {
                         out.push_str(&text);
                         if !is_offset && let Some((value, false, _)) = parsed {
-                            self.last = Some((out.len(), value));
+                            self.last = Some((label_start, out.len(), value));
                         }
                     }
                     None => out.push_str(word),
@@ -747,13 +794,21 @@ impl<'a> Normaliser<'a> {
 }
 
 impl Normaliser<'_> {
-    /// The offset in `&name + 0x10` or `data_1 + 0x10`, where the address
-    /// it makes is one the instructions use: `off_<n>`, numbered by first
-    /// use.
+    /// The offset in `&name + 0x10` or `&data_1 + 0x10`, where the address
+    /// it makes is one the instructions use and a place the other build
+    /// has one compared equal to: `off_<n>`, numbered by first use. `None`
+    /// keeps the number.
     fn name_offset(&mut self, before: &str, offset: u64, from: Option<&[u64]>) -> Option<String> {
         let rest = before.strip_suffix(" + ")?;
         let base = match self.last {
-            Some((end, value)) if end == rest.len() => value,
+            // Only the address of a label (`&data_1 + 8`): a label read as
+            // a value (`data_1 + 8`) adds to what it holds.
+            Some((start, end, value)) if end == rest.len() => {
+                if !rest[..start].ends_with('&') {
+                    return None;
+                }
+                value
+            }
             _ => {
                 let start = rest
                     .rfind(|character: char| {
@@ -768,7 +823,9 @@ impl Normaliser<'_> {
             }
         };
         let value = base.wrapping_add(offset);
-        if !self.addresses.contains(value, from) {
+        // A place the data comparison found different (another field or
+        // element) keeps its offset, so the text shows the difference.
+        if !self.addresses.contains(value, from) || self.addresses.differing.contains(&value) {
             return None;
         }
         if let Some(known) = self.offsets.get(&value) {
@@ -921,14 +978,22 @@ pub(crate) fn pseudocode(
     isa: Isa,
     old_text: &[SourceText],
     new_text: &[SourceText],
+    differing: [HashSet<u64>; 2],
     offset: usize,
     limit: usize,
 ) -> Value {
     // The addresses each body's instructions use as addresses (memory
     // operands, transfers, immediates the decoder proved to be addresses,
     // and those plus a displacement).
-    let old_addresses = OperandAddresses::new(old, isa, &decode(old, isa));
-    let new_addresses = OperandAddresses::new(new, isa, &decode(new, isa));
+    let [old_differing, new_differing] = differing;
+    let old_addresses = OperandAddresses {
+        differing: old_differing,
+        ..OperandAddresses::new(old, isa, &decode(old, isa))
+    };
+    let new_addresses = OperandAddresses {
+        differing: new_differing,
+        ..OperandAddresses::new(new, isa, &decode(new, isa))
+    };
     let labeller = Labeller {
         diff,
         pairs,

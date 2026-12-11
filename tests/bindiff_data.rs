@@ -629,3 +629,35 @@ fn an_address_printed_as_one_number_reads_as_data_and_a_number_stays_a_number() 
         "{lines:?}"
     );
 }
+
+#[test]
+fn a_field_or_element_read_behind_a_global_shows_its_offset_on_both_sides() {
+    let scratch = Scratch::new("bindiff-data-fields");
+    let store = scratch.0.join("store");
+    // Each function reads another field or element of the same global:
+    // changed, the text is not equal, and both offsets show as numbers
+    // (`&gs + 0x4` and `&gs + 0x8`, or the value of a GOT slot plus 8
+    // and 0xc), never as a renumbered `off_<n>` on one side or both.
+    for (old, new) in [
+        ("fld_so_a", "fld_so_b"),
+        ("fld_pie_a", "fld_pie_b"),
+        ("fld_exe_a", "fld_exe_b"),
+        ("fld_pe_a.dll", "fld_pe_b.dll"),
+    ] {
+        for function in ["f_fld", "f_idx", "f_two"] {
+            let (class, lines, reply) = numbers_pair(&store, old, new, function);
+            let case = format!("{old} {new} {function}");
+            assert_eq!(class, "changed", "{case}: {reply}");
+            assert_ne!(
+                reply["pseudocode_diff"]["equal"], true,
+                "{case}: {lines:?} {reply}"
+            );
+            assert!(
+                lines.iter().any(|line| line.starts_with('-'))
+                    && lines.iter().any(|line| line.starts_with('+'))
+                    && !lines.iter().any(|line| line.contains("off_")),
+                "{case}: {lines:?}"
+            );
+        }
+    }
+}
