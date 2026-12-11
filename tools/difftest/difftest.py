@@ -495,8 +495,9 @@ class Limit(Exception):
     """The text uses something the harness cannot run."""
 
 
+# A guessed return type (`--readable`) is marked after the type: `void /*~*/ f(`.
 HEADER = re.compile(r"^((?:/\*[^*]*\*/\s*)*)((?:(?:const|struct|union|enum|unsigned|signed)\s+)*[A-Za-z_]\w*"
-                    r"(?:\s*\*+\s*|\s+))([A-Za-z_~][\w:~]*)\((.*)\)\s*\{\s*$")
+                    r"(?:\s*\*+\s*|\s+))(?:/\*~\*/\s*)?([A-Za-z_~][\w:~]*)\((.*)\)\s*\{\s*$")
 EFFECT_ARG = re.compile(r"\s*(&?)(\w+)\s*=(?!=)\s*(.*)$", re.S)
 # Comments zword puts before a call argument or a result that is a
 # floating-point register's bits: `/*xmm1*/ v`, `/*double*/ v`, `/*float*/ v`.

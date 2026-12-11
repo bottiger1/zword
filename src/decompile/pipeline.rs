@@ -1937,14 +1937,11 @@ fn unknown_float_returns(
         function.forwarded_returns = forwarded;
         return;
     }
-    let ambiguous = ambiguous_returns(function, ir, table, &flagged, &mut open);
+    let ambiguous = ambiguous_returns(function, ir, table, callees, &flagged, &mut open);
     not_rendered(function, IssueKind::FloatReturnNotRendered, flagged);
-    if !ambiguous.is_empty() {
-        function.ambiguous_returns = ambiguous;
-        if function.status == Status::Complete {
-            function.status = Status::Partial;
-        }
-    }
+    // Not an error in the body: the return type rests on the callers
+    // (`return_type::classify`), and the text claims neither register.
+    function.ambiguous_returns = ambiguous;
 }
 
 /// Whether, on every path to the return that ends block `block` of
@@ -1959,12 +1956,16 @@ fn unknown_float_returns(
 /// return. `sub rax, [guard]; jne` is not one (the jump tests what the
 /// subtraction set), nor is `mov rax, [slot]; mov [rax], edx`, nor `pop
 /// rax`, which compilers use to release a slot they pushed to align the
-/// stack. `None` where some path has no such write (past the bound, at an
-/// instruction not lifted exactly or at the entry too); otherwise whether
-/// every path has one, that is no path's RAX is what a call left.
-fn rax_set_for_the_return(
+/// stack, nor a write read on another path ([`rax_read_after`]; `table`
+/// says which calls may read RAX). `None` where some path has no such
+/// write (past the bound, at an instruction not lifted exactly or at the
+/// entry too); otherwise whether every path has one, that is no path's RAX
+/// is what a call left.
+pub(crate) fn rax_set_for_the_return(
     function: &hir::Function,
     ir: &FunctionIr,
+    table: &CallTable,
+    callees: &dyn CalleeSource,
     block: &hir::Block,
 ) -> Option<bool> {
     const BOUND: usize = 256;
@@ -2041,6 +2042,9 @@ fn rax_set_for_the_return(
                     || instruction.is_none_or(|instruction| {
                         flags_tested(function, ir, instruction as super::origin::InsnIx)
                     })
+                    || rax_read_after(ir, at, index, &|call| {
+                        call_reads_rax(function, table, callees, call)
+                    })
                 {
                     return None;
                 }
@@ -2066,6 +2070,133 @@ fn rax_set_for_the_return(
         work.extend(preds.into_iter().map(|pred| (pred, usize::MAX, read)));
     }
     Some(!by_call)
+}
+
+/// Whether an instruction may read the value that instruction `index` of
+/// IR block `at` writes to RAX: on some path from it, one that reads RAX,
+/// a call (which may read AL), one not lifted exactly or an exit other
+/// than a return comes before one that writes RAX. A return reads it as
+/// the result and is not counted. A write read on another path than the
+/// one to a return is a temporary there, not a result: `mov rax, rdi`
+/// before a branch, RAX standing for `rdi` on one side alone. Past the
+/// bound, yes.
+fn rax_read_after(
+    ir: &FunctionIr,
+    at: usize,
+    index: usize,
+    call_reads: &dyn Fn(&crate::ir::InstructionIr) -> bool,
+) -> bool {
+    const BOUND: usize = 512;
+    let rax = Variable::Register { root: "rax".into() };
+    let mut work = vec![(at, index + 1)];
+    let mut seen = BTreeSet::new();
+    let mut steps = 0;
+    while let Some((at, from)) = work.pop() {
+        if !seen.insert((at, from)) {
+            continue;
+        }
+        let Some(block) = ir.blocks.get(at) else {
+            return true;
+        };
+        let mut written = false;
+        let mut returns = false;
+        for instruction in block.instructions.iter().skip(from) {
+            steps += 1;
+            if steps > BOUND {
+                return true;
+            }
+            if instruction
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }))
+            {
+                if call_reads(instruction) {
+                    return true;
+                }
+                // The call sets RAX: what it returns, or nothing a caller
+                // may read.
+                written = true;
+                break;
+            }
+            if instruction.status != LiftStatus::Exact {
+                return true;
+            }
+            for effect in &instruction.effects {
+                match effect {
+                    Effect::Opaque { .. } => return true,
+                    Effect::Return { .. } => returns = true,
+                    _ => {}
+                }
+                let Some((reads, writes)) = effect_variables(effect, ir.schema_version) else {
+                    return true;
+                };
+                if reads.contains(&rax) {
+                    return true;
+                }
+                written |= writes.contains(&rax);
+            }
+            if written || returns {
+                break;
+            }
+        }
+        if written || returns {
+            continue;
+        }
+        if block.successors.is_empty() {
+            return true;
+        }
+        for successor in &block.successors {
+            let Some(next) = ir.blocks.iter().position(|block| block.start == *successor) else {
+                return true;
+            };
+            work.push((next, 0));
+        }
+    }
+    false
+}
+
+/// Whether the call `instruction` of `function` may read RAX: under System V
+/// a variadic callee reads AL, the count of the vector registers its
+/// arguments use, so a call without a declared prototype that is not
+/// variadic may. Under Microsoft x64 no call reads RAX. A call the table
+/// does not recover (a stack check's failure path) is asked of `callees`
+/// by its direct target.
+fn call_reads_rax(
+    function: &hir::Function,
+    table: &CallTable,
+    callees: &dyn CalleeSource,
+    instruction: &crate::ir::InstructionIr,
+) -> bool {
+    let recovered = table.calls.iter().find(|call| {
+        function
+            .insns
+            .get(call.instruction as usize)
+            .is_some_and(|insn| insn.address == instruction.address)
+    });
+    if let Some(call) = recovered {
+        return call.convention != Some(CallConvention::MicrosoftX64)
+            && call.variadic != Some(false);
+    }
+    let target = instruction.effects.iter().find_map(|effect| match effect {
+        Effect::Call {
+            target: crate::ir::ControlTarget::Direct { address },
+        }
+        | Effect::AbiCall {
+            target: crate::ir::ControlTarget::Direct { address },
+            ..
+        } => Some(*address),
+        _ => None,
+    });
+    let convention = instruction.effects.iter().find_map(|effect| match effect {
+        Effect::AbiCall { convention, .. } => Some(*convention),
+        _ => None,
+    });
+    if convention == Some(CallConvention::MicrosoftX64) {
+        return false;
+    }
+    !target
+        .and_then(|target| callees.prototype(&calls::Callee::Address(target)))
+        .is_some_and(|prototype| !prototype.variadic)
 }
 
 /// Whether the x86 flags instruction `instruction` of `function` sets may be
@@ -2179,6 +2310,7 @@ fn ambiguous_returns(
     function: &hir::Function,
     ir: &FunctionIr,
     table: &CallTable,
+    callees: &dyn CalleeSource,
     flagged: &[Option<u64>],
     open: &mut dyn FnMut(u64) -> bool,
 ) -> Vec<(hir::BlockId, String)> {
@@ -2424,7 +2556,9 @@ fn ambiguous_returns(
                 }
                 _ => false,
             } || (!whole && {
-                let set = *set.get_or_insert_with(|| rax_set_for_the_return(function, ir, block));
+                let set = *set.get_or_insert_with(|| {
+                    rax_set_for_the_return(function, ir, table, callees, block)
+                });
                 // A call's result kept across later calls is the result
                 // only where it was moved back into RAX on every path; a
                 // path on which RAX is what a call left is the call's.
@@ -2476,6 +2610,230 @@ fn ambiguous_returns(
         ));
     }
     found
+}
+
+/// Microsoft x64: the exits of `function` where XMM0 may hold a
+/// floating-point result its text does not show, with what each register
+/// may hold there (`Function::ambiguous_returns`, read by
+/// `return_type::classify`). The builder observes XMM0 at a return only
+/// where it holds a value the function wrote and nothing it shows read
+/// (`xmm_results::Sites::returns`), so elsewhere a function returning a
+/// `float` or `double` prints what RAX holds, or nothing. XMM0 at an exit
+/// may hold the value it had at the entry (the first argument, unless the
+/// function reads RCX), one the function wrote and also used, or what a
+/// call left there: the callee's, unless it is shown to keep XMM0
+/// (`CalleeSource::float_results`), is a stack-cookie check, or its
+/// prototype is known. A tail jump to a callee that may leave its result in
+/// XMM0 hands it on.
+fn win64_float_returns(
+    function: &mut hir::Function,
+    ir: &FunctionIr,
+    table: &CallTable,
+    callees: &dyn CalleeSource,
+) {
+    const NAMED: usize = 3;
+    // A function already partial for a floating-point return it does not
+    // show says so at that return.
+    if function
+        .issues
+        .iter()
+        .any(|issue| issue.kind == IssueKind::FloatReturnNotRendered)
+    {
+        return;
+    }
+    let recovered: BTreeMap<u64, &calls::RecoveredCall> = table
+        .calls
+        .iter()
+        .filter_map(|call| Some((function.insns.get(call.instruction as usize)?.address, call)))
+        .collect();
+    let target_of = |instruction: &crate::ir::InstructionIr| {
+        instruction.effects.iter().find_map(|effect| match effect {
+            Effect::Call {
+                target: crate::ir::ControlTarget::Direct { address },
+            }
+            | Effect::AbiCall {
+                target: crate::ir::ControlTarget::Direct { address },
+                ..
+            }
+            | Effect::Branch {
+                target: crate::ir::ControlTarget::Direct { address },
+                ..
+            } => Some(*address),
+            _ => None,
+        })
+    };
+    let mut asked: BTreeMap<u64, Option<super::callee_reads::FloatResults>> = BTreeMap::new();
+    let mut leaves = |instruction: &crate::ir::InstructionIr| {
+        use super::xmm_results::CallXmm0;
+        match recovered.get(&instruction.address) {
+            Some(call) if call.arity == Source::Prototype => return CallXmm0::Nothing,
+            // A stack-cookie check is taken to change no register a caller
+            // reads (`calls::keep_checked_results`).
+            Some(call) if call.keeps_result => return CallXmm0::Kept,
+            _ => {}
+        }
+        match target_of(instruction) {
+            Some(address)
+                if asked
+                    .entry(address)
+                    .or_insert_with(|| callees.float_results(address, CallConvention::MicrosoftX64))
+                    .is_some_and(|results| (results.kept & !results.written) & 1 != 0) =>
+            {
+                CallXmm0::Kept
+            }
+            _ => CallXmm0::Callee,
+        }
+    };
+    let instruction_at = |address: u64| {
+        ir.blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .find(|instruction| instruction.address == address)
+    };
+    let Some(exits) = super::xmm_results::xmm0_at_exits(ir, &mut leaves) else {
+        // Without a fixed point every exit may hold anything.
+        let found: Vec<(hir::BlockId, String)> = function
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| {
+                matches!(
+                    block.term,
+                    Terminator::Return { target: None, .. } | Terminator::TailCall { .. }
+                )
+            })
+            .map(|(index, _)| (index as hir::BlockId, "RAX, or XMM0 unknown".to_owned()))
+            .collect();
+        function.ambiguous_returns = found;
+        return;
+    };
+    let name = |address: u64| match recovered.get(&address) {
+        // A Control Flow Guard dispatch calls the target it is handed.
+        Some(call) if call.cfg_dispatch => "a call through a pointer".to_owned(),
+        Some(call) => match (&call.name, call.target) {
+            (Some(name), _) => format!("{name}()"),
+            (None, Some(target)) => format!("sub_{target:x}()"),
+            (None, None) => "a call through a pointer".to_owned(),
+        },
+        None => match instruction_at(address).and_then(target_of) {
+            Some(target) => format!("sub_{target:x}()"),
+            None => "a call through a pointer".to_owned(),
+        },
+    };
+    let xmm0 = register_var(function, "xmm0");
+    // Whether the text reads RCX's entry value: the first argument is then
+    // an integer, and XMM0 at the entry none.
+    let rcx = register_var(function, "rcx");
+    let entry_rcx: BTreeSet<hir::ValueId> = rcx.map_or_else(BTreeSet::new, |rcx| {
+        (0..function.values.len() as hir::ValueId)
+            .filter(|&id| function.value(id).op == Op::LiveIn(rcx))
+            .collect()
+    });
+    let reads_rcx = !entry_rcx.is_empty()
+        && (table
+            .calls
+            .iter()
+            .any(|call| call.args.iter().any(|arg| entry_rcx.contains(&arg.value)))
+            || function.blocks.iter().any(|block| {
+                block.phis.iter().chain(&block.body).any(|&id| {
+                    let mut found = false;
+                    match &function.value(id).op {
+                        // A call's candidate arguments are not its arguments:
+                        // the recovered calls above say which are.
+                        Op::Call(site) => {
+                            if let Target::Indirect { value } = site.target {
+                                found |= entry_rcx.contains(&value);
+                            }
+                        }
+                        op => op.for_each_operand(|operand| found |= entry_rcx.contains(&operand)),
+                    }
+                    found
+                }) || match &block.term {
+                    Terminator::Branch { cond, .. } => entry_rcx.contains(cond),
+                    Terminator::Switch { sel, .. } => entry_rcx.contains(sel),
+                    Terminator::IndirectJump { target, .. } => entry_rcx.contains(target),
+                    _ => false,
+                }
+            }));
+    let mut found = Vec::new();
+    for (index, block) in function.blocks.iter().enumerate() {
+        let (values, tail) = match &block.term {
+            Terminator::Return {
+                values,
+                target: None,
+                ..
+            } => (values, false),
+            Terminator::TailCall { values, .. } => (values, true),
+            _ => continue,
+        };
+        // A return that observes XMM0 shows what it holds.
+        if values
+            .iter()
+            .any(|&(loc, _)| Some(loc) == xmm0.map(hir::RetLoc::Vector))
+        {
+            continue;
+        }
+        let Some(last) = block
+            .insn_count
+            .checked_sub(1)
+            .and_then(|last| function.insns.get((block.first_insn + last) as usize))
+        else {
+            continue;
+        };
+        let rax = if tail {
+            let Some(instruction) = instruction_at(last.address) else {
+                continue;
+            };
+            match leaves(instruction) {
+                super::xmm_results::CallXmm0::Nothing => continue,
+                super::xmm_results::CallXmm0::Callee => {
+                    found.push((
+                        index as hir::BlockId,
+                        format!("RAX or XMM0 from {}", name(last.address)),
+                    ));
+                    continue;
+                }
+                super::xmm_results::CallXmm0::Kept => format!("RAX from {}", name(last.address)),
+            }
+        } else if values.iter().any(|&(loc, value)| {
+            matches!(loc, hir::RetLoc::Integer(var)
+                if summary::returned_value(function, var, value))
+        }) {
+            "RAX".to_owned()
+        } else {
+            "void".to_owned()
+        };
+        let Some(origins) = exits.get(&last.address) else {
+            continue;
+        };
+        let mut held = Vec::new();
+        if !origins.calls.is_empty() {
+            let mut from: Vec<String> = origins.calls.iter().map(|&call| name(call)).collect();
+            from.dedup();
+            let more = from.len().saturating_sub(NAMED);
+            from.truncate(NAMED);
+            if more > 0 {
+                from.push(format!("{more} more calls"));
+            }
+            held.push(format!("XMM0 from {}", from.join(" or ")));
+        }
+        if origins.written {
+            held.push("XMM0 set by this function".to_owned());
+        }
+        if origins.entry && !reads_rcx {
+            held.push("its first float argument unchanged".to_owned());
+        }
+        if origins.unknown {
+            held.push("XMM0 unknown".to_owned());
+        }
+        if !held.is_empty() {
+            found.push((
+                index as hir::BlockId,
+                format!("{rax}, or {}", held.join(" or ")),
+            ));
+        }
+    }
+    function.ambiguous_returns = found;
 }
 
 /// The exits of `function` that hand on a call's whole result, when every
@@ -3095,6 +3453,14 @@ pub(crate) fn native(
                     profile.carries_registers_through_loads(),
                     profile.dispatches_guard_targets(),
                 );
+                // Under Microsoft x64, whatever the profile renders of XMM
+                // values: where XMM0 may hold a result the text does not
+                // show.
+                if calls::function_convention(&ir, side.as_ref())
+                    == Some(CallConvention::MicrosoftX64)
+                {
+                    win64_float_returns(&mut function, &ir, &table, callees);
+                }
                 // The floating-point values the recovered calls and
                 // returns show are no longer missing from the text.
                 if renders_xmm_values || sysv_float {
@@ -3157,11 +3523,6 @@ pub(crate) fn native(
                     }
                     _ => Vec::new(),
                 };
-                // The return-types layer: a result every caller in the
-                // image ignores is no result.
-                let unread = (profile.has_return_types() && profile.has_library_types())
-                    .then(|| super::return_uses::forget_unread_result(&ir, &mut function, callees))
-                    .flatten();
                 let convention = calls::function_convention(&ir, side.as_ref());
                 // A Microsoft x64 function that reads an XMM argument
                 // register declares it whatever its profile renders: the
@@ -3174,10 +3535,6 @@ pub(crate) fn native(
                         || sysv_float
                         || convention == Some(crate::ir::CallConvention::MicrosoftX64),
                 );
-                if unread.is_some() {
-                    // Its tail calls hand on no result either.
-                    summary.returns = summary::Returns::Nothing;
-                }
                 if side.as_ref().is_some_and(|side| side.landing_pad) {
                     // No caller passes a landing pad's routine anything in a
                     // register: the unwinder defines only the preserved
@@ -3218,9 +3575,36 @@ pub(crate) fn native(
                             profile.has_array_types(),
                         );
                         typing.forgot_void_results(forgotten.clone());
-                        typing.unread_by_callers(unread.clone());
                         typing
                     });
+                // What the return type rests on: the code, a prototype the
+                // readable declarations follow, or (under the return-types
+                // layer) what the callers read.
+                let answer = (profile.has_return_types() && profile.has_library_types())
+                    .then(|| callees.unread_result(function.entry))
+                    .flatten();
+                let declared_void = types
+                    .as_ref()
+                    .filter(|_| profile.has_readable_declarations())
+                    .and_then(|types| {
+                        super::readable_declarations::void_return(
+                            &function,
+                            &summary,
+                            types.void_exits(),
+                        )
+                    })
+                    .is_some()
+                    || (profile.has_readable_declarations()
+                        && matches!(summary.returns, summary::Returns::Nothing));
+                function.return_claim = super::return_type::classify(
+                    &function,
+                    &ir,
+                    &table,
+                    callees,
+                    convention,
+                    answer.as_deref(),
+                    declared_void,
+                );
                 match emit_text::emit_typed(
                     &ir,
                     &function,
@@ -3233,6 +3617,10 @@ pub(crate) fn native(
                 ) {
                     Ok(result) => {
                         let mut decompilation = result.decompilation;
+                        decompilation.return_type = function
+                            .return_claim
+                            .as_ref()
+                            .map(|claim| claim.stored.clone());
                         if profile.renders_objc_messages() {
                             super::objc_messages::annotate(
                                 &function,

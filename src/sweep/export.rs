@@ -1138,6 +1138,7 @@ pub(super) struct FreshText {
     /// The quiet view of `body` ([`ExportText::Quiet`]), when it is buffered.
     quiet: Option<Vec<u8>>,
     library_types: Option<crate::decompile::library_types::TypeCounts>,
+    return_type: Option<crate::decompile::return_type::ReturnType>,
 }
 
 impl FreshText {
@@ -1195,6 +1196,7 @@ impl FreshText {
             body,
             quiet,
             library_types: artifact.library_types.as_ref().map(|types| types.counts),
+            return_type: artifact.return_type.clone(),
         })
     }
 
@@ -1455,6 +1457,7 @@ fn write_read_row(
             line_count: artifact.line_count,
             decompilation_artifact_id: pin,
             library_types: artifact.library_types.as_ref().map(|types| types.counts),
+            return_type: artifact.return_type.clone(),
             readable,
         })
     })
@@ -1478,6 +1481,9 @@ struct TextDetails<'a> {
     /// Counts of the library types the text prints (`decompile::library_types`).
     #[serde(skip_serializing_if = "Option::is_none")]
     library_types: Option<crate::decompile::library_types::TypeCounts>,
+    /// What the return type rests on (`decompile::return_type`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    return_type: Option<crate::decompile::return_type::ReturnType>,
     /// The guesses of the `--readable` view (`decompile::guesses`).
     #[serde(skip_serializing_if = "Option::is_none")]
     readable: Option<serde_json::Value>,
@@ -1546,6 +1552,7 @@ fn write_verified_row<'a>(
             line_count: artifact.line_count,
             decompilation_artifact_id: pin,
             library_types: artifact.library_types.as_ref().map(|types| types.counts),
+            return_type: artifact.return_type.clone(),
             readable: None,
         })
     })
@@ -1572,6 +1579,7 @@ fn write_fresh_row(
             line_count: text.line_count,
             decompilation_artifact_id: pin,
             library_types: text.library_types,
+            return_type: text.return_type.clone(),
             readable: None,
         })
     })
@@ -1631,6 +1639,7 @@ mod tests {
             go_recovery_available: false,
             macho_cleanup_available: false,
             library_types: None,
+            return_type: None,
         };
         let make_line = |text| SourceLine {
             text,

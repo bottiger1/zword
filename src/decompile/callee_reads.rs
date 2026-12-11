@@ -1195,7 +1195,7 @@ impl StoredReads {
             return known.clone();
         }
         let index = self.caller_index()?;
-        let found = index.unread_result(entry).map(Arc::new);
+        let found = index.result_use(entry).map(Arc::new);
         let mut unread = self
             .unread
             .lock()

@@ -4052,6 +4052,7 @@ impl<'a> Builder<'a> {
                 entry_held: None,
                 forwarded_returns: Vec::new(),
                 ambiguous_returns: Vec::new(),
+                return_claim: None,
             },
             block_phis: vec![Vec::new(); blocks],
             phi_inputs: HashMap::new(),

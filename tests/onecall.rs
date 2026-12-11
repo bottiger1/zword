@@ -921,7 +921,9 @@ fn a_direct_callee_decides_a_position_both_its_registers_claim() {
     ] {
         let (status, text) = answer(caller);
         assert_eq!(status, "complete", "{caller}: {text}");
-        assert!(text.contains(call), "{caller}: {text}");
+        // A call whose result the function returns is a statement or a
+        // `return` alike.
+        assert!(text.contains(call.trim_start()), "{caller}: {text}");
     }
     let (status, text) = answer("0x140001110");
     assert_eq!(status, "partial", "{text}");
@@ -965,7 +967,7 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
     assert_eq!(status, "complete", "{text}");
     assert!(
         text.contains(
-            "    uint128_t v1 = __result_xmm0();\n    sub_140001030(/*xmm0*/ v1, rcx + 4 /* 0x10 bytes */);\n"
+            "    uint128_t v1 = __result_xmm0();\n    uint64_t v2 = sub_140001030(/*xmm0*/ v1, rcx + 4 /* 0x10 bytes */);\n"
         ),
         "{text}"
     );
@@ -1038,7 +1040,7 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
 /// partial. A call through
 /// a pointer or to an import leaves the convention's result. A double
 /// that such a call keeps and the function returns may be its result or
-/// the call's: the function is partial. A variadic callee's save of
+/// the call's: the return type is unknown. A variadic callee's save of
 /// XMM1 to XMM7 under AL is no read of a parameter, its fixed double still
 /// is; a join whose width the callee reads otherwise is shown without one;
 /// a parameter handed on in its own position is shown as the XMM
@@ -1080,15 +1082,21 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         &pe,
         "0x140001100",
         "complete",
-        &["    sub_1400010e0(/*xmm0*/ xmm0, rsp - 0x2008);\n"],
-        &["__result_xmm0"],
+        &[
+            "    sub_1400010e0(/*xmm0*/ xmm0, rsp - 0x2008);\n",
+            "    return /*double*/ __double_bits(_mm_cvtsd_f64(v1) + 1.0 /* 0x140002000 */);\n",
+        ],
+        &["__result_xmm0();\n    sub_1400010e0"],
     );
     expect(
         &pe,
         "0x140001130",
         "complete",
-        &["    sub_1400010c0(/*xmm0*/ xmm0, rdx, r8);\n"],
-        &["__result_xmm0"],
+        &[
+            "    sub_1400010c0(/*xmm0*/ xmm0, rdx, r8);\n",
+            "    return /*double*/ __double_bits(_mm_cvtsd_f64(v1) + 1.0 /* 0x140002000 */);\n",
+        ],
+        &["__result_xmm0();\n    sub_1400010c0"],
     );
     // A callee that writes XMM0, one that writes it on one path and keeps
     // it on the other (it uses the register), one through a pointer, an
@@ -1205,16 +1213,17 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
     );
     // sub_1530 keeps XMM0, so XMM0 at the return still holds what
     // sub_1470 left (GCC's -fipa-ra keeps a double there across such a
-    // call): its result in RAX settles nothing.
+    // call): its result in RAX settles nothing, and the return type is
+    // unknown.
     expect(
         &elf,
         "0x16a0",
-        "partial",
+        "complete",
         &[
-            "// partial: return register is ambiguous: RAX from sub_1530(), or XMM0 from sub_1470() (at 0x",
+            "// return type: unknown (RAX from sub_1530(), or XMM0 from sub_1470())\n",
             "    return /*?*/ sub_1530(1, 7);\n",
         ],
-        &[],
+        &["// partial"],
     );
     // A float join read as a double has no width; read as a float, it is
     // a float.
@@ -1586,15 +1595,16 @@ fn calls_hand_on_results_through_chains_tail_calls_and_return_thunks() {
         );
     }
     // h1 itself: note's result in RAX settles nothing, since note keeps
-    // the double w1 left in XMM0.
+    // the double w1 left in XMM0. The body is complete; its return type is
+    // unknown.
     expect(
         "0x1c20",
-        "partial",
+        "complete",
         &[
-            "// partial: return register is ambiguous: RAX from sub_1b90(), or XMM0 from sub_1c10() (at 0x1c30)\n",
-            "/*?*/ uint64_t sub_1c20(",
+            "// return type: unknown (RAX from sub_1b90(), or XMM0 from sub_1c10())\n/*?*/ uint64_t sub_1c20(",
+            "    return /*?*/ sub_1b90(v1);\n",
         ],
-        &[],
+        &["// partial"],
     );
     // i3 to i8 use no XMM register: what reaches the return in XMM0 is the
     // caller's own, and RAX is the result.
@@ -1661,11 +1671,11 @@ fn calls_hand_on_results_through_chains_tail_calls_and_return_thunks() {
 
 /// `tests/fixtures/float_result_proofs/guards.so` (see its README): a
 /// return whose RAX holds what a stack check computed while XMM0 holds what
-/// a callee that may return a double left claims neither register and
-/// leaves the function partial, with the evidence; a value made in RAX for
-/// the return alone is the result.
+/// a callee that may return a double left claims neither register: the
+/// body is complete and its return type unknown, with the evidence; a
+/// value made in RAX for the return alone is the result.
 #[test]
-fn a_return_whose_rax_and_xmm0_may_each_be_the_result_is_partial() {
+fn a_return_whose_rax_and_xmm0_may_each_be_the_result_is_unclaimed() {
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_result_proofs/guards.so");
     let cold = Cold::new("onecall-float-guards-elf", &fs::read(path).unwrap());
@@ -1682,17 +1692,12 @@ fn a_return_whose_rax_and_xmm0_may_each_be_the_result_is_partial() {
             assert!(text.contains(line), "{function}: {line:?} in {text}");
         }
     };
-    for (function, from, at) in [
-        ("k_arr", "sub_1750()", "0x17a0"),
-        ("k_arr_ext", "ext_d()", "0x17f0"),
-    ] {
+    for (function, from) in [("k_arr", "sub_1750()"), ("k_arr_ext", "ext_d()")] {
         expect(
             function,
-            "partial",
+            "complete",
             &[
-                &format!(
-                    "// partial: return register is ambiguous: RAX = 0, or XMM0 from {from} (at {at})\n"
-                ),
+                &format!("// return type: unknown (RAX = 0, or XMM0 from {from})\n"),
                 &format!("/*?*/ uint64_t {function}(uint32_t rdi) {{\n"),
                 "    return /*?*/ 0;\n",
             ],
@@ -1719,7 +1724,7 @@ fn a_return_whose_rax_and_xmm0_may_each_be_the_result_is_partial() {
 /// `tests/fixtures/float_result_proofs/pops.so` and `mixed.so` (see their
 /// README): a `pop rax` that releases a slot pushed to align the stack does
 /// not set RAX for the return, so a double from a callee with no answer
-/// leaves the return unclaimed; an exit handing on a callee that keeps
+/// leaves the return unclaimed (its type unknown); an exit handing on a callee that keeps
 /// XMM0 (where XMM0 holds what the function had) beside one handing on a
 /// callee that may return a double is no forwarding; a constant double
 /// written after the call is the result.
@@ -1754,12 +1759,12 @@ fn stack_pops_and_kept_xmm0_exits_leave_the_return_unclaimed() {
         expect(
             &pops,
             function,
-            "partial",
+            "complete",
             &[
-                "// partial: return register is ambiguous: RAX set by this function, or XMM0 from g() (at 0x",
-                "/*?*/ uint64_t ",
+                "// return type: unknown (RAX set by this function, or XMM0 from g())\n/*?*/ uint64_t ",
+                "    return /*?*/ ",
             ],
-            &[],
+            &["// partial"],
         );
     }
     for function in ["mix_entry", "mix_made"] {
@@ -1777,6 +1782,119 @@ fn stack_pops_and_kept_xmm0_exits_leave_the_return_unclaimed() {
         "complete",
         &["/*double*/ uint64_t after_call2(uint64_t rdi) {\n"],
         &["auto ", "/*?*/"],
+    );
+}
+
+/// `tests/fixtures/float_result_proofs/wfloat.dll` (see its README): under
+/// Microsoft x64 the text shows XMM0 at a return only where the function
+/// wrote it for the return alone. Where XMM0 may hold a float or double
+/// result the text does not show (what a double callee left, a tail jump
+/// to one, the float argument unchanged), the body stays complete and the
+/// return type is unknown, or inferred from the callers, with what each
+/// register may hold; a function that returns a value it wrote, or whose
+/// XMM0 holds no result, is proven and prints as before.
+#[test]
+fn microsoft_x64_returns_that_may_be_in_xmm0_leave_the_return_type_open() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_result_proofs/wfloat.dll");
+    let cold = Cold::new("onecall-float-wfloat-pe", &fs::read(path).unwrap());
+    let answer = |function: &str, view: &str| {
+        let answer = cold.cold("decompile", &[function, view]);
+        settled(&answer);
+        assert_eq!(answer["status"], "complete", "{function}: {answer}");
+        answer
+    };
+    for (function, line, header, returned) in [
+        (
+            "w_keep",
+            "// return type: unknown (RAX, or XMM0 from imp_d())",
+            "/*?*/ uint64_t w_keep(",
+            Some("    return /*?*/ v1;\n"),
+        ),
+        (
+            "w_fwd",
+            "// return type: unknown (RAX or XMM0 from imp_d())",
+            "/*?*/ void w_fwd(",
+            None,
+        ),
+        (
+            "w_same",
+            "// return type: unknown (RAX, or its first float argument unchanged)",
+            "/*?*/ uint64_t w_same(",
+            Some("    return /*?*/ v1;\n"),
+        ),
+        (
+            "w_left",
+            "// return type: inferred void (RAX, or its first float argument unchanged; no caller reads RAX, RDX or XMM0)",
+            "/*?*/ uint64_t w_left(",
+            Some("    return /*?*/ v1;\n"),
+        ),
+    ] {
+        let found = answer(function, "--quiet");
+        let text = found["pseudocode"].as_str().unwrap();
+        assert!(
+            text.contains(&format!("{line}\n{header}")),
+            "{function}: {text}"
+        );
+        if let Some(returned) = returned {
+            assert!(text.contains(returned), "{function}: {text}");
+        }
+        let stored = &found["decompilation"]["return_type"];
+        let inferred = line.contains("inferred");
+        assert_eq!(
+            stored["status"],
+            if inferred { "inferred" } else { "unknown" },
+            "{function}: {found}"
+        );
+        assert!(
+            line.contains(stored["evidence"].as_str().unwrap()),
+            "{function}: {found}"
+        );
+    }
+    // The readable view prints the inferred type, marked as a guess.
+    let readable = answer("w_left", "--readable");
+    let text = readable["pseudocode"].as_str().unwrap();
+    assert!(text.contains("void /*~*/ w_left("), "{text}");
+    assert!(!text.contains("/*?*/"), "{text}");
+    // A float written for the return, or XMM0 holding nothing that may be
+    // a result: no line. RAX as `ext_i` left it may be a leftover or the
+    // result: the text shows it as the convention's register, and the
+    // structured status says it is not proven.
+    for (function, status) in [
+        ("w_zero_or", "proven"),
+        ("w_pos", "proven"),
+        ("w_void", "unknown"),
+        ("w_int", "proven"),
+        ("w_store", "proven"),
+    ] {
+        let found = answer(function, "--quiet");
+        let text = found["pseudocode"].as_str().unwrap();
+        assert!(!text.contains("// return type:"), "{function}: {text}");
+        assert!(!text.contains("/*?*/"), "{function}: {text}");
+        assert_eq!(
+            found["decompilation"]["return_type"]["status"], status,
+            "{function}: {found}"
+        );
+    }
+    // A float result the text does not show leaves the function partial,
+    // and its header's type is not the result's: the status says unknown,
+    // with no line beside the partial note.
+    let found = cold.cold("decompile", &["w_user", "--quiet"]);
+    settled(&found);
+    assert_eq!(found["status"], "partial", "{found}");
+    let text = found["pseudocode"].as_str().unwrap();
+    assert!(
+        text.contains("// partial: floating-point return value is not rendered"),
+        "{text}"
+    );
+    assert!(!text.contains("// return type:"), "{text}");
+    assert_eq!(
+        found["decompilation"]["return_type"],
+        json!({
+            "status": "unknown",
+            "evidence": "a floating-point result the text does not show",
+        }),
+        "{found}"
     );
 }
 
@@ -1839,7 +1957,9 @@ fn a_callee_without_an_xmm0_answer_is_forwarded_only_by_a_tail_jump() {
 /// `tests/fixtures/float_result_proofs/slots.exe` (see its README): a
 /// callee that calls or jumps to the imported stack probe through its
 /// import slot keeps the caller's XMM0; one that calls or jumps to another
-/// import through its slot leaves the convention's.
+/// import through its slot leaves the convention's. Each function returns
+/// what `scale` leaves, a double in XMM0 or RAX: its return type is
+/// unknown.
 #[test]
 fn a_callee_s_slot_calls_decide_what_its_result_registers_hold() {
     let path =
@@ -1855,6 +1975,10 @@ fn a_callee_s_slot_calls_decide_what_its_result_registers_hold() {
             "{function}: {text}"
         );
         assert!(text.contains(line), "{function}: {line:?} in {text}");
+        assert!(
+            text.contains("// return type: unknown (RAX, or XMM0 from sub_140001000())\n"),
+            "{function}: {text}"
+        );
     };
     for (function, callee) in [
         ("0x1400010a0", "sub_140001010"),
@@ -1864,7 +1988,7 @@ fn a_callee_s_slot_calls_decide_what_its_result_registers_hold() {
         expect(
             function,
             "complete",
-            &format!("    return sub_140001000(/*xmm0*/ xmm0, (uint32_t){callee}(?));\n"),
+            &format!("    return /*?*/ sub_140001000(/*xmm0*/ xmm0, (uint32_t){callee}(?));\n"),
         );
     }
     for (function, callee) in [("0x1400010e0", "sub_140001080"), ("0x140001140", "Tick")] {
@@ -1872,7 +1996,7 @@ fn a_callee_s_slot_calls_decide_what_its_result_registers_hold() {
             function,
             "complete",
             &format!(
-                "    uint32_t v1 = {callee}(?);\n    uint128_t v2 = __result_xmm0();\n    return sub_140001000(/*xmm0*/ v2, v1);\n"
+                "    uint32_t v1 = {callee}(?);\n    uint128_t v2 = __result_xmm0();\n    return /*?*/ sub_140001000(/*xmm0*/ v2, v1);\n"
             ),
         );
     }
@@ -2226,9 +2350,10 @@ fn calls_through_plt_entries_print_the_cxx_names_they_bind() {
 }
 
 /// `tests/fixtures/void_returns` (see its README): a result each caller
-/// hands on to callers that overwrite it is no result, on ELF and on PE,
-/// through returns and through a tail jump; a result that is read stays,
-/// and so does one the function computes for its return alone.
+/// hands on to callers that overwrite it is inferred no result, on ELF and
+/// on PE, through returns and through a tail jump: the text keeps the
+/// value and claims no type; a result that is read stays, and so does one
+/// the function computes for its return alone.
 #[test]
 fn a_result_handed_on_to_callers_that_ignore_it_is_void() {
     for (file, functions) in [
@@ -2274,8 +2399,9 @@ fn a_result_handed_on_to_callers_that_ignore_it_is_void() {
                 .lines()
                 .find(|line| line.contains(&name))
                 .unwrap_or_else(|| panic!("{file} {address}: {text}"));
-            let expected = if void { "void " } else { "uint64_t " };
+            let expected = if void { "/*?*/ uint64_t " } else { "uint64_t " };
             assert!(header.starts_with(expected), "{file} {address}: {text}");
+            assert_eq!(inferred_void(text), void, "{file} {address}: {text}");
         }
     }
 }
@@ -2290,13 +2416,16 @@ fn a_register_a_callee_zeroes_is_no_argument_of_it() {
         (
             "zeroed.so",
             "0x13d0",
-            ["void sub_13d0(uint64_t rdi) {", "    sub_13a0(rdi);"],
+            [
+                "/*?*/ uint64_t sub_13d0(uint64_t rdi) {",
+                "    sub_13a0(rdi);",
+            ],
         ),
         (
             "zeroed.dll",
             "0x180001050",
             [
-                "void sub_180001050(uint64_t rcx) {",
+                "/*?*/ uint64_t sub_180001050(uint64_t rcx) {",
                 "    sub_180001020(rcx);",
             ],
         ),
@@ -2323,11 +2452,12 @@ fn a_register_a_callee_zeroes_is_no_argument_of_it() {
     }
 }
 
-/// `tests/fixtures/lifecycle_void` (see its README): a function the
-/// loader calls from an ELF lifecycle array, and that the image also calls
-/// directly without reading the result, leaves no result; one the image
-/// never calls directly, or whose address is also held elsewhere, keeps
-/// its result.
+/// `tests/fixtures/lifecycle_void` (see its README): a function only the
+/// loader calls as far as the image shows, from an ELF lifecycle array, or
+/// one the image also calls directly without reading the result, is
+/// inferred to return nothing (the line names the array), and its text
+/// keeps the value; one whose address is also held elsewhere keeps its
+/// result with no line.
 #[test]
 fn lifecycle_slots_add_to_unread_direct_calls() {
     let bytes = fs::read(
@@ -2336,12 +2466,30 @@ fn lifecycle_slots_add_to_unread_direct_calls() {
     .unwrap();
     let cold = Cold::new("onecall-lifecycle-void", &bytes);
     let rows = sweep_export(&cold, "store", "rows.tsv", false);
-    for (address, header) in [
-        ("0x1440", "uint64_t note("),
-        ("0x1460", "uint64_t setup("),
-        ("0x1480", "uint64_t teardown("),
-        ("0x14a0", "uint64_t hooked("),
-        ("0x14b0", "void again("),
+    for (address, header, line) in [
+        ("0x1440", "uint64_t note(", None),
+        (
+            "0x1460",
+            "/*?*/ uint64_t setup(",
+            Some(
+                "// return type: inferred void (called only by the loader from its .init_array as far as the image shows)",
+            ),
+        ),
+        (
+            "0x1480",
+            "/*?*/ uint64_t teardown(",
+            Some(
+                "// return type: inferred void (RAX, or its first double argument unchanged; called only by the loader from its .fini_array as far as the image shows)",
+            ),
+        ),
+        ("0x14a0", "uint64_t hooked(", None),
+        (
+            "0x14b0",
+            "/*?*/ uint64_t again(",
+            Some(
+                "// return type: inferred void (RAX, or its first double argument unchanged; no caller reads RAX, RDX or XMM0)",
+            ),
+        ),
     ] {
         let (_, status, text, _) = rows
             .iter()
@@ -2352,6 +2500,10 @@ fn lifecycle_slots_add_to_unread_direct_calls() {
             text.lines().any(|line| line.starts_with(header)),
             "{address}: {text}"
         );
+        match line {
+            Some(line) => assert!(text.lines().any(|shown| shown == line), "{address}: {text}"),
+            None => assert!(!text.contains("// return type:"), "{address}: {text}"),
+        }
     }
 }
 
@@ -2368,7 +2520,7 @@ fn a_result_written_for_the_return_alone_survives_unread_callers() {
     for (address, header, returned) in [
         ("0x1480", "uint64_t held(", Some("    return v1;")),
         ("0x14b0", "uint64_t one(", Some("    return 1;")),
-        ("0x14c0", "void dropped(", None),
+        ("0x14c0", "/*?*/ uint64_t dropped(", None),
     ] {
         let (_, status, text, _) = rows
             .iter()
@@ -2386,12 +2538,13 @@ fn a_result_written_for_the_return_alone_survives_unread_callers() {
             );
         }
     }
-    // The evidence of the void declaration is in the text.
+    // The evidence of the inferred type is in the text.
     let dropped = &rows.iter().find(|row| row.0 == "0x14c0").unwrap().2;
     assert!(
-        dropped.contains("declared void: no caller the image shows reads its result (1 call site)"),
+        dropped.contains("no caller reads RAX, RDX or XMM0)\n"),
         "{dropped}"
     );
+    assert!(!dropped.contains("declared void"), "{dropped}");
     // A call whose callee's reads are a lower bound prints `(?)`, and the
     // caller's declaration says its parameters may be incomplete.
     let via = &rows.iter().find(|row| row.0 == "0x1520").unwrap().2;
@@ -2408,13 +2561,15 @@ fn a_result_written_for_the_return_alone_survives_unread_callers() {
 /// import that returns a value keeps it. The symbols of functions the image
 /// defines prove nothing (identical-code folding may give their code to a
 /// function that returns a value): constructors, destructors and a void
-/// template that end with another call's result keep it. `relay` is void
-/// because its one caller ignores its result.
+/// template that end with another call's result keep it. `relay` is
+/// inferred void because its one caller ignores its result.
 #[test]
 fn a_function_whose_symbol_says_it_returns_nothing_is_void() {
     // note, Box::Box (exported), Box::~Box, Box::~Box (deleting), relay,
     // drop, span, keep<long>.
     let expected = [false, false, false, true, true, true, false, false];
+    // relay's `void` rests on its caller: inferred, the value kept.
+    let inferred = [false, false, false, false, true, false, false, false];
     let libc = [
         "0x1620", "0x1640", "0x1660", "0x1680", "0x16b0", "0x1720", "0x1740", "0x1760",
     ];
@@ -2426,7 +2581,7 @@ fn a_function_whose_symbol_says_it_returns_nothing_is_void() {
         ("box_noplt.so", libc),
         ("box_nolibc.so", nolibc),
     ] {
-        let functions = addresses.into_iter().zip(expected);
+        let functions = addresses.into_iter().zip(expected).zip(inferred);
         let bytes = fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/symbol_void")
@@ -2435,7 +2590,7 @@ fn a_function_whose_symbol_says_it_returns_nothing_is_void() {
         .unwrap();
         let cold = Cold::new(&format!("onecall-symbol-void-{file}"), &bytes);
         let rows = sweep_export(&cold, "store", "rows.tsv", false);
-        for (address, void) in functions {
+        for ((address, void), inferred) in functions {
             let (_, status, text, _) = rows
                 .iter()
                 .find(|row| row.0 == address)
@@ -2445,6 +2600,10 @@ fn a_function_whose_symbol_says_it_returns_nothing_is_void() {
                 .lines()
                 .find(|line| line.ends_with(" {") && line.contains('(') && !line.starts_with(' '))
                 .unwrap_or_else(|| panic!("{file} {address}: {text}"));
+            assert_eq!(inferred_void(text), inferred, "{file} {address}: {text}");
+            if inferred {
+                continue;
+            }
             assert_eq!(
                 header.starts_with("void "),
                 void,
@@ -2457,11 +2616,83 @@ fn a_function_whose_symbol_says_it_returns_nothing_is_void() {
     }
 }
 
+/// `tests/fixtures/void_proofs/rax_copy.so` (see its README): GCC copies
+/// `list_unlink`'s first argument to RAX at the entry and reads the copy
+/// on every path but one. That path returns with RAX as the copy left it,
+/// but the copy is a temporary, not a result: the function returns
+/// nothing, and its only caller ignores RAX. `list_reset` sets RAX for its
+/// return alone: a result, proven, whatever its caller reads.
+#[test]
+fn a_register_copy_read_on_another_path_is_no_result() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/void_proofs/rax_copy.so");
+    let cold = Cold::new("onecall-void-proofs-rax-copy", &fs::read(path).unwrap());
+    let answer = |function: &str| {
+        let answer = cold.cold("decompile", &[function, "--quiet"]);
+        settled(&answer);
+        assert_eq!(answer["status"], "complete", "{function}: {answer}");
+        answer
+    };
+    let found = answer("list_unlink");
+    let text = found["pseudocode"].as_str().unwrap();
+    assert!(inferred_void(text), "{text}");
+    assert!(text.contains("\n/*?*/ uint64_t list_unlink("), "{text}");
+    let stored = &found["decompilation"]["return_type"];
+    assert_eq!(stored["status"], "inferred", "{found}");
+    assert_eq!(stored["type"], "void", "{found}");
+    let found = answer("list_reset");
+    let text = found["pseudocode"].as_str().unwrap();
+    assert!(!text.contains("// return type:"), "{text}");
+    assert!(!text.contains("/*?*/"), "{text}");
+    assert!(text.contains("\nuint64_t list_reset("), "{text}");
+    assert_eq!(
+        found["decompilation"]["return_type"]["status"], "proven",
+        "{found}"
+    );
+}
+
+/// `tests/fixtures/void_proofs/shared_tail.dll` (see its README): nothing
+/// names `obj_init`, so the jump `init_all` ends with takes its code into
+/// `init_all`. The RAX that code sets is `obj_init`'s result, which
+/// `init_all`, a function returning nothing, hands on: not proven as
+/// `init_all`'s. `obj_init` itself sets RAX for its return: proven.
+#[test]
+fn a_result_set_by_code_another_function_starts_at_is_not_proven() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/void_proofs/shared_tail.dll");
+    let cold = Cold::new("onecall-void-proofs-shared-tail", &fs::read(path).unwrap());
+    let answer = |function: &str| {
+        let answer = cold.cold("decompile", &[function, "--quiet"]);
+        settled(&answer);
+        assert_eq!(answer["status"], "complete", "{function}: {answer}");
+        answer
+    };
+    let found = answer("init_all");
+    let text = found["pseudocode"].as_str().unwrap();
+    // XMM0 is also as `init_all` was entered: the evidence names both.
+    assert!(
+        text.starts_with(
+            "// return type: unknown (RAX, or its first float argument unchanged)\n\
+             /*?*/ uint64_t init_all() {\n"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("\n    return /*?*/ 0x180004010;\n"), "{text}");
+    assert_eq!(
+        found["decompilation"]["return_type"]["status"], "unknown",
+        "{found}"
+    );
+    let found = answer("0x180001040");
+    assert_eq!(
+        found["decompilation"]["return_type"]["status"], "proven",
+        "{found}"
+    );
+}
+
 /// `tests/fixtures/void_proofs` (see its README): counter-examples to
 /// `void` and parameter claims. Each function in the table returns a value
 /// or takes an argument; a text that declares it `void` or `()` is wrong.
 /// The first function of a code segment, whose one caller ignores its
-/// result, is `void`.
+/// result, is inferred `void`.
 #[test]
 fn functions_that_return_a_value_are_not_declared_void() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/void_proofs");
@@ -2471,12 +2702,14 @@ fn functions_that_return_a_value_are_not_declared_void() {
         ("icf_s.so", "0x1300", "uint64_t ", "return "),
         ("icf_s.so", "0x12f0", "uint64_t ", "    return v1;"),
         ("icf_ctor_s.so", "0x1320", "uint64_t ", "return "),
-        // Reached through a table of 32-bit offsets besides .init_array.
+        // Reached through a table of 32-bit offsets besides .init_array:
+        // the callers the scan sees say `void`, inferred, and the text
+        // keeps the value.
         (
             "lifecycle_reltab.so",
             "0x13f0",
             "uint64_t ",
-            "    return v1;",
+            "    return /*?*/ v1;",
         ),
         // Volatile loads stay in the text.
         ("volatile_drop.so", "0x13e0", "uint64_t ", "g_status"),
@@ -2524,6 +2757,8 @@ fn functions_that_return_a_value_are_not_declared_void() {
             .lines()
             .find(|line| line.ends_with(" {") && line.contains('(') && !line.starts_with(' '))
             .unwrap_or_else(|| panic!("{file} {address}: {text}"));
+        // A declaration that claims no type (`/*?*/`) declares no `void`.
+        let declaration = declaration.trim_start_matches("/*?*/ ");
         assert!(declaration.starts_with(header), "{file} {address}: {text}");
         assert!(text.contains(line), "{file} {address}: {text}");
         assert!(!text.contains("(?)"), "{file} {address}: {text}");
@@ -2535,7 +2770,8 @@ fn functions_that_return_a_value_are_not_declared_void() {
     let rows = sweep_export(&cold, "store", "rows.tsv", false);
     let (_, status, text, _) = rows.iter().find(|row| row.0 == "0x1350").unwrap();
     assert_eq!(status, "complete", "{text}");
-    assert!(text.contains("\nvoid first() {"), "{text}");
+    assert!(text.contains("\n/*?*/ uint64_t first() {"), "{text}");
+    assert!(inferred_void(text), "{text}");
     // The PE build: the exported wrappers take the argument too.
     let bytes = fs::read(dir.join("returned_arg.dll")).unwrap();
     let cold = Cold::new("onecall-void-proofs-dll", &bytes);
@@ -3065,6 +3301,16 @@ fn variables_read_only_as_one_vector_type_are_declared_with_it() {
     assert!(!text.contains("_mm_cvtsd_f64((__m128d)v89)"), "{text}");
 }
 
+/// Whether `text` claims no return type (`/*?*/` before its declaration)
+/// and says the callers infer `void`: the return-types layer's evidence.
+fn inferred_void(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.starts_with("// return type: inferred void ("))
+        && text
+            .lines()
+            .any(|line| line.starts_with("/*?*/ ") && line.ends_with(" {"))
+}
+
 /// The text of the row at `address`, which must be complete.
 fn complete_row(rows: &[ExportRow], file: &str, address: &str) -> String {
     let row = rows
@@ -3299,7 +3545,12 @@ fn float_idioms_print_as_the_c_they_compile_from() {
                 ("0x20c0", "return /*double*/ __double_bits(fabs(xmm0));"),
                 ("0x20d0", "xmm0 * 0.1f /* 0x1020 */"),
                 ("0x20e0", "!islessgreater(xmm0, xmm1)"),
-                ("0x20f0", "*(uint32_t*)rdi = (int32_t)xmm0;"),
+                // The converted value is also what RAX holds at the return
+                // (an inferred `void`: the text keeps it).
+                (
+                    "0x20f0",
+                    "    uint32_t v1 = (int32_t)xmm0;\n    *(uint32_t*)rdi = v1;\n",
+                ),
             ],
         ),
         (
@@ -3318,7 +3569,10 @@ fn float_idioms_print_as_the_c_they_compile_from() {
                 ),
                 ("0x180001050", "xmm0 * 0.1f /* 0x180002020 */"),
                 ("0x180001060", "!islessgreater(xmm0, xmm1)"),
-                ("0x180001070", "*rdx = (int32_t)xmm0;"),
+                (
+                    "0x180001070",
+                    "    uint32_t v1 = (int32_t)xmm0;\n    *rdx = v1;\n",
+                ),
             ],
         ),
     ] {
@@ -3684,9 +3938,11 @@ fn inline_string_instructions_print_as_memset_and_memcpy() {
                 zero,
                 format!("memset({p0} + 0x128, 0, 0x100); /* inline: rep stosq */"),
             ),
+            // The fill byte's register is also what RAX holds at the
+            // return (an inferred `void`: the text keeps it).
             (
                 bytes,
-                format!("memset({p0}, (uint8_t){p1}, {p2}); /* inline: rep stosb */"),
+                format!("memset({p0}, (uint8_t)v1, {p2}); /* inline: rep stosb */"),
             ),
             (
                 ones,
@@ -3813,9 +4069,15 @@ fn wide_stores_of_two_halves_print_as_two_stores() {
                 "{file} {named}: {text}"
             );
         }
-        // Two registers joined.
+        // Two registers joined. On System V XMM0 still holds the join at
+        // the return, a double it may return: the return shows it.
         let text = complete_row(&rows, file, pair);
-        assert!(!text.contains("uint128_t"), "{file} {pair}: {text}");
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.contains("uint128_t") && !line.contains("return ")),
+            "{file} {pair}: {text}"
+        );
         assert!(
             text.contains(&format!(" = {p1};")) && text.contains(&format!(" = {p2};")),
             "{file} {pair}: {text}"
@@ -3828,10 +4090,13 @@ fn wide_stores_of_two_halves_print_as_two_stores() {
         assert!(text.contains("_mm_add_epi32"), "{file} {vector}: {text}");
         let text = complete_row(&rows, file, narrow);
         assert!(text.contains("*(uint128_t*)"), "{file} {narrow}: {text}");
+        // On System V XMM0 still holds the copied value at the return, a
+        // double the function may return: the text keeps it.
         let text = complete_row(&rows, file, copy);
         assert!(
             text.contains("*(uint128_t*)rcx = *(uint128_t*)")
-                || text.contains("*(uint128_t*)rdi = *(uint128_t*)"),
+                || text
+                    .contains("    uint128_t v1 = *(uint128_t*)rsi;\n    *(uint128_t*)rdi = v1;\n"),
             "{file} {copy}: {text}"
         );
         // A 16-byte load read one half at a time: the loads of the halves.

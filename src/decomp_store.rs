@@ -260,6 +260,10 @@ struct Manifest {
     /// manifests keep their bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     library_types: Option<crate::decompile::library_types::LibraryTypes>,
+    /// What the return type rests on (`decompile::return_type`). Absent
+    /// where it is not classified, whose manifests keep their bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    return_type: Option<crate::decompile::return_type::ReturnType>,
 }
 
 /// What a manifest records about the document in its `ssa` slot.
@@ -303,6 +307,10 @@ pub struct SavedDecompilation {
     /// them are inferred.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub library_types: Option<crate::decompile::library_types::LibraryTypes>,
+    /// What the return type rests on (`decompile::return_type`): proven,
+    /// inferred from the callers or unknown, with the evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub return_type: Option<crate::decompile::return_type::ReturnType>,
 }
 
 #[derive(Debug, Serialize)]
@@ -519,6 +527,7 @@ impl Manifest {
             go_recovery_available: self.go_recovery.is_some(),
             macho_cleanup_available: self.macho_cleanup.is_some(),
             library_types: self.library_types.clone(),
+            return_type: self.return_type.clone(),
         }
     }
 }
@@ -1206,6 +1215,7 @@ fn encode_decompilation<S: Serialize + ?Sized>(
         macho_cleanup: macho_cleanup_blob,
         callees: callees_blob,
         library_types: decomp.library_types.clone(),
+        return_type: decomp.return_type.clone(),
     };
     let mut manifest_bytes = Vec::new();
     serde_json::to_writer(

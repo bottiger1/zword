@@ -447,7 +447,7 @@ fn a_constant_string_id_of_the_image_is_named_on_the_call_line() {
     );
     let line = after
         .lines()
-        .find(|line| line.contains("LoadStringW("))
+        .find(|line| line.contains("LoadStringW(0x"))
         .unwrap_or_else(|| panic!("{after}"));
     assert!(line.ends_with(&format!(" /* {NOTE} */")), "{after}");
     assert!(line.contains("0x2a"), "{line}");

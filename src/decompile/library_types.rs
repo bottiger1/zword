@@ -676,9 +676,6 @@ pub struct VoidExits {
     /// The `void` callees whose leftover results were forgotten before the
     /// function was summarised.
     pub forgotten: Vec<VoidCallee>,
-    /// The call sites of the image, every one of which ignores the
-    /// function's result (the return-types layer, `return_uses`).
-    pub unread: Option<super::return_uses::UnreadResult>,
 }
 
 impl Typing {
@@ -692,12 +689,6 @@ impl Typing {
     /// summarised (`readable_declarations::forget_void_results`).
     pub fn forgot_void_results(&mut self, callees: Vec<VoidCallee>) {
         self.void_exits.forgotten = callees;
-    }
-
-    /// Record the call sites the return-types layer found ignoring the
-    /// function's result (`return_uses::forget_unread_result`).
-    pub fn unread_by_callers(&mut self, unread: Option<super::return_uses::UnreadResult>) {
-        self.void_exits.unread = unread;
     }
 
     /// The library types the function's text gives the parameters in the

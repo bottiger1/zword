@@ -155,6 +155,7 @@ impl<'a> Presenter<'a> {
                 "line_count": lines.lines.len(),
                 "unknown_count": saved.unknown_count,
                 "library_types": saved.library_types,
+                "return_type": saved.return_type,
             },
             "graph": {"artifact_id": saved.graph_artifact_id},
             "offset": 0,

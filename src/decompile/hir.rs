@@ -1205,6 +1205,10 @@ pub struct Function {
     /// (`pipeline::unknown_float_returns`). Not stored.
     #[serde(skip)]
     pub ambiguous_returns: Vec<(BlockId, String)>,
+    /// What the function's return type rests on, and what the text says
+    /// of it (`return_type::classify`). Not stored.
+    #[serde(skip)]
+    pub return_claim: Option<super::return_type::Claim>,
 }
 
 fn is_zero(value: &usize) -> bool {

@@ -694,9 +694,6 @@ struct Printer<'a> {
     /// The readable-declarations layer and a `void` definition: a tail
     /// call prints as `f(...); return;`, as C allows in a `void` function.
     void_tail_calls: bool,
-    /// The return-types layer's `void`: the call sites and ELF lifecycle
-    /// slots that reach the function, none of which reads its result.
-    void_callers: Option<(usize, usize)>,
     /// Why each indirect jump with inferred destinations is not a switch
     /// (`switch::Refusal`), printed beside them; empty when not shown.
     refusals: std::collections::HashMap<BlockId, switch::Refusal>,
@@ -5388,11 +5385,11 @@ impl Printer<'_> {
                 } else if let Some(value) = emit::returned(function, values) {
                     line.text
                         .push_str(if target.is_some() { ", " } else { " " });
-                    // RAX may be no result: XMM0 may hold it instead.
+                    // RAX may be no result: the return type is not decided.
                     if function
-                        .ambiguous_returns
-                        .iter()
-                        .any(|&(ambiguous, _)| ambiguous == block)
+                        .return_claim
+                        .as_ref()
+                        .is_some_and(|claim| claim.mark)
                     {
                         line.text.push_str("/*?*/ ");
                     }
@@ -6800,18 +6797,7 @@ impl Printer<'_> {
             ));
         }
         // Why a function is declared `void`, beside the declaration.
-        let plural = |count: usize| if count == 1 { "" } else { "s" };
-        if let Some((sites, slots)) = self.void_callers {
-            parts.push(format!(
-                "declared void: no caller the image shows reads its result ({sites} call site{}{}) and nothing else in it is seen to take the function's address",
-                plural(sites),
-                if slots == 0 {
-                    String::new()
-                } else {
-                    format!(", {slots} ELF lifecycle slot{}", plural(slots))
-                }
-            ));
-        } else if let Some(void) = &self.void_return {
+        if let Some(void) = &self.void_return {
             let mut names: Vec<&str> = void.via.iter().map(|callee| callee.name.as_str()).collect();
             names.extend(void.own.as_deref());
             names.sort_unstable();
@@ -7142,6 +7128,25 @@ impl Printer<'_> {
             );
             self.push(line);
         }
+        // What the return type rests on, where the code alone does not
+        // decide it (`return_type::classify`).
+        if let Some(text) = function
+            .return_claim
+            .as_ref()
+            .and_then(|claim| claim.line.as_ref())
+        {
+            let mut line = Line::new(0);
+            self.token_with(
+                &mut line,
+                text,
+                TokenKind::Punct,
+                EMPTY_ORIGIN,
+                Basis::Derived,
+                None,
+                None,
+            );
+            self.push(line);
+        }
         let mut line = Line::new(0);
         let scalar_type = if self.summary.convention == Some(crate::ir::CallConvention::AvrGcc) {
             "uint16_t"
@@ -7209,9 +7214,12 @@ impl Printer<'_> {
                 }
             }
         }
-        // A return whose RAX and XMM0 may each be the result: the header
-        // claims neither (`Function::ambiguous_returns`).
-        if !function.ambiguous_returns.is_empty()
+        // A return type the code alone does not decide: the header claims
+        // none (`return_type::Claim::mark`).
+        if function
+            .return_claim
+            .as_ref()
+            .is_some_and(|claim| claim.mark)
             && (float_lanes.is_empty() || integer_returns || returns == "void")
         {
             line.text.push_str("/*?*/ ");
@@ -8285,10 +8293,6 @@ fn emit_with(
                 && profile.has_exact_casts(),
             void_return: void_return.clone(),
             void_tail_calls,
-            void_callers: types
-                .filter(|_| profile.has_return_types())
-                .and_then(|types| types.void_exits().unread.as_ref())
-                .map(|unread| (unread.calls.len(), unread.lifecycle.len())),
             refusals: if profile.has_readable_structure() {
                 refusals.clone()
             } else {
@@ -8566,72 +8570,6 @@ fn emit_with(
             role,
         });
     }
-    // The return-types layer's `void`, with its evidence: the call sites of
-    // the image, every one of which ignores the result.
-    if let Some(unread) = types
-        .filter(|_| profile.has_return_types())
-        .and_then(|types| types.void_exits().unread.as_ref())
-    {
-        let report = library_types.get_or_insert_with(|| super::library_types::LibraryTypes {
-            basis: "inferred".to_owned(),
-            ..super::library_types::LibraryTypes::default()
-        });
-        let sites = unread.calls.len();
-        report.returns = Some(super::library_types::TypedName {
-            name: "return".to_owned(),
-            kind: "return".to_owned(),
-            ty: "void".to_owned(),
-            c_type: "void".to_owned(),
-            source: "callers".to_owned(),
-            via: unread
-                .calls
-                .iter()
-                .map(|call| format!("0x{call:x}"))
-                .collect(),
-            role: if !unread.lifecycle.is_empty() {
-                format!(
-                    "the loader calls it from the ELF lifecycle array slot{} {} and ignores the result; every call in the image ({sites} site{}) overwrites the result registers before reading them{}; no other reference to the function's address is seen (address computations, absolute words, relocations)",
-                    if unread.lifecycle.len() == 1 { "" } else { "s" },
-                    unread
-                        .lifecycle
-                        .iter()
-                        .map(|slot| format!("0x{slot:x}"))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    if sites == 1 { "" } else { "s" },
-                    if unread.via.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            " or hands them on to the callers of {}, whose results are unread in the same way",
-                            unread
-                                .via
-                                .iter()
-                                .map(|via| format!("0x{via:x}"))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )
-                    }
-                )
-            } else if unread.via.is_empty() {
-                format!(
-                    "every call in the image ({sites} site{}) overwrites the result registers before reading them, and no other reference to the function's address is seen (address computations, absolute words, relocations)",
-                    if sites == 1 { "" } else { "s" }
-                )
-            } else {
-                format!(
-                    "every call in the image ({sites} site{}) overwrites the result registers before reading them or hands them on to the callers of {}, whose results are unread in the same way; no other reference to the function's address is seen (address computations, absolute words, relocations)",
-                    if sites == 1 { "" } else { "s" },
-                    unread
-                        .via
-                        .iter()
-                        .map(|via| format!("0x{via:x}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            },
-        });
-    }
     let recorded = record.then(|| Recorded {
         lines: lines.clone(),
         runs,
@@ -8652,6 +8590,10 @@ fn emit_with(
         omitted_unknowns: 0,
         confidence: None,
         library_types,
+        return_type: function
+            .return_claim
+            .as_ref()
+            .map(|claim| claim.stored.clone()),
     };
     for issue in &function.issues {
         // An assumed convention is an assumption, counted on its own axis.
@@ -8670,16 +8612,6 @@ fn emit_with(
             Some(address),
             issue_reason(IssueKind::FloatReturnNotRendered),
         );
-    }
-    for (block, evidence) in &function.ambiguous_returns {
-        let address = function.blocks.get(*block as usize).and_then(|block| {
-            block
-                .insn_count
-                .checked_sub(1)
-                .and_then(|last| function.insns.get((block.first_insn + last) as usize))
-                .map(|insn| insn.address)
-        });
-        result.unknown(address, format!("return register is ambiguous: {evidence}"));
     }
     for (index, block) in function.blocks.iter().enumerate() {
         // A dispatch laid out as a switch goes nowhere but its cases, unless

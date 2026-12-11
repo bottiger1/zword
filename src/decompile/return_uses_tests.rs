@@ -8,6 +8,7 @@ use crate::decompile::calls::{Callee, CalleeSource, Prototype};
 use crate::decompile::emit::tests::{check_citations, side};
 use crate::decompile::pipeline::{self, Output};
 use crate::decompile::profile;
+use crate::decompile::return_type::ReturnTypeStatus;
 use crate::decompile::ssa_build::tests::{
     absolute, constant, instruction, memory, read, straight_line, write,
 };
@@ -587,7 +588,7 @@ fn a_write_of_rax_only_a_return_observes_is_a_result() {
     assert!(dedicated(vec![coded(0, &[], &["0fff", "c3"])]));
 }
 
-// The layer's change to a function (`forget_unread_result`).
+// What the callers' answer makes of a function (`return_type::classify`).
 
 /// A name source that answers the unread-result question, and documents
 /// the function's own prototype when asked to.
@@ -662,11 +663,14 @@ fn unread(calls: &[u64], jumps: &[u64]) -> Option<UnreadResult> {
         float_handed_on: false,
         lifecycle: Vec::new(),
         via: Vec::new(),
+        reads: None,
+        lifecycle_only: false,
+        lifecycle_arrays: Vec::new(),
     })
 }
 
 #[test]
-fn a_result_no_caller_reads_is_no_result() {
+fn a_result_no_caller_reads_is_inferred_void() {
     let ir = leftover();
     let source = Callers {
         unread: unread(&[0x5000, 0x5100], &[]),
@@ -680,22 +684,80 @@ fn a_result_no_caller_reads_is_no_result() {
     let text = after.decompilation.text();
     assert!(old.contains("return 0x4000;"), "{old}");
     assert!(!old.contains("void sub_"), "{old}");
-    assert!(text.contains("void sub_"), "{text}");
-    assert!(!text.contains("return 0x4000"), "{text}");
-    // The store stays.
-    assert!(text.contains("0x4000"), "{text}");
-    let returns = after
+    // The callers are evidence, not proof: the text keeps the value and
+    // claims no type, and says what the type rests on.
+    assert!(
+        text.contains(
+            "// return type: inferred void (no caller reads RAX, RDX or XMM0)\n/*?*/ uint64_t sub_"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("return /*?*/ 0x4000;"), "{text}");
+    let returned = after
         .decompilation
-        .library_types
+        .return_type
         .as_ref()
-        .and_then(|types| types.returns.as_ref())
-        .expect("void reported");
-    assert_eq!(returns.ty, "void");
-    assert_eq!(returns.source, "callers");
-    assert_eq!(returns.via, ["0x5000", "0x5100"]);
-    assert_eq!(
-        after.decompilation.library_types.as_ref().unwrap().basis,
-        "inferred"
+        .expect("classified");
+    assert_eq!(returned.status, ReturnTypeStatus::Inferred);
+    assert_eq!(returned.ty.as_deref(), Some("void"));
+    assert_eq!(returned.evidence, "no caller reads RAX, RDX or XMM0");
+    // No library type says `void`.
+    assert!(
+        after
+            .decompilation
+            .library_types
+            .as_ref()
+            .and_then(|types| types.returns.as_ref())
+            .is_none_or(|returns| returns.source != "callers"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_function_only_the_loader_calls_is_inferred_void() {
+    // Reached from `.init_array` alone, as far as the image shows: the
+    // loader ignores what it leaves, but code may reach it through a
+    // reference the scan does not see, so the text keeps the value.
+    let ir = leftover();
+    let mut answer = unread(&[], &[]).unwrap();
+    answer.lifecycle = vec![0x3000];
+    answer.lifecycle_only = true;
+    answer.lifecycle_arrays = vec![".init_array".to_owned()];
+    let source = Callers {
+        unread: Some(answer.clone()),
+        documented: false,
+    };
+    let after = decompile(&ir, &source, profile::current());
+    let text = after.decompilation.text();
+    assert!(
+        text.contains(
+            "// return type: inferred void (called only by the loader from its .init_array as far as the image shows)\n/*?*/ uint64_t sub_"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("return /*?*/ 0x4000;"), "{text}");
+    let returned = after
+        .decompilation
+        .return_type
+        .as_ref()
+        .expect("classified");
+    assert_eq!(returned.status, ReturnTypeStatus::Inferred);
+    assert_eq!(returned.ty.as_deref(), Some("void"));
+    // With a call site too: the callers' reads.
+    answer.lifecycle_only = false;
+    answer.calls = vec![0x5000];
+    let after = decompile(
+        &ir,
+        &Callers {
+            unread: Some(answer),
+            documented: false,
+        },
+        profile::current(),
+    );
+    let text = after.decompilation.text();
+    assert!(
+        text.contains("// return type: inferred void (no caller reads RAX, RDX or XMM0)"),
+        "{text}"
     );
 }
 
@@ -734,6 +796,7 @@ fn without_an_answer_the_result_stays() {
             assert_eq!(text, before.decompilation.text());
         }
         assert!(text.contains("return 0x4000;"), "{text}");
+        assert!(!text.contains("// return type:"), "{text}");
     }
     // A jump from the function's own code (a loop back to its entry) is
     // no other way in.
@@ -745,7 +808,13 @@ fn without_an_answer_the_result_stays() {
         },
         profile::current(),
     );
-    assert!(own.decompilation.text().contains("void sub_"));
+    let text = own.decompilation.text();
+    assert!(
+        text.contains(
+            "// return type: inferred void (no caller reads RAX, RDX or XMM0)\n/*?*/ uint64_t sub_"
+        ),
+        "{text}"
+    );
 }
 
 #[test]
@@ -778,9 +847,13 @@ fn a_callee_result_no_caller_reads_leaves_the_call_as_a_statement() {
     let old = before.decompilation.text();
     let text = after.decompilation.text();
     assert!(old.contains("return sub_7000("), "{old}");
-    assert!(text.contains("void sub_"), "{text}");
-    assert!(text.contains("sub_7000("), "{text}");
-    assert!(!text.contains("return sub_7000("), "{text}");
+    assert!(
+        text.contains(
+            "// return type: inferred void (no caller reads RAX, RDX or XMM0)\n/*?*/ uint64_t sub_"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("return /*?*/ sub_7000("), "{text}");
 }
 
 #[test]
@@ -795,13 +868,16 @@ fn a_float_a_caller_may_hand_on_keeps_the_result() {
         documented: false,
     };
     let after = decompile(&ir, &source, profile::current());
-    assert!(after.decompilation.text().contains("void sub_"));
+    let text = after.decompilation.text();
+    assert!(text.contains("inferred void"), "{text}");
     // An instruction writing XMM0 could be making a floating-point result
-    // such a caller returns: the layer leaves the function alone.
+    // such a caller returns: the callers say nothing.
     let mut floating = leftover();
     floating.blocks[0].instructions[0].bytes = "0f28c1".into();
     let after = decompile(&floating, &source, profile::current());
-    assert!(after.decompilation.text().contains("return 0x4000;"));
+    let text = after.decompilation.text();
+    assert!(text.contains("return 0x4000;"), "{text}");
+    assert!(!text.contains("inferred void"), "{text}");
     // Without a caller that could, it does not matter.
     answer.float_handed_on = false;
     let source = Callers {
@@ -809,7 +885,8 @@ fn a_float_a_caller_may_hand_on_keeps_the_result() {
         documented: false,
     };
     let after = decompile(&floating, &source, profile::current());
-    assert!(after.decompilation.text().contains("void sub_"));
+    let text = after.decompilation.text();
+    assert!(text.contains("inferred void"), "{text}");
 }
 
 #[test]
