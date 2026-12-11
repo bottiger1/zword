@@ -2,7 +2,8 @@
 
 Functions whose return type the code does not decide, each compiled from a
 source whose declared type another source with the same code contradicts,
-built by `build.sh` (gcc 11.4, clang 20, MSVC cl 14.50, mingw-w64 GCC 10;
+built by `build.sh` (gcc 11.4, clang 20, MSVC cl 14.50, mingw-w64 GCC 10,
+one of them assembled;
 `keepw2_mingw.dll` is stripped). They are never run. None of them may get a
 proven return type, except the counter-cases at the end.
 
@@ -19,11 +20,18 @@ proven return type, except the counter-cases at the end.
 | | `a_bump_got` | a pointer left in RAX, the argument in XMM0 | |
 | `jmp.dll` | `vi` | `inc [counter]; jmp geti` | `geti`, a static leaf with no unwind entry below `vi`, sets RAX for its own return |
 | `noret_gcc.so` | `n_int`, `n_dbl`, `n_void` | `exit` or `abort` on every path | a function that never returns has the same code whatever it declares |
+| `stored.dll` | `inherit` | `mov eax, ecx; mov [rbx+0xc8], ecx; ret` on one path | MSVC leaves a copy of the value it stores in EAX; `return self->place = v;` is the same code |
+| | `heard` | a call's float result plus a time, stored, left in XMM0 | the same under XMM0 |
+| `wrap.dll` | 0x180001000 | `jmp [__imp_puts]` | a `void` wrapper that tail-calls `puts` is the import stub's jump, which takes the import's name and prototype |
+| `leaf.dll` | `install` | a store, then a jump to a leaf at a 4-byte boundary after `int3` (MSVC `/O1`), with no unwind entry | the leaf sets RAX for its own return |
+| `hidden_elf.so` (assembled) | `make` | `mov rcx, rdi; ...; call blend; mov rax, rcx; ret` | a result returned in memory, its pointer kept in RCX across a leaf the IR does not summarize: the text shows no value, yet RAX holds one |
 
 Counter-cases, proven: `k_comp` in `keep_gcc.so` (a double computed for
 the return and kept across `tick`), `l_half` in `flt.dll` (the same under
 the Microsoft x64 convention) and the constructor `Base::Base` at
 0x180001000 in `ctor.dll`, which ends in `mov rax, rcx` (MSVC constructors
 return `this`, and its placement-new caller `make_in_place` returns that
-pointer). In `inf_gcc.so` the callers decide: `inc` is inferred integer
+pointer). `plus1` and `twice` in `stored.dll` (values computed for the
+return alone) and `say_twice` in `wrap.dll` (the import's prototype, for a
+function with returns of its own) are proven too. In `inf_gcc.so` the callers decide: `inc` is inferred integer
 and `hd` inferred double.
