@@ -26,7 +26,7 @@ use crate::{
     store::object_directory,
 };
 
-pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v1");
+pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v2");
 const MAGIC: &[u8; 8] = b"ZWDFEA01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWDFPT01";
 const FILE_NAME: &str = "diff-features-v1.zwi";
@@ -243,6 +243,30 @@ impl Decoded {
             .instructions
             .partition_point(|instruction| instruction.address < address);
         (at < self.instructions.len()).then_some(at as u32)
+    }
+
+    /// Mix into each strict token of a branch inside the function how
+    /// many instructions away its target is, so that two builds whose
+    /// branches go to other blocks of the same instructions differ.
+    fn mark_branch_targets(&mut self) {
+        for ordinal in 0..self.instructions.len() {
+            let (Flow::Conditional(Some(target)) | Flow::Jump(Some(target))) =
+                self.instructions[ordinal].flow
+            else {
+                continue;
+            };
+            let distance = self
+                .ordinal_at(target)
+                .map_or(i64::MIN, |at| i64::from(at) - ordinal as i64);
+            let instruction = &mut self.instructions[ordinal];
+            if instruction.strict == INVALID_TOKEN {
+                continue;
+            }
+            let mut hash = Hash::new(b'B');
+            hash.u32(instruction.strict);
+            hash.u64(distance as u64);
+            instruction.strict = hash.finish32();
+        }
     }
 
     /// Basic blocks in address order. A block starts at the entry, at a
@@ -487,6 +511,7 @@ impl<'a> FunctionDecoder<'a> {
             Isa::Aarch64 => decode_aarch64(&self.layout, start, &bytes, known, &mut decoded),
         }
         self.buffer = bytes;
+        decoded.mark_branch_targets();
         decoded
     }
 }
