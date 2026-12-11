@@ -26,7 +26,7 @@ use crate::{
     store::object_directory,
 };
 
-pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v4");
+pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v5");
 const MAGIC: &[u8; 8] = b"ZWDFEA01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWDFPT01";
 const FILE_NAME: &str = "diff-features-v1.zwi";
@@ -1704,8 +1704,10 @@ fn place_rows(
             .map(|segment| segment.address.saturating_add(segment.memory_size))
             .max()
     };
+    // Text in writable data is a place: it is keyed by where it lies and
+    // what it starts with, never by its text alone.
     let is_place = |target: u64| {
-        !strings.get(&target).is_some_and(Option::is_some)
+        !(strings.get(&target).is_some_and(Option::is_some) && read_only.end_of(target).is_some())
             && !image.is_executable_address(target)
             && data_end(target).is_some()
     };

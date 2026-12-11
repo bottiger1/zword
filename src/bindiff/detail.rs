@@ -11,8 +11,8 @@ use crate::{function_index::FunctionIndex, image::Image, onecall::hex};
 use super::{
     features::{Decoded, Features, FunctionDecoder, Hash, Isa, Layout, string_at},
     matcher::{
-        DataMap, Identity, KeyContext, Resolver, Target, combined_tokens, dice, name_hash,
-        observed_name, reference_keys,
+        DataMap, Identity, KeyContext, Resolver, Target, UNPROVEN, combined_tokens, dice,
+        name_hash, observed_name, reference_keys,
     },
     result::Diff,
 };
@@ -113,7 +113,6 @@ fn tokens(
     is_new: bool,
     use_names: bool,
     map: &DataMap,
-    exclude: Option<u32>,
 ) -> (Vec<u32>, Vec<(u8, u64)>) {
     let references = &decoded.references;
     let identities: Vec<Identity> = references
@@ -133,7 +132,6 @@ fn tokens(
         use_names,
         map,
         is_old: !is_new,
-        exclude,
     };
     let keys = reference_keys(&identities, references, &context);
     let strict: Vec<u32> = decoded
@@ -158,7 +156,7 @@ fn data_places(
     }
     let mut out = Vec::new();
     for (reference, key) in decoded.references.iter().zip(keys) {
-        if reference.kind.is_transfer() || !matches!(key.0, 5 | 6 | 7 | 9) {
+        if reference.kind.is_transfer() || !matches!(key.0 & !UNPROVEN, 5 | 6 | 7 | 9) {
             continue;
         }
         match counts.get_mut(key) {
@@ -166,6 +164,41 @@ fn data_places(
             _ => out.push(resolver.data_label(reference.target)),
         }
     }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The references of one body whose keys are unproven (see
+/// [`super::matcher::UNPROVEN`]), as display labels: a call or a function
+/// taken as data by its name or address, a place by its data name and
+/// address.
+fn unproven_references(
+    decoded: &Decoded,
+    side: &PairSide<'_>,
+    resolver: &Resolver<'_>,
+    keys: &[(u8, u64)],
+) -> Vec<String> {
+    let mut out: Vec<String> = decoded
+        .references
+        .iter()
+        .zip(keys)
+        .filter(|(_, key)| key.0 & UNPROVEN != 0)
+        .map(
+            |(reference, _)| match side.index.at_entry(reference.target) {
+                Some(function) => match side.index.function_name(&function) {
+                    Some(name) if !name.name.is_empty() => {
+                        format!("function {} ({})", name.name, hex(reference.target))
+                    }
+                    _ => format!("function at {}", hex(reference.target)),
+                },
+                None if reference.kind.is_transfer() => {
+                    format!("code at {}", hex(reference.target))
+                }
+                None => resolver.data_label(reference.target),
+            },
+        )
+        .collect();
     out.sort();
     out.dedup();
     out
@@ -354,7 +387,6 @@ pub(crate) fn code(
             .map(|(at, pair)| (at as u32, pair.old, pair.new)),
         use_names,
     );
-    let exclude = pairs.of(false, old.ordinal);
     let (old_tokens, old_keys) = tokens(
         &old_decoded,
         old,
@@ -363,7 +395,6 @@ pub(crate) fn code(
         false,
         use_names,
         &map,
-        exclude,
     );
     let (new_tokens, new_keys) = tokens(
         &new_decoded,
@@ -373,7 +404,6 @@ pub(crate) fn code(
         true,
         use_names,
         &map,
-        exclude,
     );
     let labeller = Labeller {
         diff,
@@ -402,6 +432,10 @@ pub(crate) fn code(
         "data": {
             "added": listed(data_places(&new_decoded, &new_resolver, &new_keys, &old_keys)),
             "removed": listed(data_places(&old_decoded, &old_resolver, &old_keys, &new_keys)),
+        },
+        "unproven": {
+            "old": listed(unproven_references(&old_decoded, old, &old_resolver, &old_keys)),
+            "new": listed(unproven_references(&new_decoded, new, &new_resolver, &new_keys)),
         },
         "instructions": {"old": old_decoded.instructions.len(), "new": new_decoded.instructions.len()},
     })
@@ -486,6 +520,8 @@ impl<'a> Normaliser<'a> {
                     u64::from_str_radix(digits, 16).ok().map(|v| (v, false))
                 } else if let Some(digits) = word.strip_prefix("L_") {
                     u64::from_str_radix(digits, 16).ok().map(|v| (v, true))
+                } else if let Some(digits) = word.strip_prefix("g_") {
+                    u64::from_str_radix(digits, 16).ok().map(|v| (v, false))
                 } else {
                     None
                 };

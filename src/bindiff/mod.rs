@@ -32,7 +32,7 @@ use crate::{
 };
 
 use features::{BuildOutcome, Features, Isa, Stored};
-use matcher::{Pair, basis, change, observed_name, source};
+use matcher::{Pair, basis, change, observed_name, source, unproven};
 use result::{Diff, SideHeader};
 
 pub const DEFAULT_LIMIT: usize = 32;
@@ -48,6 +48,7 @@ pub enum View {
     #[default]
     Summary,
     Changed,
+    SameCode,
     Identical,
     Added,
     Removed,
@@ -62,13 +63,14 @@ impl std::str::FromStr for View {
         Ok(match text {
             "summary" => Self::Summary,
             "changed" => Self::Changed,
+            "same_code" => Self::SameCode,
             "identical" => Self::Identical,
             "added" => Self::Added,
             "removed" => Self::Removed,
             "unmatched" => Self::Unmatched,
             "pair" => Self::Pair,
             _ => anyhow::bail!(
-                "view must be summary, changed, identical, added, removed, unmatched or pair"
+                "view must be summary, changed, same_code, identical, added, removed, unmatched or pair"
             ),
         })
     }
@@ -79,6 +81,7 @@ impl View {
         match self {
             Self::Summary => "summary",
             Self::Changed => "changed",
+            Self::SameCode => "same_code",
             Self::Identical => "identical",
             Self::Added => "added",
             Self::Removed => "removed",
@@ -458,7 +461,13 @@ impl Context<'_> {
         let mut row = json!({
             "old": function_ref(self.old_index, pair.old, self.full()),
             "new": function_ref(self.new_index, pair.new, self.full()),
-            "class": if pair.identical { "identical" } else { "changed" },
+            "class": if pair.identical {
+                "identical"
+            } else if pair.same_code {
+                "same_code"
+            } else {
+                "changed"
+            },
             "similarity": pair.similarity,
             "basis": basis::name(pair.basis),
             "confidence": pair.confidence,
@@ -466,6 +475,9 @@ impl Context<'_> {
         let changes = change::names(pair.changes);
         if !changes.is_empty() {
             row["changes"] = json!(changes);
+        }
+        if pair.same_code {
+            row["unproven"] = json!(unproven::names(pair.unproven));
         }
         if pair.basis == basis::STRUCTURE {
             row["evidence"] = json!(source::names(pair.sources));
@@ -530,7 +542,7 @@ impl Context<'_> {
                 json!({
                     "counts": diff.header.counts,
                     "most_changed": top,
-                    "next": "view changed pages every changed pair, least similar first; view pair with a function gives the blocks, calls, strings, constants and pseudocode lines that differ",
+                    "next": "view changed pages every changed pair, least similar first; view same_code pages pairs whose code is the same but whose references (calls or data) are not proven to correspond, so each needs a look; view pair with a function gives the blocks, calls, strings, constants, data and pseudocode lines that differ",
                 })
             }
             View::Changed => self.page(
@@ -538,6 +550,13 @@ impl Context<'_> {
                     .iter()
                     .map(|at| &diff.pairs[*at as usize])
                     .filter(|pair| self.keep_pair(pair))
+                    .map(|pair| self.pair_json(pair))
+                    .collect(),
+            ),
+            View::SameCode => self.page(
+                diff.pairs
+                    .iter()
+                    .filter(|pair| pair.same_code && self.keep_pair(pair))
                     .map(|pair| self.pair_json(pair))
                     .collect(),
             ),
