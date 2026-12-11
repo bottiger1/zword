@@ -87,6 +87,11 @@ NO_NAN = "compares assume no NaN operands"
 # (`narrow_word`), so a text resting on it runs where it holds, and the
 # outcome counts the note `assumes_extended_arguments`.
 EXTENDED_ARGUMENTS = "callers extend integer arguments narrower than 32 bits to 32 bits"
+# The unextended System V pass (`fast --raw`, T1_SYSV_RAW=1): narrow
+# arguments arrive with A5 in every byte above their type, as Microsoft x64
+# ones do, so a text resting on the extension without saying so mismatches;
+# one that carries the clause records the limit `assumed_extension`.
+RAW_SYSV = os.environ.get("T1_SYSV_RAW") == "1"
 # zword.h stops that a value the text computed causes.
 ARITHMETIC_STOPS = {"divide by zero", "divide overflow"}
 ELF_BASE = 0x30000000
@@ -95,7 +100,7 @@ def run(cmd, timeout, **kw):
     """subprocess.run with a timeout that also ends the process's children
     (the runner forks one per function): the whole session is killed."""
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            start_new_session=True, **kw)
+                            errors="replace", start_new_session=True, **kw)
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -742,10 +747,13 @@ def wrapper(proto, target, header, index, renames, forwards=False):
     return "\n".join(lines) + "\n"
 
 
-def callee_shim(proto, address, target, cname):
+def callee_shim(proto, address, target, cname, typed=False):
     """t1c_<cname>: calls an image function through its real prototype with
     each argument given as register bits, in source order; records its
-    result registers for `__result_<reg>()`."""
+    result registers for `__result_<reg>()`. In a typed unit zword knows
+    the prototype, and the text's argument is the C value the call
+    converts to the parameter's type (`!= 0` for a bool); elsewhere it is
+    the register, whose low byte a bool parameter reads."""
     abi = "__attribute__((ms_abi)) " if target == "windows" else ""
     formals = ", ".join(f"uint128_t b{i}" for i in range(len(proto.params))) or "void"
     actual = []
@@ -757,8 +765,7 @@ def callee_shim(proto, address, target, cname):
         elif p.kind == "p":
             actual.append(f"(void *)(uintptr_t)(uint64_t)b{i}")
         elif p.kind == "b":
-            # A bool argument is the low byte of its register.
-            actual.append(f"(_Bool)(uint8_t)b{i}")
+            actual.append(f"(_Bool)b{i}" if typed else f"(_Bool)(uint8_t)b{i}")
         else:
             actual.append(f"({p.c()})b{i}")
     ptypes = ", ".join(p.c() for p in proto.params) or "void"
@@ -1062,7 +1069,7 @@ def translate(text, proto, target, index, protos, syms, renames=None, types=None
     shims = []
     for target_name in sorted(called):
         p = protos.get(target_name) or rt_proto(target_name)
-        shims.append(callee_shim(p, syms[target_name][0], target, target_name))
+        shims.append(callee_shim(p, syms[target_name][0], target, target_name, types is not None))
     head = f"static {rtype} t1b_{index}({plist}) {{"
     pairs = [PAIR_STRUCTS[n][2] for n in sorted(PAIR_STRUCTS)]
     src = ["#include \"zr_runtime.h\"", "#include \"zword.h\"", "#include \"t1dec.h\"", types or "", *pairs, before,
@@ -1204,8 +1211,9 @@ def narrow_word(p, value, target):
     argument `value` arrives in: System V callers extend it to 32 bits (as
     the compilers assume) and leave the upper half unspecified; Microsoft
     x64 callers leave every byte above the value's unspecified. The
-    unspecified bytes hold A5."""
-    if target == "windows":
+    unspecified bytes hold A5 (above the type on System V too in the
+    unextended pass)."""
+    if target == "windows" or RAW_SYSV:
         mask = (1 << p.bits) - 1
         return (f"((uint64_t)(uint{p.bits}_t)({value}) | "
                 f"{0xA5A5A5A5A5A5A5A5 & ~mask & 0xFFFFFFFFFFFFFFFF:#x}ULL)")
@@ -1216,7 +1224,7 @@ def narrow_word(p, value, target):
 def narrow_word_value(p, w, target):
     """`narrow_word` of the input word `w`, as a number (the emulator's)."""
     mask = (1 << p.bits) - 1
-    if target == "windows":
+    if target == "windows" or RAW_SYSV:
         return (w & mask) | (0xA5A5A5A5A5A5A5A5 & ~mask & 0xFFFFFFFFFFFFFFFF)
     v = w & mask
     if p.signed and v >> (p.bits - 1):
@@ -1494,6 +1502,10 @@ def run_image(job):
                 # corpus contract (or the harness's setup), not the text.
                 res["limits"].append({**where, "category": "native_fault", "text": None})
                 continue
+            if RAW_SYSV and EXTENDED_ARGUMENTS in (meta.get("text") or ""):
+                # The text states the assumption the unextended pass breaks.
+                res["limits"].append({**where, "category": "assumed_extension"})
+                continue
             res["findings"].append({**where, "category": status})
     # A text that stops on every input it ran claims nothing at all.
     for fn, reasons in stopped.items():
@@ -1756,6 +1768,7 @@ def cmd_long(a):
 
 KNOWN = os.path.join(FIXTURES, "known.txt")
 KNOWN_READABLE = os.path.join(FIXTURES, "known-readable.txt")
+KNOWN_RAW = os.path.join(FIXTURES, "known-raw.txt")
 FAST_OPTS = ("O0", "O1", "O2")
 # GCC builds, for fixtures that ask for them (`/* t1-gcc */`).
 GCC_OPTS = ("gO0", "gO1", "gO2")
@@ -1787,11 +1800,20 @@ def cmd_fast(a):
     """The checked-in fixture images: every finding, every harness limit and
     every function's outcome line must be one known.txt lists, and every
     listed one must still occur. With --readable the texts are the
-    `--readable` view and the list is known-readable.txt."""
-    known_path = KNOWN_READABLE if a.readable else KNOWN
+    `--readable` view and the list is known-readable.txt. With --raw the
+    System V images of the fixtures that ask for it (`/* t1-raw */`) run
+    with narrow arguments not extended (`RAW_SYSV`), against known-raw.txt,
+    and no finding is allowed: a text that rests on the extension must
+    say so."""
+    known_path = KNOWN_RAW if a.raw else KNOWN_READABLE if a.readable else KNOWN
     if a.readable:
         os.environ["T1_READABLE"] = "1"
     units = sorted(glob.glob(os.path.join(FIXTURES, "*.c")))
+    if a.raw:
+        if not RAW_SYSV:
+            print("--raw needs T1_SYSV_RAW=1 in the environment")
+            return 1
+        units = [u for u in units if "/* t1-raw */" in open(u).read()]
     work = tempfile.mkdtemp(prefix="difftest-fast-")
     # zword registers every store it opens under its state directory: keep
     # that inside the temporary directory too.
@@ -1799,7 +1821,8 @@ def cmd_fast(a):
     global RUNNER_TIMEOUT
     RUNNER_TIMEOUT = 120
     try:
-        jobs = [(u, t, o, work, a.zword, a.inputs, 1, a.emulate) for u in units for t in ("linux", "windows")
+        jobs = [(u, t, o, work, a.zword, a.inputs, 1, a.emulate) for u in units
+                for t in (("linux",) if a.raw else ("linux", "windows"))
                 for o in FAST_OPTS + GCC_OPTS if job_image(u, t, o)]
         if not jobs:
             print("no fixture images; run `difftest.py fixtures`")
@@ -1821,13 +1844,18 @@ def cmd_fast(a):
     if a.update:
         with open(known_path, "w") as fh:
             fh.write("# What the harness sees on the fixture images (difftest.py fast --update"
-                     + (" --readable" if a.readable else "") + "):\n")
+                     + (" --readable" if a.readable else "") + (" --raw" if a.raw else "") + "):\n")
             fh.write("# finding|limit unit target opt function category, and per function and image\n")
             fh.write("# outcome unit target opt function status inputs=N <non-ok outcome counts> <digest>\n")
             for line in sorted(got):
                 fh.write(line + "\n")
         print(f"{len(got)} entries written to {known_path}")
         return 0
+    if a.raw and any(line.startswith("finding ") for line in got):
+        for line in sorted(got):
+            if line.startswith("finding "):
+                print(f"finding without the extension clause: {line}")
+        return 1
     known = set()
     if os.path.exists(known_path):
         known = {l.strip() for l in open(known_path) if l.strip() and not l.startswith("#")}
@@ -1909,6 +1937,8 @@ def main():
     f.add_argument("--update", action="store_true")
     f.add_argument("--readable", action="store_true",
                    help="run the --readable texts, against known-readable.txt")
+    f.add_argument("--raw", action="store_true",
+                   help="System V narrow arguments not extended (T1_SYSV_RAW=1), against known-raw.txt")
     common(f, 8, 2, int(os.environ.get("T1_JOBS", "2")), None)
     sub.add_parser("fixtures", help="rebuild the fixture images")
     a = ap.parse_args()

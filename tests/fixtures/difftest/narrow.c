@@ -1,8 +1,10 @@
 /* Every XMM argument register read whole (Microsoft x64 positional,
    System V xmm7 and a float after eight doubles), narrow integer
    registers read whole, and narrow integer and bool parameters and
-   results read as their values. Also built by GCC. */
+   results read as their values. Also built by GCC, and run with the
+   arguments not extended. */
 /* t1-gcc */
+/* t1-raw */
 #include "t1corpus.h"
 
 /* t1-types */
