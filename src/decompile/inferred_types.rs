@@ -2650,7 +2650,25 @@ impl Pass<'_> {
             if extra.is_empty() {
                 continue;
             }
-            if known.taken {
+            // A call may read the slot whole (a stack argument): one name
+            // per width would hide that a narrower store leaves the bytes
+            // above it as they were.
+            let called = sp.is_some_and(|sp| {
+                let widest = extra.iter().copied().fold(known.bits, u16::max);
+                let Place::Frame(offset) = known.place else {
+                    return false;
+                };
+                accesses.iter().any(|&(place, bits, address)| {
+                    place == known.place
+                        && bits < widest
+                        && self.function.values.iter().enumerate().any(|(id, value)| {
+                            matches!(value.op, Op::Store { addr, v, .. }
+                                if addr == address && self.function.value(v).bits == bits)
+                                && call_may_read(self.function, sp, id as ValueId, offset, widest)
+                        })
+                })
+            });
+            if known.taken || called {
                 refused.push(known.bytes());
                 for &bits in &extra {
                     refused.push(Named { bits, ..*known }.bytes());
@@ -3132,4 +3150,20 @@ impl Pass<'_> {
             .map(|(&(offset, _), _)| Place::Frame(offset))
             .collect()
     }
+}
+
+/// Whether a call (or a tail call) may read what `store` wrote into the
+/// frame slot of `bits` at entry offset `offset`: walking back from the
+/// memory it is given reaches the store before a store that writes the
+/// whole slot again (`calls::may_follow`).
+fn call_may_read(function: &Function, sp: VarId, store: ValueId, offset: i64, bits: u16) -> bool {
+    let bytes = (offset, i64::from(bits.div_ceil(8)));
+    let reads = |memory: ValueId| super::calls::may_follow(function, sp, memory, store, bytes);
+    function.values.iter().any(|value| match &value.op {
+        Op::Call(site) => reads(site.mem),
+        _ => false,
+    }) || function.blocks.iter().any(|block| match &block.term {
+        super::hir::Terminator::TailCall { site, .. } => reads(site.mem),
+        _ => false,
+    })
 }

@@ -4784,7 +4784,7 @@ fn stale_stack_slots(
 /// stores, calls and joins reaches the store without passing a store that
 /// writes all of those bytes again. Anything else that makes a memory
 /// state, or a walk past its bound, may.
-fn may_follow(
+pub(crate) fn may_follow(
     function: &Function,
     sp: VarId,
     state: ValueId,

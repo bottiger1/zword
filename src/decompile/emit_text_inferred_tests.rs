@@ -259,6 +259,35 @@ fn a_frame_slot_reused_at_two_widths_read_as_a_sum_keeps_both() {
 }
 
 #[test]
+fn a_slot_a_call_reads_keeps_the_width_of_each_store() {
+    // sub rsp, 0x48; mov qword [rsp+0x20], -1; mov dword [rsp+0x20], edx;
+    // call; add rsp, 0x48; ret: the call's fifth argument is 0xffffffff
+    // above EDX, which no store of the zero extension of EDX shows.
+    let graph = block(&[
+        &[0x48, 0x83, 0xec, 0x48],
+        &[0x48, 0xc7, 0x44, 0x24, 0x20, 0xff, 0xff, 0xff, 0xff],
+        &[0x89, 0x54, 0x24, 0x20],
+        CALL,
+        &[0x48, 0x83, 0xc4, 0x48],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    for line in after.lines().map(str::trim) {
+        assert!(
+            !(line.ends_with("= rdx;") && line.starts_with("local_")),
+            "{after}"
+        );
+    }
+    assert!(
+        after.lines().any(|line| {
+            let line = line.trim();
+            line.contains("rdx;") && (line.contains("uint32_t") || line.contains("_32 ="))
+        }),
+        "{after}"
+    );
+}
+
+#[test]
 fn a_load_of_another_width_than_the_last_store_stays_memory() {
     // mov [rsp-8], rcx; mov eax, [rsp-8]; ret: the 32-bit load reads the
     // low half of the 64-bit store.
