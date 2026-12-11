@@ -87,6 +87,11 @@ pub struct BodyReads {
     /// address: the same register of a direct call under the convention,
     /// or the register still in place at a direct jump out of the body.
     pub forwarded: Vec<(u64, u32)>,
+    /// Registers handed unchanged to another function of the image in
+    /// another argument register, by its address: the entry value of the
+    /// register of bit `.1` passed in that of bit `.2` (`rdx` as the third
+    /// argument of a call that takes a new second one).
+    pub moved: Vec<(u64, u32, u32)>,
     /// Stack parameter slots the body loads and never stores: bit `k` for
     /// the slot `k` words above the convention's incoming stack base.
     pub stack: u32,
@@ -146,6 +151,11 @@ impl BodyReads {
                 mask |= handed & read;
             }
         }
+        for &(destination, from, to) in &self.moved {
+            if from & !mask != 0 && reads(destination).is_some_and(|read| read & to != 0) {
+                mask |= from;
+            }
+        }
         mask
     }
 }
@@ -200,6 +210,15 @@ pub fn body_reads(
         }
     };
     let mut forwarded: Vec<(u64, u32)> = Vec::new();
+    let mut moved: Vec<(u64, u32, u32)> = Vec::new();
+    // The entry value of another argument register handed in `var`.
+    let mut move_to = |destination: u64, var: usize, value: ValueId| {
+        let to = bit_of.get(&var).copied().unwrap_or(0);
+        let from = entry_bit(value);
+        if to != 0 && from != 0 && from != to && !moved.contains(&(destination, from, to)) {
+            moved.push((destination, from, to));
+        }
+    };
     let forward = |destination: u64, bit: u32, forwarded: &mut Vec<(u64, u32)>| {
         if bit == 0 {
             return;
@@ -246,6 +265,7 @@ pub fn body_reads(
                                 handed_bit(usize::from(var), arg.value),
                                 &mut forwarded,
                             );
+                            move_to(address, usize::from(var), arg.value);
                         }
                     }
                 }
@@ -303,6 +323,7 @@ pub fn body_reads(
                         handed_bit(usize::from(loc.var()), value),
                         &mut forwarded,
                     );
+                    move_to(*destination, usize::from(loc.var()), value);
                 }
             }
             // A return's observed state and the return address are not
@@ -375,6 +396,8 @@ pub fn body_reads(
     }
     forwarded.sort_unstable();
     result.forwarded = forwarded;
+    moved.sort_unstable();
+    result.moved = moved;
     (result.stack, result.stack_stored) = stack_reads(function, convention);
     result.stack_forwarded = stack_forwarded(function, convention, tail_jumps);
     let floats = match convention {
@@ -734,25 +757,79 @@ fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32) {
     let word = stack_argument_slot_bytes(convention);
     let mut loaded = 0u32;
     let mut stored = 0u32;
+    // Slots a load reads before the function stores to them: the memory
+    // it reads goes back to the entry through stores that write other
+    // bytes only.
+    let mut fresh = 0u32;
+    let slot_of = |addr: ValueId| {
+        let relative = offsets
+            .get(addr as usize)
+            .copied()
+            .flatten()?
+            .checked_sub(base)?;
+        (relative >= 0 && relative % word == 0 && relative / word < MAX_STACK_ARGUMENTS as i64)
+            .then_some(relative / word)
+    };
     for value in &function.values {
         let (addr, mask) = match &value.op {
             Op::Load { addr, .. } => (*addr, &mut loaded),
             Op::Store { addr, .. } => (*addr, &mut stored),
             _ => continue,
         };
-        let Some(relative) = offsets
-            .get(addr as usize)
-            .copied()
-            .flatten()
-            .and_then(|offset| offset.checked_sub(base))
-        else {
+        let Some(slot) = slot_of(addr) else {
             continue;
         };
-        if relative >= 0 && relative % word == 0 && relative / word < MAX_STACK_ARGUMENTS as i64 {
-            *mask |= 1 << (relative / word);
+        *mask |= 1 << slot;
+        if let Op::Load { mem, .. } = value.op
+            && reads_entry_memory(function, &offsets, mem, base + slot * word, word)
+        {
+            fresh |= 1 << slot;
         }
     }
-    (loaded & !stored, stored)
+    ((loaded & !stored) | fresh, stored)
+}
+
+/// Whether memory state `mem` is the entry's as far as the `bytes` bytes
+/// at entry offset `offset` go: back from it every state is a store whose
+/// address is a known entry offset whose bytes do not overlap them, up to
+/// the function's entry memory. Anything else (a call, a join, a store
+/// through another address) is no proof.
+fn reads_entry_memory(
+    function: &Function,
+    offsets: &[Option<i64>],
+    mut mem: ValueId,
+    offset: i64,
+    bytes: i64,
+) -> bool {
+    const MAX_STORES: usize = 256;
+    for _ in 0..MAX_STORES {
+        let Some(value) = function.values.get(mem as usize) else {
+            return false;
+        };
+        match &value.op {
+            Op::LiveIn(var) => {
+                return matches!(
+                    function
+                        .vars
+                        .get(usize::from(*var))
+                        .map(|var| &var.variable),
+                    Some(Variable::Memory)
+                );
+            }
+            Op::Store { mem_in, addr, v } => {
+                let Some(start) = offsets.get(*addr as usize).copied().flatten() else {
+                    return false;
+                };
+                let width = i64::from(function.value(*v).bits.div_ceil(8));
+                if start < offset + bytes && offset < start + width {
+                    return false;
+                }
+                mem = *mem_in;
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// The offset from the entry stack pointer of each value that is one: the

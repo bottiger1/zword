@@ -1710,6 +1710,17 @@ impl CalleeSource for CalleeNames {
         self.data_slots.get(&slot).map(|name| name.to_string())
     }
 
+    fn unbound_import(&self, address: u64) -> bool {
+        !self.bound_functions.contains_key(&address)
+            && !self.defined_stubs.contains(&address)
+            && (self.elf_slots.contains(&address)
+                || self.slots.contains_key(&address)
+                || self
+                    .functions
+                    .get(&address)
+                    .is_some_and(|entry| entry.source == NameSource::ImportStub))
+    }
+
     fn start(&self, address: u64) -> Option<calls::Start> {
         let Some(entry) = self.functions.get(&address) else {
             // A stub or function of another image of a dyld cache.

@@ -1956,6 +1956,237 @@ fn dropped_stack_arguments(
     }
 }
 
+/// Calls of a function whose prototype is not known (an import, or a PLT
+/// entry of a function the image does not define) that may take a
+/// floating-point argument this function received and hands on untouched:
+/// the call shows the integer arguments its registers give, and nothing
+/// shows whether the XMM register of a position also holds one. Microsoft
+/// x64: a position whose integer argument is this function's own entry
+/// value, which the function only hands on, while the XMM register of that
+/// position still holds what the function received. System V: XMM0 still
+/// holds what the function received (no call can come before this one,
+/// and the function does not write it) and the call shows no XMM
+/// argument; the function is partial only where it reads XMM0's entry
+/// value as a number itself, as a parameter: otherwise the call is `RecoveredCall::float_unshown`, and
+/// the text says it may also take one. A callee with a declared prototype
+/// (a database row, or the parameters its C++ symbol gives) is not one,
+/// and a call shown with `(?)` already says it may take what the function
+/// received. Each flagged call makes the function partial: "a call of a
+/// function with no known prototype may take a floating-point argument
+/// this function received (at ADDRESS)".
+fn unknown_float_passthroughs(
+    function: &mut hir::Function,
+    table: &mut CallTable,
+    callees: &dyn CalleeSource,
+) {
+    use crate::decompile::hir::{ArgLoc, Op};
+    let mut sites: Vec<(
+        hir::BlockId,
+        Option<usize>,
+        hir::CallSite,
+        &calls::RecoveredCall,
+    )> = Vec::new();
+    for (index, block) in function.blocks.iter().enumerate() {
+        for (position, &id) in block.body.iter().enumerate() {
+            if let Op::Call(site) = &function.value(id).op
+                && let Some(call) = table.of_value(id)
+            {
+                sites.push((
+                    index as hir::BlockId,
+                    Some(position),
+                    (**site).clone(),
+                    call,
+                ));
+            }
+        }
+        if let Terminator::TailCall { site, .. } = &block.term
+            && let Some(call) = table.of_block(index as hir::BlockId)
+        {
+            sites.push((index as hir::BlockId, None, (**site).clone(), call));
+        }
+    }
+    let var_of = |root: &str| {
+        function
+            .vars
+            .iter()
+            .position(|var| matches!(&var.variable, crate::ssa::Variable::Register { root: name } if name == root))
+            .map(|var| var as hir::VarId)
+    };
+    // Whether the function's code uses `value` other than as an argument
+    // of a call (a register it hands on).
+    let used = |value: hir::ValueId| {
+        let mut hit = false;
+        for other in &function.values {
+            if !matches!(other.op, Op::Call(_)) {
+                other.op.for_each_operand(|operand| hit |= operand == value);
+            }
+        }
+        for block in &function.blocks {
+            if !matches!(block.term, Terminator::TailCall { .. }) {
+                block
+                    .term
+                    .for_each_operand(|operand| hit |= operand == value);
+            }
+        }
+        hit
+    };
+    // Blocks from which the block of each call can be reached.
+    let reaching = |target: hir::BlockId| {
+        let mut seen = vec![false; function.blocks.len()];
+        let mut work = vec![target];
+        let predecessors = |block: hir::BlockId| {
+            function
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(move |(_, from)| from.term.successors().contains(&block))
+                .map(|(index, _)| index as hir::BlockId)
+        };
+        while let Some(block) = work.pop() {
+            for from in predecessors(block) {
+                if let Some(slot) = seen.get_mut(from as usize)
+                    && !std::mem::replace(slot, true)
+                {
+                    work.push(from);
+                }
+            }
+        }
+        seen
+    };
+    let mut flagged = Vec::new();
+    let mut unshown = Vec::new();
+    for (block, position, site, call) in &sites {
+        let Some(convention) = call.convention else {
+            continue;
+        };
+        let address = call.target.or(call.slot);
+        if call.arity != Source::Heuristic
+            || call.args.is_empty()
+            || call.prototyped
+            || !(call.import.is_some()
+                || address.is_some_and(|address| callees.unbound_import(address)))
+        {
+            continue;
+        }
+        // The value the call finds in a register, when it is listed.
+        let at_call = |var: hir::VarId| {
+            site.args
+                .iter()
+                .find(|arg| arg.loc == ArgLoc::Register(var))
+                .map(|arg| arg.value)
+        };
+        let shows = |var: hir::VarId| {
+            call.args
+                .iter()
+                .any(|arg| matches!(arg.place, calls::ArgPlace::Register(shown) if shown == var))
+        };
+        let found = match convention {
+            CallConvention::MicrosoftX64 => ["rcx", "rdx", "r8", "r9"]
+                .iter()
+                .enumerate()
+                .take(call.args.len().min(4))
+                .any(|(index, root)| {
+                    let Some(int) = var_of(root) else {
+                        return false;
+                    };
+                    // A register the function never names holds what it
+                    // received.
+                    let xmm = var_of(&format!("xmm{index}"));
+                    let handed = at_call(int).filter(|&value| {
+                        matches!(function.value(value).op, Op::LiveIn(held) if held == int)
+                    });
+                    let float_kept = xmm.is_none_or(|xmm| {
+                        at_call(xmm).is_none_or(|value| {
+                            matches!(function.value(value).op, Op::LiveIn(held) if held == xmm)
+                        })
+                    });
+                    shows(int)
+                        && float_kept
+                        && handed.is_some_and(|value| {
+                            !used(value) && !passed_elsewhere(table, call, value, callees)
+                        })
+                }),
+            CallConvention::SysvAmd64 => {
+                let kept = var_of("xmm0").is_none_or(|xmm0| {
+                    at_call(xmm0).is_none_or(|value| {
+                        matches!(function.value(value).op, Op::LiveIn(held) if held == xmm0)
+                    })
+                });
+                // No other call comes before this one on any path.
+                let reach = reaching(*block);
+                let first = sites.iter().all(|(other, other_position, _, other_call)| {
+                    std::ptr::eq(*other_call, *call)
+                        || !(reach[*other as usize]
+                            || (*other == *block
+                                && match (other_position, position) {
+                                    (Some(a), Some(b)) => a < b,
+                                    (Some(_), None) => true,
+                                    _ => false,
+                                }))
+                });
+                let float_shown = call.args.iter().any(|arg| {
+                    arg.float.is_some()
+                        || matches!(arg.place, calls::ArgPlace::Register(var) if function.var_name(var).starts_with("xmm"))
+                });
+                if kept && first && !float_shown {
+                    // Without a read of XMM0's entry value as a number of
+                    // its own (`callee_reads::FLOAT_READS_SHIFT`) nothing
+                    // says the function received a float there: the text
+                    // says the call may take one
+                    // (`RecoveredCall::float_unshown`).
+                    let reads_xmm0 = callees
+                        .argument_reads(function.entry, convention)
+                        .is_some_and(|reads| {
+                            reads & (1 << super::callee_reads::FLOAT_READS_SHIFT) != 0
+                        });
+                    if !reads_xmm0 {
+                        unshown.push(call.instruction);
+                    }
+                    reads_xmm0
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if found {
+            flagged.push(
+                function
+                    .insns
+                    .get(call.instruction as usize)
+                    .map(|insn| insn.address),
+            );
+        }
+    }
+    not_rendered(function, IssueKind::UnknownFloatArgument, flagged);
+    for call in &mut table.calls {
+        call.float_unshown = unshown.contains(&call.instruction);
+    }
+}
+
+/// Whether `value` is an integer argument of a call other than `call`
+/// whose callee's argument reads are known: the function hands it on as
+/// an integer there, so it is one.
+fn passed_elsewhere(
+    table: &CallTable,
+    call: &calls::RecoveredCall,
+    value: hir::ValueId,
+    callees: &dyn CalleeSource,
+) -> bool {
+    table.calls.iter().any(|other| {
+        other.instruction != call.instruction
+            && other
+                .args
+                .iter()
+                .any(|arg| arg.value == value && arg.float.is_none())
+            && other.target.or(other.slot).is_some_and(|address| {
+                other
+                    .convention
+                    .is_some_and(|convention| callees.argument_reads(address, convention).is_some())
+            })
+    })
+}
+
 /// Whether `call` does not show a stack argument its callee loads.
 fn drops_stack_argument(call: &calls::RecoveredCall, callees: &dyn CalleeSource) -> bool {
     let (Some(address), Some(convention)) = (call.target.or(call.slot), call.convention) else {
@@ -3425,6 +3656,7 @@ pub(crate) fn native(
                     );
                 }
                 dropped_stack_arguments(&mut function, &table, callees);
+                unknown_float_passthroughs(&mut function, &mut table, callees);
                 if profile.renders_constant_literals() {
                     table.constants = if profile.has_names() {
                         super::names::resolve(
