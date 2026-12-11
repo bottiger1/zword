@@ -1109,6 +1109,73 @@ fn tables_of_one_group_reach_the_next() {
     }
 }
 
+/// Data shaped like a further table header of a class extends a table only
+/// where the class's RTTI places that table: `X` has no base, so its one
+/// table is followed by none (`fakehdr.so`; `fakehdr-icf.so` folds the
+/// function before the shaped header with `X::q`), and the header after
+/// `M`'s last table is never the next one (`lasthdr.so`), while `M`'s
+/// primary table still runs into the table for its second base. A base
+/// with no table of its own read may have none: `R`'s one table is not
+/// extended by a header for its base `P` at 0x10, `Q`'s primary table
+/// runs into the table for `B` past that base, and `T`'s tables run on
+/// through the one for an interface whose own table the image lacks to
+/// the one for `B` (`podbase.so`).
+#[test]
+fn header_shaped_data_extends_only_tables_the_rtti_places() {
+    let scratch = fixtures::Scratch::new("classes-header-shaped");
+    let store = scratch.0.join("store");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vtable_groups");
+    let text = |file: &str, address: &str| {
+        let path = dir.join(file);
+        let answer = zword(&store, &["decompile", path.to_str().unwrap(), address]);
+        answer["pseudocode"].as_str().unwrap().to_string()
+    };
+    for (file, address, class) in [
+        ("lasthdr.so", "0x960", "M"),
+        ("lasthdr.so", "0x970", "M"),
+        ("podbase.so", "0xc40", "Q"),
+        ("podbase.so", "0xc50", "Q"),
+        ("podbase.so", "0xc90", "T"),
+    ] {
+        let shown = text(file, address);
+        assert!(
+            shown.contains(&format!(
+                "struct Class_{class} *this /* this: {class} (proven: only vtables of {class} \
+                 and of classes derived from it hold the function"
+            )),
+            "{file} {address}: {shown}"
+        );
+    }
+    // T's table for I, which nothing shows to be dynamic, is followed by
+    // the one for B, which is.
+    let shown = text("podbase.so", "0xd10");
+    assert!(
+        shown.contains(
+            "/* this: T + 0x10 (proven: only vtables of T and of classes derived from it hold \
+             the function for the subobject at 0x10"
+        ),
+        "{shown}"
+    );
+    for (file, address, class) in [
+        ("fakehdr.so", "0x1100", "X"),
+        ("fakehdr.so", "0x1120", "X"),
+        ("fakehdr.so", "0x1130", "X"),
+        ("fakehdr-icf.so", "0x790", "X"),
+        ("fakehdr-icf.so", "0x7b0", "X"),
+        ("lasthdr.so", "0x990", "M"),
+        ("lasthdr.so", "0x9a0", "M"),
+        ("podbase.so", "0xce0", "R"),
+        ("podbase.so", "0xd00", "R"),
+    ] {
+        let shown = text(file, address);
+        assert!(
+            shown.contains(&format!("// this: Class_{class} inferred ({class}")),
+            "{file} {address}: {shown}"
+        );
+        assert!(!shown.contains("(proven"), "{file} {address}: {shown}");
+    }
+}
+
 /// Imported `_ZTV` sizes (`proofs-vtables.nm`, `nm -S` of the same build
 /// with symbols) give the stripped `proofs.so` its tables' extent: a
 /// function only vtables enter is typed, but the claim says it rests on

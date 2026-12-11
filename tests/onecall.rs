@@ -8026,18 +8026,27 @@ fn parameter_classes_come_from_vtables_and_callers() {
         // Methods: `this` from the vtable that holds them, at the base's
         // offset for the table of the second base.
         // Only vtables enter them: proven, where the tables' extent is
-        // known: from the vtable symbols, or (Dog's primary table, also on
-        // PE) because the group's table for Named follows. On PE nothing
-        // gives the extent of that last table: what follows it may be
-        // other data, and the class is evidence only.
+        // known from the vtable symbols. On PE nothing gives it: Named's
+        // own table is not in the image, so its RTTI does not show that
+        // Named is dynamic and the header after Dog's primary table may be
+        // other data; nor what follows the last table. The class is
+        // evidence only.
         let proves = file.ends_with(".so");
         let shown = text(sound);
         assert!(
-            shown.contains(
-                "struct Class_Dog *this /* this: Dog (proven: only vtables of Dog and of classes \
-                 derived from it hold the function, and no other code, data or symbol refers to \
-                 it) */, ",
-            ),
+            if proves {
+                shown.contains(
+                    "struct Class_Dog *this /* this: Dog (proven: only vtables of Dog and of \
+                     classes derived from it hold the function, and no other code, data or \
+                     symbol refers to it) */, ",
+                )
+            } else {
+                shown.contains(
+                    "// this: Class_Dog inferred (Dog: Dog's vtable holds the function; a word \
+                     holding it lies past what is known of its table's extent and may be other \
+                     data)\n",
+                ) && !shown.contains("(proven")
+            },
             "{file}: {shown}"
         );
         let shown = text(tag);
@@ -8080,7 +8089,7 @@ fn parameter_classes_come_from_vtables_and_callers() {
         // callers give is.
         let (_, _, shown, _) = readable.iter().find(|row| row.0 == sound).unwrap();
         let declaration = shown.lines().find(|line| line.ends_with(") {")).unwrap();
-        assert!(!declaration.contains("/*~"), "{file}: {shown}");
+        assert_eq!(declaration.contains("/*~"), !proves, "{file}: {shown}");
         let (_, _, shown, _) = readable.iter().find(|row| row.0 == poke).unwrap();
         assert!(
             shown.contains(&format!(

@@ -80,6 +80,8 @@ const MAX_COVERING: usize = 64;
 pub(crate) const MAX_UNKNOWN_SLOTS: usize = 16;
 /// Classes of one hierarchy checked for virtual bases.
 const MAX_HIERARCHY: usize = 1024;
+/// Most levels of bases followed for a vtable group's layout.
+const MAX_DEPTH: usize = 64;
 /// Binary models one process keeps.
 const MAX_CACHED_MODELS: usize = 8;
 const READ_WINDOW: usize = 64 * 1024;
@@ -1013,72 +1015,166 @@ fn end_tables(
     complete
 }
 
-/// The functions vtable slots hold that may be entered, or named, other
-/// than through a vtable slot. Every code byte of the image is read, not
-/// only the code the function index covers:
-///
-/// - code of the index's functions: each reference the reference index
-///   decoded there (calls, jumps, addresses computed, read or written,
-///   immediates);
-/// - other code (between and after those functions; padding, `nop` and
-///   `int3`, is no code): each 32-bit displacement that, from the end of an
-///   instruction it may belong to (`call`, `jmp`, `jcc` and `rip`-relative
-///   operands with up to four immediate bytes after them), reaches the
-///   function, unless it is 0 (an instruction going on to the next);
-/// - a vtable's end: its slots stop before the first address past its
-///   address point that a data symbol names or something above refers to,
-///   and at the end of its section; a function in a slot past that is
-///   held by no proven table;
-/// - absolute addresses: in a position-independent ELF image (one linked
-///   at 0 whose data the loader relocates), each relocation (relative,
-///   absolute, GOT or PLT slot) that writes the function's address outside
-///   a vtable slot, as the image can hold an absolute address nowhere else;
-///   in any other image, each 64-bit (and, below 4 GiB, 32-bit) word equal
-///   to it at any byte of the other code and of the data other than the
-///   loader's and the unwinder's tables (relocations, symbols, unwind data)
-///   and the vtable slots;
-/// - symbols: each name of the function that is not an Itanium member of
-///   the class [`virtual_calls::vtable_class`] gives it, or of a class
-///   placing that class at offset 0 (a function folded with another one
-///   has both names).
-///
-/// A byte sequence that only looks like a reference counts too: the set
-/// may hold functions nothing else enters, never miss one that something
-/// does. `None` for an image other than PE or ELF x86-64, or one whose
-/// data, code or reference index is not read whole.
-/// Whether the words read as `table`'s slots end exactly where the header
-/// of another table of the same Itanium vtable group starts, so that they
-/// are all inside that one object (the linker places no other data inside
-/// an object). A group holds the tables of one class: the next header must
-/// name the same typeinfo object, with a nonzero offset-to-top (a
-/// secondary table: a group starts with its primary one, so a second copy
-/// of the class's group cannot be the one that follows), and the class
-/// must have no virtual base anywhere in its hierarchy (a construction
-/// vtable group, `_ZTC`, names the typeinfo of a class with one, and
-/// virtual bases put offsets between the tables).
-fn same_group_follows(data: &Data, model: &ClassModel, table: &Vtable) -> bool {
+/// The Itanium tables whose slots read are all slots: those that run
+/// straight into the next table of their class's vtable group, so that
+/// the words are all inside that one object (the linker places no other
+/// data inside an object). The class's RTTI says which tables its group
+/// may have ([`group_offsets`]). Starting from the class's primary table
+/// (alone at offset 0, so the real one), a table is followed by another of
+/// the group when a base after it in group order is known to have a table
+/// ([`dynamic`]): the real next table then starts right after the real
+/// slots, so the first header the words run into is it, and it is real
+/// too. The last table of a group, or the one of a class whose bases are
+/// not known to have tables, is followed by other data, which may be
+/// shaped like a header of the class. The class must have no virtual base
+/// anywhere in its hierarchy (a construction vtable group, `_ZTC`, names
+/// the typeinfo of a class with one, and virtual bases put offsets between
+/// the tables).
+fn group_followed(data: &Data, model: &ClassModel) -> HashSet<usize> {
+    let mut followed = HashSet::new();
+    let dynamic = known_dynamic(model);
+    for (class, read) in model.classes.iter().enumerate() {
+        let mut primaries = read.vtables.iter().copied().filter(|&table| {
+            let table = &model.vtables[table];
+            table.source == Source::ItaniumRtti && table.class == Some(class) && table.offset == 0
+        });
+        let (Some(mut current), None) = (primaries.next(), primaries.next()) else {
+            continue;
+        };
+        if !no_virtual_base(model, class) {
+            continue;
+        }
+        let Some(entries) = group_offsets(model, &dynamic, class) else {
+            continue;
+        };
+        let places: HashMap<i64, usize> = entries
+            .iter()
+            .enumerate()
+            .map(|(at, &(offset, _))| (offset, at))
+            .collect();
+        let mut index = 0;
+        // While a base after the current table is known to have one.
+        while let Some(known) = entries[index + 1..]
+            .iter()
+            .position(|&(_, dynamic)| dynamic)
+            .map(|at| index + 1 + at)
+        {
+            let Some(next) = next_header(data, model, current) else {
+                break;
+            };
+            let Some(&at) = places.get(&model.vtables[next].offset) else {
+                break;
+            };
+            if at <= index || at > known {
+                break;
+            }
+            followed.insert(current);
+            (current, index) = (next, at);
+        }
+    }
+    followed
+}
+
+/// The table whose header starts right where the words read as `table`'s
+/// slots end, if it names the same typeinfo object.
+fn next_header(data: &Data, model: &ClassModel, table: usize) -> Option<usize> {
+    let table = &model.vtables[table];
     let (Source::ItaniumRtti, "next_table", Some(class), Some(header)) =
         (table.source, table.end, table.class, table.header)
     else {
-        return false;
+        return None;
     };
-    let Some(next_address) = (table.slots.len() as u64)
+    let next_address = (table.slots.len() as u64)
         .checked_mul(8)
         .and_then(|bytes| table.address.checked_add(bytes))
-        .and_then(|end| end.checked_add(16))
-    else {
-        return false;
-    };
-    let Some(&next) = model.by_address.get(&next_address) else {
-        return false;
-    };
-    let next = &model.vtables[next];
-    next.source == Source::ItaniumRtti
-        && next.offset != 0
+        .and_then(|end| end.checked_add(16))?;
+    let &index = model.by_address.get(&next_address)?;
+    let next = &model.vtables[index];
+    (next.source == Source::ItaniumRtti
+        && next.class == Some(class)
         && next.header == Some(next_address - 8)
         && data.pointer(header).is_some()
-        && data.pointer(header) == data.pointer(next_address - 8)
-        && no_virtual_base(model, class)
+        && data.pointer(header) == data.pointer(next_address - 8))
+    .then_some(index)
+}
+
+/// The base subobjects of `class` that may have a table of its Itanium
+/// vtable group, in group order (the primary table, then a pre-order walk
+/// of the non-virtual bases), for a hierarchy without virtual bases:
+/// `(offset, dynamic)`. A base at offset 0 shares the table of the class
+/// that holds it (it is the primary base, or empty); one at another offset
+/// has a table of its own if it is dynamic: `true` where `dynamic` (from
+/// [`known_dynamic`]) says so; the others may have one or not. `None`
+/// when two subobjects share an offset, or the hierarchy is too large
+/// (the walk visits each path to a base once).
+fn group_offsets(model: &ClassModel, dynamic: &[bool], class: usize) -> Option<Vec<(i64, bool)>> {
+    fn walk(
+        model: &ClassModel,
+        dynamic: &[bool],
+        class: usize,
+        at: i64,
+        out: &mut Vec<(i64, bool)>,
+        seen: &mut HashSet<i64>,
+        visits: &mut usize,
+    ) -> Option<()> {
+        *visits += 1;
+        if *visits > MAX_HIERARCHY {
+            return None;
+        }
+        for base in &model.classes[class].bases {
+            let found = base.class?;
+            if base.virtual_base || !base.direct || base.offset < 0 {
+                return None;
+            }
+            let at = at.checked_add(base.offset)?;
+            if base.offset != 0 {
+                if !seen.insert(at) {
+                    return None;
+                }
+                out.push((at, dynamic[found]));
+            }
+            walk(model, dynamic, found, at, out, seen, visits)?;
+        }
+        Some(())
+    }
+    let mut out = vec![(0, true)];
+    let mut seen = HashSet::from([0]);
+    walk(model, dynamic, class, 0, &mut out, &mut seen, &mut 0)?;
+    Some(out)
+}
+
+/// Per class, whether it is known to be dynamic: its own primary table was
+/// read, or one of its bases is known to be dynamic (a class holding a
+/// vtable pointer has one). A class it cannot tell is `false`.
+fn known_dynamic(model: &ClassModel) -> Vec<bool> {
+    let mut dynamic: Vec<bool> = (0..model.classes.len())
+        .map(|class| {
+            model.classes[class].vtables.iter().any(|&table| {
+                let table = &model.vtables[table];
+                table.source == Source::ItaniumRtti
+                    && table.class == Some(class)
+                    && table.offset == 0
+            })
+        })
+        .collect();
+    for _ in 0..MAX_DEPTH {
+        let mut changed = false;
+        for class in 0..model.classes.len() {
+            if !dynamic[class]
+                && model.classes[class]
+                    .bases
+                    .iter()
+                    .any(|base| base.class.is_some_and(|base| dynamic[base]))
+            {
+                dynamic[class] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    dynamic
 }
 
 /// Whether no class in the hierarchy of `class` (itself and every base,
@@ -1114,6 +1210,39 @@ fn no_virtual_base(model: &ClassModel, class: usize) -> bool {
 /// tables' extent: `(table address point, slot address)`.
 type ExtentUnknown = BTreeMap<u64, Vec<(u64, u64)>>;
 
+/// The functions vtable slots hold that may be entered, or named, other
+/// than through a vtable slot. Every code byte of the image is read, not
+/// only the code the function index covers:
+///
+/// - code of the index's functions: each reference the reference index
+///   decoded there (calls, jumps, addresses computed, read or written,
+///   immediates);
+/// - other code (between and after those functions; padding, `nop` and
+///   `int3`, is no code): each 32-bit displacement that, from the end of an
+///   instruction it may belong to (`call`, `jmp`, `jcc` and `rip`-relative
+///   operands with up to four immediate bytes after them), reaches the
+///   function, unless it is 0 (an instruction going on to the next);
+/// - a vtable's end: its slots stop before the first address past its
+///   address point that a data symbol names or something above refers to,
+///   and at the end of its section; a function in a slot past that is
+///   held by no proven table;
+/// - absolute addresses: in a position-independent ELF image (one linked
+///   at 0 whose data the loader relocates), each relocation (relative,
+///   absolute, GOT or PLT slot) that writes the function's address outside
+///   a vtable slot, as the image can hold an absolute address nowhere else;
+///   in any other image, each 64-bit (and, below 4 GiB, 32-bit) word equal
+///   to it at any byte of the other code and of the data other than the
+///   loader's and the unwinder's tables (relocations, symbols, unwind data)
+///   and the vtable slots;
+/// - symbols: each name of the function that is not an Itanium member of
+///   the class [`virtual_calls::vtable_class`] gives it, or of a class
+///   placing that class at offset 0 (a function folded with another one
+///   has both names).
+///
+/// A byte sequence that only looks like a reference counts too: the set
+/// may hold functions nothing else enters, never miss one that something
+/// does. `None` for an image other than PE or ELF x86-64, or one whose
+/// data, code or reference index is not read whole.
 fn entered_elsewhere(
     image: &Image,
     data: &Data,
@@ -1397,7 +1526,7 @@ fn entered_elsewhere(
     // middle, so no reference need mark where it starts):
     // - the sized symbol of a vtable group (ELF `_ZTV`, `_ZTC`) covers it;
     // - the words read run straight into another table of the same
-    //   vtable group ([`same_group_follows`]);
+    //   vtable group ([`group_followed`]);
     // - it is the first slot of an MSVC table (a vftable has one).
     // Another table's header after the words read ends the table but says
     // nothing of the words before it. Slots past those known, or past the
@@ -1418,10 +1547,12 @@ fn entered_elsewhere(
             .filter(|&end| end > address)
             .max()
     };
+    let followed = group_followed(data, model);
     let known: Vec<usize> = model
         .vtables
         .iter()
-        .map(|table| {
+        .enumerate()
+        .map(|(index, table)| {
             let read = table.slots.len();
             let in_section = usize::try_from(
                 section_end(image, table.address).saturating_sub(table.address) / 8,
@@ -1429,7 +1560,7 @@ fn entered_elsewhere(
             .unwrap_or(usize::MAX);
             let count = if let Some(end) = object_end(table.address) {
                 usize::try_from(end.saturating_sub(table.address) / 8).unwrap_or(usize::MAX)
-            } else if same_group_follows(data, model, table) {
+            } else if followed.contains(&index) {
                 read
             } else if table.source == Source::MsvcRtti {
                 1

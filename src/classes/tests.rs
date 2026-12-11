@@ -314,3 +314,54 @@ fn a_slot_no_base_has_fixes_the_static_type_only_with_the_hierarchy_read() {
     partial.classes[1].bases_partial = true;
     assert_eq!(own_slot_call(&partial, &dog, 1, "Dog"), None);
 }
+
+/// The tables of a group: a base at offset 0 shares its holder's table; a
+/// base elsewhere has one only if it is dynamic, which its own primary
+/// table or a dynamic base of its own shows; a base with neither may have
+/// none.
+#[test]
+fn group_offsets_list_bases_that_may_have_a_table() {
+    let mut model = ClassModel {
+        format: "elf".into(),
+        architecture: "x86_64".into(),
+        abi: Abi::Itanium,
+        classes: vec![
+            class("Root", &[]),
+            class("Mid", &[("Root", false)]),
+            class("Plain", &[]),
+            class("Two", &[]),
+            class("X", &[("Two", false), ("Plain", false), ("Mid", false)]),
+        ],
+        vtables: vec![
+            table(0x2000, 0, &[0x1000]),
+            table(0x2100, 3, &[0x1010]),
+            table(0x2200, 4, &[0x1020]),
+        ],
+        slot_functions: HashMap::new(),
+        by_address: BTreeMap::new(),
+        by_name: HashMap::new(),
+        partial_reasons: Vec::new(),
+        stores_read: false,
+        base_only: 0,
+        unsupported: None,
+        entered_elsewhere: None,
+        extent_unknown: Default::default(),
+    };
+    model.finish();
+    model.classes[4].bases[1].offset = 0x10;
+    model.classes[4].bases[2].offset = 0x20;
+    // Mid has no table of its own read, but Root, at its offset 0, has.
+    let dynamic = known_dynamic(&model);
+    assert_eq!(dynamic, [true, true, false, true, true]);
+    assert_eq!(
+        group_offsets(&model, &dynamic, 4),
+        Some(vec![(0, true), (0x10, false), (0x20, true)])
+    );
+    // Two subobjects at one offset: no list.
+    model.classes[4].bases[2].offset = 0x10;
+    assert_eq!(group_offsets(&model, &dynamic, 4), None);
+    // A virtual base: no list.
+    model.classes[4].bases[2].offset = 0x20;
+    model.classes[4].bases[1].virtual_base = true;
+    assert_eq!(group_offsets(&model, &dynamic, 4), None);
+}
