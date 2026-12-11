@@ -833,3 +833,114 @@ fn only_exact_library_matches_name_starts_in_a_stripped_elf() {
 fn only_exact_library_matches_name_starts_in_a_stripped_pe() {
     exact_and_inexact_matches("libsig-exact-pe", "prog.exe", "liblsx-win.a", true);
 }
+
+/// Applies the set built from `library` to `program` of
+/// `tests/fixtures/libsig_msvc`; the store, the binary id and the listed rows.
+fn msvc_matches(
+    scratch: &fixtures::Scratch,
+    program: &str,
+    library: &str,
+) -> (PathBuf, String, Value) {
+    let store = scratch.0.join(program);
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/libsig_msvc");
+    zword(
+        &store,
+        &["libsig-build", fixture.join(library).to_str().unwrap()],
+    );
+    let imported = zword(&store, &["import", fixture.join(program).to_str().unwrap()]);
+    let id = imported["binary_id"].as_str().unwrap().to_owned();
+    zword(
+        &store,
+        &["libsig-apply", &id, "--no-builtin", "--no-build-system"],
+    );
+    let listed = zword(
+        &store,
+        &["libsig-matches", &id, "--all", "--min-confidence", "low"],
+    );
+    (store, id, listed)
+}
+
+/// A user function with a library function's code on its own state (an
+/// initialised or a zero-filled variable) next to the library function:
+/// each library object is one place, so neither copy is exact, and the
+/// caller of both does not read as calling one function twice. A byte copy
+/// of a pure library function is exact under the library name.
+#[test]
+fn library_state_is_one_place() {
+    let scratch = fixtures::Scratch::new("libsig-one-place");
+    let flag = |row: &Value, key: &str| row[key] == true;
+    for (program, library, copied) in [
+        ("prog.exe", "mylib.lib", "lib_seed"),
+        ("prog2.exe", "mylib2.lib", "lib_count"),
+    ] {
+        let (store, id, listed) = msvc_matches(&scratch, program, library);
+        let rows = listed["rows"].as_array().unwrap();
+        let copies = rows_named(rows, copied);
+        assert!(
+            copies.len() == 2
+                && copies.iter().all(|row| !flag(row, "exact")
+                    && !flag(row, "shown")
+                    && flag(row, "tentative")),
+            "{listed}"
+        );
+        if program != "prog2.exe" {
+            continue;
+        }
+        for pure in ["lib_mix", "lib_wrap2"] {
+            let found = rows_named(rows, pure);
+            assert!(
+                !found.is_empty() && found.iter().all(|row| flag(row, "exact")),
+                "{pure}: {listed}"
+            );
+        }
+        let callers = zword(
+            &store,
+            &["callers", &id, copies[0]["address"].as_str().unwrap()],
+        );
+        let main = callers["callers"][0]["address"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let text = zword(&store, &["decompile", &id, &main, "--quiet"]);
+        let text = text["pseudocode"].as_str().unwrap();
+        assert!(
+            !text.contains("lib_count(") && text.contains("~ lib_count (set mylib2)"),
+            "{text}"
+        );
+    }
+}
+
+/// A library function whose callee no applied set names is inexact:
+/// evidence in the default view, `name/*~*/` in the readable one.
+#[test]
+fn unnamed_callee_leaves_a_match_inexact() {
+    let scratch = fixtures::Scratch::new("libsig-unnamed-callee");
+    let (store, id, listed) = msvc_matches(&scratch, "prog3.exe", "mylib3.lib");
+    let rows = listed["rows"].as_array().unwrap();
+    let found = rows_named(rows, "lib_rnd");
+    assert!(
+        found.len() == 1 && found[0]["tentative"] == true && found[0]["exact"] != true,
+        "{listed}"
+    );
+    let address = found[0]["address"].as_str().unwrap();
+    let callers = zword(&store, &["callers", &id, address]);
+    let main = callers["callers"][0]["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sub = format!("sub_{}", address.trim_start_matches("0x"));
+    let text = zword(&store, &["decompile", &id, &main, "--quiet"]);
+    let text = text["pseudocode"].as_str().unwrap();
+    assert!(
+        text.contains(&format!("{sub}("))
+            && text.contains(&format!("{sub} ~ lib_rnd (set mylib3)")),
+        "{text}"
+    );
+    assert!(
+        !text.contains("/*~*/") && !text.contains("lib_rnd("),
+        "{text}"
+    );
+    let readable = zword(&store, &["decompile", &id, &main, "--readable"]);
+    let readable = readable["pseudocode"].as_str().unwrap();
+    assert!(readable.contains("lib_rnd/*~*/("), "{readable}");
+}

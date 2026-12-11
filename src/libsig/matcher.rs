@@ -542,7 +542,40 @@ fn mark_exact(
             }
         }
         if dropped.is_empty() {
-            break;
+            // One library object is one place: the exact matches that hold
+            // only because writable or zero-filled data has the expected
+            // initial bytes must agree on where each such object is. Where
+            // they do not, at most one is right, so none holds.
+            let mut places: HashMap<String, Vec<(u64, u64, u32)>> = HashMap::new();
+            for (number, (address, hits)) in found.iter().enumerate() {
+                let Some(hits) = exact_hits(
+                    index,
+                    memory,
+                    &rows[number],
+                    *address,
+                    hits,
+                    &holding,
+                    own_names,
+                ) else {
+                    continue;
+                };
+                for hit in hits {
+                    for (key, place) in state_places(index, memory, *address, hit, own_names) {
+                        places
+                            .entry(key)
+                            .or_default()
+                            .push((place, *address, hit.entry));
+                    }
+                }
+            }
+            for users in places.values() {
+                if users.iter().any(|user| user.0 != users[0].0) {
+                    dropped.extend(users.iter().map(|user| (user.1, user.2)));
+                }
+            }
+            if dropped.is_empty() {
+                break;
+            }
         }
         rounds += 1;
         if rounds >= MAX_EXACT_ROUNDS {
@@ -557,35 +590,59 @@ fn mark_exact(
     }
     for (number, (address, hits)) in found.iter().enumerate() {
         let row = &rows[number];
-        if row.status != "matched" {
+        if row.status != "matched" || row.name.is_none() {
             continue;
         }
-        let Some(name) = row.name.as_deref() else {
-            continue;
-        };
-        let kept = holding.get(address).map_or(&[][..], Vec::as_slice);
-        let mut holds = false;
-        let mut others_contradicted = true;
-        let mut own_contradicted = true;
-        for hit in hits {
-            let (_, signature) = index.signature(hit.entry);
-            let same = std::iter::once(&signature.name)
-                .chain(&signature.aliases)
-                .any(|own| index.same_name(own, name));
-            let contradicted = || {
+        let exact = exact_hits(index, memory, row, *address, hits, &holding, own_names).is_some();
+        let own_contradicted = hits
+            .iter()
+            .filter(|hit| own_hit(index, row, hit))
+            .all(|hit| {
                 verdict(index, memory, *address, hit, &holding, own_names) == Verdict::Contradicted
-            };
-            if same {
-                holds |= kept.contains(&hit.entry);
-                own_contradicted &= contradicted();
-            } else {
-                others_contradicted &= contradicted();
-            }
-        }
-        let exact = row.confidence != "low" && holds && others_contradicted;
+            });
         rows[number].exact = exact;
         rows[number].refuted = !exact && own_contradicted;
     }
+}
+
+/// Whether a hit is of the row's name.
+fn own_hit(index: &Index, row: &MatchRow, hit: &Hit) -> bool {
+    let (_, signature) = index.signature(hit.entry);
+    row.name.as_deref().is_some_and(|name| {
+        std::iter::once(&signature.name)
+            .chain(&signature.aliases)
+            .any(|own| index.same_name(own, name))
+    })
+}
+
+/// The row's hits that hold, when the row is exact: matched, medium or
+/// high, a hit of its name holds, and every hit of another name is
+/// contradicted.
+fn exact_hits<'h>(
+    index: &Index,
+    memory: &dyn Memory,
+    row: &MatchRow,
+    address: u64,
+    hits: &'h [Hit],
+    holding: &HashMap<u64, Vec<u32>>,
+    own_names: &HashMap<u64, Vec<String>>,
+) -> Option<Vec<&'h Hit>> {
+    if row.status != "matched" || row.name.is_none() || row.confidence == "low" {
+        return None;
+    }
+    let kept = holding.get(&address).map_or(&[][..], Vec::as_slice);
+    let mut held = Vec::new();
+    for hit in hits {
+        if own_hit(index, row, hit) {
+            if kept.contains(&hit.entry) {
+                held.push(hit);
+            }
+        } else if verdict(index, memory, address, hit, holding, own_names) != Verdict::Contradicted
+        {
+            return None;
+        }
+    }
+    (!held.is_empty()).then_some(held)
 }
 
 #[derive(PartialEq)]
@@ -667,6 +724,72 @@ fn fields_verdict(
         }
     }
     verdict
+}
+
+/// The writable or zero-filled places a hit's fields confirm by their
+/// initial bytes alone (no name the image's tables give says what they
+/// are), each with a key naming the library object: an external symbol,
+/// a symbol of the signature's object file, or an unnamed field of the
+/// signature.
+fn state_places(
+    index: &Index,
+    memory: &dyn Memory,
+    address: u64,
+    hit: &Hit,
+    own_names: &HashMap<u64, Vec<String>>,
+) -> Vec<(String, u64)> {
+    use super::format::Content;
+    let (loaded, signature) = index.signature(hit.entry);
+    let Some(fields) = &signature.fields else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (number, field) in fields.iter().enumerate() {
+        let data = field
+            .target
+            .as_deref()
+            .and_then(|name| index.data.get(name));
+        let Some(content) = field.content.as_ref().or(data.and_then(Option::as_ref)) else {
+            continue;
+        };
+        if matches!(
+            content,
+            Content::Bytes {
+                writable: false,
+                ..
+            }
+        ) {
+            continue;
+        }
+        let target = match field_target(address, &hit.bytes, field) {
+            Some(Place::At(target)) => target,
+            Some(Place::Slot(slot)) => match memory
+                .bytes(slot, 8)
+                .and_then(|bytes| Some(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?)))
+            {
+                Some(target) => target,
+                None => continue,
+            },
+            None => continue,
+        };
+        if let Some(expected) = field.target.as_deref()
+            && own_names
+                .get(&target)
+                .is_some_and(|names| names.iter().any(|name| index.same_name(name, expected)))
+        {
+            continue;
+        }
+        if content_verdict(memory, target, content) != Verdict::Holds {
+            continue;
+        }
+        let key = match field.target.as_deref() {
+            Some(name) if data.is_some() => format!("d\t{}", normalize(name)),
+            Some(name) => format!("s\t{}\t{}\t{name}", loaded.id, signature.member),
+            None => format!("f\t{}\t{number}", hit.entry),
+        };
+        out.push((key, target));
+    }
+    out
 }
 
 /// Whether every byte the signature masks belongs to a recorded field (or
