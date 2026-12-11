@@ -21,8 +21,12 @@ pub(crate) struct DiffRequest {
     /// Local file of the new build under the server's import root.
     pub new_path: Option<String>,
     /// summary (default): counts and the ten least similar pairs. changed:
-    /// matched pairs whose code differs, least similar first. identical:
-    /// matched pairs with the same code and references. added: functions
+    /// matched pairs whose code differs, least similar first. same_code:
+    /// matched pairs with the same code where some call or data reference
+    /// names something the mapping of the builds does not place (a
+    /// function with no pair, an unmapped place), so they need a look.
+    /// identical: matched pairs with the same code and references that all
+    /// correspond. added: functions
     /// only in the new build. removed: functions only in the old build.
     /// unmatched: groups of functions with several equally good
     /// candidates, never paired. pair: one matched pair named by function:

@@ -4866,9 +4866,10 @@ struct DiffArgs {
     old: String,
     /// The new build: a 64-digit binary ID or a path.
     new: String,
-    /// summary (counts and the most changed pairs), changed, identical,
-    /// added, removed, unmatched (ambiguous groups), or pair (with
-    /// --function).
+    /// summary (counts and the most changed pairs), changed, same_code
+    /// (the same code with references not proven to correspond),
+    /// identical, added, removed, unmatched (ambiguous groups), or pair
+    /// (with --function).
     #[arg(long, default_value = "summary")]
     view: String,
     /// For --view pair: a function name, or an address with 0x, of the

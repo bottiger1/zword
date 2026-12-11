@@ -5,7 +5,7 @@
 //! are integers in thousandths, and a tie never decides a match: tied
 //! candidates are reported as ambiguous groups instead.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::function_index::{FunctionIndex, NameKind, evidence};
 
@@ -61,6 +61,20 @@ pub(crate) mod source {
     }
 }
 
+/// Which references of a `same_code` pair are not proven to correspond.
+pub(crate) mod unproven {
+    pub const CALLS: u8 = 1;
+    pub const DATA: u8 = 2;
+
+    pub fn names(bits: u8) -> Vec<&'static str> {
+        [(CALLS, "calls"), (DATA, "data")]
+            .iter()
+            .filter(|(bit, _)| bits & bit != 0)
+            .map(|(_, name)| *name)
+            .collect()
+    }
+}
+
 /// What differs in a changed pair.
 pub(crate) mod change {
     pub const INSTRUCTIONS: u8 = 1;
@@ -101,6 +115,12 @@ pub(crate) struct Pair {
     /// Thousandths; 1000 for identical code and references.
     pub similarity: u16,
     pub identical: bool,
+    /// The same code, but some reference names something the mapping of
+    /// the builds does not place (see [`UNPROVEN`]).
+    pub same_code: bool,
+    /// For a `same_code` pair: which references are unproven (see
+    /// [`unproven`]).
+    pub unproven: u8,
     pub changes: u8,
     /// Candidate sources of a structural match.
     pub sources: u8,
@@ -255,7 +275,14 @@ impl<'a> Resolver<'a> {
                 None => Target::Other,
             },
             RefKind::Data => {
-                if let Some(hash) = self.features.string_hash_at(target) {
+                // Text in writable data is a place like any other: what it
+                // holds says nothing of which place it is.
+                if let Some(hash) = self.features.string_hash_at(target)
+                    && !self
+                        .features
+                        .place_any(target)
+                        .is_some_and(|place| place.writable)
+                {
                     Target::String(hash)
                 } else if let Some(name) = self.imports_at.get(&target) {
                     Target::Import(name)
@@ -305,17 +332,25 @@ fn same_initial(left: Option<&Place>, right: Option<&Place>) -> bool {
     }
 }
 
-/// Where the places of the old build lie in the new one, learnt from the
+/// Where the places of the old build lie in the new one: one mapping of
+/// the whole image, conflict-free and one-to-one. It is learnt from the
 /// pairs whose instructions are the same: their references to places that
 /// are neither read-only nor named, taken in order, are votes, when both
-/// places start with the same bytes. A place with no vote from other pairs
-/// is placed by the nearest place that two pairs agree on, at the same
-/// distance; two places that map onto each other place nothing.
+/// places start with the same bytes. A place is mapped when every vote for
+/// it agrees and two pairs or more cast them (an anchor), or else when the
+/// nearest anchors put it at the same distance and no vote says otherwise.
+/// A place with votes for two targets, two places voted onto one target,
+/// and two places voted onto each other are not mapped: no majority
+/// decides.
 pub(crate) struct DataMap {
-    /// Old place to (new place, pair) votes, one per pair.
-    votes: HashMap<u64, Vec<(u64, u32)>>,
+    /// Old place to the new place every vote names.
+    voted: HashMap<u64, u64>,
+    /// Old places whose votes disagree, or that share a target.
+    conflicted: HashSet<u64>,
     /// Old places two or more pairs map to one new place.
     anchors: BTreeMap<u64, u64>,
+    /// The anchors by their new place.
+    targets: BTreeMap<u64, u64>,
 }
 
 impl DataMap {
@@ -370,47 +405,60 @@ impl DataMap {
     }
 
     fn from_votes(votes: HashMap<u64, Vec<(u64, u32)>>) -> Self {
-        let mut anchors = BTreeMap::new();
+        let mut voted = HashMap::new();
+        let mut conflicted = HashSet::new();
+        let mut voters: HashMap<u64, usize> = HashMap::new();
         for (place, list) in &votes {
-            if let Some((target, count)) = Self::winner(list, None)
-                && count >= 2
-            {
-                anchors.insert(*place, target);
+            let target = list[0].0;
+            if list.iter().any(|(other, _)| *other != target) {
+                conflicted.insert(*place);
+                continue;
+            }
+            voted.insert(*place, target);
+            let mut pairs: Vec<u32> = list.iter().map(|(_, pair)| *pair).collect();
+            pairs.sort_unstable();
+            pairs.dedup();
+            voters.insert(*place, pairs.len());
+        }
+        // One-to-one: places voted onto one target, or onto each other.
+        let mut by_target: HashMap<u64, Vec<u64>> = HashMap::new();
+        for (place, target) in &voted {
+            by_target.entry(*target).or_default().push(*place);
+        }
+        for places in by_target.values().filter(|places| places.len() > 1) {
+            conflicted.extend(places.iter().copied());
+        }
+        for (place, target) in &voted {
+            if place != target && voted.get(target) == Some(place) {
+                conflicted.insert(*place);
             }
         }
-        let crossed: Vec<u64> = anchors
+        voted.retain(|place, _| !conflicted.contains(place));
+        let anchors: BTreeMap<u64, u64> = voted
             .iter()
-            .filter(|(place, target)| place != target && anchors.get(*target) == Some(*place))
-            .map(|(place, _)| *place)
+            .filter(|(place, _)| voters.get(*place).copied().unwrap_or(0) >= 2)
+            .map(|(place, target)| (*place, *target))
             .collect();
-        for place in crossed {
-            anchors.remove(&place);
+        let targets = anchors
+            .iter()
+            .map(|(place, target)| (*target, *place))
+            .collect();
+        Self {
+            voted,
+            conflicted,
+            anchors,
+            targets,
         }
-        Self { votes, anchors }
     }
 
-    /// The new place most pairs other than `exclude` vote for, and by how
-    /// many, when no other place has as many.
-    fn winner(list: &[(u64, u32)], exclude: Option<u32>) -> Option<(u64, usize)> {
-        let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
-        for (target, pair) in list {
-            if Some(*pair) != exclude {
-                *counts.entry(*target).or_default() += 1;
-            }
+    /// Where the old place `old` lies in the new build, when the mapping
+    /// places it.
+    pub fn mapped(&self, old: u64) -> Option<u64> {
+        if let Some(target) = self.anchors.get(&old) {
+            return Some(*target);
         }
-        let best = counts.values().copied().max()?;
-        let mut leaders = counts.iter().filter(|(_, count)| **count == best);
-        let (target, _) = leaders.next()?;
-        leaders.next().is_none().then_some((*target, best))
-    }
-
-    /// Where the old place `old` lies in the new build, on the evidence of
-    /// pairs other than `exclude`.
-    pub fn mapped(&self, old: u64, exclude: Option<u32>) -> Option<u64> {
-        if let Some(list) = self.votes.get(&old)
-            && let Some((target, _)) = Self::winner(list, exclude)
-        {
-            return Some(target);
+        if self.conflicted.contains(&old) {
+            return None;
         }
         let below = self
             .anchors
@@ -424,9 +472,50 @@ impl DataMap {
             .next()
             .filter(|(anchor, _)| **anchor - old < MAX_DATA_SPAN)
             .and_then(|(anchor, target)| target.checked_sub(anchor - old));
-        below.or(above)
+        let target = match (below, above) {
+            (Some(below), Some(above)) if below != above => return None,
+            (below, above) => below.or(above)?,
+        };
+        // Another place's anchor, or a vote that says otherwise.
+        if self.targets.contains_key(&target)
+            || self.voted.get(&old).is_some_and(|voted| *voted != target)
+        {
+            return None;
+        }
+        Some(target)
+    }
+
+    /// Whether the new place `new` is where the mapping puts an old place.
+    pub fn covers(&self, new: u64) -> bool {
+        if self.targets.contains_key(&new) {
+            return true;
+        }
+        let below = self
+            .targets
+            .range(..new)
+            .next_back()
+            .filter(|(target, _)| new - **target < MAX_DATA_SPAN)
+            .and_then(|(target, anchor)| anchor.checked_add(new - target));
+        let above = self
+            .targets
+            .range(new.saturating_add(1)..)
+            .next()
+            .filter(|(target, _)| **target - new < MAX_DATA_SPAN)
+            .and_then(|(target, anchor)| anchor.checked_sub(target - new));
+        [below, above]
+            .into_iter()
+            .flatten()
+            .any(|old| self.mapped(old) == Some(new))
     }
 }
+
+/// Set on the tag of a reference key when the reference names something
+/// the mapping of the two builds does not place: a function with no pair
+/// and no name, code that starts no function, a place the data mapping
+/// leaves unmapped, or data that points at one of these. Such keys compare
+/// by what the place or code holds, so equal keys say the code is the
+/// same, not that the references correspond.
+pub(crate) const UNPROVEN: u8 = 0x80;
 
 /// How one build's references are keyed for comparison with the other's.
 pub(crate) struct KeyContext<'k, 'a> {
@@ -437,20 +526,32 @@ pub(crate) struct KeyContext<'k, 'a> {
     pub map: &'k DataMap,
     /// The old build's side: places are keyed by where the map puts them.
     pub is_old: bool,
-    /// The pair whose references are keyed: its own votes do not count.
-    pub exclude: Option<u32>,
+}
+
+/// What a function's instructions hash to, for a function with no pair.
+pub(crate) fn code_hash(features: &Features, ordinal: u32) -> u64 {
+    let function = &features.functions[ordinal as usize];
+    let mut hash = Hash::new(b'K');
+    for token in features.loose_of(function) {
+        hash.u32(*token);
+    }
+    hash.finish()
 }
 
 impl KeyContext<'_, '_> {
     fn function(&self, ordinal: u32) -> (u8, u64) {
         match (self.pair_of)(ordinal) {
             Some(pair) => (1, u64::from(pair)),
-            None => (self.name_of)(ordinal).map_or((2, 0), |name| (3, name)),
+            None => (self.name_of)(ordinal).map_or_else(
+                || (2 | UNPROVEN, code_hash(self.resolver.features, ordinal)),
+                |name| (3, name),
+            ),
         }
     }
 
-    /// A place that is no function, import or string. A plain place of the
-    /// old build that the map cannot place gets a key no new place has.
+    /// A place that is no function, import or string. A plain place the
+    /// mapping does not place is keyed by what it holds alone, and
+    /// unproven.
     fn place(&self, target: u64, width: Option<u8>, depth: u32) -> (u8, u64) {
         let (tag, key, initial) = match self.resolver.place(target, width, self.use_names) {
             PlaceKind::ReadOnly(place) => (7, 0, place),
@@ -459,30 +560,33 @@ impl KeyContext<'_, '_> {
                 None => return (6, key),
             },
             PlaceKind::Plain(initial) => {
-                let at = if !self.is_old {
-                    target
+                let at = if self.is_old {
+                    self.map.mapped(target)
                 } else {
-                    match self.map.mapped(target, self.exclude) {
-                        Some(mapped) => mapped,
-                        None => return (9, target),
-                    }
+                    self.map.covers(target).then_some(target)
+                };
+                let (tag, at) = match at {
+                    Some(at) => (5, at),
+                    None => (9 | UNPROVEN, 0),
                 };
                 match initial {
-                    Some(initial) => (5, at, initial),
-                    None => return (5, at),
+                    Some(initial) => (tag, at, initial),
+                    None => return (tag, at),
                 }
             }
         };
+        let mut tag = tag;
         let mut hash = Hash::new(b'R');
         hash.u64(key);
         hash.u64(initial.content);
         for pointee in self.resolver.features.pointers_of(initial) {
-            let (tag, value) = if depth == 0 {
+            let (pointee_tag, value) = if depth == 0 {
                 self.pointee(*pointee)
             } else {
                 (0, 0)
             };
-            hash.byte(tag);
+            tag |= pointee_tag & UNPROVEN;
+            hash.byte(pointee_tag);
             hash.u64(value);
         }
         (tag, hash.finish())
@@ -493,13 +597,7 @@ impl KeyContext<'_, '_> {
             Target::Function(ordinal) => self.function(ordinal),
             Target::Import(name) => (3, name_hash(name)),
             Target::String(hash) => (4, hash),
-            Target::Other => {
-                let inner = KeyContext {
-                    exclude: None,
-                    ..*self
-                };
-                inner.place(target, None, 1)
-            }
+            Target::Other => self.place(target, None, 1),
         }
     }
 }
@@ -556,7 +654,7 @@ pub(crate) fn reference_keys(
             Identity::String(text) => (4, text),
             Identity::Other if matches!(reference.kind, RefKind::Call | RefKind::Jump) => {
                 let next = code.len() as u64;
-                (8, *code.entry(reference.target).or_insert(next))
+                (8 | UNPROVEN, *code.entry(reference.target).or_insert(next))
             }
             Identity::Other => context.place(reference.target, Some(reference.width), 0),
         })
@@ -701,7 +799,6 @@ impl<'a> Side<'a> {
         use_names: bool,
         map: &DataMap,
         is_old: bool,
-        exclude: Option<u32>,
     ) -> Vec<(u8, u64)> {
         let function = &self.features.functions[ordinal as usize];
         let name_of = |callee| self.name_key(callee, use_names);
@@ -712,7 +809,6 @@ impl<'a> Side<'a> {
             use_names,
             map,
             is_old,
-            exclude,
         };
         reference_keys(
             self.identities(ordinal),
@@ -775,6 +871,8 @@ impl Matching<'_, '_> {
             confidence,
             similarity: 0,
             identical: false,
+            same_code: false,
+            unproven: 0,
             changes: 0,
             sources,
         });
@@ -1174,6 +1272,87 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             }
         }
     }
+    // A structural pair of code that has a twin (another function with the
+    // same instructions on either side), whose data references the
+    // mapping does not carry onto each other: the call graph chose one of
+    // the twins, but what the code reads says otherwise. No tie is
+    // guessed: the twins are left in a group.
+    let twins = |side: &Side<'_>| {
+        let mut counts: HashMap<u64, usize> = HashMap::new();
+        let hashes: Vec<u64> = (0..side.len() as u32)
+            .map(|ordinal| code_hash(side.features, ordinal))
+            .collect();
+        for hash in &hashes {
+            *counts.entry(*hash).or_default() += 1;
+        }
+        (hashes, counts)
+    };
+    let (old_hashes, old_counts) = twins(old);
+    let (new_hashes, new_counts) = twins(new);
+    let map = DataMap::build(
+        &old.resolver,
+        &new.resolver,
+        matching
+            .pairs
+            .iter()
+            .enumerate()
+            .map(|(at, pair)| (at as u32, pair.old, pair.new)),
+        use_names,
+    );
+    let doubtful: Vec<(u32, u32)> = matching
+        .pairs
+        .iter()
+        .filter(|pair| {
+            let (o, n) = (pair.old as usize, pair.new as usize);
+            pair.basis == basis::STRUCTURE
+                && old_hashes[o] == new_hashes[n]
+                && (old_counts[&old_hashes[o]] > 1 || new_counts[&new_hashes[n]] > 1)
+        })
+        .filter(|pair| {
+            let old_of = |ordinal: u32| matching.old_pair[ordinal as usize];
+            let new_of = |ordinal: u32| matching.new_pair[ordinal as usize];
+            let data = |side: &Side<'_>, ordinal: u32, keys: Vec<(u8, u64)>| -> Vec<(u8, u64)> {
+                let function = &side.features.functions[ordinal as usize];
+                side.features
+                    .references_of(function)
+                    .iter()
+                    .zip(keys)
+                    .filter(|(reference, _)| !reference.kind.is_transfer())
+                    .map(|(_, key)| key)
+                    .collect()
+            };
+            data(
+                old,
+                pair.old,
+                old.keys(pair.old, &old_of, use_names, &map, true),
+            ) != data(
+                new,
+                pair.new,
+                new.keys(pair.new, &new_of, use_names, &map, false),
+            )
+        })
+        .map(|pair| (pair.old, pair.new))
+        .collect();
+    if !doubtful.is_empty() {
+        for (o, n) in &doubtful {
+            matching.old_pair[*o as usize] = None;
+            matching.new_pair[*n as usize] = None;
+        }
+        matching
+            .pairs
+            .retain(|pair| !doubtful.contains(&(pair.old, pair.new)));
+        for (at, pair) in matching.pairs.iter().enumerate() {
+            matching.old_pair[pair.old as usize] = Some(at as u32);
+            matching.new_pair[pair.new as usize] = Some(at as u32);
+        }
+        for (o, _) in &doubtful {
+            for (_, n) in &doubtful {
+                if old_hashes[*o as usize] == new_hashes[*n as usize] {
+                    ties.push((*o, *n));
+                }
+            }
+        }
+    }
     // Union-find over old ordinals and new ordinals offset by the old count.
     let offset = old.len() as u32;
     let mut parent: HashMap<u32, u32> = HashMap::new();
@@ -1249,7 +1428,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             .map(|(at, pair)| (at as u32, pair.old, pair.new)),
         use_names,
     );
-    for (at, pair) in pairs.iter_mut().enumerate() {
+    for pair in pairs.iter_mut() {
         classify(
             old,
             new,
@@ -1257,7 +1436,6 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             &matching.new_pair,
             use_names,
             &map,
-            at as u32,
             pair,
         );
     }
@@ -1299,7 +1477,6 @@ fn classify(
     new_pair: &[Option<u32>],
     use_names: bool,
     map: &DataMap,
-    at: u32,
     pair: &mut Pair,
 ) {
     let old_of = |ordinal: u32| old_pair.get(ordinal as usize).copied().flatten();
@@ -1323,8 +1500,8 @@ fn classify(
         pair.changes = changes & change::SIZE;
         return;
     }
-    let old_keys = old.keys(pair.old, &old_of, use_names, map, true, Some(at));
-    let new_keys = new.keys(pair.new, &new_of, use_names, map, false, Some(at));
+    let old_keys = old.keys(pair.old, &old_of, use_names, map, true);
+    let new_keys = new.keys(pair.new, &new_of, use_names, map, false);
     let left = combined_tokens(
         old.features.strict_of(of),
         old.features.references_of(of),
@@ -1388,6 +1565,36 @@ fn classify(
         changes |= change::CONSTANTS;
     }
     pair.identical = left == right && changes & !change::SIZE == 0;
+    if pair.identical {
+        // The same code, but a reference names what the mapping does not
+        // place: the references are not proven to correspond.
+        let unproven_kinds =
+            |side: &Side<'_>, function: &super::features::Function, keys: &[(u8, u64)]| {
+                side.features
+                    .references_of(function)
+                    .iter()
+                    .zip(keys)
+                    .filter(|(_, key)| key.0 & UNPROVEN != 0)
+                    .fold(0, |bits, (reference, _)| {
+                        bits | if reference.kind.is_transfer() {
+                            unproven::CALLS
+                        } else {
+                            unproven::DATA
+                        }
+                    })
+            };
+        let bits = unproven_kinds(old, of, &old_keys) | unproven_kinds(new, nf, &new_keys);
+        if bits != 0 {
+            pair.identical = false;
+            pair.same_code = true;
+            pair.unproven = bits;
+        }
+    }
+    if pair.same_code {
+        pair.similarity = 1000;
+        pair.changes = changes;
+        return;
+    }
     if !pair.identical && changes & !change::SIZE == 0 {
         // The tokens differ where no kind above looks: say so.
         changes |= change::INSTRUCTIONS;
@@ -1422,50 +1629,73 @@ mod tests {
     }
 
     #[test]
-    fn a_place_maps_where_the_other_pairs_put_it() {
-        // Pairs 1, 2 and 4 read the old place 0x5000 at 0x9000; pair 3
-        // reads another place there.
+    fn a_place_maps_only_where_every_vote_puts_it() {
         let map = map(&[
+            (0x5000, 0x9000, 1),
+            (0x5000, 0x9000, 2),
+            (0x5000, 0x9000, 4),
+        ]);
+        assert_eq!(map.mapped(0x5000), Some(0x9000));
+        assert!(map.covers(0x9000));
+        // One vote against three: no majority decides.
+        let split = self::map(&[
             (0x5000, 0x9000, 1),
             (0x5000, 0x9000, 2),
             (0x5000, 0x9000, 4),
             (0x5000, 0x9100, 3),
         ]);
-        assert_eq!(map.mapped(0x5000, Some(3)), Some(0x9000));
-        assert_eq!(map.mapped(0x5000, Some(1)), Some(0x9000));
-        // Without pair 1's vote, pairs 2 and 3 tie: nothing is placed.
-        let even = self::map(&[
+        assert_eq!(split.mapped(0x5000), None);
+        assert!(!split.covers(0x9000) && !split.covers(0x9100));
+        // A pair's own vote alone is no evidence.
+        let alone = self::map(&[(0x6000, 0x9200, 4)]);
+        assert_eq!(alone.mapped(0x6000), None);
+    }
+
+    #[test]
+    fn two_places_voted_onto_one_place_are_both_unmapped() {
+        let map = map(&[
             (0x5000, 0x9000, 1),
             (0x5000, 0x9000, 2),
-            (0x5000, 0x9100, 3),
+            (0x5100, 0x9000, 3),
+            (0x5100, 0x9000, 4),
         ]);
-        assert_eq!(even.mapped(0x5000, Some(1)), None);
-        // A pair's own vote is no evidence for it.
-        let alone = self::map(&[(0x6000, 0x9200, 4)]);
-        assert_eq!(alone.mapped(0x6000, Some(4)), None);
-        assert_eq!(alone.mapped(0x6000, None), Some(0x9200));
-        // A tie places nothing.
-        let tie = self::map(&[(0x7000, 0x9300, 5), (0x7000, 0x9400, 6)]);
-        assert_eq!(tie.mapped(0x7000, Some(7)), None);
+        assert_eq!(map.mapped(0x5000), None);
+        assert_eq!(map.mapped(0x5100), None);
+        assert!(!map.covers(0x9000));
     }
 
     #[test]
     fn a_place_no_other_pair_reads_keeps_its_distance_from_its_neighbour() {
-        // 0x5000 is placed by two pairs; 0x5008 is read only by pair 9.
+        // 0x5000 is placed by two pairs; 0x5008 is read only by pair 9,
+        // which puts it where the neighbour does not.
         let map = map(&[
             (0x5000, 0x9000, 1),
             (0x5000, 0x9000, 2),
             (0x5008, 0x900c, 9),
+            (0x5010, 0x9010, 8),
         ]);
-        assert_eq!(map.mapped(0x5008, Some(9)), Some(0x9008));
-        assert_eq!(map.mapped(0x4ff0, Some(9)), Some(0x8ff0));
+        assert_eq!(map.mapped(0x5008), None);
+        assert!(!map.covers(0x9008));
+        // 0x900c is where the layout puts 0x500c, which no pair reads.
+        assert!(map.covers(0x900c));
+        assert_eq!(map.mapped(0x5010), Some(0x9010));
+        assert!(map.covers(0x9010));
+        assert_eq!(map.mapped(0x4ff0), Some(0x8ff0));
+        assert!(map.covers(0x8ff0));
         // Too far from every anchor: unplaced.
-        assert_eq!(map.mapped(0x5000 + 0x20000, Some(9)), None);
+        assert_eq!(map.mapped(0x5000 + 0x20000), None);
+        // Anchors on both sides that disagree place nothing between them.
+        let apart = self::map(&[
+            (0x5000, 0x9000, 1),
+            (0x5000, 0x9000, 2),
+            (0x5020, 0x9030, 3),
+            (0x5020, 0x9030, 4),
+        ]);
+        assert_eq!(apart.mapped(0x5010), None);
     }
 
     #[test]
-    fn two_places_that_map_onto_each_other_place_no_neighbour() {
-        // 0x5000 and 0x5004 trade places; 0x5010 is read only by pair 9.
+    fn two_places_that_map_onto_each_other_are_unmapped() {
         let map = map(&[
             (0x5000, 0x5004, 1),
             (0x5000, 0x5004, 2),
@@ -1473,8 +1703,8 @@ mod tests {
             (0x5004, 0x5000, 4),
             (0x5010, 0x5010, 9),
         ]);
-        assert_eq!(map.mapped(0x5010, Some(9)), None);
-        // A third pair still places the swapped places by its vote.
-        assert_eq!(map.mapped(0x5000, Some(1)), Some(0x5004));
+        assert_eq!(map.mapped(0x5000), None);
+        assert_eq!(map.mapped(0x5004), None);
+        assert_eq!(map.mapped(0x5010), None);
     }
 }

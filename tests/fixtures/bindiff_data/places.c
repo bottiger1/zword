@@ -142,6 +142,72 @@ static const int bigl[500] = {1, 2, 3, [400] =
     [499] = 9};
 KEEP int t_bigl(int i) { return bigl[i % 500]; }
 
+/* Two writable buffers that hold the same text: a write to the other. */
+char wa[8] = "hello", wb[8] = "hello";
+KEEP void t_wstr(char c) {
+#ifdef EDIT_wstr
+    wb[0] = c;
+#else
+    wa[0] = c;
+#endif
+}
+KEEP char *t_wstrr(void) {
+#ifdef EDIT_wstrr
+    return wb;
+#else
+    return wa;
+#endif
+}
+/* A read-only table of the two buffers, in the other order. */
+static char *const ptabw[2] = {
+#ifdef EDIT_ptabw
+    wb, wa
+#else
+    wa, wb
+#endif
+};
+KEEP char *t_ptabw(int i) { return ptabw[i & 1]; }
+KEEP void u_wa(char c) { wa[1] = c; }
+KEEP void u_wb(char c) { wb[2] = c; }
+
+/* Four readers of a zero global switch to another zero global; the
+   writers keep theirs. */
+int z1, z2;
+#ifdef EDIT_maj
+#define R_ z2
+#else
+#define R_ z1
+#endif
+KEEP void w1(int v) { z1 = v; }
+KEEP void w2(int v) { z2 = v + 1; }
+KEEP int t_maj(int x) { return R_ + x; }
+KEEP int r_a(int x) { return R_ * x; }
+KEEP int r_b(int x) { return R_ - x; }
+KEEP int r_c(int x) { return R_ ^ x; }
+
+/* ka and kb have the same instructions and read other globals; the call
+   goes to the other one. */
+int ga = 10, gb = 20;
+KEEP int ka(void) { return ga; }
+KEEP int kb(void) { return gb; }
+KEEP int t_ucall(int x) {
+#ifdef EDIT_ucall
+    return kb() + x;
+#else
+    return ka() + x;
+#endif
+}
+
+/* A table of ka and kb, in the other order. */
+static int (*const utab[2])(void) = {
+#ifdef EDIT_utab
+    kb, ka
+#else
+    ka, kb
+#endif
+};
+KEEP int t_utab(int i) { return utab[i & 1](); }
+
 /* Other readers of the same globals, so a pairing can place them. */
 KEEP int u_sum(void) { return va + vb + vc + arr[0] + tri.x; }
 KEEP int u_va(int v) { return v + va; }
@@ -149,14 +215,24 @@ KEEP int u_vb(int v) { return v + vb; }
 KEEP void u_vc(int v) { vc = v; }
 
 KEEP int _start_c(int s) {
+    /* Called through a pointer: the caller cannot use the address it
+       returns in its place. */
+    char *(*volatile wstrr)(void) = t_wstrr;
     return t_glob() + t_order() + t_elem() + t_member() + t_table(s) + t_pointers(s)
         + t_cases(s, 4) + u_sum() + u_va(s) + u_vb(s) + t_winit() + t_wtbl(s) + t_wswap(s)
-        + u_p1(s) + u_p2(s) + u_q1(s) + u_q2(s) + t_big(s) + t_bigl(s);
+        + u_p1(s) + u_p2(s) + u_q1(s) + u_q2(s) + t_big(s) + t_bigl(s) + t_maj(s) + r_a(s)
+        + r_b(s) + r_c(s) + t_ucall(s) + ka() * 3 + kb() * 5 + t_utab(s) + wstrr()[s]
+        + t_ptabw(s)[0];
 }
 
 void _start(void) {
     t_store(1);
     u_vc(2);
+    t_wstr('a');
+    u_wa('b');
+    u_wb('c');
+    w1(4);
+    w2(5);
     _start_c(3);
     for (;;) {
     }
