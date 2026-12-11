@@ -646,6 +646,8 @@ pub struct Typing {
     /// parameters, outside a variadic tail (exact-casts layer).
     prototyped: HashSet<super::origin::InsnIx>,
     integer_args: HashSet<(super::origin::InsnIx, ValueId)>,
+    /// The arguments that pass a `bool` parameter of a prototype.
+    bool_args: HashSet<(super::origin::InsnIx, ValueId)>,
 }
 
 /// A callee whose prototype declares no result.
@@ -908,10 +910,11 @@ pub fn infer_all(
         pass.bodies = pass.collect_bodies(callee_types);
     }
     pass.index(table);
-    let (prototyped, integer_args) = pass.prototype_arguments(table);
+    let (prototyped, integer_args, bool_args) = pass.prototype_arguments(table);
     let mut typing = pass.run();
     typing.prototyped = prototyped;
     typing.integer_args = integer_args;
+    typing.bool_args = bool_args;
     typing
 }
 
@@ -1101,9 +1104,11 @@ impl<'a> Pass<'a> {
     ) -> (
         HashSet<super::origin::InsnIx>,
         HashSet<(super::origin::InsnIx, ValueId)>,
+        HashSet<(super::origin::InsnIx, ValueId)>,
     ) {
         let mut prototyped = HashSet::new();
         let mut integer = HashSet::new();
+        let mut boolean = HashSet::new();
         for call in &table.calls {
             let Some((signature, mapping, _)) = self.signature(call) else {
                 continue;
@@ -1114,6 +1119,11 @@ impl<'a> Pass<'a> {
                 if mapping == Mapping::ByPlace && matches!(ty.class, TyClass::Other) {
                     break;
                 }
+                if ty.canon == "bool"
+                    && let Some(value) = self.argument(call, mapping, index)
+                {
+                    boolean.insert((call.instruction, value));
+                }
                 if !matches!(ty.class, TyClass::Signed | TyClass::Unsigned) {
                     continue;
                 }
@@ -1122,7 +1132,7 @@ impl<'a> Pass<'a> {
                 }
             }
         }
-        (prototyped, integer)
+        (prototyped, integer, boolean)
     }
 
     /// The callee when its prototype declares no result (`void`), or, with
@@ -1949,6 +1959,7 @@ impl<'a> Pass<'a> {
             named: self.named,
             prototyped: HashSet::new(),
             integer_args: HashSet::new(),
+            bool_args: HashSet::new(),
         };
         self.check(&mut typing);
         if self.readable {
@@ -2941,6 +2952,14 @@ impl Rendered<'_> {
             }
             None => true,
         }
+    }
+
+    /// Whether the value is passed to a `bool` parameter of the call's
+    /// prototype: C converts it with `!= 0`, the callee reads its low
+    /// byte.
+    pub fn bool_argument(&self, instruction: super::origin::InsnIx, value: ValueId) -> bool {
+        self.typing()
+            .is_some_and(|typing| typing.bool_args.contains(&(instruction, value)))
     }
 
     /// The propagated-types layer: the type a variable is declared with,

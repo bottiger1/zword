@@ -1,0 +1,365 @@
+# What the harness sees on the fixture images (difftest.py fast --update --raw):
+# finding|limit unit target opt function category, and per function and image
+# outcome unit target opt function status inputs=N <non-ok outcome counts> <digest>
+limit narrow.c linux O1 n_bool assumed_extension
+limit narrow.c linux O1 n_i8 assumed_extension
+limit narrow.c linux O1 n_u16 assumed_extension
+limit narrow.c linux O1 r_flt assumed_extension
+limit narrow.c linux O1 w_b assumed_extension
+limit narrow.c linux O1 w_i8 assumed_extension
+limit narrow.c linux O1 w_u16 assumed_extension
+limit narrow.c linux O2 n_bool assumed_extension
+limit narrow.c linux O2 n_i8 assumed_extension
+limit narrow.c linux O2 n_u16 assumed_extension
+limit narrow.c linux O2 r_flt assumed_extension
+limit narrow.c linux O2 w_b assumed_extension
+limit narrow.c linux O2 w_i8 assumed_extension
+limit narrow.c linux O2 w_u16 assumed_extension
+limit narrowpass.c linux O0 s_i8 compile_error
+limit narrowpass.c linux O0 s_u16 compile_error
+limit narrowpass.c linux O1 a_i8 native_fault
+limit narrowpass.c linux O1 k_mix assumed_extension
+limit narrowpass.c linux O1 k_sum assumed_extension
+limit narrowpass.c linux O1 m_i8 assumed_extension
+limit narrowpass.c linux O1 m_u16 assumed_extension
+limit narrowpass.c linux O1 p_b assumed_extension
+limit narrowpass.c linux O1 p_i16 assumed_extension
+limit narrowpass.c linux O1 p_i8 assumed_extension
+limit narrowpass.c linux O1 p_u16 assumed_extension
+limit narrowpass.c linux O1 p_u8 assumed_extension
+limit narrowpass.c linux O1 q_b assumed_extension
+limit narrowpass.c linux O1 q_i16 assumed_extension
+limit narrowpass.c linux O1 q_i8 assumed_extension
+limit narrowpass.c linux O1 q_u16 assumed_extension
+limit narrowpass.c linux O1 q_u8 assumed_extension
+limit narrowpass.c linux O1 r_b assumed_extension
+limit narrowpass.c linux O1 s_i8 compile_error
+limit narrowpass.c linux O1 s_u16 compile_error
+limit narrowpass.c linux O1 x_b assumed_extension
+limit narrowpass.c linux O1 x_i16 assumed_extension
+limit narrowpass.c linux O1 x_i8 assumed_extension
+limit narrowpass.c linux O1 x_u16 assumed_extension
+limit narrowpass.c linux O1 x_u8 assumed_extension
+limit narrowpass.c linux O2 a_i8 native_fault
+limit narrowpass.c linux O2 k_mix assumed_extension
+limit narrowpass.c linux O2 k_sum assumed_extension
+limit narrowpass.c linux O2 m_i8 assumed_extension
+limit narrowpass.c linux O2 m_u16 assumed_extension
+limit narrowpass.c linux O2 p_b assumed_extension
+limit narrowpass.c linux O2 p_i16 assumed_extension
+limit narrowpass.c linux O2 p_i8 assumed_extension
+limit narrowpass.c linux O2 p_u16 assumed_extension
+limit narrowpass.c linux O2 p_u8 assumed_extension
+limit narrowpass.c linux O2 q_b assumed_extension
+limit narrowpass.c linux O2 q_i16 assumed_extension
+limit narrowpass.c linux O2 q_i8 assumed_extension
+limit narrowpass.c linux O2 q_u16 assumed_extension
+limit narrowpass.c linux O2 q_u8 assumed_extension
+limit narrowpass.c linux O2 r_b assumed_extension
+limit narrowpass.c linux O2 s_i8 compile_error
+limit narrowpass.c linux O2 s_u16 compile_error
+limit narrowpass.c linux O2 x_b assumed_extension
+limit narrowpass.c linux O2 x_i16 assumed_extension
+limit narrowpass.c linux O2 x_i8 assumed_extension
+limit narrowpass.c linux O2 x_u16 assumed_extension
+limit narrowpass.c linux O2 x_u8 assumed_extension
+limit narrowpass.c linux gO0 s_i8 compile_error
+limit narrowpass.c linux gO0 s_u16 compile_error
+limit narrowpass.c linux gO1 s_i8 compile_error
+limit narrowpass.c linux gO1 s_u16 compile_error
+limit narrowpass.c linux gO2 s_i8 compile_error
+limit narrowpass.c linux gO2 s_u16 compile_error
+outcome narrow.c linux O0 l_d2 complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux O0 l_hi complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux O0 l_p9 complete inputs=28 emulator_stopped=2 62a869268ed8
+outcome narrow.c linux O0 l_w4 complete inputs=42 all-ok ce8f896109c4
+outcome narrow.c linux O0 l_x7 complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux O0 n_bool complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux O0 n_i32 complete inputs=38 all-ok ce8f896109c4
+outcome narrow.c linux O0 n_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrow.c linux O0 n_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrow.c linux O0 r_bool complete inputs=38 all-ok ce8f896109c4
+outcome narrow.c linux O0 r_flt complete inputs=30 all-ok ce8f896109c4
+outcome narrow.c linux O0 r_i32 complete inputs=30 all-ok ce8f896109c4
+outcome narrow.c linux O0 r_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrow.c linux O0 w_b complete inputs=16 all-ok ce8f896109c4
+outcome narrow.c linux O0 w_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrow.c linux O0 w_u16 complete inputs=42 all-ok ce8f896109c4
+outcome narrow.c linux O1 l_d2 complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux O1 l_hi complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux O1 l_p9 complete inputs=28 emulator_stopped=2 62a869268ed8
+outcome narrow.c linux O1 l_w4 complete inputs=42 all-ok ce8f896109c4
+outcome narrow.c linux O1 l_x7 complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux O1 n_bool complete inputs=28 return=7 923cff5b38d3
+outcome narrow.c linux O1 n_i32 complete inputs=38 all-ok ce8f896109c4
+outcome narrow.c linux O1 n_i8 complete inputs=30 return=30 17926c4fc4d8
+outcome narrow.c linux O1 n_u16 complete inputs=34 return=34 7f6be15486b9
+outcome narrow.c linux O1 r_bool complete inputs=38 all-ok ce8f896109c4
+outcome narrow.c linux O1 r_flt complete inputs=30 return=28 8c2f9dd39851
+outcome narrow.c linux O1 r_i32 complete inputs=30 all-ok ce8f896109c4
+outcome narrow.c linux O1 r_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrow.c linux O1 w_b complete inputs=16 return=16 ac7661dc9d99
+outcome narrow.c linux O1 w_i8 complete inputs=30 return=30 cb424a92249f
+outcome narrow.c linux O1 w_u16 complete inputs=42 return=42 ef2f431c1653
+outcome narrow.c linux O2 l_d2 complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux O2 l_hi complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux O2 l_p9 complete inputs=28 emulator_stopped=2 62a869268ed8
+outcome narrow.c linux O2 l_w4 complete inputs=42 all-ok ce8f896109c4
+outcome narrow.c linux O2 l_x7 complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux O2 n_bool complete inputs=28 return=7 923cff5b38d3
+outcome narrow.c linux O2 n_i32 complete inputs=38 all-ok ce8f896109c4
+outcome narrow.c linux O2 n_i8 complete inputs=30 return=30 17926c4fc4d8
+outcome narrow.c linux O2 n_u16 complete inputs=34 return=34 7f6be15486b9
+outcome narrow.c linux O2 r_bool complete inputs=38 all-ok ce8f896109c4
+outcome narrow.c linux O2 r_flt complete inputs=30 return=28 8c2f9dd39851
+outcome narrow.c linux O2 r_i32 complete inputs=30 all-ok ce8f896109c4
+outcome narrow.c linux O2 r_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrow.c linux O2 w_b complete inputs=16 return=16 ac7661dc9d99
+outcome narrow.c linux O2 w_i8 complete inputs=30 return=30 cb424a92249f
+outcome narrow.c linux O2 w_u16 complete inputs=42 return=42 ef2f431c1653
+outcome narrow.c linux gO0 l_d2 complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux gO0 l_hi complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux gO0 l_p9 complete inputs=28 emulator_stopped=2 62a869268ed8
+outcome narrow.c linux gO0 l_w4 complete inputs=42 all-ok ce8f896109c4
+outcome narrow.c linux gO0 l_x7 complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux gO0 n_bool complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux gO0 n_i32 complete inputs=38 all-ok ce8f896109c4
+outcome narrow.c linux gO0 n_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrow.c linux gO0 n_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrow.c linux gO0 r_bool complete inputs=38 all-ok ce8f896109c4
+outcome narrow.c linux gO0 r_flt complete inputs=30 all-ok ce8f896109c4
+outcome narrow.c linux gO0 r_i32 complete inputs=30 all-ok ce8f896109c4
+outcome narrow.c linux gO0 r_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrow.c linux gO0 w_b complete inputs=16 all-ok ce8f896109c4
+outcome narrow.c linux gO0 w_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrow.c linux gO0 w_u16 complete inputs=42 all-ok ce8f896109c4
+outcome narrow.c linux gO1 l_d2 complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux gO1 l_hi complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux gO1 l_p9 complete inputs=28 emulator_stopped=2 62a869268ed8
+outcome narrow.c linux gO1 l_w4 complete inputs=42 all-ok ce8f896109c4
+outcome narrow.c linux gO1 l_x7 complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux gO1 n_bool complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux gO1 n_i32 complete inputs=38 all-ok ce8f896109c4
+outcome narrow.c linux gO1 n_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrow.c linux gO1 n_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrow.c linux gO1 r_bool complete inputs=38 all-ok ce8f896109c4
+outcome narrow.c linux gO1 r_flt complete inputs=30 all-ok ce8f896109c4
+outcome narrow.c linux gO1 r_i32 complete inputs=30 all-ok ce8f896109c4
+outcome narrow.c linux gO1 r_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrow.c linux gO1 w_b complete inputs=16 all-ok ce8f896109c4
+outcome narrow.c linux gO1 w_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrow.c linux gO1 w_u16 complete inputs=42 all-ok ce8f896109c4
+outcome narrow.c linux gO2 l_d2 complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux gO2 l_hi complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux gO2 l_p9 complete inputs=28 emulator_stopped=2 62a869268ed8
+outcome narrow.c linux gO2 l_w4 complete inputs=42 all-ok ce8f896109c4
+outcome narrow.c linux gO2 l_x7 complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux gO2 n_bool complete inputs=28 all-ok ce8f896109c4
+outcome narrow.c linux gO2 n_i32 complete inputs=38 all-ok ce8f896109c4
+outcome narrow.c linux gO2 n_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrow.c linux gO2 n_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrow.c linux gO2 r_bool complete inputs=38 all-ok ce8f896109c4
+outcome narrow.c linux gO2 r_flt complete inputs=30 all-ok ce8f896109c4
+outcome narrow.c linux gO2 r_i32 complete inputs=30 all-ok ce8f896109c4
+outcome narrow.c linux gO2 r_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrow.c linux gO2 w_b complete inputs=16 all-ok ce8f896109c4
+outcome narrow.c linux gO2 w_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrow.c linux gO2 w_u16 complete inputs=42 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 a_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 a_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 c_b complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 c_i16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 c_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 c_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 c_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 k_mix complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 k_sum complete inputs=30 emulator_stopped=2 62a869268ed8
+outcome narrowpass.c linux O0 m_i8 complete inputs=38 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 m_u16 complete inputs=38 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 p_b complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 p_bn complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 p_i16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 p_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 p_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 p_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 q_b complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 q_i16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 q_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 q_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 q_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 r_b complete inputs=42 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 r_bb complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 r_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 r_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 s_i8 complete/not-run inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 s_u16 complete/not-run inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 x_b complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 x_i16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 x_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 x_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 x_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O1 a_i8 complete inputs=30 native_fault=30 20bd3b1288ed
+outcome narrowpass.c linux O1 a_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O1 c_b complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux O1 c_i16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux O1 c_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O1 c_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux O1 c_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O1 k_mix complete inputs=34 return=34 3d0a2c7ba393
+outcome narrowpass.c linux O1 k_sum complete inputs=30 emulator_stopped=2,return=30 a1538718848c
+outcome narrowpass.c linux O1 m_i8 complete inputs=38 return=38 06e155a71e60
+outcome narrowpass.c linux O1 m_u16 complete inputs=38 return=38 aa0212c131b7
+outcome narrowpass.c linux O1 p_b complete inputs=16 return=5 50faacbe4dea
+outcome narrowpass.c linux O1 p_bn complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux O1 p_i16 complete inputs=34 return=34 b79afa3af0cd
+outcome narrowpass.c linux O1 p_i8 complete inputs=30 return=30 f9c93b8981e2
+outcome narrowpass.c linux O1 p_u16 complete inputs=34 return=34 1417c3999175
+outcome narrowpass.c linux O1 p_u8 complete inputs=30 return=30 e8414ed99bdf
+outcome narrowpass.c linux O1 q_b complete inputs=16 return=9 eacef27a42c0
+outcome narrowpass.c linux O1 q_i16 complete inputs=34 return=34 0c217a4a0901
+outcome narrowpass.c linux O1 q_i8 complete inputs=30 return=30 624b063bc600
+outcome narrowpass.c linux O1 q_u16 complete inputs=34 return=34 492cf7e5610b
+outcome narrowpass.c linux O1 q_u8 complete inputs=30 return=30 9ebff6d56342
+outcome narrowpass.c linux O1 r_b complete inputs=42 return=13 57cf463ae819
+outcome narrowpass.c linux O1 r_bb complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux O1 r_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O1 r_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O1 s_i8 complete/not-run inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O1 s_u16 complete/not-run inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux O1 x_b complete inputs=16 return=16 b927421e4fe1
+outcome narrowpass.c linux O1 x_i16 complete inputs=34 return=34 f1226604d1e9
+outcome narrowpass.c linux O1 x_i8 complete inputs=30 return=30 861b95dc8fd9
+outcome narrowpass.c linux O1 x_u16 complete inputs=34 return=33 78c6d067e1f3
+outcome narrowpass.c linux O1 x_u8 complete inputs=30 return=30 38a25fd05318
+outcome narrowpass.c linux O2 a_i8 complete inputs=30 native_fault=30 20bd3b1288ed
+outcome narrowpass.c linux O2 a_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O2 c_b complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux O2 c_i16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux O2 c_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O2 c_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux O2 c_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O2 k_mix complete inputs=34 return=34 3d0a2c7ba393
+outcome narrowpass.c linux O2 k_sum complete inputs=30 emulator_stopped=2,return=30 a1538718848c
+outcome narrowpass.c linux O2 m_i8 complete inputs=38 return=38 06e155a71e60
+outcome narrowpass.c linux O2 m_u16 complete inputs=38 return=38 aa0212c131b7
+outcome narrowpass.c linux O2 p_b complete inputs=16 return=5 50faacbe4dea
+outcome narrowpass.c linux O2 p_bn complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux O2 p_i16 complete inputs=34 return=34 b79afa3af0cd
+outcome narrowpass.c linux O2 p_i8 complete inputs=30 return=30 f9c93b8981e2
+outcome narrowpass.c linux O2 p_u16 complete inputs=34 return=34 1417c3999175
+outcome narrowpass.c linux O2 p_u8 complete inputs=30 return=30 e8414ed99bdf
+outcome narrowpass.c linux O2 q_b complete inputs=16 return=9 eacef27a42c0
+outcome narrowpass.c linux O2 q_i16 complete inputs=34 return=34 0c217a4a0901
+outcome narrowpass.c linux O2 q_i8 complete inputs=30 return=30 624b063bc600
+outcome narrowpass.c linux O2 q_u16 complete inputs=34 return=34 492cf7e5610b
+outcome narrowpass.c linux O2 q_u8 complete inputs=30 return=30 9ebff6d56342
+outcome narrowpass.c linux O2 r_b complete inputs=42 return=13 57cf463ae819
+outcome narrowpass.c linux O2 r_bb complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux O2 r_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O2 r_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O2 s_i8 complete/not-run inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O2 s_u16 complete/not-run inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux O2 x_b complete inputs=16 return=16 b927421e4fe1
+outcome narrowpass.c linux O2 x_i16 complete inputs=34 return=34 f1226604d1e9
+outcome narrowpass.c linux O2 x_i8 complete inputs=30 return=30 861b95dc8fd9
+outcome narrowpass.c linux O2 x_u16 complete inputs=34 return=33 78c6d067e1f3
+outcome narrowpass.c linux O2 x_u8 complete inputs=30 return=30 38a25fd05318
+outcome narrowpass.c linux gO0 a_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 a_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 c_b complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 c_i16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 c_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 c_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 c_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 k_mix complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 k_sum complete inputs=30 emulator_stopped=2 62a869268ed8
+outcome narrowpass.c linux gO0 m_i8 complete inputs=38 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 m_u16 complete inputs=38 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 p_b complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 p_bn complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 p_i16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 p_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 p_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 p_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 q_b complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 q_i16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 q_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 q_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 q_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 r_b complete inputs=42 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 r_bb complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 r_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 r_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 s_i8 complete/not-run inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 s_u16 complete/not-run inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 x_b complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 x_i16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 x_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 x_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 x_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 a_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 a_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 c_b complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 c_i16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 c_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 c_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 c_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 k_mix complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 k_sum complete inputs=30 emulator_stopped=2 62a869268ed8
+outcome narrowpass.c linux gO1 m_i8 complete inputs=38 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 m_u16 complete inputs=38 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 p_b complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 p_bn complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 p_i16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 p_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 p_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 p_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 q_b complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 q_i16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 q_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 q_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 q_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 r_b complete inputs=42 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 r_bb complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 r_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 r_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 s_i8 complete/not-run inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 s_u16 complete/not-run inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 x_b complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 x_i16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 x_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 x_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 x_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 a_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 a_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 c_b complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 c_i16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 c_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 c_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 c_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 k_mix complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 k_sum complete inputs=30 emulator_stopped=2 62a869268ed8
+outcome narrowpass.c linux gO2 m_i8 complete inputs=38 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 m_u16 complete inputs=38 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 p_b complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 p_bn complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 p_i16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 p_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 p_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 p_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 q_b complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 q_i16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 q_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 q_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 q_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 r_b complete inputs=42 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 r_bb complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 r_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 r_u8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 s_i8 complete/not-run inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 s_u16 complete/not-run inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 x_b complete inputs=16 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 x_i16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 x_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 x_u16 complete inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 x_u8 complete inputs=30 all-ok ce8f896109c4

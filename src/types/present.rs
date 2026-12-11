@@ -1442,6 +1442,7 @@ impl Context<'_> {
         let mut tokens: Vec<_> = line.tokens.iter().collect();
         tokens.sort_by_key(|token| token.start);
         let mut covered = 0usize;
+        let mut arguments = Vec::new();
         for (index, token) in tokens.iter().enumerate() {
             let start = token.start as usize;
             if start < covered {
@@ -1566,8 +1567,101 @@ impl Context<'_> {
                             was: original.to_owned(),
                         });
                     }
+                    self.bool_arguments(text, start + original.len(), address, &mut arguments);
                 }
                 _ => {}
+            }
+        }
+        // Each insertion stays outside every other edit.
+        arguments.retain(|insertion: &LineEdit| {
+            !edits
+                .iter()
+                .any(|edit| edit.start < insertion.start && insertion.start < edit.end)
+        });
+        if !arguments.is_empty() {
+            edits.extend(arguments);
+            edits.sort_by_key(|edit| (edit.start, edit.end));
+        }
+    }
+
+    /// The insertions that pass a call's argument to a `bool` parameter of
+    /// the callee's prototype as the byte the callee reads (x86-64: the low
+    /// byte of the register), `f((uint8_t)rcx)`: C converts the argument
+    /// with `!= 0`, which differs wherever the bytes above are not zero.
+    /// `after` is the end of the callee's name in `text`.
+    fn bool_arguments(&self, text: &str, after: usize, address: u64, out: &mut Vec<LineEdit>) {
+        if !matches!(self.abi.name, "sysv-x86_64" | "win64") {
+            return;
+        }
+        let Some(signature) = flow::Stated::signature(self, address) else {
+            return;
+        };
+        let bools: Vec<bool> = signature
+            .params
+            .iter()
+            .map(|(_, ty)| {
+                matches!(
+                    self.strip(ty),
+                    Ty::Base {
+                        encoding: Encoding::Bool,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        if !bools.contains(&true) || !text[after..].starts_with('(') {
+            return;
+        }
+        // The arguments at the call's top level.
+        let mut spans = Vec::new();
+        let mut depth = 0usize;
+        let mut from = after + 1;
+        let mut close = None;
+        for (offset, c) in text[after..].char_indices() {
+            let at = after + offset;
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        spans.push((from, at));
+                        close = Some(at);
+                        break;
+                    }
+                }
+                ',' if depth == 1 => {
+                    spans.push((from, at));
+                    from = at + 1;
+                }
+                _ => {}
+            }
+        }
+        if close.is_none() || spans.len() != bools.len() {
+            return;
+        }
+        for ((from, to), _) in spans.into_iter().zip(bools).filter(|(_, b)| *b) {
+            let argument = text[from..to].trim();
+            if argument.is_empty()
+                || ["(uint8_t)", "(int8_t)", "(bool)", "(_Bool)"]
+                    .iter()
+                    .any(|cast| argument.starts_with(cast))
+            {
+                continue;
+            }
+            let start = from + (text[from..to].len() - text[from..to].trim_start().len());
+            let end = start + argument.len();
+            let insert = |at: usize, new: &str| LineEdit {
+                start: at,
+                end: at,
+                text: new.to_owned(),
+                kind: "argument",
+                was: String::new(),
+            };
+            if is_identifier(argument) {
+                out.push(insert(start, "(uint8_t)"));
+            } else {
+                out.push(insert(start, "(uint8_t)("));
+                out.push(insert(end, ")"));
             }
         }
     }
@@ -1992,6 +2086,17 @@ impl Context<'_> {
                     && !self.within(text, start, end, bytes)
             };
             if defined > size && !beyond(defined) && beyond(size) {
+                self.extension_assumed.set(true);
+            }
+            // The register handed on whole to a call: the callee (of a
+            // narrow parameter) reads what the caller extended.
+            let before = text[..start].trim_end();
+            let argument = (before.ends_with(',')
+                || before.strip_suffix('(').is_some_and(|call| {
+                    call.ends_with(|last: char| last.is_ascii_alphanumeric() || last == '_')
+                }))
+                && text[end..].trim_start().starts_with([')', ',']);
+            if defined > size && argument && cast_size(spelled).is_some_and(|read| read > size) {
                 self.extension_assumed.set(true);
             }
             if beyond(defined) {
@@ -4082,6 +4187,7 @@ mod tests {
                 ("0x2000", "long wide(signed char c)"),
                 ("0x3000", "long low(signed char c, long k)"),
                 ("0x3100", "long low2(signed char c)"),
+                ("0x3200", "long pass(signed char c)"),
                 ("0x4000", "_Bool flag(int v, long k)"),
             ],
             &[
@@ -4119,6 +4225,21 @@ mod tests {
                     ],
                 ),
                 (
+                    0x3200,
+                    &[
+                        "uint64_t sub_3200(uint64_t rdi) {",
+                        "// assumes: saves of rbx not shown",
+                        "    return sub_5000(rdi) + 1;",
+                        "}",
+                    ],
+                    &[
+                        "// assumes: saves of rbx not shown; callers extend integer arguments \
+                         narrower than 32 bits to 32 bits",
+                        "    return sub_5000(rdi) + 1;",
+                        "}",
+                    ],
+                ),
+                (
                     0x4000,
                     &[
                         "uint64_t sub_4000(uint32_t rdi, uint64_t rsi) {",
@@ -4134,16 +4255,34 @@ mod tests {
         );
         typed_texts(
             Abi::WIN64,
-            &[("0x2000", "long wide(_Bool b)")],
-            &[(
-                0x2000,
-                &[
-                    "uint64_t sub_2000(uint32_t rcx) {",
-                    "    return (uint64_t)rcx + 1;",
-                    "}",
-                ],
-                &["    return (uint64_t)(uint32_t)rcx + 1;", "}"],
-            )],
+            &[
+                ("0x2000", "long wide(_Bool b)"),
+                ("0x2100", "long callee(_Bool b, long k)"),
+                ("0x2200", "long hand(_Bool b)"),
+            ],
+            &[
+                (
+                    0x2000,
+                    &[
+                        "uint64_t sub_2000(uint32_t rcx) {",
+                        "    return (uint64_t)rcx + 1;",
+                        "}",
+                    ],
+                    &["    return (uint64_t)(uint32_t)rcx + 1;", "}"],
+                ),
+                (
+                    0x2200,
+                    &[
+                        "uint64_t sub_2200(uint64_t rcx) {",
+                        "    return sub_2100(rcx, 2) + sub_2100(rcx ^ 1, 3);",
+                        "}",
+                    ],
+                    &[
+                        "    return callee((uint8_t)rcx, 2) + callee((uint8_t)(rcx ^ 1), 3);",
+                        "}",
+                    ],
+                ),
+            ],
         );
     }
 
