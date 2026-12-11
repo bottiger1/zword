@@ -24,3 +24,11 @@ done
 #   cl /nologo /O2 /GS- /LD /TC /Fepe_b.dll nums.c /DPAD=4112
 #   cl /nologo /O2 /GS- /LD /TC /Fepe_d.dll nums.c /DPAD=16 /DKB=0x18000e2f0ULL
 #   cl /nologo /O2 /GS- /LD /TC /Fepe_e.dll nums.c /DPAD=4112 /DKB=0x18000f2f0ULL
+# fld.c: a field and an element behind a named global change (a: F=b I=2,
+# b: F=c I=3).
+for k in so:"-fPIC -shared" pie:"-fPIE -pie -DMAIN" exe:"-fno-pic -no-pie -DMAIN"; do n=${k%%:*}; F=${k#*:}
+  gcc -x c -O2 $F -o fld_${n}_a fld.c
+  gcc -x c -O2 $F -DF=c -DI=3 -o fld_${n}_b fld.c
+done
+#   cl /nologo /O2 /GS- /LD /TC /Fefld_pe_a.dll fld.c
+#   cl /nologo /O2 /GS- /LD /TC /DF=c /DI=3 /Fefld_pe_b.dll fld.c
