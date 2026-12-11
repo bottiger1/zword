@@ -373,9 +373,12 @@ fn shipped_sets_name_a_static_musl_program_once_applied() {
         .iter()
         .filter_map(|row| row["name"].as_str())
         .collect();
-    for name in ["strlen", "memcpy", "malloc"] {
+    for name in ["strlen", "memcpy"] {
         assert!(names.contains(&name), "{name} missing: {names:?}");
     }
+    // malloc calls a function longer than the 64 bytes the set records of
+    // it: another function with the same first bytes would match too.
+    assert!(!names.contains(&"malloc"), "{names:?}");
     // free reads a thread-local variable: that field cannot be confirmed,
     // so its match is only evidence.
     assert!(!names.contains(&"free"), "{names:?}");
@@ -971,6 +974,9 @@ fn tables_of_other_functions_do_not_confirm_a_copy() {
         ("prog8.elf", "lib8.a", &["lib_dispatch"]),
         ("prog8-copy.elf", "lib8.a", &["lib_dispatch"]),
         ("prog9.exe", "lib9.lib", &["lib_dispatch", "lib_apply"]),
+        // Tables equal in their first 64 bytes, different after.
+        ("prog10.elf", "lib10.a", &["lib_lookup"]),
+        ("prog10-copy.elf", "lib10.a", &["lib_lookup"]),
     ] {
         let (_, _, listed) = fixture_matches(&scratch, "libsig_tables", program, library);
         let rows = listed["rows"].as_array().unwrap();

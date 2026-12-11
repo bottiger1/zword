@@ -583,9 +583,10 @@ impl<'a, 'data> Places<'a, 'data> {
             .as_ref()
     }
 
-    /// The first bytes of the place at `offset` of section `index`: up to
-    /// `size` bytes when the symbol there has one, else up to the next
-    /// symbol, never past the section's end or [`MAX_CONTENT`].
+    /// The first bytes of the place at `offset` of section `index`, at most
+    /// [`MAX_CONTENT`], and its whole size: `size` bytes when the symbol
+    /// there has one, else up to the next symbol, never past the
+    /// section's end.
     fn content(&mut self, index: SectionIndex, offset: u64, size: u64) -> Option<Content> {
         let place = self.place(index)?;
         let writable = match place.kind {
@@ -601,7 +602,8 @@ impl<'a, 'data> Places<'a, 'data> {
             }
             _ => return None,
         };
-        let end = Self::end(place, offset, size);
+        let whole = Self::end(place, offset, size).checked_sub(offset)?;
+        let end = offset.saturating_add(whole.min(MAX_CONTENT as u64));
         let range = usize::try_from(offset).ok()?..usize::try_from(end).ok()?;
         let bytes = place.data.get(range)?;
         let first = place.relocated.partition_point(|(_, stop)| *stop <= offset);
@@ -617,10 +619,12 @@ impl<'a, 'data> Places<'a, 'data> {
                 (!set).then_some(*byte)
             })
             .collect();
-        bytes
-            .iter()
-            .any(Option::is_some)
-            .then_some(Content::Bytes { writable, bytes })
+        bytes.iter().any(Option::is_some).then_some(Content::Bytes {
+            writable,
+            bytes,
+            // A size past u32 is not known.
+            size: u32::try_from(whole).ok(),
+        })
     }
 
     fn end(place: &Place<'_>, offset: u64, size: u64) -> u64 {
@@ -635,7 +639,6 @@ impl<'a, 'data> Places<'a, 'data> {
                 .unwrap_or(place.size)
         };
         next.min(place.size)
-            .min(offset.saturating_add(MAX_CONTENT as u64))
     }
 }
 

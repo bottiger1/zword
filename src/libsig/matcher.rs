@@ -904,25 +904,56 @@ fn field_check(
     }
 }
 
+/// Bytes of zero fill read to confirm it; a larger place is not known.
+const MAX_ZERO_READ: u64 = 1 << 20;
+/// Bytes one read of zero fill asks for.
+const ZERO_CHUNK: u64 = 4096;
+
 fn content_verdict(memory: &dyn Memory, target: u64, content: &super::format::Content) -> Verdict {
     use super::format::Content;
-    let (len, expected): (usize, Box<dyn Fn(usize) -> Option<u8>>) = match content {
-        Content::Zero(count) => (*count as usize, Box::new(|_| Some(0))),
-        Content::Bytes { bytes, .. } => (bytes.len(), Box::new(move |at| bytes[at])),
+    let (bytes, size) = match content {
+        Content::Zero(count) => {
+            // Zero fill is read whole, a chunk at a time.
+            let count = u64::from(*count);
+            let mut at = 0;
+            while at < count.min(MAX_ZERO_READ) {
+                let want = (count.min(MAX_ZERO_READ) - at).min(ZERO_CHUNK) as usize;
+                let read = target
+                    .checked_add(at)
+                    .and_then(|address| memory.bytes(address, want));
+                match read {
+                    Some(read) if read.len() >= want => {
+                        if read[..want].iter().any(|byte| *byte != 0) {
+                            return Verdict::Contradicted;
+                        }
+                    }
+                    _ => return Verdict::Unknown,
+                }
+                at += want as u64;
+            }
+            return if count <= MAX_ZERO_READ {
+                Verdict::Holds
+            } else {
+                Verdict::Unknown
+            };
+        }
+        Content::Bytes { bytes, size, .. } => (bytes, size),
     };
+    let len = bytes.len();
     let Some(read) = memory.bytes(target, len) else {
         return Verdict::Unknown;
     };
     if read.len() < len {
         return Verdict::Unknown;
     }
-    if (0..len).any(|at| expected(at).is_some_and(|byte| read[at] != byte)) {
+    if (0..len).any(|at| bytes[at].is_some_and(|byte| read[at] != byte)) {
         return Verdict::Contradicted;
     }
     // Bytes a relocation of the data sets (a pointer) are not compared:
     // data holding one (a vtable, a table of functions) is the expected
-    // data only if its pointers are, which the set does not record.
-    if (0..len).any(|at| expected(at).is_none()) {
+    // data only if its pointers are, which the set does not record. Nor
+    // are the bytes of a larger place past what the set recorded.
+    if *size != Some(len as u32) || bytes.iter().any(Option::is_none) {
         Verdict::Unknown
     } else {
         Verdict::Holds
@@ -1480,6 +1511,7 @@ mod tests {
             content: Some(Content::Bytes {
                 writable: false,
                 bytes: table.iter().copied().map(Some).collect(),
+                size: Some(table.len() as u32),
             }),
             target: Some("inner_table".into()),
         }]);
@@ -1564,6 +1596,7 @@ mod tests {
                 Content::Bytes {
                     writable: false,
                     bytes: table.iter().copied().map(Some).collect(),
+                    size: Some(table.len() as u32),
                 },
             )],
             ..index.sets[0].set.clone()

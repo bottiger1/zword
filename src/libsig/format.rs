@@ -193,12 +193,16 @@ pub struct Field {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
     /// Bytes of read-only (`writable: false`) or initialised writable data
-    /// or code; `None` for a byte a relocation of the data sets.
+    /// or code; `None` for a byte a relocation of the data sets. `size` is
+    /// the place's whole size, more than the bytes when they were cut at
+    /// [`MAX_CONTENT`]; `None` when a set written before sizes were
+    /// recorded cut it there.
     Bytes {
         writable: bool,
         bytes: Vec<Option<u8>>,
+        size: Option<u32>,
     },
-    /// Zero-initialised bytes.
+    /// Zero-initialised bytes: the place's whole size.
     Zero(u32),
 }
 
@@ -496,11 +500,17 @@ pub fn write(set: &SigSet) -> String {
 }
 
 /// A content as the set file spells it: `r<hex>`, `w<hex>` (`..` for a
-/// relocated byte) or `z<count>`.
+/// relocated byte) or `z<count>`; content that reaches [`MAX_CONTENT`]
+/// bytes ends with `+<size>`, the place's whole size.
 fn content_text(content: &Content) -> String {
     match content {
+        Content::Zero(count) if *count as usize >= MAX_CONTENT => format!("z{MAX_CONTENT}+{count}"),
         Content::Zero(count) => format!("z{count}"),
-        Content::Bytes { writable, bytes } => {
+        Content::Bytes {
+            writable,
+            bytes,
+            size,
+        } => {
             let mut text = String::from(if *writable { "w" } else { "r" });
             for byte in bytes {
                 match byte {
@@ -510,6 +520,11 @@ fn content_text(content: &Content) -> String {
                     None => text.push_str(".."),
                 }
             }
+            if bytes.len() >= MAX_CONTENT
+                && let Some(size) = size
+            {
+                let _ = write!(text, "+{size}");
+            }
             text
         }
     }
@@ -517,6 +532,16 @@ fn content_text(content: &Content) -> String {
 
 /// [`content_text`] read back; `-` is no content.
 fn parse_content(text: &str) -> Result<Option<Content>> {
+    // The whole size after content cut at MAX_CONTENT bytes; a set written
+    // before sizes were recorded has none.
+    let (text, size) = match text.split_once('+') {
+        Some((text, size)) => {
+            let size: u32 = size.parse().context("content size")?;
+            ensure!(size as usize >= MAX_CONTENT, "a content size out of range");
+            (text, Some(size))
+        }
+        None => (text, None),
+    };
     Ok(match text.split_at_checked(1) {
         Some(("-", "")) => None,
         Some(("z", count)) => {
@@ -525,7 +550,19 @@ fn parse_content(text: &str) -> Result<Option<Content>> {
                 (1..=MAX_CONTENT as u32).contains(&count),
                 "a zero count out of range"
             );
-            Some(Content::Zero(count))
+            match size {
+                Some(size) => {
+                    ensure!(count as usize == MAX_CONTENT, "a size after uncut content");
+                    Some(Content::Zero(size))
+                }
+                // Zeros the size of the cut, and the rest unknown.
+                None if count as usize == MAX_CONTENT => Some(Content::Bytes {
+                    writable: true,
+                    bytes: vec![Some(0); MAX_CONTENT],
+                    size: None,
+                }),
+                None => Some(Content::Zero(count)),
+            }
         }
         Some((class @ ("r" | "w"), digits)) => {
             ensure!(
@@ -541,9 +578,13 @@ fn parse_content(text: &str) -> Result<Option<Content>> {
                         .context("malformed content"),
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let cut = bytes.len() == MAX_CONTENT;
+            ensure!(cut || size.is_none(), "a size after uncut content");
+            let size = if cut { size } else { Some(bytes.len() as u32) };
             Some(Content::Bytes {
                 writable: class == "w",
                 bytes,
+                size,
             })
         }
         _ => bail!("an unknown content"),
@@ -874,6 +915,7 @@ mod tests {
                         content: Some(Content::Bytes {
                             writable: false,
                             bytes: vec![Some(b'h'), None, Some(0)],
+                            size: Some(3),
                         }),
                         target: None,
                     },
@@ -893,9 +935,72 @@ mod tests {
                     Content::Bytes {
                         writable: true,
                         bytes: vec![None, Some(7)],
+                        size: Some(2),
+                    },
+                ),
+                ("big".into(), Content::Zero(4096)),
+                (
+                    "long".into(),
+                    Content::Bytes {
+                        writable: false,
+                        bytes: vec![Some(1); MAX_CONTENT],
+                        size: Some(200),
                     },
                 ),
             ],
+        }
+    }
+
+    #[test]
+    fn content_cut_at_its_limit_states_the_whole_size() {
+        let full = "01".repeat(MAX_CONTENT);
+        assert!(
+            content_text(&parse_content(&format!("r{full}+200")).unwrap().unwrap())
+                == format!("r{full}+200")
+        );
+        assert_eq!(
+            parse_content(&format!("z{MAX_CONTENT}+4096")).unwrap(),
+            Some(Content::Zero(4096))
+        );
+        assert_eq!(
+            content_text(&Content::Zero(MAX_CONTENT as u32)),
+            format!("z{MAX_CONTENT}+{MAX_CONTENT}")
+        );
+        // A set written before sizes were recorded: content of the limit's
+        // length may have been cut, so its size is not known.
+        assert_eq!(
+            parse_content(&format!("r{full}")).unwrap(),
+            Some(Content::Bytes {
+                writable: false,
+                bytes: vec![Some(1); MAX_CONTENT],
+                size: None,
+            })
+        );
+        assert_eq!(
+            parse_content(&format!("z{MAX_CONTENT}")).unwrap(),
+            Some(Content::Bytes {
+                writable: true,
+                bytes: vec![Some(0); MAX_CONTENT],
+                size: None,
+            })
+        );
+        // Shorter content is the whole place.
+        assert_eq!(
+            parse_content("r0102").unwrap(),
+            Some(Content::Bytes {
+                writable: false,
+                bytes: vec![Some(1), Some(2)],
+                size: Some(2),
+            })
+        );
+        for damaged in [
+            "r0102+64",
+            "z8+64",
+            &format!("r{full}+63"),
+            &format!("r{full}+x"),
+            "z64+",
+        ] {
+            assert!(parse_content(damaged).is_err(), "{damaged}");
         }
     }
 
