@@ -22,7 +22,8 @@ pub struct EmulateArgs {
     #[arg(long = "arg", allow_hyphen_values = true)]
     pub args: Vec<String>,
     /// Initial register value, NAME=VALUE (rbx=0x10; fs_base and gs_base set
-    /// the x86 segment bases, rflags or nzcv the flags). Repeatable.
+    /// the x86 segment bases, rflags or nzcv the flags; an x86 vector register
+    /// takes up to 128 bits, xmm0=0x<32 hex digits>). Repeatable.
     #[arg(long = "reg")]
     pub registers: Vec<String>,
     /// Initial memory, 0xADDR=HEX or 0xADDR=str:TEXT; outside every region

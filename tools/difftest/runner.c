@@ -149,6 +149,94 @@ __asm__(".text\n"
         "    ret\n"
         ".size t1_sysv_icall, .-t1_sysv_icall\n");
 
+/* The native call of a function with a floating-point parameter in an XMM
+ * register, made with the registers whole: `x` are the 128-bit argument
+ * registers, a scalar's other lanes holding what the text is given there
+ * (the conventions leave them as the caller's data), `g` the integer
+ * argument registers and `s` sixteen stack words from the first stack
+ * argument's slot. What the callee leaves in RAX, RDX, XMM0 and XMM1 is
+ * kept. System V: RDI to R9, XMM0 to XMM7, AL = 8. */
+void t1_sysv_call_lanes(zr_u64 target, const zr_u64 *g, const unsigned __int128 *x, const zr_u64 *s);
+__asm__(".text\n"
+        ".globl t1_sysv_call_lanes\n"
+        ".type t1_sysv_call_lanes, @function\n"
+        "t1_sysv_call_lanes:\n"
+        "    push %rbp\n"
+        "    mov %rsp, %rbp\n"
+        "    push %rsi\n"
+        "    push %rdi\n"
+        "    sub $0x80, %rsp\n"
+        "    mov %rdi, %r11\n"
+        "    mov %rsi, %r10\n"
+        "    movdqu 0x00(%rdx), %xmm0\n"
+        "    movdqu 0x10(%rdx), %xmm1\n"
+        "    movdqu 0x20(%rdx), %xmm2\n"
+        "    movdqu 0x30(%rdx), %xmm3\n"
+        "    movdqu 0x40(%rdx), %xmm4\n"
+        "    movdqu 0x50(%rdx), %xmm5\n"
+        "    movdqu 0x60(%rdx), %xmm6\n"
+        "    movdqu 0x70(%rdx), %xmm7\n"
+        "    mov %rcx, %rsi\n"
+        "    mov %rsp, %rdi\n"
+        "    mov $16, %ecx\n"
+        "    cld\n"
+        "    rep movsq\n"
+        "    mov 0x00(%r10), %rdi\n"
+        "    mov 0x08(%r10), %rsi\n"
+        "    mov 0x10(%r10), %rdx\n"
+        "    mov 0x18(%r10), %rcx\n"
+        "    mov 0x20(%r10), %r8\n"
+        "    mov 0x28(%r10), %r9\n"
+        "    mov $8, %eax\n"
+        "    call *%r11\n"
+        "    mov %rax, t1_last_rax(%rip)\n"
+        "    mov %rdx, t1_last_rdx(%rip)\n"
+        "    movdqu %xmm0, t1_last_xmm0(%rip)\n"
+        "    movdqu %xmm1, t1_last_xmm1(%rip)\n"
+        "    add $0x80, %rsp\n"
+        "    pop %rdi\n"
+        "    pop %rsi\n"
+        "    leave\n"
+        "    ret\n"
+        ".size t1_sysv_call_lanes, .-t1_sysv_call_lanes\n");
+
+/* The same for Microsoft x64: RCX, RDX, R8 and R9, XMM0 to XMM3, the stack
+ * words above the home space. */
+void t1_ms_call_lanes(zr_u64 target, const zr_u64 *g, const unsigned __int128 *x, const zr_u64 *s);
+__asm__(".text\n"
+        ".globl t1_ms_call_lanes\n"
+        ".type t1_ms_call_lanes, @function\n"
+        "t1_ms_call_lanes:\n"
+        "    push %rbp\n"
+        "    mov %rsp, %rbp\n"
+        "    push %rsi\n"
+        "    push %rdi\n"
+        "    sub $0xa0, %rsp\n"
+        "    mov %rdi, %r11\n"
+        "    mov %rsi, %r10\n"
+        "    movdqu 0x00(%rdx), %xmm0\n"
+        "    movdqu 0x10(%rdx), %xmm1\n"
+        "    movdqu 0x20(%rdx), %xmm2\n"
+        "    movdqu 0x30(%rdx), %xmm3\n"
+        "    mov %rcx, %rsi\n"
+        "    lea 0x20(%rsp), %rdi\n"
+        "    mov $16, %ecx\n"
+        "    cld\n"
+        "    rep movsq\n"
+        "    mov 0x00(%r10), %rcx\n"
+        "    mov 0x08(%r10), %rdx\n"
+        "    mov 0x10(%r10), %r8\n"
+        "    mov 0x18(%r10), %r9\n"
+        "    call *%r11\n"
+        "    mov %rax, t1_last_rax(%rip)\n"
+        "    movdqu %xmm0, t1_last_xmm0(%rip)\n"
+        "    add $0xa0, %rsp\n"
+        "    pop %rdi\n"
+        "    pop %rsi\n"
+        "    leave\n"
+        "    ret\n"
+        ".size t1_ms_call_lanes, .-t1_ms_call_lanes\n");
+
 /* A System V call through a pointer with `ni` integer words `a` and `nf`
  * floating-point words `f` (both counted from index 1, as zr_icall's). */
 zr_u64 t1_sysv_ficall(zr_u64 target, zr_u64 ni, const zr_u64 *a, zr_u64 nf, const zr_u64 *f) {

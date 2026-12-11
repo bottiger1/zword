@@ -34,6 +34,13 @@ typedef struct {
 extern const t1_test t1_tests[];
 extern const int t1_ntests;
 
+/* Native calls with whole XMM argument registers (runner.c), and the
+ * registers the callee left. */
+void t1_sysv_call_lanes(zr_u64 target, const zr_u64 *g, const unsigned __int128 *x, const zr_u64 *s);
+void t1_ms_call_lanes(zr_u64 target, const zr_u64 *g, const unsigned __int128 *x, const zr_u64 *s);
+extern uint64_t t1_last_rax;
+extern unsigned __int128 t1_last_xmm0;
+
 static inline uint64_t t1_mix(uint64_t *state) {
     uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;

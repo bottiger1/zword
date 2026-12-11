@@ -418,8 +418,15 @@ def zig_lib():
     return os.path.join(os.path.dirname(os.path.realpath(shutil.which(zig()) or zig())), "lib")
 
 
+def gcc_opt(opt):
+    """A `gO1`-style level: the unit compiled by GCC (ELF only), linked as
+    the others."""
+    return opt.startswith("g")
+
+
 def cflags(target, opt, types=False):
     level, fastmath = (opt[:-2], True) if opt.endswith("fm") else (opt, False)
+    level = level[1:] if gcc_opt(level) else level
     # No debug information but for a typed unit: the text is from the
     # machine code alone, and the images name no build paths.
     debug = ["-g", f"-fdebug-prefix-map={REPO}=.", f"-fdebug-prefix-map={zig_lib()}=zig"] if types else ["-g0"]
@@ -446,6 +453,15 @@ def build_image(unit, target, opt, out):
         cmd = [zig(), "cc", "-target", "x86_64-windows-gnu", *cflags(target, opt, types), *inc, "-shared", "-nostdlib",
                "-Wl,--entry=t1_entry", "-Wl,--export-all-symbols", "-o", path, unit, "-x", "c", rt,
                "-ffreestanding", "-fno-builtin"]
+    if gcc_opt(opt):
+        if target != "linux":
+            return None, "GCC images are ELF only"
+        unit_obj = out + ".unit.o"
+        r = run([os.environ.get("GCC", "gcc"), *cflags(target, opt, types), *inc, "-c", "-o", unit_obj, unit],
+                TOOL_TIMEOUT)
+        if r.returncode:
+            return None, r.stderr[-2000:]
+        cmd[cmd.index(unit)] = unit_obj
     # The runtime file must not get the unit's builtins rules: compile it apart.
     if target == "linux":
         obj = out + ".rt.o"
@@ -459,6 +475,8 @@ def build_image(unit, target, opt, out):
     cmd = [c for c in cmd if c not in (rt, "-x", "c", "-ffreestanding", "-fno-builtin")]
     cmd.append(obj)
     r = run(cmd, TOOL_TIMEOUT)
+    if gcc_opt(opt):
+        os.remove(out + ".unit.o")
     for ext in ((".lib",) if types else (".lib", ".pdb")):
         try:
             os.remove(out + ext)
@@ -1114,8 +1132,10 @@ def emulate(zword_bin, store, image, proto, target, vector):
     for i, (p, place) in enumerate(zip(proto.params, places(proto, target))):
         w = vector[i]
         if p.floating:
-            # The emulator takes the low 64 bits of a vector register.
+            # The whole register, as the native call gives it.
             w = (w & 0xFFFFFFFF) | 0xC3C3C3C300000000 if p.kind == "f" else w
+            if place[0] == "xmm":
+                w |= 0xC3C3C3C3C3C3C3C3 << 64
         elif p.kind == "i" and p.bits < 64:
             ext = w & 0xFFFFFFFF
             w = ext | 0xA5A5A5A500000000
@@ -1170,7 +1190,68 @@ def compile_unit(c_path, o_path):
     return None
 
 
+# The other lanes of a float or double argument register, and the other
+# bytes of a narrow integer's: what the text is given there (t1dec.h).
+UPPER_XMM_F = "(((unsigned __int128)0xc3c3c3c3c3c3c3c3ULL << 64) | 0xc3c3c3c300000000ULL)"
+UPPER_XMM_D = "((unsigned __int128)0xc3c3c3c3c3c3c3c3ULL << 64)"
+
+
+def lane_invoker(proto, target, index):
+    """The native call of a function with a float or double parameter in an
+    XMM register, through t1_sysv_call_lanes or t1_ms_call_lanes: every
+    argument register whole, as the text's wrapper gives it, so the machine
+    code reads the same lanes the text does (a call through the C prototype
+    would pass the scalar with zero lanes above it)."""
+    lines = [f"static void t1i_{index}(void *fn, const uint64_t *a, uint64_t *r) {{",
+             "    zr_u64 g[6] = {0}, s[16] = {0};",
+             "    unsigned __int128 x[8];",
+             "    for (int n = 0; n < 8; n++) x[n] = ((unsigned __int128)0xd2d2d2d2d2d2d2d2ULL << 64) | 0xd2d2d2d2d2d2d2d2ULL;"]
+    gprs = SYSV_INT if target == "linux" else MS_INT
+    base = 8 if target == "linux" else 0x28
+    for i, (p, place) in enumerate(zip(proto.params, places(proto, target))):
+        if p.kind == "f":
+            bits = f"({UPPER_XMM_F} | (uint32_t)a[{i}])"
+        elif p.kind == "d":
+            bits = f"({UPPER_XMM_D} | (uint64_t)a[{i}])"
+        elif p.kind == "p" or p.bits >= 64:
+            bits = f"(unsigned __int128)a[{i}]"
+        else:
+            ext = f"(uint32_t)(int32_t)({p.c()})a[{i}]" if p.signed else f"(uint32_t)({p.c()})a[{i}]"
+            bits = f"(unsigned __int128)((uint64_t){ext} | 0xa5a5a5a500000000ULL)"
+        if place[0] == "gpr":
+            lines.append(f"    g[{gprs.index(place[1])}] = (zr_u64){bits};")
+        elif place[0] == "xmm":
+            lines.append(f"    x[{place[1]}] = {bits};")
+        else:
+            k = (place[1] - base) // 8
+            if k >= 16:
+                return None
+            lines.append(f"    s[{k}] = (zr_u64){bits};")
+    call = "t1_sysv_call_lanes" if target == "linux" else "t1_ms_call_lanes"
+    lines.append(f"    {call}((zr_u64)fn, g, x, s);")
+    ret = proto.ret
+    if ret.kind == "v":
+        lines.append("    r[0] = 0;")
+    elif ret.kind == "f":
+        lines.append("    r[0] = (uint32_t)t1_last_xmm0;")
+    elif ret.kind == "d":
+        lines.append("    r[0] = (uint64_t)t1_last_xmm0;")
+    elif ret.kind == "p" or ret.bits >= 64:
+        lines.append("    r[0] = t1_last_rax;")
+    elif ret.kind == "b":
+        lines.append("    r[0] = (uint8_t)t1_last_rax;")
+    else:
+        lines.append(f"    r[0] = t1_last_rax & {(1 << ret.bits) - 1:#x}ULL;")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
 def invoker(proto, target, index):
+    if proto.ret.kind != "s" and any(p.floating and place[0] == "xmm"
+                                     for p, place in zip(proto.params, places(proto, target))):
+        lanes = lane_invoker(proto, target, index)
+        if lanes:
+            return lanes
     abi = "__attribute__((ms_abi)) " if target == "windows" else ""
     ptypes = ", ".join(p.c() for p in proto.params) or "void"
     args = []
@@ -1646,6 +1727,8 @@ def cmd_long(a):
 KNOWN = os.path.join(FIXTURES, "known.txt")
 KNOWN_READABLE = os.path.join(FIXTURES, "known-readable.txt")
 FAST_OPTS = ("O0", "O1", "O2")
+# GCC builds, for fixtures that ask for them (`/* t1-gcc */`).
+GCC_OPTS = ("gO0", "gO1", "gO2")
 
 
 def fast_key(rec):
@@ -1687,7 +1770,7 @@ def cmd_fast(a):
     RUNNER_TIMEOUT = 120
     try:
         jobs = [(u, t, o, work, a.zword, a.inputs, 1, a.emulate) for u in units for t in ("linux", "windows")
-                for o in FAST_OPTS if job_image(u, t, o)]
+                for o in FAST_OPTS + GCC_OPTS if job_image(u, t, o)]
         if not jobs:
             print("no fixture images; run `difftest.py fixtures`")
             return 1
@@ -1748,8 +1831,9 @@ def cmd_fixtures(a):
     """Rebuilds the images of tests/fixtures/difftest from its sources."""
     for u in sorted(glob.glob(os.path.join(FIXTURES, "*.c"))):
         pairs = pair_structs(open(u).read())
+        gcc = "/* t1-gcc */" in open(u).read()
         for t in ("linux",) if pairs else ("linux", "windows"):
-            for o in FAST_OPTS:
+            for o in FAST_OPTS + (GCC_OPTS if gcc and t == "linux" else ()):
                 base = os.path.splitext(u)[0] + f".{o}"
                 path, err = build_image(u, t, o, base)
                 if not path:
