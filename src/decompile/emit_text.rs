@@ -3507,6 +3507,11 @@ impl Printer<'_> {
                 self.stats.low_confidence_arguments += 1;
                 line.text.push_str("/*?*/ ");
             }
+            // A stack argument the caller wrote the low 32 bits of
+            // (`RecoveredCall::low_stack`): the callee reads no more.
+            if call.low_stack.contains(&index) {
+                line.text.push_str("/*low 32*/ ");
+            }
             // A floating-point argument: its lane, under the type the
             // width of the instruction that wrote it gives.
             if let Some(lane) = arg.float {

@@ -2368,6 +2368,93 @@ fn a_callee_that_hands_its_stack_on_to_an_unknown_destination_takes_the_stored_s
     assert!(printed.contains(", 7, 8)"), "{printed}");
 }
 
+/// A source that answers which stack parameters the function at 0x9000
+/// loads (`stack`) and may load more than the low 32 bits of (`wide`).
+struct Widths {
+    stack: u32,
+    wide: Option<u32>,
+}
+
+impl CalleeSource for Widths {
+    fn argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
+        (address == 0x9000).then_some(0b1111)
+    }
+
+    fn stack_argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
+        (address == 0x9000).then_some(self.stack)
+    }
+
+    fn stack_argument_widths(&self, address: u64, _convention: CallConvention) -> Option<u32> {
+        self.wide.filter(|_| address == 0x9000)
+    }
+}
+
+/// `sub_9000(1, 2, 3, 4, 5, 6)` under Microsoft x64 with the sixth
+/// argument written as `mov dword [rsp+0x28], 6`: the high half of the
+/// slot is whatever it held before.
+fn add6_dword_call() -> FunctionIr {
+    use crate::decompile::ssa_build::tests::memory;
+    program(vec![
+        adjust("rsp", -0x38),
+        store(based("rsp", 0x20), constant(5)),
+        Effect::Write {
+            destination: memory(based("rsp", 0x28), 32),
+            value: Value::Constant { value: 6, bits: 32 },
+            zero_extend_upper: false,
+        },
+        set("r9", 4),
+        set("r8", 3),
+        set("rdx", 2),
+        set("rcx", 1),
+        call(CallConvention::MicrosoftX64, None),
+        adjust("rsp", 0x38),
+        ret(),
+    ])
+}
+
+#[test]
+fn a_stack_argument_written_in_part_is_shown_only_where_the_callee_reads_that_part() {
+    let dropped = |output: &crate::decompile::pipeline::Output| {
+        output.decompilation.unknowns.iter().any(|unknown| {
+            unknown
+                .reason
+                .starts_with("stack argument of a call is not rendered")
+        })
+    };
+    let decompiled = |source: &dyn CalleeSource| native_with(add6_dword_call(), "pe", source);
+    // The callee loads the sixth slot only through 32-bit loads at its
+    // start: the argument is the low half the caller wrote.
+    let output = decompiled(&Widths {
+        stack: 0b11,
+        wide: Some(0),
+    });
+    let printed = text(&output);
+    assert!(
+        printed.contains("sub_9000(1, 2, 3, 4, 5, /*low 32*/ 6)"),
+        "{printed}"
+    );
+    assert!(!dropped(&output), "{printed}");
+    // A callee that may read all of it, or one nothing is known of, may
+    // take the stale half too: the list stops before it, and the function
+    // is partial.
+    for source in [
+        &Widths {
+            stack: 0b11,
+            wide: Some(0b10),
+        } as &dyn CalleeSource,
+        &Widths {
+            stack: 0b11,
+            wide: None,
+        },
+        &NoCallees,
+    ] {
+        let output = decompiled(source);
+        let printed = text(&output);
+        assert!(!printed.contains(", 6)"), "{printed}");
+        assert!(dropped(&output), "{printed}");
+    }
+}
+
 /// `sub_9000(1, 2, 3, 4, 5, 6, 7, 8)` under System V when `registers`,
 /// else only the first three registers set: the seventh and eighth
 /// arguments are stored at the bottom of the frame.

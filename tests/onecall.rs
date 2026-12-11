@@ -6148,10 +6148,11 @@ fn win64_stack_arguments_the_callee_loads_are_not_marked() {
         settled(&answer);
         answer["pseudocode"].as_str().unwrap().to_owned()
     };
-    // call6: add6 loads both of its stack parameters.
+    // call6: add6 loads both of its stack parameters, each an `int` it
+    // reads the low 32 bits of, which is all call6 writes.
     let call6 = text("0x140001040");
     assert!(
-        call6.contains("sub_140001000(rcx, 1, 2, 3, 4, 5)"),
+        call6.contains("sub_140001000(rcx, 1, 2, 3, /*low 32*/ 4, /*low 32*/ 5)"),
         "{call6}"
     );
     // wrap6 hands on its own fifth and sixth parameters, the sixth plus 1.
@@ -6161,12 +6162,18 @@ fn win64_stack_arguments_the_callee_loads_are_not_marked() {
     // all four register positions; those it does not read are marked.
     let keep_d = text("0x1400010b0");
     assert!(
-        keep_d.contains("sub_140001030(rcx + 1, /*?*/ rdx, /*?*/ r8, /*?*/ r9, 9)"),
+        keep_d.contains("sub_140001030(rcx + 1, /*?*/ rdx, /*?*/ r8, /*?*/ r9, /*low 32*/ 9)"),
         "{keep_d}"
     );
-    // A call through a pointer has no callee to ask.
+    // A call through a pointer has no callee to ask: the slot it stores
+    // 32 bits of may be read whole, with the bytes above whatever the slot
+    // held. The list stops before it and the function is partial.
     let through = text("0x1400010e0");
-    assert!(through.contains("/*?*/ 4"), "{through}");
+    assert!(
+        through.starts_with("// partial: stack argument of a call is not rendered"),
+        "{through}"
+    );
+    assert!(through.contains("(rcx, 1, 2, 3)"), "{through}");
 }
 
 #[test]

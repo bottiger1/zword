@@ -412,6 +412,15 @@ pub trait CalleeSource {
         false
     }
 
+    /// The stack parameters of `convention` that the function of the image
+    /// at `address` may load more than the low 32 bits of, as a mask as for
+    /// `stack_argument_reads`: an upper bound (a slot loaded only through
+    /// a 32-bit load at its start is not in it; a slot the function may
+    /// hand on to code that is not known is). `None` when nothing is known.
+    fn stack_argument_widths(&self, _address: u64, _convention: CallConvention) -> Option<u32> {
+        None
+    }
+
     /// The signature the text of the function of the image at `address`
     /// gives itself when it is decompiled on its own under `profile`: the
     /// library types of its parameters and result, and whether it is
@@ -1944,6 +1953,19 @@ pub struct RecoveredCall {
     /// (`pipeline::unknown_float_passthroughs`): the text says so.
     #[serde(skip)]
     pub(crate) float_unshown: bool,
+    /// A stack argument slot the caller wrote less than the whole of (a
+    /// 32-bit store into a 64-bit slot) whose callee may read more than
+    /// was written: the bytes above the store are whatever the slot held
+    /// before, so the argument is not known. The list stops before it
+    /// ([`narrow_stack_argument`]) and the call is reported as dropping a
+    /// stack argument.
+    #[serde(skip)]
+    pub(crate) narrow_stack: bool,
+    /// The positions in `args` of stack arguments the caller wrote only
+    /// the low 32 bits of, which the callee reads no more of: the text
+    /// marks them `/*low 32*/`.
+    #[serde(skip)]
+    pub(crate) low_stack: Vec<usize>,
     /// The selector stub does not prove the method's full arity, but x0 is
     /// still its receiver. Keep that one observed input in the text.
     #[serde(skip)]
@@ -4477,6 +4499,85 @@ fn ordered_arguments(
     (args, source)
 }
 
+/// The position in `args` of the first stack argument (System V or
+/// Microsoft x64) whose value is narrower than its slot, unless the callee
+/// reads no more of it than was written: a declared parameter no wider than
+/// the store, or, for a 32-bit store, a direct callee whose loads of the
+/// slot take only its low 32 bits (`CalleeSource::stack_argument_widths`).
+/// A store narrower than the slot leaves the bytes above it as they were,
+/// which nothing here knows. Also the positions before it that the second
+/// rule admits, which the text marks with the width the callee reads
+/// (`RecoveredCall::low_stack`).
+fn narrow_stack_argument(
+    function: &Function,
+    site: &CallSite,
+    args: &[RecoveredArg],
+    prototype: Option<Prototype>,
+    callees: &dyn CalleeSource,
+) -> (Option<usize>, Vec<usize>) {
+    use super::protos::{DataModel, RowId, TypeKind, by_row_id};
+    let Some(convention) = site.convention else {
+        return (None, Vec::new());
+    };
+    let model = match convention {
+        CallConvention::MicrosoftX64 => DataModel::Llp64,
+        CallConvention::SysvAmd64 => DataModel::Lp64,
+        _ => return (None, Vec::new()),
+    };
+    let Some(base) = outgoing_stack_base(convention) else {
+        return (None, Vec::new());
+    };
+    let slot_bytes = stack_argument_slot_bytes(convention);
+    let registers = argument_registers(convention).len();
+    // The declared size of the parameter of each stack slot, in order:
+    // those past the register positions (System V: past the integer
+    // registers, floating-point parameters travelling in XMM registers).
+    let declared: Option<Vec<Option<u32>>> = prototype
+        .filter(|prototype| !prototype.from_itanium_symbol())
+        .and_then(|prototype| by_row_id(RowId(prototype.row)))
+        .map(|row| {
+            row.params()
+                .filter(|param| {
+                    convention == CallConvention::MicrosoftX64
+                        || !matches!(param.ty.resolved().kind(), TypeKind::Float(_))
+                })
+                .skip(registers)
+                .map(|param| param.ty.size(model))
+                .collect()
+        });
+    let mut widths = None;
+    let mut low = Vec::new();
+    for (position, arg) in args.iter().enumerate() {
+        let ArgPlace::Stack { offset } = arg.place else {
+            continue;
+        };
+        let bits = u32::from(function.value(arg.value).bits);
+        if arg.float.is_some() || i64::from(bits) >= slot_bytes * 8 {
+            continue;
+        }
+        let Ok(index) = usize::try_from((i64::from(offset) - base) / slot_bytes) else {
+            return (Some(position), low);
+        };
+        if declared
+            .as_ref()
+            .and_then(|declared| declared.get(index).copied().flatten())
+            .is_some_and(|size| size * 8 <= bits)
+        {
+            continue;
+        }
+        let widths = *widths.get_or_insert_with(|| {
+            reads_address(function, site, convention)
+                .and_then(|address| callees.stack_argument_widths(address, convention))
+        });
+        if bits == 32 && index < 32 && widths.is_some_and(|widths| widths & (1 << index) == 0) {
+            low.push(position);
+        } else {
+            return (Some(position), low);
+        }
+    }
+    (None, low)
+}
+
 /// The values the caller stored in the first `wanted` stack argument slots
 /// of a call (at most [`MAX_STACK_ARGUMENTS`]), slot by slot, `tail` when
 /// the call is a jump; `None` when the call's stack pointer is not known
@@ -5027,6 +5128,11 @@ fn describe(
         }];
         arity = Source::Summary;
     }
+    let (narrow, low_stack) = narrow_stack_argument(function, site, &args, prototype, callees);
+    let narrow_stack = narrow.is_some();
+    if let Some(position) = narrow {
+        args.truncate(position);
+    }
     let (arg_strings, arg_symbols) = constant_arguments(&args, function, callees, &selector);
     let float_withheld = ambiguous_floats(
         function,
@@ -5056,6 +5162,8 @@ fn describe(
         variadic: prototype.map(|prototype| prototype.variadic),
         prototyped: prototype.is_some(),
         float_unshown: false,
+        narrow_stack,
+        low_stack,
         show_objc_receiver,
         result: None,
         tail,
