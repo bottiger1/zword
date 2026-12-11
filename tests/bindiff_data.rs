@@ -941,3 +941,39 @@ fn an_instruction_prefix_is_part_of_what_the_code_does() {
         }
     }
 }
+
+#[test]
+fn an_avx512_operand_decoration_is_part_of_what_the_code_does() {
+    let scratch = Scratch::new("bindiff-data-decor");
+    let store = scratch.0.join("store");
+    // Each function differs from the other build in one decoration only:
+    // the rounding mode, a broadcast element in place of a full load,
+    // zeroing in place of merging, suppressed exceptions, a mask. None is
+    // identical; the same build is.
+    let functions = ["rc", "bc", "mz", "sa", "em"];
+    for compiler in ["gcc", "clang"] {
+        for optimisation in ["O0", "O2"] {
+            let case = format!("{compiler} {optimisation}");
+            let base = fixture(&format!("decor_{compiler}_{optimisation}_base.so"));
+            let edited = fixture(&format!("decor_{compiler}_{optimisation}_decor.so"));
+            let identical = named_pairs(&store, &base, &edited, "identical", &[]);
+            // clang compiles both comparisons of sa to the same code.
+            for function in functions
+                .iter()
+                .filter(|function| compiler != "clang" || **function != "sa")
+            {
+                assert!(
+                    !identical.iter().any(|(old, _)| old == function),
+                    "{case}: {function} is identical: {identical:?}"
+                );
+            }
+            let same = named_pairs(&store, &base, &base, "identical", &[]);
+            for function in functions {
+                assert!(
+                    same.iter().any(|(old, _)| old == function),
+                    "{case}: {function} is not identical to itself: {same:?}"
+                );
+            }
+        }
+    }
+}

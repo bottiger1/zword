@@ -820,6 +820,18 @@ fn decode_x86(
         for byte in prefixes.iter() {
             strict.byte(*byte);
         }
+        // What an instruction does beyond its form and operands: the
+        // EVEX opmask, zeroing or merging, embedded rounding, suppressed
+        // exceptions and broadcast, and the size and element type of the
+        // memory it reads (a broadcast element, not the full vector).
+        strict.u32(instruction.op_mask() as u32);
+        strict.byte(
+            u8::from(instruction.zeroing_masking())
+                | u8::from(instruction.suppress_all_exceptions()) << 1
+                | u8::from(instruction.is_broadcast()) << 2,
+        );
+        strict.u32(instruction.rounding_control() as u32);
+        strict.u32(instruction.memory_size() as u32);
         let flow_control = instruction.flow_control();
         let is_transfer = !matches!(flow_control, FlowControl::Next);
         let mut slot = None;
@@ -835,7 +847,10 @@ fn decode_x86(
                     loose.byte(2);
                 }
                 OpKind::FarBranch16 | OpKind::FarBranch32 => {
+                    // A far branch's selector and offset are its target.
                     strict.byte(3);
+                    strict.u32(u32::from(instruction.far_branch_selector()));
+                    strict.u32(instruction.far_branch32());
                     loose.byte(3);
                 }
                 kind @ (OpKind::Immediate8

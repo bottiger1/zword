@@ -76,3 +76,8 @@ done
 for o in O0 O2; do for e in base prefix; do D=""; [ $e = prefix ] && D="-DEDIT_prefix"
   gcc -$o -fcf-protection=branch -mhle -fPIC -shared -nostdlib -Wl,--build-id=none $D -o prefix_${o}_$e.so prefix.c
 done; done
+# decor.c: two builds that differ in one AVX-512 operand decoration per
+# function, from gcc and clang at O0 and O2.
+for c in gcc clang; do for o in O0 O2; do for e in base decor; do D=""; [ $e = decor ] && D="-DEDIT_decor"
+  $c -$o -fPIC -shared -nostdlib -Wl,--build-id=none $D -o decor_${c}_${o}_$e.so decor.c
+done; done; done
