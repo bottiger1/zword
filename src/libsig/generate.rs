@@ -525,8 +525,8 @@ struct Place<'data> {
     starts: Vec<u64>,
     /// Section byte ranges relocations set, sorted by start.
     relocated: Vec<(u64, u64)>,
-    /// What the section's address-sized relocations store, by offset: a
-    /// named symbol less the adjust, in a pointer form.
+    /// What the section's address and displacement relocations store, by
+    /// offset: a named symbol less the adjust, in a pointer form.
     pointers: Vec<(u64, FieldForm, i64, String)>,
 }
 
@@ -669,9 +669,10 @@ impl<'a, 'data> Places<'a, 'data> {
     }
 }
 
-/// What a relocation in data stores, when it is an address of a named
-/// symbol: (offset, form, adjust, name), the place being the symbol's
-/// start, so that the stored value less the symbol's address is `-adjust`.
+/// What a relocation in data or code stores, when it is the address of (or
+/// a displacement to) a named symbol: (offset, form, adjust, name), the
+/// place being the symbol's start, so that the place the stored value
+/// designates less the symbol's address is `-adjust`.
 fn data_pointer(
     file: &object::File<'_>,
     format: &str,
@@ -704,6 +705,10 @@ fn data_pointer(
         ("coff", Some(1)) => (FieldForm::Abs64, implicit(8)?),
         ("coff", Some(2)) => (FieldForm::Abs32, implicit(4)?),
         ("coff", Some(3)) => (FieldForm::Rva32, implicit(4)?),
+        // A displacement from the field (a call's or a load's): ELF PC32
+        // and PLT32 add the addend, COFF REL32 counts from the field's end.
+        ("elf", Some(2 | 4)) => (FieldForm::Pc32, relocation.addend()),
+        ("coff", Some(4)) => (FieldForm::Pc32, implicit(4)?.checked_sub(4)?),
         _ => return None,
     };
     Some((offset, form, addend.checked_neg()?, name.to_owned()))

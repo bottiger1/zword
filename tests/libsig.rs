@@ -379,9 +379,10 @@ fn shipped_sets_name_a_static_musl_program_once_applied() {
     // malloc calls a function longer than the 64 bytes the set records of
     // it: another function with the same first bytes would match too.
     assert!(!names.contains(&"malloc"), "{names:?}");
-    // free reads a thread-local variable: the static program's
-    // thread-local block confirms it.
-    assert!(names.contains(&"free"), "{names:?}");
+    // free's thread-local fields hold in the static program's block, but
+    // a callee it records reads a variable the set does not name: it is
+    // not shown.
+    assert!(!names.contains(&"free"), "{names:?}");
     assert!(
         matches["sets"]
             .as_array()
