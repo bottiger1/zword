@@ -29,3 +29,11 @@ for o in O0 O2; do
     done
   done
 done
+# A hidden table read through a GOT slot filled by a relative relocation
+# (GOTPCREL without the relaxable form, so the linker keeps the slot).
+for o in O0 O2; do
+  for e in base ops; do
+    zig cc -target x86_64-linux-none -$o -fPIC -shared -nostdlib -g0 -fno-sanitize=all -Wa,-mrelax-relocations=no \
+      -Wl,--build-id=none -DEDIT_$e -o hidden_${o}_$e.so hidden.c hidden_use.c
+  done
+done

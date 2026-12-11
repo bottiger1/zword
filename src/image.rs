@@ -3507,7 +3507,9 @@ impl Image {
 
     /// Every pointer slot an x86-64 ELF image's dynamic relocations bind
     /// to a symbol the image defines (`GLOB_DAT`, `64`), with the address
-    /// it binds (the symbol's value plus the addend); at most `limit`.
+    /// it binds (the symbol's value plus the addend), and every GOT slot
+    /// the loader fills with an address of the image itself (`RELATIVE`:
+    /// the addend, as for data the image keeps hidden); at most `limit`.
     pub(crate) fn elf_defined_symbol_slots(
         &self,
         limit: usize,
@@ -3520,7 +3522,10 @@ impl Image {
         &self,
         limit: usize,
     ) -> Result<std::collections::HashMap<u64, u64>> {
-        use object::{Object, ObjectSymbol, ObjectSymbolTable, RelocationFlags, RelocationTarget};
+        use object::{
+            Object, ObjectSection, ObjectSymbol, ObjectSymbolTable, RelocationFlags,
+            RelocationTarget,
+        };
         let mut slots = std::collections::HashMap::new();
         if self.info.format != "elf" || self.info.architecture != "x86_64" {
             return Ok(slots);
@@ -3539,6 +3544,13 @@ impl Image {
         else {
             return Ok(slots);
         };
+        // A relative relocation fills any pointer the image holds; only a
+        // GOT slot is one the code reads as the address it stands for.
+        let got: Vec<(u64, u64)> = image
+            .sections()
+            .filter(|section| matches!(section.name(), Ok(".got" | ".got.plt")))
+            .map(|section| (section.address(), section.address() + section.size()))
+            .collect();
         for (address, relocation) in relocations {
             if slots.len() >= limit {
                 break;
@@ -3546,6 +3558,17 @@ impl Image {
             let RelocationFlags::Elf { r_type } = relocation.flags() else {
                 continue;
             };
+            if r_type.0 == 8 {
+                if got
+                    .iter()
+                    .any(|(start, end)| (*start..*end).contains(&address))
+                    && let Ok(target) = u64::try_from(relocation.addend())
+                    && target != 0
+                {
+                    slots.insert(address, target);
+                }
+                continue;
+            }
             if !matches!(r_type.0, 1 | 6) {
                 continue;
             }
