@@ -7616,3 +7616,30 @@ fn a_call_that_is_no_stack_probe_leaves_the_frame_bottom_unknown() {
     assert!(!row.2.contains("struct frame_"), "{}", row.2);
     assert!(row.2.contains("sc_below(v1 + 2"), "{}", row.2);
 }
+
+/// A guarded dispatch that stores a register in its dispatch block (the
+/// zero-extended index with a 64- or 32-bit store, or the table base)
+/// still reads as a switch: a store writes no register.
+#[test]
+fn a_store_in_the_dispatch_block_keeps_the_switch() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/switch_spill/spill.so"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-switch-spill", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    for name in ["spill_index", "spill_base", "spill_index32"] {
+        let row = rows
+            .iter()
+            .find(|row| row.2.contains(&format!(" {name}(")))
+            .unwrap_or_else(|| panic!("no {name}"));
+        assert_eq!(row.1, "complete", "{name}: {}", row.2);
+        assert!(!row.2.contains("__jump"), "{name}: {}", row.2);
+        assert!(row.2.contains("switch ("), "{name}: {}", row.2);
+        assert!(
+            row.2.contains("case 6:") && !row.2.contains("case 7:"),
+            "{name}: {}",
+            row.2
+        );
+    }
+}

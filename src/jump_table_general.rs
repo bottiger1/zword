@@ -1505,14 +1505,22 @@ fn step(
         _ => false,
     };
     let result = match instruction.code() {
-        Code::Mov_r32_rm32 | Code::Mov_rm32_r32 if instruction.op1_kind() == OpKind::Register => {
+        // A store (`mov [mem], reg`) writes no register: the generic arm
+        // below takes it.
+        Code::Mov_r32_rm32 | Code::Mov_rm32_r32
+            if instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register =>
+        {
             index_of(source(registers), 32).then_some(Abstract::Index)
         }
         Code::Mov_r32_rm32 if reload(32) => Some(Abstract::Index),
         // A 64-bit register copy carries every fact of its source (MSVC
         // moves the selector aside before loading the image base into its
         // register: `mov rax, r8; lea r8, [__ImageBase]`).
-        Code::Mov_r64_rm64 | Code::Mov_rm64_r64 if instruction.op1_kind() == OpKind::Register => {
+        Code::Mov_r64_rm64 | Code::Mov_rm64_r64
+            if instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register =>
+        {
             source(registers).filter(|value| *value != Abstract::Unknown)
         }
         Code::Movzx_r32_rm8 if instruction.op1_kind() == OpKind::Register => {
