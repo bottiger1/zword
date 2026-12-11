@@ -1595,6 +1595,79 @@ pub(crate) fn proven_vtable_class(model: &ClassModel, entry: u64) -> Option<(usi
     vtable_class(model, entry)
 }
 
+/// The vtable group sizes saved as annotations ([`VTABLE_SIZE`]):
+/// `(start, end, who stated it)`, by start.
+///
+/// [`VTABLE_SIZE`]: crate::annotations::VTABLE_SIZE
+type VtableSizes = Vec<(u64, u64, String)>;
+
+fn vtable_sizes(set: &crate::annotations::AnnotationSet) -> std::sync::Arc<VtableSizes> {
+    set.memo("classes.vtable_sizes", || {
+        let mut sizes: VtableSizes = set
+            .kind(crate::annotations::VTABLE_SIZE)
+            .take(MAX_VTABLE_SIZES)
+            .filter_map(|(key, entry)| {
+                let start = crate::annotations::parse_address_key(key)?;
+                let name = entry.value["name"].as_str()?;
+                let size = entry.value["size"].as_u64()?;
+                if !crate::annotations::is_vtable_symbol(name)
+                    || size == 0
+                    || size > crate::annotations::MAX_VTABLE_SIZE
+                {
+                    return None;
+                }
+                // The author an import records names its file already.
+                let who = match (&entry.author, entry.value["from"].as_str()) {
+                    (Some(author), _) => author.clone(),
+                    (None, Some(from)) => format!("{}/{from}", entry.by.as_str()),
+                    (None, None) => entry.by.as_str().to_owned(),
+                };
+                Some((start, start.checked_add(size)?, who))
+            })
+            .collect();
+        sizes.sort_unstable();
+        sizes
+    })
+}
+
+/// Annotated vtable group sizes read per image.
+const MAX_VTABLE_SIZES: usize = 1 << 20;
+/// Sizes starting at or before a table checked for one covering a slot.
+const MAX_COVERING_SIZES: usize = 64;
+
+/// [`vtable_class`] for a function that only vtables enter, but that a
+/// slot holds past what is observed of its table's extent
+/// ([`ClassModel::extent_unknown`]), when a saved vtable group size covers
+/// each such slot and the table it belongs to, and the answer shows
+/// annotations. The class rests on that annotation, not on what the image
+/// shows: the third value says who stated it.
+pub(crate) fn annotated_vtable_class(
+    session: &Session<'_>,
+    model: &ClassModel,
+    entry: u64,
+) -> Option<(usize, i64, String)> {
+    if !session.annotations_shown.get() || proven_vtable_class(model, entry).is_some() {
+        return None;
+    }
+    let slots = model.extent_unknown.get(&entry)?;
+    let found = vtable_class(model, entry)?;
+    let set = crate::annotations::load(session.root, session.binary_id).ok()?;
+    let sizes = vtable_sizes(&set);
+    let mut who: Vec<&str> = Vec::new();
+    for &(table, slot) in slots {
+        let after = sizes.partition_point(|&(start, _, _)| start <= table);
+        let covering = sizes[..after]
+            .iter()
+            .rev()
+            .take(MAX_COVERING_SIZES)
+            .find(|(_, end, _)| slot.checked_add(8).is_some_and(|slot_end| slot_end <= *end))?;
+        if !who.contains(&covering.2.as_str()) {
+            who.push(&covering.2);
+        }
+    }
+    Some((found.0, found.1, who.join(", ")))
+}
+
 /// The class every vtable holding a function points `this` to when no one
 /// of the tables' classes is the one the others derive from: the most
 /// derived class that each holder places where its table's subobject

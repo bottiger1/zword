@@ -130,6 +130,13 @@ pub enum Item {
         name: String,
         value: Value,
     },
+    /// The size a symbol table gives the vtable group (`_ZTV`, or a
+    /// construction one, `_ZTC`) named at an address.
+    VtableSize {
+        address: Address,
+        name: String,
+        size: u64,
+    },
 }
 
 #[derive(Debug, Clone)]

@@ -8134,7 +8134,7 @@ fn a_member_symbol_alone_does_not_type_this() {
         assert!(
             shown.contains(&format!(
                 "// this: Class_Both inferred (Both + {base}: Both's vtable for its base at {base} \
-                 holds the function; other code, data or a symbol may refer to it too)\n"
+                 holds the function; other code, data or a symbol refers to it too)\n"
             )),
             "{file}: {shown}"
         );

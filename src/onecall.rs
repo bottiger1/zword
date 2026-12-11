@@ -950,6 +950,10 @@ pub struct Session<'a> {
     /// A read-time layer needed the reference index and the budget ended
     /// before it was built.
     references_pending: Cell<bool>,
+    /// Whether this answer shows saved annotations (false under
+    /// `--no-annotations`, `annotations: false`): the read-time layers use
+    /// what an annotation states only then.
+    pub annotations_shown: Cell<bool>,
 }
 
 /// The stored lines (with their tokens and call sites) that a
@@ -1065,6 +1069,7 @@ impl<'a> Session<'a> {
             returned: RefCell::new(None),
             built: RefCell::new(Vec::new()),
             references_pending: Cell::new(false),
+            annotations_shown: Cell::new(true),
         }
     }
 

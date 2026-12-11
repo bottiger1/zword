@@ -69,6 +69,7 @@ fn model() -> ClassModel {
         base_only: 0,
         unsupported: None,
         entered_elsewhere: None,
+        extent_unknown: Default::default(),
     };
     model.finish();
     model
@@ -165,6 +166,7 @@ fn derived_and_member_lists_are_linked_without_rescanning() {
         base_only: 0,
         unsupported: None,
         entered_elsewhere: None,
+        extent_unknown: Default::default(),
     };
     SCAN_WORK.with(|work| work.set(0));
     model.finish();
