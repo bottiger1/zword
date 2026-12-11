@@ -8,9 +8,11 @@
 //! whose uses trade places, and large read-only tables changed far from
 //! their start, two writable buffers with the same text (written, returned
 //! or in a table), readers of a zero global that switch to another, and a
-//! call or a table entry to another function of the same instructions. The changed functions must never be reported
-//! identical, with names or without, and no other function may be
-//! reported changed. A pair is identical only when every reference maps
+//! call or a table entry to another function of the same instructions,
+//! and a function whose cold part alone changes (a part with its own
+//! symbol, and a bare block outside every function). The changed
+//! functions must never be reported identical, with names or without, and
+//! no other function may be reported changed. A pair is identical only when every reference maps
 //! under one conflict-free mapping of the builds; the same code with a
 //! reference the mapping cannot place is `same_code`.
 
@@ -22,9 +24,9 @@ use common::Scratch;
 use object::{Object, ObjectSymbol};
 use serde_json::Value;
 
-const EDITS: [&str; 19] = [
+const EDITS: [&str; 21] = [
     "glob", "order", "store", "elem", "member", "table", "pointers", "cases", "winit", "wtbl",
-    "wswap", "big", "bigl", "wstr", "wstrr", "ptabw", "maj", "ucall", "utab",
+    "wswap", "big", "bigl", "wstr", "wstrr", "ptabw", "maj", "ucall", "utab", "cold", "coldb",
 ];
 
 /// The functions an edit changes.
@@ -34,6 +36,7 @@ fn changed_by(edit: &str) -> Vec<String> {
             .map(str::to_owned)
             .to_vec(),
         "maj" => ["t_maj", "r_a", "r_b", "r_c"].map(str::to_owned).to_vec(),
+        "cold" => ["t_cold", "t_cold.cold"].map(str::to_owned).to_vec(),
         _ => vec![format!("t_{edit}")],
     }
 }
@@ -228,37 +231,45 @@ fn row_of(answer: &Value, names: &HashMap<u64, String>, function: &str) -> Optio
 }
 
 #[test]
-fn a_call_to_a_function_with_no_pair_is_same_code_and_says_so() {
+fn a_call_to_a_function_with_no_pair_compares_what_that_function_reads() {
     let scratch = Scratch::new("bindiff-data-ucall");
     let store = scratch.0.join("store");
     for optimisation in ["O0", "O2"] {
         let old = fixture(&format!("places_{optimisation}_base.elf"));
         let new = fixture(&format!("places_{optimisation}_ucall.elf"));
         let names = symbols(&old);
-        // Without names ka and kb have the same instructions: neither is
-        // paired, so the call cannot be proven to go to the same function.
-        let answer = zword(
-            &store,
-            &[
-                "diff",
-                &old,
-                &new,
-                "--view",
-                "same_code",
-                "--limit",
-                "256",
-                "--no-names",
-            ],
-        );
-        let row = row_of(&answer, &names, "t_ucall")
-            .unwrap_or_else(|| panic!("{optimisation}: t_ucall is not same_code: {answer}"));
-        assert_eq!(row["class"], "same_code", "{optimisation}: {row}");
+        let view = |view: &str| {
+            zword(
+                &store,
+                &[
+                    "diff",
+                    &old,
+                    &new,
+                    "--view",
+                    view,
+                    "--limit",
+                    "256",
+                    "--no-names",
+                ],
+            )
+        };
+        // Without names ka and kb have the same instructions and neither
+        // is paired, but they read globals that start with other values:
+        // the call goes to other code.
+        let changed = view("changed");
+        let row = row_of(&changed, &names, "t_ucall")
+            .unwrap_or_else(|| panic!("{optimisation}: t_ucall is not changed: {changed}"));
+        assert_eq!(row["class"], "changed", "{optimisation}: {row}");
+        // t_utab reads the same table of ka and kb in both builds: the
+        // same code, with references the pairing cannot place.
+        let same = view("same_code");
+        let row = row_of(&same, &names, "t_utab")
+            .unwrap_or_else(|| panic!("{optimisation}: t_utab is not same_code: {same}"));
         assert_eq!(
             row["unproven"],
-            serde_json::json!(["calls"]),
+            serde_json::json!(["data"]),
             "{optimisation}: {row}"
         );
-        assert!(answer["counts"]["same_code"].as_u64().unwrap() >= 1);
         let pair = zword(
             &store,
             &[
@@ -268,18 +279,82 @@ fn a_call_to_a_function_with_no_pair_is_same_code_and_says_so() {
                 "--view",
                 "pair",
                 "--function",
-                "t_ucall",
+                "t_utab",
                 "--no-names",
             ],
         );
         for side in ["old", "new"] {
             let items = pair["code"]["unproven"][side]["items"].as_array().unwrap();
-            assert!(
-                items
-                    .iter()
-                    .any(|item| item.as_str().unwrap().starts_with("function ")),
-                "{optimisation} {side}: {pair}"
+            assert!(!items.is_empty(), "{optimisation} {side}: {pair}");
+        }
+    }
+}
+
+#[test]
+fn a_function_whose_cold_part_changes_is_changed() {
+    let scratch = Scratch::new("bindiff-data-cold");
+    let store = scratch.0.join("store");
+    for optimisation in ["O0", "O2"] {
+        let old = fixture(&format!("places_{optimisation}_base.elf"));
+        let names = symbols(&old);
+        // Stripped, t_cold.cold follows t_cold and the index gives it to
+        // t_cold's extent: its own instructions change. t_coldb's block
+        // falls in u_rare's extent: code it runs in another function.
+        for (edit, function, stripped, kind) in [
+            ("cold", "t_cold", "", "cold_part"),
+            ("coldb", "t_coldb", "", "cold_part"),
+            ("cold", "t_cold", "_s", "instructions"),
+            ("coldb", "t_coldb", "_s", "cold_part"),
+        ] {
+            let old = fixture(&format!("places_{optimisation}_base{stripped}.elf"));
+            let new = fixture(&format!("places_{optimisation}_{edit}{stripped}.elf"));
+            for extra in [&[][..], &["--no-names"][..]] {
+                let changed = rows(&store, &old, &new, "changed", extra, &names);
+                let kinds = changed.get(function).unwrap_or_else(|| {
+                    panic!(
+                        "{optimisation}{stripped} {extra:?}: {function} is not changed: {changed:?}"
+                    )
+                });
+                assert!(
+                    kinds.iter().any(|listed| listed == kind),
+                    "{optimisation}{stripped} {extra:?}: {function}: {kinds:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tie_with_one_candidate_on_each_side_is_a_pair() {
+    let scratch = Scratch::new("bindiff-data-tie");
+    let store = scratch.0.join("store");
+    for optimisation in ["O0", "O2"] {
+        let old = fixture(&format!("places_{optimisation}_base.elf"));
+        for edit in EDITS {
+            let new = fixture(&format!("places_{optimisation}_{edit}.elf"));
+            let answer = zword(
+                &store,
+                &[
+                    "diff",
+                    &old,
+                    &new,
+                    "--view",
+                    "unmatched",
+                    "--limit",
+                    "256",
+                    "--no-names",
+                ],
             );
+            for group in answer["rows"].as_array().unwrap() {
+                let (olds, news) = (
+                    group["old"].as_array().unwrap().len(),
+                    group["new"].as_array().unwrap().len(),
+                );
+                assert!(
+                    olds > 1 || news > 1,
+                    "{optimisation} {edit}: a group of one and one: {group}"
+                );
+            }
         }
     }
 }

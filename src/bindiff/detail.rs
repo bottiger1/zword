@@ -11,7 +11,7 @@ use crate::{function_index::FunctionIndex, image::Image, onecall::hex};
 use super::{
     features::{Decoded, Features, FunctionDecoder, Hash, Isa, Layout, string_at},
     matcher::{
-        DataMap, Identity, KeyContext, Resolver, Target, UNPROVEN, combined_tokens, dice,
+        DataMap, DeepKeys, Identity, KeyContext, Resolver, Target, UNPROVEN, combined_tokens, dice,
         name_hash, observed_name, reference_keys,
     },
     result::Diff,
@@ -125,6 +125,7 @@ fn tokens(
             .flatten()
     };
     let pair_of = |ordinal| pairs.of(is_new, ordinal);
+    let deep = DeepKeys::default();
     let context = KeyContext {
         resolver,
         pair_of: &pair_of,
@@ -132,6 +133,7 @@ fn tokens(
         use_names,
         map,
         is_old: !is_new,
+        deep: &deep,
     };
     let keys = reference_keys(&identities, references, &context);
     let strict: Vec<u32> = decoded

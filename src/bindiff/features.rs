@@ -26,7 +26,7 @@ use crate::{
     store::object_directory,
 };
 
-pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v5");
+pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v6");
 const MAGIC: &[u8; 8] = b"ZWDFEA01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWDFPT01";
 const FILE_NAME: &str = "diff-features-v1.zwi";
@@ -53,6 +53,9 @@ const FUNC_BYTES: usize = 72;
 const REF_BYTES: usize = 16;
 const STRING_BYTES: usize = 16;
 const PLACE_BYTES: usize = 32;
+const PIECE_BYTES: usize = 24;
+/// Pieces of code outside every function decoded (see [`Piece`]).
+const MAX_PIECES: usize = 1_000_000;
 /// Entries of a jump table read (eight bytes each fit one mapped read).
 const MAX_TABLE_ENTRIES: usize = 512;
 /// Relative relocations read to find pointers in read-only data.
@@ -488,14 +491,29 @@ impl<'a> FunctionDecoder<'a> {
     /// Decode the function at `start`. `end` is exclusive; at or below
     /// `start` it is unknown.
     pub fn decode(&mut self, start: u64, end: u64) -> Decoded {
-        let mut decoded = Decoded::default();
         let known = end > start;
-        let mut length = if known {
+        let length = if known {
             end - start
         } else {
-            decoded.flags |= flag::EXTENT_GUESSED;
             UNKNOWN_EXTENT_BYTES
         };
+        self.decode_extent(start, length, known)
+    }
+
+    /// Code that starts no function, from `start` to where control stops,
+    /// within `limit` (the next code that starts elsewhere): a branch to
+    /// or past the limit leaves it.
+    pub fn decode_piece(&mut self, start: u64, limit: u64) -> Decoded {
+        let length = limit.saturating_sub(start).clamp(1, UNKNOWN_EXTENT_BYTES);
+        self.decode_extent(start, length, false)
+    }
+
+    fn decode_extent(&mut self, start: u64, length: u64, known: bool) -> Decoded {
+        let mut decoded = Decoded::default();
+        let mut length = length;
+        if !known {
+            decoded.flags |= flag::EXTENT_GUESSED;
+        }
         if length > MAX_FUNCTION_BYTES {
             length = MAX_FUNCTION_BYTES;
             decoded.flags |= flag::TRUNCATED;
@@ -1047,6 +1065,21 @@ pub(crate) struct Features {
     pub places: Vec<Place>,
     /// What the pointers stored in places point to.
     pub pointers: Vec<u64>,
+    /// Code the functions go to outside every function, by address.
+    pub pieces: Vec<Piece>,
+    pub piece_references: Vec<Reference>,
+}
+
+/// Code a function calls or jumps to that lies outside every function's
+/// extent (a cold block with no unwind entry or symbol), decoded from
+/// there to where control stops.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Piece {
+    pub address: u64,
+    /// Hash of its loose tokens, which do not depend on placement.
+    pub code: u64,
+    pub reference_start: u32,
+    pub reference_count: u32,
 }
 
 /// A data place a function refers to and what it holds: for read-only
@@ -1106,6 +1139,28 @@ impl Features {
         &self.pointers[place.pointer_start as usize..][..place.pointer_count as usize]
     }
 
+    pub fn piece_at(&self, address: u64) -> Option<&Piece> {
+        self.pieces
+            .binary_search_by_key(&address, |piece| piece.address)
+            .ok()
+            .map(|at| &self.pieces[at])
+    }
+
+    pub fn references_of_piece(&self, piece: &Piece) -> &[Reference] {
+        &self.piece_references[piece.reference_start as usize..][..piece.reference_count as usize]
+    }
+
+    /// The function whose extent holds `address`, past its entry.
+    pub fn function_holding(&self, address: u64) -> Option<u32> {
+        let at = self
+            .functions
+            .partition_point(|function| function.address <= address);
+        (0..at).rev().take(4).find_map(|ordinal| {
+            let function = &self.functions[ordinal];
+            (function.address < address && address < function.end).then_some(ordinal as u32)
+        })
+    }
+
     pub fn string_hash_at(&self, address: u64) -> Option<u64> {
         self.strings
             .binary_search_by_key(&address, |row| row.0)
@@ -1140,24 +1195,50 @@ fn open(loaded: nav_file::Loaded, binary_id: &str, function_index_id: &str) -> R
             && loaded.section(5).len() % 8 == 0
             && loaded.section(6).len() % STRING_BYTES == 0
             && loaded.section(7).len() % PLACE_BYTES == 0
-            && loaded.section(8).len() % 8 == 0,
+            && loaded.section(8).len() % 8 == 0
+            && loaded.section(9).len() % PIECE_BYTES == 0
+            && loaded.section(10).len() % REF_BYTES == 0,
         "diff feature tables do not match their header"
     );
     let strict = u32s(loaded.section(2));
     let loose = u32s(loaded.section(3));
-    let references = loaded
-        .section(4)
-        .chunks_exact(REF_BYTES)
-        .map(|row| {
-            Ok(Reference {
-                target: u64_at(row, 0),
-                instruction: u32_at(row, 8),
-                kind: RefKind::from_u32(u32_at(row, 12) & 0xff)
-                    .context("unknown reference kind")?,
-                width: (u32_at(row, 12) >> 8) as u8,
+    let reference_rows = |bytes: &[u8]| {
+        bytes
+            .chunks_exact(REF_BYTES)
+            .map(|row| {
+                Ok(Reference {
+                    target: u64_at(row, 0),
+                    instruction: u32_at(row, 8),
+                    kind: RefKind::from_u32(u32_at(row, 12) & 0xff)
+                        .context("unknown reference kind")?,
+                    width: (u32_at(row, 12) >> 8) as u8,
+                })
             })
+            .collect::<Result<Vec<_>>>()
+    };
+    let references = reference_rows(loaded.section(4))?;
+    let piece_references = reference_rows(loaded.section(10))?;
+    let pieces: Vec<Piece> = loaded
+        .section(9)
+        .chunks_exact(PIECE_BYTES)
+        .map(|row| Piece {
+            address: u64_at(row, 0),
+            code: u64_at(row, 8),
+            reference_start: u32_at(row, 16),
+            reference_count: u32_at(row, 20),
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect();
+    ensure!(
+        pieces
+            .windows(2)
+            .all(|pair| pair[0].address < pair[1].address)
+            && pieces.iter().all(|piece| {
+                (piece.reference_start as usize)
+                    .checked_add(piece.reference_count as usize)
+                    .is_some_and(|end| end <= piece_references.len())
+            }),
+        "diff feature piece table is not sorted or out of range"
+    );
     let constants: Vec<u64> = loaded
         .section(5)
         .chunks_exact(8)
@@ -1257,6 +1338,8 @@ fn open(loaded: nav_file::Loaded, binary_id: &str, function_index_id: &str) -> R
         strings,
         places,
         pointers,
+        pieces,
+        piece_references,
     })
 }
 
@@ -1523,9 +1606,17 @@ pub(crate) fn build(
             ));
         }
     }
+    let (pieces, piece_references) = piece_rows(image, &mut decoder, &tables, &mut targets);
     let strings = string_rows(&targets, false);
     coverage.strings = strings.len() / STRING_BYTES;
-    let (places, pointers) = place_rows(image, index, &mut decoder, &tables, &targets);
+    let (places, pointers) = place_rows(
+        image,
+        index,
+        &mut decoder,
+        &tables,
+        &piece_references,
+        &targets,
+    );
     let header = FeaturesHeader {
         profile: FEATURES_PROFILE.to_owned(),
         binary_id: binary_id.to_owned(),
@@ -1547,6 +1638,8 @@ pub(crate) fn build(
             &strings,
             &places,
             &pointers,
+            &pieces,
+            &piece_references,
         ],
     )?;
     let _ = std::fs::remove_file(directory.join(PARTIAL_NAME));
@@ -1633,6 +1726,102 @@ fn jump_table(image: &Image, table: u64, decoded: &Decoded) -> Option<Vec<u32>> 
 
 /// Whether a reference of this kind names data: an address read or
 /// computed, or the slot a call or jump goes through (a jump table).
+/// The pieces of code the functions go to outside every function's
+/// extent, and what those pieces go to in turn (see [`Piece`]), with
+/// their references; data the pieces refer to joins `targets`.
+fn piece_rows(
+    image: &Image,
+    decoder: &mut FunctionDecoder<'_>,
+    tables: &Tables,
+    targets: &mut HashMap<u64, Option<u64>>,
+) -> (Vec<u8>, Vec<u8>) {
+    let mut extents: Vec<(u64, u64)> = tables
+        .functions
+        .chunks_exact(FUNC_BYTES)
+        .map(|row| (u64_at(row, 0), u64_at(row, 8)))
+        .collect();
+    extents.sort_unstable();
+    let mut furthest = Vec::with_capacity(extents.len());
+    let mut end = 0;
+    for extent in &extents {
+        end = end.max(extent.1);
+        furthest.push(end);
+    }
+    let outside = |address: u64| {
+        let at = extents.partition_point(|extent| extent.0 <= address);
+        image.is_executable_address(address)
+            && extents
+                .get(at.wrapping_sub(1))
+                .is_none_or(|extent| extent.0 != address)
+            && (at == 0 || furthest[at - 1] <= address)
+    };
+    let goes_to = |row: &[u8]| {
+        matches!(
+            RefKind::from_u32(u32_at(row, 12) & 0xff),
+            Some(RefKind::Call | RefKind::Jump)
+        )
+        .then(|| u64_at(row, 0))
+    };
+    let mut starts: Vec<u64> = tables
+        .references
+        .chunks_exact(REF_BYTES)
+        .filter_map(goes_to)
+        .filter(|target| outside(*target))
+        .collect();
+    starts.sort_unstable();
+    starts.dedup();
+    let mut seen: std::collections::HashSet<u64> = starts.iter().copied().collect();
+    let mut queue = starts.clone();
+    let mut rows: Vec<(u64, u64, Vec<u8>)> = Vec::new();
+    while let Some(start) = queue.pop() {
+        if rows.len() >= MAX_PIECES {
+            break;
+        }
+        // A piece ends where the next function or piece starts.
+        let next_function = extents
+            .get(extents.partition_point(|extent| extent.0 <= start))
+            .map_or(u64::MAX, |extent| extent.0);
+        let next_piece = starts
+            .get(starts.partition_point(|piece| *piece <= start))
+            .copied()
+            .unwrap_or(u64::MAX);
+        let decoded = decoder.decode_piece(start, next_function.min(next_piece));
+        let code = sequence_hash(decoded.instructions.iter().map(|row| row.loose));
+        let mut references = Vec::with_capacity(decoded.references.len() * REF_BYTES);
+        for reference in &decoded.references {
+            references.extend_from_slice(&reference.target.to_le_bytes());
+            references.extend_from_slice(&reference.instruction.to_le_bytes());
+            references.extend_from_slice(
+                &(reference.kind as u32 | u32::from(reference.width) << 8).to_le_bytes(),
+            );
+            match reference.kind {
+                RefKind::Data => {
+                    targets.entry(reference.target).or_insert_with(|| {
+                        string_at(image, reference.target).map(|text| string_hash(&text).max(1))
+                    });
+                }
+                RefKind::Call | RefKind::Jump
+                    if outside(reference.target) && seen.insert(reference.target) =>
+                {
+                    queue.push(reference.target);
+                }
+                _ => {}
+            }
+        }
+        rows.push((start, code, references));
+    }
+    rows.sort_unstable_by_key(|row| row.0);
+    let (mut pieces, mut piece_references) = (Vec::new(), Vec::new());
+    for (address, code, references) in rows {
+        pieces.extend_from_slice(&address.to_le_bytes());
+        pieces.extend_from_slice(&code.to_le_bytes());
+        pieces.extend_from_slice(&((piece_references.len() / REF_BYTES) as u32).to_le_bytes());
+        pieces.extend_from_slice(&((references.len() / REF_BYTES) as u32).to_le_bytes());
+        piece_references.extend_from_slice(&references);
+    }
+    (pieces, piece_references)
+}
+
 fn holds_data(kind: RefKind) -> bool {
     matches!(kind, RefKind::Data | RefKind::SlotCall | RefKind::SlotJump)
 }
@@ -1644,6 +1833,7 @@ fn place_rows(
     index: &FunctionIndex,
     decoder: &mut FunctionDecoder<'_>,
     tables: &Tables,
+    piece_references: &[u8],
     strings: &HashMap<u64, Option<u64>>,
 ) -> (Vec<u8>, Vec<u8>) {
     let read_only = ReadOnly::new(image);
@@ -1666,6 +1856,7 @@ fn place_rows(
     let references: Vec<Reference> = tables
         .references
         .chunks_exact(REF_BYTES)
+        .chain(piece_references.chunks_exact(REF_BYTES))
         .filter_map(|row| {
             Some(Reference {
                 target: u64_at(row, 0),

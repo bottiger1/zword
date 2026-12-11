@@ -208,6 +208,59 @@ static int (*const utab[2])(void) = {
 };
 KEEP int t_utab(int i) { return utab[i & 1](); }
 
+/* Functions whose rare path lies apart from the rest, as a compiler that
+   splits hot and cold code puts it: t_cold's in a function of its own
+   (t_cold.cold), t_coldb's in a bare block outside every function (after
+   u_rare: stripped of symbols, the block looks like the end of u_rare).
+   Only the rare path changes. */
+int t_cold(int);
+int t_coldb(int);
+int u_rare(int);
+__asm__(".text\n"
+        ".globl t_cold\n"
+        ".type t_cold, @function\n"
+        "t_cold:\n"
+        "  test %edi, %edi\n"
+        "  js t_cold.cold\n"
+        "  lea 1(%rdi), %eax\n"
+        ".Lcold_back:\n"
+        "  ret\n"
+        ".size t_cold, .-t_cold\n"
+        ".type t_cold.cold, @function\n"
+        "t_cold.cold:\n"
+#ifdef EDIT_cold
+        "  imul $7, %edi, %eax\n"
+#else
+        "  lea (%rdi,%rdi,4), %eax\n"
+#endif
+        "  add $3, %eax\n"
+        "  jmp .Lcold_back\n"
+        ".size t_cold.cold, .-t_cold.cold\n"
+        ".globl u_rare\n"
+        ".type u_rare, @function\n"
+        "u_rare:\n"
+        "  mov %edi, %eax\n"
+        "  ret\n"
+        ".size u_rare, .-u_rare\n"
+        "  int3\n"
+        ".Lcoldb_rare:\n"
+#ifdef EDIT_coldb
+        "  imul $7, %edi, %eax\n"
+#else
+        "  lea (%rdi,%rdi,4), %eax\n"
+#endif
+        "  add $5, %eax\n"
+        "  jmp .Lcoldb_back\n"
+        ".globl t_coldb\n"
+        ".type t_coldb, @function\n"
+        "t_coldb:\n"
+        "  test %edi, %edi\n"
+        "  js .Lcoldb_rare\n"
+        "  lea 2(%rdi), %eax\n"
+        ".Lcoldb_back:\n"
+        "  ret\n"
+        ".size t_coldb, .-t_coldb\n");
+
 /* Other readers of the same globals, so a pairing can place them. */
 KEEP int u_sum(void) { return va + vb + vc + arr[0] + tri.x; }
 KEEP int u_va(int v) { return v + va; }
@@ -222,7 +275,7 @@ KEEP int _start_c(int s) {
         + t_cases(s, 4) + u_sum() + u_va(s) + u_vb(s) + t_winit() + t_wtbl(s) + t_wswap(s)
         + u_p1(s) + u_p2(s) + u_q1(s) + u_q2(s) + t_big(s) + t_bigl(s) + t_maj(s) + r_a(s)
         + r_b(s) + r_c(s) + t_ucall(s) + ka() * 3 + kb() * 5 + t_utab(s) + wstrr()[s]
-        + t_ptabw(s)[0];
+        + t_ptabw(s)[0] + t_cold(s) + t_coldb(s) + u_rare(s);
 }
 
 void _start(void) {
