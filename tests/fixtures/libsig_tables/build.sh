@@ -1,0 +1,23 @@
+#!/bin/sh
+# Rebuild the libsig_tables fixtures: gcc 13.3 -O2 -fno-pie -no-pie (stripped
+# programs) and cl 19.50 /O2 /GS- (lib9.lib, prog9.exe).
+set -eu
+cd "$(dirname "$0")"
+for rtti in "" -fno-rtti; do
+    suffix=${rtti:+-nortti}
+    g++ -O2 -fno-pie $rtti -c lib6.cpp -o lib6.o
+    rm -f lib6$suffix.a; ar rcs lib6$suffix.a lib6.o
+    g++ -O2 -fno-pie -no-pie $rtti prog6.cpp lib6$suffix.a -o prog6$suffix.elf
+    strip prog6$suffix.elf
+done
+gcc -O2 -fno-pie -c lib8.c -o lib8.o
+rm -f lib8.a; ar rcs lib8.a lib8.o
+for copy in 0 1; do
+    out=prog8; [ $copy = 1 ] && out=prog8-copy
+    gcc -O2 -fno-pie -no-pie -DCOPYONLY=$copy prog8.c lib8.a -o $out.elf
+    strip $out.elf
+done
+cl /nologo /c /O2 /GS- lib9.c
+lib /nologo lib9.obj
+cl /nologo /O2 /GS- prog9.c lib9.lib
+rm -f lib6.o lib8.o lib9.obj prog9.obj

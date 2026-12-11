@@ -843,8 +843,20 @@ fn msvc_matches(
     program: &str,
     library: &str,
 ) -> (PathBuf, String, Value) {
+    fixture_matches(scratch, "libsig_msvc", program, library)
+}
+
+/// [`msvc_matches`] for the fixtures in `tests/fixtures/<directory>`.
+fn fixture_matches(
+    scratch: &fixtures::Scratch,
+    directory: &str,
+    program: &str,
+    library: &str,
+) -> (PathBuf, String, Value) {
     let store = scratch.0.join(program);
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/libsig_msvc");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(directory);
     zword(
         &store,
         &["libsig-build", fixture.join(library).to_str().unwrap()],
@@ -945,4 +957,35 @@ fn unnamed_callee_leaves_a_match_inexact() {
     let readable = zword(&store, &["decompile", &id, &main, "--readable"]);
     let readable = readable["pseudocode"].as_str().unwrap();
     assert!(readable.contains("lib_rnd/*~*/("), "{readable}");
+}
+
+/// Data mixing plain bytes with pointers (a vtable, `{id, function}` rows):
+/// a copy of a library function over such data of other functions is
+/// never exact under the library name, whatever its plain bytes.
+#[test]
+fn tables_of_other_functions_do_not_confirm_a_copy() {
+    let scratch = fixtures::Scratch::new("libsig-tables");
+    for (program, library, names) in [
+        ("prog6.elf", "lib6.a", &["_Z5initAPvi"][..]),
+        ("prog6-nortti.elf", "lib6-nortti.a", &["_Z5initAPvi"]),
+        ("prog8.elf", "lib8.a", &["lib_dispatch"]),
+        ("prog8-copy.elf", "lib8.a", &["lib_dispatch"]),
+        ("prog9.exe", "lib9.lib", &["lib_dispatch", "lib_apply"]),
+    ] {
+        let (_, _, listed) = fixture_matches(&scratch, "libsig_tables", program, library);
+        let rows = listed["rows"].as_array().unwrap();
+        for name in names {
+            let mut found = rows_named(rows, name);
+            found.sort_by_key(|row| {
+                u64::from_str_radix(&row["address"].as_str().unwrap()[2..], 16).unwrap()
+            });
+            // The user's copy is linked first, at the lowest address.
+            assert!(
+                found
+                    .first()
+                    .is_some_and(|row| row["exact"] != true && row["shown"] != true),
+                "{program} {name}: {listed}"
+            );
+        }
+    }
 }
