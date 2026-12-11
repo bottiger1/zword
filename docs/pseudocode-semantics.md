@@ -409,7 +409,9 @@ What the code does not decide, whatever the text shows, is never proven:
 - A partial body proves no type: the evidence starts with `partial:` and the first reason.
 - A call whose prototype returns a `float` or `double` leaves its result in `xmm0` (`RAX from strtod(), or XMM0 from strtod()` where the text returns what `rax` holds).
 - Under System V a function that never names `xmm0` may return its first floating-point argument where some path from the entry to a return makes no call that may change `xmm0` (`void, or its first double argument unchanged`).
-- Code below the entry, or at a 16-byte boundary after `int3` padding, is another function's, whether a table names it or not: what it sets for its return is that function's.
+- Code below the entry, or right after an `int3` byte (padding between functions; MSVC aligns a leaf to 8 bytes), may be another function's, whether a table names it or not: what it sets for its return settles nothing for this one.
+- A prototype the image gives the function itself proves nothing when every exit is a tail call: a `void` wrapper that tail-calls a routine is the same jump as the routine's stub.
+- A value in RAX the function also stores is no result set for the return alone: `this->x = v;` leaves `v` in RAX where `return this->x = v;` does. Under Microsoft x64, XMM0 is classified as under System V: a value it also uses, a call's, or one paths disagree on may be a leftover.
 - A function that never returns has the same code whatever it declares: `// return type: unknown (never returns)`, and the header is marked `/*?*/`.
 
 An inferred or unknown return type is no error in the body: the function keeps its status. Where `xmm0` may hold a result the text does not show, or the callers say `void` of a value the text shows, the declaration claims no type (`/*?*/ uint64_t f(...)`, `/*?*/ void f(...)`), each return showing a value is marked (`return /*?*/ v1;`), and a line before the declaration says what the type rests on:

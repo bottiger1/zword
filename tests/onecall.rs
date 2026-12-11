@@ -2859,6 +2859,31 @@ fn return_types_the_code_leaves_open_are_not_proven() {
             ],
         ),
         ("ctor.dll", &[("0x180001000", "proven", "")]),
+        (
+            "stored.dll",
+            &[
+                ("inherit", "unknown", "RAX"),
+                ("heard", "unknown", "XMM0 may hold a double result"),
+                ("plus1", "proven", ""),
+                ("twice", "proven", ""),
+            ],
+        ),
+        (
+            "wrap.dll",
+            &[
+                ("0x180001000", "unknown", "RAX, or void"),
+                ("say_twice", "proven", ""),
+            ],
+        ),
+        ("leaf.dll", &[("install", "unknown", "RAX")]),
+        (
+            "hidden_elf.so",
+            &[(
+                "make",
+                "unknown",
+                "RAX holds a value the text does not show",
+            )],
+        ),
     ];
     for (file, functions) in cases {
         let cold = Cold::new(

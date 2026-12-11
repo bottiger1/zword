@@ -207,10 +207,17 @@ pub(crate) fn classify(
             mark: true,
         });
     }
-    // A prototype the image documents for the function itself.
-    if callees
-        .prototype(&Callee::Address(function.entry))
-        .is_some_and(|prototype| !prototype.from_itanium_symbol())
+    // A prototype the image documents for the function itself, unless
+    // the function only jumps on: a `void` wrapper tail-calling a routine
+    // is the same jump as the routine's stub.
+    let only_tail_calls = function
+        .blocks
+        .iter()
+        .all(|block| !matches!(block.term, Terminator::Return { target: None, .. }));
+    if !only_tail_calls
+        && callees
+            .prototype(&Callee::Address(function.entry))
+            .is_some_and(|prototype| !prototype.from_itanium_symbol())
     {
         return Some(Claim::proven());
     }
@@ -280,14 +287,21 @@ pub(crate) fn classify(
                                 }
                             }
                         }
-                    } else if super::summary::returned_value(function, var, value)
-                        && !super::emit::from_a_load(function, value)
-                    {
-                        certain = true;
                     } else if super::summary::returned_value(function, var, value) {
-                        // A load is made for a volatile read nothing uses
-                        // as well.
-                        if !unrendered && (double == Double::No || double == Double::Argument) {
+                        // What XMM0 holds is classified as under System V
+                        // (the classification names no convention): a value
+                        // the function also uses, a call's, or one paths
+                        // disagree on may be left there by a function that
+                        // returns nothing. A load is made for a volatile
+                        // read nothing uses as well.
+                        let result = super::emit::sysv_float_result(function, var, value);
+                        if result == super::emit::FloatResult::Certain
+                            && !super::emit::from_a_load(function, value)
+                        {
+                            certain = true;
+                        } else if !unrendered
+                            && (double == Double::No || double == Double::Argument)
+                        {
                             double = Double::Value;
                         }
                     } else if double == Double::No
@@ -345,7 +359,8 @@ pub(crate) fn classify(
             } => {
                 values.iter().any(|&(loc, value)| {
                     matches!(loc, RetLoc::Integer(var)
-                        if super::summary::returned_value(function, var, value))
+                        if super::summary::returned_value(function, var, value)
+                            && !stored_too(function, value))
                 }) && super::pipeline::rax_set_for_the_return(function, ir, table, callees, block)
                     == Some(true)
             }
@@ -388,13 +403,41 @@ pub(crate) fn classify(
                     Some(super::calls::Start::Function | super::calls::Start::Go)
                 ))
     });
-    if !unrendered
-        && !shared
-        && (settled || (shown && super::return_uses::writes_dedicated_result(ir)) || certain)
-    {
+    // A proof is of the register the text shows: RAX set for the return
+    // proves nothing where a return shows XMM0 (a value the emitter takes
+    // for the result, RAX looking left over), and XMM0 nothing where one
+    // shows RAX.
+    let (mut shows_integer, mut shows_float) = (false, false);
+    for block in &function.blocks {
+        if let Terminator::Return {
+            values,
+            target: None,
+            ..
+        } = &block.term
+        {
+            match super::emit::returned_at(function, values) {
+                Some((RetLoc::Integer(_), _)) => shows_integer = true,
+                Some((RetLoc::Vector(_), _)) => shows_float = true,
+                _ => {}
+            }
+        }
+    }
+    // XMM0 computed for the return while the text shows RAX: the result
+    // may be the double.
+    if certain && shows_integer && !unrendered && matches!(double, Double::No | Double::Argument) {
+        double = Double::Value;
+    }
+    let integer_proof = settled
+        || (shown
+            && !returns_a_stored_value(function)
+            && super::return_uses::writes_dedicated_result(ir));
+    if !unrendered && !shared && ((integer_proof && !shows_float) || (certain && !shows_integer)) {
         return Some(Claim::proven());
     }
-    if !unrendered && !shown && double == Double::No {
+    // RAX holding a value the IR does not model at a return (a register
+    // a call clobbered, copied there) is no `void`: the text shows none.
+    let hidden = !shown && rax_unknown(function);
+    if !unrendered && !shown && !hidden && double == Double::No {
         return Some(Claim::proven());
     }
     // What the callers say, every way in being known.
@@ -460,6 +503,9 @@ pub(crate) fn classify(
         // RAX shows a value no write sets for the return alone: a result,
         // or one left there (a load, a copy the function also used).
         Double::No if shown && ty.is_none() => "RAX, or void".to_owned(),
+        Double::No if hidden && ty.is_none() => {
+            "RAX holds a value the text does not show".to_owned()
+        }
         Double::No => String::new(),
         Double::Argument if !shown => match ty {
             Some("double") => "its first double argument unchanged".to_owned(),
@@ -484,7 +530,7 @@ pub(crate) fn classify(
     // say `void` of a value the text shows, the text claims no type and
     // says why. A value in RAX and nothing else the text already shows as
     // what it is (`uint64_t`, the convention's register).
-    if double == Double::No && !unread {
+    if double == Double::No && !unread && !hidden {
         return Some(Claim {
             stored,
             line: None,
@@ -501,6 +547,84 @@ pub(crate) fn classify(
         stored,
         line: Some(line),
         mark: true,
+    })
+}
+
+/// Whether the function also stores `value`, a value it hands back in
+/// RAX, or what it was copied, extended or narrowed from (through joins):
+/// `this->x = v;` leaves `v` in RAX where `return this->x = v;` does, and
+/// MSVC leaves such a copy in a function that returns nothing.
+fn stored_too(function: &Function, value: ValueId) -> bool {
+    let mut seen: Vec<ValueId> = Vec::new();
+    let mut work = vec![value];
+    while let Some(id) = work.pop() {
+        if seen.contains(&id) || seen.len() >= 64 {
+            continue;
+        }
+        seen.push(id);
+        match &function.value(id).op {
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            Op::Ext { v, .. } | Op::Extract { lo: 0, v } => work.push(*v),
+            _ => {}
+        }
+    }
+    function.blocks.iter().any(|block| {
+        block.body.iter().any(|&id| match &function.value(id).op {
+            Op::Store { v, .. } => {
+                seen.contains(v)
+                    || matches!(&function.value(*v).op,
+                        Op::Ext { v: from, .. } | Op::Extract { lo: 0, v: from }
+                            if seen.contains(from))
+            }
+            _ => false,
+        })
+    })
+}
+
+/// Whether RAX reaches some return as a value the IR does not model
+/// (through joins): a register a call clobbered, moved to RAX, may be the
+/// result.
+fn rax_unknown(function: &Function) -> bool {
+    function.blocks.iter().any(|block| match &block.term {
+        Terminator::Return {
+            values,
+            target: None,
+            ..
+        } => values.iter().any(|&(loc, value)| {
+            let RetLoc::Integer(var) = loc else {
+                return false;
+            };
+            let mut seen: Vec<ValueId> = Vec::new();
+            let mut work = vec![value];
+            while let Some(id) = work.pop() {
+                if seen.contains(&id) || seen.len() >= 64 {
+                    continue;
+                }
+                seen.push(id);
+                match &function.value(id).op {
+                    Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+                    Op::Unknown { var: source, .. } if *source != var => return true,
+                    _ => {}
+                }
+            }
+            false
+        }),
+        _ => false,
+    })
+}
+
+/// Whether some return hands back in RAX a value the function also stores
+/// ([`stored_too`]).
+fn returns_a_stored_value(function: &Function) -> bool {
+    function.blocks.iter().any(|block| match &block.term {
+        Terminator::Return {
+            values,
+            target: None,
+            ..
+        } => values
+            .iter()
+            .any(|&(loc, value)| matches!(loc, RetLoc::Integer(_)) && stored_too(function, value)),
+        _ => false,
     })
 }
 

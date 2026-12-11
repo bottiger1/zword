@@ -1721,12 +1721,10 @@ impl CalleeSource for CalleeNames {
     }
 
     fn after_padding(&self, address: u64) -> bool {
-        address % 16 == 0
-            && self
-                .reads
-                .as_ref()
-                .and_then(|reads| reads.code_byte(address.wrapping_sub(1)))
-                == Some(0xcc)
+        self.reads
+            .as_ref()
+            .and_then(|reads| reads.code_byte(address.wrapping_sub(1)))
+            == Some(0xcc)
     }
 
     fn start(&self, address: u64) -> Option<calls::Start> {

@@ -212,9 +212,12 @@ pub trait CalleeSource {
         None
     }
 
-    /// Whether `address` is aligned to 16 bytes and follows `int3`
-    /// padding: compilers and linkers pad between functions so, and code
-    /// there starts a function whether or not a table names it.
+    /// Whether `address` follows an `int3` byte: compilers and linkers pad
+    /// between functions so (MSVC aligns a leaf to 8 bytes as well), and
+    /// code there may start a function whether or not a table names it.
+    /// A compiler also puts one after a call that does not return, so the
+    /// answer says "may": what such code sets for a return settles
+    /// nothing.
     fn after_padding(&self, _address: u64) -> bool {
         false
     }
