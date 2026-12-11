@@ -10,7 +10,9 @@ use crate::{function_index::FunctionIndex, image::Image, onecall::hex};
 
 use super::{
     features::{Decoded, Features, FunctionDecoder, Hash, Isa, Layout, string_at},
-    matcher::{Resolver, Target, dice, observed_name},
+    matcher::{
+        Identity, Resolver, Target, combined_tokens, dice, name_hash, observed_name, reference_keys,
+    },
     result::Diff,
 };
 
@@ -100,44 +102,39 @@ fn decode(side: &PairSide<'_>, isa: Isa) -> Decoded {
 
 /// Per instruction: the strict token combined with what its references
 /// name, as [`super::matcher::combined_tokens`] does from stored features.
-fn tokens(decoded: &Decoded, resolver: &Resolver<'_>, pairs: &PairMap, is_new: bool) -> Vec<u32> {
-    let mut at = 0;
+fn tokens(
+    decoded: &Decoded,
+    side: &PairSide<'_>,
+    resolver: &Resolver<'_>,
+    pairs: &PairMap,
+    is_new: bool,
+    use_names: bool,
+) -> Vec<u32> {
     let references = &decoded.references;
-    decoded
+    let identities: Vec<Identity> = references
+        .iter()
+        .map(|reference| resolver.identity(reference.kind, reference.target))
+        .collect();
+    let targets: Vec<u64> = references
+        .iter()
+        .map(|reference| reference.target)
+        .collect();
+    let keys = reference_keys(
+        &identities,
+        &targets,
+        &|ordinal| pairs.of(is_new, ordinal),
+        &|ordinal| {
+            use_names
+                .then(|| observed_name(side.index, ordinal as usize).map(name_hash))
+                .flatten()
+        },
+    );
+    let strict: Vec<u32> = decoded
         .instructions
         .iter()
-        .enumerate()
-        .map(|(ordinal, instruction)| {
-            let mut hash = Hash::new(b'C');
-            hash.u32(instruction.strict);
-            while at < references.len() && references[at].instruction as usize <= ordinal {
-                let reference = references[at];
-                if reference.instruction as usize == ordinal {
-                    hash.byte(reference.kind as u8);
-                    match resolver.target(reference.kind, reference.target) {
-                        Target::Function(function) => match pairs.of(is_new, function) {
-                            Some(pair) => {
-                                hash.byte(1);
-                                hash.u32(pair);
-                            }
-                            None => hash.byte(2),
-                        },
-                        Target::Import(name) => {
-                            hash.byte(3);
-                            hash.bytes(name.as_bytes());
-                        }
-                        Target::String(text) => {
-                            hash.byte(4);
-                            hash.u64(text);
-                        }
-                        Target::Other => hash.byte(5),
-                    }
-                }
-                at += 1;
-            }
-            hash.finish32()
-        })
-        .collect()
+        .map(|instruction| instruction.strict)
+        .collect();
+    combined_tokens(&strict, references, &keys)
 }
 
 fn block_json(decoded: &Decoded, first: u32, end: u32) -> Value {
@@ -313,8 +310,9 @@ pub(crate) fn code(
     let new_resolver = Resolver::new(new.features, new.index);
     let old_decoded = decode(old, isa);
     let new_decoded = decode(new, isa);
-    let old_tokens = tokens(&old_decoded, &old_resolver, pairs, false);
-    let new_tokens = tokens(&new_decoded, &new_resolver, pairs, true);
+    let use_names = diff.header.use_names;
+    let old_tokens = tokens(&old_decoded, old, &old_resolver, pairs, false, use_names);
+    let new_tokens = tokens(&new_decoded, new, &new_resolver, pairs, true, use_names);
     let labeller = Labeller {
         diff,
         pairs,
