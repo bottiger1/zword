@@ -4,7 +4,10 @@
 `build.sh` from `shapes.cpp` with zig 0.17.1 (`zig c++ -O2`, hidden
 visibility, no runtime libraries, stripped). Both keep their Itanium RTTI;
 the three C++ runtime vtables it points to are undefined on ELF and imported
-on PE. The build is reproducible.
+on PE. The build is reproducible. `shapes-tables.so` is the same code with
+only its `_ZTV` vtable symbols (SHA-256
+`61c7c0f1fdd96980b13f46cdd75c2d943fd7de5da3c1ecd2485fb08c0f1e0a3c`): their
+sizes give the tables' extent, which a stripped image does not.
 
 | Function | ELF | PE | Its object |
 |---|---|---|---|

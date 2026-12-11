@@ -3,7 +3,8 @@
 `proofs.so` (x86-64 ELF) is built by `build.sh` from `proofs.cpp` with g++
 11.4 (`-O2 -fPIC`, hidden visibility, stripped) and gold with `--icf=all`,
 `proofs-symbols.so` the same way with its symbol table (functions at the
-same addresses);
+same addresses), `proofs-tables.so` from it with only the four `_ZTV`
+vtable symbols kept (`objcopy`);
 `proofs.dll` (x86-64 PE) with MSVC cl 14.50 (`/O2 /GR`) and `/OPT:ICF`.
 Both linkers fold functions with the same code into one body. The PE
 build is not reproducible (its header has a time stamp). SHA-256:
@@ -11,6 +12,8 @@ build is not reproducible (its header has a time stamp). SHA-256:
 `089192dbb11158b9004ce605b0e338bc5a410b69de292ae718295f31e1f558c6`,
 `proofs-symbols.so`
 `c35c27feced0ed7fa4644e42bc644be72814db4fe315aee601a3497a20a3a13e`,
+`proofs-tables.so`
+`08a0d7886aab4abe2b58b79c595055acda98b86235b52d3b5c210c8ec441c7c2`,
 `proofs.dll`
 `5446c339e2a985764d5fc6ce200fdacb8e134d4b285cfac99c9f75d19c4b9a6e`.
 
@@ -37,3 +40,12 @@ follows Box's vtable for `Named`. Neither is a slot.
 built from `table_after.cpp` with the same MSVC options. `U::u` and the
 static `uw` fold into one body (0x180001000, 0x140001000), and the linker
 puts the exported `utable`, which holds `uw`, right after U's vtable.
+
+`table_mid.so` (g++ 11.4, `-O2 -fPIC -ffunction-sections -fdata-sections`,
+hidden visibility, stripped, gold with `--icf=all`; SHA-256
+`7cc90ebe4406b30ee5a9f30534f49bc4958d4e6ada702959db48072f8666961a`) and
+`table_mid.dll` (MSVC as above, `/Gy /OPT:REF /OPT:ICF`) are built from
+`table_mid.cpp`. `U::u` and the static `uw` fold into one body (0x7b0,
+0x180001000), and the static `utable`, holding `uw` and `uw2`, follows U's
+vtable. Nothing refers to `utable` itself, only to its second word
+(`umid`), so nothing marks where U's vtable ends.

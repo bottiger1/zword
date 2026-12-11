@@ -2230,7 +2230,7 @@ fn declaration_classes(
         ) {
             (None, _) => "",
             (Some(_), None) => "; the other references to it were not read",
-            (Some(_), Some(_)) => "; other code, data or a symbol refers to it too",
+            (Some(_), Some(_)) => "; other code, data or a symbol may refer to it too",
         };
         inferred_line =
             super::fields::struct_name(session, &index, &model, class).map(|struct_name| {

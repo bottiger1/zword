@@ -2326,6 +2326,41 @@ impl Image {
         Ok((found, false))
     }
 
+    /// The extent (address, size) of up to `limit` Itanium vtable groups
+    /// (`_ZTV`, and construction vtables `_ZTC`) an ELF image's symbol
+    /// tables (static and dynamic) define with a size, and whether more
+    /// were left unread.
+    pub(crate) fn elf_vtable_extents(&self, limit: usize) -> Result<(Vec<(u64, u64)>, bool)> {
+        let mut found = Vec::new();
+        if self.info.format != "elf" || !self.elf_metadata.linked_sections {
+            return Ok((found, false));
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object = object::File::parse(&bounded)
+            .map_err(|error| anyhow!(error).context("reading the ELF symbol tables"))?;
+        for symbol in object.symbols().chain(object.dynamic_symbols()) {
+            if symbol.kind() != SymbolKind::Data
+                || !symbol.is_definition()
+                || symbol.size() == 0
+                || !symbol
+                    .name_bytes()
+                    .is_ok_and(|name| name.starts_with(b"_ZTV") || name.starts_with(b"_ZTC"))
+            {
+                continue;
+            }
+            if found.len() == limit {
+                return Ok((found, true));
+            }
+            found.push((symbol.address(), symbol.size()));
+        }
+        Ok((found, false))
+    }
+
     pub(crate) fn elf_entry_symbol(&self, entry: u64) -> Result<Option<FunctionSymbol>> {
         Ok(self
             .elf_function_symbols(1, Some(entry))?

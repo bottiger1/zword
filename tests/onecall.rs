@@ -7727,29 +7727,13 @@ fn fields_through_this_share_one_structure_per_class() {
             crate_area,
             weigh,
         ],
-    ) in [
-        (
-            "fields.so",
-            [
-                "0x2040", "0x2060", "0x2080", "0x20c0", "0x20d0", "0x20e0", "0x2100", "0x2140",
-                "0x2170",
-            ],
-        ),
-        (
-            "fields.dll",
-            [
-                "0x180001330",
-                "0x180001350",
-                "0x180001370",
-                "0x1800013b0",
-                "0x1800013c0",
-                "0x1800013d0",
-                "0x1800013f0",
-                "0x180001430",
-                "0x180001460",
-            ],
-        ),
-    ] {
+    ) in [(
+        "fields-tables.so",
+        [
+            "0x2040", "0x2060", "0x2080", "0x20c0", "0x20d0", "0x20e0", "0x2100", "0x2140",
+            "0x2170",
+        ],
+    )] {
         let bytes = fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/class_fields")
@@ -7945,7 +7929,7 @@ fn fields_through_this_share_one_structure_per_class() {
 fn parameter_classes_come_from_vtables_and_callers() {
     for (file, [groom, poke, relay, entry, sound, tag]) in [
         (
-            "shapes.so",
+            "shapes-tables.so",
             ["0x1b10", "0x1b30", "0x1b60", "0x1b80", "0x1c80", "0x1cb0"],
         ),
         (
@@ -8041,23 +8025,37 @@ fn parameter_classes_come_from_vtables_and_callers() {
         );
         // Methods: `this` from the vtable that holds them, at the base's
         // offset for the table of the second base.
-        // Only vtables enter them: proven.
+        // Only vtables enter them: proven, where the vtable symbols give
+        // the tables' extent. On PE nothing does: what follows a table
+        // may be other data, and the class is evidence only.
+        let proves = file.ends_with(".so");
         let shown = text(sound);
         assert!(
-            shown.contains(
-                "struct Class_Dog *this /* this: Dog (proven: only vtables of Dog and of classes \
-                 derived from it hold the function, and no other code, data or symbol refers to \
-                 it) */, "
-            ),
+            if proves {
+                shown.contains(
+                    "struct Class_Dog *this /* this: Dog (proven: only vtables of Dog and of \
+                     classes derived from it hold the function, and no other code, data or \
+                     symbol refers to it) */, ",
+                )
+            } else {
+                shown.contains(
+                    "// this: Class_Dog inferred (Dog: Dog's vtable holds the function; other \
+                     code, data or a symbol may refer to it too)\n",
+                ) && !shown.contains("(proven")
+            },
             "{file}: {shown}"
         );
         let shown = text(tag);
         assert!(
-            shown.contains(
-                " /* this: Dog + 0x10 (proven: only vtables of Dog and of classes derived from it \
-                 hold the function for the subobject at 0x10, and no other code, data or symbol \
-                 refers to it) */) {"
-            ),
+            if proves {
+                shown.contains(
+                    " /* this: Dog + 0x10 (proven: only vtables of Dog and of classes derived \
+                     from it hold the function for the subobject at 0x10, and no other code, \
+                     data or symbol refers to it) */) {",
+                )
+            } else {
+                !shown.contains("(proven")
+            },
             "{file}: {shown}"
         );
         // The readable view types the other parameter with its class.
@@ -8087,7 +8085,7 @@ fn parameter_classes_come_from_vtables_and_callers() {
         // callers give is.
         let (_, _, shown, _) = readable.iter().find(|row| row.0 == sound).unwrap();
         let declaration = shown.lines().find(|line| line.ends_with(") {")).unwrap();
-        assert!(!declaration.contains("/*~"), "{file}: {shown}");
+        assert_eq!(declaration.contains("/*~"), !proves, "{file}: {shown}");
         let (_, _, shown, _) = readable.iter().find(|row| row.0 == poke).unwrap();
         assert!(
             shown.contains(&format!(
@@ -8141,7 +8139,7 @@ fn a_member_symbol_alone_does_not_type_this() {
         assert!(
             shown.contains(&format!(
                 "// this: Class_Both inferred (Both + {base}: Both's vtable for its base at {base} \
-                 holds the function; other code, data or a symbol refers to it too)\n"
+                 holds the function; other code, data or a symbol may refer to it too)\n"
             )),
             "{file}: {shown}"
         );

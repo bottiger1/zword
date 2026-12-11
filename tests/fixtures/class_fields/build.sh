@@ -10,6 +10,11 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 flags="-O2 -fvisibility=hidden -fno-exceptions -fno-threadsafe-statics -nostdlib -nostdlib++ -s"
 zig c++ -target x86_64-linux-gnu $flags -shared -fPIC -o "$out/fields.so" "$here/fields.cpp"
+# The same code with only its vtable symbols, whose sizes give the tables'
+# extent.
+zig c++ -target x86_64-linux-gnu $(echo "$flags" | sed 's/ -s$//') -shared -fPIC \
+    -o "$scratch/fields.so" "$here/fields.cpp"
+objcopy --strip-all --wildcard --keep-symbol='_ZTV*' "$scratch/fields.so" "$out/fields-tables.so"
 cat > "$scratch/rtti.def" <<'DEF'
 LIBRARY rtti.dll
 EXPORTS
