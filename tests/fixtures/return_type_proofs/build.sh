@@ -35,6 +35,9 @@ gcc -shared -nostdlib -o "$out/hidden_elf.so" "$here/hidden_elf.s"
 cp "$here/adjacent.c" . && msvc /LD adjacent.c /link /noentry /nodefaultlib && cp adjacent.dll "$out/"
 gcc $F -o "$out/pair_gcc.so" "$here/pair.c"
 gcc $F -o "$out/stored_sysv_gcc.so" "$here/stored_sysv.c"
+gcc $F -fno-semantic-interposition -o "$out/pair2_gcc.so" "$here/pair2.c"
+for o in O0 O2; do gcc ${F#-O2} -$o -o "$out/pair3_${o}_gcc.so" "$here/pair3.c"; done
+gcc ${F#-O2} -O1 -fzero-call-used-regs=used-gpr -o "$out/pair3_hard_gcc.so" "$here/pair3.c"
 cp "$here/crt.c" . && msvc /MD /LD crt.c && cp crt.dll "$out/" \
     && msvc /MT /DEXE /Fecrt_mt.exe crt.c && cp crt_mt.exe "$out/"
 cp "$here/tail.c" . && msvc /LD tail.c /link /noentry /nodefaultlib && cp tail.dll "$out/"

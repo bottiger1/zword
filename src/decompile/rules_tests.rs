@@ -57,6 +57,7 @@ impl Sketch {
                 assumed_noreturn: Vec::new(),
                 sysv_float_returns: false,
                 sysv_float_shared: false,
+                result_pair: None,
                 split_reads: Vec::new(),
                 read_only: Default::default(),
                 vector_result_read: false,

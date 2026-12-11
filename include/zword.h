@@ -53,6 +53,12 @@ typedef unsigned long long flags_t;
 
 #define __u128(hi, lo) ((((zw_u128)(uint64_t)(hi)) << 64) | (uint64_t)(lo))
 
+/* A System V result in two registers (a structure of two eightbytes, or a
+   128-bit integer), one member per register, each holding its bits. */
+typedef struct { uint64_t rax, rdx; } zw_rax_rdx;
+typedef struct { uint128_t xmm0, xmm1; } zw_xmm0_xmm1;
+typedef struct { uint64_t rax; uint128_t xmm0; } zw_rax_xmm0;
+
 /* ------------------------------------------------------- entry registers */
 static uint64_t rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15;
 static uint64_t rip, fs_base, gs_base, rflags;

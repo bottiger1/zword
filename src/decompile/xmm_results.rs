@@ -239,6 +239,10 @@ pub struct Sites {
     /// something the text shows read it (a zero compared with and left
     /// there).
     pub shared: bool,
+    /// System V: the function's result is proven to span two registers
+    /// (`return_uses::result_pair`): every return also observes the
+    /// second one (RDX or XMM1), so the text shows what it holds.
+    pub pair: Option<super::return_uses::PairProof>,
 }
 
 impl Sites {
@@ -249,6 +253,7 @@ impl Sites {
         returns: BTreeSet::new(),
         sysv: false,
         shared: false,
+        pair: None,
     };
 
     pub fn is_empty(&self) -> bool {
@@ -1789,7 +1794,14 @@ pub(crate) fn rendered(function: &Function, calls: &CallTable, abi: Abi) -> Site
         let Terminator::Return { values, .. } = &block.term else {
             continue;
         };
-        if block.insn_count == 0 || super::emit::float_returned(function, values).is_none() {
+        // A proven two-register result with an XMM register shows it.
+        let pair = function
+            .result_pair
+            .is_some_and(|proof| proof.pair != super::return_uses::ResultPair::RaxRdx)
+            && super::emit::pair_returned(function, values).is_some();
+        if block.insn_count == 0
+            || (!pair && super::emit::float_returned(function, values).is_none())
+        {
             continue;
         }
         // The return statement stands for the block's last instruction.

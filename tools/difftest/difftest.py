@@ -121,6 +121,9 @@ class CType:
             self.kind, self.bits, self.signed = "p", 64, False
         elif base == "void":
             self.kind, self.bits, self.signed = "v", 0, False
+        elif base in PAIR_STRUCTS:
+            # A structure System V returns in two registers.
+            self.kind, self.bits, self.signed = "s", 128, False
         elif base in FLOAT_TYPES:
             self.kind, self.bits, self.signed = FLOAT_TYPES[base], 32 if base == "float" else 64, False
         elif base in INT_TYPES:
@@ -148,9 +151,33 @@ PROTO = re.compile(r"^(?:T1_NOINLINE\s+)?T1\s+((?:const\s+)?[A-Za-z_]\w*(?:\s*\*
                    re.M)
 
 
+# Structures a unit returns in two registers (System V), declared by
+# `/* t1-pair NAME REG:BITS REG:BITS */` beside `typedef struct {...} NAME;`
+# (or `typedef __int128 NAME;`):
+# the register of each eightbyte and the bits of it the ABI defines.
+# NAME -> ((reg, bits), (reg, bits), typedef).
+PAIR_STRUCTS = {}
+PAIR_DIRECTIVE = re.compile(r"/\*\s*t1-pair\s+(\w+)\s+(\w+):(\d+)\s+(\w+):(\d+)\s*\*/")
+
+
+def pair_structs(source):
+    """Records the two-register structures a unit declares; their names."""
+    names = []
+    for m in PAIR_DIRECTIVE.finditer(source):
+        name = m.group(1)
+        td = re.search(r"typedef\s+(?:struct\s*\{[^{}]*\}|(?:unsigned\s+)?__int128)\s*" + name + r"\s*;",
+                       source)
+        if not td:
+            raise ValueError(f"t1-pair {name}: no typedef")
+        PAIR_STRUCTS[name] = ((m.group(2), int(m.group(3))), (m.group(4), int(m.group(5))), td.group(0))
+        names.append(name)
+    return names
+
+
 def prototypes(source):
     """The tested functions of a unit: definitions whose line starts with
     `T1 ` (the export macro of t1corpus.h), in source order."""
+    pair_structs(source)
     out = []
     for m in PROTO.finditer(source):
         n = source.count("\n", 0, m.start()) + 1
@@ -568,6 +595,12 @@ def value_from_bits(ctype, bits):
 STK_ENTRY = 0x3E10000000 + 0xBFF8
 
 
+# The structures of a two-register result (include/zword.h), with their
+# members' registers in order.
+PAIR_TYPES = {"zw_rax_rdx": ("rax", "rdx"), "zw_xmm0_xmm1": ("xmm0", "xmm1"),
+              "zw_rax_xmm0": ("rax", "xmm0")}
+
+
 def wrapper(proto, target, header, index, renames, forwards=False):
     """The definition t1w_<index>: the function's real prototype, the entry
     registers set as the caller leaves them, the text called with each of
@@ -576,7 +609,7 @@ def wrapper(proto, target, header, index, renames, forwards=False):
     abi = "__attribute__((ms_abi)) " if target == "windows" else ""
     params = ", ".join(f"{p.c()} a{i}" for i, p in enumerate(proto.params)) or "void"
     rdecl = "uint8_t" if proto.ret.kind == "b" else proto.ret.c()
-    lines = [f"{rdecl} {abi}t1w_{index}({params}) {{", "    t1_enter_patterns();",
+    lines = [f"{rdecl} {abi}t1w_{index}({params}) {{", "    t1_enter_patterns();", "    t1_pair_known = 0;",
              f"    zr_entry.gpr[4] = {STK_ENTRY:#x}ULL;"]
     xmm = {}
     stack = {0: "0x7e7e7e7e7e7e7e7eULL"}
@@ -621,6 +654,36 @@ def wrapper(proto, target, header, index, renames, forwards=False):
     float_mark = FLOAT_MARK.search(marks or "")
     text_class = "void" if rt == "void" else "xmm" if (float_mark or rt in ("float", "double")) else "rax"
     src = proto.ret
+    # A two-register result (`zw_rax_rdx`, `zw_xmm0_xmm1`, `zw_rax_xmm0`):
+    # the source's scalar is the member of the register its type is
+    # returned in.
+    pair = PAIR_TYPES.get(rt)
+    if src.kind == "s":
+        # A structure in two registers: the text's members, each the
+        # eightbyte of its register.
+        (r0, _), (r1, _), _ = PAIR_STRUCTS[src.base]
+        if pair is None:
+            if "/*?*/" in (marks or ""):
+                raise Limit(f"the text returns {rt}, unknown; the function returns {r0} and {r1}")
+            raise Finding("return_pair_missing", f"the text returns {rt}; the function returns {r0} and {r1}")
+        if set(pair) != {r0, r1}:
+            raise Finding("return_pair_kind", f"the text returns {rt}; the function returns {r0} and {r1}")
+        lines.append(f"    {rt} d = {call};")
+        lines.append(f"    uint64_t w[2] = {{(uint64_t)d.{r0}, (uint64_t)d.{r1}}};")
+        lines.append(f"    {src.base} v;")
+        lines.append("    __builtin_memcpy(&v, w, sizeof v);")
+        lines.append("    return v;")
+        lines.append("}")
+        return "\n".join(lines) + "\n"
+    if pair is not None and src.kind != "v":
+        # A function that returns one scalar.
+        raise Finding("return_pair", f"the text returns {rt}; the function returns one register")
+    if pair is not None:
+        member = "xmm0" if src.floating and "xmm0" in pair else pair[0]
+        if src.kind != "v":
+            call = f"({call}).{member}"
+        rt = "uint128_t" if member.startswith("xmm") else "uint64_t"
+        text_class = "xmm" if member.startswith("xmm") else "rax"
     if src.kind == "v":
         lines.append(f"    {call};")
     elif text_class == "void":
@@ -677,6 +740,13 @@ def callee_shim(proto, address, target, cname):
     body = ["t1_last_rax = 0x5a5a5a5a5a5a5a5aULL;", "t1_last_xmm0 = t1_xmm_pattern(0);"]
     if proto.ret.kind == "v":
         body.append(f"{call};")
+    elif proto.ret.kind == "s":
+        # Each eightbyte in the register it is returned in.
+        (r0, _), (r1, _), _ = PAIR_STRUCTS[proto.ret.base]
+        # RDX and XMM1 are read only after such a callee (`t1_pair_known`,
+        # cleared as the text is entered).
+        body.append(f"{{ {proto.ret.base} v = {call}; uint64_t w[2] = {{0, 0}}; __builtin_memcpy(w, &v, sizeof v); "
+                    f"t1_last_{r0} = w[0]; t1_last_{r1} = w[1]; t1_pair_known = 1; }}")
     elif proto.ret.floating:
         kind = "float" if proto.ret.kind == "f" else "double"
         body.append(f"t1_last_xmm0 = t1_from_{kind}({call});")
@@ -813,8 +883,9 @@ def translate(text, proto, target, index, protos, syms, renames=None, types=None
             return effect(name, args)
         if name.startswith("__result_"):
             reg = name[len("__result_"):]
-            # The callee shim records rax and xmm0 only.
-            if reg not in ("rax", "xmm0"):
+            # The callee shim records rax and xmm0, and rdx and xmm1 of a
+            # two-register result (t1dec.h stops on them otherwise).
+            if reg not in ("rax", "xmm0", "rdx", "xmm1"):
                 return f"(zr_stop(\"result of {reg}\"), (uint128_t)0)"
             return None
         if zt.zword_is_intrinsic(name) or name.startswith("__"):
@@ -925,7 +996,8 @@ def translate(text, proto, target, index, protos, syms, renames=None, types=None
         p = protos.get(target_name) or rt_proto(target_name)
         shims.append(callee_shim(p, syms[target_name][0], target, target_name))
     head = f"static {rtype} t1b_{index}({plist}) {{"
-    src = ["#include \"zr_runtime.h\"", "#include \"zword.h\"", "#include \"t1dec.h\"", types or "", before,
+    pairs = [PAIR_STRUCTS[n][2] for n in sorted(PAIR_STRUCTS)]
+    src = ["#include \"zr_runtime.h\"", "#include \"zword.h\"", "#include \"t1dec.h\"", types or "", *pairs, before,
            *prelude, *shims,
            head, body, wrapper(proto, target, (marks, rtype, plist), index, renames, forwards)]
     return "\n".join(src) + "\n", sorted(notes)
@@ -1050,6 +1122,8 @@ def invoker(proto, target, index):
     call = f"(({proto.ret.c()} ({abi}*)({ptypes}))fn)({', '.join(args)})"
     if proto.ret.kind == "v":
         body = f"{call}; r[0] = 0;"
+    elif proto.ret.kind == "s":
+        body = pair_words(proto.ret, call)
     elif proto.ret.kind == "f":
         body = f"r[0] = t1_bf({call});"
     elif proto.ret.kind == "d":
@@ -1065,7 +1139,16 @@ def invoker(proto, target, index):
 
 
 def ret_code(t):
-    return {"v": "v", "f": "f", "d": "d"}.get(t.kind, "i")
+    return {"v": "v", "f": "f", "d": "d", "s": "s"}.get(t.kind, "i")
+
+
+def pair_words(ctype, value):
+    """Statements putting the two eightbytes of a two-register structure
+    `value` in r[0] and r[1], each cut to the bits the ABI defines."""
+    (_, b0), (_, b1), _ = PAIR_STRUCTS[ctype.base]
+    mask = lambda b: "0xffffffffffffffffULL" if b >= 64 else f"{(1 << b) - 1:#x}ULL"
+    return (f"{ctype.base} v = {value}; uint64_t w[2] = {{0, 0}}; __builtin_memcpy(w, &v, sizeof v); "
+            f"r[0] = w[0] & {mask(b0)}; r[1] = w[1] & {mask(b1)};")
 
 
 def run_image(job):
@@ -1080,6 +1163,9 @@ def run_image(job):
            "findings": [], "limits": [], "stats": {}}
     source = open(unit).read()
     protos = {p.name: p for p in prototypes(source)}
+    # Microsoft x64 returns such a structure in memory.
+    if target == "windows" and pair_structs(source):
+        return res
     prebuilt = job_image(unit, target, opt)
     if prebuilt:
         image = prebuilt
@@ -1153,7 +1239,7 @@ def run_image(job):
             res["stats"]["notes"][n] += 1
     # The table and the runner.
     vectors = {}
-    tab = ["#include \"t1.h\""]
+    tab = ["#include \"t1.h\"", *(PAIR_STRUCTS[n][2] for n in pair_structs(source))]
     entries = []
     for k, p in enumerate(tests):
         # Under -ffast-math the text's assumption that compares see no NaN
@@ -1315,7 +1401,9 @@ def compare_emulator(proto, native, out, vector):
     nret, nchanges = native
     nret = int(nret, 16)
     k = proto.ret.kind
-    if k != "v":
+    # The emulator reports one result register: a two-register structure
+    # is checked by the runner alone.
+    if k not in ("v", "s"):
         if k in ("f", "d"):
             got = int(ret.get("xmm0_low64", "0x0"), 16)
             mask = 0xFFFFFFFF if k == "f" else 0xFFFFFFFFFFFFFFFF
@@ -1595,7 +1683,8 @@ def cmd_fast(a):
 def cmd_fixtures(a):
     """Rebuilds the images of tests/fixtures/difftest from its sources."""
     for u in sorted(glob.glob(os.path.join(FIXTURES, "*.c"))):
-        for t in ("linux", "windows"):
+        pairs = pair_structs(open(u).read())
+        for t in ("linux",) if pairs else ("linux", "windows"):
             for o in FAST_OPTS:
                 base = os.path.splitext(u)[0] + f".{o}"
                 path, err = build_image(u, t, o, base)

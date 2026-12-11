@@ -543,6 +543,19 @@ pub(crate) fn classify(
     // System V returns a two-register result in RAX:RDX or XMM0:XMM1: a
     // second register written for the return alone leaves the type open
     // (the text shows one register).
+    // A two-register result the code or the callers prove
+    // (`return_uses::result_pair`): the text shows both registers.
+    if let Some(proof) = function.result_pair
+        && !unrendered
+        && !shared
+    {
+        let name = proof.pair.name();
+        return Some(Claim::proven_by(if proof.every_return {
+            format!("{name} written for every return")
+        } else {
+            format!("{name} written for a return and read by a caller")
+        }));
+    }
     let pair = if function.sysv_float_returns {
         super::return_uses::second_result_register(ir)
     } else {

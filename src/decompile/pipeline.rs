@@ -2707,6 +2707,9 @@ pub(crate) fn rax_set_for_the_return(
         }
         Some((reads, writes))
     };
+    // RAX cleared for hardening before a return is no result
+    // (`return_uses::hardening_zeroes`).
+    let hardening = super::return_uses::hardening_zeroes(ir);
     // Each path back from the return, with whether an instruction on it
     // read RAX.
     let mut work = vec![(last.ir_block as usize, last.ir_index as usize, false)];
@@ -2744,7 +2747,7 @@ pub(crate) fn rax_set_for_the_return(
                 return None;
             };
             if writes.contains(&rax) {
-                if read {
+                if read || hardening.contains(&instruction.address) {
                     return None;
                 }
                 // A write of RSP as well (`pop rax`) moves the stack: a
@@ -4044,7 +4047,19 @@ pub(crate) fn native(
         }
         sites
     };
-    let sites = float_sites(&ir, side.as_ref());
+    let mut sites = float_sites(&ir, side.as_ref());
+    // A two-register result the code or its callers prove (the
+    // return-types layer): its second register is observed at returns.
+    if sysv_float && profile.has_return_types() {
+        sites.pair = super::return_uses::result_pair(&ir, || {
+            profile
+                .has_library_types()
+                .then(|| callees.unread_result(ir.entry))
+                .flatten()
+                .and_then(|answer| answer.reads.as_ref().map(|reads| reads.registers))
+                .unwrap_or(0)
+        });
+    }
     if let Some(side) = side.as_mut() {
         side.float_sites = sites.clone();
     }
@@ -4128,7 +4143,8 @@ pub(crate) fn native(
                     work_budget: options.work_budget.saturating_sub(earlier),
                     ..options.clone()
                 };
-                let retry_sites = float_sites(&again, Some(&trimmed_side));
+                let mut retry_sites = float_sites(&again, Some(&trimmed_side));
+                retry_sites.pair = sites.pair;
                 trimmed_side.float_sites = retry_sites.clone();
                 let Ok(mut retried) = ssa_build::build_with_float_sites(
                     &again,
@@ -4464,6 +4480,11 @@ pub(crate) fn native(
                     .is_some()
                     || (profile.has_readable_declarations()
                         && matches!(summary.returns, summary::Returns::Nothing));
+                // A two-register result the text cannot show keeps the
+                // unknown evidence.
+                if function.result_pair.is_some() && !super::emit::pair_shown(&function) {
+                    function.result_pair = None;
+                }
                 function.return_claim = super::return_type::classify(
                     &function,
                     &ir,
