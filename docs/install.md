@@ -155,7 +155,7 @@ zword --version       # zword 0.1.0 (commit <12 hex digits>, <target triple>)
 zword-mcp --version
 ```
 
-The commit comes, in this order, from the `ZWORD_BUILD_COMMIT` environment variable if it holds a hexadecimal commit ID, from `git rev-parse HEAD` when the source directory is the top of a git checkout, or from `build-commit.txt`, which `git archive` fills in. It reads `unknown` otherwise. Uncommitted edits are not marked: the commit names the checked-out `HEAD`.
+The commit comes, in this order, from the `ZWORD_BUILD_COMMIT` environment variable if it holds a hexadecimal commit ID, from `git rev-parse HEAD` when the source directory is the top of a git checkout, or from `build-commit.txt`, which `git archive` fills in. Otherwise it reads `unknown`, followed by the fork revision and a 64-bit FNV-1a digest of the sources (`Cargo.toml`, `Cargo.lock`, `build.rs`, `src`, `signatures`, `docs`, `scripts`, `LICENSE` and `README.md`), so a tree copied without `.git` still names what it was built from. Uncommitted edits are not marked: the commit names the checked-out `HEAD`.
 
 ### Linux
 

@@ -21,7 +21,8 @@ fn main() {
 /// Sets `ZWORD_BUILD_COMMIT` for `--version`. Sources, in order: the
 /// `ZWORD_BUILD_COMMIT` environment variable, the git checkout, the
 /// `build-commit.txt` line that `git archive` fills in through
-/// `export-subst`, and finally `unknown`.
+/// `export-subst`, and finally `unknown` with the fork revision and a digest
+/// of the sources (a tree copied without its git directory).
 fn emit_build_commit() {
     println!("cargo:rerun-if-env-changed=ZWORD_BUILD_COMMIT");
     println!("cargo:rerun-if-changed=build-commit.txt");
@@ -30,7 +31,7 @@ fn emit_build_commit() {
         .and_then(|value| clean_commit(&value))
         .or_else(git_commit)
         .or_else(archive_commit)
-        .unwrap_or_else(|| "unknown".to_owned());
+        .unwrap_or_else(untracked_identity);
     println!("cargo:rustc-env=ZWORD_BUILD_COMMIT={commit}");
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_owned());
     println!("cargo:rustc-env=ZWORD_BUILD_TARGET={target}");
@@ -123,4 +124,101 @@ pub fn clean_commit(value: &str) -> Option<String> {
         return None;
     }
     Some(value[..value.len().min(12)].to_ascii_lowercase())
+}
+
+/// Files and directories whose contents a build reads: the manifest, the
+/// build script and everything the sources include.
+pub const SOURCE_ROOTS: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "build.rs",
+    "src",
+    "signatures",
+    "docs",
+    "scripts",
+    "LICENSE",
+    "README.md",
+];
+
+/// `unknown, fork/N, source <digest>` for a tree that names no commit.
+fn untracked_identity() -> String {
+    let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") else {
+        return "unknown".to_owned();
+    };
+    let root = Path::new(&manifest);
+    for entry in SOURCE_ROOTS {
+        if root.join(entry).exists() {
+            println!("cargo:rerun-if-changed={entry}");
+        }
+    }
+    let revision = std::fs::read_to_string(root.join("src").join("revision.rs"))
+        .ok()
+        .and_then(|text| fork_revision(&text))
+        .unwrap_or_else(|| "fork/?".to_owned());
+    format!(
+        "unknown, {revision}, source {:016x}",
+        source_digest(root, SOURCE_ROOTS)
+    )
+}
+
+/// The first `"fork/N"` literal of `src/revision.rs`.
+pub fn fork_revision(text: &str) -> Option<String> {
+    let start = text.find("\"fork/")? + 1;
+    let length = text[start..].find('"')?;
+    Some(text[start..start + length].to_owned())
+}
+
+/// FNV-1a over every regular file under `entries` of `root`, in order of
+/// path: each file adds its path relative to `root` (with `/`), a zero byte,
+/// its length as 8 little-endian bytes and its bytes. Missing entries add
+/// nothing; modification times do not count.
+pub fn source_digest(root: &Path, entries: &[&str]) -> u64 {
+    fn collect(path: &Path, files: &mut Vec<PathBuf>) {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.is_file() {
+            files.push(path.to_path_buf());
+        } else if meta.is_dir()
+            && let Ok(read) = std::fs::read_dir(path)
+        {
+            for entry in read.flatten() {
+                collect(&entry.path(), files);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    for entry in entries {
+        collect(&root.join(entry), &mut files);
+    }
+    let mut named: Vec<(String, PathBuf)> = files
+        .into_iter()
+        .filter_map(|path| {
+            let relative = path.strip_prefix(root).ok()?;
+            let name = relative
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            Some((name, path))
+        })
+        .collect();
+    named.sort();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut add = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for (name, path) in named {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        add(name.as_bytes());
+        add(&[0]);
+        add(&(bytes.len() as u64).to_le_bytes());
+        add(&bytes);
+    }
+    hash
 }

@@ -11,7 +11,7 @@ mod build_script;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use build_script::{clean_commit, commit_watch_paths};
+use build_script::{SOURCE_ROOTS, clean_commit, commit_watch_paths, fork_revision, source_digest};
 
 /// A fresh directory laid out like a `.git` directory.
 fn git_dir(name: &str) -> PathBuf {
@@ -120,4 +120,43 @@ fn commit_ids_are_validated_and_shortened() {
     assert_eq!(clean_commit(&"a".repeat(65)), None);
     assert_eq!(clean_commit("0123456789abcdeg"), None);
     assert_eq!(clean_commit(""), None);
+}
+
+#[test]
+fn the_fork_revision_is_read_from_its_macro() {
+    let text = "macro_rules! fork_revision {\n    () => {\n        \"fork/151\"\n    };\n}\n";
+    assert_eq!(fork_revision(text).as_deref(), Some("fork/151"));
+    assert_eq!(fork_revision("no revision here"), None);
+    let source =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/revision.rs")).unwrap();
+    assert!(fork_revision(&source).unwrap().starts_with("fork/"));
+}
+
+#[test]
+fn the_source_digest_follows_contents_and_names_not_times() {
+    let root =
+        std::env::temp_dir().join(format!("zword-build-script-digest-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src").join("inner")).unwrap();
+    fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+    fs::write(root.join("src").join("lib.rs"), "fn a() {}\n").unwrap();
+    fs::write(root.join("src").join("inner").join("b.rs"), "fn b() {}\n").unwrap();
+    let first = source_digest(&root, SOURCE_ROOTS);
+    // Rewriting the same bytes changes only the modification time.
+    fs::write(root.join("src").join("lib.rs"), "fn a() {}\n").unwrap();
+    assert_eq!(source_digest(&root, SOURCE_ROOTS), first);
+    fs::write(root.join("src").join("lib.rs"), "fn a() { }\n").unwrap();
+    let edited = source_digest(&root, SOURCE_ROOTS);
+    assert_ne!(edited, first);
+    fs::rename(
+        root.join("src").join("inner").join("b.rs"),
+        root.join("src").join("inner").join("c.rs"),
+    )
+    .unwrap();
+    assert_ne!(source_digest(&root, SOURCE_ROOTS), edited);
+    // A file outside the roots does not count.
+    let before = source_digest(&root, SOURCE_ROOTS);
+    fs::write(root.join("notes.txt"), "x").unwrap();
+    assert_eq!(source_digest(&root, SOURCE_ROOTS), before);
+    fs::remove_dir_all(root).unwrap();
 }
