@@ -617,6 +617,7 @@ impl<'a, 'data> Places<'a, 'data> {
     /// there has one, else up to the next symbol, never past the
     /// section's end.
     fn content(&mut self, index: SectionIndex, offset: u64, size: u64) -> Option<Content> {
+        let format = self.format;
         let place = self.place(index)?;
         let writable = match place.kind {
             SectionKind::Text
@@ -648,21 +649,44 @@ impl<'a, 'data> Places<'a, 'data> {
                 (!set).then_some(*byte)
             })
             .collect();
-        let pointers: Vec<Pointer> = place
-            .pointers
-            .iter()
-            .filter(|(at, form, _, _)| *at >= offset && at + form.width() as u64 <= end)
-            .filter(|(at, form, _, _)| {
-                let from = (at - offset) as usize;
-                bytes[from..from + form.width()].iter().all(Option::is_none)
-            })
+        // An MSVC vtable's symbol follows the address of its complete
+        // object locator (the class's RTTI), which no symbol starts: the
+        // slot before a place 8 bytes into its section that nothing
+        // precedes.
+        let before =
+            (format == "coff" && offset == 8 && !place.starts.iter().any(|start| *start < offset))
+                .then(|| {
+                    place
+                        .pointers
+                        .iter()
+                        .find(|(at, form, _, _)| *at == 0 && *form == FieldForm::Abs64)
+                })
+                .flatten()
+                .map(|(_, form, adjust, target)| Pointer {
+                    offset: -8,
+                    form: *form,
+                    adjust: *adjust,
+                    target: target.clone(),
+                });
+        let pointers: Vec<Pointer> = before
+            .into_iter()
+            .chain(
+                place
+                    .pointers
+                    .iter()
+                    .filter(|(at, form, _, _)| *at >= offset && at + form.width() as u64 <= end)
+                    .filter(|(at, form, _, _)| {
+                        let from = (at - offset) as usize;
+                        bytes[from..from + form.width()].iter().all(Option::is_none)
+                    })
+                    .map(|(at, form, adjust, target)| Pointer {
+                        offset: (at - offset) as i32,
+                        form: *form,
+                        adjust: *adjust,
+                        target: target.clone(),
+                    }),
+            )
             .take(MAX_POINTERS)
-            .map(|(at, form, adjust, target)| Pointer {
-                offset: (at - offset) as u32,
-                form: *form,
-                adjust: *adjust,
-                target: target.clone(),
-            })
             .collect();
         (bytes.iter().any(Option::is_some) || !pointers.is_empty()).then_some(Content::Bytes {
             writable,

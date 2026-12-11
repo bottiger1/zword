@@ -761,8 +761,10 @@ enum Verdict {
     Unknown,
 }
 
-/// Recursion through tiny callees and pointers in data, at most.
-const MAX_DEPTH: u32 = 4;
+/// Recursion through tiny callees and pointers in data, at most: enough
+/// for an MSVC vtable's RTTI (locator, hierarchy, base classes, type
+/// descriptor, `type_info`'s own vtable and its functions).
+const MAX_DEPTH: u32 = 8;
 
 /// What checks a hit's fields against the image: the hits that hold and
 /// the names the image's tables give.
@@ -774,6 +776,8 @@ struct Checker<'a> {
     /// Where set, the writable or zero-filled places confirmed by their
     /// initial bytes alone, with a key naming the library object.
     places: Option<&'a RefCell<Vec<(String, u64)>>>,
+    /// The data places (and names) pointers lead through, being checked.
+    visiting: RefCell<Vec<(u64, String)>>,
 }
 
 /// [`Checker::fields`] of one hit at `address`.
@@ -795,6 +799,7 @@ fn verdict(
         holding,
         own_names,
         places: None,
+        visiting: RefCell::default(),
     }
     .fields(address, &hit.bytes, hit.entry, 0)
 }
@@ -1070,30 +1075,41 @@ impl Checker<'_> {
         if *size != Some(len as u32) {
             return Verdict::Unknown;
         }
-        if (0..len).all(|at| expected(at).is_some()) {
+        if (0..len).all(|at| expected(at).is_some()) && pointers.is_empty() {
             return Verdict::Holds;
         }
         // Bytes a relocation of the data sets (pointers) are not compared,
         // and the other bytes say nothing of them: each must address what
-        // the set recorded.
+        // the set recorded. So must the slot before the place that the set
+        // recorded (an MSVC vtable's complete object locator).
         if depth >= MAX_DEPTH || pointers.is_empty() {
             return Verdict::Unknown;
         }
         let mut covered = vec![false; len];
         for pointer in pointers {
-            let from = pointer.offset as usize;
             let width = pointer.form.width();
-            let Some(word) = read.get(from..from + width) else {
+            let Some(at) = target.checked_add_signed(i64::from(pointer.offset)) else {
                 return Verdict::Unknown;
             };
-            let Some(place) = pointer_place(self.memory, target + from as u64, word, pointer)
-            else {
+            let word = match usize::try_from(pointer.offset) {
+                Ok(from) => read.get(from..from + width).map(<[u8]>::to_vec),
+                Err(_) => self
+                    .memory
+                    .bytes(at, width)
+                    .filter(|word| word.len() >= width),
+            };
+            let Some(word) = word else {
+                return Verdict::Unknown;
+            };
+            let Some(place) = pointer_place(self.memory, at, &word[..width], pointer) else {
                 return Verdict::Unknown;
             };
             if self.pointer(place, &pointer.target, depth + 1) != Verdict::Holds {
                 return Verdict::Unknown;
             }
-            covered[from..from + width].fill(true);
+            if let Ok(from) = usize::try_from(pointer.offset) {
+                covered[from..from + width].fill(true);
+            }
         }
         if (0..len).all(|at| covered[at] || expected(at).is_some()) {
             Verdict::Holds
@@ -1109,6 +1125,26 @@ impl Checker<'_> {
         if self.named(place, expected, None) == Verdict::Holds {
             return Verdict::Holds;
         }
+        // Data that points back to data being checked (a complete object
+        // locator addresses itself): holds as far as the rest of it does,
+        // as code calling itself does.
+        if self
+            .visiting
+            .borrow()
+            .iter()
+            .any(|(at, name)| *at == place && name == expected)
+        {
+            return Verdict::Holds;
+        }
+        self.visiting
+            .borrow_mut()
+            .push((place, expected.to_owned()));
+        let found = self.pointer_data(place, expected, depth);
+        self.visiting.borrow_mut().pop();
+        found
+    }
+
+    fn pointer_data(&self, place: u64, expected: &str, depth: u32) -> Verdict {
         let found = match self.data(expected) {
             Some(content) => {
                 let key = || format!("d\t{}", normalize(expected));
@@ -1235,6 +1271,7 @@ fn state_places(
         holding,
         own_names,
         places: Some(&places),
+        visiting: RefCell::default(),
     }
     .fields(address, &hit.bytes, hit.entry, 0);
     places.into_inner()

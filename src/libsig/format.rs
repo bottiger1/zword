@@ -222,7 +222,9 @@ pub enum Content {
 /// absolute or image-relative address), the symbol `target` less `adjust`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pointer {
-    pub offset: u32,
+    /// From the content's start; `-8` for the address-sized slot just
+    /// before the place (an MSVC vtable's complete object locator).
+    pub offset: i32,
     pub form: FieldForm,
     pub adjust: i64,
     pub target: String,
@@ -613,7 +615,8 @@ fn parse_content(text: &str) -> Result<Option<Content>> {
             for item in items {
                 ensure!(pointers.len() < MAX_POINTERS, "too many pointers");
                 let mut parts = item.splitn(3, '=');
-                let (form, offset) = split_form(parts.next().context("pointer offset")?)?;
+                let (form, offset) = split_form_text(parts.next().context("pointer offset")?);
+                let offset: i32 = offset.parse().context("pointer offset")?;
                 ensure!(
                     matches!(
                         form,
@@ -621,11 +624,19 @@ fn parse_content(text: &str) -> Result<Option<Content>> {
                     ),
                     "a pointer form data does not hold"
                 );
-                let end = offset as usize + form.width();
-                ensure!(
-                    end <= bytes.len() && bytes[offset as usize..end].iter().all(Option::is_none),
-                    "a pointer outside the relocated bytes"
-                );
+                match usize::try_from(offset) {
+                    Ok(start) => {
+                        let end = start + form.width();
+                        ensure!(
+                            end <= bytes.len() && bytes[start..end].iter().all(Option::is_none),
+                            "a pointer outside the relocated bytes"
+                        );
+                    }
+                    Err(_) => ensure!(
+                        offset == -8 && form == FieldForm::Abs64,
+                        "a pointer before the place other than its address-sized slot"
+                    ),
+                }
                 let adjust: i64 = parts
                     .next()
                     .context("pointer adjust")?
@@ -906,7 +917,13 @@ fn parse_function<'a>(mut fields: impl Iterator<Item = &'a str>) -> Result<Signa
 
 /// `[form]offset` of a field or pointer.
 fn split_form(text: &str) -> Result<(FieldForm, u32)> {
-    let (form, digits) = match text.split_at_checked(1) {
+    let (form, digits) = split_form_text(text);
+    Ok((form, digits.parse().context("offset")?))
+}
+
+/// The form prefix of `[form]offset` and the offset's text.
+fn split_form_text(text: &str) -> (FieldForm, &str) {
+    match text.split_at_checked(1) {
         Some(("s", rest)) => (FieldForm::Abs32Signed, rest),
         Some(("u", rest)) => (FieldForm::Abs32, rest),
         Some(("q", rest)) => (FieldForm::Abs64, rest),
@@ -915,8 +932,7 @@ fn split_form(text: &str) -> Result<(FieldForm, u32)> {
         Some(("t", rest)) => (FieldForm::TpOff32, rest),
         Some(("e", rest)) => (FieldForm::SecRel32, rest),
         _ => (FieldForm::Pc32, text),
-    };
-    Ok((form, digits.parse().context("offset")?))
+    }
 }
 
 fn parse_fields(text: &str, len: u32) -> Result<Vec<Field>> {
@@ -1020,12 +1036,20 @@ mod tests {
                         writable: true,
                         bytes: [vec![None; 8], vec![Some(7)]].concat(),
                         size: Some(9),
-                        pointers: vec![Pointer {
-                            offset: 0,
-                            form: FieldForm::Abs64,
-                            adjust: -16,
-                            target: "vt:x".into(),
-                        }],
+                        pointers: vec![
+                            Pointer {
+                                offset: -8,
+                                form: FieldForm::Abs64,
+                                adjust: 0,
+                                target: "??_R4x@@6B@".into(),
+                            },
+                            Pointer {
+                                offset: 0,
+                                form: FieldForm::Abs64,
+                                adjust: -16,
+                                target: "vt:x".into(),
+                            },
+                        ],
                     },
                 ),
                 ("big".into(), Content::Zero(4096)),
@@ -1123,8 +1147,15 @@ mod tests {
             "d\tx\tw........07,q1=0=y",
             "d\tx\tw........07,s0=0=y",
             "d\tx\tw........07,q0=0",
+            // Before the place: only its address-sized slot.
+            "d\tx\tw........07,q-4=0=y",
+            "d\tx\tw........07,u-8=0=y",
         ] {
-            let changed = text.replacen("d\ttable\tw................07,q0=-16=vt%3Ax", damaged, 1);
+            let changed = text.replacen(
+                "d\ttable\tw................07,q-8=0=??_R4x@@6B@,q0=-16=vt%3Ax",
+                damaged,
+                1,
+            );
             assert!(parse(&changed).is_err(), "{damaged}");
         }
         // A record without the fields column (an older set) reads as one

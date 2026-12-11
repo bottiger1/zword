@@ -973,6 +973,14 @@ fn tables_of_other_functions_do_not_confirm_a_copy() {
         // callee.
         ("prog13.elf", "lib13.a", &["lib_entry"]),
         ("prog13-copy.elf", "lib13.a", &["lib_entry"]),
+        // An MSVC class copied under another name: only its run-time
+        // type information differs.
+        ("prog11.exe", "lib11.lib", &["?initA@@YAPEAUA@@PEAXH@Z"]),
+        (
+            "prog11-copy.exe",
+            "lib11.lib",
+            &["?initA@@YAPEAUA@@PEAXH@Z"],
+        ),
     ] {
         let (_, _, listed) = fixture_matches(&scratch, "libsig_tables", program, library);
         let rows = listed["rows"].as_array().unwrap();
