@@ -756,7 +756,7 @@ impl Context<'_> {
             image: &new_image,
             ordinal: pair.new,
         };
-        let code = detail::code(diff, &pairs, &old_side, &new_side, request.isa);
+        let (code, differing) = detail::code(diff, &pairs, &old_side, &new_side, request.isa);
         // With each line's tokens, so a number is read as an address
         // only where the instructions it was printed from use it as one.
         let options = onecall::DecompileOptions {
@@ -816,6 +816,7 @@ impl Context<'_> {
                     request.isa,
                     &left,
                     &right,
+                    differing,
                     self.request.offset,
                     self.limit,
                 );
@@ -839,7 +840,7 @@ impl Context<'_> {
             "code": code,
             "pseudocode_diff": lines,
             "decompilation": { "old": status_of(&old_text), "new": status_of(&new_text) },
-            "normalised": "In pseudocode lines, a matched function's address reads as its name (old build first) or fn_<pair>, an unmatched one as fn_unmatched, an address inside the function as L<n>, a string address as its quoted text, an address the function's instructions use (named, or a table plus an offset, which decompile prints as one number) as data_<n>, and an offset into a data name (&name + 0x10) that makes such an address as off_<n>, numbered by first use on each side; any other number stays as decompile prints it.",
+            "normalised": "In pseudocode lines, a matched function's address reads as its name (old build first) or fn_<pair>, an unmatched one as fn_unmatched, an address inside the function as L<n>, a string address as its quoted text, an address the function's instructions use (named, or a table plus an offset, which decompile prints as one number) as data_<n>, and an offset from the address of a data name or label (&name + 0x10) that makes such an address as off_<n>, numbered by first use on each side; a data address or offset whose place the code comparison lists as differing (another field or element) stays as decompile prints it; any other number stays as decompile prints it.",
         });
         if reply["pseudocode_diff"]["status"] != "complete" {
             reply["status"] = json!("partial");
