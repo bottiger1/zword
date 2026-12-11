@@ -46,7 +46,7 @@ use crate::store;
 
 /// Version of the model's content: bump when [`super::build`] or anything
 /// it reads changes what it computes.
-pub const MODEL_VERSION: u32 = 2;
+pub const MODEL_VERSION: u32 = 3;
 /// Version of a function's virtual-call record: bump when
 /// [`super::virtual_calls`] or the rows `present` renders change.
 pub const CALLS_VERSION: u32 = 7;
@@ -67,7 +67,15 @@ const KINDS: [&str; 6] = [
     "multiple",
     "virtual",
 ];
-const ENDS: [&str; 4] = ["non_code_word", "next_table", "slot_bound", "unreadable"];
+const ENDS: [&str; 7] = [
+    "non_code_word",
+    "next_table",
+    "slot_bound",
+    "unreadable",
+    "section_end",
+    "next_symbol",
+    "referenced",
+];
 
 fn hex_digest(parts: &[&str]) -> String {
     let mut hasher = Sha256::new();
