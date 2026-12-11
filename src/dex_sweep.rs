@@ -52,7 +52,7 @@ type ClaimedMethod = (usize, Option<File>);
 
 struct ClaimedMethods {
     rows: Vec<ClaimedMethod>,
-    _range_locks: Vec<File>,
+    _range_locks: Vec<sweep_results::RangeClaim>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
