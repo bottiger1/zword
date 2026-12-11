@@ -44,7 +44,7 @@
 //!   ones.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -269,6 +269,11 @@ struct Context<'a> {
     /// The types the stored header declares the parameters with, by
     /// register, once the header shows the prototype instead.
     stored_params: HashMap<String, String>,
+    /// The bytes of the `float` or `double` the signature returns in XMM0,
+    /// once the header shows the prototype.
+    float_result: Option<u64>,
+    /// The variables the text declares with an integer type only.
+    integer_vars: HashSet<String>,
 }
 
 /// The bytes of the integer the stored header of a function returns
@@ -336,6 +341,51 @@ fn struct_fields<'l>(lines: impl Iterator<Item = &'l str>) -> HashMap<String, Op
             .or_insert(Some(declared));
     }
     fields
+}
+
+/// The variables the text declares with an integer type
+/// (`uint64_t local_10, local_18;`, `uint128_t v1 = ...;`) and with no
+/// other.
+fn integer_vars<'l>(lines: impl Iterator<Item = &'l str>) -> HashSet<String> {
+    let mut integer = HashSet::new();
+    let mut other = HashSet::new();
+    for line in lines {
+        let Some(declaration) = line.trim().strip_suffix(';') else {
+            continue;
+        };
+        let Some((spelling, names)) = declaration.split_once(' ') else {
+            continue;
+        };
+        if spelling.contains(['(', '*']) || names.starts_with(['=', '*']) {
+            continue;
+        }
+        let names: Vec<&str> = match names.split_once(" = ") {
+            Some((name, _)) => vec![name],
+            None => names.split(", ").collect(),
+        };
+        if !names.iter().all(|name| is_identifier(name)) {
+            continue;
+        }
+        let integer_type = (spelling.starts_with("uint") || spelling.starts_with("int"))
+            && spelling.ends_with("_t");
+        for name in names {
+            if integer_type {
+                integer.insert(name.to_owned());
+            } else {
+                other.insert(name.to_owned());
+            }
+        }
+    }
+    integer.retain(|name| !other.contains(name));
+    integer
+}
+
+/// Whether `text` is one C identifier.
+fn is_identifier(text: &str) -> bool {
+    text.chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// The bytes of each frame slot and global the inferred-types layer names
@@ -458,6 +508,8 @@ pub(crate) fn apply(
         stated: HashMap::new(),
         typed_params: Vec::new(),
         stored_params: HashMap::new(),
+        float_result: None,
+        integer_vars: integer_vars(lines.iter().map(|line| line.text.as_str())),
         return_bytes: return_bytes(
             if function.is_empty() { lines } else { function }
                 .iter()
@@ -573,9 +625,11 @@ pub(crate) fn apply(
             && let Some(edit) = context.header(line, name.as_deref(), sig)
         {
             header_done = true;
+            context.float_result = context.float_result(sig);
             line_edits.push(edit);
         } else {
             context.line(line, &mut line_edits);
+            context.float_return(&line.text, &mut line_edits);
         }
         edits.push(line_edits);
     }
@@ -988,38 +1042,86 @@ impl Context<'_> {
     /// The argument register of each parameter of `signature` passed in
     /// one, with the parameter's index: a `float` or `double` in its XMM
     /// register on x86-64 (System V: the next one; Microsoft x64: the one
-    /// of its position).
+    /// of its position). On x86-64 a scalar passed on the stack is named
+    /// as the text names its entry slot (`stack_8`; Microsoft x64:
+    /// `stack_28` for the fifth), up to a parameter whose slot size is not
+    /// known.
     fn parameter_registers(&self, signature: &Signature) -> Vec<(&'static str, usize)> {
         const XMM: [&str; 8] = [
             "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+        ];
+        // The entry slots of the stack arguments, eight bytes apart.
+        const SYSV_STACK: [&str; 12] = [
+            "stack_8", "stack_10", "stack_18", "stack_20", "stack_28", "stack_30", "stack_38",
+            "stack_40", "stack_48", "stack_50", "stack_58", "stack_60",
+        ];
+        const WIN64_STACK: [&str; 12] = [
+            "stack_28", "stack_30", "stack_38", "stack_40", "stack_48", "stack_50", "stack_58",
+            "stack_60", "stack_68", "stack_70", "stack_78", "stack_80",
         ];
         let registers = store::argument_registers(&self.abi);
         let positional = self.abi.name.starts_with("win64") && !self.abi.name.contains("arm");
         let x86 = matches!(self.abi.name, "sysv-x86_64" | "win64");
         let mut next = 0;
         let mut next_float = 0;
+        // The next stack slot of a System V argument; None once a slot's
+        // size is not known.
+        let mut next_stack = Some(0usize);
         let mut out = Vec::new();
         for (index, (_, ty)) in signature.params.iter().enumerate() {
             let integer = integer_class(ty, &self.abi, &self.resolvers, 0);
             let slot = if positional { index } else { next };
+            let stripped = self.strip(ty);
+            let float_scalar = matches!(
+                stripped,
+                Ty::Base {
+                    encoding: Encoding::Float,
+                    size: 4 | 8,
+                    ..
+                }
+            );
+            let integer_scalar = integer
+                && matches!(
+                    stripped,
+                    Ty::Base { .. }
+                        | Ty::Pointer { .. }
+                        | Ty::Named {
+                            kind: DefKind::Enum,
+                            ..
+                        }
+                )
+                && self
+                    .size_of(&stripped)
+                    .is_some_and(|size| (1..=8).contains(&size));
+            // The stack slot of a scalar passed there.
+            let mut stack = |scalar: bool| -> Option<&'static str> {
+                if !x86 {
+                    return None;
+                }
+                if positional {
+                    return scalar
+                        .then(|| index.checked_sub(4).and_then(|k| WIN64_STACK.get(k)))
+                        .flatten()
+                        .copied();
+                }
+                let at = next_stack?;
+                if !scalar {
+                    next_stack = None;
+                    return None;
+                }
+                next_stack = Some(at + 1);
+                SYSV_STACK.get(at).copied()
+            };
             if !integer {
-                let scalar = matches!(
-                    self.strip(ty),
-                    Ty::Base {
-                        encoding: Encoding::Float,
-                        size: 4 | 8,
-                        ..
-                    }
-                );
-                if x86 && scalar {
+                if x86 && float_scalar {
                     let register = if positional {
-                        XMM[..4].get(index)
+                        XMM[..4].get(index).copied()
                     } else {
                         next_float += 1;
-                        XMM.get(next_float - 1)
+                        XMM.get(next_float - 1).copied()
                     };
-                    if let Some(register) = register {
-                        out.push((*register, index));
+                    if let Some(register) = register.or_else(|| stack(true)) {
+                        out.push((register, index));
                     }
                     continue;
                 }
@@ -1034,16 +1136,25 @@ impl Context<'_> {
                     }
                 );
                 if floating {
+                    // A long double: on the stack, of a size the slots
+                    // here do not step by.
+                    let _ = stack(false);
                     continue;
                 }
                 // A struct passed by value: later positions are unknown.
                 break;
             }
             next += 1;
-            let Some(register) = registers.get(slot) else {
-                break;
+            // An integer past the registers is on the stack; the floats
+            // after it still take the next XMM registers.
+            let Some(register) = registers
+                .get(slot)
+                .copied()
+                .or_else(|| stack(integer_scalar))
+            else {
+                continue;
             };
-            out.push((*register, index));
+            out.push((register, index));
         }
         out
     }
@@ -1358,7 +1469,10 @@ impl Context<'_> {
                     // converted where the value it holds would differ.
                     // A `float` or `double` the text reads as the bits of
                     // its register (`uint128_t xmm0`) is shown as its bits.
-                    if let Some(edit) = self.float_use(start, original, &shown) {
+                    if let Some(edit) = self.float_use(text, start, original, &shown)
+                        && edits.last().is_none_or(|last| last.end <= edit.start)
+                    {
+                        covered = edit.end;
                         edits.push(edit);
                         continue;
                     }
@@ -1466,14 +1580,146 @@ impl Context<'_> {
         })
     }
 
+    /// The bytes of the `float` or `double` `sig` returns in XMM0 under
+    /// an x86-64 convention.
+    fn float_result(&self, sig: &Signature) -> Option<u64> {
+        if !matches!(self.abi.name, "sysv-x86_64" | "win64") {
+            return None;
+        }
+        match self.strip(sig.ret.as_ref()?) {
+            Ty::Base {
+                encoding: Encoding::Float,
+                size: size @ (4 | 8),
+                ..
+            } => Some(u64::from(size)),
+            _ => None,
+        }
+    }
+
+    /// The edits that make `return` in a function whose prototype returns
+    /// a `float` or `double` return that value, where the stored text
+    /// returns the bits of XMM0 as an integer: the value whose bits it
+    /// takes (`return /*double*/ __double_bits(d + 0.5);` is
+    /// `return d + 0.5;`), the value of the bits an integer variable holds
+    /// (`return __double_from_bits(local_28);`), or the parameter the
+    /// register holds. Any other returned expression is left as it is.
+    fn float_return(&self, text: &str, edits: &mut Vec<LineEdit>) {
+        let Some(size) = self.float_result else {
+            return;
+        };
+        let (bits, from_bits) = if size == 4 {
+            ("__float_bits(", "__float_from_bits(")
+        } else {
+            ("__double_bits(", "__double_from_bits(")
+        };
+        let indent = text.len() - text.trim_start().len();
+        if !text[indent..].starts_with("return ") {
+            return;
+        }
+        let mut at = indent + "return ".len();
+        if text[at..].starts_with("/*?*/ ") {
+            at += "/*?*/ ".len();
+        }
+        // The notes on the returned register: `/*double*/ `, `/*xmm0*/ `.
+        let notes = at;
+        while let Some(note) = text[at..].strip_prefix("/*")
+            && let Some(close) = note.find("*/ ")
+            && (matches!(&note[..close], "float" | "double")
+                || note[..close]
+                    .strip_prefix("xmm")
+                    .is_some_and(|n| n.parse::<u8>().is_ok()))
+        {
+            at += close + "/**/ ".len();
+        }
+        let Some(semi) = text.trim_end().strip_suffix(';').map(str::len) else {
+            return;
+        };
+        if semi <= at {
+            return;
+        }
+        let expression = &text[at..semi];
+        let edit = |start: usize, end: usize, new: String| LineEdit {
+            start,
+            end,
+            text: new,
+            kind: "return",
+            was: text[start..end].to_owned(),
+        };
+        let wrapped = expression.strip_prefix(bits).is_some_and(|inner| {
+            let mut depth = 1usize;
+            for (index, c) in inner.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return index + 1 == inner.len();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        });
+        let float_param = self.typed_params.contains(&expression)
+            && (expression.starts_with("xmm") || expression.starts_with("stack_"))
+            && self.vars.get(expression).is_some_and(|var| {
+                matches!(
+                    self.strip(&var.ty),
+                    Ty::Base { encoding: Encoding::Float, size: param, .. } if u64::from(param) == size
+                )
+            });
+        let added = if wrapped {
+            vec![
+                edit(notes, at + bits.len(), String::new()),
+                edit(semi - 1, semi, String::new()),
+            ]
+        } else if float_param {
+            // The parameter replaces the stored register and its edit.
+            edits.retain(|other| other.end <= at || other.start >= semi);
+            vec![edit(notes, semi, self.display(expression))]
+        } else if self.integer_vars.contains(expression) {
+            vec![
+                edit(notes, at, from_bits.to_owned()),
+                edit(semi, semi, ")".to_owned()),
+            ]
+        } else {
+            return;
+        };
+        let overlaps = |a: &LineEdit, b: &LineEdit| {
+            if a.start == a.end {
+                b.start < a.start && a.start < b.end
+            } else if b.start == b.end {
+                a.start < b.start && b.start < a.end
+            } else {
+                a.start < b.end && b.start < a.end
+            }
+        };
+        if added
+            .iter()
+            .any(|new| edits.iter().any(|old| overlaps(new, old)))
+        {
+            return;
+        }
+        edits.extend(added);
+        edits.sort_by_key(|edit| (edit.start, edit.end));
+    }
+
     /// The edit that shows the typed `float` or `double` parameter `ident`
     /// (an XMM register) at `start` as the bits of `shown`, converted to
     /// the integer type the stored text declares the register with, where
     /// the text reads the register as bits (`uint128_t xmm0`):
     /// `(uint32_t)((uint128_t)__float_bits(f)) >> 0x17`. Where the stored
     /// text declares it as the value (`float xmm0`), the name alone is it.
-    fn float_use(&self, start: usize, ident: &str, shown: &str) -> Option<LineEdit> {
-        if !self.typed_params.contains(&ident) || !ident.starts_with("xmm") {
+    /// Where it declares a vector (`__m128 xmm0`), the low lane read as a
+    /// scalar is the name (`_mm_cvtss_f32(xmm0)` is `f`), and the register
+    /// read whole is the value in a vector whose other lanes are zero
+    /// (`_mm_movemask_ps(_mm_set_ss(f))`): the convention leaves them
+    /// unspecified, so the text claims nothing for them.
+    fn float_use(&self, text: &str, start: usize, ident: &str, shown: &str) -> Option<LineEdit> {
+        if !self.typed_params.contains(&ident)
+            || !(ident.starts_with("xmm") || ident.starts_with("stack_"))
+        {
             return None;
         }
         let ty = self.strip(&self.vars.get(ident)?.ty);
@@ -1491,12 +1737,61 @@ impl Context<'_> {
             _ => return None,
         };
         let spelled = self.stored_params.get(ident)?;
+        let end = start + ident.len();
+        // A stack slot read as the value: `*(double*)&stack_28`.
+        let lane = if bits == "__float_bits" {
+            "*(float*)&"
+        } else {
+            "*(double*)&"
+        };
+        if text[..start].ends_with(lane) {
+            return Some(LineEdit {
+                start: start - lane.len(),
+                end,
+                text: shown.to_owned(),
+                kind: "parameter",
+                was: text[start - lane.len()..end].to_owned(),
+            });
+        }
+        if let Some(vector) = spelled.strip_prefix("__m128") {
+            let float = bits == "__float_bits";
+            let (scalar, set) = if float {
+                ("_mm_cvtss_f32(", "_mm_set_ss")
+            } else {
+                ("_mm_cvtsd_f64(", "_mm_set_sd")
+            };
+            if text[..start].ends_with(scalar) && text[end..].starts_with(')') {
+                return Some(LineEdit {
+                    start: start - scalar.len(),
+                    end: end + 1,
+                    text: shown.to_owned(),
+                    kind: "parameter",
+                    was: text[start - scalar.len()..end + 1].to_owned(),
+                });
+            }
+            let value = format!("{set}({shown})");
+            let text = match (vector, float) {
+                ("", true) | ("d", false) => value,
+                ("", false) => format!("_mm_castpd_ps({value})"),
+                ("d", true) => format!("_mm_castps_pd({value})"),
+                ("i", true) => format!("_mm_castps_si128({value})"),
+                ("i", false) => format!("_mm_castpd_si128({value})"),
+                _ => return None,
+            };
+            return Some(LineEdit {
+                start,
+                end,
+                text,
+                kind: "parameter",
+                was: ident.to_owned(),
+            });
+        }
         if !matches!(self.read_of(spelled)?, Read::Integer { .. }) {
             return None;
         }
         Some(LineEdit {
             start,
-            end: start + ident.len(),
+            end,
             text: format!("(({spelled}){bits}({shown}))"),
             kind: "parameter",
             was: ident.to_owned(),
@@ -3545,6 +3840,183 @@ mod tests {
             .unwrap();
             assert_eq!(edited(texts, &applied), expected, "{texts:?}");
         }
+    }
+
+    /// The texts of `cases` under the signatures `prototypes` of `abi`.
+    fn typed_texts(abi: Abi, prototypes: &[(&str, &str)], cases: &[(u64, &[&str], &[&str])]) {
+        let mut set = set();
+        if abi.name != Abi::SYSV_X86_64.name {
+            set.insert_for_tests(
+                store::CONFIG,
+                store::CONFIG_KEY,
+                entry(store::config_value(&abi, Platform::Windows, "pe", "x86_64")),
+            );
+        }
+        for (entry_key, prototype) in prototypes {
+            let (name, sig) = c::parse_prototype(
+                prototype,
+                &abi,
+                &crate::types::store::SetResolver::new(&set),
+            )
+            .unwrap();
+            set.insert_for_tests(
+                store::SIGNATURE,
+                entry_key,
+                entry(store::signature_to_json(Some(&name), &sig, store::DECLARED)),
+            );
+        }
+        for (address, texts, expected) in cases {
+            let lines: Vec<SourceLine> = texts
+                .iter()
+                .map(|text| crate::types::flow::tests::stored(text, None))
+                .collect();
+            let applied = apply(
+                &set,
+                &"a".repeat(64),
+                *address,
+                &"b".repeat(64),
+                &lines,
+                &[],
+                &lines,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(edited(texts, &applied), *expected, "{texts:?}");
+        }
+    }
+
+    /// A function whose prototype returns a `float` or `double` returns
+    /// the value: the one whose bits the stored text returns, the value of
+    /// the bits an integer variable holds, or the parameter the register
+    /// holds. A returned call is left as it is.
+    #[test]
+    fn a_typed_float_result_is_returned_as_its_value() {
+        typed_texts(
+            Abi::SYSV_X86_64,
+            &[
+                ("0x2000", "double one(double d)"),
+                ("0x3000", "double sel(double a, double b, long k)"),
+                ("0x4000", "float same(float f)"),
+                ("0x5000", "double pass(double d)"),
+            ],
+            &[
+                (
+                    0x2000,
+                    &[
+                        "uint64_t sub_2000(double xmm0) {",
+                        "    return /*double*/ __double_bits(xmm0 + 0.5 /* 0x3000 */);",
+                        "}",
+                    ],
+                    &["    return d + 0.5 /* 0x3000 */;", "}"],
+                ),
+                (
+                    0x3000,
+                    &[
+                        "uint64_t sub_3000(uint8_t rdi, uint128_t xmm0, uint128_t xmm1) {",
+                        "    uint128_t v1;",
+                        "    v1 = xmm1;",
+                        "    return /*?*/ /*xmm0*/ v1;",
+                        "}",
+                    ],
+                    &[
+                        "    uint128_t v1;",
+                        "    v1 = ((uint128_t)__double_bits(b));",
+                        "    return /*?*/ __double_from_bits(v1);",
+                        "}",
+                    ],
+                ),
+                (
+                    0x4000,
+                    &[
+                        "uint64_t sub_4000(uint128_t xmm0) {",
+                        "    return /*float*/ xmm0;",
+                        "}",
+                    ],
+                    &["    return f;", "}"],
+                ),
+                (
+                    0x5000,
+                    &[
+                        "uint64_t sub_5000(double xmm0) {",
+                        "    return /*?*/ sub_2000(xmm0);",
+                        "}",
+                    ],
+                    &["    return /*?*/ one(d);", "}"],
+                ),
+            ],
+        );
+    }
+
+    /// A `float` parameter the stored text declares as a vector register:
+    /// its low lane read as a scalar is the parameter, the register read
+    /// whole the parameter in a vector of zero lanes; parameters passed on
+    /// the stack are named, and floats after an integer that went to the
+    /// stack still take the next XMM registers (System V), or their
+    /// position's slot (Microsoft x64).
+    #[test]
+    fn vector_and_stack_parameters_are_named() {
+        typed_texts(
+            Abi::SYSV_X86_64,
+            &[
+                ("0x6000", "long both(float f)"),
+                (
+                    "0x7000",
+                    "long mix7(long a, long b, long c, long d, long e, long f, double x, long g, \
+                     double y)",
+                ),
+            ],
+            &[
+                (
+                    0x6000,
+                    &[
+                        "uint64_t sub_6000(__m128 xmm0) {",
+                        "    return (uint64_t)((uint32_t)_mm_movemask_ps(xmm0) & 1) + \
+                         (uint64_t)(int64_t)_mm_cvtss_f32(xmm0);",
+                        "}",
+                    ],
+                    &[
+                        "    return (uint64_t)((uint32_t)_mm_movemask_ps(_mm_set_ss(f)) & 1) + \
+                         (uint64_t)(int64_t)f;",
+                        "}",
+                    ],
+                ),
+                (
+                    0x7000,
+                    &[
+                        "uint64_t sub_7000(uint64_t rdi, uint64_t rsi, uint64_t rdx, uint64_t rcx, \
+                         uint64_t r8, uint64_t r9, uint64_t stack_8, double xmm0, double xmm1) {",
+                        "    return (uint64_t)(int64_t)(xmm1 * 5.0) + stack_8 * 8;",
+                        "}",
+                    ],
+                    &[
+                        "    return (uint64_t)(int64_t)(y * 5.0) + (uint64_t)g * 8;",
+                        "}",
+                    ],
+                ),
+            ],
+        );
+        typed_texts(
+            Abi::WIN64,
+            &[(
+                "0x8000",
+                "long long mix(long long a, long long b, long long c, long long d, long long e, \
+                 double x)",
+            )],
+            &[(
+                0x8000,
+                &[
+                    "uint64_t sub_8000(uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9, \
+                     uint64_t stack_28, uint64_t stack_30) {",
+                    "    return stack_28 * 8 + (uint64_t)(int64_t)(*(double*)&stack_30 * 3.0);",
+                    "}",
+                ],
+                &[
+                    "    return (uint64_t)e * 8 + (uint64_t)(int64_t)(x * 3.0);",
+                    "}",
+                ],
+            )],
+        );
     }
 
     /// Accesses through a variable the text declares as a typed pointer
