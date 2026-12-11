@@ -145,8 +145,9 @@ pub(crate) struct Resolver<'a> {
     pub index: &'a FunctionIndex,
     /// Import names by slot address.
     pub imports_at: HashMap<u64, &'a str>,
-    /// Data names the tables give, as (address, name hash), by address.
-    data_names: Vec<(u64, u64)>,
+    /// Data names the tables give, as (address, name hash, name), by
+    /// address.
+    data_names: Vec<(u64, u64, &'a str)>,
 }
 
 /// Furthest a reference may lie past a data name and still be read as an
@@ -164,7 +165,7 @@ impl<'a> Resolver<'a> {
             }
             if name.kind == NameKind::Data && name.inferred_from.is_none() && !name.name.is_empty()
             {
-                data_names.push((name.address, name_hash(name.name)));
+                data_names.push((name.address, name_hash(name.name), name.name));
             }
         }
         data_names.sort_unstable();
@@ -181,13 +182,29 @@ impl<'a> Resolver<'a> {
     /// before it, and the offset into that place.
     pub fn data_name_key(&self, target: u64) -> Option<u64> {
         let at = self.data_names.partition_point(|row| row.0 <= target);
-        let (address, name) = *self.data_names.get(at.checked_sub(1)?)?;
+        let (address, name, _) = *self.data_names.get(at.checked_sub(1)?)?;
         (target - address < MAX_DATA_SPAN).then(|| {
             let mut hash = Hash::new(b'D');
             hash.u64(name);
             hash.u64(target - address);
             hash.finish()
         })
+    }
+
+    /// A data address as the name the tables give the place at or before
+    /// it and the offset into it, then the address.
+    pub fn data_label(&self, target: u64) -> String {
+        let at = self.data_names.partition_point(|row| row.0 <= target);
+        match at.checked_sub(1).and_then(|at| self.data_names.get(at)) {
+            Some((address, _, name)) if target - address < MAX_DATA_SPAN => {
+                if target == *address {
+                    format!("{name} (0x{target:x})")
+                } else {
+                    format!("{name}+0x{:x} (0x{target:x})", target - address)
+                }
+            }
+            _ => format!("0x{target:x}"),
+        }
     }
 
     /// How a reference to a place that is no function, import or string
@@ -198,12 +215,13 @@ impl<'a> Resolver<'a> {
             Some(width) => self.features.place_at(target, width),
             None => self.features.place_any(target),
         };
-        if let Some(place) = place {
-            PlaceKind::ReadOnly(place)
-        } else if let Some(key) = use_names.then(|| self.data_name_key(target)).flatten() {
-            PlaceKind::Named(key)
-        } else {
-            PlaceKind::Plain
+        let initial = match place {
+            Some(place) if !place.writable => return PlaceKind::ReadOnly(place),
+            place => place,
+        };
+        match use_names.then(|| self.data_name_key(target)).flatten() {
+            Some(key) => PlaceKind::Named(key, initial),
+            None => PlaceKind::Plain(initial),
         }
     }
 
@@ -267,17 +285,32 @@ pub(crate) enum PlaceKind<'a> {
     /// name before it (the tables give no sizes, so the nearest name may
     /// belong to another object).
     ReadOnly(&'a Place),
-    /// By the data name the tables give and the offset into it.
-    Named(u64),
-    /// By where the pairing maps it (see [`DataMap`]).
-    Plain,
+    /// Writable data by the data name the tables give and the offset into
+    /// it, and by its initial bytes.
+    Named(u64, Option<&'a Place>),
+    /// Writable data by where the pairing maps it (see [`DataMap`]), and
+    /// by its initial bytes.
+    Plain(Option<&'a Place>),
+}
+
+/// Whether two writable places start with the same bytes. A place the
+/// table has no row for holds nothing to compare.
+fn same_initial(left: Option<&Place>, right: Option<&Place>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => {
+            left.content == right.content && left.pointer_count == right.pointer_count
+        }
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// Where the places of the old build lie in the new one, learnt from the
 /// pairs whose instructions are the same: their references to places that
-/// are neither read-only nor named, taken in order, are votes. A place
-/// with no vote from other pairs is placed by the nearest place that two
-/// pairs agree on, at the same distance.
+/// are neither read-only nor named, taken in order, are votes, when both
+/// places start with the same bytes. A place with no vote from other pairs
+/// is placed by the nearest place that two pairs agree on, at the same
+/// distance; two places that map onto each other place nothing.
 pub(crate) struct DataMap {
     /// Old place to (new place, pair) votes, one per pair.
     votes: HashMap<u64, Vec<(u64, u32)>>,
@@ -315,15 +348,16 @@ impl DataMap {
                 }
                 if old.identity(l.kind, l.target) != Identity::Other
                     || new.identity(r.kind, r.target) != Identity::Other
-                    || !matches!(
-                        old.place(l.target, Some(l.width), use_names),
-                        PlaceKind::Plain
-                    )
-                    || !matches!(
-                        new.place(r.target, Some(r.width), use_names),
-                        PlaceKind::Plain
-                    )
                 {
+                    continue;
+                }
+                let (PlaceKind::Plain(left_place), PlaceKind::Plain(right_place)) = (
+                    old.place(l.target, Some(l.width), use_names),
+                    new.place(r.target, Some(r.width), use_names),
+                ) else {
+                    continue;
+                };
+                if !same_initial(left_place, right_place) {
                     continue;
                 }
                 let list = votes.entry(l.target).or_default();
@@ -332,6 +366,10 @@ impl DataMap {
                 }
             }
         }
+        Self::from_votes(votes)
+    }
+
+    fn from_votes(votes: HashMap<u64, Vec<(u64, u32)>>) -> Self {
         let mut anchors = BTreeMap::new();
         for (place, list) in &votes {
             if let Some((target, count)) = Self::winner(list, None)
@@ -339,6 +377,14 @@ impl DataMap {
             {
                 anchors.insert(*place, target);
             }
+        }
+        let crossed: Vec<u64> = anchors
+            .iter()
+            .filter(|(place, target)| place != target && anchors.get(*target) == Some(*place))
+            .map(|(place, _)| *place)
+            .collect();
+        for place in crossed {
+            anchors.remove(&place);
         }
         Self { votes, anchors }
     }
@@ -406,28 +452,40 @@ impl KeyContext<'_, '_> {
     /// A place that is no function, import or string. A plain place of the
     /// old build that the map cannot place gets a key no new place has.
     fn place(&self, target: u64, width: Option<u8>, depth: u32) -> (u8, u64) {
-        match self.resolver.place(target, width, self.use_names) {
-            PlaceKind::ReadOnly(place) => {
-                let mut hash = Hash::new(b'R');
-                hash.u64(place.content);
-                for pointee in self.resolver.features.pointers_of(place) {
-                    let (tag, value) = if depth == 0 {
-                        self.pointee(*pointee)
-                    } else {
-                        (0, 0)
-                    };
-                    hash.byte(tag);
-                    hash.u64(value);
-                }
-                (7, hash.finish())
-            }
-            PlaceKind::Named(key) => (6, key),
-            PlaceKind::Plain if !self.is_old => (5, target),
-            PlaceKind::Plain => match self.map.mapped(target, self.exclude) {
-                Some(mapped) => (5, mapped),
-                None => (9, target),
+        let (tag, key, initial) = match self.resolver.place(target, width, self.use_names) {
+            PlaceKind::ReadOnly(place) => (7, 0, place),
+            PlaceKind::Named(key, initial) => match initial {
+                Some(initial) => (6, key, initial),
+                None => return (6, key),
             },
+            PlaceKind::Plain(initial) => {
+                let at = if !self.is_old {
+                    target
+                } else {
+                    match self.map.mapped(target, self.exclude) {
+                        Some(mapped) => mapped,
+                        None => return (9, target),
+                    }
+                };
+                match initial {
+                    Some(initial) => (5, at, initial),
+                    None => return (5, at),
+                }
+            }
+        };
+        let mut hash = Hash::new(b'R');
+        hash.u64(key);
+        hash.u64(initial.content);
+        for pointee in self.resolver.features.pointers_of(initial) {
+            let (tag, value) = if depth == 0 {
+                self.pointee(*pointee)
+            } else {
+                (0, 0)
+            };
+            hash.byte(tag);
+            hash.u64(value);
         }
+        (tag, hash.finish())
     }
 
     fn pointee(&self, target: u64) -> (u8, u64) {
@@ -1351,7 +1409,7 @@ fn classify(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::HashMap;
 
     use super::DataMap;
 
@@ -1360,18 +1418,7 @@ mod tests {
         for (old, new, pair) in votes {
             list.entry(*old).or_default().push((*new, *pair));
         }
-        let mut anchors = BTreeMap::new();
-        for (place, rows) in &list {
-            if let Some((target, count)) = DataMap::winner(rows, None)
-                && count >= 2
-            {
-                anchors.insert(*place, target);
-            }
-        }
-        DataMap {
-            votes: list,
-            anchors,
-        }
+        DataMap::from_votes(list)
     }
 
     #[test]
@@ -1414,5 +1461,20 @@ mod tests {
         assert_eq!(map.mapped(0x4ff0, Some(9)), Some(0x8ff0));
         // Too far from every anchor: unplaced.
         assert_eq!(map.mapped(0x5000 + 0x20000, Some(9)), None);
+    }
+
+    #[test]
+    fn two_places_that_map_onto_each_other_place_no_neighbour() {
+        // 0x5000 and 0x5004 trade places; 0x5010 is read only by pair 9.
+        let map = map(&[
+            (0x5000, 0x5004, 1),
+            (0x5000, 0x5004, 2),
+            (0x5004, 0x5000, 3),
+            (0x5004, 0x5000, 4),
+            (0x5010, 0x5010, 9),
+        ]);
+        assert_eq!(map.mapped(0x5010, Some(9)), None);
+        // A third pair still places the swapped places by its vote.
+        assert_eq!(map.mapped(0x5000, Some(1)), Some(0x5004));
     }
 }
