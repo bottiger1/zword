@@ -18,3 +18,8 @@ for o in O0 O2; do
     strip -o places_${o}_${e}_s.elf places_${o}_$e.elf
   done
 done
+# A shared library mapped from 0 that compares with a mapped number.
+for e in base bound; do
+  zig cc -target x86_64-linux-gnu -O2 -fPIC -shared -nostdlib -g0 -Wl,--build-id=none -DEDIT_$e \
+    -o bounds_$e.so bounds.c
+done

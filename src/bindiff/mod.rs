@@ -731,6 +731,7 @@ impl Context<'_> {
                     &pairs,
                     &old_side,
                     &new_side,
+                    request.isa,
                     left,
                     right,
                     self.request.offset,
