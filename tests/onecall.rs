@@ -7958,6 +7958,125 @@ fn loaded_types_take_precedence_over_inferred_class_layouts() {
     assert!(header.contains("struct Class_Box {"), "{header}");
 }
 
+/// `tests/fixtures/class_names` (see its README): a class whose RTTI name
+/// spells its template arguments otherwise than the debug information
+/// (`64u` and `64`, `long` and `long int`) gets the loaded layout of that
+/// type, imported types-only. Two instances the debug information names
+/// alike (`Pick<64>`, kept as `Pick<64>` and `Pick<64>#2`) give neither
+/// class a layout.
+#[test]
+fn loaded_types_match_classes_by_canonical_names() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_names");
+    let bytes = fs::read(dir.join("names.so")).unwrap();
+    let cold = Cold::new("onecall-class-names", &bytes);
+    let store = cold.store("store");
+    let debug = dir.join("names.debug");
+    ok(&store, &["import", cold.path.as_str()]);
+    let loaded = ok(
+        &store,
+        &[
+            "types-load",
+            &cold.binary_id,
+            debug.to_str().unwrap(),
+            "--types-only",
+        ],
+    );
+    // Partial: the second `Pick<64>` is kept as `Pick<64>#2`.
+    assert_eq!(loaded["status"], "partial", "{loaded}");
+    assert!(
+        loaded.to_string().contains("kept as Pick<64>#2"),
+        "{loaded}"
+    );
+    sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+    let fits = |class: &str, loaded: &str| {
+        ["debug_info", "debug_info_forced"].iter().any(|source| {
+            header.contains(&format!(
+                "// {class}: the loaded type {loaded} gives its layout ({source}); no structure \
+                 is inferred"
+            ))
+        })
+    };
+    for (class, loaded) in [
+        ("Ring<unsigned int, 64u>", "Ring<unsigned int, 64>"),
+        ("Ring<long, 8u>", "Ring<long int, 8>"),
+        ("Box<int, 4>", "Box<int, 4>"),
+        ("Wide", "Wide"),
+        ("Kid", "Kid"),
+        ("Over", "Over"),
+    ] {
+        assert!(fits(class, loaded), "{class}: {header}");
+    }
+    for class in ["Pick<64>", "Pick<64u>"] {
+        assert!(!fits(class, "Pick<64>"), "{class}: {header}");
+        assert!(
+            header.contains(&format!(
+                "// {class}: the loaded types Pick<64>, Pick<64>#2 share its name; neither is \
+                 chosen, and its structure is inferred"
+            )),
+            "{class}: {header}"
+        );
+    }
+    for class in ["Pick_64", "Pick_64u"] {
+        assert!(
+            header.contains(&format!("struct Class_{class} {{")),
+            "{class}: {header}"
+        );
+    }
+    for class in ["Ring", "Box", "Wide", "Kid", "Over"] {
+        assert!(
+            !header.contains(&format!("struct Class_{class}")),
+            "{class}: {header}"
+        );
+    }
+}
+
+/// A loaded type of a class's name that the class's accesses contradict (a
+/// declared `Wide` smaller than the bytes its methods read, an `Over` with
+/// a `long` where 2 bytes are read in its middle) gives neither the class
+/// nor a derived class its layout: the inferred structures stay, and the
+/// text says which access does not fit.
+#[test]
+fn loaded_types_the_accesses_contradict_give_no_layout() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_names");
+    let bytes = fs::read(dir.join("names.so")).unwrap();
+    let cold = Cold::new("onecall-class-misfits", &bytes);
+    let store = cold.store("store");
+    ok(&store, &["import", cold.path.as_str()]);
+    for declared in [
+        "struct Wide { void *vtable; long a; };",
+        "struct Over { void *vtable; long v; long tail; };",
+    ] {
+        let defined = ok(&store, &["types-define", &cold.binary_id, "--c", declared]);
+        assert_eq!(defined["status"], "applied", "{defined}");
+    }
+    let rows = sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+    for line in [
+        "// Wide: the loaded type Wide (declared) does not fit: 8 bytes at 0x10 reach past its \
+         0x10 bytes; its structure is inferred",
+        "// Over: the loaded type Over (declared) does not fit: 2 bytes at 0xa start inside its \
+         member at 0x8; its structure is inferred",
+        "Wide at 0x0 (the loaded type Wide (declared) does not fit: 8 bytes at 0x10 reach past \
+         its 0x10 bytes; its structure is inferred)",
+    ] {
+        assert!(header.contains(line), "{line}: {header}");
+    }
+    assert!(!header.contains("gives its layout"), "{header}");
+    for class in ["Wide", "Over", "Kid"] {
+        assert!(
+            header.contains(&format!("struct Class_{class} {{")),
+            "{class}: {header}"
+        );
+    }
+    let texts: String = rows.iter().map(|row| row.2.as_str()).collect();
+    assert!(
+        texts.contains("the loaded type Wide (declared) does not fit"),
+        "{texts}"
+    );
+    assert!(!texts.contains("gives its layout"), "{texts}");
+}
+
 /// `tests/fixtures/class_fields` (see its README): one structure per
 /// class, from the fields all of its methods (and its bases' and derived
 /// classes') use through `this`, on ELF and on PE.
