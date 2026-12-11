@@ -881,6 +881,14 @@ def translate(text, proto, target, index, protos, syms, renames=None):
             value = span.group(1).strip()
             if re.match(r"t1c_\w+\(", value) and zt.matching(value, value.index("(")) == len(value) - 1:
                 return f"return ({value}, (uint128_t)t1_last_xmm0);"
+            # A Microsoft x64 call through a pointer keeps what the callee
+            # left in XMM0 too (`t1_ms_icall` in runner.c).
+            call = value
+            while call.startswith("(") and zt.matching(call, 0) == len(call) - 1:
+                call = call[1:-1].strip()
+            if (target == "windows" and re.match(r"zr_icall\(", call)
+                    and zt.matching(call, call.index("(")) == len(call) - 1):
+                return f"return ({call}, (uint128_t)t1_last_xmm0);"
             return f"return T1_LANE({value});"
         body = zt.sub_code(r"\breturn\b([^;]*[^;\s][^;]*);", lane, body)
     returns = re.findall(r"\breturn\b([^;]*);", zt.mask_strings(body))

@@ -65,16 +65,52 @@ void zr_stop(const char *reason) {
     _exit(3);
 }
 
+/* A Microsoft x64 call of `target` with the eight argument words `v`: each
+ * of the first four in both its integer and its XMM register (the
+ * convention passes a position in one of them, so the callee reads the
+ * one its parameter takes), the rest on the stack above the home space.
+ * What the callee leaves in RAX and XMM0 is kept as the last call's
+ * results. */
+zr_u64 t1_ms_icall(zr_u64 target, const zr_u64 *v);
+__asm__(".text\n"
+        ".globl t1_ms_icall\n"
+        ".type t1_ms_icall, @function\n"
+        "t1_ms_icall:\n"
+        "    push %rbp\n"
+        "    mov %rsp, %rbp\n"
+        "    sub $0x50, %rsp\n"
+        "    mov %rdi, %r11\n"
+        "    mov 0x20(%rsi), %rax\n"
+        "    mov %rax, 0x20(%rsp)\n"
+        "    mov 0x28(%rsi), %rax\n"
+        "    mov %rax, 0x28(%rsp)\n"
+        "    mov 0x30(%rsi), %rax\n"
+        "    mov %rax, 0x30(%rsp)\n"
+        "    mov 0x38(%rsi), %rax\n"
+        "    mov %rax, 0x38(%rsp)\n"
+        "    mov 0x00(%rsi), %rcx\n"
+        "    movq %rcx, %xmm0\n"
+        "    mov 0x08(%rsi), %rdx\n"
+        "    movq %rdx, %xmm1\n"
+        "    mov 0x10(%rsi), %r8\n"
+        "    movq %r8, %xmm2\n"
+        "    mov 0x18(%rsi), %r9\n"
+        "    movq %r9, %xmm3\n"
+        "    call *%r11\n"
+        "    mov %rax, t1_last_rax(%rip)\n"
+        "    movdqu %xmm0, t1_last_xmm0(%rip)\n"
+        "    leave\n"
+        "    ret\n"
+        ".size t1_ms_icall, .-t1_ms_icall\n");
+
 /* A call through a pointer the text makes (`(*e)(args)`): the image's
- * convention, integer arguments. */
+ * convention, integer arguments (under Microsoft x64 also in the XMM
+ * register of each position, see `t1_ms_icall`). */
 zr_u64 zr_icall(zr_u64 target, zr_u64 n, const zr_u64 *a) {
     zr_u64 v[8] = {0};
     for (zr_u64 i = 0; i < n && i < 8; i++) v[i] = a[i + 1];
     if (n > 8) zr_stop("indirect call with more than 8 arguments");
-    if (zr_abi == ZR_ABI_MS) {
-        typedef zr_u64 __attribute__((ms_abi)) (*msfn)(zr_u64, zr_u64, zr_u64, zr_u64, zr_u64, zr_u64, zr_u64, zr_u64);
-        return ((msfn)target)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
-    }
+    if (zr_abi == ZR_ABI_MS) return t1_ms_icall(target, v);
     typedef zr_u64 (*fn)(zr_u64, zr_u64, zr_u64, zr_u64, zr_u64, zr_u64, zr_u64, zr_u64);
     return ((fn)target)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
 }

@@ -37,7 +37,6 @@ finding argfwd.c windows O0 c_w32 return
 finding argfwd.c windows O0 c_w32b return
 finding argfwd.c windows O0 i_d return_register
 finding argfwd.c windows O0 i_d2 return_register
-finding argfwd.c windows O0 i_dn return
 finding argfwd.c windows O0 p2_d_plain return
 finding argfwd.c windows O1 c_w32 return
 finding argfwd.c windows O1 c_w32b return
@@ -195,11 +194,8 @@ finding fltpos.c windows O0 f_shift return_register
 finding fltpos.c windows O0 f_shift_select return_register
 finding fltpos.c windows O0 f_shift_some return_register
 finding fltpos.c windows O0 f_two return_register
-finding fltpos.c windows O0 n_ptrf return
 finding fltpos.c windows O1 f_between return
-finding fltpos.c windows O1 f_cond_call return
 finding fltpos.c windows O2 f_between return
-finding fltpos.c windows O2 f_cond_call return
 finding ordered.c linux O1 fo_not_lt_not_gt return
 finding ordered.c linux O1 fo_not_lt_not_gt_d return
 finding ordered.c linux O2 fo_not_lt_not_gt return
@@ -391,7 +387,7 @@ outcome argalias.c windows O2 kk6 complete inputs=42 emulator_stopped=2 62a86926
 outcome argalias.c windows O2 s_call partial/partial inputs=42 return=42 3f8f6dab4f49
 outcome argalias.c windows O2 s_ptr complete inputs=42 all-ok ce8f896109c4
 outcome argalias.c windows O2 setp complete inputs=16 all-ok ce8f896109c4
-outcome argfwd.c linux O0 i_d complete inputs=42 return=42 5cfb0c018106
+outcome argfwd.c linux O0 i_d complete inputs=42 return=42 322cd7a4ce3f
 outcome argfwd.c linux O0 i_d2 complete inputs=42 return=37 b32e205dfabf
 outcome argfwd.c linux O0 i_dn complete inputs=42 return=42 821f8f056aba
 outcome argfwd.c linux O0 kd complete inputs=42 all-ok ce8f896109c4
@@ -454,7 +450,7 @@ outcome argfwd.c windows O0 fw complete/not-run inputs=42 emulator_stopped=2 62a
 outcome argfwd.c windows O0 fw7 complete/not-run inputs=42 emulator_stopped=2 62a869268ed8
 outcome argfwd.c windows O0 i_d complete/not-run inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O0 i_d2 complete/not-run inputs=42 all-ok ce8f896109c4
-outcome argfwd.c windows O0 i_dn complete inputs=42 return=42 821f8f056aba
+outcome argfwd.c windows O0 i_dn complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O0 kd complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O0 kd2 complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O0 kk6 complete inputs=42 emulator_stopped=2 62a869268ed8
@@ -486,7 +482,7 @@ outcome argfwd.c windows O1 fw complete/not-run inputs=42 emulator_stopped=2 62a
 outcome argfwd.c windows O1 fw7 complete/not-run inputs=42 emulator_stopped=2 62a869268ed8
 outcome argfwd.c windows O1 i_d partial/partial/not-run inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O1 i_d2 complete/not-run inputs=42 all-ok ce8f896109c4
-outcome argfwd.c windows O1 i_dn partial/partial inputs=42 return=42 821f8f056aba
+outcome argfwd.c windows O1 i_dn partial/partial inputs=42 return=42 4f539ff69330
 outcome argfwd.c windows O1 kd complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O1 kd2 complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O1 kk6 complete inputs=42 emulator_stopped=2 62a869268ed8
@@ -518,7 +514,7 @@ outcome argfwd.c windows O2 fw complete/not-run inputs=42 emulator_stopped=2 62a
 outcome argfwd.c windows O2 fw7 complete/not-run inputs=42 emulator_stopped=2 62a869268ed8
 outcome argfwd.c windows O2 i_d partial/partial/not-run inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O2 i_d2 complete/not-run inputs=42 all-ok ce8f896109c4
-outcome argfwd.c windows O2 i_dn partial/partial inputs=42 return=42 821f8f056aba
+outcome argfwd.c windows O2 i_dn partial/partial inputs=42 return=42 4f539ff69330
 outcome argfwd.c windows O2 kd complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O2 kd2 complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O2 kk6 complete inputs=42 emulator_stopped=2 62a869268ed8
@@ -1045,15 +1041,15 @@ outcome fast.c windows O2 fx_sum_to complete inputs=38 all-ok ce8f896109c4
 outcome fast.c windows O2 fx_swap complete inputs=16 all-ok ce8f896109c4
 outcome fast.c windows O2 fx_switch complete inputs=38 all-ok ce8f896109c4
 outcome fast.c windows O2 fx_to_i32_f complete inputs=28 all-ok ce8f896109c4
-outcome fltpos.c linux O0 f_between complete inputs=42 return=42 e645dfc3f262
-outcome fltpos.c linux O0 f_cond_call complete inputs=42 return=41 8ff29aaa0923
-outcome fltpos.c linux O0 f_onepath complete inputs=42 return=42 b2968ef28307
+outcome fltpos.c linux O0 f_between complete inputs=42 return=42 4c80d7a3c815
+outcome fltpos.c linux O0 f_cond_call complete inputs=42 return=42 b046e7faf814
+outcome fltpos.c linux O0 f_onepath complete inputs=42 return=42 41bbef5f7012
 outcome fltpos.c linux O0 f_pos2 complete inputs=42 return=35 967dddb5d752
 outcome fltpos.c linux O0 f_pos2_some complete inputs=42 return=34 5dcecdd87c3e
-outcome fltpos.c linux O0 f_shift complete inputs=42 return=42 dd947f0c97ff
-outcome fltpos.c linux O0 f_shift_select complete inputs=42 return=42 6e8de17831f2
-outcome fltpos.c linux O0 f_shift_some complete inputs=42 return=42 a270b57d89af
-outcome fltpos.c linux O0 f_two complete inputs=42 return=32 adfb3e28e90f
+outcome fltpos.c linux O0 f_shift complete inputs=42 return=42 8fd3902f6b15
+outcome fltpos.c linux O0 f_shift_select complete inputs=42 return=42 294199537461
+outcome fltpos.c linux O0 f_shift_some complete inputs=42 return=42 7a2903cf87c0
+outcome fltpos.c linux O0 f_two complete inputs=42 return=42 cb42a7c3d2b2
 outcome fltpos.c linux O0 kd complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O0 kd3 complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O0 kd4 complete inputs=42 all-ok ce8f896109c4
@@ -1063,8 +1059,8 @@ outcome fltpos.c linux O0 loc1 complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O0 n_direct complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O0 n_ptr complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O0 n_ptr32 complete inputs=42 all-ok ce8f896109c4
-outcome fltpos.c linux O1 f_between complete inputs=42 return=42 e645dfc3f262
-outcome fltpos.c linux O1 f_cond_call complete inputs=42 return=41 8ff29aaa0923
+outcome fltpos.c linux O1 f_between complete inputs=42 return=42 173a7b1ddecd
+outcome fltpos.c linux O1 f_cond_call complete inputs=42 return=42 058c2ea06977
 outcome fltpos.c linux O1 f_onepath complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O1 f_pos2 complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O1 f_pos2_some complete/not-run inputs=42 all-ok ce8f896109c4
@@ -1081,8 +1077,8 @@ outcome fltpos.c linux O1 loc1 complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O1 n_direct complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O1 n_ptr complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O1 n_ptr32 complete inputs=42 all-ok ce8f896109c4
-outcome fltpos.c linux O2 f_between complete inputs=42 return=42 e645dfc3f262
-outcome fltpos.c linux O2 f_cond_call complete inputs=42 return=41 8ff29aaa0923
+outcome fltpos.c linux O2 f_between complete inputs=42 return=42 173a7b1ddecd
+outcome fltpos.c linux O2 f_cond_call complete inputs=42 return=42 058c2ea06977
 outcome fltpos.c linux O2 f_onepath complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O2 f_pos2 complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O2 f_pos2_some complete/not-run inputs=42 all-ok ce8f896109c4
@@ -1120,9 +1116,9 @@ outcome fltpos.c windows O0 n_bool complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c windows O0 n_direct complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c windows O0 n_ptr complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c windows O0 n_ptr32 complete inputs=42 all-ok ce8f896109c4
-outcome fltpos.c windows O0 n_ptrf complete inputs=42 return=42 9ca116f6d068
-outcome fltpos.c windows O1 f_between partial/partial inputs=42 return=42 e645dfc3f262
-outcome fltpos.c windows O1 f_cond_call complete inputs=42 return=41 8ff29aaa0923
+outcome fltpos.c windows O0 n_ptrf complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O1 f_between partial/partial inputs=42 return=35 a32db5f8c8cb
+outcome fltpos.c windows O1 f_cond_call complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c windows O1 f_onepath complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c windows O1 f_pos2 complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c windows O1 f_pos2_some complete/not-run inputs=42 all-ok ce8f896109c4
@@ -1143,8 +1139,8 @@ outcome fltpos.c windows O1 n_direct complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c windows O1 n_ptr complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c windows O1 n_ptr32 complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c windows O1 n_ptrf complete/not-run inputs=42 all-ok ce8f896109c4
-outcome fltpos.c windows O2 f_between partial/partial inputs=42 return=42 e645dfc3f262
-outcome fltpos.c windows O2 f_cond_call complete inputs=42 return=41 8ff29aaa0923
+outcome fltpos.c windows O2 f_between partial/partial inputs=42 return=35 a32db5f8c8cb
+outcome fltpos.c windows O2 f_cond_call complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c windows O2 f_onepath complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c windows O2 f_pos2 complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c windows O2 f_pos2_some complete/not-run inputs=42 all-ok ce8f896109c4
