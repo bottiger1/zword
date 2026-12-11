@@ -447,3 +447,49 @@ fn an_identical_pair_shows_no_pseudocode_difference() {
     assert_eq!(pair["pair"]["class"], "identical", "{pair}");
     assert_eq!(pair["pseudocode_diff"]["equal"], true, "{pair}");
 }
+
+#[test]
+fn a_number_that_is_also_a_mapped_address_stays_a_number_in_the_text() {
+    let scratch = Scratch::new("bindiff-data-number");
+    let store = scratch.0.join("store");
+    let (old, new) = (fixture("bounds_base.so"), fixture("bounds_bound.so"));
+    let pair = zword(
+        &store,
+        &[
+            "diff",
+            &old,
+            &new,
+            "--view",
+            "pair",
+            "--function",
+            "t_bound",
+        ],
+    );
+    assert_eq!(pair["pair"]["class"], "changed", "{pair}");
+    let lines: Vec<&str> = pair["pseudocode_diff"]["hunk_lines"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{pair}"))
+        .iter()
+        .filter_map(|line| line["text"].as_str())
+        .collect();
+    // decompile shows the comparison with the number (0x2000, or 0x2001
+    // as compiled); so must the diff, on
+    // both sides of the changed line.
+    for kind in ["-", "+"] {
+        assert!(
+            pair["pseudocode_diff"]["hunk_lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|line| line["kind"] == kind
+                    && line["text"]
+                        .as_str()
+                        .is_some_and(|text| (text.contains("0x2000") || text.contains("0x2001")))),
+            "{lines:#?}"
+        );
+    }
+    assert!(
+        lines.iter().all(|line| !line.contains("data_")),
+        "{lines:#?}"
+    );
+}
