@@ -983,6 +983,14 @@ fn tables_of_other_functions_do_not_confirm_a_copy() {
                     .is_some_and(|row| row["exact"] != true && row["shown"] != true),
                 "{program} {name}: {listed}"
             );
+            // The library's own function, where the program links it and
+            // its data's pointers reach only what the set names, is exact.
+            if matches!(program, "prog6-nortti.elf" | "prog8.elf") {
+                assert!(
+                    found.len() == 2 && found[1]["exact"] == true,
+                    "{program} {name}: {listed}"
+                );
+            }
         }
     }
 }
