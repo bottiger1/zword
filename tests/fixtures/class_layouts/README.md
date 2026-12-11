@@ -23,5 +23,6 @@ Timer's bytes 0x8 to 0x10 are reached by an 8-byte access and a 4-byte one
 at 0xc: no one field. Tally has an 8-byte field and a 4-byte one. Pair's
 8-byte move covers its two 4-byte fields, which are read alone too. The
 bodies at 0xc40 and 0xc50 are held by the tables of Left and Right only:
-the class model places them in their shared base, Base, whose own methods
-use its bytes up to 0x10; Left's and Right's `x` and `y` lie past them.
+the class model places them in their shared base, Base, but they run on
+Left and Right objects, so `a` (0x8), `x` and `y` are fields of Left and
+Right; Base's own methods read only `b` (0xc).

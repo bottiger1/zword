@@ -427,6 +427,14 @@ pub fn def_to_json(
     if let Some(linkage) = &def.member_linkage {
         value.insert("member_linkage".into(), json!(linkage));
     }
+    if !def.member_addresses.is_empty() {
+        let addresses: Vec<String> = def
+            .member_addresses
+            .iter()
+            .map(|address| format!("{address:#x}"))
+            .collect();
+        value.insert("member_addresses".into(), json!(addresses));
+    }
     if let Some(pack) = def.pack {
         value.insert("pack".into(), json!(pack));
     }
@@ -565,6 +573,18 @@ pub fn debug_ref(sha256: &str) -> &str {
     sha256.get(..sha256.len().min(16)).unwrap_or(sha256)
 }
 
+/// The `member_addresses` of a stored definition.
+pub fn member_addresses(value: &Value) -> Vec<u64> {
+    value["member_addresses"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|address| u64::from_str_radix(address.as_str()?.strip_prefix("0x")?, 16).ok())
+        .take(crate::types::model::MAX_MEMBER_ADDRESSES)
+        .collect()
+}
+
 pub fn def_from_json(kind: DefKind, name: &str, value: &Value) -> Result<TypeDef, String> {
     let value = &*unpack(value);
     let mut def = TypeDef::new(kind, type_name(name)?);
@@ -574,6 +594,7 @@ pub fn def_from_json(kind: DefKind, name: &str, value: &Value) -> Result<TypeDef
     def.align = value["align"].as_u64().and_then(|n| u32::try_from(n).ok());
     def.pack = value["pack"].as_u64().and_then(|n| u32::try_from(n).ok());
     def.member_linkage = value["member_linkage"].as_str().map(str::to_owned);
+    def.member_addresses = member_addresses(value);
     for field in value["fields"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         def.fields.push(Field {
             name: member_name(field["name"].as_str().unwrap_or(""))?,

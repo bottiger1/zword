@@ -76,7 +76,9 @@ struct SweepExportArgs {
     #[arg(long, hide = true)]
     verbose: bool,
     /// Export without the binary's saved annotations (names and comments
-    /// set with `zword annotate`) and applied library signature names.
+    /// set with `zword annotate`) and applied library signature names, and
+    /// so without the saved types too (`--no-types`): the types are saved
+    /// as annotations.
     #[arg(long)]
     no_annotations: bool,
     /// Export without the saved types (`zword types-apply`).
@@ -422,7 +424,8 @@ struct OneCallTarget {
     #[arg(long)]
     image: Option<String>,
     /// Print the answer without the binary's saved annotations (names and
-    /// comments set with `zword annotate`).
+    /// comments set with `zword annotate`), and so without the saved types
+    /// too (`--no-types`): the types are saved as annotations.
     #[arg(long)]
     no_annotations: bool,
     /// Print a decompilation without the saved types (`zword types-apply`,

@@ -13,14 +13,13 @@
 //!
 //! each an access of `sizeof(T)` bytes at byte offset `N`. A method that
 //! the tables place at a non-zero offset (a base subobject) adds its
-//! accesses at that offset. The accesses of a class are its methods',
-//! those its bases' methods make (at each non-virtual base's offset), and
-//! those its derived classes' methods make inside the bytes the class's
-//! own methods are seen to use (a derived class does not place its own
-//! members there). A method placed in the class only as the shared base of
-//! the classes whose tables hold it (none of the class's own tables does)
-//! runs on objects of those classes: its accesses count as a derived
-//! class's do.
+//! accesses at that offset. The accesses of a class are its methods' and
+//! those its bases' methods make (at each non-virtual base's offset); a
+//! derived class's or a sibling's methods add none, since they run on
+//! objects of other classes. A body placed in the class only as the shared
+//! base of the classes whose tables hold it (none of the class's own tables
+//! does, as with folded bodies) is a method of each class whose own table
+//! holds it, at that table's offset, and not of the shared base.
 //!
 //! The layout: at each offset the narrowest access width, naturally
 //! aligned, not overlapping a field already placed; the class's vtable
@@ -68,11 +67,6 @@ const MAX_FIELDS: usize = 1024;
 /// Methods of one class whose text is read; a class with more gets no
 /// structure.
 const MAX_CLASS_FUNCTIONS: usize = 4096;
-/// Methods of the derived classes of one class read for its own bytes;
-/// past this a class's layout comes from its own and its bases' methods.
-const MAX_DERIVED_FUNCTIONS: usize = 1024;
-/// Derived classes of one class considered.
-const MAX_DERIVED: usize = 512;
 /// Bases of one class followed (all levels).
 const MAX_BASES: usize = 64;
 /// Inheritance depth followed.
@@ -83,8 +77,7 @@ const MAX_HEADER_LINE: usize = 4096;
 const MAX_FAMILIES: usize = 4;
 
 const NOTE: &str = "The structure of the class of `this` is inferred: each field is a load or \
-    store the methods of the class (and of its bases, and of derived classes inside the bytes \
-    the class itself uses) make at that offset through `this`, with the narrowest width seen \
+    store the methods of the class (and of its bases) make at that offset through `this`, with the narrowest width seen \
     there; bytes no method reads are padding, and a field's type is the one type its accesses \
     spell (other spellings are in a comment). Every expression keeps its offset, width and \
     type. Pass classes false for the text without it.";
@@ -149,6 +142,8 @@ pub(crate) struct Layout {
     /// Bases a loaded type of their name does not fit, with what the text
     /// says of it ([`Loaded::line`]).
     pub unloaded_bases: Vec<(String, String)>,
+    /// The classes of `bases`, in its order.
+    pub base_ids: Vec<usize>,
     /// The accesses (offset, bytes, a float accessed) the fields come
     /// from.
     pub accesses: Vec<(i64, u64, bool)>,
@@ -1238,15 +1233,6 @@ impl Accesses {
             spelling: access.spelling.clone(),
         }));
     }
-
-    fn end(&self) -> i64 {
-        self.set
-            .iter()
-            .filter(|access| access.offset >= 0)
-            .filter_map(|access| Some(access.offset + spelling_bytes(&access.spelling)? as i64))
-            .max()
-            .unwrap_or(0)
-    }
 }
 
 type Slot<T> = Arc<OnceLock<T>>;
@@ -1260,15 +1246,22 @@ struct Family {
     /// each at.
     methods: HashMap<usize, Vec<(u64, i64)>>,
     /// Methods placed in a class only as the base shared by the classes
-    /// whose tables hold them: they run on objects of those classes, so
-    /// their accesses count only inside the bytes the class's own methods
-    /// use, as a derived class's do.
+    /// whose tables hold them: they run on objects of those classes, not
+    /// of the class.
     shared: HashSet<u64>,
+    /// The `shared` methods of each class whose own tables hold them, at
+    /// each table's offset.
+    held: HashMap<usize, Vec<(u64, i64)>>,
     names: Vec<String>,
     /// Accesses of each class's own methods.
     own: Mutex<HashMap<usize, Slot<Arc<Accesses>>>>,
-    /// Own accesses plus those of derived classes inside its bytes.
-    owned: Mutex<HashMap<usize, Slot<Arc<Accesses>>>>,
+    /// The classes of each name ([`Family::namesakes`]).
+    by_name: OnceLock<HashMap<String, Vec<usize>>>,
+    /// What the loaded types of one annotation revision say of each class
+    /// ([`class_loaded`]), and each class's layout without the bases they
+    /// lay out ([`shown_layout`]): every row of a class asks again.
+    loaded: Mutex<(TypesKey, HashMap<usize, Option<Loaded>>)>,
+    shown: Mutex<(TypesKey, HashMap<usize, Arc<Layout>>)>,
     layouts: Mutex<HashMap<usize, Slot<Option<Arc<Layout>>>>>,
 }
 
@@ -1349,6 +1342,7 @@ fn family(
     entries.extend(structor_classes.keys().copied());
     let mut methods: HashMap<usize, Vec<(u64, i64)>> = HashMap::new();
     let mut shared = HashSet::new();
+    let mut held: HashMap<usize, Vec<(u64, i64)>> = HashMap::new();
     for entry in entries {
         let found = virtual_calls::method_class(model, index, entry).or_else(|| {
             structor_classes
@@ -1360,13 +1354,22 @@ fn family(
         if let Some((class, offset)) = found {
             // Placed in the class only as the base its holders share: none
             // of the class's own tables holds it.
-            let held = model.slot_functions.get(&entry);
-            if held.is_some_and(|held| {
-                !held
+            let held_by = model.slot_functions.get(&entry);
+            if let Some(holders) = held_by.filter(|holders| {
+                !holders
                     .iter()
                     .any(|&(table, _)| model.vtables[table].class == Some(class))
             }) {
                 shared.insert(entry);
+                for &(table, _) in holders {
+                    let table = &model.vtables[table];
+                    if let Some(holder) = table.class {
+                        let list = held.entry(holder).or_default();
+                        if !list.contains(&(entry, table.offset)) {
+                            list.push((entry, table.offset));
+                        }
+                    }
+                }
             }
             methods.entry(class).or_default().push((entry, offset));
         }
@@ -1377,9 +1380,12 @@ fn family(
         register,
         methods,
         shared,
+        held,
         names: struct_names(model),
         own: Mutex::default(),
-        owned: Mutex::default(),
+        by_name: OnceLock::new(),
+        loaded: Mutex::default(),
+        shown: Mutex::default(),
         layouts: Mutex::default(),
     });
     if known.len() >= MAX_FAMILIES {
@@ -1449,25 +1455,72 @@ impl Family {
     /// offset.
     fn own(&self, session: &Session<'_>, class: usize) -> Arc<Accesses> {
         slot(&self.own, class)
-            .get_or_init(|| Arc::new(self.methods_accesses(session, class, false)))
+            .get_or_init(|| Arc::new(self.methods_accesses(session, class)))
             .clone()
     }
 
-    /// The accesses of the methods of `class` the tables of other classes
-    /// alone hold (`shared`), or of the others.
-    fn methods_accesses(&self, session: &Session<'_>, class: usize, shared: bool) -> Accesses {
+    /// The classes of the image whose name is `class`'s (canonically, with
+    /// literal suffixes kept: `U<1>` and `U<1l>` are two names), `class`
+    /// among them.
+    fn namesakes(&self, class: usize) -> Vec<usize> {
+        let by_name = self.by_name.get_or_init(|| {
+            let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+            for (index, class) in self.model.classes.iter().enumerate() {
+                by_name
+                    .entry(canonical_spelling(&class.name, true))
+                    .or_default()
+                    .push(index);
+            }
+            by_name
+        });
+        by_name
+            .get(&canonical_spelling(&self.model.classes[class].name, true))
+            .cloned()
+            .unwrap_or_else(|| vec![class])
+    }
+
+    /// The code of `class`'s methods: what its own tables hold and what
+    /// is placed in it.
+    fn class_addresses(&self, class: usize) -> HashSet<u64> {
+        let model = &self.model;
+        let mut addresses: HashSet<u64> = model.classes[class]
+            .vtables
+            .iter()
+            .flat_map(|&table| &model.vtables[table].slots)
+            .filter_map(|slot| match slot {
+                crate::classes::SlotTarget::Code(address) => Some(*address),
+                _ => None,
+            })
+            .collect();
+        for list in [self.methods.get(&class), self.held.get(&class)]
+            .into_iter()
+            .flatten()
+        {
+            addresses.extend(list.iter().map(|&(entry, _)| entry));
+        }
+        addresses.extend(model.classes[class].methods.iter().map(|&(entry, _)| entry));
+        addresses
+    }
+
+    /// The accesses of the methods of `class`: those placed in it but
+    /// for the ones only other classes' tables hold (`shared`), and the
+    /// `shared` ones its own tables hold.
+    fn methods_accesses(&self, session: &Session<'_>, class: usize) -> Accesses {
         let mut accesses = Accesses::default();
-        let Some(methods) = self.methods.get(&class) else {
-            return accesses;
-        };
-        if methods.len() > MAX_CLASS_FUNCTIONS {
+        let placed = self.methods.get(&class).map_or(&[][..], Vec::as_slice);
+        let held = self.held.get(&class).map_or(&[][..], Vec::as_slice);
+        if placed.len() + held.len() > MAX_CLASS_FUNCTIONS {
             return accesses;
         }
         // A method of a subobject a virtual base places is left out: that
         // offset holds only in the complete object.
         let fixed = self.fixed_offsets(class);
+        let methods = placed
+            .iter()
+            .filter(|(entry, _)| !self.shared.contains(entry))
+            .chain(held);
         for &(entry, offset) in methods {
-            if !fixed.contains(&offset) || self.shared.contains(&entry) != shared {
+            if !fixed.contains(&offset) {
                 continue;
             }
             let Some(lines) = stored_lines(session, entry) else {
@@ -1487,83 +1540,6 @@ impl Family {
         accesses
     }
 
-    /// Where the bytes `class`'s own methods (and its bases') are seen to
-    /// use end.
-    fn extent(&self, session: &Session<'_>, class: usize, depth: usize) -> i64 {
-        let mut end = self.own(session, class).end();
-        let fixed = self.fixed_offsets(class);
-        for table in &self.model.classes[class].vtables {
-            let offset = self.model.vtables[*table].offset;
-            if fixed.contains(&offset) {
-                end = end.max(offset + 8);
-            }
-        }
-        if depth < MAX_DEPTH {
-            for (base, offset) in self.bases(class).0 {
-                end = end.max(offset + self.extent(session, base, depth + 1));
-            }
-        }
-        end
-    }
-
-    /// The accesses of `class`'s methods and those of its derived
-    /// classes' methods and its `shared` methods inside the bytes `class`
-    /// uses.
-    fn owned(&self, session: &Session<'_>, class: usize) -> Arc<Accesses> {
-        slot(&self.owned, class)
-            .get_or_init(|| {
-                let own = self.own(session, class);
-                let shared = self.methods_accesses(session, class, true);
-                let mut derived = self.model.descendants(class, MAX_DERIVED + 1);
-                let functions: usize = derived
-                    .iter()
-                    .map(|d| self.methods.get(d).map_or(0, Vec::len))
-                    .sum();
-                if derived.len() > MAX_DERIVED || functions > MAX_DERIVED_FUNCTIONS {
-                    derived.clear();
-                }
-                if derived.is_empty() && shared.set.is_empty() {
-                    return own;
-                }
-                let extent = self.extent(session, class, 0);
-                let mut accesses = Accesses::default();
-                accesses.add_shifted(&own, 0);
-                let inside = |theirs: &Accesses, offset: i64| {
-                    let mut inside = Accesses::default();
-                    for access in &theirs.set {
-                        let Some(bytes) = spelling_bytes(&access.spelling) else {
-                            continue;
-                        };
-                        let at = access.offset - offset;
-                        if at >= 0 && at + bytes as i64 <= extent {
-                            inside.set.insert(Access {
-                                offset: at,
-                                spelling: access.spelling.clone(),
-                            });
-                        }
-                    }
-                    if !inside.set.is_empty() {
-                        inside.functions = theirs.functions.clone();
-                    }
-                    inside
-                };
-                accesses.add_shifted(&inside(&shared, 0), 0);
-                for derived in derived {
-                    let Some(&(_, offset)) = self
-                        .bases(derived)
-                        .0
-                        .iter()
-                        .find(|(base, _)| *base == class)
-                    else {
-                        continue;
-                    };
-                    accesses.add_shifted(&inside(&self.own(session, derived), offset), 0);
-                }
-                Arc::new(accesses)
-            })
-            .clone()
-    }
-
     /// The structure of `class`.
     fn layout(&self, session: &Session<'_>, class: usize) -> Option<Arc<Layout>> {
         slot(&self.layouts, class)
@@ -1578,9 +1554,9 @@ impl Family {
                 let model = &self.model;
                 let (bases, virtual_bases) = self.bases(class);
                 let mut accesses = Accesses::default();
-                accesses.add_shifted(&self.owned(session, class), 0);
+                accesses.add_shifted(&self.own(session, class), 0);
                 for &(base, offset) in &bases {
-                    accesses.add_shifted(&self.owned(session, base), offset);
+                    accesses.add_shifted(&self.own(session, base), offset);
                 }
                 let fixed = self.fixed_offsets(class);
                 let vtables: BTreeSet<i64> = model.classes[class]
@@ -1594,6 +1570,7 @@ impl Family {
                     vtable_proofs,
                     loaded_bases: Vec::new(),
                     unloaded_bases: Vec::new(),
+                    base_ids: bases.iter().map(|&(base, _)| base).collect(),
                     accesses: accesses
                         .set
                         .iter()
@@ -2202,8 +2179,7 @@ pub(super) fn apply(
             continue;
         }
         let done = header.as_ref().and_then(|header| {
-            let layout =
-                without_known_bases(session, &family, family.layout(session, typing.class)?);
+            let layout = shown_layout(session, &family, typing.class)?;
             let done = rewrite(lines, texts, changed, header, typing, &layout)?;
             Some((layout, done))
         });
@@ -2304,6 +2280,9 @@ pub(crate) struct KnownLayout {
     /// The type as its member functions' linkage names spell it, when the
     /// loaded type records one.
     pub identity: Option<String>,
+    /// The addresses of its member functions' code, from a debug file of
+    /// this binary.
+    pub addresses: Vec<u64>,
     pub kind: crate::types::model::DefKind,
     pub source: &'static str,
     pub size: u64,
@@ -2328,6 +2307,10 @@ pub(crate) enum Loaded {
     /// literal whose type it does not say (the debug information writes
     /// `U<1>` for `U<1l>`), and no member function's linkage name to tell.
     Unconfirmed(KnownLayout),
+    /// Loaded types of its name, none of which its member functions'
+    /// addresses tie to this class, where several classes of the image
+    /// share the name (`count`) or the name has internal linkage.
+    Untied(Vec<String>, usize),
 }
 
 impl Loaded {
@@ -2352,6 +2335,20 @@ impl Loaded {
                  linkage names spell it; its structure is inferred",
                 known.name, known.source
             ),
+            Loaded::Untied(names, count) => {
+                let why = if *count > 1 {
+                    format!("{count} classes of the image have its name")
+                } else {
+                    "its name has internal linkage, so another unit may define another class of \
+                     it"
+                    .to_owned()
+                };
+                format!(
+                    "// {class}: {why}, and the addresses of the member functions of the loaded \
+                     type {} do not tie it to this one; its structure is inferred",
+                    names.join(", ")
+                )
+            }
             Loaded::Unconfirmed(known) => format!(
                 "// {class}: the loaded type {} ({}) does not say the types of its template \
                  arguments, so it may be another instance; its structure is inferred",
@@ -2396,12 +2393,18 @@ fn loaded_types(session: &Session<'_>, class_name: &str) -> Vec<KnownLayout> {
                     .as_str()
                     .and_then(crate::classes::demangle::itanium_symbol)
                     .and_then(|symbol| symbol.scope);
+                let addresses = if value["forced"] == true {
+                    Vec::new()
+                } else {
+                    crate::types::store::member_addresses(&value)
+                };
                 known
                     .entry(canonical_name(name))
                     .or_default()
                     .push(KnownLayout {
                         name: name.to_owned(),
                         identity,
+                        addresses,
                         kind,
                         source,
                         size,
@@ -2425,10 +2428,45 @@ fn loaded_types(session: &Session<'_>, class_name: &str) -> Vec<KnownLayout> {
 /// one alone, unless its name has a template argument literal: the debug
 /// information writes `U<1>` for `U<1l>` too, so without the spelling the
 /// type of that literal, and so the instance, is unknown.
-fn chosen_type(session: &Session<'_>, class_name: &str) -> Option<Result<KnownLayout, Loaded>> {
+fn chosen_type(
+    session: &Session<'_>,
+    family: &Family,
+    class: usize,
+) -> Option<Result<KnownLayout, Loaded>> {
+    let class_name = &family.model.classes[class].name;
     let found = loaded_types(session, class_name);
     if found.is_empty() {
         return None;
+    }
+    // A name several classes of the image have (two units' classes of an
+    // anonymous namespace mangle alike), or one with internal linkage
+    // that another unit may define again: only a loaded type whose member
+    // functions' code is this class's and no namesake's is chosen.
+    let namesakes = family.namesakes(class);
+    if namesakes.len() > 1 || internal_linkage(class_name) {
+        let mine = family.class_addresses(class);
+        let others: HashSet<u64> = namesakes
+            .iter()
+            .filter(|&&other| other != class)
+            .flat_map(|&other| family.class_addresses(other))
+            .collect();
+        let tied: Vec<KnownLayout> = found
+            .iter()
+            .filter(|known| {
+                known
+                    .addresses
+                    .iter()
+                    .any(|address| mine.contains(address) && !others.contains(address))
+            })
+            .cloned()
+            .collect();
+        let mut names: Vec<String> = found.iter().map(|known| known.name.clone()).collect();
+        names.sort();
+        return Some(match tied.as_slice() {
+            [one] => Ok(one.clone()),
+            [] => Err(Loaded::Untied(names, namesakes.len())),
+            _ => Err(Loaded::Ambiguous(names)),
+        });
     }
     let exact = canonical_spelling(class_name, true);
     let (spelled, rest): (Vec<KnownLayout>, Vec<KnownLayout>) =
@@ -2471,12 +2509,13 @@ fn chosen_type(session: &Session<'_>, class_name: &str) -> Option<Result<KnownLa
 /// What the loaded types say of the layout of `class_name`, whose methods
 /// make `accesses` (offset, bytes and whether a float is accessed) through
 /// `this`: None when no loaded type has its name.
-pub(crate) fn loaded_layout(
+fn loaded_layout(
     session: &Session<'_>,
-    class_name: &str,
+    family: &Family,
+    class: usize,
     accesses: &[(i64, u64, bool)],
 ) -> Option<Loaded> {
-    let known = match chosen_type(session, class_name)? {
+    let known = match chosen_type(session, family, class)? {
         Ok(known) => known,
         Err(loaded) => return Some(loaded),
     };
@@ -2489,12 +2528,62 @@ pub(crate) fn loaded_layout(
 /// [`loaded_layout`] for the class `class` of `family`, with the accesses
 /// its structure comes from.
 fn class_loaded(session: &Session<'_>, family: &Family, class: usize) -> Option<Loaded> {
-    let name = &family.model.classes[class].name;
+    let revision = types_revision(session)?;
+    if let Ok(cache) = family.loaded.lock()
+        && cache.0 == revision
+        && let Some(known) = cache.1.get(&class)
+    {
+        return known.clone();
+    }
     let accesses = family
         .layout(session, class)
         .map(|layout| layout.accesses.clone())
         .unwrap_or_default();
-    loaded_layout(session, name, &accesses)
+    let loaded = loaded_layout(session, family, class, &accesses);
+    if let Ok(mut cache) = family.loaded.lock() {
+        if cache.0 != revision {
+            *cache = (revision, HashMap::new());
+        }
+        cache.1.insert(class, loaded.clone());
+    }
+    loaded
+}
+
+/// The store and annotation revision whose types an answer shows.
+type TypesKey = (std::path::PathBuf, u64);
+
+/// The store and revision of the annotations whose types the answer
+/// shows; None when it shows none (no loaded type is then used).
+fn types_revision(session: &Session<'_>) -> Option<TypesKey> {
+    if !session.annotations_shown.get() || !session.types_shown.get() {
+        return None;
+    }
+    crate::annotations::load(session.root, session.binary_id)
+        .ok()
+        .map(|set| (session.root.to_path_buf(), set.revision()))
+}
+
+/// The layout of `class` as the text shows it: without the bases the
+/// loaded types lay out ([`without_known_bases`]).
+fn shown_layout(session: &Session<'_>, family: &Family, class: usize) -> Option<Arc<Layout>> {
+    let layout = family.layout(session, class)?;
+    let Some(revision) = types_revision(session) else {
+        return Some(layout);
+    };
+    if let Ok(cache) = family.shown.lock()
+        && cache.0 == revision
+        && let Some(known) = cache.1.get(&class)
+    {
+        return Some(known.clone());
+    }
+    let shown = without_known_bases(session, family, layout);
+    if let Ok(mut cache) = family.shown.lock() {
+        if cache.0 != revision {
+            *cache = (revision, HashMap::new());
+        }
+        cache.1.insert(class, shown.clone());
+    }
+    Some(shown)
 }
 
 /// A part of a loaded type no access may start or end inside of except at
@@ -2847,10 +2936,10 @@ fn without_known_bases(session: &Session<'_>, family: &Family, layout: Arc<Layou
     let mut known: Vec<(i64, i64)> = Vec::new();
     let mut loaded_bases = Vec::new();
     let mut unloaded_bases = Vec::new();
-    for (name, offset) in &layout.bases {
+    for ((name, offset), &base) in layout.bases.iter().zip(&layout.base_ids) {
         // The accesses over the bytes of the base (of its one loaded
         // type), from the base's start.
-        let size = match chosen_type(session, name) {
+        let size = match chosen_type(session, family, base) {
             Some(Ok(one)) => i64::try_from(one.size).unwrap_or(MAX_OFFSET),
             _ => 0,
         };
@@ -2861,13 +2950,8 @@ fn without_known_bases(session: &Session<'_>, family: &Family, layout: Arc<Layou
             .map(|&(start, bytes, float)| (start - offset, bytes, float))
             .collect();
         // The base's own methods' accesses must fit it too.
-        let base = family
-            .model
-            .classes
-            .iter()
-            .position(|class| &class.name == name);
-        let loaded = match base.and_then(|base| class_loaded(session, family, base)) {
-            Some(Loaded::Fits(_)) | None => loaded_layout(session, name, &accesses),
+        let loaded = match class_loaded(session, family, base) {
+            Some(Loaded::Fits(_)) | None => loaded_layout(session, family, base, &accesses),
             other => other,
         };
         match loaded {
@@ -2933,6 +3017,12 @@ enum NameToken {
 /// spells one matches only a name that spells it too.
 pub(crate) fn canonical_name(name: &str) -> String {
     canonical_spelling(name, false)
+}
+
+/// Whether `name` is in an anonymous namespace: another unit may define
+/// another class of it.
+fn internal_linkage(name: &str) -> bool {
+    name.contains("(anonymous namespace)") || name.contains("`anonymous namespace'")
 }
 
 /// Whether `name` has a number (a template argument literal) in it.
@@ -3554,14 +3644,14 @@ pub(crate) fn class_header(session: &Session<'_>) -> Option<Vec<String>> {
             bodies.extend(loaded.map(|loaded| loaded.line(&model.classes[class].name)));
             continue;
         }
-        let Some(layout) = family.layout(session, class) else {
+        let Some(layout) = shown_layout(session, &family, class) else {
             continue;
         };
         if let Some(loaded) = &loaded {
             bodies.push(String::new());
             bodies.push(loaded.line(&model.classes[class].name));
         }
-        let mut layout = (*without_known_bases(session, &family, layout)).clone();
+        let mut layout = (*layout).clone();
         for field in &mut layout.fields {
             for member in &mut field.members {
                 if !header_type(&member.ty, &mut structs) {
@@ -3582,7 +3672,7 @@ pub(crate) fn class_header(session: &Session<'_>) -> Option<Vec<String>> {
     }
     let mut lines = vec![
         "// Class structures inferred by zword from the loads and stores each class's methods \
-         (and its bases' methods, and derived classes' methods inside its bytes) make through \
+         (and its bases' methods) make through \
          `this`."
             .to_owned(),
         "// Bases come before the classes derived from them; a derived structure repeats its \
@@ -4021,6 +4111,7 @@ mod tests {
             vtable_proofs: BTreeMap::new(),
             loaded_bases: Vec::new(),
             unloaded_bases: Vec::new(),
+            base_ids: Vec::new(),
             accesses: Vec::new(),
         };
         let text = |offset: i64, spelling: &str, address: bool| {
@@ -4137,6 +4228,7 @@ mod tests {
             vtable_proofs: BTreeMap::from([(0, VtableProof::Proven)]),
             loaded_bases: Vec::new(),
             unloaded_bases: Vec::new(),
+            base_ids: Vec::new(),
             accesses: Vec::new(),
         };
         let text = |offset: i64, spelling: &str, address: bool| {

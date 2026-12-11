@@ -7846,10 +7846,9 @@ fn find_function_marks_a_data_symbol_as_not_code() {
 }
 
 /// `tests/fixtures/class_layouts` (see its README): accesses at different
-/// offsets over the same bytes make no field of a type, and a method the
+/// offsets over the same bytes make no field of a type, and a body the
 /// model places in a class only as the shared base of the classes whose
-/// tables hold it adds no field past the bytes the class's own methods
-/// use.
+/// tables hold it adds its fields to those classes, not to the base.
 #[test]
 fn class_layouts_leave_out_fields_the_accesses_do_not_agree_on() {
     let bytes = fs::read(
@@ -7890,15 +7889,27 @@ fn class_layouts_leave_out_fields_the_accesses_do_not_agree_on() {
         "{pair}"
     );
     assert!(pair.contains("    uint32_t field_c;"), "{pair}");
-    // Base: the folded bodies of Left and Right add `a` (inside Base's
-    // bytes) but not their own `x` and `y` past them.
+    // Base: only its own `get` reads it (`b`); the folded bodies of Left
+    // and Right run on their objects and add `a`, `x` and `y` to them.
     let base = block("Base");
-    assert!(base.contains("    uint32_t field_8;\n"), "{base}");
     assert!(base.contains("    uint32_t field_c;"), "{base}");
-    assert!(
-        !base.contains("field_10") && !base.contains("field_14"),
-        "{base}"
-    );
+    for field in ["field_8", "field_10", "field_14"] {
+        assert!(!base.contains(field), "{field}: {base}");
+    }
+    // (A class no function's `this` is typed as has no structure in the
+    // header.)
+    for class in ["Left", "Right"] {
+        if class == "Left" && !header.contains("struct Class_Left {") {
+            continue;
+        }
+        let derived = block(class);
+        for field in ["field_8", "field_c", "field_10", "field_14"] {
+            assert!(
+                derived.contains(&format!("    uint32_t {field};")),
+                "{class} {field}: {derived}"
+            );
+        }
+    }
 }
 
 /// A class whose layout the loaded types give gets no inferred structure,
@@ -8149,6 +8160,47 @@ fn loaded_types_need_the_spelling_a_literal_drops_and_the_kinds_accessed() {
                 its member at 0x8 is an integer or pointer; its structure is inferred";
     assert!(header.contains(line), "{header}");
     assert!(header.contains("struct Class_Fl {"), "{header}");
+}
+
+/// `tests/fixtures/class_anon` (see its README): two classes of one name
+/// in an anonymous namespace, one described by the debug information.
+/// The loaded type is the layout of the class whose member functions'
+/// code it describes; the other class's structure is inferred, with a
+/// line saying why.
+#[test]
+fn a_loaded_type_of_a_name_two_classes_have_is_tied_by_its_code() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_anon");
+    let bytes = fs::read(dir.join("anon.so")).unwrap();
+    let cold = Cold::new("onecall-class-anon", &bytes);
+    let store = cold.store("store");
+    let debug = dir.join("anon.debug");
+    ok(&store, &["import", cold.path.as_str()]);
+    let loaded = ok(
+        &store,
+        &["types-load", &cold.binary_id, debug.to_str().unwrap()],
+    );
+    assert_eq!(loaded["status"], "applied", "{loaded}");
+    sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+    let gives = "// (anonymous namespace)::An: the loaded type (anonymous namespace)::An gives its \
+                 layout (debug_info); no structure is inferred";
+    let untied = "// (anonymous namespace)::An: 2 classes of the image have its name, and the \
+                  addresses of the member functions of the loaded type (anonymous namespace)::An \
+                  do not tie it to this one; its structure is inferred";
+    assert_eq!(header.matches(gives).count(), 1, "{header}");
+    assert_eq!(header.matches(untied).count(), 1, "{header}");
+    // The inferred one is the class of `int lo, hi`.
+    let start = header
+        .find("struct Class_anonymous_namespace_An_1 {\n")
+        .unwrap_or_else(|| panic!("{header}"));
+    let block = &header[start..start + header[start..].find("\n};").unwrap()];
+    for field in [
+        "uint32_t field_8;",
+        "uint32_t field_c;",
+        "uint64_t field_10;",
+    ] {
+        assert!(block.contains(field), "{field}: {block}");
+    }
 }
 
 /// `tests/fixtures/class_fields` (see its README): one structure per

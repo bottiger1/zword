@@ -15,8 +15,9 @@
 //! across units.
 
 use crate::types::model::{
-    DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Location, MAX_MEMBERS,
-    MAX_NAME_BYTES, MAX_TYPE_DEPTH, Signature, Ty, TypeDef, Variable,
+    DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Location,
+    MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_NAME_BYTES, MAX_TYPE_DEPTH, Signature, Ty, TypeDef,
+    Variable,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -1466,6 +1467,11 @@ struct Ctx<'a, 'l> {
     // per unit raw items
     funcs: Vec<RawFunc>,
     defs: Vec<RawDef>,
+    /// Member function declarations by DIE: the definition they are in.
+    member_decls: HashMap<DieRef, usize>,
+    /// Out-of-line abstract instances by DIE: the declaration they
+    /// specify.
+    member_specs: HashMap<DieRef, DieRef>,
     globals: Vec<RawGlobal>,
     // merging
     def_index: HashMap<(DefKind, String), Vec<usize>>,
@@ -1572,6 +1578,8 @@ pub fn read(
         funcs: Vec::new(),
         defs: Vec::new(),
         globals: Vec::new(),
+        member_decls: HashMap::new(),
+        member_specs: HashMap::new(),
         def_index: HashMap::new(),
         anon_index: HashMap::new(),
         seen_funcs: HashMap::new(),
@@ -1859,6 +1867,8 @@ impl<'a, 'l> Ctx<'a, 'l> {
         self.funcs.clear();
         self.defs.clear();
         self.globals.clear();
+        self.member_decls.clear();
+        self.member_specs.clear();
         self.scope_names.clear();
         self.memo.clear();
         self.unit_ty_budget = (u.end - u.die_start)
@@ -2276,13 +2286,18 @@ impl<'a, 'l> Ctx<'a, 'l> {
                         }
                         // A member function the type declares: its linkage
                         // name spells the type as mangled.
-                        if let Some(di) = parent.def
-                            && self.defs[di].member_linkage.is_none()
+                        if let Some(di) = parent.def {
+                            self.member_decls.insert(d, di);
+                            if self.defs[di].member_linkage.is_none() {
+                                self.defs[di].member_linkage = self
+                                    .rd
+                                    .name(u, attrs, at::LINKAGE_NAME)
+                                    .or_else(|| self.rd.name(u, attrs, at::MIPS_LINKAGE_NAME));
+                            }
+                        } else if let Some(spec) =
+                            ref_of(attrs, at::SPECIFICATION).and_then(|r| self.rd.resolve_ref(r))
                         {
-                            self.defs[di].member_linkage = self
-                                .rd
-                                .name(u, attrs, at::LINKAGE_NAME)
-                                .or_else(|| self.rd.name(u, attrs, at::MIPS_LINKAGE_NAME));
+                            self.member_specs.insert(d, spec);
                         }
                     }
                 }
@@ -2787,6 +2802,23 @@ impl<'a, 'l> Ctx<'a, 'l> {
             }
         }
 
+        // The member functions each definition has code for.
+        let mut addresses: HashMap<usize, Vec<u64>> = HashMap::new();
+        for f in &funcs {
+            let Some(chain) = f.chain else { continue };
+            let owner = self.member_decls.get(&chain).or_else(|| {
+                self.member_specs
+                    .get(&chain)
+                    .and_then(|spec| self.member_decls.get(spec))
+            });
+            if let Some(&owner) = owner {
+                let list = addresses.entry(owner).or_default();
+                if list.len() < MAX_MEMBER_ADDRESSES && !list.contains(&f.low) {
+                    list.push(f.low);
+                }
+            }
+        }
+
         // Definitions.
         let mut resolved: Vec<TypeDef> = Vec::with_capacity(defs.len());
         let mut resolved_hits: Vec<Vec<NameRef>> = Vec::with_capacity(defs.len());
@@ -2810,6 +2842,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
             td.align = rd.align;
             td.declaration_only = rd.decl;
             td.member_linkage = rd.member_linkage;
+            td.member_addresses = addresses.remove(&index).unwrap_or_default();
             if rd.kind == DefKind::Typedef || rd.kind == DefKind::Enum {
                 if rd.target.is_some() || rd.kind == DefKind::Typedef {
                     td.target = Some(self.ty_opt(rd.target, 0));
@@ -3287,6 +3320,12 @@ impl<'a, 'l> Ctx<'a, 'l> {
             return list.first().copied();
         }
         if let Some(&i) = list.iter().find(|&&i| same_def(&self.out.types[i], &td)) {
+            let kept = &mut self.out.types[i].member_addresses;
+            for address in td.member_addresses {
+                if kept.len() < MAX_MEMBER_ADDRESSES && !kept.contains(&address) {
+                    kept.push(address);
+                }
+            }
             self.type_hits[i].extend(hits);
             return Some(i);
         }
