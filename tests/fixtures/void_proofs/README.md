@@ -18,6 +18,14 @@ zig 0.17.1 (clang and lld). They are never run.
 | | `list_reset` (hidden) | 0x12d6 | `mov rax, [rdi+0x10]; inc eax; ret` | returns `count + 1`, which its only caller ignores |
 | `shared_tail.dll` (stripped) | `init_all` (exported) | 0x180001000 | two calls of 0x180001040, then `jmp 0x180001040` | returns nothing; the leaf it jumps to has no unwind entry and no name, so the jump reads as one into `init_all`'s own code |
 | | `obj_init` (static) | 0x180001040 | `mov rax, rcx`; two stores; `ret` | returns `o` |
+| `crt_registered.dll` (stripped; `crt_registered_pe.s`, the MSVC C runtime's shapes) | `c_init` (in the `_initterm_e` table) | 0x1800011c0 | `call read_flag; ret` | returns an `int` (`_PIFV`) |
+| | `dyn_init_a` (in the `_initterm` table) | 0x1800011f0 | constructs `obj`, then `jmp atexit` with `dtor_a` | returns nothing (`_PVFV`) |
+| | `dtor_a` (given to `atexit` only) | 0x180001210 | `jmp obj_dtor`, which returns `this` | returns nothing |
+| | `dyn_init_b`, `dyn_init_c` (in the `_initterm` table) | 0x180001220, 0x180001230 | a copy left in RAX; `jmp atexit` with `dtor_b` | return nothing |
+| | `dtor_b` | 0x180001250 | given to `atexit`, but `dyn_init_c` also stores its address | not proven |
+| | `dyn_init_shared` | 0x180001260 | in the table, and called by `api_reinit`, which reads EAX | not proven |
+| | `peek_entry` | 0x180001290 | in a table `api_peek` also loads an entry of and calls | not proven |
+| | `fake_entry` | 0x1800012c0 | in a table only `fake_initterm` gets, which keeps each result | not proven |
 | `returned_arg.so` / `.dll` | `low_of` (hidden) | 0x1340 (ELF) | `mov rax, rdi; ret` | returns `(int)a` |
 | | `twice` (exported) | 0x1350 (ELF) | `call low_of; add eax, eax` | takes and passes on one argument |
 | | `same` (exported) | 0x1360 (ELF) | `jmp low_of` | takes and passes on one argument |
@@ -31,3 +39,11 @@ a function returns unchanged is one it reads. A register a function sets
 and reads on another path than the one to a return is a temporary there,
 not a result. What code another function starts at sets for its return is
 that function's result, whichever function jumps there.
+
+The C runtime calls the functions of the tables it is given (`_initterm`,
+`_initterm_e`) and the functions registered with `atexit` with no argument,
+as the types those routines declare: `_PVFV` returns nothing, `_PIFV` an
+`int`. A function the runtime alone reaches has the type it is registered
+as; one that something else also reaches, or whose table something else
+reads, does not. `fake_initterm` is not `_initterm`: it keeps what each entry
+returns.

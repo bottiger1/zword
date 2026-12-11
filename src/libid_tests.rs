@@ -154,6 +154,9 @@ fn deleting_destructors_count_their_delete_call_only() {
 fn rules_declare_their_routines_parameters() {
     assert_eq!(parameters("msvc_atexit"), Some(1));
     assert_eq!(parameters("msvc_sized_delete"), Some(2));
+    assert_eq!(parameters("msvc_initterm"), Some(2));
+    assert_eq!(parameters("ucrt_crt_atexit"), Some(1));
+    assert_eq!(parameters("ucrt_register_onexit_function"), Some(2));
     assert_eq!(parameters("ucrt_vsnprintf"), Some(4));
     assert_eq!(parameters("tracelogging_write_transfer"), Some(6));
     assert_eq!(parameters("gcc_crtstuff"), Some(0));
@@ -263,4 +266,84 @@ fn the_msvc_x64_cookie_check_is_recognised_by_its_body_and_cookie() {
         msvc_x64_helper_at(at, &hex(STACK_PROBE), None),
         Some(MsvcX64Helper::StackProbe)
     );
+}
+
+/// `_initterm` as MSVC compiles `initterm.cpp`, calling RAX directly.
+const INITTERM: &str = concat!(
+    "483bca",     // cmp rcx, rdx
+    "742d",       // je done
+    "48895c2408", // mov [rsp+8], rbx
+    "57",         // push rdi
+    "4883ec20",   // sub rsp, 0x20
+    "488bfa",     // mov rdi, rdx
+    "488bd9",     // mov rbx, rcx
+    "488b03",     // next: mov rax, [rbx]
+    "4885c0",     // test rax, rax
+    "7402",       // je skip
+    "ffd0",       // call rax
+    "4883c308",   // skip: add rbx, 8
+    "483bdf",     // cmp rbx, rdi
+    "75ed",       // jne next
+    "488b5c2430", // mov rbx, [rsp+0x30]
+    "4883c420",   // add rsp, 0x20
+    "5f",         // pop rdi
+    "c3",         // done: ret
+);
+
+/// `_initterm_e`, the same way.
+const INITTERM_E: &str = concat!(
+    "48895c2408", // mov [rsp+8], rbx
+    "57",         // push rdi
+    "4883ec20",   // sub rsp, 0x20
+    "488bfa",     // mov rdi, rdx
+    "488bd9",     // mov rbx, rcx
+    "483bca",     // cmp rcx, rdx
+    "7417",       // test: je zero
+    "488b03",     // next: mov rax, [rbx]
+    "4885c0",     // test rax, rax
+    "7406",       // je skip
+    "ffd0",       // call rax
+    "85c0",       // test eax, eax
+    "750b",       // jne out
+    "4883c308",   // skip: add rbx, 8
+    "483bdf",     // cmp rbx, rdi
+    "75e9",       // jne next
+    "33c0",       // zero: xor eax, eax
+    "488b5c2430", // out: mov rbx, [rsp+0x30]
+    "4883c420",   // add rsp, 0x20
+    "5f",         // pop rdi
+    "c3",         // ret
+);
+
+fn form(code: &str, dispatches: bool) -> Option<bool> {
+    initterm_form(&body(&hex(code)).instructions, &|call| {
+        dispatches && call.code() == Code::Call_rm64
+    })
+}
+
+#[test]
+fn initterm_is_recognised_by_its_whole_body() {
+    assert_eq!(form(INITTERM, true), Some(false));
+    assert_eq!(form(INITTERM_E, true), Some(true));
+    // The loop back through the first test, and an XFG type hash before
+    // the call (offsets moved by its ten bytes).
+    let through_test = INITTERM_E.replace("75e933c0", "ebe733c0");
+    assert_eq!(form(&through_test, true), Some(true));
+    let hashed = INITTERM_E
+        .replace("7417", "7421")
+        .replace("7406ffd0", "741049ba0807060504030201ffd0")
+        .replace("75e9", "75df");
+    assert_eq!(form(&hashed, true), Some(true));
+    // A call that is not one of RAX.
+    assert_eq!(form(INITTERM, false), None);
+    // A step of four bytes, a result kept, or `_initterm_e` without its
+    // test: other routines.
+    assert_eq!(form(&INITTERM.replace("4883c308", "4883c304"), true), None);
+    let kept = INITTERM
+        .replace("742d", "7430")
+        .replace("7402ffd0", "7405ffd0488903")
+        .replace("75ed", "75ea");
+    assert_eq!(form(&kept, true), None);
+    let untested = INITTERM_E.replace("85c0750b", "90909090");
+    assert_eq!(form(&untested, true), None);
 }

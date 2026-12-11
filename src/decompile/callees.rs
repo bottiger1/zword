@@ -1537,6 +1537,61 @@ impl std::fmt::Debug for DyldView {
     }
 }
 
+/// The `crate::libid` rules that name the C runtime's registration
+/// routines.
+const REGISTRATION_RULES: [&str; 7] = [
+    "msvc_initterm",
+    "msvc_initterm_e",
+    "msvc_atexit",
+    "msvc_atexit_inlined",
+    "msvc_onexit",
+    "ucrt_crt_atexit",
+    "ucrt_register_onexit_function",
+];
+
+impl CalleeNames {
+    /// The C runtime's registration routines among the named call targets
+    /// (`return_uses::Registrars`): the imports of its libraries
+    /// (`api-ms-win-crt-*`, `ucrtbase`, `msvcr*`, `vcruntime*`), the stubs
+    /// and thunks that jump to them, and the routines a `crate::libid`
+    /// rule for them identified.
+    pub(crate) fn registrars(&self) -> super::return_uses::Registrars {
+        let runtime = |library: Option<&str>| {
+            library.is_some_and(|library| {
+                let library = library.to_ascii_lowercase();
+                ["api-ms-win-crt-", "ucrtbase", "msvcr", "vcruntime"]
+                    .iter()
+                    .any(|prefix| library.starts_with(prefix))
+            })
+        };
+        let registrar = |entry: &Entry| {
+            super::return_uses::Registrar::named(crate::libid::library_name(&entry.raw))
+        };
+        let mut found = super::return_uses::Registrars::default();
+        for (&slot, entry) in &self.slots {
+            if runtime(entry.library.as_deref())
+                && let Some(routine) = registrar(entry)
+            {
+                found.slots.insert(slot, routine);
+            }
+        }
+        for (&address, entry) in &self.functions {
+            let named = match entry.source {
+                NameSource::ImportStub | NameSource::JumpThunk => runtime(entry.library.as_deref()),
+                NameSource::Identified => self
+                    .identified
+                    .get(&address)
+                    .is_some_and(|rule| REGISTRATION_RULES.contains(rule)),
+                _ => false,
+            };
+            if named && let Some(routine) = registrar(entry) {
+                found.direct.insert(address, routine);
+            }
+        }
+        found
+    }
+}
+
 impl CalleeSource for CalleeNames {
     fn name(&self, address: u64) -> Option<String> {
         self.functions
@@ -4270,10 +4325,11 @@ fn build_stored(
         },
     };
     names.add_signature_matches(root, binary_id);
-    names.reads = Some(super::callee_reads::StoredReads::new(
-        root.to_path_buf(),
-        binary_id.to_owned(),
-    ));
+    let registrars = names.registrars();
+    names.reads = Some(
+        super::callee_reads::StoredReads::new(root.to_path_buf(), binary_id.to_owned())
+            .with_registrars(registrars),
+    );
     if names.format == "pe" {
         names.resources = Some((root.to_path_buf(), binary_id.to_owned()));
     }

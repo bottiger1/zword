@@ -3831,6 +3831,19 @@ pub(crate) fn native(
                     _ => Vec::new(),
                 };
                 let convention = calls::function_convention(&ir, side.as_ref());
+                // What the return type rests on beyond the code: what the
+                // callers read (under the return-types layer).
+                let answer = (profile.has_return_types() && profile.has_library_types())
+                    .then(|| callees.unread_result(function.entry))
+                    .flatten();
+                // A function the C runtime alone calls as `void (*)(void)`
+                // returns nothing: what its exits leave is no result.
+                let registered_void = answer.as_ref().is_some_and(|answer| {
+                    super::return_type::registered_void(&function, callees, answer)
+                });
+                if registered_void {
+                    super::return_type::forget_result(&mut function);
+                }
                 // A Microsoft x64 function that reads an XMM argument
                 // register declares it whatever its profile renders: the
                 // text names the register either way.
@@ -3849,6 +3862,10 @@ pub(crate) fn native(
                     summary
                         .params
                         .retain(|param| !matches!(param.place, summary::ParamPlace::Register(_)));
+                }
+                if registered_void {
+                    // Its tail calls hand on no result either.
+                    summary.returns = summary::Returns::Nothing;
                 }
                 summary.name = callees
                     .name(function.entry)
@@ -3887,9 +3904,6 @@ pub(crate) fn native(
                 // What the return type rests on: the code, a prototype the
                 // readable declarations follow, or (under the return-types
                 // layer) what the callers read.
-                let answer = (profile.has_return_types() && profile.has_library_types())
-                    .then(|| callees.unread_result(function.entry))
-                    .flatten();
                 let declared_void = types
                     .as_ref()
                     .filter(|_| profile.has_readable_declarations())

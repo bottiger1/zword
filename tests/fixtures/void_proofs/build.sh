@@ -24,6 +24,12 @@ rm -f "$out/shared_tail.lib" "$out/shared_tail.pdb"
 pe=$(od -An -tu4 -j60 -N4 "$out/shared_tail.dll" | tr -d ' ')
 printf '\000\000\000\000' |
     dd of="$out/shared_tail.dll" bs=1 seek=$((pe + 8)) conv=notrunc status=none
+zig cc -target x86_64-windows-gnu -shared -nostdlib -Wl,--entry=dll_entry -s \
+    -o "$out/crt_registered.dll" "$here/crt_registered_pe.s"
+rm -f "$out/crt_registered_pe.lib" "$out/crt_registered.lib" "$out/crt_registered.pdb"
+pe=$(od -An -tu4 -j60 -N4 "$out/crt_registered.dll" | tr -d ' ')
+printf '\000\000\000\000' |
+    dd of="$out/crt_registered.dll" bs=1 seek=$((pe + 8)) conv=notrunc status=none
 for f in volatile_drop volatile_drop_lifecycle lifecycle_reltab first_function; do
     zig cc -target x86_64-linux-gnu -O2 -fvisibility=hidden -shared -fPIC -nostdlib -o "$out/$f.so" "$here/$f.c"
 done

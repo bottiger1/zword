@@ -9,7 +9,7 @@ assembly g++ 11.4 gives for the C++ in its header), `chains.so` from
 `chains_elf.s` (the assembly gcc 11.4 gives for the C in its header, and
 some hand-written code), `pops.so` from `pops_elf.s` (what clang 20.1
 gives), `mixed.so` from `mixed_elf.s` (gcc 11.4), `kept.so` from `kept_elf.s`
-(gcc 13.3), `guards.so` from
+(gcc 13.3), `split.so` from the hand-written `split_elf.s`, `guards.so` from
 `guards_elf.s` (the same, with
 the stack protector on), `probe.exe` from `probe_pe.s` with an import
 library `build.sh` makes from `probe_ntdll.def`, and `slots.exe` from
@@ -30,6 +30,7 @@ reproducible:
 | `chains.so` | 6,168 | `3171a21addaef89fa763acd889fbb46207379d7edf7c1b94021db08a709f54be` |
 | `mixed.so` | 2,848 | `5e8357d026a60749bf25d819354ddec504243919422d3df431826763d7393b74` |
 | `kept.so` | 5,056 | `91d062da9d59ba2fe9b83805c63ebc21565bb9ea70b978732ffd6d55f988d1f5` |
+| `split.so` | 2,088 | `e86e4cd2ba9bc34738f412d37f853de0a0023480ed24537ca3ec9761881081a3` |
 | `pops.so` | 2,456 | `30ee0bd7f87c902c440890f75048e40aedf34e43112576755c02d57d4614ee7f` |
 | `guards.so` | 4,024 | `c49642a0c4fc2a7835fd1998c13bdc5bd00c57e4a73c5cad064f63e87d867d76` |
 | `slots.exe` | 2,048 | `ecc47e6f46c456a4df47c219c3b712fb9f719b4be9711191d0d3319d4cfd2f9e` |
@@ -206,6 +207,15 @@ there across them.
 | `mix_ptr`, `mix_two` | one exit hands on `ia`, which keeps XMM0, the other a call through a pointer or a double callee: partial |
 | `r_keep`, `r_keep2` | after a call to `l1`, which reads the double, the double itself: partial |
 | `wrap_call`, `wrap_read_call`, `r_fwd` | a tail jump to `dd1` (a double chain past the limit), to `rx` or to `l1`: `auto`; the tail call of `r_fwd` shows the double it received |
+
+`split.so` (System V; exported by name), in the shape GCC's SLP
+vectorizer gives two adjacent pointer stores: one `movups` of the pair
+joined in XMM0 (`movq`, `movq`, `punpcklqdq`).
+
+| Function | What reaches the return |
+| --- | --- |
+| `node_init` | XMM0 the joined pair, kept across `bump`, which writes no XMM register; the text shows the store as two 8-byte stores, but the store read the pair: no double made for the return, return type unknown |
+| `node_scale` | the same store, then its double argument squared into XMM0: a double, proven |
 
 `wfloat.dll` (Microsoft x64, clang; exported by name). The builder observes
 XMM0 at a Microsoft x64 return only where it holds a value the function

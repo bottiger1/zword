@@ -1655,7 +1655,9 @@ pub(super) fn callee_takes_float(
 /// Whether an instruction of the function reads `value` as an operand:
 /// not a candidate argument list, not what an exit observes, not a join.
 pub(super) fn read_by_an_instruction(function: &Function, value: ValueId) -> bool {
-    function.blocks.iter().any(|block| {
+    // A 128-bit store split into its halves read the value whole.
+    function.split_reads.contains(&value)
+        || function.blocks.iter().any(|block| {
         let target = |site: &CallSite| matches!(site.target, Target::Indirect { value: target } if target == value);
         block.body.iter().any(|&id| match &function.value(id).op {
             Op::Call(site) => target(site),
@@ -1677,7 +1679,8 @@ pub(super) fn read_by_an_instruction(function: &Function, value: ValueId) -> boo
 
 /// [`read_by_an_instruction`], not counting the value `except`.
 fn read_by_another(function: &Function, value: ValueId, except: ValueId) -> bool {
-    function.blocks.iter().any(|block| {
+    function.split_reads.contains(&value)
+        || function.blocks.iter().any(|block| {
         let target = |site: &CallSite| matches!(site.target, Target::Indirect { value: target } if target == value);
         block.body.iter().any(|&id| match &function.value(id).op {
             _ if id == except => false,

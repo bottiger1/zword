@@ -1904,6 +1904,45 @@ fn microsoft_x64_returns_that_may_be_in_xmm0_leave_the_return_type_open() {
     );
 }
 
+/// `tests/fixtures/float_result_proofs/split.so` (see its README): a
+/// 128-bit store of two pointers joined in XMM0, which the text shows as
+/// two 8-byte stores, read the joined value; XMM0 still holding it at the
+/// return is no double made for the return alone. A double the function
+/// computes after such a store is.
+#[test]
+fn a_value_a_split_store_read_is_no_result_made_for_the_return() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_result_proofs/split.so");
+    let cold = Cold::new("onecall-float-split-elf", &fs::read(path).unwrap());
+    let answer = |function: &str| {
+        let answer = cold.cold("decompile", &[function, "--quiet"]);
+        settled(&answer);
+        assert_eq!(answer["status"], "complete", "{function}: {answer}");
+        answer
+    };
+    let init = answer("node_init");
+    let text = init["pseudocode"].as_str().unwrap();
+    assert!(text.contains("field_38 = (uint64_t)&g_3460;"), "{text}");
+    assert_eq!(
+        init["decompilation"]["return_type"]["status"], "unknown",
+        "{init}"
+    );
+    assert!(
+        text.contains("// return type: unknown (XMM0 may hold a double result)\n"),
+        "{text}"
+    );
+    let scale = answer("node_scale");
+    let text = scale["pseudocode"].as_str().unwrap();
+    assert_eq!(
+        scale["decompilation"]["return_type"]["status"], "proven",
+        "{scale}"
+    );
+    assert!(
+        text.contains("return /*double*/ __double_bits(xmm0 * xmm0);"),
+        "{text}"
+    );
+}
+
 /// `tests/fixtures/float_result_proofs/kept.so` (see its README): a
 /// function that calls a callee nothing says anything of XMM0 about and
 /// returns its result is no forwarding, whatever XMM0 holds entering it
@@ -2692,6 +2731,88 @@ fn a_result_set_by_code_another_function_starts_at_is_not_proven() {
         found["decompilation"]["return_type"]["status"], "proven",
         "{found}"
     );
+}
+
+/// `tests/fixtures/void_proofs/crt_registered.dll` (see its README): the
+/// functions of the tables the C runtime's `_initterm` and `_initterm_e`
+/// call, and those given to `atexit`, have the types those routines
+/// declare when the runtime alone reaches them. A function also called
+/// elsewhere, one whose address is also stored, one in a table code also
+/// reads, and one in a table a routine that is not `_initterm` gets, are
+/// not proven.
+#[test]
+fn functions_the_c_runtime_alone_calls_have_the_registered_type() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/void_proofs/crt_registered.dll");
+    let cold = Cold::new(
+        "onecall-void-proofs-crt-registered",
+        &fs::read(path).unwrap(),
+    );
+    let answer = |function: &str| {
+        let answer = cold.cold("decompile", &[function, "--quiet"]);
+        settled(&answer);
+        assert_eq!(answer["status"], "complete", "{function}: {answer}");
+        answer
+    };
+    let registered = |function: &str, with: &str, header: &str| {
+        let found = answer(function);
+        let text = found["pseudocode"].as_str().unwrap();
+        assert_eq!(
+            found["decompilation"]["return_type"]["status"], "proven",
+            "{function}: {found}"
+        );
+        assert!(
+            found["decompilation"]["return_type"]["evidence"]
+                .as_str()
+                .unwrap()
+                .ends_with(with),
+            "{function}: {found}"
+        );
+        assert!(text.contains(header), "{function}: {text}");
+        assert!(!text.contains("/*?*/"), "{function}: {text}");
+        text.to_owned()
+    };
+    registered(
+        "0x1800011c0",
+        "int (*)(void) (_initterm_e)",
+        "uint64_t sub_1800011c0() {",
+    );
+    let init = registered(
+        "0x1800011f0",
+        "void (*)(void) (_initterm)",
+        "void sub_1800011f0() {",
+    );
+    assert!(init.contains("atexit(sub_180001210); return;"), "{init}");
+    registered(
+        "0x180001210",
+        "void (*)(void) (atexit)",
+        "void sub_180001210() {",
+    );
+    let copy = registered(
+        "0x180001220",
+        "void (*)(void) (_initterm)",
+        "void sub_180001220() {",
+    );
+    assert!(!copy.contains("return "), "{copy}");
+    registered(
+        "0x180001230",
+        "void (*)(void) (_initterm)",
+        "void sub_180001230() {",
+    );
+    for function in ["0x180001250", "0x180001260", "0x180001290", "0x1800012c0"] {
+        let found = answer(function);
+        assert_ne!(
+            found["decompilation"]["return_type"]["status"], "proven",
+            "{function}: {found}"
+        );
+        assert!(
+            found["pseudocode"]
+                .as_str()
+                .unwrap()
+                .contains("return /*?*/ "),
+            "{function}: {found}"
+        );
+    }
 }
 
 /// `tests/fixtures/void_proofs` (see its README): counter-examples to
