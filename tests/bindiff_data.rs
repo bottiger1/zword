@@ -765,3 +765,41 @@ fn virtual_tables_of_compiled_classes_pair_their_slots_and_never_hide_a_shift() 
         }
     }
 }
+
+#[test]
+fn a_hidden_table_read_through_a_relative_got_slot_is_compared_by_what_it_holds() {
+    let scratch = Scratch::new("bindiff-data-hidden-got");
+    let store = scratch.0.join("store");
+    for optimisation in ["O0", "O2"] {
+        let base = fixture(&format!("hidden_{optimisation}_base.so"));
+        let new = fixture(&format!("hidden_{optimisation}_ops.so"));
+        // The entries of the table trade places: the function that reads
+        // the table through the slot is changed, never identical.
+        let pair = zword(
+            &store,
+            &[
+                "diff",
+                &base,
+                &new,
+                "--view",
+                "pair",
+                "--function",
+                "t_hidden",
+            ],
+        );
+        assert_eq!(pair["pair"]["class"], "changed", "{optimisation}: {pair}");
+        for view in ["identical", "same_code"] {
+            let pairs = named_pairs(&store, &base, &new, view, &[]);
+            assert!(
+                !pairs.iter().any(|(old, _)| old == "t_hidden"),
+                "{optimisation}: t_hidden is {view}"
+            );
+        }
+        // Without names it is never identical either.
+        let pairs = named_pairs(&store, &base, &new, "identical", &["--no-names"]);
+        assert!(
+            !pairs.iter().any(|(old, _)| old == "t_hidden"),
+            "{optimisation}: t_hidden is identical without names"
+        );
+    }
+}
