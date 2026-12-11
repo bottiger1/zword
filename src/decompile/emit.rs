@@ -4238,6 +4238,58 @@ impl Builder<'_> {
         }
     }
 
+    /// Lay out, at the end of the body of the loop headed by `header`,
+    /// the blocks of the loop that only jumps reach and that the body did
+    /// not lay out, lowest first: as everywhere else such a block follows
+    /// a `continue` and is reached by its `goto`s, but inside the loop its
+    /// own way back to the header is a `continue`, not a jump into the
+    /// loop from after it. Only blocks whose innermost loop this is and
+    /// that no block outside the loop reaches are laid out here; nothing
+    /// is copied. A loop whose `continue` would not reach the header (one
+    /// tested at its latch) keeps them where they were.
+    fn strays(&mut self, header: BlockId, body: &mut Vec<Node>) -> Result<(), EmitError> {
+        let graph = self.graph;
+        let Some(info) = graph.loops[header as usize].as_ref() else {
+            return Ok(());
+        };
+        if self.depth >= MAX_NESTING
+            || !self
+                .loops
+                .last()
+                .is_some_and(|ctx| ctx.header == header && ctx.continue_ok)
+        {
+            return Ok(());
+        }
+        loop {
+            let mut progressed = false;
+            for &block in &info.members {
+                let slot = block as usize;
+                if self.emitted[slot]
+                    || self.reserved[slot] != 0
+                    || graph.dom.idom[slot] == NONE
+                    || self.innermost[slot] != header
+                    || ((self.tail[slot] || self.copied[slot]) && !self.label_used[slot])
+                    || !self.function.blocks[slot]
+                        .preds
+                        .iter()
+                        .all(|&pred| info.contains(pred))
+                {
+                    continue;
+                }
+                if !never_falls_through(body) {
+                    self.stats.continues += 1;
+                    body.push(Node::Continue { block: header });
+                }
+                self.label_used[slot] = true;
+                self.nested(block, None, body)?;
+                progressed = true;
+            }
+            if !progressed {
+                return Ok(());
+            }
+        }
+    }
+
     fn in_loop(&self, header: BlockId, block: BlockId) -> bool {
         self.graph.loops[header as usize]
             .as_ref()
@@ -4527,6 +4579,7 @@ impl Builder<'_> {
                 {
                     self.nested(next, Some(header), &mut body)?;
                 }
+                self.strays(header, &mut body)?;
                 out.push(Node::While {
                     header,
                     prelude: head,
@@ -4556,6 +4609,7 @@ impl Builder<'_> {
                 {
                     self.nested(next, Some(header), &mut body)?;
                 }
+                self.strays(header, &mut body)?;
                 out.push(Node::Loop { header, body });
             }
             self.loops.pop();
@@ -4661,6 +4715,7 @@ impl Builder<'_> {
         if let Flow::Inline(next) = self.finish(header, Some(header), &mut body)? {
             self.nested(next, Some(header), &mut body)?;
         }
+        self.strays(header, &mut body)?;
         out.push(Node::Loop { header, body });
         self.loops.pop();
         if let Some(exit) = exit {

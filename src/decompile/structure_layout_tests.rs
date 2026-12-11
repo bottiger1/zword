@@ -661,3 +661,90 @@ fn short_tails_two_tests_reach_print_once_under_the_structure_layer() {
         "{native}"
     );
 }
+
+/// `rdx -= 1`, then `count` stores of `rax`: a region far longer than any
+/// that is copied.
+fn long_body(count: u64) -> Vec<Effect> {
+    let mut effects = vec![decrement("rdx")];
+    for slot in 0..count {
+        effects.push(store(absolute(0xb000 + slot * 8), read("rax")));
+    }
+    effects
+}
+
+/// ```c
+/// rcx &= 7; rdx &= 7; rax = 0;
+/// while (true) {                     // 0x10
+///     if (rcx == 0) return;
+///     rcx--;                         // 0x12
+///     if (rdx < 3) {
+///         rax += 1;                  // 0x20
+///         if (rdx == 1) goto L30;
+///         continue;                  // 0x23
+///     }
+///     rax += 2;                      // 0x15
+///     if (rdx == 4) goto L30;
+///     continue;                      // 0x18
+/// L30: rdx--; 120 stores;            // 0x30: reached from 0x20 and 0x15
+/// }
+/// return;                            // 0x200
+/// ```
+/// 0x30 is too long to copy, and the arms that jump to it never meet, so
+/// only jumps reach it. It belongs to the loop and nothing outside the
+/// loop reaches it: it is laid out at the end of the loop's body, where
+/// its way back to the header is a `continue`, not a jump into the loop
+/// from after it.
+fn shared_block_in_a_loop() -> FunctionIr {
+    let mut shared = long_body(120);
+    shared.push(branch(0x10, None));
+    let test = |register: &str, value: u64, target: u64, code: &str| {
+        vec![
+            compare(read(register), constant(value)),
+            branch(target, Some(code)),
+        ]
+    };
+    let mut first = vec![decrement("rcx")];
+    first.extend(test("rdx", 3, 0x20, "b"));
+    let mut left = vec![write("rax", add(read("rax"), constant(1)))];
+    left.extend(test("rdx", 1, 0x30, "e"));
+    let mut right = vec![write("rax", add(read("rax"), constant(2)))];
+    right.extend(test("rdx", 4, 0x30, "e"));
+    function(vec![
+        block(
+            0,
+            &[0x10],
+            vec![
+                masked("rcx", 7),
+                masked("rdx", 7),
+                write("rax", constant(0)),
+                branch(0x10, None),
+            ],
+        ),
+        block(0x10, &[0x200, 0x12], test("rcx", 0, 0x200, "e")),
+        block(0x12, &[0x20, 0x15], first),
+        block(0x15, &[0x30, 0x18], right),
+        block(0x18, &[0x10], vec![branch(0x10, None)]),
+        block(0x20, &[0x30, 0x23], left),
+        block(0x23, &[0x10], vec![branch(0x10, None)]),
+        block(0x30, &[0x10], shared),
+        block(0x200, &[], vec![ret()]),
+    ])
+}
+
+#[test]
+fn a_block_only_jumps_reach_stays_in_its_loop() {
+    let ir = shared_block_in_a_loop();
+    let (output, printed) = checked_readable("shared_block_in_a_loop", &ir);
+    let tree = &output.emitted.as_ref().unwrap().tree;
+    // Only the jumps from the two tests to 0x30 remain, and they go forward
+    // inside the loop: the shared block ends in `continue`, with nothing
+    // printed after the loop but the function's end.
+    let body = printed.split_once('{').map_or("", |(_, rest)| rest);
+    let after_loop = body.rsplit_once("\n    }\n").map_or("", |(_, rest)| rest);
+    assert!(
+        !after_loop.contains("goto") && !after_loop.contains("L_"),
+        "{printed}"
+    );
+    assert!(printed.contains("continue"), "{printed}");
+    assert!(tree.stats.gotos <= 2, "{printed}");
+}
