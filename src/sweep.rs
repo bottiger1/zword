@@ -2873,6 +2873,23 @@ fn page_end(offset: usize, limit: usize, total: usize) -> Result<usize> {
 /// owner of its expired deadline has already recorded the candidate.
 const ABANDONED_ANALYSIS: &str = "abandoned after its deadline expired";
 
+/// The larger limits `large` of an AMD64 PE function whose verified unwind
+/// row is longer than `normal` allows instructions (each x64 instruction
+/// takes at least one byte); `None` for any other function, and for every
+/// function of an image whose rows are not read.
+fn large_function_limits(
+    image: &Image,
+    address: u64,
+    large: Option<Limits>,
+    normal: Limits,
+) -> Option<Limits> {
+    large.filter(|_| {
+        image
+            .pe_x64_unwind_owner_extent(address)
+            .is_some_and(|extent| extent.end - extent.start > normal.max_instructions as u64)
+    })
+}
+
 fn analyze_candidate(
     context: &CandidateContext,
     image: &Image,
@@ -2961,14 +2978,12 @@ fn analyze_candidate(
             }
             Some(Fault::OversizedExportText) | None => {}
         }
-        let large_limits = context.large_pe_x64_function_limits.filter(|_| {
-            image
-                .pe_x64_unwind_owner_extent(address)
-                .is_some_and(|extent| {
-                    // Each x64 instruction consumes at least one byte.
-                    extent.end - extent.start > context.function_limits.max_instructions as u64
-                })
-        });
+        let large_limits = large_function_limits(
+            image,
+            address,
+            context.large_pe_x64_function_limits,
+            context.function_limits,
+        );
         let limits = large_limits.unwrap_or(context.function_limits);
         let saved = if !check_published {
             None
@@ -3817,6 +3832,30 @@ mod tests {
 
     use super::*;
     use crate::store::snapshot_input;
+
+    #[test]
+    fn a_long_function_past_many_unwind_rows_gets_the_larger_limits() -> Result<()> {
+        use crate::image::test_pe::{FILLERS, long_and_short, open};
+        let large = Some(LARGE_PE_X64_FUNCTION_LIMITS);
+        for fillers in [0, FILLERS] {
+            let (bytes, long, short) = long_and_short(fillers);
+            let opened = open(&bytes, &format!("sweep-limits-{fillers}"))?;
+            let image = &opened.image;
+            assert_eq!(
+                large_function_limits(image, long, large, FUNCTION_LIMITS),
+                large
+            );
+            assert_eq!(
+                large_function_limits(image, long, None, FUNCTION_LIMITS),
+                None
+            );
+            assert_eq!(
+                large_function_limits(image, short, large, FUNCTION_LIMITS),
+                None
+            );
+        }
+        Ok(())
+    }
 
     struct Fixture {
         root: PathBuf,

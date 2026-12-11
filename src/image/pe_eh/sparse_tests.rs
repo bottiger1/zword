@@ -928,6 +928,63 @@ fn the_analysis_reads_language_handlers_by_kind() {
     );
 }
 
+/// What the readers of Windows exception metadata say of an owner: the
+/// scope table the earlier reader finds and the analysis by handler kind.
+fn readings(image: &Image, entry: u64) -> String {
+    let scopes = match image.pe_x64_exception_scopes(entry, true, true) {
+        Ok(Some(table)) => format!(
+            "{} handler 0x{:x}",
+            table.kind.as_str(),
+            table.language_handler
+        ),
+        Ok(None) => "no scope table".to_owned(),
+        Err(reason) => reason.to_owned(),
+    };
+    let graph = by_kind(image, entry, LIMITS).unwrap();
+    let scope = graph
+        .exception_cleanup
+        .as_ref()
+        .and_then(|cleanup| cleanup.evidence.pe_scope_table.as_ref())
+        .map(|table| {
+            format!(
+                "{} handler 0x{:x}",
+                table.kind, table.language_handler_address
+            )
+        });
+    format!(
+        "{scopes}; by kind {:?} {scope:?} {:?}",
+        graph.status, graph.warnings
+    )
+}
+
+/// Every owner reads the same after 40,000 filler rows in front of the
+/// fixture's own: the earlier reader checks each owner's row, and both
+/// readers match statically linked runtime bodies by the rows of their
+/// routines.
+#[test]
+fn owners_past_many_unwind_rows_read_as_before() {
+    use crate::image::test_pe::{FILLERS, with_fillers};
+    let plain = open(&fixture(), "plain-rows");
+    let filled = open(&with_fillers(fixture(), FILLERS), "filled-rows");
+    assert!(filled.0.pe_x64_unwind_owners_read());
+    let owners: Vec<u64> = plain
+        .0
+        .x64_function_rows()
+        .unwrap()
+        .into_iter()
+        .filter(|(start, _, owner)| *owner == Some(*start))
+        .map(|(start, _, _)| start)
+        .collect();
+    assert!(owners.len() > 10);
+    let mut scoped = 0;
+    for entry in owners {
+        let before = readings(&plain.0, entry);
+        scoped += usize::from(!before.starts_with("no scope table"));
+        assert_eq!(readings(&filled.0, entry), before, "0x{entry:x}");
+    }
+    assert!(scoped > 3, "{scoped} owners with scope tables");
+}
+
 #[test]
 fn an_unindexed_exception_directory_flags_every_function() {
     let mut bytes = fixture();

@@ -632,3 +632,14 @@ fn float_results_are_kept_only_where_nothing_uses_the_register() {
     assert_eq!(xmm0(0x56), Some((0, 0)));
     assert_eq!(xmm0(0x13), None);
 }
+
+#[test]
+fn a_long_function_past_many_unwind_rows_is_traversed_with_the_larger_bounds() {
+    use crate::image::test_pe::{FILLERS, long_and_short, open};
+    for fillers in [0, FILLERS] {
+        let (bytes, long, short) = long_and_short(fillers);
+        let opened = open(&bytes, &format!("callee-reads-{fillers}")).unwrap();
+        assert_eq!(owner_limits(&opened.image, long).max_instructions, 16384);
+        assert_eq!(owner_limits(&opened.image, short).max_instructions, 8192);
+    }
+}
