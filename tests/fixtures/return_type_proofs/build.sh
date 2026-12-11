@@ -36,3 +36,4 @@ cp "$here/adjacent.c" . && msvc /LD adjacent.c /link /noentry /nodefaultlib && c
 gcc $F -o "$out/pair_gcc.so" "$here/pair.c"
 cp "$here/crt.c" . && msvc /MD /LD crt.c && cp crt.dll "$out/" \
     && msvc /MT /DEXE /Fecrt_mt.exe crt.c && cp crt_mt.exe "$out/"
+cp "$here/tail.c" . && msvc /LD tail.c /link /noentry /nodefaultlib && cp tail.dll "$out/"

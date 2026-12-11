@@ -14,6 +14,8 @@
 //! type rests on in a `// return type:` line before the header; the
 //! readable view (`super::guesses`) prints the inferred type.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use super::calls::{Callee, CalleeSource};
@@ -58,7 +60,17 @@ pub struct Claim {
     pub mark: bool,
 }
 
+/// The evidence of a two-register System V result.
+const PAIR_EVIDENCE: &str = "may hold a two-register result";
+
 impl Claim {
+    /// Whether the claim leaves the type open because the result may span
+    /// two registers (RAX:RDX, XMM0:XMM1): the text shows one of them, so
+    /// a float header and its returns are marked too.
+    pub(crate) fn pair(&self) -> bool {
+        self.mark && self.stored.evidence.contains(PAIR_EVIDENCE)
+    }
+
     fn proven() -> Self {
         Self::proven_by(String::new())
     }
@@ -345,10 +357,10 @@ pub(crate) fn classify(
     let shown = integer || (!declared_void && !function.forwarded_returns.is_empty());
     // An `int (*)(void)` the C runtime alone calls returns the value the
     // text shows.
-    if let Some((RegisteredAs::Int, evidence)) = registered
+    if let Some((RegisteredAs::Int, evidence)) = &registered
         && shown
     {
-        return Some(Claim::proven_by(evidence));
+        return Some(Claim::proven_by(evidence.clone()));
     }
     // RAX set for the return alone on every path to some return that
     // shows it, and read on no other path (`pipeline::rax_set_for_the_return`):
@@ -397,35 +409,87 @@ pub(crate) fn classify(
     // Code below the entry, or past the padding between two functions, is
     // another function's as well, whether or not a table names it (a
     // leaf with no unwind entry the function jumps to).
-    // Code entered only by one forward unconditional jump may be another
-    // function as well: a linker places a function right after one whose
-    // size is a multiple of the alignment, with no padding between, and
-    // the graph follows a tail jump there.
-    let jumped_only = |start: u64| {
-        let mut preds = ir
-            .blocks
-            .iter()
-            .filter(|block| block.successors.contains(&start));
-        let (Some(pred), None) = (preds.next(), preds.next()) else {
-            return false;
-        };
-        pred.successors.len() == 1
-            && pred.instructions.last().is_some_and(|last| {
-                last.address < start
-                    && last.effects.iter().any(|effect| {
-                        matches!(effect, Effect::Branch {
-                            target: ControlTarget::Direct { address },
-                            condition: None,
-                        } if *address == start)
-                    })
+    // The function's own code: the entry's block, what it falls into, and
+    // any block that starts inside the span those cover or below the end
+    // the image's tables declare. A block past all of them that this
+    // function enters only by jumps (conditional or not), and the text
+    // keeps (a folded canary check shows nothing), may be another
+    // function's: a linker places a function right after one whose size is
+    // a multiple of the alignment, with no padding between, and the graph
+    // follows a tail jump there.
+    let declared_end = callees.declared_end(ir.entry);
+    let ends = |block: &crate::ir::IrBlock| {
+        block
+            .instructions
+            .last()
+            .map(|last| last.address.saturating_add(u64::from(last.size)))
+    };
+    // An edge the last instruction does not take by a jump: it falls
+    // through (a conditional jump's next instruction, or no jump at all).
+    let falls_into = |block: &crate::ir::IrBlock, start: u64| {
+        block.successors.contains(&start)
+            && block.instructions.last().is_some_and(|last| {
+                !last.effects.iter().any(|effect| match effect {
+                    Effect::Branch {
+                        target: ControlTarget::Direct { address },
+                        ..
+                    } => *address == start,
+                    Effect::Branch {
+                        condition: None, ..
+                    } => true,
+                    _ => false,
+                })
             })
     };
+    // A part the tables give this function (a chained unwind row, a cold
+    // part) or name as a split fragment (`.cold`) is its code.
+    let mut own: HashSet<u64> = ir
+        .blocks
+        .iter()
+        .filter(|block| {
+            block.start == ir.entry
+                || callees.start(block.start) == Some(super::calls::Start::Fragment)
+                || callees
+                    .part_owner(block.start)
+                    .is_some_and(|part| part.owner == ir.entry)
+        })
+        .map(|block| block.start)
+        .collect();
+    let mut span_end = ir.entry;
+    loop {
+        let mut grew = false;
+        for block in &ir.blocks {
+            if own.contains(&block.start) {
+                if let Some(end) = ends(block)
+                    && end > span_end
+                {
+                    span_end = end;
+                    grew = true;
+                }
+                continue;
+            }
+            let inside = block.start >= ir.entry
+                && (block.start < span_end || declared_end.is_some_and(|end| block.start < end));
+            let fallen = ir
+                .blocks
+                .iter()
+                .any(|other| own.contains(&other.start) && falls_into(other, block.start));
+            if inside || fallen {
+                own.insert(block.start);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
     let shared = ir.blocks.iter().any(|block| {
         block.start != ir.entry
             && (called.contains(&block.start)
                 || block.start < ir.entry
                 || callees.after_padding(block.start)
-                || jumped_only(block.start)
+                || (!own.contains(&block.start)
+                    && function.blocks.iter().any(|kept| kept.start == block.start))
                 || matches!(
                     callees.start(block.start),
                     Some(super::calls::Start::Function | super::calls::Start::Go)
@@ -533,6 +597,22 @@ pub(crate) fn classify(
     } else {
         (ReturnTypeStatus::Unknown, None, String::new())
     };
+    // An `int (*)(void)` whose text shows no value: the C runtime reads EAX
+    // as the code leaves it, which the callers' answer leaves out.
+    let callers = match (
+        &registered,
+        answer.and_then(|answer| answer.registered.as_ref()),
+    ) {
+        (Some((RegisteredAs::Int, _)), Some(registration)) if !shown => {
+            let reads = format!("the C runtime reads EAX ({})", registration.with.join(", "));
+            if callers.is_empty() {
+                reads
+            } else {
+                format!("{callers}; {reads}")
+            }
+        }
+        _ => callers,
+    };
     let allows = match &double {
         Double::No if unrendered && ty.is_none() => {
             "a floating-point result the text does not show".to_owned()
@@ -557,8 +637,8 @@ pub(crate) fn classify(
         Double::Value => "XMM0 may hold a double result".to_owned(),
     };
     let allows = match pair {
-        Some(pair) if allows.is_empty() => format!("{pair} may hold a two-register result"),
-        Some(pair) => format!("{pair} may hold a two-register result; {allows}"),
+        Some(pair) if allows.is_empty() => format!("{pair} {PAIR_EVIDENCE}"),
+        Some(pair) => format!("{pair} {PAIR_EVIDENCE}; {allows}"),
         None => allows,
     };
     let evidence = match (allows.is_empty(), callers.is_empty()) {

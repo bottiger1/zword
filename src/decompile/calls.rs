@@ -222,6 +222,13 @@ pub trait CalleeSource {
         false
     }
 
+    /// The exclusive end the image's tables declare for the function that
+    /// starts at `entry` (an unwind row, a symbol size, a frame
+    /// description): code below it is the function's own.
+    fn declared_end(&self, _entry: u64) -> Option<u64> {
+        None
+    }
+
     /// A name inferred for the function at `address` rather than read from
     /// a name table (a PE vtable slot, `callees::vtable_slots`). It labels
     /// the call only: the callee stays an address, and nothing else that

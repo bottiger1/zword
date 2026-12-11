@@ -1865,10 +1865,13 @@ fn microsoft_x64_returns_that_may_be_in_xmm0_leave_the_return_type_open() {
     // A float written for the return, or XMM0 holding nothing that may be
     // a result: no line. RAX as `ext_i` left it may be a leftover or the
     // result: the text shows it as the convention's register, and the
-    // structured status says it is not proven.
+    // structured status says it is not proven. `w_pos` (no unwind row)
+    // returns from a block after its tail jump, entered only by `jbe`,
+    // which a function the linker placed there with no padding would
+    // look like: not proven either.
     for (function, status) in [
         ("w_zero_or", "proven"),
-        ("w_pos", "proven"),
+        ("w_pos", "unknown"),
         ("w_void", "unknown"),
         ("w_int", "proven"),
         ("w_store", "proven"),
@@ -2885,6 +2888,21 @@ fn return_types_the_code_leaves_open_are_not_proven() {
             )],
         ),
         (
+            "tail.dll",
+            &[
+                (
+                    "vc",
+                    "unknown",
+                    "RAX as code another function may start at leaves it",
+                ),
+                (
+                    "vd",
+                    "unknown",
+                    "RAX as code another function may start at leaves it",
+                ),
+            ],
+        ),
+        (
             "pair_gcc.so",
             &[
                 ("r_ll", "unknown", "RAX:RDX may hold a two-register result"),
@@ -2925,6 +2943,19 @@ fn return_types_the_code_leaves_open_are_not_proven() {
             );
         }
     }
+    // A two-register result leaves a float header and return marked.
+    let cold = Cold::new(
+        "onecall-return-type-proofs-pair-text",
+        &fs::read(fixtures.join("pair_gcc.so")).unwrap(),
+    );
+    let found = cold.cold("decompile", &["r_dd", "--quiet"]);
+    let text = found["pseudocode"].as_str().unwrap();
+    assert!(
+        text.contains(
+            "// return type: unknown (XMM0:XMM1 may hold a two-register result)\n/*?*/ /*double*/ "
+        ) && text.contains("return /*?*/ /*double*/ "),
+        "{text}"
+    );
     // A function that never returns says so before its header.
     let cold = Cold::new(
         "onecall-return-type-proofs-noret-text",

@@ -3384,8 +3384,12 @@ mod callee_log {
         /// written even when empty. (Only addresses are asked.)
         void_results: BTreeSet<u64>,
         /// The addresses `CalleeSource::after_padding` answered yes for.
-        /// Encoded last; the void answers are then written even when empty.
+        /// Encoded after the void answers, which are then written even when
+        /// empty.
         paddings: BTreeSet<u64>,
+        /// `CalleeSource::declared_end` answers, by entry. Encoded last;
+        /// the padding answers are then written even when empty.
+        declared_ends: BTreeMap<u64, u64>,
     }
 
     impl Extension {
@@ -3407,6 +3411,7 @@ mod callee_log {
                 && self.float_results.is_empty()
                 && self.void_results.is_empty()
                 && self.paddings.is_empty()
+                && self.declared_ends.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3429,7 +3434,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let pads = !self.paddings.is_empty();
+            let ends = !self.declared_ends.is_empty();
+            let pads = !self.paddings.is_empty() || ends;
             let voids = !self.void_results.is_empty() || pads;
             let floats = !self.float_results.is_empty() || voids;
             let imports = !self.import_no_results.is_empty() || floats;
@@ -3523,6 +3529,15 @@ mod callee_log {
                 let mut previous = entry;
                 for &address in &self.paddings {
                     push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    previous = address;
+                }
+            }
+            if ends {
+                push_varint(out, self.declared_ends.len() as u64);
+                let mut previous = entry;
+                for (&address, &end) in &self.declared_ends {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    push_varint(out, end.wrapping_sub(address));
                     previous = address;
                 }
             }
@@ -3736,7 +3751,7 @@ mod callee_log {
             } else {
                 let count = input.varint()?;
                 ensure!(
-                    count != 0 && count <= input.0.len() as u64,
+                    count <= input.0.len() as u64,
                     "callee answers have an invalid padding section"
                 );
                 let mut addresses = BTreeSet::new();
@@ -3749,7 +3764,33 @@ mod callee_log {
                     );
                     previous = address;
                 }
+                // Empty only when declared ends follow: one encoding.
+                ensure!(
+                    count != 0 || !input.0.is_empty(),
+                    "callee answers have an empty padding section"
+                );
                 addresses
+            };
+            let declared_ends = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let count = input.varint()?;
+                ensure!(
+                    count != 0 && count <= input.0.len() as u64,
+                    "callee answers have an invalid declared end section"
+                );
+                let mut ends = BTreeMap::new();
+                let mut previous = entry;
+                for _ in 0..count {
+                    let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
+                    let end = address.wrapping_add(input.varint()?);
+                    ensure!(
+                        ends.insert(address, end).is_none(),
+                        "callee answers repeat a declared end"
+                    );
+                    previous = address;
+                }
+                ends
             };
             let extension = Self {
                 defined_names,
@@ -3769,6 +3810,7 @@ mod callee_log {
                 float_results,
                 void_results,
                 paddings,
+                declared_ends,
             };
             ensure!(
                 !extension.is_empty(),
@@ -4233,6 +4275,10 @@ mod callee_log {
         fn after_padding(&self, address: u64) -> bool {
             self.extension.paddings.contains(&address)
         }
+
+        fn declared_end(&self, entry: u64) -> Option<u64> {
+            self.extension.declared_ends.get(&entry).copied()
+        }
     }
 
     /// A callee source that records the answers of another.
@@ -4583,6 +4629,18 @@ mod callee_log {
             let answer = self.inner.after_padding(address);
             if answer {
                 self.log.borrow_mut().extension.paddings.insert(address);
+            }
+            answer
+        }
+
+        fn declared_end(&self, entry: u64) -> Option<u64> {
+            let answer = self.inner.declared_end(entry);
+            if let Some(end) = answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .declared_ends
+                    .insert(entry, end);
             }
             answer
         }
@@ -4960,6 +5018,29 @@ mod callee_log_tests {
 
     /// Padding answers replay from the log, after the void results written
     /// empty; a log without them keeps its bytes.
+    #[test]
+    fn declared_end_answers_round_trip_after_empty_padding() -> Result<()> {
+        struct Declared;
+        impl CalleeSource for Declared {
+            fn declared_end(&self, entry: u64) -> Option<u64> {
+                (entry == 0x1000).then_some(0x1040)
+            }
+        }
+        let recording = Recording::new(&Declared);
+        let entries = [0x1000, 0x2000];
+        let answers = entries.map(|entry| recording.declared_end(entry));
+        assert_eq!(answers, [Some(0x1040), None]);
+        let log = recording.into_log();
+        let bytes = log.encode(0x1000)?;
+        let replay = CalleeLog::decode(&bytes, 0x1000)?;
+        assert_eq!(replay, log);
+        assert_eq!(entries.map(|entry| replay.declared_end(entry)), answers);
+        let mut invalid = bytes;
+        invalid.push(0);
+        assert!(CalleeLog::decode(&invalid, 0x1000).is_err());
+        Ok(())
+    }
+
     #[test]
     fn padding_answers_round_trip_after_empty_sections() -> Result<()> {
         struct Padded;
