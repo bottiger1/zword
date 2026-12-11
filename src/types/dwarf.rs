@@ -18,6 +18,7 @@ use crate::types::model::{
     DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Location, MAX_MEMBERS,
     MAX_NAME_BYTES, MAX_TYPE_DEPTH, Signature, Ty, TypeDef, Variable,
 };
+use std::cell::Cell;
 use std::collections::HashMap;
 
 /// DWARF sections of one ELF (or separate debug file), already decompressed
@@ -390,26 +391,45 @@ fn cstr_at(sec: Option<&[u8]>, off: u64) -> Option<&[u8]> {
     rest.get(..n)
 }
 
-/// Lossy UTF-8, cut at [`MAX_NAME_BYTES`] on a character boundary.
-fn name_string(bytes: &[u8]) -> String {
-    let b = if bytes.len() > MAX_NAME_BYTES * 4 {
-        &bytes[..MAX_NAME_BYTES * 4]
-    } else {
-        bytes
-    };
+/// Bytes of a name read from DWARF (a qualified type or function name, a
+/// linkage name): C++ template instances often pass [`MAX_NAME_BYTES`], and
+/// two names cut at one length would be taken for one. A type's name is
+/// its annotation key, with room for a `#N` suffix.
+const MAX_DWARF_NAME_BYTES: usize = crate::annotations::MAX_KEY_BYTES - 16;
+/// Bytes of a name read whole before it is cut.
+const MAX_READ_NAME_BYTES: usize = 64 * 1024;
+/// The hash a cut name ends in: `…` and 16 hex digits.
+const CUT_MARK_BYTES: usize = '…'.len_utf8() + 16;
+
+/// Lossy UTF-8, at most [`MAX_DWARF_NAME_BYTES`] ([`cut_name`]).
+fn name_string(bytes: &[u8], cut: &Cell<usize>) -> String {
+    let b = &bytes[..bytes.len().min(MAX_READ_NAME_BYTES)];
     let mut s = String::from_utf8_lossy(b).into_owned();
-    cut_name(&mut s);
+    if cut_name(&mut s) {
+        cut.set(cut.get() + 1);
+    }
     s
 }
 
-fn cut_name(s: &mut String) {
-    if s.len() > MAX_NAME_BYTES {
-        let mut n = MAX_NAME_BYTES;
-        while n > 0 && !s.is_char_boundary(n) {
-            n -= 1;
-        }
-        s.truncate(n);
+/// Cuts a name longer than [`MAX_DWARF_NAME_BYTES`] on a character
+/// boundary and ends it in `…` and a hash of the whole name, so two long
+/// names that start alike stay two names. Whether it was cut.
+fn cut_name(s: &mut String) -> bool {
+    use sha2::{Digest, Sha256};
+    if s.len() <= MAX_DWARF_NAME_BYTES {
+        return false;
     }
+    let digest = Sha256::digest(s.as_bytes());
+    let mut n = MAX_DWARF_NAME_BYTES - CUT_MARK_BYTES;
+    while n > 0 && !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    s.truncate(n);
+    s.push('…');
+    for byte in &digest[..8] {
+        s.push_str(&format!("{byte:02x}"));
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -662,6 +682,8 @@ struct Reader<'a> {
     by_sect: [Vec<usize>; 2],
     tables: Vec<AbbrevTable>,
     sigs: HashMap<u64, DieRef>,
+    /// Names longer than [`MAX_DWARF_NAME_BYTES`] cut.
+    names_cut: Cell<usize>,
 }
 
 impl<'a> Reader<'a> {
@@ -978,7 +1000,8 @@ impl<'a> Reader<'a> {
 
     fn name(&self, u: &Unit, attrs: &[Attr<'a>], at_name: u16) -> Option<String> {
         let a = find(attrs, at_name)?;
-        self.string(u, a.val).map(name_string)
+        self.string(u, a.val)
+            .map(|bytes| name_string(bytes, &self.names_cut))
     }
 
     fn addr_index(&self, u: &Unit, i: u64) -> Option<u64> {
@@ -1520,6 +1543,7 @@ pub fn read(
         by_sect: [Vec::new(), Vec::new()],
         tables: Vec::new(),
         sigs: HashMap::new(),
+        names_cut: Cell::new(0),
     };
     let mut cx = Ctx {
         rd,
@@ -1580,6 +1604,14 @@ pub fn read(
             break;
         }
         cx.unit(ui);
+    }
+    let cut = cx.rd.names_cut.get();
+    if cut > 0 {
+        let names = if cut == 1 { "name" } else { "names" };
+        cx.out.problem(format!(
+            "{cut} {names} longer than {MAX_DWARF_NAME_BYTES} bytes were cut; each ends in … \
+             and a hash of the whole name"
+        ));
     }
     cx.out
 }
@@ -1930,7 +1962,9 @@ impl<'a, 'l> Ctx<'a, 'l> {
         let mut s = String::with_capacity(self.prefix.len() + own.len());
         s.push_str(&self.prefix);
         s.push_str(own);
-        cut_name(&mut s);
+        if cut_name(&mut s) {
+            self.rd.names_cut.set(self.rd.names_cut.get() + 1);
+        }
         s
     }
 
@@ -1952,8 +1986,8 @@ impl<'a, 'l> Ctx<'a, 'l> {
     fn push_prefix(&mut self, part: &str) {
         self.prefix.push_str(part);
         self.prefix.push_str("::");
-        if self.prefix.len() > MAX_NAME_BYTES * 4 {
-            let mut n = MAX_NAME_BYTES * 4;
+        if self.prefix.len() > MAX_DWARF_NAME_BYTES * 4 {
+            let mut n = MAX_DWARF_NAME_BYTES * 4;
             while n > 0 && !self.prefix.is_char_boundary(n) {
                 n -= 1;
             }
