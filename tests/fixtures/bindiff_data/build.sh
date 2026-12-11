@@ -6,8 +6,15 @@ set -e
 for o in O0 O2; do
   zig cc -target x86_64-linux-none -$o -fno-inline -fPIE -pie -nostdlib -ffreestanding -g0 -fno-sanitize=all \
     -Wl,--build-id=none -o places_${o}_base.elf places.c
-  for e in glob order store elem member table pointers cases winit wtbl wswap big bigl wstr wstrr ptabw maj ucall utab; do
+  for e in glob order store elem member table pointers cases winit wtbl wswap big bigl wstr wstrr ptabw maj ucall utab cold coldb; do
     zig cc -target x86_64-linux-none -$o -fno-inline -fPIE -pie -nostdlib -ffreestanding -g0 -fno-sanitize=all \
       -Wl,--build-id=none -DEDIT_$e -o places_${o}_$e.elf places.c
+  done
+done
+# Without symbols, for the cold parts: the bare block then lies in the
+# extent the index gives the function before it. Needs binutils strip.
+for o in O0 O2; do
+  for e in base cold coldb; do
+    strip -o places_${o}_${e}_s.elf places_${o}_$e.elf
   done
 done

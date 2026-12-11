@@ -5,11 +5,12 @@
 //! are integers in thousandths, and a tie never decides a match: tied
 //! candidates are reported as ambiguous groups instead.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::function_index::{FunctionIndex, NameKind, evidence};
 
-use super::features::{Features, Hash, Place, RefKind, flag, sequence_hash};
+use super::features::{Features, Hash, Place, RefKind, Reference, flag, sequence_hash};
 
 /// Lowest structural score a match needs.
 pub(crate) const MIN_SCORE: u32 = 450;
@@ -88,10 +89,14 @@ pub(crate) mod change {
     /// Data references other than strings: a function or import taken as
     /// data, another place, or read-only data that holds something else.
     pub const DATA: u8 = 64;
+    /// A part of the function's own code (a cold block, a split-off
+    /// part) differs.
+    pub const PART: u8 = 128;
 
     pub fn names(bits: u8) -> Vec<&'static str> {
         [
             (INSTRUCTIONS, "instructions"),
+            (PART, "cold_part"),
             (OPERANDS, "operands"),
             (CALL_TARGETS, "call_targets"),
             (STRINGS, "strings"),
@@ -526,7 +531,17 @@ pub(crate) struct KeyContext<'k, 'a> {
     pub map: &'k DataMap,
     /// The old build's side: places are keyed by where the map puts them.
     pub is_old: bool,
+    /// Keys of code with no pair already computed, by function ordinal
+    /// or piece address and depth.
+    pub deep: &'k DeepKeys,
 }
+
+/// See [`KeyContext::deep`].
+pub(crate) type DeepKeys = RefCell<HashMap<(bool, u64, u32), u64>>;
+
+/// How deep code with no pair is compared through what it refers to:
+/// beyond this, by its instructions alone.
+const MAX_DEPTH: u32 = 3;
 
 /// What a function's instructions hash to, for a function with no pair.
 pub(crate) fn code_hash(features: &Features, ordinal: u32) -> u64 {
@@ -539,20 +554,109 @@ pub(crate) fn code_hash(features: &Features, ordinal: u32) -> u64 {
 }
 
 impl KeyContext<'_, '_> {
-    fn function(&self, ordinal: u32) -> (u8, u64) {
+    /// A function with no pair and no name is keyed by its instructions
+    /// and, to a bounded depth, by the keys of its own references: equal
+    /// keys mean the same code reading the same data, all the way down.
+    fn function(&self, ordinal: u32, level: u32) -> (u8, u64) {
         match (self.pair_of)(ordinal) {
             Some(pair) => (1, u64::from(pair)),
             None => (self.name_of)(ordinal).map_or_else(
-                || (2 | UNPROVEN, code_hash(self.resolver.features, ordinal)),
+                || {
+                    let features = self.resolver.features;
+                    let function = &features.functions[ordinal as usize];
+                    let key = self.deep(
+                        (false, u64::from(ordinal)),
+                        code_hash(features, ordinal),
+                        features.references_of(function),
+                        level,
+                    );
+                    (2 | UNPROVEN, key)
+                },
                 |name| (3, name),
             ),
         }
     }
 
+    /// Code keyed by `seed` (its instructions) and the keys of its
+    /// references one level down.
+    fn deep(&self, at: (bool, u64), seed: u64, references: &[Reference], level: u32) -> u64 {
+        if let Some(key) = self.deep.borrow().get(&(at.0, at.1, level)) {
+            return *key;
+        }
+        let mut hash = Hash::new(b'K');
+        hash.u64(seed);
+        if level >= MAX_DEPTH {
+            hash.byte(0xff);
+        } else {
+            let identities: Vec<Identity> = references
+                .iter()
+                .map(|reference| self.resolver.identity(reference.kind, reference.target))
+                .collect();
+            let keys = self.keys_at(&identities, references, level + 1);
+            for (reference, key) in references.iter().zip(keys) {
+                hash.u32(reference.instruction);
+                hash.byte(reference.kind as u8);
+                hash.byte(key.0);
+                hash.u64(key.1);
+            }
+        }
+        let key = hash.finish();
+        self.deep.borrow_mut().insert((at.0, at.1, level), key);
+        key
+    }
+
+    /// Code a call or jump goes to that starts no function: a place
+    /// inside a function, by that function and the offset; a piece of
+    /// code outside every function, by what it holds (unproven).
+    fn code_at(&self, target: u64, level: u32, order: u64) -> (u8, u64) {
+        let features = self.resolver.features;
+        if let Some(ordinal) = features.function_holding(target) {
+            let (tag, key) = self.function(ordinal, level);
+            let mut hash = Hash::new(b'O');
+            hash.u64(key);
+            hash.u64(target - features.functions[ordinal as usize].address);
+            return (10 | (tag & UNPROVEN), hash.finish());
+        }
+        if let Some(piece) = features.piece_at(target) {
+            let key = self.deep(
+                (true, target),
+                piece.code,
+                features.references_of_piece(piece),
+                level,
+            );
+            return (8 | UNPROVEN, key);
+        }
+        (11 | UNPROVEN, order)
+    }
+
+    fn keys_at(
+        &self,
+        identities: &[Identity],
+        references: &[Reference],
+        level: u32,
+    ) -> Vec<(u8, u64)> {
+        let mut code: HashMap<u64, u64> = HashMap::new();
+        identities
+            .iter()
+            .zip(references)
+            .map(|(identity, reference)| match *identity {
+                Identity::Function(ordinal) => self.function(ordinal, level),
+                Identity::Import(name) => (3, name),
+                Identity::String(text) => (4, text),
+                Identity::Other if matches!(reference.kind, RefKind::Call | RefKind::Jump) => {
+                    let next = code.len() as u64;
+                    let order = *code.entry(reference.target).or_insert(next);
+                    self.code_at(reference.target, level, order)
+                }
+                Identity::Other => self.place(reference.target, Some(reference.width), 0, level),
+            })
+            .collect()
+    }
+
     /// A place that is no function, import or string. A plain place the
     /// mapping does not place is keyed by what it holds alone, and
     /// unproven.
-    fn place(&self, target: u64, width: Option<u8>, depth: u32) -> (u8, u64) {
+    fn place(&self, target: u64, width: Option<u8>, depth: u32, level: u32) -> (u8, u64) {
         let (tag, key, initial) = match self.resolver.place(target, width, self.use_names) {
             PlaceKind::ReadOnly(place) => (7, 0, place),
             PlaceKind::Named(key, initial) => match initial {
@@ -581,7 +685,7 @@ impl KeyContext<'_, '_> {
         hash.u64(initial.content);
         for pointee in self.resolver.features.pointers_of(initial) {
             let (pointee_tag, value) = if depth == 0 {
-                self.pointee(*pointee)
+                self.pointee(*pointee, level)
             } else {
                 (0, 0)
             };
@@ -592,12 +696,12 @@ impl KeyContext<'_, '_> {
         (tag, hash.finish())
     }
 
-    fn pointee(&self, target: u64) -> (u8, u64) {
+    fn pointee(&self, target: u64, level: u32) -> (u8, u64) {
         match self.resolver.target(RefKind::Data, target) {
-            Target::Function(ordinal) => self.function(ordinal),
+            Target::Function(ordinal) => self.function(ordinal, level + 1),
             Target::Import(name) => (3, name_hash(name)),
             Target::String(hash) => (4, hash),
-            Target::Other => self.place(target, None, 1),
+            Target::Other => self.place(target, None, 1, level),
         }
     }
 }
@@ -623,6 +727,14 @@ pub(crate) struct Side<'a> {
     identities: Vec<Vec<Identity>>,
     callees: Vec<Vec<u32>>,
     callers: Vec<Vec<u32>>,
+    /// Per function: the function whose own code it is part of (see
+    /// [`Side::part_of`]).
+    part_of: Vec<Option<u32>>,
+    /// Per function: its parts.
+    parts: Vec<Vec<u32>>,
+    /// Per function: the other functions it jumps or calls into the
+    /// middle of (the code it runs there is theirs), its parent aside.
+    within: Vec<Vec<u32>>,
     sorted_strict: Vec<Vec<u32>>,
     sorted_loose: Vec<Vec<u32>>,
     strings: Vec<Vec<u64>>,
@@ -636,29 +748,16 @@ pub(crate) struct Side<'a> {
 /// so that it is the import of that name; an import by name; a string by
 /// content; read-only data by what it holds; a named place by its name and
 /// offset; any other place by where the pairing maps it (see [`DataMap`]).
-/// A direct call or jump to code that starts no function (a cold part of
-/// another function) is keyed by the order in which the function first
-/// goes to such code: the pairing does not place code it has not indexed.
+/// A direct call or jump to code that starts no function is keyed by the
+/// function that holds it and the offset, or, for code outside every
+/// function (a cold block with no unwind entry), by what that code holds.
+/// Code with no pair is unproven: the pairing does not place it.
 pub(crate) fn reference_keys(
     identities: &[Identity],
-    references: &[super::features::Reference],
+    references: &[Reference],
     context: &KeyContext<'_, '_>,
 ) -> Vec<(u8, u64)> {
-    let mut code: HashMap<u64, u64> = HashMap::new();
-    identities
-        .iter()
-        .zip(references)
-        .map(|(identity, reference)| match *identity {
-            Identity::Function(ordinal) => context.function(ordinal),
-            Identity::Import(name) => (3, name),
-            Identity::String(text) => (4, text),
-            Identity::Other if matches!(reference.kind, RefKind::Call | RefKind::Jump) => {
-                let next = code.len() as u64;
-                (8 | UNPROVEN, *code.entry(reference.target).or_insert(next))
-            }
-            Identity::Other => context.place(reference.target, Some(reference.width), 0),
-        })
-        .collect()
+    context.keys_at(identities, references, 0)
 }
 
 /// The name a function shows when it comes from a symbol or export table:
@@ -691,6 +790,9 @@ impl<'a> Side<'a> {
             identities: Vec::with_capacity(count),
             callees: vec![Vec::new(); count],
             callers: vec![Vec::new(); count],
+            part_of: vec![None; count],
+            parts: vec![Vec::new(); count],
+            within: vec![Vec::new(); count],
             sorted_strict: Vec::with_capacity(count),
             sorted_loose: Vec::with_capacity(count),
             strings: Vec::with_capacity(count),
@@ -772,7 +874,113 @@ impl<'a> Side<'a> {
                 side.callers[callee].push(caller as u32);
             }
         }
+        side.find_parts();
         side
+    }
+
+    /// The parts of each function's own code: a function named after
+    /// another with a `.cold` or `.part.` suffix, which that one refers
+    /// to; and a function with no name (or such a name) that only jumps
+    /// from one other function reach, as a cold block with its own unwind
+    /// entry is.
+    fn find_parts(&mut self) {
+        let count = self.len();
+        // Per function: the one function that refers to it, and whether
+        // every reference to it is a jump from that function.
+        let mut referrer: Vec<Option<u32>> = vec![None; count];
+        let mut jumps_only = vec![true; count];
+        for ordinal in 0..count {
+            let function = &self.features.functions[ordinal];
+            for (reference, identity) in self
+                .features
+                .references_of(function)
+                .iter()
+                .zip(&self.identities[ordinal])
+            {
+                let Identity::Function(callee) = *identity else {
+                    continue;
+                };
+                let callee = callee as usize;
+                if callee == ordinal {
+                    continue;
+                }
+                if reference.kind != RefKind::Jump
+                    || referrer[callee].is_some_and(|other| other != ordinal as u32)
+                {
+                    jumps_only[callee] = false;
+                }
+                referrer[callee] = Some(ordinal as u32);
+            }
+        }
+        let mut by_name: HashMap<&str, Option<u32>> = HashMap::new();
+        for (ordinal, name) in self.observed.iter().enumerate() {
+            if let Some(name) = name {
+                by_name
+                    .entry(name)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(ordinal as u32));
+            }
+        }
+        for part in 0..count {
+            let base = self.observed[part].map(|name| {
+                [".cold", ".part."]
+                    .iter()
+                    .filter_map(|suffix| name.find(suffix))
+                    .min()
+                    .map(|at| &name[..at])
+            });
+            let parent = match base {
+                Some(Some(base)) => by_name
+                    .get(base)
+                    .copied()
+                    .flatten()
+                    .filter(|parent| self.callees[*parent as usize].contains(&(part as u32)))
+                    .or_else(|| referrer[part].filter(|_| jumps_only[part])),
+                Some(None) => None,
+                None => referrer[part].filter(|_| jumps_only[part]),
+            };
+            if let Some(parent) = parent.filter(|parent| *parent as usize != part) {
+                self.part_of[part] = Some(parent);
+                self.parts[parent as usize].push(part as u32);
+            }
+        }
+        for ordinal in 0..count {
+            let function = &self.features.functions[ordinal];
+            let mut within: Vec<u32> = self
+                .features
+                .references_of(function)
+                .iter()
+                .zip(&self.identities[ordinal])
+                .filter(|(reference, identity)| {
+                    **identity == Identity::Other
+                        && matches!(reference.kind, RefKind::Call | RefKind::Jump)
+                })
+                .filter_map(|(reference, _)| self.features.function_holding(reference.target))
+                .filter(|holder| {
+                    *holder as usize != ordinal && self.part_of[ordinal] != Some(*holder)
+                })
+                .collect();
+            within.sort_unstable();
+            within.dedup();
+            self.within[ordinal] = within;
+        }
+    }
+
+    /// Whether a reference of `ordinal` goes to code it runs as its own:
+    /// a function that is its part, code outside every function, or the
+    /// middle of another function (not its parent).
+    fn goes_to_part(&self, ordinal: u32, reference: &Reference, identity: Identity) -> bool {
+        match identity {
+            Identity::Function(callee) => self.part_of[callee as usize] == Some(ordinal),
+            Identity::Other if matches!(reference.kind, RefKind::Call | RefKind::Jump) => {
+                self.features.piece_at(reference.target).is_some()
+                    || self
+                        .features
+                        .function_holding(reference.target)
+                        .is_some_and(|holder| self.within[ordinal as usize].contains(&holder))
+            }
+            _ => false,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -799,6 +1007,7 @@ impl<'a> Side<'a> {
         use_names: bool,
         map: &DataMap,
         is_old: bool,
+        deep: &DeepKeys,
     ) -> Vec<(u8, u64)> {
         let function = &self.features.functions[ordinal as usize];
         let name_of = |callee| self.name_key(callee, use_names);
@@ -809,6 +1018,7 @@ impl<'a> Side<'a> {
             use_names,
             map,
             is_old,
+            deep,
         };
         reference_keys(
             self.identities(ordinal),
@@ -1239,6 +1449,9 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
     }
     // Leftovers: tied candidates form groups; the rest are added or removed.
     let mut ties: Vec<(u32, u32)> = Vec::new();
+    // The score and sources of each tie, for a tie that turns out to have
+    // no rival.
+    let mut tie_scores: HashMap<(u32, u32), (u16, u8)> = HashMap::new();
     if !outcome.work_bound_reached {
         matching.refresh_neighbours();
         let mut best_old: HashMap<u32, u32> = HashMap::new();
@@ -1260,6 +1473,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
                 && score >= MIN_SCORE
             {
                 scored.push((o, n, score));
+                tie_scores.insert((o, n), (score.min(900) as u16, bits));
                 let entry = best_old.entry(o).or_insert(0);
                 *entry = (*entry).max(score);
                 let entry = best_new.entry(n).or_insert(0);
@@ -1299,6 +1513,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             .map(|(at, pair)| (at as u32, pair.old, pair.new)),
         use_names,
     );
+    let (old_deep, new_deep) = (DeepKeys::default(), DeepKeys::default());
     let doubtful: Vec<(u32, u32)> = matching
         .pairs
         .iter()
@@ -1324,11 +1539,11 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             data(
                 old,
                 pair.old,
-                old.keys(pair.old, &old_of, use_names, &map, true),
+                old.keys(pair.old, &old_of, use_names, &map, true, &old_deep),
             ) != data(
                 new,
                 pair.new,
-                new.keys(pair.new, &new_of, use_names, &map, false),
+                new.keys(pair.new, &new_of, use_names, &map, false, &new_deep),
             )
         })
         .map(|pair| (pair.old, pair.new))
@@ -1337,6 +1552,13 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         for (o, n) in &doubtful {
             matching.old_pair[*o as usize] = None;
             matching.new_pair[*n as usize] = None;
+            if let Some(pair) = matching
+                .pairs
+                .iter()
+                .find(|pair| (pair.old, pair.new) == (*o, *n))
+            {
+                tie_scores.insert((*o, *n), (pair.confidence, pair.sources));
+            }
         }
         matching
             .pairs
@@ -1402,6 +1624,16 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         if olds.is_empty() || news.is_empty() {
             continue;
         }
+        // One candidate on each side: no rival, so a pair, classified
+        // like any other.
+        if let ([o], [n]) = (olds.as_slice(), news.as_slice()) {
+            let (confidence, sources) = tie_scores
+                .get(&(*o, *n))
+                .copied()
+                .unwrap_or((MIN_SCORE as u16, 0));
+            matching.accept(*o, *n, basis::STRUCTURE, confidence, sources);
+            continue;
+        }
         for o in &olds {
             in_group_old[*o as usize] = true;
         }
@@ -1428,6 +1660,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             .map(|(at, pair)| (at as u32, pair.old, pair.new)),
         use_names,
     );
+    let (old_deep, new_deep) = (DeepKeys::default(), DeepKeys::default());
     for pair in pairs.iter_mut() {
         classify(
             old,
@@ -1436,9 +1669,11 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             &matching.new_pair,
             use_names,
             &map,
+            (&old_deep, &new_deep),
             pair,
         );
     }
+    compare_parts(old, new, &matching.old_pair, &matching.new_pair, &mut pairs);
     pairs.sort_unstable_by_key(|pair| pair.old);
     outcome.pairs = pairs;
     outcome
@@ -1469,6 +1704,82 @@ pub(crate) fn combined_tokens(
     tokens
 }
 
+/// A function's own code includes its parts: a pair whose part is paired
+/// with something other than a part of the other side's function, or
+/// whose part pair is not identical, is changed (`cold_part`); a part pair
+/// that is only the same code makes an identical parent the same code.
+fn compare_parts(
+    old: &Side<'_>,
+    new: &Side<'_>,
+    old_pair: &[Option<u32>],
+    new_pair: &[Option<u32>],
+    pairs: &mut [Pair],
+) {
+    loop {
+        let mut moved = false;
+        for at in 0..pairs.len() {
+            let (o, n) = (pairs[at].old, pairs[at].new);
+            if old.parts[o as usize].is_empty()
+                && new.parts[n as usize].is_empty()
+                && old.within[o as usize].is_empty()
+            {
+                continue;
+            }
+            let mut differs = false;
+            let mut unproven_bits = 0;
+            // Code it runs in the middle of another function: the keys
+            // put it at the same offset of the paired function; that pair
+            // must not differ.
+            for holder in &old.within[o as usize] {
+                if let Some(index) = old_pair[*holder as usize] {
+                    let holder_pair = &pairs[index as usize];
+                    if !(holder_pair.identical || holder_pair.same_code) {
+                        differs = true;
+                    } else if holder_pair.same_code {
+                        unproven_bits |= holder_pair.unproven | unproven::CALLS;
+                    }
+                }
+            }
+            for part in &old.parts[o as usize] {
+                if let Some(index) = old_pair[*part as usize] {
+                    let part_pair = &pairs[index as usize];
+                    if new.part_of[part_pair.new as usize] != Some(n)
+                        || !(part_pair.identical || part_pair.same_code)
+                    {
+                        differs = true;
+                    } else if part_pair.same_code {
+                        unproven_bits |= part_pair.unproven | unproven::CALLS;
+                    }
+                }
+            }
+            for part in &new.parts[n as usize] {
+                if let Some(index) = new_pair[*part as usize]
+                    && old.part_of[pairs[index as usize].old as usize] != Some(o)
+                {
+                    differs = true;
+                }
+            }
+            let pair = &mut pairs[at];
+            if differs && pair.changes & change::PART == 0 {
+                pair.changes |= change::PART;
+                pair.identical = false;
+                pair.same_code = false;
+                pair.unproven = 0;
+                pair.similarity = pair.similarity.min(999);
+                moved = true;
+            } else if !differs && unproven_bits != 0 && pair.identical {
+                pair.identical = false;
+                pair.same_code = true;
+                pair.unproven = unproven_bits;
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn classify(
     old: &Side<'_>,
@@ -1477,6 +1788,7 @@ fn classify(
     new_pair: &[Option<u32>],
     use_names: bool,
     map: &DataMap,
+    deep: (&DeepKeys, &DeepKeys),
     pair: &mut Pair,
 ) {
     let old_of = |ordinal: u32| old_pair.get(ordinal as usize).copied().flatten();
@@ -1500,8 +1812,8 @@ fn classify(
         pair.changes = changes & change::SIZE;
         return;
     }
-    let old_keys = old.keys(pair.old, &old_of, use_names, map, true);
-    let new_keys = new.keys(pair.new, &new_of, use_names, map, false);
+    let old_keys = old.keys(pair.old, &old_of, use_names, map, true, deep.0);
+    let new_keys = new.keys(pair.new, &new_of, use_names, map, false, deep.1);
     let left = combined_tokens(
         old.features.strict_of(of),
         old.features.references_of(of),
@@ -1517,47 +1829,62 @@ fn classify(
     } else if old.features.strict_of(of) != new.features.strict_of(nf) {
         changes |= change::OPERANDS;
     }
-    // Calls and strings compare as sets; other data in reference order.
-    let select =
-        |side: &Side<'_>, function: &super::features::Function, keys: &[(u8, u64)], kind: u8| {
-            let mut selected: Vec<(u8, u64)> = side
-                .features
-                .references_of(function)
-                .iter()
-                .zip(keys)
-                .filter(|(reference, key)| match kind {
-                    change::CALL_TARGETS => reference.kind.is_transfer(),
+    // Calls and strings compare as sets; other data and parts of the
+    // function's own code in reference order.
+    let select = |side: &Side<'_>, ordinal: u32, keys: &[(u8, u64)], kind: u8| {
+        let function = &side.features.functions[ordinal as usize];
+        let mut selected: Vec<(u8, u64)> = side
+            .features
+            .references_of(function)
+            .iter()
+            .zip(keys)
+            .zip(side.identities(ordinal))
+            .filter(|((reference, key), identity)| {
+                let part = || side.goes_to_part(ordinal, reference, **identity);
+                match kind {
+                    change::CALL_TARGETS => reference.kind.is_transfer() && !part(),
+                    change::PART => reference.kind.is_transfer() && part(),
                     change::STRINGS => !reference.kind.is_transfer() && key.0 == 4,
                     _ => !reference.kind.is_transfer() && key.0 != 4,
-                })
-                .map(|(_, key)| *key)
-                .collect();
-            if kind != change::DATA {
-                selected.sort_unstable();
-            }
-            selected
-        };
-    for kind in [change::CALL_TARGETS, change::STRINGS, change::DATA] {
-        if select(old, of, &old_keys, kind) != select(new, nf, &new_keys, kind) {
+                }
+            })
+            .map(|((_, key), _)| *key)
+            .collect();
+        if !matches!(kind, change::DATA | change::PART) {
+            selected.sort_unstable();
+        }
+        selected
+    };
+    for kind in [
+        change::CALL_TARGETS,
+        change::STRINGS,
+        change::DATA,
+        change::PART,
+    ] {
+        if select(old, pair.old, &old_keys, kind) != select(new, pair.new, &new_keys, kind) {
             changes |= kind;
         }
     }
     // The same calls or strings in another order.
-    let ordered =
-        |side: &Side<'_>, function: &super::features::Function, keys: &[(u8, u64)], kind: u8| {
-            side.features
-                .references_of(function)
-                .iter()
-                .zip(keys)
-                .filter(|(reference, key)| match kind {
-                    change::CALL_TARGETS => reference.kind.is_transfer(),
-                    _ => !reference.kind.is_transfer() && key.0 == 4,
-                })
-                .map(|(_, key)| *key)
-                .collect::<Vec<_>>()
-        };
+    let ordered = |side: &Side<'_>, ordinal: u32, keys: &[(u8, u64)], kind: u8| {
+        let function = &side.features.functions[ordinal as usize];
+        side.features
+            .references_of(function)
+            .iter()
+            .zip(keys)
+            .zip(side.identities(ordinal))
+            .filter(|((reference, key), identity)| match kind {
+                change::CALL_TARGETS => {
+                    reference.kind.is_transfer()
+                        && !side.goes_to_part(ordinal, reference, **identity)
+                }
+                _ => !reference.kind.is_transfer() && key.0 == 4,
+            })
+            .map(|((_, key), _)| *key)
+            .collect::<Vec<_>>()
+    };
     for kind in [change::CALL_TARGETS, change::STRINGS] {
-        if ordered(old, of, &old_keys, kind) != ordered(new, nf, &new_keys, kind) {
+        if ordered(old, pair.old, &old_keys, kind) != ordered(new, pair.new, &new_keys, kind) {
             changes |= kind;
         }
     }
