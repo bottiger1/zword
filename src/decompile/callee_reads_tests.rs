@@ -10,7 +10,7 @@ use crate::decompile::ssa_build::tests::{
     absolute, add, based, block, branch, call, compare, constant, function, instruction, load,
     read, read_bits, store, straight_line, write,
 };
-use crate::ir::{Effect, FunctionIr, LiftStatus};
+use crate::ir::{Effect, FunctionIr, LiftStatus, Value};
 
 fn ret() -> Effect {
     Effect::Return { stack_pop_bytes: 0 }
@@ -405,6 +405,61 @@ fn a_jump_through_a_pointer_may_load_every_stack_argument_not_stored() {
     assert!(!resolve_unknown_exit(0x30, |address| bodies
         .get(&address)
         .cloned()));
+}
+
+#[test]
+fn stack_slots_loaded_past_their_low_32_bits_are_wide() {
+    use crate::decompile::ssa_build::tests::memory;
+    let load32 = |displacement: i64| Value::Read {
+        location: Box::new(memory(based("rsp", displacement), 32)),
+    };
+    // Microsoft x64: slot 0 at entry RSP + 0x28. A 32-bit load of slot 0,
+    // a 64-bit load of slot 1, a 32-bit load of the high half of slot 2.
+    let ir = program(vec![
+        write("rax", load32(0x28)),
+        write("rdx", load(based("rsp", 0x30))),
+        write("r8", load32(0x3c)),
+        ret(),
+    ]);
+    let found = reads(&ir, CallConvention::MicrosoftX64);
+    assert_eq!(found.stack_wide, 0b110);
+    // An exit to a destination the body does not know may read every slot
+    // the body did not store; a tail jump to a body without an answer may
+    // too.
+    let bodies: std::collections::HashMap<u64, BodyReads> = [
+        (
+            0x10,
+            BodyReads {
+                unknown_exit: true,
+                stack_stored: 0b1,
+                stack_wide: 0b100,
+                ..BodyReads::default()
+            },
+        ),
+        (
+            0x20,
+            BodyReads {
+                stack_forwarded: vec![0x30],
+                stack_wide: 0b1,
+                ..BodyReads::default()
+            },
+        ),
+        (
+            0x40,
+            BodyReads {
+                stack_forwarded: vec![0x10],
+                ..BodyReads::default()
+            },
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let all = (1u32 << MAX_STACK_ARGUMENTS) - 1;
+    let widths = |entry| resolve_stack_widths(entry, |address| bodies.get(&address).cloned());
+    assert_eq!(widths(0x10), Some(all & !1));
+    assert_eq!(widths(0x20), Some(all));
+    assert_eq!(widths(0x40), Some(all & !1));
+    assert_eq!(widths(0x50), None);
 }
 
 #[test]

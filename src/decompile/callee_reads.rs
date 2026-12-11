@@ -103,6 +103,10 @@ pub struct BodyReads {
     /// stack pointer as at entry), by address: their stack parameters are
     /// the slots the body's caller wrote, unless the body stores them.
     pub stack_forwarded: Vec<u64>,
+    /// Stack parameter slots the body loads more than their low 32 bits
+    /// of, by the same bits: a load wider than 32 bits, or one that does
+    /// not start at the slot.
+    pub stack_wide: u32,
     /// Whether some exit jumps through a pointer to a destination the body
     /// does not know, which may load any stack argument the body's caller
     /// wrote (the reads above are a lower bound there).
@@ -419,7 +423,7 @@ pub fn body_reads(
     result.forwarded = forwarded;
     moved.sort_unstable();
     result.moved = moved;
-    (result.stack, result.stack_stored) = stack_reads(function, convention);
+    (result.stack, result.stack_stored, result.stack_wide) = stack_reads(function, convention);
     result.unknown_exit = unknown_exit;
     result.stack_forwarded = stack_forwarded(function, convention, tail_jumps);
     let floats = match convention {
@@ -763,17 +767,17 @@ fn stack_forwarded(
 
 /// The stack parameter slots of `convention` a built function loads and
 /// never stores (see [`BodyReads::stack`]), and those it stores.
-fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32) {
+fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32, u32) {
     let (Some(base), Some(root)) = (incoming_stack_base(convention), stack_pointer(convention))
     else {
-        return (0, 0);
+        return (0, 0, 0);
     };
     let Some(sp) = function
         .vars
         .iter()
         .position(|var| matches!(&var.variable, Variable::Register { root: name } if name == root))
     else {
-        return (0, 0);
+        return (0, 0, 0);
     };
     let offsets = entry_offsets(function, sp);
     let word = stack_argument_slot_bytes(convention);
@@ -783,6 +787,8 @@ fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32) {
     // it reads goes back to the entry through stores that write other
     // bytes only.
     let mut fresh = 0u32;
+    // Slots a load reads more than the low 32 bits of.
+    let mut wide = 0u32;
     let slot_of = |addr: ValueId| {
         let relative = offsets
             .get(addr as usize)
@@ -793,6 +799,24 @@ fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32) {
             .then_some(relative / word)
     };
     for value in &function.values {
+        if let Op::Load { addr, .. } = &value.op
+            && let Some(relative) = offsets
+                .get(*addr as usize)
+                .copied()
+                .flatten()
+                .and_then(|offset| offset.checked_sub(base))
+        {
+            let bytes = i64::from(value.bits.div_ceil(8)).max(1);
+            if relative % word != 0 || bytes > 4 {
+                let first = relative.div_euclid(word).max(0);
+                let last = (relative + bytes - 1)
+                    .div_euclid(word)
+                    .min(MAX_STACK_ARGUMENTS as i64 - 1);
+                for slot in first..=last {
+                    wide |= 1 << slot;
+                }
+            }
+        }
         let (addr, mask) = match &value.op {
             Op::Load { addr, .. } => (*addr, &mut loaded),
             Op::Store { addr, .. } => (*addr, &mut stored),
@@ -808,7 +832,7 @@ fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32) {
             fresh |= 1 << slot;
         }
     }
-    ((loaded & !stored) | fresh, stored)
+    ((loaded & !stored) | fresh, stored, wide)
 }
 
 /// Whether memory state `mem` is the entry's as far as the `bytes` bytes
@@ -1436,6 +1460,12 @@ impl StoredReads {
         resolve_stack_reads(entry, |address| self.body(address, convention))
     }
 
+    /// The stack parameter slots of `convention` the function at `entry`
+    /// may load more than the low 32 bits of; see [`resolve_stack_widths`].
+    pub fn stack_argument_widths(&self, entry: u64, convention: CallConvention) -> Option<u32> {
+        resolve_stack_widths(entry, |address| self.body(address, convention))
+    }
+
     /// Whether the function at `entry`, or a function it jumps to in tail
     /// position, jumps to a destination it does not know with its caller's
     /// stack arguments in place; see [`resolve_unknown_exit`].
@@ -1763,6 +1793,54 @@ pub fn resolve_stack_reads(
             if let Some(read) = visit(destination, chain, body) {
                 mask |= read & !reads.stack_stored;
             }
+        }
+        chain.pop();
+        Some(mask)
+    }
+    visit(entry, &mut Vec::new(), &mut limited)
+}
+
+/// The stack parameter slots the function at `entry` may load more than
+/// the low 32 bits of ([`BodyReads::stack_wide`]), and those each function
+/// it jumps to in tail position may (followed [`MAX_DEPTH`] steps), less
+/// the slots the body stores. Every slot the body does not store where it
+/// has an exit to a destination it does not know, or where a function it
+/// jumps to has no answer or lies past the depth: an upper bound, unlike
+/// the reads. `None` when `entry` itself has no answer. At most
+/// [`MAX_BODIES`] bodies are asked.
+pub fn resolve_stack_widths(
+    entry: u64,
+    mut body: impl FnMut(u64) -> Option<BodyReads>,
+) -> Option<u32> {
+    const ALL: u32 = (1 << MAX_STACK_ARGUMENTS) - 1;
+    let mut budget = MAX_BODIES;
+    let mut limited = |address: u64| {
+        budget = budget.checked_sub(1)?;
+        body(address)
+    };
+    fn visit(
+        entry: u64,
+        chain: &mut Vec<u64>,
+        body: &mut dyn FnMut(u64) -> Option<BodyReads>,
+    ) -> Option<u32> {
+        let reads = body(entry)?;
+        let own = ALL & !reads.stack_stored;
+        if reads.unknown_exit {
+            return Some(own | reads.stack_wide);
+        }
+        let mut mask = reads.stack_wide;
+        if reads.stack_forwarded.is_empty() {
+            return Some(mask);
+        }
+        if chain.len() >= MAX_DEPTH {
+            return Some(own | mask);
+        }
+        chain.push(entry);
+        for &destination in &reads.stack_forwarded {
+            if chain.contains(&destination) {
+                continue;
+            }
+            mask |= visit(destination, chain, body).unwrap_or(ALL) & own;
         }
         chain.pop();
         Some(mask)

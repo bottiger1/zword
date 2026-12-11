@@ -1920,7 +1920,8 @@ fn tail_call_float_returns(
 /// stack argument issue and the function is partial, rather than the
 /// argument left out. A call printed `(?)` lists no argument: the clause
 /// it prints says it may take what the function received, which its stack
-/// arguments are.
+/// arguments are. So is any call whose list stops before a stack argument
+/// the caller wrote only part of (`RecoveredCall::narrow_stack`).
 fn dropped_stack_arguments(
     function: &mut hir::Function,
     table: &CallTable,
@@ -1944,7 +1945,7 @@ fn dropped_stack_arguments(
     ] {
         let flagged = calls
             .into_iter()
-            .filter(|call| drops_stack_argument(call, callees))
+            .filter(|call| call.narrow_stack || drops_stack_argument(call, callees))
             .map(|call| {
                 function
                     .insns

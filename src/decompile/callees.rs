@@ -2019,6 +2019,27 @@ impl CalleeSource for CalleeNames {
             .stack_argument_reads(address, convention)
     }
 
+    /// As for `stack_argument_reads`.
+    fn stack_argument_widths(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<u32> {
+        let address = match self.bound_functions.get(&address) {
+            Some(&function) => function,
+            None if self.elf_slots.contains(&address)
+                || self.slots.contains_key(&address)
+                || self.import_stub(address) =>
+            {
+                return None;
+            }
+            None => address,
+        };
+        self.reads
+            .as_ref()?
+            .stack_argument_widths(address, convention)
+    }
+
     /// As for `stack_argument_reads`: through a PLT entry or an import
     /// slot bound to a function the image defines, that function's; none
     /// for another import, which has no body here.

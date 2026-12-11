@@ -3399,9 +3399,13 @@ mod callee_log {
         /// when empty.
         unbound_imports: BTreeSet<u64>,
         /// The addresses `CalleeSource::hands_on_stack` answered yes for.
-        /// Encoded last; the unbound imports are then written even when
-        /// empty.
+        /// Encoded after the unbound imports, which are then written even
+        /// when empty.
         stack_hand_ons: BTreeSet<u64>,
+        /// `CalleeSource::stack_argument_widths` answers, by function
+        /// entry. Encoded last; the stack hand-ons are then written even
+        /// when empty.
+        stack_widths: BTreeMap<u64, u32>,
     }
 
     impl Extension {
@@ -3427,6 +3431,7 @@ mod callee_log {
                 && self.declared_ends.is_empty()
                 && self.unbound_imports.is_empty()
                 && self.stack_hand_ons.is_empty()
+                && self.stack_widths.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3449,7 +3454,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let hand_ons = !self.stack_hand_ons.is_empty();
+            let widths = !self.stack_widths.is_empty();
+            let hand_ons = !self.stack_hand_ons.is_empty() || widths;
             let unbound = !self.unbound_imports.is_empty() || hand_ons;
             let ends = !self.declared_ends.is_empty() || unbound;
             let pads = !self.paddings.is_empty() || ends;
@@ -3575,6 +3581,15 @@ mod callee_log {
                 let mut previous = entry;
                 for &address in &self.stack_hand_ons {
                     push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    previous = address;
+                }
+            }
+            if widths {
+                push_varint(out, self.stack_widths.len() as u64);
+                let mut previous = entry;
+                for (&address, &mask) in &self.stack_widths {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    push_varint(out, u64::from(mask));
                     previous = address;
                 }
             }
@@ -3871,7 +3886,7 @@ mod callee_log {
             } else {
                 let count = input.varint()?;
                 ensure!(
-                    count != 0 && count <= input.0.len() as u64,
+                    count <= input.0.len() as u64,
                     "callee answers have an invalid stack hand-on section"
                 );
                 let mut addresses = BTreeSet::new();
@@ -3884,7 +3899,35 @@ mod callee_log {
                     );
                     previous = address;
                 }
+                // Empty only when stack widths follow: one encoding.
+                ensure!(
+                    count != 0 || !input.0.is_empty(),
+                    "callee answers have an empty stack hand-on section"
+                );
                 addresses
+            };
+            let stack_widths = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let count = input.varint()?;
+                ensure!(
+                    count != 0 && count <= input.0.len() as u64,
+                    "callee answers have an invalid stack width section"
+                );
+                let mut widths = BTreeMap::new();
+                let mut previous = entry;
+                for _ in 0..count {
+                    let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
+                    let mask = u32::try_from(input.varint()?).map_err(|_| {
+                        anyhow::anyhow!("callee answers have an invalid stack width")
+                    })?;
+                    ensure!(
+                        widths.insert(address, mask).is_none(),
+                        "callee answers repeat a stack width"
+                    );
+                    previous = address;
+                }
+                widths
             };
             let extension = Self {
                 defined_names,
@@ -3908,6 +3951,7 @@ mod callee_log {
                 declared_ends,
                 unbound_imports,
                 stack_hand_ons,
+                stack_widths,
             };
             ensure!(
                 !extension.is_empty(),
@@ -4388,6 +4432,10 @@ mod callee_log {
         fn hands_on_stack(&self, address: u64, _convention: CallConvention) -> bool {
             self.extension.stack_hand_ons.contains(&address)
         }
+
+        fn stack_argument_widths(&self, address: u64, _convention: CallConvention) -> Option<u32> {
+            self.extension.stack_widths.get(&address).copied()
+        }
     }
 
     /// A callee source that records the answers of another.
@@ -4774,6 +4822,18 @@ mod callee_log {
                     .extension
                     .unbound_imports
                     .insert(address);
+            }
+            answer
+        }
+
+        fn stack_argument_widths(&self, address: u64, convention: CallConvention) -> Option<u32> {
+            let answer = self.inner.stack_argument_widths(address, convention);
+            if let Some(mask) = answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .stack_widths
+                    .insert(address, mask);
             }
             answer
         }
@@ -5300,6 +5360,44 @@ mod callee_log_tests {
                     .hands_on_stack(address, crate::ir::CallConvention::MicrosoftX64)),
             answers
         );
+        let mut invalid = bytes;
+        invalid.push(0);
+        assert!(CalleeLog::decode(&invalid, 0x1000).is_err());
+        Ok(())
+    }
+
+    /// Stack widths replay from the log, after the sections before them
+    /// written empty; a trailing empty section is refused.
+    #[test]
+    fn stack_width_answers_round_trip_after_empty_sections() -> Result<()> {
+        struct Widths;
+        impl CalleeSource for Widths {
+            fn stack_argument_widths(
+                &self,
+                address: u64,
+                _convention: crate::ir::CallConvention,
+            ) -> Option<u32> {
+                match address {
+                    0x6000 => Some(0),
+                    0x9008 => Some(0b101),
+                    _ => None,
+                }
+            }
+        }
+        let recording = Recording::new(&Widths);
+        let addresses = [0x6000, 0x1000, 0x9008];
+        let ask = |source: &dyn CalleeSource| {
+            addresses.map(|address| {
+                source.stack_argument_widths(address, crate::ir::CallConvention::MicrosoftX64)
+            })
+        };
+        let answers = ask(&recording);
+        assert_eq!(answers, [Some(0), None, Some(0b101)]);
+        let log = recording.into_log();
+        let bytes = log.encode(0x1000)?;
+        let replay = CalleeLog::decode(&bytes, 0x1000)?;
+        assert_eq!(replay, log);
+        assert_eq!(ask(&replay), answers);
         let mut invalid = bytes;
         invalid.push(0);
         assert!(CalleeLog::decode(&invalid, 0x1000).is_err());
