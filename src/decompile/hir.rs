@@ -283,6 +283,10 @@ pub struct Insn {
     /// Index into `Function::imports` for an observed import slot use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import: Option<u32>,
+    /// An x86 atomic read-modify-write: a LOCK-prefixed instruction or an
+    /// XCHG with memory (`x86_atomic`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub atomic: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1203,6 +1207,11 @@ pub struct Function {
     /// before the text is made; not stored.
     #[serde(skip)]
     pub read_only: std::collections::BTreeMap<ValueId, u128>,
+    /// The stores of x86 atomic read-modify-writes the text prints as
+    /// atomic operations (`x86_atomic::mark`). Filled before the text is
+    /// made; not stored.
+    #[serde(skip)]
+    pub atomics: Vec<super::x86_atomic::Form>,
     /// Some direct caller reads more of the vector a Microsoft x64 packed
     /// conversion leaves in XMM0 than its low lane
     /// (`CalleeSource::xmm0_vector_read`): the result is a `__m128`, not a
@@ -1262,6 +1271,11 @@ fn is_zero(value: &usize) -> bool {
 impl Function {
     pub fn value(&self, id: ValueId) -> &Value {
         &self.values[id as usize]
+    }
+
+    /// The atomic operation the store `id` prints as, if any.
+    pub fn atomic(&self, id: ValueId) -> Option<&super::x86_atomic::Form> {
+        self.atomics.iter().find(|form| form.store == id)
     }
 
     /// Drop the instructions, blocks, values and tables. The entry, the

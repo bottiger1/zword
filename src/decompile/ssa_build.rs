@@ -4051,6 +4051,7 @@ impl<'a> Builder<'a> {
                 zero_return_assumed: false,
                 split_reads: Vec::new(),
                 read_only: Default::default(),
+                atomics: Vec::new(),
                 vector_result_read: false,
                 integer_result_bits: None,
                 entry_names: Vec::new(),
@@ -4260,6 +4261,7 @@ impl<'a> Builder<'a> {
                     ir_block,
                     ir_index: first + offset as u32,
                     import: None,
+                    atomic: super::x86_atomic::read_modify_write(instruction),
                 });
             }
         }

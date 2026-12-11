@@ -117,6 +117,7 @@ pub mod tailcall;
 pub mod tokens;
 pub(crate) mod try_regions;
 mod wide_stores;
+pub mod x86_atomic;
 mod x87_remainder;
 mod x87_results;
 mod xmm_results;

@@ -62,6 +62,7 @@ impl Sketch {
                 zero_return_assumed: false,
                 split_reads: Vec::new(),
                 read_only: Default::default(),
+                atomics: Vec::new(),
                 vector_result_read: false,
                 integer_result_bits: None,
                 entry_names: Vec::new(),
@@ -122,6 +123,7 @@ impl Sketch {
             ir_block: self.block,
             ir_index: block.insn_count - 1,
             import: None,
+            atomic: false,
         });
         self.current = index;
         index
