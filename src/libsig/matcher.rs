@@ -80,7 +80,14 @@ pub struct Index {
     pub too_short: usize,
 }
 
+/// A name without its ELF symbol version (`name@VER`, `name@@VER`). An
+/// MSVC decorated name (`?name@scope@@...`) keeps every `@`: they separate
+/// its scopes, template arguments and type, which tell overloads and
+/// template instances apart.
 fn normalize(name: &str) -> &str {
+    if name.starts_with(['?', '@']) {
+        return name;
+    }
     name.split('@').next().unwrap_or(name)
 }
 
@@ -1152,6 +1159,37 @@ mod tests {
         let mut body: Vec<u8> = (0..40u8).map(|byte| byte.wrapping_mul(7) ^ tag).collect();
         body[9] = 0xe8;
         body
+    }
+
+    #[test]
+    fn template_instances_with_one_body_are_ambiguous() {
+        // MSVC decorated names of two instances of one template: `@`
+        // separates their parts, not a symbol version. ELF versions of one
+        // name stay one function.
+        let code = body(3);
+        let index = Index::new(
+            vec![set(vec![
+                signature("??$f@H@@YAXXZ", &code, Vec::new(), Vec::new()),
+                signature("??$f@M@@YAXXZ", &code, Vec::new(), Vec::new()),
+            ])],
+            Arch::X86_64,
+        );
+        assert!(!index.same_name("??$f@H@@YAXXZ", "??$f@M@@YAXXZ"));
+        assert!(index.same_name("memcpy@GLIBC_2.14", "memcpy@@GLIBC_2.2.5"));
+        let memory = Bytes {
+            base: 0x1000,
+            data: code.clone(),
+        };
+        let (rows, _, _) = run(
+            &index,
+            &memory,
+            &[0x1000],
+            &HashMap::new(),
+            &HashMap::new(),
+            || true,
+        );
+        assert_eq!(rows[0].status, "ambiguous", "{rows:?}");
+        assert!(!rows[0].exact && !rows[0].shown);
     }
 
     #[test]
