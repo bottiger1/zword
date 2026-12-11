@@ -71,6 +71,7 @@ pub mod narrow_args;
 pub mod objc_messages;
 #[cfg(test)]
 mod objc_messages_tests;
+mod or_chains;
 pub mod origin;
 pub mod pac;
 pub(crate) mod pad_entry;

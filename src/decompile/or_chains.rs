@@ -1,0 +1,439 @@
+//! Conditions joined by `||` out of jumps into an `if`'s arm.
+//!
+//! A test whose arm is the arm of an earlier test is laid out as a jump to
+//! that arm when more than two tests share it, or when the shared region
+//! is not one the layout copies:
+//!
+//! ```c
+//! if (a) { L: R } else if (b) goto L; else if (c) goto L; else E
+//! ```
+//!
+//! runs `R` exactly when `a || b || c` holds (in that order) and `E`
+//! otherwise, so it is `if (a || b || c) R else E`. The tree keeps what
+//! runs: each `goto L` becomes a copy of `R`, which is what control does
+//! there, and the label goes. The printer prints the arms of `if (a) X
+//! else { if (b) X else Y }` once, under `a || b`.
+//!
+//! Only the tests of the `else` chain may jump to the label: every other
+//! jump to it, a label some jump names inside `R`, or the landing of an
+//! indirect jump keeps the tree as it is. Statements between two tests
+//! must print nothing (memory joins, hidden saves, labels no jump names);
+//! they run before the next test either way.
+
+use std::collections::HashMap;
+
+use super::emit::{Cond, MAX_NESTING, Node, Stmt};
+use super::hir::BlockId;
+
+/// Nodes the copies of shared arms may add to one tree at most.
+const MAX_COPIED_NODES: u32 = 2_048;
+
+/// Rewrite the jump chains of the tree; the number of `goto`s removed.
+pub(super) fn joined(nodes: &mut [Node], label_used: &mut [bool]) -> u32 {
+    let mut jumps = HashMap::new();
+    count_jumps(nodes, &mut jumps, 0);
+    let mut state = State {
+        label_used,
+        jumps,
+        budget: MAX_COPIED_NODES,
+        removed: 0,
+    };
+    state.rewrite(nodes, 0);
+    state.removed
+}
+
+struct State<'a> {
+    label_used: &'a mut [bool],
+    /// `goto`s in the tree by target.
+    jumps: HashMap<BlockId, u32>,
+    budget: u32,
+    removed: u32,
+}
+
+fn count_jumps(nodes: &[Node], jumps: &mut HashMap<BlockId, u32>, depth: usize) {
+    if depth > MAX_NESTING * 2 {
+        return;
+    }
+    for node in nodes {
+        match node {
+            Node::Goto { target, .. } => *jumps.entry(*target).or_default() += 1,
+            // A landing continues with a jump to its target.
+            Node::Landing { target, .. } => *jumps.entry(*target).or_default() += 1,
+            _ => {}
+        }
+        for list in children(node) {
+            count_jumps(list, jumps, depth + 1);
+        }
+    }
+}
+
+fn children(node: &Node) -> Vec<&Vec<Node>> {
+    match node {
+        Node::If { then_, else_, .. } => vec![then_, else_],
+        Node::While { prelude, body, .. } => vec![prelude, body],
+        Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => vec![body],
+        Node::Switch { cases, default, .. } => cases
+            .iter()
+            .map(|case| &case.body)
+            .chain(default.as_ref())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn children_mut(node: &mut Node) -> Vec<&mut Vec<Node>> {
+    match node {
+        Node::If { then_, else_, .. } => vec![then_, else_],
+        Node::While { prelude, body, .. } => vec![prelude, body],
+        Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => vec![body],
+        Node::Switch { cases, default, .. } => cases
+            .iter_mut()
+            .map(|case| &mut case.body)
+            .chain(default.as_mut())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn is_jump_to(nodes: &[Node], label: BlockId) -> bool {
+    matches!(nodes, [Node::Goto { target, .. }] if *target == label)
+}
+
+impl State<'_> {
+    fn used(&self, block: BlockId) -> bool {
+        self.label_used.get(block as usize).copied().unwrap_or(true)
+    }
+
+    /// Whether a node prints nothing and passes control straight on.
+    fn silent(&self, node: &Node) -> bool {
+        match node {
+            Node::Label(block) => !self.used(*block),
+            Node::Stmt(Stmt::MemJoin { .. } | Stmt::HiddenSave { .. }) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether a region may be copied: no label a jump names and no
+    /// landing in it.
+    fn copyable(&self, nodes: &[Node], depth: usize) -> bool {
+        depth <= MAX_NESTING * 2
+            && nodes.iter().all(|node| {
+                !matches!(node, Node::Landing { .. })
+                    && !matches!(node, Node::Label(block) if self.used(*block))
+                    && children(node)
+                        .into_iter()
+                        .all(|list| self.copyable(list, depth + 1))
+            })
+    }
+
+    fn rewrite(&mut self, nodes: &mut [Node], depth: usize) {
+        if depth > MAX_NESTING {
+            return;
+        }
+        for node in nodes.iter_mut() {
+            self.chain(node);
+            for list in children_mut(node) {
+                self.rewrite(list, depth + 1);
+            }
+        }
+    }
+
+    /// The position of the one test of `nodes` that prints, when all the
+    /// others print nothing.
+    fn lone_test(&self, nodes: &[Node]) -> Option<usize> {
+        let mut found = None;
+        for (index, node) in nodes.iter().enumerate() {
+            if self.silent(node) {
+                continue;
+            }
+            if found.is_some() || !matches!(node, Node::If { .. }) {
+                return None;
+            }
+            found = Some(index);
+        }
+        found
+    }
+
+    /// The label that starts `labeled` and the number of tests of the
+    /// chain in `other` that jump to it, when they are all its jumps.
+    fn links(&self, labeled: &[Node], other: &[Node]) -> Option<(BlockId, u32)> {
+        let Some(&Node::Label(label)) = labeled.first() else {
+            return None;
+        };
+        if !self.used(label) || !self.copyable(&labeled[1..], 0) {
+            return None;
+        }
+        // Each link's test jumps to the label on one arm and goes on to
+        // the next link on the other.
+        let mut links = 0;
+        let mut at = other;
+        while let Some(index) = self.lone_test(at) {
+            let Node::If {
+                then_: t, else_: e, ..
+            } = &at[index]
+            else {
+                break;
+            };
+            if is_jump_to(t, label) {
+                at = e;
+            } else if is_jump_to(e, label) {
+                at = t;
+            } else {
+                break;
+            }
+            links += 1;
+        }
+        (links > 0 && self.jumps.get(&label).copied() == Some(links)).then_some((label, links))
+    }
+
+    /// Rewrite `if (a) { L: R } else <chain>` at `node`, or the same with
+    /// the arms the other way round.
+    fn chain(&mut self, node: &mut Node) {
+        let Node::If {
+            cond, then_, else_, ..
+        } = node
+        else {
+            return;
+        };
+        let (label, links, swap) = if let Some((label, links)) = self.links(then_, else_) {
+            (label, links, false)
+        } else if let Some((label, links)) = self.links(else_, then_) {
+            (label, links, true)
+        } else {
+            return;
+        };
+        let labeled = if swap { &*else_ } else { &*then_ };
+        let region: Vec<Node> = labeled[1..].to_vec();
+        let size = count(&region, self.budget.saturating_add(1)).saturating_mul(links);
+        if size > self.budget {
+            return;
+        }
+        self.budget -= size;
+        if swap {
+            std::mem::swap(then_, else_);
+            cond.negate = !cond.negate;
+        }
+        // The copies jump where the region does, once more each.
+        let mut copied = HashMap::new();
+        count_jumps(&region, &mut copied, 0);
+        for (target, jumps) in copied {
+            *self.jumps.entry(target).or_default() += jumps * links;
+        }
+        then_.remove(0);
+        self.label_used[label as usize] = false;
+        self.jumps.remove(&label);
+        self.removed += links;
+        let mut at: &mut Vec<Node> = else_;
+        for _ in 0..links {
+            let Some(index) = self.lone_test(at) else {
+                return;
+            };
+            let Node::If {
+                cond,
+                then_: t,
+                else_: e,
+                ..
+            } = &mut at[index]
+            else {
+                return;
+            };
+            if is_jump_to(e, label) {
+                std::mem::swap(t, e);
+                *cond = Cond {
+                    value: cond.value,
+                    negate: !cond.negate,
+                };
+            }
+            *t = region.clone();
+            at = e;
+        }
+    }
+}
+
+fn count(nodes: &[Node], limit: u32) -> u32 {
+    fn walk(nodes: &[Node], limit: u32, total: &mut u32) {
+        for node in nodes {
+            if *total >= limit {
+                return;
+            }
+            *total += 1;
+            for list in children(node) {
+                walk(list, limit, total);
+            }
+        }
+    }
+    let mut total = 0;
+    walk(nodes, limit, &mut total);
+    total.min(limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn effect(value: u32) -> Node {
+        Node::Stmt(Stmt::Effect {
+            value,
+            binds: Vec::new(),
+        })
+    }
+
+    fn test(value: u32, then_: Vec<Node>, else_: Vec<Node>) -> Node {
+        Node::If {
+            block: value,
+            cond: Cond {
+                value,
+                negate: false,
+            },
+            then_,
+            else_,
+        }
+    }
+
+    fn jump(target: BlockId) -> Vec<Node> {
+        vec![Node::Goto { block: 0, target }]
+    }
+
+    fn chain_tree() -> Vec<Node> {
+        vec![test(
+            1,
+            vec![Node::Label(9), effect(20), effect(21)],
+            vec![test(2, jump(9), vec![test(3, vec![effect(30)], jump(9))])],
+        )]
+    }
+
+    #[test]
+    fn jumps_from_an_else_chain_become_copies_of_the_arm() {
+        let mut nodes = chain_tree();
+        let mut label_used = vec![false; 10];
+        label_used[9] = true;
+        assert_eq!(joined(&mut nodes, &mut label_used), 2);
+        assert!(!label_used[9]);
+        let arm = vec![effect(20), effect(21)];
+        assert_eq!(
+            nodes,
+            vec![test(
+                1,
+                arm.clone(),
+                vec![test(
+                    2,
+                    arm.clone(),
+                    vec![Node::If {
+                        block: 3,
+                        cond: Cond {
+                            value: 3,
+                            negate: true
+                        },
+                        then_: arm,
+                        else_: vec![effect(30)],
+                    }]
+                )]
+            )]
+        );
+    }
+
+    #[test]
+    fn another_jump_to_the_label_keeps_the_tree() {
+        let mut nodes = chain_tree();
+        nodes.extend(jump(9));
+        let mut label_used = vec![false; 10];
+        label_used[9] = true;
+        let before = nodes.clone();
+        assert_eq!(joined(&mut nodes, &mut label_used), 0);
+        assert_eq!(nodes, before);
+        assert!(label_used[9]);
+    }
+
+    #[test]
+    fn a_statement_before_a_test_or_a_named_label_in_the_arm_keeps_the_tree() {
+        let mut label_used = vec![false; 10];
+        label_used[9] = true;
+        label_used[8] = true;
+        let mut nodes = vec![test(
+            1,
+            vec![Node::Label(9), effect(20)],
+            vec![effect(5), test(2, jump(9), vec![])],
+        )];
+        let before = nodes.clone();
+        assert_eq!(joined(&mut nodes, &mut label_used), 0);
+        assert_eq!(nodes, before);
+        let mut nodes = vec![
+            test(
+                1,
+                vec![Node::Label(9), Node::Label(8), effect(20)],
+                vec![test(2, jump(9), vec![])],
+            ),
+            Node::Goto {
+                block: 0,
+                target: 8,
+            },
+        ];
+        let before = nodes.clone();
+        assert_eq!(joined(&mut nodes, &mut label_used), 0);
+        assert_eq!(nodes, before);
+    }
+
+    #[test]
+    fn copied_jumps_count_for_their_own_labels() {
+        // The copied arm jumps to label 8 too, outside label 8's chain, so
+        // that chain stays.
+        let mut label_used = vec![false; 10];
+        label_used[9] = true;
+        label_used[8] = true;
+        let mut nodes = vec![
+            test(
+                1,
+                vec![
+                    Node::Label(9),
+                    effect(20),
+                    Node::Goto {
+                        block: 0,
+                        target: 8,
+                    },
+                ],
+                vec![test(2, jump(9), vec![])],
+            ),
+            test(
+                4,
+                vec![Node::Label(8), effect(40)],
+                vec![test(5, jump(8), vec![])],
+            ),
+        ];
+        assert_eq!(joined(&mut nodes, &mut label_used), 1);
+        assert!(label_used[8]);
+    }
+
+    #[test]
+    fn a_label_in_the_else_arm_swaps_the_arms_only_when_the_chain_holds() {
+        let mut label_used = vec![false; 10];
+        label_used[9] = true;
+        let mut nodes = vec![test(
+            1,
+            vec![test(2, jump(9), vec![])],
+            vec![Node::Label(9), effect(20)],
+        )];
+        assert_eq!(joined(&mut nodes, &mut label_used), 1);
+        assert_eq!(
+            nodes,
+            vec![Node::If {
+                block: 1,
+                cond: Cond {
+                    value: 1,
+                    negate: true
+                },
+                then_: vec![effect(20)],
+                else_: vec![test(2, vec![effect(20)], vec![])],
+            }]
+        );
+        let mut label_used = vec![false; 10];
+        label_used[9] = true;
+        let mut nodes = vec![test(
+            1,
+            vec![effect(5), test(2, jump(9), vec![])],
+            vec![Node::Label(9), effect(20)],
+        )];
+        let before = nodes.clone();
+        assert_eq!(joined(&mut nodes, &mut label_used), 0);
+        assert_eq!(nodes, before);
+    }
+}
