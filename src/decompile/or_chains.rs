@@ -15,7 +15,8 @@
 //! else { if (b) X else Y }` once, under `a || b`.
 //!
 //! Only the tests of the `else` chain may jump to the label: every other
-//! jump to it, a label some jump names inside `R`, or the landing of an
+//! jump to it (a jump table's case included), a label an indirect jump may
+//! reach, a label some jump names inside `R`, or the landing of an
 //! indirect jump keeps the tree as it is. Statements between two tests
 //! must print nothing (memory joins, hidden saves, labels no jump names);
 //! they run before the next test either way.
@@ -29,11 +30,12 @@ use super::hir::BlockId;
 const MAX_COPIED_NODES: u32 = 2_048;
 
 /// Rewrite the jump chains of the tree; the number of `goto`s removed.
-pub(super) fn joined(nodes: &mut [Node], label_used: &mut [bool]) -> u32 {
+pub(super) fn joined(nodes: &mut [Node], label_used: &mut [bool], kept: &[bool]) -> u32 {
     let mut jumps = HashMap::new();
     count_jumps(nodes, &mut jumps, 0);
     let mut state = State {
         label_used,
+        kept,
         jumps,
         budget: MAX_COPIED_NODES,
         removed: 0,
@@ -44,6 +46,8 @@ pub(super) fn joined(nodes: &mut [Node], label_used: &mut [bool]) -> u32 {
 
 struct State<'a> {
     label_used: &'a mut [bool],
+    /// Labels an indirect jump may reach: they stay.
+    kept: &'a [bool],
     /// `goto`s in the tree by target.
     jumps: HashMap<BlockId, u32>,
     budget: u32,
@@ -59,6 +63,12 @@ fn count_jumps(nodes: &[Node], jumps: &mut HashMap<BlockId, u32>, depth: usize) 
             Node::Goto { target, .. } => *jumps.entry(*target).or_default() += 1,
             // A landing continues with a jump to its target.
             Node::Landing { target, .. } => *jumps.entry(*target).or_default() += 1,
+            // A jump table names the targets of its cases.
+            Node::Switch { cases, .. } => {
+                for case in cases {
+                    *jumps.entry(case.target).or_default() += 1;
+                }
+            }
             _ => {}
         }
         for list in children(node) {
@@ -160,7 +170,10 @@ impl State<'_> {
         let Some(&Node::Label(label)) = labeled.first() else {
             return None;
         };
-        if !self.used(label) || !self.copyable(&labeled[1..], 0) {
+        if !self.used(label)
+            || self.kept.get(label as usize).copied().unwrap_or(false)
+            || !self.copyable(&labeled[1..], 0)
+        {
             return None;
         }
         // Each link's test jumps to the label on one arm and goes on to
@@ -307,7 +320,7 @@ mod tests {
         let mut nodes = chain_tree();
         let mut label_used = vec![false; 10];
         label_used[9] = true;
-        assert_eq!(joined(&mut nodes, &mut label_used), 2);
+        assert_eq!(joined(&mut nodes, &mut label_used, &[]), 2);
         assert!(!label_used[9]);
         let arm = vec![effect(20), effect(21)];
         assert_eq!(
@@ -339,7 +352,7 @@ mod tests {
         let mut label_used = vec![false; 10];
         label_used[9] = true;
         let before = nodes.clone();
-        assert_eq!(joined(&mut nodes, &mut label_used), 0);
+        assert_eq!(joined(&mut nodes, &mut label_used, &[]), 0);
         assert_eq!(nodes, before);
         assert!(label_used[9]);
     }
@@ -355,7 +368,7 @@ mod tests {
             vec![effect(5), test(2, jump(9), vec![])],
         )];
         let before = nodes.clone();
-        assert_eq!(joined(&mut nodes, &mut label_used), 0);
+        assert_eq!(joined(&mut nodes, &mut label_used, &[]), 0);
         assert_eq!(nodes, before);
         let mut nodes = vec![
             test(
@@ -369,7 +382,7 @@ mod tests {
             },
         ];
         let before = nodes.clone();
-        assert_eq!(joined(&mut nodes, &mut label_used), 0);
+        assert_eq!(joined(&mut nodes, &mut label_used, &[]), 0);
         assert_eq!(nodes, before);
     }
 
@@ -399,7 +412,7 @@ mod tests {
                 vec![test(5, jump(8), vec![])],
             ),
         ];
-        assert_eq!(joined(&mut nodes, &mut label_used), 1);
+        assert_eq!(joined(&mut nodes, &mut label_used, &[]), 1);
         assert!(label_used[8]);
     }
 
@@ -412,7 +425,7 @@ mod tests {
             vec![test(2, jump(9), vec![])],
             vec![Node::Label(9), effect(20)],
         )];
-        assert_eq!(joined(&mut nodes, &mut label_used), 1);
+        assert_eq!(joined(&mut nodes, &mut label_used, &[]), 1);
         assert_eq!(
             nodes,
             vec![Node::If {
@@ -433,7 +446,27 @@ mod tests {
             vec![Node::Label(9), effect(20)],
         )];
         let before = nodes.clone();
-        assert_eq!(joined(&mut nodes, &mut label_used), 0);
+        assert_eq!(joined(&mut nodes, &mut label_used, &[]), 0);
+        assert_eq!(nodes, before);
+    }
+
+    #[test]
+    fn a_case_of_a_jump_table_naming_the_label_keeps_the_tree() {
+        let mut label_used = vec![false; 10];
+        label_used[9] = true;
+        let mut nodes = chain_tree();
+        nodes.push(Node::Switch {
+            block: 6,
+            sel: 6,
+            cases: vec![super::super::emit::SwitchCase {
+                values: vec![1],
+                target: 9,
+                body: Vec::new(),
+            }],
+            default: None,
+        });
+        let before = nodes.clone();
+        assert_eq!(joined(&mut nodes, &mut label_used, &[]), 0);
         assert_eq!(nodes, before);
     }
 }

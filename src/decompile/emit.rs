@@ -5269,7 +5269,8 @@ fn finish(function: &Function, mut tree: Tree, structured: bool) -> Tree {
         tree.stats.gotos = tree.stats.gotos.saturating_sub(folded + broken);
     }
     if structured {
-        let joined = super::or_chains::joined(&mut tree.nodes, &mut tree.label_used);
+        let kept = indirect_targets(function);
+        let joined = super::or_chains::joined(&mut tree.nodes, &mut tree.label_used, &kept);
         tree.stats.gotos = tree.stats.gotos.saturating_sub(joined);
     }
     super::loop_tests::tested(&mut tree.nodes, &tree.label_used);
