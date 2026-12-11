@@ -161,6 +161,10 @@ pub enum IssueKind {
     /// A call at the address does not show a stack argument its callee
     /// loads (`pipeline::dropped_stack_arguments`).
     CallStackArgumentNotRendered,
+    /// A call at the address of a function whose prototype is not known
+    /// may take a floating-point argument the function received and hands
+    /// on (`pipeline::unknown_float_passthroughs`).
+    UnknownFloatArgument,
     /// The image's PE exception directory is not indexed (malformed, or
     /// past the reader's limits): whether a language handler covers the
     /// function is not known, so its graph is partial.

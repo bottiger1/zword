@@ -37,29 +37,18 @@ finding repro.c windows O2 rp_eq_or_unordered return
 finding repro.c windows O2 rp_identity return_void
 finding stack.c linux O1 sc_below return_void
 finding stack.c linux O2 sc_below return_void
-finding wide.c windows O0 wd_copy2 return
-finding wide.c windows O0 wd_zero2 return
-finding wide.c windows O1 wd_copy2 return
-finding wide.c windows O1 wd_swap8 return
-finding wide.c windows O1 wd_zero2 return
-finding wide.c windows O2 wd_copy2 return
-finding wide.c windows O2 wd_swap8 return
-finding wide.c windows O2 wd_zero2 return
 limit repro.c linux O0 rp_cmpistri stop_every_input
 limit repro.c linux O0 rp_lddqu stop_every_input
 limit repro.c linux O0 rp_maskmov stop_every_input
-limit repro.c linux O0 rp_stack_arg stop_every_input
 limit repro.c linux O0 rp_stream_load stop_every_input
 limit repro.c linux O0 rp_vector_result stop_every_input
 limit repro.c linux O1 rp_cmpistri stop_every_input
 limit repro.c linux O1 rp_lddqu compile_error
 limit repro.c linux O1 rp_maskmov stop_every_input
-limit repro.c linux O1 rp_stack_arg stop_every_input
 limit repro.c linux O1 rp_stream_load compile_error
 limit repro.c linux O2 rp_cmpistri stop_every_input
 limit repro.c linux O2 rp_lddqu compile_error
 limit repro.c linux O2 rp_maskmov stop_every_input
-limit repro.c linux O2 rp_stack_arg stop_every_input
 limit repro.c linux O2 rp_stream_load compile_error
 limit repro.c windows O0 rp_cmpistri stop_every_input
 limit repro.c windows O0 rp_lddqu stop_every_input
@@ -74,21 +63,6 @@ limit repro.c windows O2 rp_cmpistri stop_every_input
 limit repro.c windows O2 rp_lddqu compile_error
 limit repro.c windows O2 rp_maskmov stop_every_input
 limit repro.c windows O2 rp_stream_load compile_error
-limit wide.c linux O0 wd_pairs stop_every_input
-limit wide.c linux O0 wd_regs2 stop_every_input
-limit wide.c linux O0 wd_swap8 stop_every_input
-limit wide.c linux O0 wd_zero2 stop_every_input
-limit wide.c linux O0 wd_zeros stop_every_input
-limit wide.c linux O1 wd_pairs stop_every_input
-limit wide.c linux O1 wd_regs2 stop_every_input
-limit wide.c linux O1 wd_swap8 stop_every_input
-limit wide.c linux O1 wd_zero2 stop_every_input
-limit wide.c linux O1 wd_zeros stop_every_input
-limit wide.c linux O2 wd_pairs stop_every_input
-limit wide.c linux O2 wd_regs2 stop_every_input
-limit wide.c linux O2 wd_swap8 stop_every_input
-limit wide.c linux O2 wd_zero2 stop_every_input
-limit wide.c linux O2 wd_zeros stop_every_input
 outcome ctn.c linux O0 cn_basic complete inputs=38 all-ok ce8f896109c4
 outcome ctn.c linux O0 cn_fa complete inputs=28 all-ok ce8f896109c4
 outcome ctn.c linux O0 cn_fb complete inputs=28 all-ok ce8f896109c4
@@ -476,7 +450,7 @@ outcome repro.c linux O0 rp_pshufd_mem complete inputs=16 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_ret_ptr complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_same complete inputs=16 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_seven complete inputs=42 emulator_stopped=2 62a869268ed8
-outcome repro.c linux O0 rp_stack_arg complete inputs=42 stop=42 e69a7085b793
+outcome repro.c linux O0 rp_stack_arg complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_stash complete inputs=16 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_step_back complete inputs=16 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_stream_load partial/partial inputs=16 emulator_stopped=2,stop=16 2e6f9ffeb665
@@ -538,7 +512,7 @@ outcome repro.c linux O1 rp_pshufd_mem complete inputs=16 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_ret_ptr complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_same complete inputs=16 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_seven complete inputs=42 emulator_stopped=2 62a869268ed8
-outcome repro.c linux O1 rp_stack_arg complete inputs=42 stop=42 e69a7085b793
+outcome repro.c linux O1 rp_stack_arg complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_stash complete inputs=16 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_step_back complete inputs=16 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_stream_load partial/partial/not-run inputs=16 emulator_stopped=2 17e2afc1529f
@@ -600,7 +574,7 @@ outcome repro.c linux O2 rp_pshufd_mem complete inputs=16 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_ret_ptr complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_same complete inputs=16 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_seven complete inputs=42 emulator_stopped=2 62a869268ed8
-outcome repro.c linux O2 rp_stack_arg complete inputs=42 stop=42 e69a7085b793
+outcome repro.c linux O2 rp_stack_arg complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_stash complete inputs=16 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_step_back complete inputs=16 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_stream_load partial/partial/not-run inputs=16 emulator_stopped=2 17e2afc1529f
@@ -1035,33 +1009,33 @@ outcome stack.c windows O2 sb_walk complete inputs=42 all-ok ce8f896109c4
 outcome stack.c windows O2 sc_below complete inputs=16 all-ok ce8f896109c4
 outcome stack.c windows O2 sc_ret64 complete inputs=16 all-ok ce8f896109c4
 outcome wide.c linux O0 wd_floats complete inputs=42 all-ok ce8f896109c4
-outcome wide.c linux O0 wd_pairs complete inputs=42 stop=42 620210ac086c
-outcome wide.c linux O0 wd_regs2 complete inputs=42 stop=42 620210ac086c
+outcome wide.c linux O0 wd_pairs complete inputs=42 all-ok ce8f896109c4
+outcome wide.c linux O0 wd_regs2 complete inputs=42 all-ok ce8f896109c4
 outcome wide.c linux O0 wd_s7 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome wide.c linux O0 wd_s8 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome wide.c linux O0 wd_sf complete inputs=42 all-ok ce8f896109c4
-outcome wide.c linux O0 wd_swap8 complete inputs=42 emulator_stopped=2,stop=42 6bf23e2c5e9a
-outcome wide.c linux O0 wd_zero2 partial/partial inputs=42 stop=42 620210ac086c
-outcome wide.c linux O0 wd_zeros complete inputs=42 stop=42 620210ac086c
+outcome wide.c linux O0 wd_swap8 complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome wide.c linux O0 wd_zero2 complete inputs=42 all-ok ce8f896109c4
+outcome wide.c linux O0 wd_zeros complete inputs=42 all-ok ce8f896109c4
 outcome wide.c linux O1 wd_floats complete inputs=42 all-ok ce8f896109c4
-outcome wide.c linux O1 wd_pairs complete inputs=42 stop=42 620210ac086c
-outcome wide.c linux O1 wd_regs2 complete inputs=42 stop=42 620210ac086c
+outcome wide.c linux O1 wd_pairs complete inputs=42 all-ok ce8f896109c4
+outcome wide.c linux O1 wd_regs2 complete inputs=42 all-ok ce8f896109c4
 outcome wide.c linux O1 wd_s7 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome wide.c linux O1 wd_s8 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome wide.c linux O1 wd_sf complete inputs=42 all-ok ce8f896109c4
-outcome wide.c linux O1 wd_swap8 partial/partial inputs=42 emulator_stopped=2,stop=42 6bf23e2c5e9a
-outcome wide.c linux O1 wd_zero2 partial/partial inputs=42 stop=42 620210ac086c
-outcome wide.c linux O1 wd_zeros partial/partial inputs=42 stop=42 620210ac086c
+outcome wide.c linux O1 wd_swap8 complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome wide.c linux O1 wd_zero2 complete inputs=42 all-ok ce8f896109c4
+outcome wide.c linux O1 wd_zeros complete inputs=42 all-ok ce8f896109c4
 outcome wide.c linux O2 wd_floats complete inputs=42 all-ok ce8f896109c4
-outcome wide.c linux O2 wd_pairs complete inputs=42 stop=42 620210ac086c
-outcome wide.c linux O2 wd_regs2 complete inputs=42 stop=42 620210ac086c
+outcome wide.c linux O2 wd_pairs complete inputs=42 all-ok ce8f896109c4
+outcome wide.c linux O2 wd_regs2 complete inputs=42 all-ok ce8f896109c4
 outcome wide.c linux O2 wd_s7 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome wide.c linux O2 wd_s8 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome wide.c linux O2 wd_sf complete inputs=42 all-ok ce8f896109c4
-outcome wide.c linux O2 wd_swap8 partial/partial inputs=42 emulator_stopped=2,stop=42 6bf23e2c5e9a
-outcome wide.c linux O2 wd_zero2 partial/partial inputs=42 stop=42 620210ac086c
-outcome wide.c linux O2 wd_zeros partial/partial inputs=42 stop=42 620210ac086c
-outcome wide.c windows O0 wd_copy2 partial/partial inputs=42 emulator_stopped=2,return=42 c22e6c3978dc
+outcome wide.c linux O2 wd_swap8 complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome wide.c linux O2 wd_zero2 complete inputs=42 all-ok ce8f896109c4
+outcome wide.c linux O2 wd_zeros complete inputs=42 all-ok ce8f896109c4
+outcome wide.c windows O0 wd_copy2 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome wide.c windows O0 wd_floats complete inputs=42 all-ok ce8f896109c4
 outcome wide.c windows O0 wd_pairs complete inputs=42 all-ok ce8f896109c4
 outcome wide.c windows O0 wd_regs2 complete inputs=42 all-ok ce8f896109c4
@@ -1069,25 +1043,25 @@ outcome wide.c windows O0 wd_s7 complete inputs=42 emulator_stopped=2 62a869268e
 outcome wide.c windows O0 wd_s8 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome wide.c windows O0 wd_sf complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome wide.c windows O0 wd_swap8 complete inputs=42 emulator_stopped=2 62a869268ed8
-outcome wide.c windows O0 wd_zero2 partial/partial inputs=42 return=42 9d80eaab5f45
+outcome wide.c windows O0 wd_zero2 complete inputs=42 all-ok ce8f896109c4
 outcome wide.c windows O0 wd_zeros complete inputs=42 all-ok ce8f896109c4
-outcome wide.c windows O1 wd_copy2 partial/partial inputs=42 emulator_stopped=2,return=42 c22e6c3978dc
+outcome wide.c windows O1 wd_copy2 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome wide.c windows O1 wd_floats complete inputs=42 all-ok ce8f896109c4
 outcome wide.c windows O1 wd_pairs complete inputs=42 all-ok ce8f896109c4
 outcome wide.c windows O1 wd_regs2 complete inputs=42 all-ok ce8f896109c4
 outcome wide.c windows O1 wd_s7 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome wide.c windows O1 wd_s8 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome wide.c windows O1 wd_sf complete inputs=42 emulator_stopped=2 62a869268ed8
-outcome wide.c windows O1 wd_swap8 partial/partial inputs=42 emulator_stopped=2,return=42 c043a0bdddb6
-outcome wide.c windows O1 wd_zero2 partial/partial inputs=42 return=42 9d80eaab5f45
-outcome wide.c windows O1 wd_zeros partial/partial inputs=42 all-ok ce8f896109c4
-outcome wide.c windows O2 wd_copy2 partial/partial inputs=42 emulator_stopped=2,return=42 c22e6c3978dc
+outcome wide.c windows O1 wd_swap8 complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome wide.c windows O1 wd_zero2 complete inputs=42 all-ok ce8f896109c4
+outcome wide.c windows O1 wd_zeros complete inputs=42 all-ok ce8f896109c4
+outcome wide.c windows O2 wd_copy2 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome wide.c windows O2 wd_floats complete inputs=42 all-ok ce8f896109c4
 outcome wide.c windows O2 wd_pairs complete inputs=42 all-ok ce8f896109c4
 outcome wide.c windows O2 wd_regs2 complete inputs=42 all-ok ce8f896109c4
 outcome wide.c windows O2 wd_s7 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome wide.c windows O2 wd_s8 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome wide.c windows O2 wd_sf complete inputs=42 emulator_stopped=2 62a869268ed8
-outcome wide.c windows O2 wd_swap8 partial/partial inputs=42 emulator_stopped=2,return=42 c043a0bdddb6
-outcome wide.c windows O2 wd_zero2 partial/partial inputs=42 return=42 9d80eaab5f45
-outcome wide.c windows O2 wd_zeros partial/partial inputs=42 all-ok ce8f896109c4
+outcome wide.c windows O2 wd_swap8 complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome wide.c windows O2 wd_zero2 complete inputs=42 all-ok ce8f896109c4
+outcome wide.c windows O2 wd_zeros complete inputs=42 all-ok ce8f896109c4

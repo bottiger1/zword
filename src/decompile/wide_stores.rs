@@ -23,6 +23,12 @@
 //! (whether the source's fields were 8 bytes wide the code does not say),
 //! a vector result, a 32-bit or narrower value, a copy of 16 bytes.
 //!
+//! A store that writes two stack argument slots of a call
+//! (`calls::wide_argument_stores`) is split whatever its value: the slots
+//! are 8 bytes by the convention, each the callee's argument. A zero or
+//! another constant gives its two halves, a 16-byte copy the loads of its
+//! two halves, and any other value its two 64-bit lanes.
+//!
 //! The new stores carry the origins of the store and of every value the
 //! joined form consisted of, so each instruction stays cited.
 //!
@@ -45,6 +51,34 @@ enum Half {
     Const(u64),
     /// A 64-bit value.
     Value(ValueId),
+    /// The 8 bytes at `addr` plus `offset` (0 or 8), in memory state `mem`.
+    Load {
+        mem: ValueId,
+        addr: ValueId,
+        offset: u64,
+    },
+    /// Bits `lo .. lo + 64` of a 128-bit value.
+    Lane {
+        v: ValueId,
+        lo: u8,
+    },
+}
+
+/// The halves of a value stored into two stack argument slots: as
+/// [`halves`] reads them, else the loads of a 16-byte copy's halves, else
+/// the two lanes.
+fn slot_halves(function: &Function, id: ValueId, parts: &mut Vec<ValueId>) -> [Half; 2] {
+    if let Some(pair) = halves(function, id, 0, parts) {
+        return pair;
+    }
+    parts.clear();
+    if let Op::Load { mem, addr } = function.values[id as usize].op
+        && function.values[addr as usize].bits == 64
+    {
+        parts.push(id);
+        return [0, 8].map(|offset| Half::Load { mem, addr, offset });
+    }
+    [0, 64].map(|lo| Half::Lane { v: id, lo })
 }
 
 /// The two halves of `id`, low first, and the values the joined form
@@ -179,6 +213,7 @@ fn rip_targets(function: &Function, ir: &FunctionIr, id: ValueId) -> HashSet<u64
 
 /// Split the 128-bit stores of two 64-bit halves. Returns how many.
 pub(crate) fn split(function: &mut Function, ir: &FunctionIr) -> usize {
+    let slots = super::calls::wide_argument_stores(function);
     let mut split = 0;
     // The values that read each value (a return that observes a register
     // the text does not print is no reader).
@@ -201,8 +236,14 @@ pub(crate) fn split(function: &mut Function, ir: &FunctionIr) -> usize {
                 continue;
             }
             let mut parts = Vec::new();
-            let Some(pair) = halves(function, v, 0, &mut parts) else {
-                continue;
+            let slot = slots.contains(&id);
+            let pair = if slot {
+                slot_halves(function, v, &mut parts)
+            } else {
+                let Some(pair) = halves(function, v, 0, &mut parts) else {
+                    continue;
+                };
+                pair
             };
             // A value another operation also reads whole, or a half
             // computed from a wider value, is a vector.
@@ -211,13 +252,16 @@ pub(crate) fn split(function: &mut Function, ir: &FunctionIr) -> usize {
                 && pair.iter().all(|half| match *half {
                     Half::Value(value) => !from_wider(function, value, 0),
                     Half::Const(_) => true,
+                    Half::Load { .. } | Half::Lane { .. } => false,
                 });
-            let named = !joined && pair.iter().all(|half| matches!(half, Half::Const(_))) && {
-                let targets = rip_targets(function, ir, v);
-                pair.iter()
-                    .any(|half| matches!(half, Half::Const(constant) if targets.contains(constant)))
-            };
-            if !joined && !named {
+            let named =
+                !slot && !joined && pair.iter().all(|half| matches!(half, Half::Const(_))) && {
+                    let targets = rip_targets(function, ir, v);
+                    pair.iter().any(
+                        |half| matches!(half, Half::Const(constant) if targets.contains(constant)),
+                    )
+                };
+            if !slot && !joined && !named {
                 continue;
             }
             let store = function.values[id as usize].clone();
@@ -235,19 +279,7 @@ pub(crate) fn split(function: &mut Function, ir: &FunctionIr) -> usize {
             let high = new.half(function, pair[1]);
             // The address of the high half: a constant offset folds into
             // the address's own.
-            let high_address = match function.values[addr as usize].op {
-                Op::Const(address) => {
-                    new.constant(function, (address.get() as u64).wrapping_add(8))
-                }
-                Op::Bin(BinaryOp::Add, base, offset) => match function.values[offset as usize].op {
-                    Op::Const(offset) => {
-                        let offset = new.constant(function, (offset.get() as u64).wrapping_add(8));
-                        new.push(function, Op::Bin(BinaryOp::Add, base, offset), 64)
-                    }
-                    _ => new.offset(function, addr),
-                },
-                _ => new.offset(function, addr),
-            };
+            let high_address = new.plus_eight(function, addr);
             let first = new.push(
                 function,
                 Op::Store {
@@ -311,14 +343,41 @@ impl Added {
         id
     }
 
+    /// A constant is a leaf, outside every block, as the lifter's are.
     fn constant(&mut self, function: &mut Function, constant: u64) -> ValueId {
-        self.push(function, Op::constant(u128::from(constant)), 64)
+        let id = self.push(function, Op::constant(u128::from(constant)), 64);
+        self.values.pop();
+        id
     }
 
     fn half(&mut self, function: &mut Function, half: Half) -> ValueId {
         match half {
             Half::Value(value) => value,
             Half::Const(constant) => self.constant(function, constant),
+            Half::Load { mem, addr, offset } => {
+                let addr = if offset == 0 {
+                    addr
+                } else {
+                    self.plus_eight(function, addr)
+                };
+                self.push(function, Op::Load { mem, addr }, 64)
+            }
+            Half::Lane { v, lo } => self.push(function, Op::Extract { lo, v }, 64),
+        }
+    }
+
+    /// `address + 8`, a constant offset folded into the address's own.
+    fn plus_eight(&mut self, function: &mut Function, addr: ValueId) -> ValueId {
+        match function.values[addr as usize].op {
+            Op::Const(address) => self.constant(function, (address.get() as u64).wrapping_add(8)),
+            Op::Bin(BinaryOp::Add, base, offset) => match function.values[offset as usize].op {
+                Op::Const(offset) => {
+                    let offset = self.constant(function, (offset.get() as u64).wrapping_add(8));
+                    self.push(function, Op::Bin(BinaryOp::Add, base, offset), 64)
+                }
+                _ => self.offset(function, addr),
+            },
+            _ => self.offset(function, addr),
         }
     }
 
