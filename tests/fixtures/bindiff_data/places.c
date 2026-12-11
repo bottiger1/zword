@@ -87,6 +87,61 @@ KEEP int t_cases(int s, int v) {
     }
 }
 
+/* The initial value of a writable global only t_winit reads. */
+#ifdef EDIT_winit
+int gw = 6;
+#else
+int gw = 5;
+#endif
+KEEP int t_winit(void) { return gw; }
+
+/* One initial value of a writable table. */
+int wtbl[6] = {3, 1, 4, 1, 5,
+#ifdef EDIT_wtbl
+    10
+#else
+    9
+#endif
+};
+KEEP int t_wtbl(int i) { return wtbl[i % 6]; }
+
+/* Every use of gp becomes gq and the other way round; they start with
+   other values, so every reader computes something else. */
+int gp = 100, gq = 200;
+#ifdef EDIT_wswap
+#define P_ gq
+#define Q_ gp
+#else
+#define P_ gp
+#define Q_ gq
+#endif
+KEEP int t_wswap(int x) { return P_ + x; }
+KEEP int u_p1(int x) { return P_ * x; }
+KEEP int u_p2(int x) { return P_ - x; }
+KEEP int u_q1(int x) { return Q_ ^ x; }
+KEEP int u_q2(int x) { return Q_ | x; }
+
+/* Read-only tables indexed at run time, with one value changed far from
+   the start: byte 320 of 400, and byte 1600 of 2000. */
+static const int big[100] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+    [80] =
+#ifdef EDIT_big
+    81,
+#else
+    80,
+#endif
+    [99] = 99};
+KEEP int t_big(int i) { return big[i % 100]; }
+
+static const int bigl[500] = {1, 2, 3, [400] =
+#ifdef EDIT_bigl
+    401,
+#else
+    400,
+#endif
+    [499] = 9};
+KEEP int t_bigl(int i) { return bigl[i % 500]; }
+
 /* Other readers of the same globals, so a pairing can place them. */
 KEEP int u_sum(void) { return va + vb + vc + arr[0] + tri.x; }
 KEEP int u_va(int v) { return v + va; }
@@ -95,7 +150,8 @@ KEEP void u_vc(int v) { vc = v; }
 
 KEEP int _start_c(int s) {
     return t_glob() + t_order() + t_elem() + t_member() + t_table(s) + t_pointers(s)
-        + t_cases(s, 4) + u_sum() + u_va(s) + u_vb(s);
+        + t_cases(s, 4) + u_sum() + u_va(s) + u_vb(s) + t_winit() + t_wtbl(s) + t_wswap(s)
+        + u_p1(s) + u_p2(s) + u_q1(s) + u_q2(s) + t_big(s) + t_bigl(s);
 }
 
 void _start(void) {

@@ -26,7 +26,7 @@ use crate::{
     store::object_directory,
 };
 
-pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v3");
+pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v4");
 const MAGIC: &[u8; 8] = b"ZWDFEA01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWDFPT01";
 const FILE_NAME: &str = "diff-features-v1.zwi";
@@ -53,8 +53,6 @@ const FUNC_BYTES: usize = 72;
 const REF_BYTES: usize = 16;
 const STRING_BYTES: usize = 16;
 const PLACE_BYTES: usize = 32;
-/// Bytes of read-only data compared behind one reference.
-pub(crate) const MAX_PLACE_BYTES: u64 = 256;
 /// Entries of a jump table read (eight bytes each fit one mapped read).
 const MAX_TABLE_ENTRIES: usize = 512;
 /// Relative relocations read to find pointers in read-only data.
@@ -1045,23 +1043,28 @@ pub(crate) struct Features {
     pub constants: Vec<u64>,
     /// String addresses and content hashes, by address.
     pub strings: Vec<(u64, u64)>,
-    /// Read-only data the functions refer to, by address.
+    /// Data the functions refer to, by address and access width.
     pub places: Vec<Place>,
-    /// What the pointers stored in read-only places point to.
+    /// What the pointers stored in places point to.
     pub pointers: Vec<u64>,
 }
 
-/// A read-only place a function refers to, compared by what it holds.
+/// A data place a function refers to and what it holds: for read-only
+/// data, all it is compared by; for writable data, its initial bytes,
+/// compared beside where it lies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Place {
     pub address: u64,
-    /// Hash of the bytes up to the next place (at most
-    /// [`MAX_PLACE_BYTES`]) with each pointer left out; for a jump table,
-    /// of the instruction ordinals its entries land on.
+    /// Hash of the bytes up to the next place, with each pointer left
+    /// out; for a jump table, of the instruction ordinals its entries land
+    /// on. Bytes the file does not hold (.bss) are left out.
     pub content: u64,
     pub pointer_start: u32,
     pub pointer_count: u32,
     pub jump_table: bool,
+    /// A running program may write the place: its bytes are only where
+    /// it starts.
+    pub writable: bool,
     /// Bytes the referring instructions access at the address; zero when
     /// they take or index it.
     pub width: u8,
@@ -1182,7 +1185,8 @@ fn open(loaded: nav_file::Loaded, binary_id: &str, function_index_id: &str) -> R
             content: u64_at(row, 8),
             pointer_start: u32_at(row, 16),
             pointer_count: u32_at(row, 20),
-            jump_table: u32_at(row, 24) != 0,
+            jump_table: u32_at(row, 24) & 1 != 0,
+            writable: u32_at(row, 24) & 2 != 0,
             width: u32_at(row, 28) as u8,
         })
         .collect();
@@ -1633,8 +1637,8 @@ fn holds_data(kind: RefKind) -> bool {
     matches!(kind, RefKind::Data | RefKind::SlotCall | RefKind::SlotJump)
 }
 
-/// The place table and its pointers: every read-only data target of a
-/// function that is not a string, with what it holds.
+/// The place table and its pointers: every data target of a function
+/// that is not a string, with what it holds.
 fn place_rows(
     image: &Image,
     index: &FunctionIndex,
@@ -1686,10 +1690,24 @@ fn place_rows(
         .collect();
     starts.sort_unstable();
     starts.dedup();
+    // The end of the data segment holding `address`.
+    let data_end = |address: u64| {
+        image
+            .info
+            .segments
+            .iter()
+            .filter(|segment| {
+                !segment.executable
+                    && segment.address <= address
+                    && address - segment.address < segment.memory_size
+            })
+            .map(|segment| segment.address.saturating_add(segment.memory_size))
+            .max()
+    };
     let is_place = |target: u64| {
         !strings.get(&target).is_some_and(Option::is_some)
             && !image.is_executable_address(target)
-            && read_only.end_of(target).is_some()
+            && data_end(target).is_some()
     };
     // Jump tables, in the context of the function that jumps through them.
     let mut tables_found: HashMap<u64, Vec<u32>> = HashMap::new();
@@ -1734,28 +1752,29 @@ fn place_rows(
         let value = u64::from_le_bytes(word.try_into().ok()?);
         decoder.layout.immediate_address(value).then_some(value)
     };
-    let mut places = Vec::new();
     let mut pointers: Vec<u8> = Vec::new();
-    // One place per address and access width: an instruction that reads
-    // a known width at exactly the target compares those bytes (a
-    // constant); one that takes or indexes the address compares up to the
-    // next place.
-    let mut targets: Vec<(u64, u8)> = references
-        .iter()
-        .filter(|reference| holds_data(reference.kind) && is_place(reference.target))
-        .map(|reference| (reference.target, reference.width))
-        .collect();
-    targets.sort_unstable();
-    targets.dedup();
-    for (target, width) in targets {
+    let mut rows: Vec<(u64, u8, Vec<u8>)> = Vec::new();
+    // What the pointers stored in places point to.
+    let mut pointees: Vec<u64> = Vec::new();
+    // One place: its bytes up to the next place, or the access width,
+    // with each pointer left out and recorded. A place only data points
+    // to that holds a string is that string.
+    let mut place = |target: u64, width: u8, pointed: bool, pointees: &mut Vec<u64>| {
+        let writable = read_only.end_of(target).is_none();
         let pointer_start = (pointers.len() / 8) as u32;
         let mut hash = Hash::new(b'P');
-        let jump = (width == 0).then(|| tables_found.get(&target)).flatten();
+        let jump = (width == 0 && !writable && !pointed)
+            .then(|| tables_found.get(&target))
+            .flatten();
+        let text = pointed.then(|| string_at(image, target)).flatten();
         if let Some(landing) = jump {
             hash.byte(b'J');
             for ordinal in landing {
                 hash.u32(*ordinal);
             }
+        } else if let Some(text) = text {
+            hash.byte(b'S');
+            hash.u64(string_hash(&text));
         } else {
             let next = starts
                 .get(starts.partition_point(|start| *start <= target))
@@ -1763,19 +1782,16 @@ fn place_rows(
                 .unwrap_or(u64::MAX);
             let end = read_only
                 .end_of(target)
+                .or_else(|| data_end(target))
                 .unwrap_or(target)
                 .min(section_end(target).unwrap_or(target))
                 .min(next)
-                .min(target.saturating_add(MAX_PLACE_BYTES))
                 .min(if width != 0 {
                     target.saturating_add(u64::from(width))
                 } else {
                     u64::MAX
                 });
-            let bytes = image
-                .read_mapped_prefix(target, (end - target) as usize)
-                .map(|read| read.bytes)
-                .unwrap_or_default();
+            let bytes = mapped_bytes(image, target, end);
             hash.u32(bytes.len() as u32);
             let mut at = 0;
             while at < bytes.len() {
@@ -1787,6 +1803,7 @@ fn place_rows(
                     hash.byte(b'*');
                     hash.u32(at as u32);
                     pointers.extend_from_slice(&pointee.to_le_bytes());
+                    pointees.push(pointee);
                     at += 8;
                     continue;
                 }
@@ -1794,15 +1811,69 @@ fn place_rows(
                 at += 1;
             }
         }
-        let row = &mut places;
+        let mut row = Vec::with_capacity(PLACE_BYTES);
         row.extend_from_slice(&target.to_le_bytes());
         row.extend_from_slice(&hash.finish().to_le_bytes());
         row.extend_from_slice(&pointer_start.to_le_bytes());
         row.extend_from_slice(&((pointers.len() / 8) as u32 - pointer_start).to_le_bytes());
-        row.extend_from_slice(&u32::from(jump.is_some()).to_le_bytes());
+        let flags = u32::from(jump.is_some()) | u32::from(writable) << 1;
+        row.extend_from_slice(&flags.to_le_bytes());
         row.extend_from_slice(&u32::from(width).to_le_bytes());
+        row
+    };
+    // One place per address and access width: an instruction that reads
+    // a known width at exactly the target compares those bytes (a
+    // constant); one that takes or indexes the address compares up to the
+    // next place.
+    let mut targets: Vec<(u64, u8)> = references
+        .iter()
+        .filter(|reference| holds_data(reference.kind) && is_place(reference.target))
+        .map(|reference| (reference.target, reference.width))
+        .collect();
+    targets.sort_unstable();
+    targets.dedup();
+    for (target, width) in &targets {
+        rows.push((
+            *target,
+            *width,
+            place(*target, *width, false, &mut pointees),
+        ));
     }
+    // The data those places point to, so a pointer compares by what it
+    // points to: one level deep, as the keys read them.
+    pointees.sort_unstable();
+    pointees.dedup();
+    for pointee in std::mem::take(&mut pointees) {
+        if is_place(pointee) && targets.binary_search(&(pointee, 0)).is_err() {
+            rows.push((pointee, 0, place(pointee, 0, true, &mut Vec::new())));
+        }
+    }
+    rows.sort_unstable_by_key(|row| (row.0, row.1));
+    let places = rows.into_iter().flat_map(|row| row.2).collect();
     (places, pointers)
+}
+
+/// The file-backed bytes from `start` to `end`, read in mapped pages; they
+/// stop where the file stops holding them.
+fn mapped_bytes(image: &Image, start: u64, end: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut at = start;
+    while at < end {
+        let length = (end - at).min(crate::image::MAX_MAPPED_BYTE_READ as u64) as usize;
+        let Ok(read) = image.read_mapped_prefix(at, length) else {
+            break;
+        };
+        if read.bytes.is_empty() {
+            break;
+        }
+        at += read.bytes.len() as u64;
+        let short = read.bytes.len() < length;
+        bytes.extend_from_slice(&read.bytes);
+        if short {
+            break;
+        }
+    }
+    bytes
 }
 
 /// The string table, by address. `with_misses` keeps the targets that read

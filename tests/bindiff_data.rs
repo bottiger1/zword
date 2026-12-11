@@ -3,9 +3,11 @@
 //! another global, the same globals in the other order, a store to another
 //! global, another element of a global array or member of a global struct,
 //! a read-only table with another value, a table of pointers in the other
-//! order, and a jump table whose entry lands on another case. The changed
-//! function must never be reported identical, with names or without, and
-//! no other function may be reported changed.
+//! order, a jump table whose entry lands on another case, a writable
+//! global or table that starts with another value, two writable globals
+//! whose uses trade places, and large read-only tables changed far from
+//! their start. The changed functions must never be reported identical,
+//! with names or without, and no other function may be reported changed.
 
 mod common;
 
@@ -15,9 +17,20 @@ use common::Scratch;
 use object::{Object, ObjectSymbol};
 use serde_json::Value;
 
-const EDITS: [&str; 8] = [
-    "glob", "order", "store", "elem", "member", "table", "pointers", "cases",
+const EDITS: [&str; 13] = [
+    "glob", "order", "store", "elem", "member", "table", "pointers", "cases", "winit", "wtbl",
+    "wswap", "big", "bigl",
 ];
+
+/// The functions an edit changes.
+fn changed_by(edit: &str) -> Vec<String> {
+    match edit {
+        "wswap" => ["t_wswap", "u_p1", "u_p2", "u_q1", "u_q2"]
+            .map(str::to_owned)
+            .to_vec(),
+        _ => vec![format!("t_{edit}")],
+    }
+}
 
 fn zword(store: &Path, args: &[&str]) -> Value {
     for _ in 0..20 {
@@ -114,25 +127,29 @@ fn a_function_that_reads_or_writes_other_data_is_never_identical() {
         let names = symbols(&old);
         for edit in EDITS {
             let new = fixture(&format!("places_{optimisation}_{edit}.elf"));
-            let function = format!("t_{edit}");
+            let functions = changed_by(edit);
             for extra in [&[][..], &["--no-names"][..]] {
                 let case = format!("{optimisation} {edit} {extra:?}");
                 let identical = rows(&store, &old, &new, "identical", extra, &names);
-                assert!(
-                    !identical.contains_key(&function),
-                    "{case}: {function} is reported identical"
-                );
                 let changed = rows(&store, &old, &new, "changed", extra, &names);
-                // Without names, two functions of the same shape may be
-                // left unmatched instead; that claims nothing false.
-                if extra.is_empty() {
-                    let kinds = changed.get(&function).unwrap_or_else(|| {
-                        panic!("{case}: {function} is not changed: {changed:?}")
-                    });
-                    assert!(!kinds.is_empty(), "{case}: {function} lists no change");
+                for function in &functions {
+                    assert!(
+                        !identical.contains_key(function),
+                        "{case}: {function} is reported identical"
+                    );
+                    // Without names, two functions of the same shape may be
+                    // left unmatched instead; that claims nothing false.
+                    if extra.is_empty() {
+                        let kinds = changed.get(function).unwrap_or_else(|| {
+                            panic!("{case}: {function} is not changed: {changed:?}")
+                        });
+                        assert!(!kinds.is_empty(), "{case}: {function} lists no change");
+                    }
                 }
-                let others: Vec<&String> =
-                    changed.keys().filter(|name| **name != function).collect();
+                let others: Vec<&String> = changed
+                    .keys()
+                    .filter(|name| !functions.contains(name))
+                    .collect();
                 assert!(others.is_empty(), "{case}: also changed: {others:?}");
             }
         }
@@ -153,6 +170,42 @@ fn a_build_compared_with_itself_is_identical() {
             assert!(
                 summary["counts"]["identical"].as_u64().unwrap() >= 15,
                 "{optimisation}: {summary}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_pair_whose_data_starts_with_other_bytes_lists_the_place() {
+    let scratch = Scratch::new("bindiff-data-place");
+    let store = scratch.0.join("store");
+    for optimisation in ["O0", "O2"] {
+        let old = fixture(&format!("places_{optimisation}_base.elf"));
+        let new = fixture(&format!("places_{optimisation}_winit.elf"));
+        let pair = zword(
+            &store,
+            &[
+                "diff",
+                &old,
+                &new,
+                "--view",
+                "pair",
+                "--function",
+                "t_winit",
+            ],
+        );
+        assert_eq!(
+            pair["pair"]["changes"],
+            serde_json::json!(["data"]),
+            "{pair}"
+        );
+        for side in ["added", "removed"] {
+            let items = pair["code"]["data"][side]["items"].as_array().unwrap();
+            assert!(
+                items
+                    .iter()
+                    .any(|item| item.as_str().unwrap().starts_with("gw (0x")),
+                "{optimisation} {side}: {pair}"
             );
         }
     }
