@@ -371,11 +371,32 @@ def zig():
     return os.environ.get("ZIG", "zig")
 
 
-def cflags(target, opt):
+# A unit whose texts are read with its types: the C between these markers
+# declares them. Its Linux images carry DWARF, which zword loads
+# (`types-load`) before it decompiles, and the harness compiles each text
+# with the declarations, as a reader of the text has them.
+UNIT_TYPES = re.compile(r"/\* t1-types \*/(.*?)/\* t1-types-end \*/", re.S)
+
+
+def unit_types(source, target):
+    """The type declarations of a typed unit, on the target whose images
+    carry debug information (Linux); None otherwise."""
+    m = UNIT_TYPES.search(source)
+    return m.group(1).strip() if m and target == "linux" else None
+
+
+def zig_lib():
+    """zig's library directory (beside the binary), which debug information
+    names."""
+    return os.path.join(os.path.dirname(os.path.realpath(shutil.which(zig()) or zig())), "lib")
+
+
+def cflags(target, opt, types=False):
     level, fastmath = (opt[:-2], True) if opt.endswith("fm") else (opt, False)
-    # No debug information: the text is from the machine code alone, and the
-    # images name no build paths.
-    flags = [f"-{level}", "-g0", "-fno-sanitize=all", "-fno-stack-protector", "-fno-math-errno"]
+    # No debug information but for a typed unit: the text is from the
+    # machine code alone, and the images name no build paths.
+    debug = ["-g", f"-fdebug-prefix-map={REPO}=.", f"-fdebug-prefix-map={zig_lib()}=zig"] if types else ["-g0"]
+    flags = [f"-{level}", *debug, "-fno-sanitize=all", "-fno-stack-protector", "-fno-math-errno"]
     if target == "linux":
         flags.append("-fPIC")
     if fastmath:
@@ -385,11 +406,12 @@ def cflags(target, opt):
 
 def build_image(unit, target, opt, out):
     """Compiles a unit into a test image; returns (path, None) or (None, error)."""
+    types = unit_types(open(unit).read(), target) is not None
     rt = os.path.join(HERE, "imagert.c")
     inc = ["-I", os.path.join(HERE, "corpus")]
     if target == "linux":
         path = out + ".elf"
-        cmd = [zig(), "cc", "-target", "x86_64-linux-gnu", *cflags(target, opt), *inc, "-nostdlib", "-static",
+        cmd = [zig(), "cc", "-target", "x86_64-linux-gnu", *cflags(target, opt, types), *inc, "-nostdlib", "-static",
                "-no-pie", "-Wl,-e,0", "-Wl,--no-gc-sections", f"-Wl,--image-base={ELF_BASE:#x}", "-o", path, unit,
                "-x", "c", rt, "-ffreestanding", "-fno-builtin"]
     else:
@@ -731,9 +753,10 @@ def call_arguments(proto, target, args, notes):
     return out
 
 
-def translate(text, proto, target, index, protos, syms, renames=None):
+def translate(text, proto, target, index, protos, syms, renames=None, types=None):
     """zword's text of one function as a C unit defining t1w_<index>; also
-    the notes on harness rules it needed."""
+    the notes on harness rules it needed. `types` are the declarations of a
+    typed unit, which the text is read with."""
     renames = renames or {}
     notes = set()
     lines = text.splitlines()
@@ -902,7 +925,8 @@ def translate(text, proto, target, index, protos, syms, renames=None):
         p = protos.get(target_name) or rt_proto(target_name)
         shims.append(callee_shim(p, syms[target_name][0], target, target_name))
     head = f"static {rtype} t1b_{index}({plist}) {{"
-    src = ["#include \"zr_runtime.h\"", "#include \"zword.h\"", "#include \"t1dec.h\"", before, *prelude, *shims,
+    src = ["#include \"zr_runtime.h\"", "#include \"zword.h\"", "#include \"t1dec.h\"", types or "", before,
+           *prelude, *shims,
            head, body, wrapper(proto, target, (marks, rtype, plist), index, renames, forwards)]
     return "\n".join(src) + "\n", sorted(notes)
 
@@ -926,6 +950,19 @@ def zword_text(zword_bin, store, image, name):
     for n in (j.get("names") or {}).get("inferred", []):
         if n.get("source") == "argument" and n.get("was"):
             renames[n["name"]] = n["was"]
+    # A typed unit's parameters, named by its signature: the header the
+    # signature replaces names the registers in the same order.
+    for n in (j.get("types") or {}).get("substitutions", []):
+        if n.get("kind") == "parameter" and n.get("was"):
+            renames[n["shown"]] = n["was"]
+        if n.get("kind") == "signature" and n.get("was"):
+            shown, was = (re.split(r",\s*", side[side.index("(") + 1:side.rindex(")")])
+                          for side in (n["shown"], n["was"]))
+            if len(shown) == len(was):
+                for a, b in zip(shown, was):
+                    ma, mb = re.search(r"(\w+)\s*$", a), re.search(r"(\w+)\s*$", b)
+                    if ma and mb and ma.group(1) != mb.group(1):
+                        renames[ma.group(1)] = mb.group(1)
     return {"text": text, "status": j.get("status"), "renames": renames}, None
 
 
@@ -1052,8 +1089,20 @@ def run_image(job):
     res["functions"] = len(tests)
     store = os.path.join(wd, "store")
     shutil.rmtree(store, ignore_errors=True)
-    # Import once, then decompile each function.
+    # Import once (with a typed unit's debug information), then decompile
+    # each function.
     run([zword_bin, "import", "--store", store, image], TOOL_TIMEOUT)
+    types = unit_types(source, target)
+    if types is not None:
+        r = run([zword_bin, "types-load", "--store", store, image], TOOL_TIMEOUT)
+        try:
+            loaded = json.loads(r.stdout).get("status") == "applied"
+        except ValueError:
+            loaded = False
+        if not loaded:
+            res["limits"].append({"function": "-", "category": "types_not_loaded",
+                                  "detail": (r.stdout + r.stderr)[-500:]})
+            return res
     units, info = {}, {}
 
     def prepare(k):
@@ -1065,7 +1114,7 @@ def run_image(job):
         partial = re.match(r"\s*// partial: (.*)", text)
         meta = {"status": got["status"], "partial": partial.group(1) if partial else None, "text": text}
         try:
-            c, notes = translate(text, p, target, k, protos, syms, got["renames"])
+            c, notes = translate(text, p, target, k, protos, syms, got["renames"], types)
             meta["notes"] = notes
         except Finding as f:
             return k, meta, {"function": p.name, "category": f.category, "detail": f.detail, "finding": True}

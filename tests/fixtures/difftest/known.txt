@@ -308,6 +308,16 @@ limit fltpos.c windows O2 f_two compile_error
 limit fltpos.c windows O2 n_ptr compile_error
 limit fltpos.c windows O2 n_ptr32 compile_error
 limit fltpos.c windows O2 n_ptrf compile_error
+limit ptrscale.c linux O0 ps_char compile_error
+limit ptrscale.c linux O0 ps_cmp compile_error
+limit ptrscale.c linux O0 ps_field compile_error
+limit ptrscale.c linux O0 ps_ints compile_error
+limit ptrscale.c linux O0 ps_name compile_error
+limit ptrscale.c linux O0 ps_pair compile_error
+limit ptrscale.c linux O0 ps_param compile_error
+limit ptrscale.c linux O0 ps_shift compile_error
+limit ptrscale.c linux O0 ps_step compile_error
+limit ptrscale.c linux O0 ps_zext compile_error
 limit repro.c linux O0 rp_cmpistri stop_every_input
 limit repro.c linux O0 rp_lddqu stop_every_input
 limit repro.c linux O0 rp_maskmov stop_every_input
@@ -1243,6 +1253,66 @@ outcome ordered.c windows O2 fo_not_ge complete inputs=28 all-ok ce8f896109c4
 outcome ordered.c windows O2 fo_not_le_select complete inputs=38 all-ok ce8f896109c4
 outcome ordered.c windows O2 fo_not_lt_not_gt complete inputs=28 all-ok ce8f896109c4
 outcome ordered.c windows O2 fo_not_lt_not_gt_d complete inputs=28 all-ok ce8f896109c4
+outcome ptrscale.c linux O0 ps_char complete/not-run inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c linux O0 ps_cmp complete/not-run inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c linux O0 ps_field complete/not-run inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c linux O0 ps_ints complete/not-run inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c linux O0 ps_name complete/not-run inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c linux O0 ps_pair complete/not-run inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c linux O0 ps_param complete/not-run inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c linux O0 ps_shift complete/not-run inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c linux O0 ps_step complete/not-run inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c linux O0 ps_zext complete/not-run inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c linux O1 ps_char complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c linux O1 ps_cmp complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c linux O1 ps_field complete inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c linux O1 ps_ints complete inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c linux O1 ps_name complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c linux O1 ps_pair complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c linux O1 ps_param complete inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c linux O1 ps_shift complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c linux O1 ps_step complete inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c linux O1 ps_zext complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c linux O2 ps_char complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c linux O2 ps_cmp complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c linux O2 ps_field complete inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c linux O2 ps_ints complete inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c linux O2 ps_name complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c linux O2 ps_pair complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c linux O2 ps_param complete inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c linux O2 ps_shift complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c linux O2 ps_step complete inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c linux O2 ps_zext complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c windows O0 ps_char complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c windows O0 ps_cmp complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c windows O0 ps_field complete inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c windows O0 ps_ints complete inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c windows O0 ps_name complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c windows O0 ps_pair complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c windows O0 ps_param complete inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c windows O0 ps_shift complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c windows O0 ps_step complete inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c windows O0 ps_zext complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c windows O1 ps_char complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c windows O1 ps_cmp complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c windows O1 ps_field complete inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c windows O1 ps_ints complete inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c windows O1 ps_name complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c windows O1 ps_pair complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c windows O1 ps_param complete inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c windows O1 ps_shift complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c windows O1 ps_step complete inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c windows O1 ps_zext complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c windows O2 ps_char complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c windows O2 ps_cmp complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c windows O2 ps_field complete inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c windows O2 ps_ints complete inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c windows O2 ps_name complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c windows O2 ps_pair complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c windows O2 ps_param complete inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c windows O2 ps_shift complete inputs=16 all-ok ce8f896109c4
+outcome ptrscale.c windows O2 ps_step complete inputs=42 all-ok ce8f896109c4
+outcome ptrscale.c windows O2 ps_zext complete inputs=16 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_bits_set complete inputs=38 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_callee_neg complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O0 rp_clear_prev complete inputs=16 all-ok ce8f896109c4

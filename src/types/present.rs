@@ -238,10 +238,10 @@ struct Context<'a> {
     member_lookups_cut: usize,
     /// The bytes of each field the struct-types layer's definitions name
     /// (`field_10`); `None` when two structures give one name two widths.
-    struct_fields: HashMap<String, Option<u64>>,
+    struct_fields: HashMap<String, Option<(u64, bool)>>,
     /// The bytes of the frame slots and globals the inferred-types layer
     /// names, from their declarations on the page (`named_widths`).
-    named_widths: HashMap<String, u64>,
+    named_widths: HashMap<String, (u64, bool)>,
     /// How the function's text declares each variable.
     decls: HashMap<String, flow::Decl>,
     /// The struct-types layer's structures of the function, by name.
@@ -252,13 +252,30 @@ struct Context<'a> {
     /// The parameter registers the function's signature types: the
     /// rewritten header declares them with those types.
     typed_params: Vec<&'static str>,
+    /// The bytes of the integer the stored header returns.
+    return_bytes: Option<u64>,
+}
+
+/// The bytes of the integer the stored header of a function returns
+/// (`uint32_t f(uint64_t rdi) {`, `/*?*/ uint64_t f(...) {`).
+fn return_bytes<'l>(mut lines: impl Iterator<Item = &'l str>) -> Option<u64> {
+    let header = lines.find(|line| {
+        !line.starts_with([' ', '/', '}'])
+            && !line.starts_with("struct ")
+            && line.contains('(')
+            && line.ends_with(" {")
+    })?;
+    let header = header.strip_prefix("/*?*/ ").unwrap_or(header);
+    let (spelling, _) = header.split_once(' ')?;
+    cast_size(spelling).filter(|_| spelling.contains("int"))
 }
 
 /// The fields of the structures the struct-types layer defines above a
 /// function (`struct s_<entry>_<n> {` ... `uint32_t field_10;` ... `};`),
-/// with their bytes; a name two definitions give two widths is `None`.
-fn struct_fields<'l>(lines: impl Iterator<Item = &'l str>) -> HashMap<String, Option<u64>> {
-    let mut fields: HashMap<String, Option<u64>> = HashMap::new();
+/// with their bytes and whether they are pointers; a name two definitions
+/// declare otherwise is `None`.
+fn struct_fields<'l>(lines: impl Iterator<Item = &'l str>) -> HashMap<String, Option<(u64, bool)>> {
+    let mut fields: HashMap<String, Option<(u64, bool)>> = HashMap::new();
     let mut inside = false;
     for line in lines {
         if line.starts_with("struct s_") && line.ends_with(" {") {
@@ -293,14 +310,15 @@ fn struct_fields<'l>(lines: impl Iterator<Item = &'l str>) -> HashMap<String, Op
         if !name.starts_with("field_") {
             continue;
         }
+        let declared = (bytes, ty == "pointer");
         fields
             .entry(name.to_owned())
             .and_modify(|known| {
-                if *known != Some(bytes) {
+                if *known != Some(declared) {
                     *known = None;
                 }
             })
-            .or_insert(Some(bytes));
+            .or_insert(Some(declared));
     }
     fields
 }
@@ -308,12 +326,13 @@ fn struct_fields<'l>(lines: impl Iterator<Item = &'l str>) -> HashMap<String, Op
 /// The bytes of each frame slot and global the inferred-types layer names
 /// (`local_<hex>`, `local_<hex>_<bits>`, `home_<hex>`, `g_<hex>`), read from their
 /// declarations: `uint32_t local_24, local_c;`, `extern uint64_t g_6b4f0;`,
-/// or a pointer on a line of its own (`const char *local_30;`). A name two
-/// declarations give two widths has none.
+/// or a pointer on a line of its own (`const char *local_30;`), and
+/// whether they are pointers. A name two declarations declare otherwise
+/// has none.
 fn named_widths<'l>(
     lines: impl Iterator<Item = &'l str>,
     pointer_size: u64,
-) -> HashMap<String, u64> {
+) -> HashMap<String, (u64, bool)> {
     let named = |name: &str| {
         let hex =
             |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_hexdigit());
@@ -330,19 +349,21 @@ fn named_widths<'l>(
             None => name.strip_prefix("g_").is_some_and(hex),
         }
     };
-    let mut widths: HashMap<String, Option<u64>> = HashMap::new();
+    let mut widths: HashMap<String, Option<(u64, bool)>> = HashMap::new();
     for line in lines {
         let Some(declaration) = line.trim().strip_suffix(';') else {
             continue;
         };
         let declaration = declaration.strip_prefix("extern ").unwrap_or(declaration);
-        let (bytes, names): (u64, Vec<&str>) = match declaration.split_once(' ') {
-            Some(("uint8_t", names)) => (1, names.split(", ").collect()),
-            Some(("uint16_t", names)) => (2, names.split(", ").collect()),
-            Some(("uint32_t", names)) => (4, names.split(", ").collect()),
-            Some(("uint64_t", names)) => (8, names.split(", ").collect()),
+        let (bytes, pointer, names): (u64, bool, Vec<&str>) = match declaration.split_once(' ') {
+            Some(("uint8_t", names)) => (1, false, names.split(", ").collect()),
+            Some(("uint16_t", names)) => (2, false, names.split(", ").collect()),
+            Some(("uint32_t", names)) => (4, false, names.split(", ").collect()),
+            Some(("uint64_t", names)) => (8, false, names.split(", ").collect()),
             _ => match declaration.rsplit_once(" *") {
-                Some((_, name)) if !name.contains([' ', ',', '*']) => (pointer_size, vec![name]),
+                Some((_, name)) if !name.contains([' ', ',', '*']) => {
+                    (pointer_size, true, vec![name])
+                }
                 _ => continue,
             },
         };
@@ -353,11 +374,11 @@ fn named_widths<'l>(
             widths
                 .entry(name.to_owned())
                 .and_modify(|known| {
-                    if *known != Some(bytes) {
+                    if *known != Some((bytes, pointer)) {
                         *known = None;
                     }
                 })
-                .or_insert(Some(bytes));
+                .or_insert(Some((bytes, pointer)));
         }
     }
     widths
@@ -421,6 +442,11 @@ pub(crate) fn apply(
         structs: fields::LocalStructs::new(),
         stated: HashMap::new(),
         typed_params: Vec::new(),
+        return_bytes: return_bytes(
+            if function.is_empty() { lines } else { function }
+                .iter()
+                .map(|line| line.text.as_str()),
+        ),
     };
     // The function's signature and typed variables, read once per set
     // revision and decompilation artifact.
@@ -1163,7 +1189,7 @@ impl Context<'_> {
             }
             // A frame slot or a global the inferred-types layer names.
             if matches!(token.kind, TokenKind::Local | TokenKind::Global)
-                && let Some(edit) = self.named_place(original, start, token.kind)
+                && let Some(edit) = self.named_place(text, original, start, token.kind)
             {
                 covered = edit.end;
                 edits.push(edit);
@@ -1188,11 +1214,16 @@ impl Context<'_> {
                 if let Some((end, node)) = Parser::new(text, start).deref(0)
                     && let Some(value) = self.eval(&node, 0)
                     && value.rewritten
+                    && let Some(ty) = value.ty.clone()
+                    && let Some(spelled) = access_spelling(text, start)
+                    && let Some(read) = self.read_of(spelled)
+                    && let Some(shown) =
+                        self.exact(text, start, end, value.text, &ty, read, spelled)
                 {
                     edits.push(LineEdit {
                         start,
                         end,
-                        text: value.text,
+                        text: shown,
                         kind: value.kind,
                         was: text[start..end].to_owned(),
                     });
@@ -1314,19 +1345,268 @@ impl Context<'_> {
         })
     }
 
+    /// How the bytes are read when the stored text spells their type
+    /// `spelling` (`uint32_t`, `int16_t`, `float`, `uint32_t *`).
+    fn read_of(&self, spelling: &str) -> Option<Read> {
+        let spelling = spelling.trim();
+        if let Some(base) = spelling.strip_suffix('*') {
+            let base = base.trim_end();
+            let step = if base == "void" {
+                1
+            } else if base.ends_with('*') {
+                u64::from(self.abi.pointer_size)
+            } else if base.starts_with("struct s_") {
+                return Some(Read::Pointer { step: None });
+            } else {
+                fields::spelling_bytes(base)?
+            };
+            return Some(Read::Pointer { step: Some(step) });
+        }
+        fields::spelling_bytes(spelling)?;
+        Some(match spelling {
+            "float" | "double" => Read::Float,
+            "char" => Read::Integer { signed: true },
+            "bool" => Read::Integer { signed: false },
+            _ if spelling.starts_with("int") => Read::Integer { signed: true },
+            _ if spelling.starts_with("uint") => Read::Integer { signed: false },
+            _ => return None,
+        })
+    }
+
+    /// The bytes C steps a pointer to `pointee` by.
+    fn step_of(&self, pointee: &Ty) -> Option<u64> {
+        match self.strip(pointee) {
+            Ty::Void => Some(1),
+            other => self.size_of(&other).filter(|size| *size > 0),
+        }
+    }
+
+    /// `member`, of type `ty`, shown at `start..end` of `text` where the
+    /// stored text reads its bytes as `read` (spelled `spelled`), so the
+    /// expression keeps the value and type the stored text gives it: a
+    /// member of the other signedness, or an enumeration, is converted to
+    /// the spelled type; a pointer the text computes with is converted to
+    /// it (C would step by the member's pointee, the text steps by
+    /// `read`'s); an array, a structure, a float read as an integer (or
+    /// the reverse) or anything else is read through its address. Where the expression is updated, the update goes
+    /// through the address in the spelled type. None when the member
+    /// cannot stand for the bytes.
+    fn exact(
+        &self,
+        text: &str,
+        start: usize,
+        end: usize,
+        member: String,
+        ty: &Ty,
+        read: Read,
+        spelled: &str,
+    ) -> Option<String> {
+        enum Fit {
+            Same,
+            Convert,
+            ConvertComputed,
+            Through,
+        }
+        let fit = match (read, self.strip(ty)) {
+            (Read::Float, Ty::Base { encoding, .. }) if encoding == Encoding::Float => Fit::Same,
+            (Read::Float, _)
+            | (
+                Read::Integer { .. },
+                Ty::Base {
+                    encoding: Encoding::Float,
+                    ..
+                },
+            ) => Fit::Through,
+            (Read::Integer { signed }, Ty::Base { encoding, .. }) => match encoding {
+                Encoding::Signed | Encoding::SignedChar if signed => Fit::Same,
+                Encoding::Unsigned | Encoding::UnsignedChar | Encoding::Bool if !signed => {
+                    Fit::Same
+                }
+                Encoding::Signed
+                | Encoding::SignedChar
+                | Encoding::Unsigned
+                | Encoding::UnsignedChar
+                | Encoding::Bool => Fit::Convert,
+                _ => Fit::Through,
+            },
+            (
+                Read::Integer { .. },
+                Ty::Named {
+                    kind: DefKind::Enum,
+                    ..
+                },
+            ) => Fit::Convert,
+            (Read::Integer { signed }, Ty::Pointer { to, .. }) => {
+                if signed {
+                    Fit::Convert
+                } else if self.step_of(&to) == Some(1) {
+                    Fit::Same
+                } else {
+                    Fit::ConvertComputed
+                }
+            }
+            (Read::Pointer { step }, Ty::Pointer { to, .. }) => {
+                if step.is_none() || step == self.step_of(&to) {
+                    Fit::Same
+                } else {
+                    Fit::ConvertComputed
+                }
+            }
+            (Read::Pointer { .. }, _) => return None,
+            _ => Fit::Through,
+        };
+        let through = || format!("*({spelled}*)&{member}");
+        let converted = |indexed: bool| {
+            if indexed {
+                format!("(({spelled}){member})")
+            } else {
+                format!("({spelled}){member}")
+            }
+        };
+        // A declaration names the variable; its uses are converted where
+        // they stand.
+        if declarator(text, start, end) {
+            return Some(member);
+        }
+        // An integer cast no wider than the read already gives the bits
+        // whatever the member's signedness.
+        if matches!(fit, Fit::Convert)
+            && let Some(cast) = text[..start]
+                .strip_suffix(')')
+                .and_then(|rest| rest.rsplit_once('('))
+                .and_then(|(_, cast)| cast_size(cast).filter(|_| cast.contains("int")))
+            && cast_size(spelled).is_some_and(|read| cast <= read)
+        {
+            return Some(member);
+        }
+        // Stored into a place of the read's width through operators whose
+        // low bits do not depend on signedness: the same bits either way.
+        if matches!(fit, Fit::Convert)
+            && cast_size(spelled).is_some_and(|read| self.truncated(text, start, end, read))
+        {
+            return Some(member);
+        }
+        // A pointer the text reads through as an integer (`(*p)(...)`)
+        // reads at the same address.
+        if matches!(fit, Fit::ConvertComputed)
+            && matches!(read, Read::Integer { .. })
+            && unary_star(&text[..start])
+        {
+            return Some(member);
+        }
+        let standing = standing(text, start, end);
+        Some(match (fit, standing) {
+            (Fit::Same, _) => member,
+            (Fit::Through, _) => through(),
+            (Fit::Convert | Fit::ConvertComputed, Standing::Computed(PointerUse::Updated)) => {
+                through()
+            }
+            (Fit::Convert | Fit::ConvertComputed, Standing::Computed(PointerUse::Indexed)) => {
+                converted(true)
+            }
+            (Fit::Convert | Fit::ConvertComputed, Standing::Computed(PointerUse::Value)) => {
+                converted(false)
+            }
+            (Fit::Convert | Fit::ConvertComputed, Standing::Stored) => member,
+            (Fit::Convert, Standing::Read) => converted(false),
+            (Fit::ConvertComputed, Standing::Read) => member,
+        })
+    }
+
+    /// Whether `start..end` of `text` is an operand of a statement
+    /// `place = expression;` whose place is at most `bytes` wide and whose
+    /// expression uses only operators whose result's low bits do not
+    /// depend on the signedness of their operands (`+ - * & | ^ <<`, and
+    /// integer conversions): no comparison, division, right shift, float
+    /// conversion or call.
+    fn truncated(&self, text: &str, start: usize, end: usize, bytes: u64) -> bool {
+        let indent = text.len() - text.trim_start().len();
+        let (at, from) = if let Some(value) = text.trim_start().strip_prefix("return ") {
+            let value = value.strip_prefix("/*?*/ ").unwrap_or(value);
+            (indent, text.len() - value.len())
+        } else {
+            match text.find(" = ") {
+                Some(at) => (at, at + 3),
+                None => return false,
+            }
+        };
+        let Some(rest) = text[from..].trim_end().strip_suffix(';') else {
+            return false;
+        };
+        if start < from || end > from + rest.len() {
+            return false;
+        }
+        // Without the printer's notes (`/* 0x4010 */`).
+        let uncommented = |part: &str| {
+            let mut out = String::with_capacity(part.len());
+            let mut rest = part;
+            while let Some(open) = rest.find("/*") {
+                out.push_str(&rest[..open]);
+                match rest[open..].find("*/") {
+                    Some(close) => rest = &rest[open + close + 2..],
+                    None => return None,
+                }
+            }
+            out.push_str(rest);
+            Some(out)
+        };
+        let (Some(place), Some(rest)) = (uncommented(&text[..at]), uncommented(rest)) else {
+            return false;
+        };
+        let place = place.trim();
+        let rest = rest.as_str();
+        let width = if from != at + 3 {
+            self.return_bytes
+        } else if let Some(spelling) = place
+            .strip_prefix("*(")
+            .and_then(|inner| inner.split_once("*)"))
+            .map(|(spelling, _)| spelling)
+        {
+            cast_size(spelling)
+        } else if place == text[start..end].trim() {
+            Some(bytes)
+        } else {
+            self.named_widths
+                .get(place)
+                .filter(|(_, pointer)| !pointer)
+                .map(|(size, _)| *size)
+        };
+        if !width.is_some_and(|width| width <= bytes) {
+            return false;
+        }
+        // Widening and narrowing keep the low bits; a call, a float
+        // conversion or an operator that reads high bits does not.
+        let operators = rest.replace("->", "").replace("<<", "");
+        !operators.contains(['<', '>', '/', '%', '?', '!', '=', ','])
+            && !rest
+                .match_indices('.')
+                .any(|(dot, _)| rest[..dot].ends_with(|last: char| last.is_ascii_digit()))
+            && !rest.contains("float")
+            && !rest.contains("double")
+            && !rest.match_indices('(').any(|(open, _)| {
+                rest[..open].ends_with(|last: char| last.is_ascii_alphanumeric() || last == '_')
+            })
+    }
+
     /// `local_<hex>`, `&local_<hex>` or `g_<hex>`: a frame slot or a global
     /// the inferred-types layer names in place of `*(T*)(rsp - 0xN)` or
     /// `*(T*)0xADDR`, rewritten on the same rule as that access when its
     /// declaration on the page gives its width: the local or parameter
     /// placed at the slot with that size, the global (or its member)
     /// at the address with that size.
-    fn named_place(&mut self, original: &str, start: usize, kind: TokenKind) -> Option<LineEdit> {
+    fn named_place(
+        &mut self,
+        line_text: &str,
+        original: &str,
+        start: usize,
+        kind: TokenKind,
+    ) -> Option<LineEdit> {
         let (taken, name) = match original.strip_prefix('&') {
             Some(name) => (true, name),
             None => (false, original),
         };
-        let size = *self.named_widths.get(name)?;
-        let (text, kind) = match kind {
+        let (size, pointer) = *self.named_widths.get(name)?;
+        let (shown, ty, kind) = match kind {
             TokenKind::Local => {
                 let (hex, above) = match name.strip_prefix("home_") {
                     Some(hex) => (hex, true),
@@ -1340,18 +1620,41 @@ impl Context<'_> {
                     return None;
                 }
                 self.note_type(&var.ty);
-                (var.name?, "local")
+                (var.name?, var.ty, "local")
             }
             TokenKind::Global if !taken => {
                 if self.globals.is_empty() {
                     return None;
                 }
                 let address = u64::from_str_radix(name.strip_prefix("g_")?, 16).ok()?;
-                (self.global(address, size)?.0, "global")
+                let (shown, ty) = self.global(address, size)?;
+                (shown, ty, "global")
             }
             _ => return None,
         };
-        let text = if taken { format!("&{text}") } else { text };
+        // Its address steps by the same size; its value is read as the
+        // declaration spells it.
+        let text = if taken {
+            format!("&{shown}")
+        } else {
+            let (read, spelled) = if pointer {
+                (Read::Pointer { step: None }, "void *".to_owned())
+            } else {
+                (
+                    Read::Integer { signed: false },
+                    format!("uint{}_t", size * 8),
+                )
+            };
+            self.exact(
+                line_text,
+                start,
+                start + original.len(),
+                shown,
+                &ty,
+                read,
+                &spelled,
+            )?
+        };
         (text != original).then(|| LineEdit {
             start,
             end: start + original.len(),
@@ -1414,10 +1717,20 @@ impl Context<'_> {
         {
             return None;
         }
+        let read = self.read_of(spelling)?;
+        let shown = self.exact(
+            text,
+            found.start,
+            found.end,
+            member,
+            &member_ty,
+            read,
+            spelling,
+        )?;
         Some(LineEdit {
             start: found.start,
             end: found.end,
-            text: member,
+            text: shown,
             kind: "field",
             was: text.get(found.start..found.end)?.to_owned(),
         })
@@ -1452,7 +1765,7 @@ impl Context<'_> {
         let end = field_at + usize::from(field.len);
         let name = text.get(field_at..end)?;
         let offset = i64::from_str_radix(name.strip_prefix("field_")?, 16).ok()?;
-        let size = (*self.struct_fields.get(name)?)?;
+        let (size, pointer) = (*self.struct_fields.get(name)?)?;
         let ty = self.vars.get(ident)?.ty.clone();
         let pointee = match self.strip(&ty) {
             Ty::Pointer { to, .. } => *to,
@@ -1464,11 +1777,20 @@ impl Context<'_> {
         } else {
             shown
         };
-        let (member, _) = self.member(&base_text, &pointee, offset, size)?;
+        let (member, member_ty) = self.member(&base_text, &pointee, offset, size)?;
+        let (read, spelled) = if pointer {
+            (Read::Pointer { step: None }, "void *".to_owned())
+        } else {
+            (
+                Read::Integer { signed: false },
+                format!("uint{}_t", size * 8),
+            )
+        };
+        let shown = self.exact(text, start, end, member, &member_ty, read, &spelled)?;
         Some(LineEdit {
             start,
             end,
-            text: member,
+            text: shown,
             kind: "field",
             was: text[start..end].to_owned(),
         })
@@ -1705,6 +2027,84 @@ fn pointer_use(text: &str, start: usize, end: usize) -> Option<PointerUse> {
         .strip_suffix('*')
         .is_some_and(|rest| !operand_end(rest.trim_end()) || rest.trim_end().is_empty());
     (binary || read).then_some(PointerUse::Value)
+}
+
+/// How the stored text reads the bytes a member, a local or a global is
+/// shown in place of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Read {
+    Integer {
+        signed: bool,
+    },
+    Float,
+    /// A pointer that steps by `step` bytes; `None` for a pointer the
+    /// printer never computes with (a struct-types structure's).
+    Pointer {
+        step: Option<u64>,
+    },
+}
+
+/// Where the shown expression stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// The target of a plain assignment.
+    Stored,
+    /// Computed with, indexed or updated ([`pointer_use`]).
+    Computed(PointerUse),
+    /// Copied, passed, compared or returned.
+    Read,
+}
+
+fn standing(text: &str, start: usize, end: usize) -> Standing {
+    if let Some(used) = pointer_use(text, start, end) {
+        return Standing::Computed(used);
+    }
+    // The printer may note the address after the place (`/* 0x4010 */`).
+    let after = &text[end..];
+    let after = match after
+        .strip_prefix(" /*")
+        .and_then(|note| note.split_once("*/"))
+    {
+        Some((_, rest)) => rest,
+        None => after,
+    };
+    if after.starts_with(" = ") {
+        return Standing::Stored;
+    }
+    Standing::Read
+}
+
+/// Whether `text` ends with a unary `*` (one that reads through what
+/// follows), as the printer writes it.
+fn unary_star(text: &str) -> bool {
+    text.strip_suffix('*').is_some_and(|rest| {
+        let rest = rest.trim_end();
+        rest.is_empty()
+            || !rest.ends_with(|last: char| last.is_ascii_alphanumeric() || "_)]".contains(last))
+    })
+}
+
+/// Whether the token at `start..end` of `text` is a name a declaration
+/// line declares (`uint32_t local_24, local_c;`, `extern uint64_t g_6b4f0;`,
+/// `const char *local_30;`).
+fn declarator(text: &str, start: usize, end: usize) -> bool {
+    let line = text.trim();
+    let after = &text[end..];
+    let before = text[..start].trim_end_matches('*');
+    (after.starts_with(',') || after.starts_with(';'))
+        && line.ends_with(';')
+        && !line.contains(['=', '(', '['])
+        && (before.ends_with(' ') || before.ends_with(", "))
+        && before.trim_start() != ""
+        && !line.starts_with("return ")
+        && !line.starts_with("goto ")
+}
+
+/// The type the access at `start` of `text` reads (`*(uint32_t*)...`).
+fn access_spelling(text: &str, start: usize) -> Option<&str> {
+    let rest = text.get(start..)?.strip_prefix("*(")?;
+    let name = &rest[..rest.find("*)")?];
+    cast_size(name).map(|_| name)
 }
 
 fn cast_size(name: &str) -> Option<u64> {
@@ -2254,7 +2654,7 @@ mod tests {
                     TokenKind::Field
                 } else if ["rdi", "rsi", "rdx", "rcx"].contains(&word) {
                     TokenKind::Param
-                } else if word == "rsp" {
+                } else if word == "rsp" || word.starts_with("g_") {
                     TokenKind::Global
                 } else {
                     TokenKind::Local
@@ -2328,6 +2728,11 @@ mod tests {
             ),
         );
         set.insert_for_tests(
+            store::GLOBAL,
+            "0x6000",
+            entry(json!({"source": "declared", "name": "g_speed", "type": store::ty_to_json(&Ty::Base{name: "float".into(), size: 4, encoding: Encoding::Float})})),
+        );
+        set.insert_for_tests(
             store::VARIABLE,
             "0x1000/rsp-0x20",
             entry(json!({"source": "debug_info", "name": "count", "type": store::ty_to_json(&Ty::Base{name: "int".into(), size: 4, encoding: Encoding::Signed})})),
@@ -2365,19 +2770,22 @@ mod tests {
         let set = set();
         assert_eq!(
             shown(&set, "    v1 = *(uint32_t*)(rdi + 0x4);"),
-            "    v1 = c->state;"
+            "    v1 = (uint32_t)c->state;"
         );
-        assert_eq!(shown(&set, "    v1 = *(uint32_t*)rdi;"), "    v1 = c->fd;");
+        assert_eq!(
+            shown(&set, "    v1 = *(uint32_t*)rdi;"),
+            "    v1 = (uint32_t)c->fd;"
+        );
         assert_eq!(
             shown(
                 &set,
                 "    v1 = *(uint32_t*)(*(uint64_t*)(rdi + 0x8) + 0x4);"
             ),
-            "    v1 = c->next->state;"
+            "    v1 = (uint32_t)c->next->state;"
         );
         assert_eq!(
             shown(&set, "    v1 = *(uint16_t*)(rdi + 0x14);"),
-            "    v1 = c->in.b[1];"
+            "    v1 = (uint16_t)c->in.b[1];"
         );
         // Inside a member, a size that differs, a bitfield: unchanged,
         // with the pointer shown as the integer the bytes are added to
@@ -2430,6 +2838,146 @@ mod tests {
         );
     }
 
+    /// A member shown in place of an access keeps the value and the type
+    /// the stored text reads: a pointer the text adds bytes to is converted
+    /// to the integer (C would step by the pointee), a signed member read as
+    /// unsigned is converted, an array is read through its address, and an
+    /// update goes through the address in the stored type.
+    #[test]
+    fn a_member_keeps_the_value_the_access_reads() {
+        let set = set();
+        let cases = [
+            (
+                "    v1 = *(uint64_t*)(rdi + 0x8) + rsi * 8;",
+                "    v1 = (uint64_t)c->next + n * 8;",
+            ),
+            (
+                "    v1 = *(uint32_t*)(*(uint64_t*)(rdi + 0x8) + rsi * 0x28 + 0x4);",
+                "    v1 = *(uint32_t*)((uint64_t)c->next + n * 0x28 + 0x4);",
+            ),
+            (
+                "    *(uint64_t*)(rdi + 0x8) = *(uint64_t*)(rdi + 0x8) + 0x10;",
+                "    c->next = (uint64_t)c->next + 0x10;",
+            ),
+            (
+                "    *(uint64_t*)(rdi + 0x8) += 0x10;",
+                "    *(uint64_t*)&c->next += 0x10;",
+            ),
+            ("    v2 = *(uint64_t*)(rdi + 0x8);", "    v2 = c->next;"),
+            (
+                "    v1 = *(uint64_t*)0x5008 + rsi;",
+                "    v1 = (uint64_t)g_conns[0].next + n;",
+            ),
+            (
+                "    v1 = *(uint64_t*)(rdi + 0x12);",
+                "    v1 = *(uint64_t*)&c->in.b;",
+            ),
+            (
+                "    if (*(uint32_t*)(rdi + 0x4) > 5) {",
+                "    if ((uint32_t)c->state > 5) {",
+            ),
+            ("    *(uint32_t*)(rdi + 0x4) = 1;", "    c->state = 1;"),
+            (
+                "    *(uint32_t*)(rdi + 0x4) >>= 1;",
+                "    *(uint32_t*)&c->state >>= 1;",
+            ),
+            (
+                "    v1 = *(int32_t*)(rdi + 0x4) >> 1;",
+                "    v1 = c->state >> 1;",
+            ),
+            (
+                "    v1 = (int32_t)*(uint32_t*)(rdi + 0x4) >> 1;",
+                "    v1 = (int32_t)c->state >> 1;",
+            ),
+            (
+                "    v1 = (uint16_t)*(uint32_t*)(rdi + 0x4);",
+                "    v1 = (uint16_t)c->state;",
+            ),
+            (
+                "    v1 = (uint64_t)*(uint32_t*)(rdi + 0x4);",
+                "    v1 = (uint64_t)(uint32_t)c->state;",
+            ),
+            (
+                "    *(uint32_t*)(rdi + 0x4) = *(uint32_t*)(rdi + 0x4) + rsi;",
+                "    c->state = c->state + n;",
+            ),
+            (
+                "    *(uint32_t*)(rdi + 0x4) = *(uint32_t*)(rdi + 0x4) >> 1;",
+                "    c->state = (uint32_t)c->state >> 1;",
+            ),
+            (
+                "    *(uint16_t*)(rdi + 0x4) = *(uint32_t*)(rdi + 0x4) + 1;",
+                "    *(uint16_t*)((uint64_t)c + 0x4) = c->state + 1;",
+            ),
+            (
+                "    *(uint32_t*)(rdi + 0x4) /* 0x4 */ = *(uint32_t*)(rdi + 0x4) + rsi;",
+                "    c->state /* 0x4 */ = c->state + n;",
+            ),
+            (
+                "    *(uint64_t*)(rdi + 0x8) = *(uint32_t*)(rdi + 0x4) + 1;",
+                "    c->next = (uint32_t)c->state + 1;",
+            ),
+        ];
+        for (stored, expected) in cases {
+            assert_eq!(shown(&set, stored), expected, "{stored}");
+        }
+    }
+
+    /// A declaration names the member; the uses convert it where they
+    /// compute with it. A pointer read through as an integer reads at the
+    /// same address, so it is shown as the pointer.
+    #[test]
+    fn declarations_and_calls_through_keep_the_member() {
+        let set = set();
+        let texts = [
+            "    extern uint64_t g_5008;",
+            "    v1 = g_5008 + rsi;",
+            "    extern uint32_t g_6000;",
+            "    g_6000 = v2;",
+        ];
+        let lines = texts.map(line);
+        let applied = apply(
+            &set,
+            &"a".repeat(64),
+            0x1000,
+            &"b".repeat(64),
+            &lines,
+            &[],
+            &lines,
+            None,
+            None,
+        )
+        .unwrap();
+        let out: Vec<String> = texts
+            .iter()
+            .zip(&applied.edits)
+            .map(|(text, edits)| {
+                let mut out = String::new();
+                let mut last = 0;
+                for edit in edits {
+                    out.push_str(&text[last..edit.start]);
+                    out.push_str(&edit.text);
+                    last = edit.end;
+                }
+                out.push_str(&text[last..]);
+                out
+            })
+            .collect();
+        assert_eq!(
+            out,
+            [
+                "    extern uint64_t g_conns[0].next;",
+                "    v1 = (uint64_t)g_conns[0].next + n;",
+                "    extern uint32_t g_speed;",
+                "    *(uint32_t*)&g_speed = v2;",
+            ]
+        );
+        assert_eq!(
+            shown(&set, "    v1 = (**(uint64_t*)(rdi + 0x8))(rdi);"),
+            "    v1 = (*c->next)(c);"
+        );
+    }
+
     /// The struct-types layer's fields through a pointer of a known type
     /// are shown as its members when the width agrees, from definitions on
     /// the page or before it.
@@ -2472,10 +3020,19 @@ mod tests {
             out.push_str(&text[last..]);
             out
         };
-        assert_eq!(shown_with("    v1 = rdi->field_4;"), "    v1 = c->state;");
-        assert_eq!(shown_with("    v1 = rdi->field_0;"), "    v1 = c->fd;");
+        assert_eq!(
+            shown_with("    v1 = rdi->field_4;"),
+            "    v1 = (uint32_t)c->state;"
+        );
+        assert_eq!(
+            shown_with("    v1 = rdi->field_0;"),
+            "    v1 = (uint32_t)c->fd;"
+        );
         assert_eq!(shown_with("    rdi->field_8 = 0;"), "    c->next = 0;");
-        assert_eq!(shown_with("    v1 = rdi->field_20;"), "    v1 = c->total;");
+        assert_eq!(
+            shown_with("    v1 = rdi->field_20;"),
+            "    v1 = (uint64_t)c->total;"
+        );
         // No member of 8 bytes at 0x10 (`in` is 10), or an untyped base:
         // unchanged but for the parameter's name.
         assert_eq!(
@@ -2548,8 +3105,8 @@ mod tests {
             ]),
             [
                 "    return ((uint32_t *)c)[-8] + ((uint32_t *)c)[-3];",
-                "    v1 = ((uint32_t *)c)[3] + c->state;",
-                "    v2 = c->fd + *((uint32_t *)c + 2);",
+                "    v1 = ((uint32_t *)c)[3] + (uint32_t)c->state;",
+                "    v2 = (uint32_t)c->fd + *((uint32_t *)c + 2);",
                 "    (*(uint32_t **)&c)++;",
                 "    (*(uint32_t **)&c) += n;",
                 "    v3 = c;",
@@ -2564,7 +3121,7 @@ mod tests {
                 "    v1 = rdi[10] + rdi[-1];",
                 "}",
             ]),
-            ["    v1 = c->in.b[1] + ((uint16_t *)c)[-1];", "}"]
+            ["    v1 = (uint16_t)c->in.b[1] + ((uint16_t *)c)[-1];", "}"]
         );
     }
 
