@@ -111,7 +111,7 @@ impl Arch {
 }
 
 /// One masked range: `bits[i]` keeps the bits of byte `offset + i` it has set.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Mask {
     pub offset: u32,
     pub bits: Vec<u8>,
@@ -161,16 +161,26 @@ pub enum FieldForm {
     /// A 32-bit displacement of a GOT slot holding the place's address, or
     /// of the place itself where the linker relaxed the instruction.
     Got,
+    /// A 32-bit address relative to the image base (COFF `ADDR32NB`).
+    Rva32,
+    /// A 32-bit offset of a thread-local variable from the thread pointer,
+    /// past the end of the TLS block (ELF `TPOFF32`, local exec).
+    TpOff32,
+    /// A 32-bit offset from the start of the TLS section (COFF `SECREL`).
+    SecRel32,
 }
 
 impl FieldForm {
-    fn prefix(self) -> &'static str {
+    pub(crate) fn prefix(self) -> &'static str {
         match self {
             FieldForm::Pc32 => "",
             FieldForm::Abs32Signed => "s",
             FieldForm::Abs32 => "u",
             FieldForm::Abs64 => "q",
             FieldForm::Got => "g",
+            FieldForm::Rva32 => "n",
+            FieldForm::TpOff32 => "t",
+            FieldForm::SecRel32 => "e",
         }
     }
 
@@ -196,15 +206,30 @@ pub enum Content {
     /// or code; `None` for a byte a relocation of the data sets. `size` is
     /// the place's whole size, more than the bytes when they were cut at
     /// [`MAX_CONTENT`]; `None` when a set written before sizes were
-    /// recorded cut it there.
+    /// recorded cut it there. `pointers` say what the relocated bytes
+    /// address, where a named symbol does.
     Bytes {
         writable: bool,
         bytes: Vec<Option<u8>>,
         size: Option<u32>,
+        pointers: Vec<Pointer>,
     },
     /// Zero-initialised bytes: the place's whole size.
     Zero(u32),
 }
+
+/// An address stored in data: at `offset` of the content, in `form` (an
+/// absolute or image-relative address), the symbol `target` less `adjust`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pointer {
+    pub offset: u32,
+    pub form: FieldForm,
+    pub adjust: i64,
+    pub target: String,
+}
+
+/// Pointers one content records at most.
+pub const MAX_POINTERS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Signature {
@@ -500,8 +525,9 @@ pub fn write(set: &SigSet) -> String {
 }
 
 /// A content as the set file spells it: `r<hex>`, `w<hex>` (`..` for a
-/// relocated byte) or `z<count>`; content that reaches [`MAX_CONTENT`]
-/// bytes ends with `+<size>`, the place's whole size.
+/// relocated byte), each followed by `,<form><offset>=<adjust>=<target>`
+/// for each pointer, or `z<count>`; content that reaches [`MAX_CONTENT`]
+/// bytes has `+<size>`, the place's whole size, after its bytes.
 fn content_text(content: &Content) -> String {
     match content {
         Content::Zero(count) if *count as usize >= MAX_CONTENT => format!("z{MAX_CONTENT}+{count}"),
@@ -510,6 +536,7 @@ fn content_text(content: &Content) -> String {
             writable,
             bytes,
             size,
+            pointers,
         } => {
             let mut text = String::from(if *writable { "w" } else { "r" });
             for byte in bytes {
@@ -525,6 +552,16 @@ fn content_text(content: &Content) -> String {
             {
                 let _ = write!(text, "+{size}");
             }
+            for pointer in pointers {
+                let _ = write!(
+                    text,
+                    ",{}{}={}={}",
+                    pointer.form.prefix(),
+                    pointer.offset,
+                    pointer.adjust,
+                    escape(pointer.target.as_bytes())
+                );
+            }
             text
         }
     }
@@ -532,19 +569,10 @@ fn content_text(content: &Content) -> String {
 
 /// [`content_text`] read back; `-` is no content.
 fn parse_content(text: &str) -> Result<Option<Content>> {
-    // The whole size after content cut at MAX_CONTENT bytes; a set written
-    // before sizes were recorded has none.
-    let (text, size) = match text.split_once('+') {
-        Some((text, size)) => {
-            let size: u32 = size.parse().context("content size")?;
-            ensure!(size as usize >= MAX_CONTENT, "a content size out of range");
-            (text, Some(size))
-        }
-        None => (text, None),
-    };
     Ok(match text.split_at_checked(1) {
         Some(("-", "")) => None,
         Some(("z", count)) => {
+            let (count, size) = split_size(count)?;
             let count: u32 = count.parse().context("zero count")?;
             ensure!(
                 (1..=MAX_CONTENT as u32).contains(&count),
@@ -560,11 +588,14 @@ fn parse_content(text: &str) -> Result<Option<Content>> {
                     writable: true,
                     bytes: vec![Some(0); MAX_CONTENT],
                     size: None,
+                    pointers: Vec::new(),
                 }),
                 None => Some(Content::Zero(count)),
             }
         }
-        Some((class @ ("r" | "w"), digits)) => {
+        Some((class @ ("r" | "w"), rest)) => {
+            let mut items = rest.split(',');
+            let (digits, size) = split_size(items.next().unwrap_or_default())?;
             ensure!(
                 !digits.is_empty() && digits.len() % 2 == 0 && digits.len() / 2 <= MAX_CONTENT,
                 "malformed content"
@@ -578,6 +609,36 @@ fn parse_content(text: &str) -> Result<Option<Content>> {
                         .context("malformed content"),
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let mut pointers = Vec::new();
+            for item in items {
+                ensure!(pointers.len() < MAX_POINTERS, "too many pointers");
+                let mut parts = item.splitn(3, '=');
+                let (form, offset) = split_form(parts.next().context("pointer offset")?)?;
+                ensure!(
+                    matches!(
+                        form,
+                        FieldForm::Abs64 | FieldForm::Abs32 | FieldForm::Rva32 | FieldForm::Pc32
+                    ),
+                    "a pointer form data does not hold"
+                );
+                let end = offset as usize + form.width();
+                ensure!(
+                    end <= bytes.len() && bytes[offset as usize..end].iter().all(Option::is_none),
+                    "a pointer outside the relocated bytes"
+                );
+                let adjust: i64 = parts
+                    .next()
+                    .context("pointer adjust")?
+                    .parse()
+                    .context("pointer adjust")?;
+                let target = unescape_name(parts.next().context("pointer target")?)?;
+                pointers.push(Pointer {
+                    offset,
+                    form,
+                    adjust,
+                    target,
+                });
+            }
             let cut = bytes.len() == MAX_CONTENT;
             ensure!(cut || size.is_none(), "a size after uncut content");
             let size = if cut { size } else { Some(bytes.len() as u32) };
@@ -585,9 +646,24 @@ fn parse_content(text: &str) -> Result<Option<Content>> {
                 writable: class == "w",
                 bytes,
                 size,
+                pointers,
             })
         }
         _ => bail!("an unknown content"),
+    })
+}
+
+/// Content's recorded part and the whole size after `+`, which content cut
+/// at [`MAX_CONTENT`] bytes has; a set written before sizes were recorded
+/// has none.
+fn split_size(text: &str) -> Result<(&str, Option<u32>)> {
+    Ok(match text.split_once('+') {
+        Some((text, size)) => {
+            let size: u32 = size.parse().context("content size")?;
+            ensure!(size as usize >= MAX_CONTENT, "a content size out of range");
+            (text, Some(size))
+        }
+        None => (text, None),
     })
 }
 
@@ -828,20 +904,27 @@ fn parse_function<'a>(mut fields: impl Iterator<Item = &'a str>) -> Result<Signa
     Ok(signature)
 }
 
+/// `[form]offset` of a field or pointer.
+fn split_form(text: &str) -> Result<(FieldForm, u32)> {
+    let (form, digits) = match text.split_at_checked(1) {
+        Some(("s", rest)) => (FieldForm::Abs32Signed, rest),
+        Some(("u", rest)) => (FieldForm::Abs32, rest),
+        Some(("q", rest)) => (FieldForm::Abs64, rest),
+        Some(("g", rest)) => (FieldForm::Got, rest),
+        Some(("n", rest)) => (FieldForm::Rva32, rest),
+        Some(("t", rest)) => (FieldForm::TpOff32, rest),
+        Some(("e", rest)) => (FieldForm::SecRel32, rest),
+        _ => (FieldForm::Pc32, text),
+    };
+    Ok((form, digits.parse().context("offset")?))
+}
+
 fn parse_fields(text: &str, len: u32) -> Result<Vec<Field>> {
     let mut fields = Vec::new();
     for item in text.split(';') {
         ensure!(fields.len() < MAX_FIELDS, "too many fields");
         let mut parts = item.splitn(4, ':');
-        let offset_text = parts.next().context("field offset")?;
-        let (form, digits) = match offset_text.split_at_checked(1) {
-            Some(("s", rest)) => (FieldForm::Abs32Signed, rest),
-            Some(("u", rest)) => (FieldForm::Abs32, rest),
-            Some(("q", rest)) => (FieldForm::Abs64, rest),
-            Some(("g", rest)) => (FieldForm::Got, rest),
-            _ => (FieldForm::Pc32, offset_text),
-        };
-        let offset: u32 = digits.parse().context("field offset")?;
+        let (form, offset) = split_form(parts.next().context("field offset")?)?;
         ensure!(
             u64::from(offset) + form.width() as u64 <= u64::from(len),
             "a field outside the function"
@@ -916,6 +999,7 @@ mod tests {
                             writable: false,
                             bytes: vec![Some(b'h'), None, Some(0)],
                             size: Some(3),
+                            pointers: Vec::new(),
                         }),
                         target: None,
                     },
@@ -934,8 +1018,14 @@ mod tests {
                     "table".into(),
                     Content::Bytes {
                         writable: true,
-                        bytes: vec![None, Some(7)],
-                        size: Some(2),
+                        bytes: [vec![None; 8], vec![Some(7)]].concat(),
+                        size: Some(9),
+                        pointers: vec![Pointer {
+                            offset: 0,
+                            form: FieldForm::Abs64,
+                            adjust: -16,
+                            target: "vt:x".into(),
+                        }],
                     },
                 ),
                 ("big".into(), Content::Zero(4096)),
@@ -943,8 +1033,14 @@ mod tests {
                     "long".into(),
                     Content::Bytes {
                         writable: false,
-                        bytes: vec![Some(1); MAX_CONTENT],
+                        bytes: [vec![None; 8], vec![Some(1); MAX_CONTENT - 8]].concat(),
                         size: Some(200),
+                        pointers: vec![Pointer {
+                            offset: 0,
+                            form: FieldForm::Abs64,
+                            adjust: 0,
+                            target: "a+b".into(),
+                        }],
                     },
                 ),
             ],
@@ -974,6 +1070,7 @@ mod tests {
                 writable: false,
                 bytes: vec![Some(1); MAX_CONTENT],
                 size: None,
+                pointers: Vec::new(),
             })
         );
         assert_eq!(
@@ -982,6 +1079,7 @@ mod tests {
                 writable: true,
                 bytes: vec![Some(0); MAX_CONTENT],
                 size: None,
+                pointers: Vec::new(),
             })
         );
         // Shorter content is the whole place.
@@ -991,6 +1089,7 @@ mod tests {
                 writable: false,
                 bytes: vec![Some(1), Some(2)],
                 size: Some(2),
+                pointers: Vec::new(),
             })
         );
         for damaged in [
@@ -1014,8 +1113,18 @@ mod tests {
         assert_eq!(read.signatures[0].solid_bytes(), 7);
         assert_eq!(read.data, set.data);
         // Data records need content and nothing after it.
-        for damaged in ["d\tx\t-", "d\tx", "d\tx\tz8\textra", "d\tx\tq1"] {
-            let changed = text.replacen("d\ttable\tw..07", damaged, 1);
+        for damaged in [
+            "d\tx\t-",
+            "d\tx",
+            "d\tx\tz8\textra",
+            "d\tx\tq1",
+            // A pointer over known bytes, in a form data does not hold, or
+            // without a target.
+            "d\tx\tw........07,q1=0=y",
+            "d\tx\tw........07,s0=0=y",
+            "d\tx\tw........07,q0=0",
+        ] {
+            let changed = text.replacen("d\ttable\tw................07,q0=-16=vt%3Ax", damaged, 1);
             assert!(parse(&changed).is_err(), "{damaged}");
         }
         // A record without the fields column (an older set) reads as one

@@ -6,7 +6,8 @@
 //! prefix and of the whole masked body for each signature the key selects.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -49,6 +50,20 @@ pub struct LoadedSet {
 }
 
 /// The binary's bytes, as the matcher reads them.
+/// An image's static thread-local block.
+#[derive(Debug, Clone, Copy)]
+pub struct TlsBlock {
+    /// Address of the block's initialisation image.
+    pub start: u64,
+    /// Bytes of the initialisation image; zeros follow.
+    pub init: u64,
+    /// Bytes of the block.
+    pub size: u64,
+    /// How far past the block's start the thread pointer is (ELF variant
+    /// II: the block's size, aligned); offsets from it are negative.
+    pub thread_pointer: u64,
+}
+
 pub trait Memory {
     /// Up to `len` bytes of code at `address` (fewer where executable
     /// file-backed memory ends), or `None` when `address` is not code.
@@ -58,6 +73,14 @@ pub trait Memory {
     /// The import a table of the image binds to the pointer slot at
     /// `address`.
     fn import_slot(&self, _address: u64) -> Option<String> {
+        None
+    }
+    /// The address the image's RVAs are relative to.
+    fn image_base(&self) -> u64 {
+        0
+    }
+    /// The image's static thread-local block.
+    fn tls_block(&self) -> Option<TlsBlock> {
         None
     }
 }
@@ -80,6 +103,10 @@ pub struct Index {
     /// Name (and alias) to the set and object file of each signature
     /// defining it.
     definers: HashMap<String, Vec<(u16, String)>>,
+    /// Entries of signatures too short to index, by canonical name, and
+    /// those whose masked body and fields another name's signature shares.
+    tiny: HashMap<String, Vec<u32>>,
+    rivalled: HashSet<u32>,
     pub signatures: usize,
     pub too_short: usize,
 }
@@ -104,9 +131,14 @@ impl Index {
             canonical: HashMap::new(),
             data: HashMap::new(),
             definers: HashMap::new(),
+            tiny: HashMap::new(),
+            rivalled: HashSet::new(),
             signatures: 0,
             too_short: 0,
         };
+        // Tiny bodies by masked bytes: two names with one body that address
+        // the same places are one function, else rivals.
+        let mut bodies: HashMap<(u32, u64, Vec<super::format::Mask>), Vec<u32>> = HashMap::new();
         let mut by_mask: HashMap<(usize, [u8; KEY_BYTES]), usize> = HashMap::new();
         for loaded in sets {
             if loaded.set.header.arch != Some(arch) || index.sets.len() >= u16::MAX as usize {
@@ -144,6 +176,13 @@ impl Index {
                 }
                 if signature.solid_bytes() < MIN_SOLID_BYTES {
                     index.too_short += 1;
+                    let entry = index.entries.len() as u32;
+                    index.entries.push((set_index, number as u32));
+                    index.tiny.entry(canonical).or_default().push(entry);
+                    bodies
+                        .entry((signature.len, signature.hash, signature.masks.clone()))
+                        .or_default()
+                        .push(entry);
                     continue;
                 }
                 let key_len = (signature.len as usize).min(KEY_BYTES);
@@ -165,6 +204,28 @@ impl Index {
             }
             index.sets.push(loaded);
         }
+        for entries in bodies.values() {
+            let described: Vec<(&str, String)> = entries
+                .iter()
+                .map(|&entry| {
+                    let (_, signature) = index.signature(entry);
+                    (
+                        index.canonical_name(&signature.name),
+                        format!("{:?}", signature.fields),
+                    )
+                })
+                .collect();
+            let mut rivalled = Vec::new();
+            for (number, (name, fields)) in described.iter().enumerate() {
+                if described
+                    .iter()
+                    .any(|(other, others)| other != name && others != fields)
+                {
+                    rivalled.push(entries[number]);
+                }
+            }
+            index.rivalled.extend(rivalled);
+        }
         // Common masks first: most starts are decided by them.
         index
             .groups
@@ -184,6 +245,11 @@ impl Index {
         let (set, number) = self.entries[entry as usize];
         let loaded = &self.sets[set as usize];
         (loaded, &loaded.set.signatures[number as usize])
+    }
+
+    fn canonical_name<'n>(&'n self, name: &'n str) -> &'n str {
+        let name = normalize(name);
+        self.canonical.get(name).map_or(name, String::as_str)
     }
 
     fn same_name(&self, left: &str, right: &str) -> bool {
@@ -367,10 +433,6 @@ struct Hit {
     /// x86-64: code (not padding, not another start) follows the
     /// signature's last byte, so the function is longer than the signature.
     continues: bool,
-    /// x86-64: a direct call or jump leaves the body through a displacement
-    /// no field describes (one the assembler resolved), so the code's
-    /// bytes do not say what it calls.
-    escapes: bool,
 }
 
 /// Whether a direct call or jump in x86-64 `body` leaves it through a
@@ -457,16 +519,13 @@ pub fn run(
                     .map(|(entry, bytes)| {
                         let (loaded, signature) = index.signature(entry);
                         let end = address.saturating_add(u64::from(signature.len));
-                        let x86 = loaded.set.header.arch == Some(Arch::X86_64);
-                        let continues = x86
+                        let continues = loaded.set.header.arch == Some(Arch::X86_64)
                             && starts.binary_search(&end).is_err()
                             && !x86_boundary(memory.code(end, 8).as_deref());
-                        let escapes = x86 && escaping_branch(&bytes, signature.fields.as_deref());
                         Hit {
                             entry,
                             bytes,
                             continues,
-                            escapes,
                         }
                     })
                     .collect(),
@@ -608,7 +667,9 @@ fn mark_exact(
                     continue;
                 };
                 for hit in hits {
-                    for (key, place) in state_places(index, memory, *address, hit, own_names) {
+                    for (key, place) in
+                        state_places(index, memory, *address, hit, &holding, own_names)
+                    {
                         places
                             .entry(key)
                             .or_default()
@@ -700,7 +761,22 @@ enum Verdict {
     Unknown,
 }
 
-/// [`fields_verdict`] of one hit at `address`.
+/// Recursion through tiny callees and pointers in data, at most.
+const MAX_DEPTH: u32 = 4;
+
+/// What checks a hit's fields against the image: the hits that hold and
+/// the names the image's tables give.
+struct Checker<'a> {
+    index: &'a Index,
+    memory: &'a dyn Memory,
+    holding: &'a HashMap<u64, Vec<u32>>,
+    own_names: &'a HashMap<u64, Vec<String>>,
+    /// Where set, the writable or zero-filled places confirmed by their
+    /// initial bytes alone, with a key naming the library object.
+    places: Option<&'a RefCell<Vec<(String, u64)>>>,
+}
+
+/// [`Checker::fields`] of one hit at `address`.
 fn verdict(
     index: &Index,
     memory: &dyn Memory,
@@ -709,140 +785,459 @@ fn verdict(
     holding: &HashMap<u64, Vec<u32>>,
     own_names: &HashMap<u64, Vec<String>>,
 ) -> Verdict {
-    let (loaded, signature) = index.signature(hit.entry);
-    let arch = loaded.set.header.arch.unwrap_or(Arch::X86_64);
-    fields_verdict(
-        index, memory, arch, address, hit, signature, holding, own_names,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn fields_verdict(
-    index: &Index,
-    memory: &dyn Memory,
-    arch: Arch,
-    address: u64,
-    hit: &Hit,
-    signature: &Signature,
-    holding: &HashMap<u64, Vec<u32>>,
-    own_names: &HashMap<u64, Vec<String>>,
-) -> Verdict {
-    let Some(fields) = &signature.fields else {
-        return Verdict::Unknown;
-    };
-    if arch != Arch::X86_64 || !fields_cover_masks(signature, fields) {
+    let (loaded, _) = index.signature(hit.entry);
+    if loaded.set.header.arch.unwrap_or(Arch::X86_64) != Arch::X86_64 {
         return Verdict::Unknown;
     }
-    let mut verdict = if hit.escapes {
-        Verdict::Unknown
-    } else {
-        Verdict::Holds
-    };
-    for field in fields {
-        let check =
-            |target| field_check(index, memory, target, field, hit.entry, holding, own_names);
-        let found = match field_target(address, &hit.bytes, field) {
-            None => Verdict::Unknown,
-            Some(Place::At(target)) => check(target),
-            // A GOT slot: the place is the address the slot holds, or the
-            // symbol the image binds the slot to. What a slot holds in the
-            // file may be left to the loader, so a slot that does not
-            // confirm contradicts nothing.
-            Some(Place::Slot(slot)) => {
-                let bound = || {
-                    memory.import_slot(slot).is_some_and(|name| {
-                        field.target.as_deref().is_some_and(|expected| {
-                            index.same_name(&name, expected) || import_name(expected) == name
-                        })
-                    })
-                };
-                if bound() {
-                    Verdict::Holds
-                } else {
-                    memory
-                        .bytes(slot, 8)
-                        .and_then(|bytes| {
-                            Some(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?))
-                        })
-                        .map(check)
-                        .filter(|verdict| *verdict == Verdict::Holds)
-                        .unwrap_or(Verdict::Unknown)
-                }
-            }
+    Checker {
+        index,
+        memory,
+        holding,
+        own_names,
+        places: None,
+    }
+    .fields(address, &hit.bytes, hit.entry, 0)
+}
+
+impl Checker<'_> {
+    /// Whether every field of `signature`, matched by `bytes` at `address`,
+    /// addresses what the signature expects.
+    fn fields(&self, address: u64, bytes: &[u8], entry: u32, depth: u32) -> Verdict {
+        let (loaded, signature) = self.index.signature(entry);
+        let Some(fields) = &signature.fields else {
+            return Verdict::Unknown;
         };
-        match found {
-            Verdict::Holds => {}
-            Verdict::Contradicted => return Verdict::Contradicted,
-            Verdict::Unknown => verdict = Verdict::Unknown,
+        if !fields_cover_masks(signature, fields) {
+            return Verdict::Unknown;
+        }
+        // A call the assembler resolved that no field describes: the bytes
+        // do not say what the code calls.
+        let mut verdict = if escaping_branch(bytes, Some(fields)) {
+            Verdict::Unknown
+        } else {
+            Verdict::Holds
+        };
+        for (number, field) in fields.iter().enumerate() {
+            // The library object a field addresses: an external symbol,
+            // a symbol of the signature's object file, or this field.
+            let key = || match field.target.as_deref() {
+                Some(name) if self.index.data.contains_key(name) => {
+                    format!("d\t{}", normalize(name))
+                }
+                Some(name) => format!("s\t{}\t{}\t{name}", loaded.id, signature.member),
+                None => format!("f\t{entry}\t{number}"),
+            };
+            let found = match field_target(self.memory, address, bytes, field) {
+                None => Verdict::Unknown,
+                Some(Place::At(target)) => self.field(target, field, entry, depth, &key),
+                // A GOT slot: the place is the address the slot holds, or
+                // the symbol the image binds the slot to. What a slot holds
+                // in the file may be left to the loader, so a slot that does
+                // not confirm contradicts nothing.
+                Some(Place::Slot(slot)) => {
+                    let bound = || {
+                        self.memory.import_slot(slot).is_some_and(|name| {
+                            field.target.as_deref().is_some_and(|expected| {
+                                self.index.same_name(&name, expected)
+                                    || import_name(expected) == name
+                            })
+                        })
+                    };
+                    if bound() {
+                        Verdict::Holds
+                    } else {
+                        read_word(self.memory, slot, 8)
+                            .map(|target| self.field(target, field, entry, depth, &key))
+                            .filter(|verdict| *verdict == Verdict::Holds)
+                            .unwrap_or(Verdict::Unknown)
+                    }
+                }
+                Some(Place::Tls(offset)) => match self.memory.tls_block() {
+                    Some(block) => self.tls(&block, offset, field, &key),
+                    None => Verdict::Unknown,
+                },
+            };
+            match found {
+                Verdict::Holds => {}
+                Verdict::Contradicted => return Verdict::Contradicted,
+                Verdict::Unknown => verdict = Verdict::Unknown,
+            }
+        }
+        verdict
+    }
+
+    /// Whether a field's place is what the signature expects. A name the
+    /// image's tables or an import slot give confirms or contradicts; a
+    /// hit that holds at the place, or a tiny function's bytes, only
+    /// confirm.
+    fn field(
+        &self,
+        target: u64,
+        field: &super::format::Field,
+        entry: u32,
+        depth: u32,
+        key: &dyn Fn() -> String,
+    ) -> Verdict {
+        // A named place without recorded bytes: those a set's data record
+        // gives under that name.
+        let content = field
+            .content
+            .as_ref()
+            .or_else(|| self.data(field.target.as_deref()?));
+        if let Some(expected) = field.target.as_deref() {
+            // The linker's symbol for the image's own base.
+            let base = self.memory.image_base();
+            if expected == "__ImageBase" && base != 0 && target == base {
+                return Verdict::Holds;
+            }
+            match self.named(target, expected, Some(entry)) {
+                Verdict::Holds => return Verdict::Holds,
+                Verdict::Contradicted if content.is_none() => return Verdict::Contradicted,
+                _ => {}
+            }
+            if content.is_none() {
+                return self.tiny(target, expected, depth);
+            }
+        }
+        match content {
+            Some(content) => self.content(target, content, depth, key),
+            None => Verdict::Unknown,
         }
     }
-    verdict
+
+    fn data(&self, name: &str) -> Option<&super::format::Content> {
+        self.index.data.get(name).and_then(Option::as_ref)
+    }
+
+    /// Whether `target` is called `expected`: by a hit that holds there
+    /// (which only confirms) or by the names the image's tables or an
+    /// import slot give it. A function the object file of signature `from`
+    /// defines (a static one too, which other objects may name alike) is
+    /// that object's.
+    fn named(&self, target: u64, expected: &str, from: Option<u32>) -> Verdict {
+        let index = self.index;
+        let mut have: Vec<&str> = self
+            .own_names
+            .get(&target)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        let slot = self.memory.import_slot(target);
+        if let Some(slot) = &slot {
+            have.push(slot);
+        }
+        let named = |name: &str| {
+            index.same_name(name, expected)
+                || (slot.as_deref() == Some(name) && import_name(expected) == name)
+        };
+        let own = from.and_then(|from| {
+            let (set, _) = index.entries[from as usize];
+            let (_, signature) = index.signature(from);
+            index
+                .definers
+                .get(normalize(expected))?
+                .iter()
+                .any(|(defining, member)| *defining == set && *member == signature.member)
+                .then_some((set, signature.member.as_str()))
+        });
+        let confirmed = self.holding.get(&target).is_some_and(|entries| {
+            entries.iter().any(|&entry| {
+                let (_, signature) = index.signature(entry);
+                own.is_none_or(|(set, member)| {
+                    index.entries[entry as usize].0 == set && signature.member == member
+                }) && std::iter::once(&signature.name)
+                    .chain(&signature.aliases)
+                    .any(|name| index.same_name(name, expected))
+            })
+        });
+        if confirmed || have.iter().any(|name| named(name)) {
+            Verdict::Holds
+        } else if have.is_empty() {
+            Verdict::Unknown
+        } else {
+            Verdict::Contradicted
+        }
+    }
+
+    /// Whether a function too short to index, `expected`, is at `target`:
+    /// its whole masked body is there, ends at padding or another function,
+    /// every field of it holds, and no signature of another name has the
+    /// same body addressing other places (one with the same fields too is
+    /// the same function: a caller of either behaves alike, and a caller
+    /// of another name with the same code is a rival hit the caller's own
+    /// exactness already rules on). Only confirms: such a function is
+    /// never named.
+    fn tiny(&self, target: u64, expected: &str, depth: u32) -> Verdict {
+        if depth >= MAX_DEPTH {
+            return Verdict::Unknown;
+        }
+        let index = self.index;
+        let Some(entries) = index.tiny.get(index.canonical_name(expected)) else {
+            return Verdict::Unknown;
+        };
+        for &entry in entries {
+            if index.rivalled.contains(&entry) {
+                continue;
+            }
+            let (_, signature) = index.signature(entry);
+            let len = signature.len as usize;
+            let Some(bytes) = self.memory.code(target, len + 16) else {
+                continue;
+            };
+            if bytes.len() < len
+                || masked_hash(&bytes[..len], &signature.masks) != signature.hash
+                || !x86_boundary(bytes.get(len..))
+            {
+                continue;
+            }
+            let mark = self.mark();
+            if self.fields(target, &bytes[..len], entry, depth + 1) == Verdict::Holds {
+                return Verdict::Holds;
+            }
+            self.rewind(mark);
+        }
+        Verdict::Unknown
+    }
+
+    /// Whether the content at `target` is what a set recorded: its known
+    /// bytes, and the places its pointers address. A pointer only
+    /// confirms; content without a known byte holds only when pointers
+    /// account for every byte and each confirms.
+    fn content(
+        &self,
+        target: u64,
+        content: &super::format::Content,
+        depth: u32,
+        key: &dyn Fn() -> String,
+    ) -> Verdict {
+        let mark = self.mark();
+        let found = self.content_bytes(target, content, depth);
+        if found != Verdict::Holds {
+            self.rewind(mark);
+        } else if !matches!(
+            content,
+            super::format::Content::Bytes {
+                writable: false,
+                ..
+            }
+        ) {
+            self.record(key(), target);
+        }
+        found
+    }
+
+    fn mark(&self) -> usize {
+        self.places.map_or(0, |places| places.borrow().len())
+    }
+
+    fn rewind(&self, mark: usize) {
+        if let Some(places) = self.places {
+            places.borrow_mut().truncate(mark);
+        }
+    }
+
+    fn record(&self, key: String, place: u64) {
+        if let Some(places) = self.places {
+            places.borrow_mut().push((key, place));
+        }
+    }
+
+    fn content_bytes(&self, target: u64, content: &super::format::Content, depth: u32) -> Verdict {
+        use super::format::Content;
+        let (bytes, size, pointers) = match content {
+            Content::Zero(count) => return zero_verdict(self.memory, target, *count),
+            Content::Bytes {
+                bytes,
+                size,
+                pointers,
+                ..
+            } => (bytes, size, pointers),
+        };
+        let len = bytes.len();
+        let expected = |at: usize| bytes[at];
+        let Some(read) = self.memory.bytes(target, len) else {
+            return Verdict::Unknown;
+        };
+        if read.len() < len {
+            return Verdict::Unknown;
+        }
+        if (0..len).any(|at| expected(at).is_some_and(|byte| read[at] != byte)) {
+            return Verdict::Contradicted;
+        }
+        // The bytes of a larger place past what the set recorded are not
+        // compared.
+        if *size != Some(len as u32) {
+            return Verdict::Unknown;
+        }
+        if (0..len).all(|at| expected(at).is_some()) {
+            return Verdict::Holds;
+        }
+        // Bytes a relocation of the data sets (pointers) are not compared,
+        // and the other bytes say nothing of them: each must address what
+        // the set recorded.
+        if depth >= MAX_DEPTH || pointers.is_empty() {
+            return Verdict::Unknown;
+        }
+        let mut covered = vec![false; len];
+        for pointer in pointers {
+            let from = pointer.offset as usize;
+            let width = pointer.form.width();
+            let Some(word) = read.get(from..from + width) else {
+                return Verdict::Unknown;
+            };
+            let Some(place) = pointer_place(self.memory, target + from as u64, word, pointer)
+            else {
+                return Verdict::Unknown;
+            };
+            if self.pointer(place, &pointer.target, depth + 1) != Verdict::Holds {
+                return Verdict::Unknown;
+            }
+            covered[from..from + width].fill(true);
+        }
+        if (0..len).all(|at| covered[at] || expected(at).is_some()) {
+            Verdict::Holds
+        } else {
+            Verdict::Unknown
+        }
+    }
+
+    /// Whether a pointer in data addresses `expected`: a function that
+    /// holds or that the image names so, a tiny function, or data whose
+    /// own content holds. Only confirms.
+    fn pointer(&self, place: u64, expected: &str, depth: u32) -> Verdict {
+        if self.named(place, expected, None) == Verdict::Holds {
+            return Verdict::Holds;
+        }
+        let found = match self.data(expected) {
+            Some(content) => {
+                let key = || format!("d\t{}", normalize(expected));
+                self.content(place, content, depth, &key)
+            }
+            None => self.tiny(place, expected, depth),
+        };
+        if found == Verdict::Holds {
+            Verdict::Holds
+        } else {
+            Verdict::Unknown
+        }
+    }
+
+    /// Whether a thread-local field's place, `offset` bytes into the
+    /// image's thread-local block, holds what the set recorded: its
+    /// initialisation image, then zeros, within the block.
+    fn tls(
+        &self,
+        block: &TlsBlock,
+        offset: i64,
+        field: &super::format::Field,
+        key: &dyn Fn() -> String,
+    ) -> Verdict {
+        use super::format::Content;
+        let content = field
+            .content
+            .as_ref()
+            .or_else(|| self.data(field.target.as_deref()?));
+        let Some(content) = content else {
+            return Verdict::Unknown;
+        };
+        // The bytes compared, and the place's whole size.
+        let (len, whole) = match content {
+            Content::Zero(count) => (u64::from(*count), Some(u64::from(*count))),
+            Content::Bytes { bytes, size, .. } => (bytes.len() as u64, size.map(u64::from)),
+        };
+        let Ok(offset) = u64::try_from(offset) else {
+            return Verdict::Contradicted;
+        };
+        if offset
+            .checked_add(whole.unwrap_or(len))
+            .is_none_or(|end| end > block.size)
+        {
+            return Verdict::Contradicted;
+        }
+        if len > MAX_ZERO_READ {
+            return Verdict::Unknown;
+        }
+        let mut read = Vec::with_capacity(len as usize);
+        if offset < block.init {
+            let backed = (block.init - offset).min(len) as usize;
+            match self.memory.bytes(block.start + offset, backed) {
+                Some(bytes) if bytes.len() >= backed => read.extend_from_slice(&bytes[..backed]),
+                _ => return Verdict::Unknown,
+            }
+        }
+        read.resize(len as usize, 0);
+        let expected = |at: usize| match content {
+            Content::Zero(_) => Some(0),
+            Content::Bytes { bytes, .. } => bytes[at],
+        };
+        if (0..read.len()).any(|at| expected(at).is_some_and(|byte| read[at] != byte)) {
+            Verdict::Contradicted
+        } else if whole == Some(len) && (0..read.len()).all(|at| expected(at).is_some()) {
+            // Thread-local data is per-thread state: one place, as
+            // writable data is.
+            self.record(key(), block.start.wrapping_add(offset));
+            Verdict::Holds
+        } else {
+            // Bytes a relocation sets, or past what the set recorded.
+            Verdict::Unknown
+        }
+    }
 }
 
-/// The writable or zero-filled places a hit's fields confirm by their
-/// initial bytes alone (no name the image's tables give says what they
-/// are), each with a key naming the library object: an external symbol,
-/// a symbol of the signature's object file, or an unnamed field of the
-/// signature.
+/// Bytes of zero fill read to confirm it; a larger place is not known.
+const MAX_ZERO_READ: u64 = 1 << 20;
+/// Bytes one read of zero fill asks for.
+const ZERO_CHUNK: u64 = 4096;
+
+/// Whether `count` bytes at `target` are zero fill, read a chunk at a time.
+fn zero_verdict(memory: &dyn Memory, target: u64, count: u32) -> Verdict {
+    let count = u64::from(count);
+    let mut at = 0;
+    while at < count.min(MAX_ZERO_READ) {
+        let want = (count.min(MAX_ZERO_READ) - at).min(ZERO_CHUNK) as usize;
+        let read = target
+            .checked_add(at)
+            .and_then(|address| memory.bytes(address, want));
+        match read {
+            Some(read) if read.len() >= want => {
+                if read[..want].iter().any(|byte| *byte != 0) {
+                    return Verdict::Contradicted;
+                }
+            }
+            _ => return Verdict::Unknown,
+        }
+        at += want as u64;
+    }
+    if count <= MAX_ZERO_READ {
+        Verdict::Holds
+    } else {
+        Verdict::Unknown
+    }
+}
+
+/// The writable, zero-filled or thread-local places a hit's fields
+/// confirm by their initial bytes alone (no name the image's tables give
+/// says what they are), through tiny callees and pointers too, each with a
+/// key naming the library object.
 fn state_places(
     index: &Index,
     memory: &dyn Memory,
     address: u64,
     hit: &Hit,
+    holding: &HashMap<u64, Vec<u32>>,
     own_names: &HashMap<u64, Vec<String>>,
 ) -> Vec<(String, u64)> {
-    use super::format::Content;
-    let (loaded, signature) = index.signature(hit.entry);
-    let Some(fields) = &signature.fields else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (number, field) in fields.iter().enumerate() {
-        let data = field
-            .target
-            .as_deref()
-            .and_then(|name| index.data.get(name));
-        let Some(content) = field.content.as_ref().or(data.and_then(Option::as_ref)) else {
-            continue;
-        };
-        if matches!(
-            content,
-            Content::Bytes {
-                writable: false,
-                ..
-            }
-        ) {
-            continue;
-        }
-        let target = match field_target(address, &hit.bytes, field) {
-            Some(Place::At(target)) => target,
-            Some(Place::Slot(slot)) => match memory
-                .bytes(slot, 8)
-                .and_then(|bytes| Some(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?)))
-            {
-                Some(target) => target,
-                None => continue,
-            },
-            None => continue,
-        };
-        if let Some(expected) = field.target.as_deref()
-            && own_names
-                .get(&target)
-                .is_some_and(|names| names.iter().any(|name| index.same_name(name, expected)))
-        {
-            continue;
-        }
-        if content_verdict(memory, target, content) != Verdict::Holds {
-            continue;
-        }
-        let key = match field.target.as_deref() {
-            Some(name) if data.is_some() => format!("d\t{}", normalize(name)),
-            Some(name) => format!("s\t{}\t{}\t{name}", loaded.id, signature.member),
-            None => format!("f\t{}\t{number}", hit.entry),
-        };
-        out.push((key, target));
+    let places = RefCell::new(Vec::new());
+    Checker {
+        index,
+        memory,
+        holding,
+        own_names,
+        places: Some(&places),
     }
-    out
+    .fields(address, &hit.bytes, hit.entry, 0);
+    places.into_inner()
 }
 
 /// Whether every byte the signature masks belongs to a recorded field (or
@@ -864,23 +1259,56 @@ fn fields_cover_masks(signature: &Signature, fields: &[super::format::Field]) ->
 enum Place {
     At(u64),
     Slot(u64),
+    /// Bytes into the image's thread-local block.
+    Tls(i64),
+}
+
+/// A field's value as its form stores it.
+fn field_value(form: super::format::FieldForm, word: &[u8]) -> Option<i64> {
+    use super::format::FieldForm;
+    Some(match form {
+        FieldForm::Abs64 => i64::from_le_bytes(word.try_into().ok()?),
+        FieldForm::Abs32 | FieldForm::Rva32 => i64::from(u32::from_le_bytes(word.try_into().ok()?)),
+        _ => i64::from(i32::from_le_bytes(word.try_into().ok()?)),
+    })
+}
+
+/// The little-endian word of `width` bytes at `address`.
+fn read_word(memory: &dyn Memory, address: u64, width: usize) -> Option<u64> {
+    let bytes = memory.bytes(address, width)?;
+    let word = bytes.get(..width)?;
+    Some(match width {
+        8 => u64::from_le_bytes(word.try_into().ok()?),
+        _ => u64::from(u32::from_le_bytes(word.try_into().ok()?)),
+    })
 }
 
 /// The place a field designates in the matched bytes at `address`.
-fn field_target(address: u64, bytes: &[u8], field: &super::format::Field) -> Option<Place> {
+fn field_target(
+    memory: &dyn Memory,
+    address: u64,
+    bytes: &[u8],
+    field: &super::format::Field,
+) -> Option<Place> {
     use super::format::FieldForm;
     let at = field.offset as usize;
     let word = bytes.get(at..at.checked_add(field.form.width())?)?;
     let here = (address as i64).wrapping_add(at as i64);
-    let value = match field.form {
-        FieldForm::Abs64 => i64::from_le_bytes(word.try_into().ok()?),
-        FieldForm::Abs32 => i64::from(u32::from_le_bytes(word.try_into().ok()?)),
-        _ => i64::from(i32::from_le_bytes(word.try_into().ok()?)),
-    };
+    let value = field_value(field.form, word)?;
     let place = |base: i64| base.wrapping_add(value).wrapping_add(field.adjust) as u64;
     Some(match field.form {
         FieldForm::Pc32 => Place::At(place(here)),
         FieldForm::Abs32Signed | FieldForm::Abs32 | FieldForm::Abs64 => Place::At(place(0)),
+        FieldForm::Rva32 => Place::At(place(memory.image_base() as i64)),
+        FieldForm::TpOff32 => {
+            let block = memory.tls_block()?;
+            Place::Tls(
+                value
+                    .wrapping_add(field.adjust)
+                    .wrapping_add(block.thread_pointer as i64),
+            )
+        }
+        FieldForm::SecRel32 => Place::Tls(value.wrapping_add(field.adjust)),
         FieldForm::Got => {
             // The opcode two bytes before the field: `lea` (a relaxed
             // `mov`) and `addr32 call` (a relaxed `call *`) address the
@@ -896,137 +1324,28 @@ fn field_target(address: u64, bytes: &[u8], field: &super::format::Field) -> Opt
     })
 }
 
+/// The place a pointer stored at `address` (as `word`) addresses.
+fn pointer_place(
+    memory: &dyn Memory,
+    address: u64,
+    word: &[u8],
+    pointer: &super::format::Pointer,
+) -> Option<u64> {
+    use super::format::FieldForm;
+    let value = field_value(pointer.form, word)?;
+    let base = match pointer.form {
+        FieldForm::Abs64 | FieldForm::Abs32 => 0,
+        FieldForm::Rva32 => memory.image_base() as i64,
+        FieldForm::Pc32 => address as i64,
+        _ => return None,
+    };
+    Some(base.wrapping_add(value).wrapping_add(pointer.adjust) as u64)
+}
+
 /// An import's name without the `__imp_` prefix its pointer slot's symbol
 /// has in object files.
 fn import_name(name: &str) -> &str {
     name.strip_prefix("__imp_").unwrap_or(name)
-}
-
-/// Whether a field's place is what the signature expects. A name the
-/// image's tables or an import slot give confirms or contradicts; a hit
-/// that holds at the place only confirms.
-fn field_check(
-    index: &Index,
-    memory: &dyn Memory,
-    target: u64,
-    field: &super::format::Field,
-    from: u32,
-    holding: &HashMap<u64, Vec<u32>>,
-    own_names: &HashMap<u64, Vec<String>>,
-) -> Verdict {
-    // A named place without recorded bytes: those a set's data record
-    // gives under that name.
-    let content = field.content.as_ref().or_else(|| {
-        index
-            .data
-            .get(field.target.as_deref()?)
-            .and_then(Option::as_ref)
-    });
-    if let Some(expected) = field.target.as_deref() {
-        let mut have: Vec<&str> = own_names
-            .get(&target)
-            .into_iter()
-            .flatten()
-            .map(String::as_str)
-            .collect();
-        let slot = memory.import_slot(target);
-        if let Some(slot) = &slot {
-            have.push(slot);
-        }
-        let named = |name: &str| {
-            index.same_name(name, expected)
-                || (slot.as_deref() == Some(name) && import_name(expected) == name)
-        };
-        // A function the field's own object file defines (a static one
-        // too, which other objects may name alike) is that object's.
-        let (from_set, _) = index.entries[from as usize];
-        let (_, from_signature) = index.signature(from);
-        let own = index
-            .definers
-            .get(normalize(expected))
-            .is_some_and(|definers| {
-                definers
-                    .iter()
-                    .any(|(set, member)| *set == from_set && *member == from_signature.member)
-            });
-        let confirmed = holding.get(&target).is_some_and(|entries| {
-            entries.iter().any(|&entry| {
-                let (_, signature) = index.signature(entry);
-                (!own
-                    || (index.entries[entry as usize].0 == from_set
-                        && signature.member == from_signature.member))
-                    && std::iter::once(&signature.name)
-                        .chain(&signature.aliases)
-                        .any(|name| index.same_name(name, expected))
-            })
-        });
-        if confirmed || have.iter().any(|name| named(name)) {
-            return Verdict::Holds;
-        }
-        if !have.is_empty() && content.is_none() {
-            return Verdict::Contradicted;
-        }
-    }
-    match content {
-        Some(content) => content_verdict(memory, target, content),
-        None => Verdict::Unknown,
-    }
-}
-
-/// Bytes of zero fill read to confirm it; a larger place is not known.
-const MAX_ZERO_READ: u64 = 1 << 20;
-/// Bytes one read of zero fill asks for.
-const ZERO_CHUNK: u64 = 4096;
-
-fn content_verdict(memory: &dyn Memory, target: u64, content: &super::format::Content) -> Verdict {
-    use super::format::Content;
-    let (bytes, size) = match content {
-        Content::Zero(count) => {
-            // Zero fill is read whole, a chunk at a time.
-            let count = u64::from(*count);
-            let mut at = 0;
-            while at < count.min(MAX_ZERO_READ) {
-                let want = (count.min(MAX_ZERO_READ) - at).min(ZERO_CHUNK) as usize;
-                let read = target
-                    .checked_add(at)
-                    .and_then(|address| memory.bytes(address, want));
-                match read {
-                    Some(read) if read.len() >= want => {
-                        if read[..want].iter().any(|byte| *byte != 0) {
-                            return Verdict::Contradicted;
-                        }
-                    }
-                    _ => return Verdict::Unknown,
-                }
-                at += want as u64;
-            }
-            return if count <= MAX_ZERO_READ {
-                Verdict::Holds
-            } else {
-                Verdict::Unknown
-            };
-        }
-        Content::Bytes { bytes, size, .. } => (bytes, size),
-    };
-    let len = bytes.len();
-    let Some(read) = memory.bytes(target, len) else {
-        return Verdict::Unknown;
-    };
-    if read.len() < len {
-        return Verdict::Unknown;
-    }
-    if (0..len).any(|at| bytes[at].is_some_and(|byte| read[at] != byte)) {
-        return Verdict::Contradicted;
-    }
-    // Bytes a relocation of the data sets (a pointer) are not compared:
-    // data holding one (a vtable, a table of functions) is the expected
-    // data only if its pointers are, which the set does not record. Nor
-    // are the bytes of a larger place past what the set recorded.
-    if *size != Some(len as u32) || bytes.iter().any(Option::is_none) {
-        Verdict::Unknown
-    } else {
-        Verdict::Holds
-    }
 }
 
 /// The address a reference designates in the matched bytes at `address`.
@@ -1648,6 +1967,7 @@ mod tests {
                 writable: false,
                 bytes: table.iter().copied().map(Some).collect(),
                 size: Some(table.len() as u32),
+                pointers: Vec::new(),
             }),
             target: Some("inner_table".into()),
         }]);
@@ -1733,6 +2053,7 @@ mod tests {
                     writable: false,
                     bytes: table.iter().copied().map(Some).collect(),
                     size: Some(table.len() as u32),
+                    pointers: Vec::new(),
                 },
             )],
             ..index.sets[0].set.clone()
@@ -1765,6 +2086,299 @@ mod tests {
         let at = |address: u64| rows.iter().find(|row| row.address == address).unwrap();
         assert!(at(0x1000).exact && at(0x1050).refuted, "{rows:?}");
         assert_eq!(counts.exact, 2);
+    }
+
+    /// [`Bytes`] with a thread-local block.
+    struct WithTls(Bytes, TlsBlock);
+
+    impl Memory for WithTls {
+        fn code(&self, address: u64, len: usize) -> Option<Vec<u8>> {
+            self.0.code(address, len)
+        }
+        fn bytes(&self, address: u64, max: usize) -> Option<Vec<u8>> {
+            self.0.bytes(address, max)
+        }
+        fn tls_block(&self) -> Option<TlsBlock> {
+            Some(self.1)
+        }
+    }
+
+    #[test]
+    fn tiny_callees_and_pointers_in_data_confirm_without_being_named() {
+        use crate::libsig::format::{Content, Field, FieldForm, Pointer};
+        let outer_body = body(2);
+        let inner_body = body(1);
+        let masks = vec![
+            Mask {
+                offset: 10,
+                bits: vec![0; 4],
+            },
+            Mask {
+                offset: 20,
+                bits: vec![0; 4],
+            },
+        ];
+        let mut outer = signature("outer", &outer_body, masks, Vec::new());
+        outer.fields = Some(vec![
+            Field {
+                form: FieldForm::Pc32,
+                offset: 10,
+                adjust: 4,
+                content: None,
+                target: Some("tiny".into()),
+            },
+            Field {
+                form: FieldForm::Abs32Signed,
+                offset: 20,
+                adjust: 0,
+                content: None,
+                target: Some("table".into()),
+            },
+        ]);
+        let mut inner = signature("inner", &inner_body, Vec::new(), Vec::new());
+        inner.fields = Some(Vec::new());
+        // `jmp inner`, at 0x1100.
+        let mut tiny_code = vec![0xe9];
+        tiny_code.extend_from_slice(&((0x1028i64 - 0x1105) as i32).to_le_bytes());
+        let jump = |target: &str| {
+            let mut tiny = signature(
+                "tiny",
+                &tiny_code,
+                vec![Mask {
+                    offset: 1,
+                    bits: vec![0; 4],
+                }],
+                Vec::new(),
+            );
+            tiny.fields = Some(vec![Field {
+                form: FieldForm::Pc32,
+                offset: 1,
+                adjust: 4,
+                content: None,
+                target: Some(target.into()),
+            }]);
+            tiny
+        };
+        let tiny = jump("inner");
+        let table = Content::Bytes {
+            writable: false,
+            bytes: vec![None; 8],
+            size: Some(8),
+            pointers: vec![Pointer {
+                offset: 0,
+                form: FieldForm::Abs64,
+                adjust: 0,
+                target: "inner".into(),
+            }],
+        };
+        // 0x1000 outer (calls 0x1100, addresses the table at 0x1200),
+        // 0x1028 inner, 0x1100 tiny; the table points at `to`.
+        let image = |to: u64| {
+            let mut data = vec![0xccu8; 0x210];
+            let mut copy = outer_body.clone();
+            let call = (0x1100i64 - (0x1000 + 10) - 4) as i32;
+            copy[10..14].copy_from_slice(&call.to_le_bytes());
+            copy[20..24].copy_from_slice(&0x1200u32.to_le_bytes());
+            data[..40].copy_from_slice(&copy);
+            data[0x28..0x50].copy_from_slice(&inner_body);
+            data[0x100..0x105].copy_from_slice(&tiny_code);
+            data[0x200..0x208].copy_from_slice(&to.to_le_bytes());
+            Bytes { base: 0x1000, data }
+        };
+        let outcome = |signatures: Vec<Signature>, memory: &Bytes| {
+            let mut loaded = set(signatures);
+            Arc::get_mut(&mut loaded).unwrap().set.data = vec![("table".into(), table.clone())];
+            let index = Index::new(vec![loaded], Arch::X86_64);
+            let (rows, _, _) = run(
+                &index,
+                memory,
+                &[0x1000, 0x1028, 0x1100],
+                &HashMap::new(),
+                &HashMap::new(),
+                || true,
+            );
+            rows
+        };
+        let all = vec![outer.clone(), inner.clone(), tiny.clone()];
+        let rows = outcome(all.clone(), &image(0x1028));
+        let at = |rows: &[MatchRow], address: u64| {
+            rows.iter().find(|row| row.address == address).cloned()
+        };
+        assert!(at(&rows, 0x1000).unwrap().exact, "{rows:?}");
+        // The tiny function itself is never named.
+        assert!(at(&rows, 0x1100).is_none_or(|row| !row.exact), "{rows:?}");
+        // The table pointing elsewhere confirms nothing.
+        let rows = outcome(all.clone(), &image(0x1040));
+        assert!(!at(&rows, 0x1000).unwrap().exact, "{rows:?}");
+        // A tiny function of another name with the same code addressing
+        // another place: a rival. With the same place, the same function.
+        let mut rival = jump("elsewhere");
+        rival.name = "other".into();
+        let mut twin = jump("inner");
+        twin.name = "twin".into();
+        let rows = outcome(
+            vec![outer.clone(), inner.clone(), tiny.clone(), twin],
+            &image(0x1028),
+        );
+        assert!(at(&rows, 0x1000).unwrap().exact, "{rows:?}");
+        let rows = outcome(
+            vec![outer.clone(), inner.clone(), tiny.clone(), rival],
+            &image(0x1028),
+        );
+        assert!(!at(&rows, 0x1000).unwrap().exact, "{rows:?}");
+    }
+
+    /// [`Bytes`] of a PE image at `base`.
+    struct Based(Bytes, u64);
+
+    impl Memory for Based {
+        fn code(&self, address: u64, len: usize) -> Option<Vec<u8>> {
+            self.0.code(address, len)
+        }
+        fn bytes(&self, address: u64, max: usize) -> Option<Vec<u8>> {
+            self.0.bytes(address, max)
+        }
+        fn image_base(&self) -> u64 {
+            self.1
+        }
+    }
+
+    #[test]
+    fn image_relative_fields_are_checked_from_the_image_base() {
+        use crate::libsig::format::{Content, Field, FieldForm};
+        let code = body(6);
+        let mut user = signature(
+            "user",
+            &code,
+            vec![
+                Mask {
+                    offset: 10,
+                    bits: vec![0; 4],
+                },
+                Mask {
+                    offset: 20,
+                    bits: vec![0; 4],
+                },
+            ],
+            Vec::new(),
+        );
+        user.fields = Some(vec![
+            // `lea rcx, [rip+__ImageBase]`
+            Field {
+                form: FieldForm::Pc32,
+                offset: 10,
+                adjust: 4,
+                content: None,
+                target: Some("__ImageBase".into()),
+            },
+            // An RVA of a read-only table.
+            Field {
+                form: FieldForm::Rva32,
+                offset: 20,
+                adjust: 0,
+                content: Some(Content::Bytes {
+                    writable: false,
+                    bytes: vec![Some(7); 8],
+                    size: Some(8),
+                    pointers: Vec::new(),
+                }),
+                target: Some("table".into()),
+            },
+        ]);
+        let index = Index::new(vec![set(vec![user])], Arch::X86_64);
+        let image = |base_rel: i32, table: u8| {
+            let mut data = vec![0xccu8; 0x110];
+            let mut copy = code.clone();
+            copy[10..14].copy_from_slice(&(base_rel - 0x1000 - 14).to_le_bytes());
+            copy[20..24].copy_from_slice(&0x100u32.to_le_bytes());
+            data[..40].copy_from_slice(&copy);
+            data[0x100..0x108].fill(table);
+            Based(Bytes { base: 0x1000, data }, 0x1000)
+        };
+        let row = |base_rel: i32, table: u8| {
+            let memory = image(base_rel, table);
+            run(
+                &index,
+                &memory,
+                &[0x1000],
+                &HashMap::new(),
+                &HashMap::new(),
+                || true,
+            )
+            .0[0]
+                .clone()
+        };
+        assert!(row(0x1000, 7).exact);
+        assert!(!row(0x1008, 7).exact);
+        assert!(row(0x1000, 8).refuted);
+    }
+
+    #[test]
+    fn thread_local_fields_are_checked_in_the_block_and_are_one_place() {
+        use crate::libsig::format::{Content, Field, FieldForm};
+        let code = body(5);
+        let mut user = signature(
+            "user",
+            &code,
+            vec![Mask {
+                offset: 20,
+                bits: vec![0; 4],
+            }],
+            Vec::new(),
+        );
+        user.fields = Some(vec![Field {
+            form: FieldForm::TpOff32,
+            offset: 20,
+            adjust: 0,
+            content: Some(Content::Zero(4)),
+            target: Some("counter".into()),
+        }]);
+        let index = Index::new(vec![set(vec![user])], Arch::X86_64);
+        // The block: 4 initialised bytes, then zeros to 16; the thread
+        // pointer past its end.
+        let block = TlsBlock {
+            start: 0x1100,
+            init: 4,
+            size: 16,
+            thread_pointer: 16,
+        };
+        let image = |offsets: &[i32]| {
+            let mut data = vec![0xccu8; 0x110];
+            for (number, offset) in offsets.iter().enumerate() {
+                let mut copy = code.clone();
+                copy[20..24].copy_from_slice(&(offset - 16).to_le_bytes());
+                data[number * 0x40..number * 0x40 + 40].copy_from_slice(&copy);
+            }
+            data[0x100..0x104].copy_from_slice(&[1, 2, 3, 4]);
+            WithTls(Bytes { base: 0x1000, data }, block)
+        };
+        let rows = |offsets: &[i32]| {
+            let memory = image(offsets);
+            let starts: Vec<u64> = (0..offsets.len() as u64)
+                .map(|n| 0x1000 + n * 0x40)
+                .collect();
+            run(
+                &index,
+                &memory,
+                &starts,
+                &HashMap::new(),
+                &HashMap::new(),
+                || true,
+            )
+            .0
+        };
+        // Zeros past the initialised bytes hold; the initialised bytes or
+        // a place past the block contradict.
+        assert!(rows(&[8])[0].exact);
+        assert!(rows(&[0])[0].refuted);
+        assert!(rows(&[14])[0].refuted);
+        // Two copies on two variables: at most one is the library's.
+        let both = rows(&[8, 12]);
+        assert!(
+            both.iter().all(|row| !row.exact && !row.refuted),
+            "{both:?}"
+        );
+        assert!(rows(&[8, 8]).iter().all(|row| row.exact));
     }
 
     #[test]
