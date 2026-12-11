@@ -1954,6 +1954,74 @@ fn vector_step(
     Some(after)
 }
 
+/// Whether `instruction` writes RAX or XMM0 with a value a compiler makes
+/// even when nothing reads it: a load from memory (a volatile or atomic
+/// read whose result is dropped is a plain `mov`: `void v(volatile int *p)
+/// { (void)*p; }` is `mov eax, [rdi]; ret`), a locked or exchanging access,
+/// or a read of a counter, a random number, a port or the processor's
+/// identity. Such a write is no evidence of a result.
+pub(crate) fn kept_for_its_effect(instruction: &Instruction) -> bool {
+    // A plain move from memory; arithmetic on a loaded operand is work a
+    // compiler does only for a value it uses.
+    let loads = instruction.op_count() == 2
+        && instruction.op1_kind() == OpKind::Memory
+        && matches!(
+            instruction.mnemonic(),
+            Mnemonic::Mov
+                | Mnemonic::Movzx
+                | Mnemonic::Movsx
+                | Mnemonic::Movsxd
+                | Mnemonic::Movbe
+                | Mnemonic::Movd
+                | Mnemonic::Movq
+                | Mnemonic::Movss
+                | Mnemonic::Movsd
+                | Mnemonic::Movaps
+                | Mnemonic::Movups
+                | Mnemonic::Movapd
+                | Mnemonic::Movupd
+                | Mnemonic::Movdqa
+                | Mnemonic::Movdqu
+                | Mnemonic::Lddqu
+        );
+    loads
+        || instruction.has_lock_prefix()
+        || matches!(
+            instruction.mnemonic(),
+            Mnemonic::Xchg
+                | Mnemonic::Xadd
+                | Mnemonic::Cmpxchg
+                | Mnemonic::Cmpxchg8b
+                | Mnemonic::Cmpxchg16b
+                | Mnemonic::Rdtsc
+                | Mnemonic::Rdtscp
+                | Mnemonic::Rdpmc
+                | Mnemonic::Rdrand
+                | Mnemonic::Rdseed
+                | Mnemonic::Rdpid
+                | Mnemonic::Cpuid
+                | Mnemonic::Xgetbv
+                | Mnemonic::Rdmsr
+                | Mnemonic::In
+                | Mnemonic::Insb
+                | Mnemonic::Lodsb
+                | Mnemonic::Lodsw
+                | Mnemonic::Lodsd
+                | Mnemonic::Lodsq
+        )
+}
+
+/// [`kept_for_its_effect`] of a lifted instruction; yes where its bytes do
+/// not decode.
+pub(crate) fn lifted_kept_for_its_effect(insn: &crate::ir::InstructionIr) -> bool {
+    let Some(bytes) = crate::ir::decode_hex(insn.bytes.as_str()) else {
+        return true;
+    };
+    let mut decoder = Decoder::with_ip(64, &bytes, insn.address, DecoderOptions::NONE);
+    let instruction = decoder.decode();
+    instruction.code() == Code::INVALID || kept_for_its_effect(&instruction)
+}
+
 /// Whether some return of the function hands back a value an instruction
 /// wrote to RAX (or a part of it) for that return alone: a register move,
 /// constant, address computation, extension, condition or arithmetic on
@@ -2067,14 +2135,11 @@ pub(crate) fn writes_dedicated_result(ir: &FunctionIr) -> bool {
                     )
                     || (instruction.mnemonic() == Mnemonic::Lea && operand == 1)
             });
-            let load = instruction.op_count() == 2
-                && instruction.op1_kind() == OpKind::Memory
-                && matches!(
-                    instruction.mnemonic(),
-                    Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd
-                );
+            // A load is not one: a volatile or atomic read whose value
+            // nothing uses is still made ([`kept_for_its_effect`]).
             step.candidate = step.writes
-                && (register_only || load)
+                && register_only
+                && !kept_for_its_effect(&instruction)
                 && instruction.op_count() > 0
                 && instruction.op0_kind() == OpKind::Register
                 && instruction.op0_register().full_register() == Register::RAX

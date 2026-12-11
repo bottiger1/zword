@@ -1820,7 +1820,7 @@ fn microsoft_x64_returns_that_may_be_in_xmm0_leave_the_return_type_open() {
         (
             "w_fwd",
             "// return type: unknown (RAX or XMM0 from imp_d())",
-            "/*?*/ void w_fwd(",
+            "/*?*/ auto w_fwd(",
             None,
         ),
         (
@@ -2512,7 +2512,11 @@ fn lifecycle_slots_add_to_unread_direct_calls() {
     let cold = Cold::new("onecall-lifecycle-void", &bytes);
     let rows = sweep_export(&cold, "store", "rows.tsv", false);
     for (address, header, line) in [
-        ("0x1440", "uint64_t note(", None),
+        (
+            "0x1440",
+            "/*?*/ uint64_t note(",
+            Some("// return type: unknown (RAX, or its first double argument unchanged)"),
+        ),
         (
             "0x1460",
             "/*?*/ uint64_t setup(",
@@ -2733,6 +2737,160 @@ fn a_result_set_by_code_another_function_starts_at_is_not_proven() {
     );
 }
 
+/// `tests/fixtures/return_type_proofs` (see its README): functions whose
+/// return type the code leaves open get no proven type, with evidence that
+/// says why: a load kept for a volatile read, a partial body, a prototyped
+/// callee's double in XMM0, the first double argument returned untouched,
+/// a jump into code another function starts at, and no return at all.
+/// Before, each was proven. A double computed for the return, a
+/// constructor returning `this` and the callers' inferences stay.
+#[test]
+fn return_types_the_code_leaves_open_are_not_proven() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/return_type_proofs");
+    let cases: &[(&str, &[(&str, &str, &str)])] = &[
+        (
+            "vol_gcc.so",
+            &[
+                ("v_touch", "unknown", "RAX"),
+                ("v_touch64", "unknown", "RAX"),
+                ("v_ack", "unknown", "RAX"),
+                ("a_touch", "unknown", "RAX"),
+                ("i_touch", "unknown", "RAX"),
+            ],
+        ),
+        (
+            "vol_clang.so",
+            &[("v_touch", "unknown", "RAX"), ("a_touch", "unknown", "RAX")],
+        ),
+        (
+            "vol.dll",
+            &[
+                ("v_touch", "unknown", "RAX, or void"),
+                ("v_touch64", "unknown", "RAX, or void"),
+                ("v_ack", "unknown", "RAX, or void"),
+            ],
+        ),
+        (
+            "rd_gcc.so",
+            &[
+                ("r_rdrand", "unknown", "partial: "),
+                ("r_rdrand_i", "unknown", "partial: "),
+                ("r_rdtsc", "unknown", "RAX"),
+                ("r_xchg", "unknown", "RAX"),
+            ],
+        ),
+        (
+            "keep_gcc.so",
+            &[
+                ("k_strtod", "unknown", "XMM0 from strtod()"),
+                ("k_comp", "proven", ""),
+            ],
+        ),
+        (
+            "keepw2_mingw.dll",
+            &[("w_atof", "unknown", "XMM0 from atof()")],
+        ),
+        (
+            "proto_gcc.so",
+            &[
+                ("d_strtod", "unknown", "XMM0 from strtod()"),
+                ("f_strtof", "unknown", "XMM0 from strtof()"),
+            ],
+        ),
+        (
+            "flt.dll",
+            &[
+                ("p_strtod", "unknown", "XMM0 from strtod()"),
+                ("p_atof", "unknown", "XMM0 from atof()"),
+                ("l_half", "proven", ""),
+            ],
+        ),
+        (
+            "arg_gcc.so",
+            &[
+                (
+                    "a_id",
+                    "unknown",
+                    "void, or its first double argument unchanged",
+                ),
+                (
+                    "a_bump",
+                    "unknown",
+                    "void, or its first double argument unchanged",
+                ),
+                (
+                    "a_store",
+                    "unknown",
+                    "void, or its first double argument unchanged",
+                ),
+                (
+                    "a_fid",
+                    "unknown",
+                    "void, or its first double argument unchanged",
+                ),
+                (
+                    "a_bump_got",
+                    "unknown",
+                    "RAX, or its first double argument unchanged",
+                ),
+            ],
+        ),
+        (
+            "jmp.dll",
+            &[(
+                "vi",
+                "unknown",
+                "RAX as code another function starts at leaves it",
+            )],
+        ),
+        (
+            "noret_gcc.so",
+            &[
+                ("n_int", "unknown", "never returns"),
+                ("n_dbl", "unknown", "never returns"),
+                ("n_void", "unknown", "never returns"),
+            ],
+        ),
+        (
+            "inf_gcc.so",
+            &[
+                ("inc", "inferred", "1 call site reads RAX"),
+                ("hd", "inferred", "2 call sites read XMM0"),
+            ],
+        ),
+        ("ctor.dll", &[("0x180001000", "proven", "")]),
+    ];
+    for (file, functions) in cases {
+        let cold = Cold::new(
+            &format!("onecall-return-type-proofs-{}", file.replace('.', "-")),
+            &fs::read(fixtures.join(file)).unwrap(),
+        );
+        for (function, status, evidence) in *functions {
+            let found = cold.cold("decompile", &[function, "--quiet"]);
+            settled(&found);
+            let claim = &found["decompilation"]["return_type"];
+            assert_eq!(claim["status"], *status, "{file} {function}: {found}");
+            let stated = claim["evidence"].as_str().unwrap_or_default();
+            assert!(stated.contains(evidence), "{file} {function}: {found}");
+            assert!(
+                *status == "proven" || !stated.is_empty(),
+                "{file} {function}: {found}"
+            );
+        }
+    }
+    // A function that never returns says so before its header.
+    let cold = Cold::new(
+        "onecall-return-type-proofs-noret-text",
+        &fs::read(fixtures.join("noret_gcc.so")).unwrap(),
+    );
+    let found = cold.cold("decompile", &["n_int", "--quiet"]);
+    let text = found["pseudocode"].as_str().unwrap();
+    assert!(
+        text.contains("// return type: unknown (never returns)\n/*?*/ void n_int("),
+        "{text}"
+    );
+}
+
 /// `tests/fixtures/void_proofs/crt_registered.dll` (see its README): the
 /// functions of the tables the C runtime's `_initterm` and `_initterm_e`
 /// call, and those given to `atexit`, have the types those routines
@@ -2827,7 +2985,7 @@ fn functions_that_return_a_value_are_not_declared_void() {
         // Folded with a value-returning function: the template's void
         // symbol is no proof.
         ("icf_s.so", "0x1300", "uint64_t ", "return "),
-        ("icf_s.so", "0x12f0", "uint64_t ", "    return v1;"),
+        ("icf_s.so", "0x12f0", "uint64_t ", "    return /*?*/ v1;"),
         ("icf_ctor_s.so", "0x1320", "uint64_t ", "return "),
         // Reached through a table of 32-bit offsets besides .init_array:
         // the callers the scan sees say `void`, inferred, and the text
@@ -2850,7 +3008,7 @@ fn functions_that_return_a_value_are_not_declared_void() {
             "volatile_drop_lifecycle.so",
             "0x13f0",
             "uint64_t ",
-            "    return *(uint64_t*)&plainv",
+            "    return /*?*/ *(uint64_t*)&plainv",
         ),
         // A register returned unchanged is read: the wrappers take it.
         (
@@ -3056,7 +3214,15 @@ fn the_readable_view_marks_its_guesses_and_leaves_the_default_text_alone() {
             .as_str()
             .unwrap()
             .to_owned();
-        assert!(text.contains("\nuint64_t sub_"), "{file}: {text}");
+        // Under the System V convention XMM0 may still hold a double
+        // argument the function never touched: the header claims no type.
+        // Under Microsoft x64 a double argument is in XMM0 only when it is
+        // the first, and RAX shown is what the text says.
+        let unclaimed = if file.ends_with(".so") { "/*?*/ " } else { "" };
+        assert!(
+            text.contains(&format!("\n{unclaimed}uint64_t sub_")),
+            "{file}: {text}"
+        );
         let guessed = decompile(counted, true);
         let shown = guessed["pseudocode"].as_str().unwrap();
         assert!(
@@ -3071,8 +3237,8 @@ fn the_readable_view_marks_its_guesses_and_leaves_the_default_text_alone() {
             .lines()
             .filter(|line| !line.starts_with("// guesses: "))
             .map(|line| {
-                line.replace("void /*~*/ ", "uint64_t ")
-                    .replace("return /*~ ", "return ")
+                line.replace("void /*~*/ ", &format!("{unclaimed}uint64_t "))
+                    .replace("return /*~ ", &format!("return {unclaimed}"))
                     .replace(" */;", ";")
                     + "\n"
             })
@@ -4268,8 +4434,12 @@ fn a_tail_where_both_arms_meet_prints_once() {
             assert!(text.contains("} else {"), "{file} {address}: {text}");
         }
         let text = complete_row(&rows, file, checked);
+        let code: String = text
+            .lines()
+            .filter(|line| !line.starts_with("//"))
+            .collect();
         assert_eq!(
-            text.matches("return ").count(),
+            code.matches("return ").count(),
             1,
             "{file} {checked}: {text}"
         );
@@ -7890,7 +8060,7 @@ fn a_pointer_walked_down_a_frame_array_leaves_the_slots_below_it_memory() {
         assert!(text.contains("rsp - 0x28"), "{address}: {text}");
     }
     let up = row_text(&rows, "frame_walk.so", "0x1180");
-    assert!(up.contains("return local_28;"), "{up}");
+    assert!(up.contains("return /*?*/ local_28;"), "{up}");
 }
 
 /// `h` returns; `g` calls it and then reaches `__builtin_unreachable()`, so

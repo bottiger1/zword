@@ -790,6 +790,36 @@ pub(crate) fn sysv_float_result(function: &Function, var: VarId, value: ValueId)
     }
 }
 
+/// Whether some source of `value`, through joins, is a load
+/// ([`loaded`]).
+pub(crate) fn from_a_load(function: &Function, value: ValueId) -> bool {
+    let mut seen: Vec<ValueId> = Vec::new();
+    let mut work = vec![value];
+    while let Some(id) = work.pop() {
+        if seen.contains(&id) || seen.len() >= 64 {
+            continue;
+        }
+        seen.push(id);
+        match &function.value(id).op {
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            op if loaded(function, op) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `op` is a load, or the register value a load's lane makes.
+fn loaded(function: &Function, op: &Op) -> bool {
+    match op {
+        Op::Load { .. } => true,
+        Op::Ext { v, .. } | Op::Insert { lo: 0, v, .. } => {
+            matches!(function.value(*v).op, Op::Load { .. })
+        }
+        _ => false,
+    }
+}
+
 /// Whether an instruction other than `except` reads `value`
 /// (`calls::read_by_an_instruction`).
 fn read_by_another(function: &Function, value: ValueId, except: ValueId) -> bool {

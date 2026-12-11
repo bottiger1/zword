@@ -3384,8 +3384,12 @@ mod callee_log {
         /// then written even when empty. (Only addresses are asked.)
         void_results: BTreeSet<u64>,
         /// `CalleeSource::library_resemblance` answers, by callee entry.
-        /// Encoded last; the void results are then written even when empty.
+        /// Encoded after the void results, which are then written even when
+        /// empty.
         resemblances: BTreeMap<u64, String>,
+        /// The addresses `CalleeSource::after_padding` answered yes for.
+        /// Encoded last; the resemblances are then written even when empty.
+        paddings: BTreeSet<u64>,
     }
 
     impl Extension {
@@ -3407,6 +3411,7 @@ mod callee_log {
                 && self.float_results.is_empty()
                 && self.void_results.is_empty()
                 && self.resemblances.is_empty()
+                && self.paddings.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3429,7 +3434,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let resembles = !self.resemblances.is_empty();
+            let pads = !self.paddings.is_empty();
+            let resembles = !self.resemblances.is_empty() || pads;
             let voids = !self.void_results.is_empty() || resembles;
             let floats = !self.float_results.is_empty() || voids;
             let imports = !self.import_no_results.is_empty() || floats;
@@ -3520,6 +3526,14 @@ mod callee_log {
             }
             if resembles {
                 push_names(out, &self.resemblances, entry);
+            }
+            if pads {
+                push_varint(out, self.paddings.len() as u64);
+                let mut previous = entry;
+                for &address in &self.paddings {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    previous = address;
+                }
             }
         }
 
@@ -3726,11 +3740,32 @@ mod callee_log {
                 BTreeMap::new()
             } else {
                 let answers = read_keyed(input, entry, Reader::string)?;
+                // Empty only when padding answers follow: one encoding.
                 ensure!(
-                    !answers.is_empty(),
+                    !answers.is_empty() || !input.0.is_empty(),
                     "callee answers have an empty resemblance section"
                 );
                 answers
+            };
+            let paddings = if input.0.is_empty() {
+                BTreeSet::new()
+            } else {
+                let count = input.varint()?;
+                ensure!(
+                    count != 0 && count <= input.0.len() as u64,
+                    "callee answers have an invalid padding section"
+                );
+                let mut addresses = BTreeSet::new();
+                let mut previous = entry;
+                for _ in 0..count {
+                    let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
+                    ensure!(
+                        addresses.insert(address),
+                        "callee answers repeat a padding answer"
+                    );
+                    previous = address;
+                }
+                addresses
             };
             let extension = Self {
                 defined_names,
@@ -3750,6 +3785,7 @@ mod callee_log {
                 float_results,
                 void_results,
                 resemblances,
+                paddings,
             };
             ensure!(
                 !extension.is_empty(),
@@ -4214,6 +4250,10 @@ mod callee_log {
                 Callee::Import { .. } => false,
             }
         }
+
+        fn after_padding(&self, address: u64) -> bool {
+            self.extension.paddings.contains(&address)
+        }
     }
 
     /// A callee source that records the answers of another.
@@ -4568,6 +4608,14 @@ mod callee_log {
             let answer = self.inner.returns_void(callee);
             if answer && let Callee::Address(address) | Callee::Slot(address) = *callee {
                 self.log.borrow_mut().extension.void_results.insert(address);
+            }
+            answer
+        }
+
+        fn after_padding(&self, address: u64) -> bool {
+            let answer = self.inner.after_padding(address);
+            if answer {
+                self.log.borrow_mut().extension.paddings.insert(address);
             }
             answer
         }
@@ -4964,6 +5012,40 @@ mod callee_log_tests {
         assert!(CalleeLog::decode(&invalid, 0x1000).is_err());
         let recording = Recording::new(&Voids);
         assert!(!recording.returns_void(&Callee::Address(0x4000)));
+        assert_eq!(
+            recording.into_log().encode(0)?,
+            vec![4, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        Ok(())
+    }
+
+    /// Padding answers replay from the log, after the void results written
+    /// empty; a log without them keeps its bytes.
+    #[test]
+    fn padding_answers_round_trip_after_empty_sections() -> Result<()> {
+        struct Padded;
+        impl CalleeSource for Padded {
+            fn after_padding(&self, address: u64) -> bool {
+                address == 0x2000
+            }
+        }
+        let recording = Recording::new(&Padded);
+        let addresses = [0x2000, 0x1010];
+        let answers = addresses.map(|address| recording.after_padding(address));
+        assert_eq!(answers, [true, false]);
+        let log = recording.into_log();
+        let bytes = log.encode(0x1000)?;
+        let replay = CalleeLog::decode(&bytes, 0x1000)?;
+        assert_eq!(replay, log);
+        assert_eq!(
+            addresses.map(|address| replay.after_padding(address)),
+            answers
+        );
+        let mut invalid = bytes;
+        invalid.push(0);
+        assert!(CalleeLog::decode(&invalid, 0x1000).is_err());
+        let recording = Recording::new(&Padded);
+        assert!(!recording.after_padding(0x4000));
         assert_eq!(
             recording.into_log().encode(0)?,
             vec![4, 0, 0, 0, 0, 0, 0, 0, 0, 0]

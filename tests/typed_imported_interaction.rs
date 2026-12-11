@@ -347,7 +347,7 @@ fn conflicting_prototypes_are_marked_and_neither_source_is_dropped() {
     // and the conflict is stated all the same.
     let drop = zword(&store, &["decompile", &id, DROP]);
     assert_eq!(drop["types"]["signature"]["header_rewritten"], false);
-    assert_eq!(header(&drop), "void drop(Shape* rdi) {", "{drop:#}");
+    assert_eq!(header(&drop), "/*?*/ void drop(Shape* rdi) {", "{drop:#}");
     assert_both_sources(&drop);
     let symbol = &drop["classes"]["signature"];
     assert_eq!(symbol["declaration"], "symbol_types", "{drop:#}");

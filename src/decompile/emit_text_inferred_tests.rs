@@ -323,7 +323,7 @@ fn a_home_slot_whose_address_is_passed_stays_memory() {
     let after = run_with(&graph, profile::current()).decompilation.text();
     assert!(!after.contains("home_10"), "{after}");
     has(&after, "*(uint64_t*)(rsp + 0x10) = rcx;");
-    has(&after, "return *(uint64_t*)(rsp + 0x10);");
+    has(&after, "return /*?*/ *(uint64_t*)(rsp + 0x10);");
     assert!(!after.contains("spills of"), "{after}");
 }
 
@@ -662,7 +662,7 @@ fn a_stack_parameter_read_at_32_bits_is_the_parameter() {
     let (before, after, _) = texts(&[&[0x8b, 0x44, 0x24, 0x28], RET]);
     assert!(before.contains("*(uint32_t*)(rsp + 0x28)"), "{before}");
     assert!(after.contains("uint32_t stack_28) {"), "{after}");
-    has(&after, "return stack_28;");
+    has(&after, "return /*?*/ stack_28;");
 }
 
 #[test]
@@ -743,7 +743,7 @@ fn a_system_v_stack_parameter_is_the_parameter() {
     graph.format = "elf".to_owned();
     let after = run_with(&graph, profile::current()).decompilation.text();
     assert!(after.contains("uint64_t stack_8) {"), "{after}");
-    has(&after, "return stack_8;");
+    has(&after, "return /*?*/ stack_8;");
 }
 
 // Frame objects whose extent only the frame layout bounds.

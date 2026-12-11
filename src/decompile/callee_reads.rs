@@ -1106,6 +1106,11 @@ impl StoredReads {
         self.snapshot = Some(snapshot);
     }
 
+    /// The byte of code at `address`, from the image.
+    pub(super) fn code_byte(&self, address: u64) -> Option<u8> {
+        self.image()?.read_code(address, 1).ok()?.first().copied()
+    }
+
     fn image(&self) -> Option<&Image> {
         self.image
             .get_or_init(|| {

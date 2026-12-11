@@ -1,0 +1,29 @@
+# return_type_proofs
+
+Functions whose return type the code does not decide, each compiled from a
+source whose declared type another source with the same code contradicts,
+built by `build.sh` (gcc 11.4, clang 20, MSVC cl 14.50, mingw-w64 GCC 10;
+`keepw2_mingw.dll` is stripped). They are never run. None of them may get a
+proven return type, except the counter-cases at the end.
+
+| File | Function | Code | Why the type is open |
+|---|---|---|---|
+| `vol_gcc.so`, `vol_clang.so`, `vol.dll` | `v_touch`, `v_touch64`, `v_ack`, `a_touch`, `i_touch` | `mov eax, [rdi]; ret` (a store first in `v_ack`) | a volatile or atomic read whose value nothing uses leaves the load in RAX; `int i_touch` is the same code (MSVC folds it with `v_touch`) |
+| `rd_gcc.so` | `r_rdrand`, `r_rdrand_i` | `rdrand eax; ret` | the instruction is not modeled: the text is partial |
+| | `r_rdtsc`, `r_xchg` | `rdtsc`, `xchg` | an instruction kept for its effect writes RAX |
+| `keep_gcc.so` | `k_strtod` | `call strtod; ...; call bump; ret` | `strtod` returns a double, which `bump` keeps in XMM0 |
+| `keepw2_mingw.dll` | `w_atof` | the same with the `atof` import | |
+| `proto_gcc.so` | `d_strtod`, `f_strtof` | `call strtod; store; ret` | the prototype's double is in XMM0; RAX holds nothing it returns |
+| `flt.dll` | `p_strtod`, `p_atof` | the same under the Microsoft x64 convention | |
+| `arg_gcc.so` | `a_id`, `a_bump`, `a_store`, `a_fid` | `ret`, `add [g], 1; ret`, ... | `double f(double a) { return a; }` is `ret`, as `void f(void)` is |
+| | `a_bump_got` | a pointer left in RAX, the argument in XMM0 | |
+| `jmp.dll` | `vi` | `inc [counter]; jmp geti` | `geti`, a static leaf with no unwind entry below `vi`, sets RAX for its own return |
+| `noret_gcc.so` | `n_int`, `n_dbl`, `n_void` | `exit` or `abort` on every path | a function that never returns has the same code whatever it declares |
+
+Counter-cases, proven: `k_comp` in `keep_gcc.so` (a double computed for
+the return and kept across `tick`), `l_half` in `flt.dll` (the same under
+the Microsoft x64 convention) and the constructor `Base::Base` at
+0x180001000 in `ctor.dll`, which ends in `mov rax, rcx` (MSVC constructors
+return `this`, and its placement-new caller `make_in_place` returns that
+pointer). In `inf_gcc.so` the callers decide: `inc` is inferred integer
+and `hd` inferred double.

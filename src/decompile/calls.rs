@@ -109,6 +109,17 @@ pub const ITANIUM_ONE_MORE_ROW: u32 = u32::MAX - 9;
 pub const ITANIUM_TWO_MORE_ROW: u32 = u32::MAX - 10;
 
 impl Prototype {
+    /// Whether the database row declares a floating-point result, which
+    /// the callee leaves in the first vector register.
+    pub fn returns_float(self) -> bool {
+        super::protos::by_row_id(super::protos::RowId(self.row)).is_some_and(|row| {
+            matches!(
+                row.return_type().resolved().kind(),
+                super::protos::TypeKind::Float(_)
+            )
+        })
+    }
+
     /// A count read from a C++ symbol (see [`ITANIUM_EXACT_ROW`]): it says
     /// nothing about types or the result.
     pub fn from_itanium_symbol(self) -> bool {
@@ -199,6 +210,13 @@ pub trait CalleeSource {
     /// The name of the function that starts at `address`.
     fn name(&self, _address: u64) -> Option<String> {
         None
+    }
+
+    /// Whether `address` is aligned to 16 bytes and follows `int3`
+    /// padding: compilers and linkers pad between functions so, and code
+    /// there starts a function whether or not a table names it.
+    fn after_padding(&self, _address: u64) -> bool {
+        false
     }
 
     /// A name inferred for the function at `address` rather than read from
@@ -1865,6 +1883,10 @@ pub struct RecoveredCall {
     pub convention: Option<CallConvention>,
     pub args: Vec<RecoveredArg>,
     pub arity: Source,
+    /// The callee's prototype declares a floating-point result: XMM0 holds
+    /// it after the call.
+    #[serde(skip)]
+    pub(crate) float_result: bool,
     /// Why a fixed arity is trusted beyond the general prototype database.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_evidence: Option<SignatureEvidence>,
@@ -4523,6 +4545,7 @@ fn describe(
         convention: site.convention,
         args,
         arity,
+        float_result: prototype.is_some_and(Prototype::returns_float),
         signature_evidence: prototype.and_then(|prototype| match (arc_contracts, prototype.row) {
             (true, row) if row == u32::MAX - 1 => Some(SignatureEvidence::ObjcArcRuntimeContract),
             (true, row) if row == u32::MAX - 2 => Some(SignatureEvidence::DarwinRuntimeDeclaration),

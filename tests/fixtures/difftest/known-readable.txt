@@ -35,6 +35,8 @@ finding repro.c windows O1 rp_eq_or_unordered return
 finding repro.c windows O1 rp_identity return_void
 finding repro.c windows O2 rp_eq_or_unordered return
 finding repro.c windows O2 rp_identity return_void
+finding stack.c linux O1 sc_below return_void
+finding stack.c linux O2 sc_below return_void
 finding wide.c windows O0 wd_copy2 return
 finding wide.c windows O0 wd_zero2 return
 finding wide.c windows O1 wd_copy2 return
@@ -878,7 +880,7 @@ outcome stack.c linux O1 sb_two_callees_below complete inputs=38 all-ok ce8f8961
 outcome stack.c linux O1 sb_vec complete inputs=38 all-ok ce8f896109c4
 outcome stack.c linux O1 sb_vtouch complete inputs=16 all-ok ce8f896109c4
 outcome stack.c linux O1 sb_walk complete inputs=42 all-ok ce8f896109c4
-outcome stack.c linux O1 sc_below complete inputs=16 all-ok ce8f896109c4
+outcome stack.c linux O1 sc_below complete/not-run inputs=16 all-ok ce8f896109c4
 outcome stack.c linux O1 sc_ret64 complete inputs=16 all-ok ce8f896109c4
 outcome stack.c linux O2 sa_caller_first complete inputs=38 all-ok ce8f896109c4
 outcome stack.c linux O2 sa_far_member complete inputs=42 all-ok ce8f896109c4
@@ -916,7 +918,7 @@ outcome stack.c linux O2 sb_two_callees_below complete inputs=38 all-ok ce8f8961
 outcome stack.c linux O2 sb_vec complete inputs=38 all-ok ce8f896109c4
 outcome stack.c linux O2 sb_vtouch complete inputs=16 all-ok ce8f896109c4
 outcome stack.c linux O2 sb_walk complete inputs=42 all-ok ce8f896109c4
-outcome stack.c linux O2 sc_below complete inputs=16 all-ok ce8f896109c4
+outcome stack.c linux O2 sc_below complete/not-run inputs=16 all-ok ce8f896109c4
 outcome stack.c linux O2 sc_ret64 complete inputs=16 all-ok ce8f896109c4
 outcome stack.c windows O0 sa_caller_first complete inputs=38 all-ok ce8f896109c4
 outcome stack.c windows O0 sa_far_member complete inputs=42 all-ok ce8f896109c4

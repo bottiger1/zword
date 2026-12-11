@@ -404,6 +404,14 @@ The code often allows more than one return type: a value left in `rax` may be a 
 - **inferred**: the code allows several types and the callers in the image pick one (return-types layer): `void` when no call site reads the result registers (`no caller reads RAX, RDX or XMM0`; only `XMM0` where the text shows nothing in `rax`) or only the loader's lifecycle arrays reach the function, an integer when every read is of RAX or RDX and the text shows a value in `rax`, `double` when every read is of XMM0, XMM1 or ST0 and `xmm0` may hold one.
 - **unknown**: nothing picks one (no callers in the image, its address is taken, the callers read both, or hand it on).
 
+What the code does not decide, whatever the text shows, is never proven:
+- A value a compiler makes even when nothing reads it is no result: a load (`void v(volatile int *p) { (void)*p; }` is `mov eax, [rdi]; ret`, as `int` is), an atomic or exchanging access, or a read of a counter, a random number or a port (`return_uses::kept_for_its_effect`). The evidence is `RAX, or void`.
+- A partial body proves no type: the evidence starts with `partial:` and the first reason.
+- A call whose prototype returns a `float` or `double` leaves its result in `xmm0` (`RAX from strtod(), or XMM0 from strtod()` where the text returns what `rax` holds).
+- Under System V a function that never names `xmm0` may return its first floating-point argument where some path from the entry to a return makes no call that may change `xmm0` (`void, or its first double argument unchanged`).
+- Code below the entry, or at a 16-byte boundary after `int3` padding, is another function's, whether a table names it or not: what it sets for its return is that function's.
+- A function that never returns has the same code whatever it declares: `// return type: unknown (never returns)`, and the header is marked `/*?*/`.
+
 An inferred or unknown return type is no error in the body: the function keeps its status. Where `xmm0` may hold a result the text does not show, or the callers say `void` of a value the text shows, the declaration claims no type (`/*?*/ uint64_t f(...)`, `/*?*/ void f(...)`), each return showing a value is marked (`return /*?*/ v1;`), and a line before the declaration says what the type rests on:
 
 - `// return type: inferred void (no caller reads RAX, RDX or XMM0)`
