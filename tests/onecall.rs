@@ -8203,6 +8203,41 @@ fn a_loaded_type_of_a_name_two_classes_have_is_tied_by_its_code() {
     }
 }
 
+/// `tests/fixtures/class_anon` (see its README), `fold.so`: two classes
+/// of one name in an anonymous namespace, one described by the debug
+/// information, whose member functions share code through identical-code
+/// folding. A loaded type whose code is also the other class's is tied to
+/// neither: both structures are inferred.
+#[test]
+fn a_loaded_type_whose_code_is_folded_with_a_namesake_is_tied_to_neither() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_anon");
+    let bytes = fs::read(dir.join("fold.so")).unwrap();
+    let cold = Cold::new("onecall-class-fold", &bytes);
+    let store = cold.store("store");
+    let debug = dir.join("fold.debug");
+    ok(&store, &["import", cold.path.as_str()]);
+    let loaded = ok(
+        &store,
+        &["types-load", &cold.binary_id, debug.to_str().unwrap()],
+    );
+    assert_eq!(loaded["status"], "applied", "{loaded}");
+    sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+    let shared = "// (anonymous namespace)::An: 2 classes of the image have its name, and the code \
+                  of a member function of the loaded type (anonymous namespace)::An is also \
+                  another class's (one of that name, or a body the linker folded), so its \
+                  addresses do not tie it to this one; its structure is inferred";
+    assert_eq!(header.matches(shared).count(), 2, "{header}");
+    assert!(!header.contains("gives its layout"), "{header}");
+    // The class of `int lo, hi` keeps its inferred fields.
+    assert!(
+        header.split("\n};").any(|block| {
+            block.contains("uint32_t field_8;") && block.contains("uint32_t field_c;")
+        }),
+        "{header}"
+    );
+}
+
 /// `tests/fixtures/class_fields` (see its README): one structure per
 /// class, from the fields all of its methods (and its bases' and derived
 /// classes') use through `this`, on ELF and on PE.

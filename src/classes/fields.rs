@@ -75,6 +75,10 @@ const MAX_DEPTH: usize = 32;
 const MAX_HEADER_LINE: usize = 4096;
 /// Models whose structures one process keeps.
 const MAX_FAMILIES: usize = 4;
+/// Classes below one looked through to tell whether a body serves one
+/// class and those derived from it ([`Family::folded`]); past it the body
+/// counts as folded.
+const MAX_FOLD_DESCENDANTS: usize = 4096;
 
 const NOTE: &str = "The structure of the class of `this` is inferred: each field is a load or \
     store the methods of the class (and of its bases) make at that offset through `this`, with the narrowest width seen \
@@ -1257,6 +1261,8 @@ struct Family {
     own: Mutex<HashMap<usize, Slot<Arc<Accesses>>>>,
     /// The classes of each name ([`Family::namesakes`]).
     by_name: OnceLock<HashMap<String, Vec<usize>>>,
+    /// The classes a symbol names each function a member of.
+    named: OnceLock<HashMap<u64, Vec<usize>>>,
     /// What the loaded types of one annotation revision say of each class
     /// ([`class_loaded`]), and each class's layout without the bases they
     /// lay out ([`shown_layout`]): every row of a class asks again.
@@ -1384,6 +1390,7 @@ fn family(
         names: struct_names(model),
         own: Mutex::default(),
         by_name: OnceLock::new(),
+        named: OnceLock::new(),
         loaded: Mutex::default(),
         shown: Mutex::default(),
         layouts: Mutex::default(),
@@ -1477,6 +1484,44 @@ impl Family {
             .get(&canonical_spelling(&self.model.classes[class].name, true))
             .cloned()
             .unwrap_or_else(|| vec![class])
+    }
+
+    /// Whether the code at `entry` serves classes of which none is a base
+    /// of all the others: a body the linker folded from methods of two
+    /// classes (their tables, or the symbols naming it, say so), which
+    /// ties a loaded type to neither.
+    fn folded(&self, entry: u64) -> bool {
+        let model = &self.model;
+        let named = self.named.get_or_init(|| {
+            let mut named: HashMap<u64, Vec<usize>> = HashMap::new();
+            for (index, class) in model.classes.iter().enumerate() {
+                for &(address, _) in &class.methods {
+                    named.entry(address).or_default().push(index);
+                }
+            }
+            named
+        });
+        let mut classes: BTreeSet<usize> =
+            named.get(&entry).into_iter().flatten().copied().collect();
+        if let Some(held) = model.slot_functions.get(&entry) {
+            if held.len() >= crate::classes::MAX_HELD {
+                return true;
+            }
+            for &(table, _) in held {
+                match model.vtables[table].class {
+                    Some(class) => classes.insert(class),
+                    None => return true,
+                };
+            }
+        }
+        classes.len() > 1
+            && !classes.iter().any(|&candidate| {
+                let below = model.descendants(candidate, MAX_FOLD_DESCENDANTS);
+                below.len() < MAX_FOLD_DESCENDANTS
+                    && classes
+                        .iter()
+                        .all(|other| *other == candidate || below.contains(other))
+            })
     }
 
     /// The code of `class`'s methods: what its own tables hold and what
@@ -2309,8 +2354,9 @@ pub(crate) enum Loaded {
     Unconfirmed(KnownLayout),
     /// Loaded types of its name, none of which its member functions'
     /// addresses tie to this class, where several classes of the image
-    /// share the name (`count`) or the name has internal linkage.
-    Untied(Vec<String>, usize),
+    /// share the name (`count`) or the name has internal linkage; `true`
+    /// when one would but for an address another class's code shares.
+    Untied(Vec<String>, usize, bool),
 }
 
 impl Loaded {
@@ -2335,7 +2381,7 @@ impl Loaded {
                  linkage names spell it; its structure is inferred",
                 known.name, known.source
             ),
-            Loaded::Untied(names, count) => {
+            Loaded::Untied(names, count, shared) => {
                 let why = if *count > 1 {
                     format!("{count} classes of the image have its name")
                 } else {
@@ -2343,11 +2389,20 @@ impl Loaded {
                      it"
                     .to_owned()
                 };
-                format!(
-                    "// {class}: {why}, and the addresses of the member functions of the loaded \
-                     type {} do not tie it to this one; its structure is inferred",
-                    names.join(", ")
-                )
+                let names = names.join(", ");
+                let tie = if *shared {
+                    format!(
+                        "the code of a member function of the loaded type {names} is also another \
+                         class's (one of that name, or a body the linker folded), so its \
+                         addresses do not tie it to this one"
+                    )
+                } else {
+                    format!(
+                        "the addresses of the member functions of the loaded type {names} do not \
+                         tie it to this one"
+                    )
+                };
+                format!("// {class}: {why}, and {tie}; its structure is inferred")
             }
             Loaded::Unconfirmed(known) => format!(
                 "// {class}: the loaded type {} ({}) does not say the types of its template \
@@ -2442,6 +2497,10 @@ fn chosen_type(
     // anonymous namespace mangle alike), or one with internal linkage
     // that another unit may define again: only a loaded type whose member
     // functions' code is this class's and no namesake's is chosen.
+    //
+    // One of its addresses that is also a namesake's, or a body the
+    // linker folded from two classes' methods, ties it to no class: the
+    // other definition's code may be the one at that address.
     let namesakes = family.namesakes(class);
     if namesakes.len() > 1 || internal_linkage(class_name) {
         let mine = family.class_addresses(class);
@@ -2450,13 +2509,17 @@ fn chosen_type(
             .filter(|&&other| other != class)
             .flat_map(|&other| family.class_addresses(other))
             .collect();
+        let mut shared = false;
         let tied: Vec<KnownLayout> = found
             .iter()
             .filter(|known| {
-                known
+                let ours = known.addresses.iter().any(|address| mine.contains(address));
+                let theirs = known
                     .addresses
                     .iter()
-                    .any(|address| mine.contains(address) && !others.contains(address))
+                    .any(|&address| others.contains(&address) || family.folded(address));
+                shared |= ours && theirs;
+                ours && !theirs
             })
             .cloned()
             .collect();
@@ -2464,7 +2527,7 @@ fn chosen_type(
         names.sort();
         return Some(match tied.as_slice() {
             [one] => Ok(one.clone()),
-            [] => Err(Loaded::Untied(names, namesakes.len())),
+            [] => Err(Loaded::Untied(names, namesakes.len(), shared)),
             _ => Err(Loaded::Ambiguous(names)),
         });
     }
@@ -2549,18 +2612,31 @@ fn class_loaded(session: &Session<'_>, family: &Family, class: usize) -> Option<
     loaded
 }
 
-/// The store and annotation revision whose types an answer shows.
-type TypesKey = (std::path::PathBuf, u64);
+/// The annotation set whose types an answer shows. A set is one state of
+/// one store: another revision, or a store made again at the same path,
+/// is another set, so the key compares the set itself, not its path and
+/// revision number.
+#[derive(Clone, Default)]
+struct TypesKey(Option<Arc<crate::annotations::AnnotationSet>>);
 
-/// The store and revision of the annotations whose types the answer
-/// shows; None when it shows none (no loaded type is then used).
+impl PartialEq for TypesKey {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(mine), Some(theirs)) => Arc::ptr_eq(mine, theirs),
+            _ => false,
+        }
+    }
+}
+
+/// The annotations whose types the answer shows; None when it shows none
+/// (no loaded type is then used).
 fn types_revision(session: &Session<'_>) -> Option<TypesKey> {
     if !session.annotations_shown.get() || !session.types_shown.get() {
         return None;
     }
     crate::annotations::load(session.root, session.binary_id)
         .ok()
-        .map(|set| (session.root.to_path_buf(), set.revision()))
+        .map(|set| TypesKey(Some(set)))
 }
 
 /// The layout of `class` as the text shows it: without the bases the
