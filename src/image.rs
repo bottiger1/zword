@@ -3327,10 +3327,34 @@ impl Image {
         } else {
             None
         };
+        // Data directory 6, IMAGE_DIRECTORY_ENTRY_DEBUG.
+        let debug_directory = if directories > 6 && optional.len() >= 168 {
+            let rva = u32::from_le_bytes(optional[160..164].try_into().ok()?);
+            let size = u32::from_le_bytes(optional[164..168].try_into().ok()?);
+            (rva != 0 && size != 0).then(|| {
+                let start = image_base.wrapping_add(u64::from(rva));
+                start..start.wrapping_add(u64::from(size))
+            })
+        } else {
+            None
+        };
+        // Data directory 10, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG.
+        let load_config = if directories > 10 && optional.len() >= 200 {
+            let rva = u32::from_le_bytes(optional[192..196].try_into().ok()?);
+            let size = u32::from_le_bytes(optional[196..200].try_into().ok()?);
+            (rva != 0 && size != 0).then(|| {
+                let start = image_base.wrapping_add(u64::from(rva));
+                start..start.wrapping_add(u64::from(size))
+            })
+        } else {
+            None
+        };
         Some(crate::decompile::return_uses::PeLayout {
             image_base,
             exception_directory,
             base_relocations,
+            debug_directory,
+            load_config,
         })
     }
 

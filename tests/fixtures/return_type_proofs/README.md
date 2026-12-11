@@ -24,6 +24,8 @@ proven return type, except the counter-cases at the end.
 | | `heard` | a call's float result plus a time, stored, left in XMM0 | the same under XMM0 |
 | `wrap.dll` | 0x180001000 | `jmp [__imp_puts]` | a `void` wrapper that tail-calls `puts` is the import stub's jump, which takes the import's name and prototype |
 | `leaf.dll` | `install` | a store, then a jump to a leaf at a 4-byte boundary after `int3` (MSVC `/O1`), with no unwind entry | the leaf sets RAX for its own return |
+| `adjacent.dll` | `vi` | two stores, then `jmp` to the very next address, where the linker placed the leaf `zz_geti` (no `int3` between) | the leaf sets RAX for its own return |
+| `pair_gcc.so` (gcc 13.3) | `r_ll`, `r_dd` | `lea rax, ...; lea rdx, ...; ret`, and `mulsd xmm1; addsd xmm0; ret` | System V returns `struct { long a, b; }` in RAX:RDX and `struct { double x, y; }` in XMM0:XMM1; the text shows one register |
 | `hidden_elf.so` (assembled) | `make` | `mov rcx, rdi; ...; call blend; mov rax, rcx; ret` | a result returned in memory, its pointer kept in RCX across a leaf the IR does not summarize: the text shows no value, yet RAX holds one |
 
 Counter-cases, proven: `k_comp` in `keep_gcc.so` (a double computed for
@@ -35,3 +37,15 @@ pointer). `plus1` and `twice` in `stored.dll` (values computed for the
 return alone) and `say_twice` in `wrap.dll` (the import's prototype, for a
 function with returns of its own) are proven too. In `inf_gcc.so` the callers decide: `inc` is inferred integer
 and `hd` inferred double.
+In `pair_gcc.so`, `r_l`, `r_div` (RDX written by `cqo` and `idiv`) and
+`r_d` (XMM1 stored) return one register and are proven.
+
+`crt.dll` (cl `/MD /LD`) and `crt_mt.exe` (cl `/MT`) are built from
+`crt.c`, whose functions the C runtime calls from `.CRT$XCU` (`_initterm`),
+`.CRT$XIU` (`_initterm_e`), `atexit` and `_onexit`. Proven by registration:
+`xc_void`, `reg`, `ax_void` (`void (*)(void)`), `xi_load` and `ox_load`
+(`int (*)(void)`); the debug directory's POGO section list and the load
+configuration's volatile metadata hold their addresses only to describe
+the image. `xc_int`, an `int` function cast into the `void` table, keeps
+the result its code computes, and `xc_called`, also called directly, is
+inferred from its callers. Addresses are in `tests/onecall.rs`.

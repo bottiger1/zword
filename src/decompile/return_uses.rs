@@ -334,6 +334,128 @@ pub struct PeLayout {
     /// The base relocation directory, whose page addresses are no
     /// references.
     pub base_relocations: Option<Range<u64>>,
+    /// The debug directory, whose POGO record lists the linker's section
+    /// contributions ([`section_contribution_words`]).
+    pub debug_directory: Option<Range<u64>>,
+    /// The load configuration directory, whose volatile metadata lists
+    /// instructions ([`section_contribution_words`]).
+    pub load_config: Option<Range<u64>>,
+}
+
+/// `IMAGE_DEBUG_TYPE_POGO`.
+const DEBUG_TYPE_POGO: u32 = 13;
+/// Section contributions one POGO record lists at most.
+const MAX_CONTRIBUTIONS: usize = 1 << 16;
+
+/// Offset of `VolatileMetadataPointer` in `IMAGE_LOAD_CONFIG_DIRECTORY64`.
+const VOLATILE_METADATA_FIELD: usize = 0x100;
+/// Rows of a volatile metadata table one index reads.
+const MAX_VOLATILE_ROWS: u64 = 1 << 22;
+
+/// The addresses of the PE data words the linker writes only to describe
+/// the image's code and sections, never to call or read through:
+/// - the relative virtual addresses of the POGO records of the debug
+///   directory: the list of the COFF sections it merged, a signature
+///   (`PGU`, `PGI`, `LTCG`, or none) then rows of `(rva, size, name)`, each
+///   name NUL-terminated and padded to four bytes, saying which bytes a
+///   section (`.text$mn`, `.CRT$XCU`) covers. A record that does not parse
+///   to its end gives none.
+/// - the volatile metadata the load configuration points to
+///   (`IMAGE_VOLATILE_METADATA`: its size, a version, then the RVA and size
+///   of an access table and of a range table): the access table's RVAs of
+///   instructions that make volatile accesses, and the starts of the range
+///   table's `(rva, size)` rows. Such an instruction may be a function's
+///   first one.
+fn section_contribution_words(data: &[(u64, Vec<u8>)], pe: &PeLayout) -> HashSet<u64> {
+    let mut words = HashSet::new();
+    let bytes_at = |address: u64, length: u64| -> Option<&[u8]> {
+        data.iter().find_map(|(start, bytes)| {
+            let offset = usize::try_from(address.checked_sub(*start)?).ok()?;
+            bytes.get(offset..offset.checked_add(usize::try_from(length).ok()?)?)
+        })
+    };
+    let read = |bytes: &[u8], at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    if let Some(config) = pe.load_config.clone()
+        && let Some(header) = bytes_at(config.start, 4)
+        && let Some(size) = read(header, 0)
+        && size as usize >= VOLATILE_METADATA_FIELD + 8
+        && config.end - config.start >= VOLATILE_METADATA_FIELD as u64 + 8
+        && let Some(field) = bytes_at(config.start + VOLATILE_METADATA_FIELD as u64, 8)
+        && let Ok(field) = <[u8; 8]>::try_from(field)
+        && let metadata = u64::from_le_bytes(field)
+        && metadata != 0
+        && let Some(header) = bytes_at(metadata, 24)
+        && read(header, 0).is_some_and(|size| size >= 24)
+    {
+        // (table at, table size, row size)
+        for (at, row) in [(8usize, 4u64), (16, 8)] {
+            let (Some(rva), Some(size)) = (read(header, at), read(header, at + 4)) else {
+                continue;
+            };
+            let size = u64::from(size);
+            if rva == 0 || size % row != 0 || size / row > MAX_VOLATILE_ROWS {
+                continue;
+            }
+            let start = pe.image_base.wrapping_add(u64::from(rva));
+            if bytes_at(start, size).is_some() {
+                words.extend((0..size / row).map(|index| start + index * row));
+            }
+        }
+    }
+    let Some(directory) = pe.debug_directory.clone() else {
+        return words;
+    };
+    let mut entry = directory.start;
+    while entry.saturating_add(28) <= directory.end {
+        let Some(record) = bytes_at(entry, 28) else {
+            break;
+        };
+        entry += 28;
+        let (Some(kind), Some(size), Some(rva)) =
+            (read(record, 12), read(record, 16), read(record, 20))
+        else {
+            break;
+        };
+        if kind != DEBUG_TYPE_POGO || rva == 0 || size < 4 {
+            continue;
+        }
+        let start = pe.image_base.wrapping_add(u64::from(rva));
+        let Some(body) = bytes_at(start, u64::from(size)) else {
+            continue;
+        };
+        let mut found = Vec::new();
+        let mut at = 4usize;
+        let mut whole = true;
+        while at < body.len() {
+            let name = at + 8;
+            let Some(length) = body
+                .get(name..)
+                .and_then(|rest| rest.iter().position(|&byte| byte == 0))
+            else {
+                whole = false;
+                break;
+            };
+            if read(body, at).is_none() || found.len() >= MAX_CONTRIBUTIONS {
+                whole = false;
+                break;
+            }
+            found.push(start + at as u64);
+            at = (name + length + 1).next_multiple_of(4);
+            // Trailing zero padding ends the record.
+            if body
+                .get(at..)
+                .is_some_and(|rest| rest.iter().all(|&byte| byte == 0))
+            {
+                break;
+            }
+        }
+        if whole {
+            words.extend(found);
+        }
+    }
+    words
 }
 
 /// Unwind records one index reads past the exception directory's rows.
@@ -662,6 +784,7 @@ fn registrations(
         }
     }
     let directories = [&pe.exception_directory, &pe.base_relocations];
+    let contributions = section_contribution_words(data, pe);
     let mut block = |value: u64| {
         for (index, &(first, last, ..)) in tables.iter().enumerate() {
             if value >= first && value < last {
@@ -676,11 +799,13 @@ fn registrations(
             if let Some(word) = bytes.get(offset..offset + 8) {
                 block(u64::from_le_bytes(word.try_into().expect("eight bytes")));
             }
-            if !directories.iter().any(|directory| {
-                directory
-                    .as_ref()
-                    .is_some_and(|range| range.contains(&address))
-            }) {
+            if !contributions.contains(&address)
+                && !directories.iter().any(|directory| {
+                    directory
+                        .as_ref()
+                        .is_some_and(|range| range.contains(&address))
+                })
+            {
                 let rva =
                     u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("four bytes"));
                 block(pe.image_base.wrapping_add(u64::from(rva)));
@@ -1053,7 +1178,10 @@ impl CallerIndex {
                 }
             }
         }
-        let ranges_only = pe.map(|pe| pe_range_words(data, pe)).unwrap_or_default();
+        let mut ranges_only = pe.map(|pe| pe_range_words(data, pe)).unwrap_or_default();
+        if let Some(pe) = pe {
+            ranges_only.extend(section_contribution_words(data, pe));
+        }
         for (start, bytes) in data {
             let mut offset = 0usize;
             while offset + 4 <= bytes.len() {
@@ -2038,6 +2166,42 @@ pub(crate) fn lifted_kept_for_its_effect(insn: &crate::ir::InstructionIr) -> boo
 /// RAX. An instruction that does not decode, or a pass that does not settle,
 /// gives the conservative answer: the function may return a value.
 pub(crate) fn writes_dedicated_result(ir: &FunctionIr) -> bool {
+    dedicated_write(ir, Register::RAX, false)
+}
+
+/// Under System V, the second register of a two-register result that some
+/// return hands back: an instruction that names RDX (or XMM1) as its
+/// destination and whose value only a return observes
+/// ([`writes_dedicated_result`]'s analysis, counting any explicit write,
+/// loads included). `struct { long a, b; }` is returned in RAX:RDX and
+/// `struct { double x, y; }` in XMM0:XMM1; a function returning one
+/// register leaves no such write. The conservative answer is the pair.
+pub(crate) fn second_result_register(ir: &FunctionIr) -> Option<&'static str> {
+    if dedicated_write(ir, Register::RDX, true) {
+        Some("RAX:RDX")
+    } else if dedicated_write(ir, Register::ZMM1, true) {
+        Some("XMM0:XMM1")
+    } else {
+        None
+    }
+}
+
+/// Whether some return hands back a value an instruction wrote to RAX or
+/// XMM0 for that return alone, loads included: code compiled from a
+/// function with a result. A function registered with the C runtime as
+/// `void (*)(void)` (a cast in a startup table) keeps the result its code
+/// computes.
+pub(crate) fn writes_result_for_return(ir: &FunctionIr) -> bool {
+    dedicated_write(ir, Register::RAX, true) || dedicated_write(ir, Register::ZMM0, true)
+}
+
+/// Whether some return hands back a value an instruction wrote to `target`
+/// (a full register) for that return alone: the analysis of
+/// [`writes_dedicated_result`]. `any`: every instruction that names the
+/// register as its destination is a candidate, not only the register
+/// operations listed there.
+fn dedicated_write(ir: &FunctionIr, target: Register, any: bool) -> bool {
+    let vector = target.is_zmm();
     #[derive(Clone, Copy, Default)]
     struct Step {
         reads: bool,
@@ -2079,14 +2243,14 @@ pub(crate) fn writes_dedicated_result(ir: &FunctionIr) -> bool {
             let mut step = Step::default();
             let info = factory.info(&instruction);
             for used in info.used_registers() {
-                if used.register().full_register() != Register::RAX {
+                if used.register().full_register() != target {
                     continue;
                 }
                 match used.access() {
                     OpAccess::Read | OpAccess::CondRead => step.reads = true,
                     OpAccess::Write => {
                         step.writes = true;
-                        step.kills |= matches!(used.register().size(), 4 | 8);
+                        step.kills |= vector || matches!(used.register().size(), 4 | 8);
                     }
                     OpAccess::CondWrite => step.writes = true,
                     OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
@@ -2137,62 +2301,71 @@ pub(crate) fn writes_dedicated_result(ir: &FunctionIr) -> bool {
             });
             // A load is not one: a volatile or atomic read whose value
             // nothing uses is still made ([`kept_for_its_effect`]).
-            step.candidate = step.writes
-                && register_only
-                && !kept_for_its_effect(&instruction)
-                && instruction.op_count() > 0
+            let names = instruction.op_count() > 0
                 && instruction.op0_kind() == OpKind::Register
-                && instruction.op0_register().full_register() == Register::RAX
-                && !instruction.has_lock_prefix()
-                && matches!(
-                    instruction.mnemonic(),
-                    Mnemonic::Mov
-                        | Mnemonic::Movzx
-                        | Mnemonic::Movsx
-                        | Mnemonic::Movsxd
-                        | Mnemonic::Lea
-                        | Mnemonic::Xor
-                        | Mnemonic::Or
-                        | Mnemonic::And
-                        | Mnemonic::Add
-                        | Mnemonic::Sub
-                        | Mnemonic::Shl
-                        | Mnemonic::Shr
-                        | Mnemonic::Sar
-                        | Mnemonic::Neg
-                        | Mnemonic::Not
-                        | Mnemonic::Inc
-                        | Mnemonic::Dec
-                        | Mnemonic::Imul
-                        | Mnemonic::Sete
-                        | Mnemonic::Setne
-                        | Mnemonic::Setb
-                        | Mnemonic::Setae
-                        | Mnemonic::Setbe
-                        | Mnemonic::Seta
-                        | Mnemonic::Setl
-                        | Mnemonic::Setge
-                        | Mnemonic::Setle
-                        | Mnemonic::Setg
-                        | Mnemonic::Sets
-                        | Mnemonic::Setns
-                        | Mnemonic::Seto
-                        | Mnemonic::Setno
-                        | Mnemonic::Setp
-                        | Mnemonic::Setnp
-                        | Mnemonic::Cmove
-                        | Mnemonic::Cmovne
-                        | Mnemonic::Cmovb
-                        | Mnemonic::Cmovae
-                        | Mnemonic::Cmovbe
-                        | Mnemonic::Cmova
-                        | Mnemonic::Cmovl
-                        | Mnemonic::Cmovge
-                        | Mnemonic::Cmovle
-                        | Mnemonic::Cmovg
-                        | Mnemonic::Cmovs
-                        | Mnemonic::Cmovns
-                );
+                && instruction.op0_register().full_register() == target;
+            let call = matches!(
+                instruction.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            );
+            step.candidate = if any {
+                step.writes && names && !call
+            } else {
+                step.writes
+                    && register_only
+                    && !kept_for_its_effect(&instruction)
+                    && names
+                    && !instruction.has_lock_prefix()
+                    && matches!(
+                        instruction.mnemonic(),
+                        Mnemonic::Mov
+                            | Mnemonic::Movzx
+                            | Mnemonic::Movsx
+                            | Mnemonic::Movsxd
+                            | Mnemonic::Lea
+                            | Mnemonic::Xor
+                            | Mnemonic::Or
+                            | Mnemonic::And
+                            | Mnemonic::Add
+                            | Mnemonic::Sub
+                            | Mnemonic::Shl
+                            | Mnemonic::Shr
+                            | Mnemonic::Sar
+                            | Mnemonic::Neg
+                            | Mnemonic::Not
+                            | Mnemonic::Inc
+                            | Mnemonic::Dec
+                            | Mnemonic::Imul
+                            | Mnemonic::Sete
+                            | Mnemonic::Setne
+                            | Mnemonic::Setb
+                            | Mnemonic::Setae
+                            | Mnemonic::Setbe
+                            | Mnemonic::Seta
+                            | Mnemonic::Setl
+                            | Mnemonic::Setge
+                            | Mnemonic::Setle
+                            | Mnemonic::Setg
+                            | Mnemonic::Sets
+                            | Mnemonic::Setns
+                            | Mnemonic::Seto
+                            | Mnemonic::Setno
+                            | Mnemonic::Setp
+                            | Mnemonic::Setnp
+                            | Mnemonic::Cmove
+                            | Mnemonic::Cmovne
+                            | Mnemonic::Cmovb
+                            | Mnemonic::Cmovae
+                            | Mnemonic::Cmovbe
+                            | Mnemonic::Cmova
+                            | Mnemonic::Cmovl
+                            | Mnemonic::Cmovge
+                            | Mnemonic::Cmovle
+                            | Mnemonic::Cmovg
+                            | Mnemonic::Cmovs
+                            | Mnemonic::Cmovns
+                    )
+            };
             list.push(step);
             if end != End::Falls {
                 break;

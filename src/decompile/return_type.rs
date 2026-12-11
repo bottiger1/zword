@@ -78,14 +78,18 @@ impl Claim {
 
 /// The C runtime alone calls the function, as `void (*)(void)`
 /// (`return_uses::Registration`), every jump to its entry is its own, every
-/// exit is recovered and the image documents no prototype for it: what its
-/// exits leave is no result ([`forget_result`]).
+/// exit is recovered, no exit hands back a value the code wrote for it
+/// alone (an `int` function cast into a startup table) and the image
+/// documents no prototype for it: what its exits leave is no result
+/// ([`forget_result`]).
 pub(crate) fn registered_void(
     function: &Function,
+    ir: &FunctionIr,
     callees: &dyn CalleeSource,
     answer: &UnreadResult,
 ) -> bool {
     registration(function, answer) == Some(RegisteredAs::Void)
+        && !super::return_uses::writes_result_for_return(ir)
         && !function.blocks.iter().any(|block| match &block.term {
             Terminator::Unrecovered { .. } => true,
             Terminator::IndirectJump { targets, .. } => targets.is_empty(),
@@ -227,7 +231,7 @@ pub(crate) fn classify(
     let registered = answer
         .and_then(|answer| Some((registration(function, answer)?, registered_evidence(answer))));
     if let Some((RegisteredAs::Void, evidence)) = &registered
-        && answer.is_some_and(|answer| registered_void(function, callees, answer))
+        && answer.is_some_and(|answer| registered_void(function, ir, callees, answer))
     {
         return Some(Claim::proven_by(evidence.clone()));
     }
@@ -393,11 +397,35 @@ pub(crate) fn classify(
     // Code below the entry, or past the padding between two functions, is
     // another function's as well, whether or not a table names it (a
     // leaf with no unwind entry the function jumps to).
+    // Code entered only by one forward unconditional jump may be another
+    // function as well: a linker places a function right after one whose
+    // size is a multiple of the alignment, with no padding between, and
+    // the graph follows a tail jump there.
+    let jumped_only = |start: u64| {
+        let mut preds = ir
+            .blocks
+            .iter()
+            .filter(|block| block.successors.contains(&start));
+        let (Some(pred), None) = (preds.next(), preds.next()) else {
+            return false;
+        };
+        pred.successors.len() == 1
+            && pred.instructions.last().is_some_and(|last| {
+                last.address < start
+                    && last.effects.iter().any(|effect| {
+                        matches!(effect, Effect::Branch {
+                            target: ControlTarget::Direct { address },
+                            condition: None,
+                        } if *address == start)
+                    })
+            })
+    };
     let shared = ir.blocks.iter().any(|block| {
         block.start != ir.entry
             && (called.contains(&block.start)
                 || block.start < ir.entry
                 || callees.after_padding(block.start)
+                || jumped_only(block.start)
                 || matches!(
                     callees.start(block.start),
                     Some(super::calls::Start::Function | super::calls::Start::Go)
@@ -431,13 +459,25 @@ pub(crate) fn classify(
         || (shown
             && !returns_a_stored_value(function)
             && super::return_uses::writes_dedicated_result(ir));
-    if !unrendered && !shared && ((integer_proof && !shows_float) || (certain && !shows_integer)) {
+    // System V returns a two-register result in RAX:RDX or XMM0:XMM1: a
+    // second register written for the return alone leaves the type open
+    // (the text shows one register).
+    let pair = if function.sysv_float_returns {
+        super::return_uses::second_result_register(ir)
+    } else {
+        None
+    };
+    if !unrendered
+        && !shared
+        && pair.is_none()
+        && ((integer_proof && !shows_float) || (certain && !shows_integer))
+    {
         return Some(Claim::proven());
     }
     // RAX holding a value the IR does not model at a return (a register
     // a call clobbered, copied there) is no `void`: the text shows none.
     let hidden = !shown && rax_unknown(function);
-    if !unrendered && !shown && !hidden && double == Double::No {
+    if !unrendered && !shown && !hidden && pair.is_none() && double == Double::No {
         return Some(Claim::proven());
     }
     // What the callers say, every way in being known.
@@ -498,7 +538,7 @@ pub(crate) fn classify(
             "a floating-point result the text does not show".to_owned()
         }
         Double::No if shared && ty.is_none() => {
-            "RAX as code another function starts at leaves it".to_owned()
+            "RAX as code another function may start at leaves it".to_owned()
         }
         // RAX shows a value no write sets for the return alone: a result,
         // or one left there (a load, a copy the function also used).
@@ -516,6 +556,11 @@ pub(crate) fn classify(
         Double::CallLeft(evidence) => evidence.clone(),
         Double::Value => "XMM0 may hold a double result".to_owned(),
     };
+    let allows = match pair {
+        Some(pair) if allows.is_empty() => format!("{pair} may hold a two-register result"),
+        Some(pair) => format!("{pair} may hold a two-register result; {allows}"),
+        None => allows,
+    };
     let evidence = match (allows.is_empty(), callers.is_empty()) {
         (false, false) => format!("{allows}; {callers}"),
         (false, true) => allows,
@@ -530,7 +575,7 @@ pub(crate) fn classify(
     // say `void` of a value the text shows, the text claims no type and
     // says why. A value in RAX and nothing else the text already shows as
     // what it is (`uint64_t`, the convention's register).
-    if double == Double::No && !unread && !hidden {
+    if double == Double::No && !unread && !hidden && pair.is_none() {
         return Some(Claim {
             stored,
             line: None,

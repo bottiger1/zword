@@ -208,6 +208,8 @@ fn a_pe_relative_address_takes_it_outside_the_exception_directory() {
         image_base: base,
         exception_directory: directory,
         base_relocations: None,
+        debug_directory: None,
+        load_config: None,
     };
     let data = vec![(base + 0x3000, rva.to_le_bytes().to_vec())];
     let code = || code(base + 0x1000, &[0x31, 0xc0, 0xc3], &[]);
@@ -240,6 +242,8 @@ fn pe_unwind_records_and_exception_ranges_take_no_address() {
         image_base: base,
         exception_directory: Some(base + 0x3000..base + 0x3018),
         base_relocations: None,
+        debug_directory: None,
+        load_config: None,
     };
     let f = 0x1100_u32;
     let handler = 0x1150_u32;

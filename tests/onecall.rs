@@ -2840,7 +2840,7 @@ fn return_types_the_code_leaves_open_are_not_proven() {
             &[(
                 "vi",
                 "unknown",
-                "RAX as code another function starts at leaves it",
+                "RAX as code another function may start at leaves it",
             )],
         ),
         (
@@ -2876,6 +2876,28 @@ fn return_types_the_code_leaves_open_are_not_proven() {
             ],
         ),
         ("leaf.dll", &[("install", "unknown", "RAX")]),
+        (
+            "adjacent.dll",
+            &[(
+                "vi",
+                "unknown",
+                "RAX as code another function may start at leaves it",
+            )],
+        ),
+        (
+            "pair_gcc.so",
+            &[
+                ("r_ll", "unknown", "RAX:RDX may hold a two-register result"),
+                (
+                    "r_dd",
+                    "unknown",
+                    "XMM0:XMM1 may hold a two-register result",
+                ),
+                ("r_l", "proven", ""),
+                ("r_div", "proven", ""),
+                ("r_d", "proven", ""),
+            ],
+        ),
         (
             "hidden_elf.so",
             &[(
@@ -2914,6 +2936,68 @@ fn return_types_the_code_leaves_open_are_not_proven() {
         text.contains("// return type: unknown (never returns)\n/*?*/ void n_int("),
         "{text}"
     );
+}
+
+/// `tests/fixtures/return_type_proofs/crt.dll` and `crt_mt.exe` (see its
+/// README), built by cl as a /MD DLL and a /MT EXE: the functions of the
+/// real startup tables and those given to `atexit` and `_onexit` have the
+/// registered type, though the debug directory's section list and the load
+/// configuration's volatile metadata hold their addresses. An `int`
+/// function cast into the `void` table keeps the result its code computes,
+/// and one also called directly is left to its callers.
+#[test]
+fn functions_in_real_startup_tables_have_the_registered_type() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/return_type_proofs");
+    for (file, base) in [
+        ("crt.dll", 0x1_8000_0000_u64),
+        ("crt_mt.exe", 0x1_4000_0000),
+    ] {
+        let cold = Cold::new(
+            &format!("onecall-return-type-proofs-{}", file.replace('.', "-")),
+            &fs::read(fixtures.join(file)).unwrap(),
+        );
+        let (exit_void, exit_int) = if base == 0x1_8000_0000 {
+            (0x1090, 0x10a0)
+        } else {
+            (0x1070, 0x10a0)
+        };
+        for (offset, status, evidence, header) in [
+            (0x1000, "proven", "void (*)(void) (_initterm)", "void sub_"),
+            (0x1010, "proven", "", "uint64_t sub_"),
+            (
+                0x1030,
+                "proven",
+                "int (*)(void) (_initterm_e)",
+                "uint64_t sub_",
+            ),
+            (0x1040, "inferred", "", "/*?*/ void sub_"),
+            (0x1050, "proven", "void (*)(void) (_initterm)", "void sub_"),
+            (exit_void, "proven", "void (*)(void) (atexit)", "void sub_"),
+            (
+                exit_int,
+                "proven",
+                "int (*)(void) (_onexit)",
+                "uint64_t sub_",
+            ),
+        ] {
+            let address = format!("{:#x}", base + offset);
+            let found = cold.cold("decompile", &[&address, "--quiet"]);
+            settled(&found);
+            let claim = &found["decompilation"]["return_type"];
+            assert_eq!(claim["status"], status, "{file} {address}: {found}");
+            let stated = claim["evidence"].as_str().unwrap_or_default();
+            if evidence.is_empty() {
+                assert!(!stated.contains("C runtime"), "{file} {address}: {found}");
+            } else {
+                assert!(stated.ends_with(evidence), "{file} {address}: {found}");
+            }
+            let text = found["pseudocode"].as_str().unwrap();
+            assert!(
+                text.lines().any(|line| line.starts_with(header)),
+                "{file} {address}: {text}"
+            );
+        }
+    }
 }
 
 /// `tests/fixtures/void_proofs/crt_registered.dll` (see its README): the

@@ -32,3 +32,7 @@ cp "$here/wrap.c" . && msvc /MD /LD wrap.c && cp wrap.dll "$out/"
 cp "$here/leaf.c" . && WINEDEBUG=-all "$CL" /nologo /O1 /GS- /LD leaf.c /link /noentry /nodefaultlib \
     && cp leaf.dll "$out/"
 gcc -shared -nostdlib -o "$out/hidden_elf.so" "$here/hidden_elf.s"
+cp "$here/adjacent.c" . && msvc /LD adjacent.c /link /noentry /nodefaultlib && cp adjacent.dll "$out/"
+gcc $F -o "$out/pair_gcc.so" "$here/pair.c"
+cp "$here/crt.c" . && msvc /MD /LD crt.c && cp crt.dll "$out/" \
+    && msvc /MT /DEXE /Fecrt_mt.exe crt.c && cp crt_mt.exe "$out/"
