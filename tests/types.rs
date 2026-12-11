@@ -179,7 +179,8 @@ fn types_only_import_takes_the_types_of_another_build_and_no_addresses() {
 /// each reference names the one its DIE is, in its own unit, in a unit
 /// with both and in a unit with the other. A reference by a declaration
 /// alone, which could be either, gives no signature, and in a type an
-/// unknown type; a declared type with one definition is used as before.
+/// unknown type, also in a unit that defines one of them; a declared type
+/// with one definition is used as before.
 #[test]
 fn references_to_types_of_one_name_follow_their_definitions() {
     let scratch = fixtures::Scratch::new("types-same-names");
@@ -199,7 +200,7 @@ fn references_to_types_of_one_name_follow_their_definitions() {
         text.contains(
             "struct Pick<64> names 2 different types, and a declaration does not say which: 1 \
              function (declared first) and 0 globals that name it only by a declaration were \
-             not loaded, and 1 type shows it as unknown"
+             not loaded, and 2 types show it as unknown"
         ),
         "{loaded}"
     );
@@ -227,6 +228,7 @@ fn references_to_types_of_one_name_follow_their_definitions() {
         ("0x11c0", "long int both_unsigned(struct Pick<64> *p)"),
         ("0x11e0", "long int solo(struct Solo *s)"),
         ("0x1200", "long int hold(struct Holder *h)"),
+        ("0x1210", "long int mixed(struct Mixed *m)"),
     ] {
         assert_eq!(signature(address).as_deref(), Some(decl), "{address}");
     }
@@ -241,6 +243,16 @@ fn references_to_types_of_one_name_follow_their_definitions() {
         "{decl}"
     );
     assert!(decl.contains("struct Solo *solo;"), "{decl}");
+    let mixed = run(&store, &["types", &id, "--name", "Mixed"]);
+    let decl = mixed["rows"][0]["decl"].as_str().unwrap_or_default();
+    assert!(decl.contains("struct Pick<64>#2 *i;"), "{decl}");
+    assert!(
+        decl.contains(
+            "/* struct Pick<64>: the debug information defines more than one type of this name */ \
+             *u;"
+        ),
+        "{decl}"
+    );
 }
 
 #[test]

@@ -1477,6 +1477,8 @@ struct Ctx<'a, 'l> {
     /// Names two or more definitions of the unit being resolved share
     /// (GCC names `T<64>` and `T<64u>` both `T<64>`).
     unit_dup: HashSet<NameRef>,
+    /// Names the unit being resolved defines (not anonymously).
+    unit_names: HashSet<NameRef>,
     /// Names the type expressions read since a mark refer to by a DIE that
     /// is no definition of the unit (a declaration, another unit's type).
     decl_hits: Vec<NameRef>,
@@ -1492,6 +1494,12 @@ type NameRef = (DefKind, String);
 /// Marks the name of a definition two of a unit share until its stored
 /// name is known: `name`, the marker and the definition's index.
 const UNIT_NAME_MARK: char = '\u{1}';
+
+/// Ends a name the unit defines where a reference names it by another DIE
+/// (a declaration, which may mean another type GCC names alike): it is
+/// that definition only if the definition is stored under the name
+/// ([`resolve_declared`]).
+const DECL_NAME_MARK: char = '\u{2}';
 
 /// Read DWARF debug information.
 pub fn read(
@@ -1569,6 +1577,7 @@ pub fn read(
         items_full: false,
         unit_defs: HashMap::new(),
         unit_dup: HashSet::new(),
+        unit_names: HashSet::new(),
         decl_hits: Vec::new(),
         type_hits: Vec::new(),
         func_hits: Vec::new(),
@@ -2520,7 +2529,12 @@ impl<'a, 'l> Ctx<'a, 'l> {
                             name = format!("{name}{UNIT_NAME_MARK}{i}");
                         }
                     }
-                    None => self.decl_hits.push((kind, name.clone())),
+                    None => {
+                        self.decl_hits.push((kind, name.clone()));
+                        if self.unit_names.contains(&(kind, name.clone())) {
+                            name.push(DECL_NAME_MARK);
+                        }
+                    }
                 }
                 Ty::Named { kind, name }
             }
@@ -2741,6 +2755,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
         // The unit's named definitions by DIE, and the names two share.
         self.unit_defs.clear();
         self.unit_dup.clear();
+        self.unit_names.clear();
         self.decl_hits.clear();
         self.memo.clear();
         let mut seen: HashSet<NameRef> = HashSet::new();
@@ -2753,6 +2768,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 self.unit_defs.entry(spec).or_insert(i);
             }
             let key = (rd.kind, rd.name.clone());
+            self.unit_names.insert(key.clone());
             if !seen.insert(key.clone()) {
                 self.unit_dup.insert(key);
             }
@@ -2993,10 +3009,19 @@ impl<'a, 'l> Ctx<'a, 'l> {
         // Store the definitions, those sharing a name first, and learn the
         // name each is stored under (`name#2` for a second definition of a
         // name): the unit's references to it name that.
+        // Those that name a type of the unit by a declaration come last:
+        // the name of each of the unit's definitions is known by then.
         let first_new = self.out.types.len();
         let mut stored: HashMap<String, String> = HashMap::new();
+        let mut placed: HashMap<NameRef, String> = HashMap::new();
+        let declared = |td: &TypeDef| def_names(td, &|name| name.ends_with(DECL_NAME_MARK));
         let mut order: Vec<usize> = (0..resolved.len()).collect();
-        order.sort_by_key(|&i| !resolved[i].name.contains(UNIT_NAME_MARK));
+        order.sort_by_key(|&i| {
+            (
+                declared(&resolved[i]),
+                !resolved[i].name.contains(UNIT_NAME_MARK),
+            )
+        });
         let mut resolved: Vec<Option<TypeDef>> = resolved.into_iter().map(Some).collect();
         for i in order {
             let Some(mut td) = resolved[i].take() else {
@@ -3006,20 +3031,31 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 continue;
             }
             rename_def(&mut td, &stored);
+            for f in &mut td.fields {
+                resolve_declared(&mut f.ty, &placed);
+            }
+            if let Some(t) = &mut td.target {
+                resolve_declared(t, &placed);
+            }
             let used = td.name.clone();
             if let Some((base, _)) = used.split_once(UNIT_NAME_MARK) {
                 td.name = base.to_owned();
             }
             let definition = !td.declaration_only && !td.anonymous;
+            let kind = td.kind;
             let hits = std::mem::take(&mut resolved_hits[i]);
             if let Some(at) = self.add_def(td, u, hits)
                 && definition
-                && self.out.types[at].name != used
             {
-                stored.insert(used, self.out.types[at].name.clone());
+                let name = self.out.types[at].name.clone();
+                placed.insert((kind, used.clone()), name.clone());
+                if name != used {
+                    stored.insert(used, name);
+                }
             }
         }
-        let unresolved = |name: &str| name.contains(UNIT_NAME_MARK);
+        let unresolved =
+            |name: &str| name.contains(UNIT_NAME_MARK) || name.ends_with(DECL_NAME_MARK);
         for at in first_new..self.out.types.len() {
             let td = &mut self.out.types[at];
             rename_def(td, &stored);
@@ -3033,6 +3069,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
         for (f, hits) in out_funcs.into_iter().zip(out_funcs_hits) {
             let mut f = f;
             rename_function(&mut f, &stored);
+            resolve_function(&mut f, &placed);
             if function_names(&f, &unresolved) {
                 self.out.problem(format!(
                     "function {}: a type its signature or variables name could not be told \
@@ -3057,6 +3094,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
         for (g, hits) in out_globals.into_iter().zip(out_globals_hits) {
             let mut g = g;
             rename_ty(&mut g.ty, &stored);
+            resolve_declared(&mut g.ty, &placed);
             if ty_names(&g.ty, &unresolved) {
                 self.out.problem(format!(
                     "global {}: its type could not be told from another of its name in the \
@@ -3153,8 +3191,19 @@ impl<'a, 'l> Ctx<'a, 'l> {
             if let Some(t) = &mut td.target {
                 unknown_named(t, &named);
             }
-            for name in names {
-                counts.entry(name).or_default().2 += 1;
+            // Counted where the type shows it as unknown: a reference
+            // the unit resolved to its own definition is not.
+            for (kind, name) in names {
+                let reason = ambiguous_reason(kind, &name);
+                let shows = |t: &Ty| {
+                    ty_any(
+                        t,
+                        &|t| matches!(t, Ty::Unknown { reason: r, .. } if *r == reason),
+                    )
+                };
+                if td.fields.iter().any(|f| shows(&f.ty)) || td.target.as_ref().is_some_and(shows) {
+                    counts.entry((kind, name)).or_default().2 += 1;
+                }
             }
         }
         let mut counts: Vec<_> = counts.into_iter().collect();
@@ -3397,6 +3446,83 @@ fn ty_names(t: &Ty, test: &dyn Fn(&str) -> bool) -> bool {
     }
 }
 
+/// Why a reference to `name` is Unknown where the read stored two or more
+/// definitions of it.
+fn ambiguous_reason(kind: DefKind, name: &str) -> String {
+    format!(
+        "{} {name}: the debug information defines more than one type of this name",
+        kind_word(kind)
+    )
+}
+
+/// Whether `t` or a type inside it is one `test` holds for.
+fn ty_any(t: &Ty, test: &dyn Fn(&Ty) -> bool) -> bool {
+    test(t)
+        || match t {
+            Ty::Pointer { to, .. } => ty_any(to, test),
+            Ty::Array { of, .. } => ty_any(of, test),
+            Ty::Qualified { ty, .. } => ty_any(ty, test),
+            Ty::Function(sig) => {
+                sig.ret.as_ref().is_some_and(|r| ty_any(r, test))
+                    || sig.params.iter().any(|p| ty_any(&p.1, test))
+            }
+            Ty::Named { .. } | Ty::Void | Ty::Base { .. } | Ty::Unknown { .. } => false,
+        }
+}
+
+/// Whether a field or the target of `td` names a type `test` holds.
+fn def_names(td: &TypeDef, test: &dyn Fn(&str) -> bool) -> bool {
+    td.fields.iter().any(|f| ty_names(&f.ty, test))
+        || td.target.as_ref().is_some_and(|t| ty_names(t, test))
+}
+
+/// Each name in `t` a declaration gave ([`DECL_NAME_MARK`]): the unit's
+/// definition of the name where that is stored under it (`placed`), else
+/// Unknown: a definition stored as `name#2` means the read holds another
+/// type of the name, which the declaration may mean.
+fn resolve_declared(t: &mut Ty, placed: &HashMap<NameRef, String>) {
+    match t {
+        Ty::Named { kind, name } => {
+            if let Some(base) = name.strip_suffix(DECL_NAME_MARK) {
+                let base = base.to_owned();
+                if placed.get(&(*kind, base.clone())) == Some(&base) {
+                    *name = base;
+                } else {
+                    *t = Ty::Unknown {
+                        reason: ambiguous_reason(*kind, &base),
+                        size: None,
+                    };
+                }
+            }
+        }
+        Ty::Pointer { to, .. } => resolve_declared(to, placed),
+        Ty::Array { of, .. } => resolve_declared(of, placed),
+        Ty::Qualified { ty, .. } => resolve_declared(ty, placed),
+        Ty::Function(sig) => {
+            if let Some(r) = &mut sig.ret {
+                resolve_declared(r, placed);
+            }
+            for p in &mut sig.params {
+                resolve_declared(&mut p.1, placed);
+            }
+        }
+        Ty::Void | Ty::Base { .. } | Ty::Unknown { .. } => {}
+    }
+}
+
+/// [`resolve_declared`] over `f`'s signature and variables.
+fn resolve_function(f: &mut Function, placed: &HashMap<NameRef, String>) {
+    if let Some(r) = &mut f.signature.ret {
+        resolve_declared(r, placed);
+    }
+    for p in &mut f.signature.params {
+        resolve_declared(&mut p.1, placed);
+    }
+    for v in f.params.iter_mut().chain(f.locals.iter_mut()) {
+        resolve_declared(&mut v.ty, placed);
+    }
+}
+
 /// Whether `f`'s signature or variables name a type `test` holds.
 fn function_names(f: &Function, test: &dyn Fn(&str) -> bool) -> bool {
     f.signature.ret.as_ref().is_some_and(|r| ty_names(r, test))
@@ -3419,11 +3545,7 @@ fn unknown_named(t: &mut Ty, test: &dyn Fn(DefKind, &str) -> bool) {
             if test(*kind, name) {
                 let base = name.split(UNIT_NAME_MARK).next().unwrap_or_default();
                 *t = Ty::Unknown {
-                    reason: format!(
-                        "{} {base}: the debug information defines more than one type of this \
-                         name",
-                        kind_word(*kind)
-                    ),
+                    reason: ambiguous_reason(*kind, base),
                     size: None,
                 };
             }
