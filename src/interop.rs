@@ -1203,7 +1203,18 @@ fn plan(
             );
         }
     }
-    // Names: one per address, one address per name.
+    // Names: one per address, one address per name. A name the file gives
+    // to several addresses (local symbols of several files, `.part.0`
+    // clones) is told apart by address: `name@0x<address>` at each.
+    let mut addresses_of: HashMap<&str, HashSet<u64>> = HashMap::new();
+    for (address, item) in &placed_items {
+        if let Item::Name { name, .. } = item {
+            addresses_of
+                .entry(name.as_str())
+                .or_default()
+                .insert(*address);
+        }
+    }
     let mut taken_by_file: HashMap<String, u64> = HashMap::new();
     let mut named: HashSet<u64> = HashSet::new();
     for (address, item) in &placed_items {
@@ -1217,12 +1228,23 @@ fn plan(
             continue;
         };
         let address = *address;
+        let repeated = addresses_of
+            .get(name.as_str())
+            .is_some_and(|all| all.len() > 1);
+        let original = name;
+        let told_apart;
+        let name = if repeated && !is_generated(name) {
+            told_apart = format!("{name}@{}", hex(address));
+            &told_apart
+        } else {
+            name
+        };
         let example = || json!({"address": hex(address), "name": name});
         if is_generated(name) || source.as_deref() == Some("DEFAULT") {
             skipped.add("generated", example);
             continue;
         }
-        if let Err(message) = annotations::validate_name(name) {
+        if let Err(message) = annotations::validate_symbol_name(name) {
             skipped.add(
                 "invalid",
                 || json!({"address": hex(address), "name": name, "why": message}),
@@ -1230,9 +1252,11 @@ fn plan(
             continue;
         }
         if !options.keep_observed
-            && observed
-                .get(&address)
-                .is_some_and(|known| known.iter().any(|(observed, _)| *observed == name.as_str()))
+            && observed.get(&address).is_some_and(|known| {
+                known
+                    .iter()
+                    .any(|(observed, _)| *observed == original.as_str())
+            })
         {
             skipped.add("same_as_observed", example);
             continue;
