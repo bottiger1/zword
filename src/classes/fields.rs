@@ -1729,6 +1729,16 @@ fn names(text: &str, name: &str) -> bool {
     })
 }
 
+/// The structure name the layer gives `class` (`Class_<name>`).
+pub(crate) fn struct_name(
+    session: &Session<'_>,
+    index: &FunctionIndex,
+    model: &Arc<ClassModel>,
+    class: usize,
+) -> Option<String> {
+    family(session, index, model)?.names.get(class).cloned()
+}
+
 /// The register [`apply`] shows as `this` of a class in the function at
 /// `entry` whose whole text is `lines`.
 pub(crate) fn class_register(
@@ -1777,20 +1787,20 @@ const MAX_GUESSED_CANDIDATES: usize = 16;
 /// `before` is the text the other layers showed, before this layer's
 /// changes: a parameter whose type they changed keeps it.
 ///
-/// Each parameter of `certain` (its number, from 1, and the class every
-/// caller passes an object of at offset 0, which the function calls a
-/// slot of that no base of the class has) is declared a pointer to the
-/// class's structure as well, unmarked.
+/// Without guesses only a proven `this` is typed: the class
+/// [`virtual_calls::proven_vtable_class`] gives at offset 0.
 ///
 /// With `readable` (the `--readable` view, `crate::decompile::guesses`),
 /// it also makes guesses, each marked `/*~*/` after the parameter:
-/// `this` of a function the model places in no class, when it stores the
-/// vtables of classes at offset 0 of it (the class every other one stored
-/// is a base of) or when the vtables of several unrelated classes hold it
-/// (the one whose fields more of its accesses fit than any other's; the
-/// others stay in the declaration's comment), and each parameter of
-/// `readable` (its number, from 1, and the class every caller passes an
-/// object of, at offset 0). The answer's `readable` counts them.
+/// `this` of a function the model places in a class without proof (its
+/// class, [`function_class`]), `this` of a function the model places in no
+/// class, when it stores the vtables of classes at offset 0 of it (the
+/// class every other one stored is a base of) or when the vtables of
+/// several unrelated classes hold it (the one whose fields more of its
+/// accesses fit than any other's; the others stay in the declaration's
+/// comment), and each parameter of `readable` (its number, from 1, and the
+/// class every caller passes an object of, at offset 0). The answer's
+/// `readable` counts them.
 pub(super) fn apply(
     session: &Session<'_>,
     entry: u64,
@@ -1799,23 +1809,15 @@ pub(super) fn apply(
     changed: &mut BTreeSet<usize>,
     hide_unused: bool,
     before: &[String],
-    certain: &[(u32, String)],
     readable: Option<&[(u32, String)]>,
 ) -> Option<Value> {
     if texts.len() != lines.len() {
         return None;
     }
-    let parameters: Vec<(u32, &str, Option<Candidate>)> = certain
+    let parameters: Vec<(u32, &str, Candidate)> = readable
+        .unwrap_or_default()
         .iter()
-        .map(|(parameter, class)| (*parameter, class.as_str(), None))
-        .chain(
-            readable
-                .unwrap_or_default()
-                .iter()
-                .map(|(parameter, class)| {
-                    (*parameter, class.as_str(), Some(Candidate::ParameterClass))
-                }),
-        )
+        .map(|(parameter, class)| (*parameter, class.as_str(), Candidate::ParameterClass))
         .collect();
     // Only a function whose first parameter is the register of `this`, or
     // with parameters to type, needs the class model.
@@ -1835,27 +1837,27 @@ pub(super) fn apply(
     let register = family.register;
     let mut typings = Vec::new();
     if header(lines, entry, register).is_some() {
-        match function_class(model, index, entry) {
-            Some((class, 0)) => typings.push(Typing {
+        if let Some((class, 0)) = virtual_calls::proven_vtable_class(model, entry) {
+            typings.push(Typing {
                 register,
                 name: "this",
                 class,
                 guess: None,
-            }),
-            Some(_) => {}
-            None if readable.is_some() => {
-                if let Some((class, guess)) =
-                    guessed_this(session, &family, model, index, entry, lines, register)
-                {
-                    typings.push(Typing {
-                        register,
-                        name: "this",
-                        class,
-                        guess: Some(guess),
-                    });
-                }
+            });
+        } else if readable.is_some() {
+            let guessed = match function_class(model, index, entry) {
+                Some((class, 0)) => Some((class, Candidate::InferredThis)),
+                Some(_) => None,
+                None => guessed_this(session, &family, model, index, entry, lines, register),
+            };
+            if let Some((class, guess)) = guessed {
+                typings.push(Typing {
+                    register,
+                    name: "this",
+                    class,
+                    guess: Some(guess),
+                });
             }
-            None => {}
         }
     }
     let registers: &[&'static str] = match (model.architecture.as_str(), model.format.as_str()) {
@@ -1880,7 +1882,7 @@ pub(super) fn apply(
             register,
             name: register,
             class,
-            guess,
+            guess: Some(guess),
         });
     }
     // Without guesses, a `this` the layer cannot type leaves the text as

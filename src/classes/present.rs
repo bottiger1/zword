@@ -147,19 +147,28 @@ pub fn text_with_notice(answer: &Value, pseudocode: &str) -> String {
     out
 }
 
+/// The lines the class layer prints before a function: the definitions of
+/// the class structures it uses, then the line saying what an inferred
+/// `this` class rests on.
+pub(crate) fn lines_before(classes: &Value) -> Vec<&str> {
+    classes["fields"]["definition"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .chain(classes["this_line"].as_str())
+        .collect()
+}
+
 /// Finish the text of a decompile answer for printing: drop the stored
 /// lines the class layer left out (structures of the function no
-/// expression uses any more) and print the definition of the class
-/// structure the function uses before it (after a `// partial:` line).
-/// Called last, after every other view.
+/// expression uses any more) and print [`lines_before`] it (after a
+/// `// partial:` line). Called last, after every other view.
 pub fn show_definitions(answer: &mut Value) {
     let Some(text) = answer["pseudocode"].as_str() else {
         return;
     };
-    let definition: Vec<&str> = answer["classes"]["fields"]["definition"]
-        .as_array()
-        .map(|lines| lines.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+    let definition = lines_before(&answer["classes"]);
     if definition.is_empty() && !text.contains(super::fields::HIDDEN_LINE) {
         return;
     }
@@ -1907,7 +1916,7 @@ fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Ad
         && value
             .as_ref()
             .is_none_or(|value| value.get("signature").is_none())
-        && let Some(parameters) = declaration_classes(
+        && let Some((parameters, line)) = declaration_classes(
             session,
             answer,
             entry,
@@ -1919,21 +1928,21 @@ fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Ad
     {
         let value = value.get_or_insert_with(|| json!({"applied": true, "substitutions": 0}));
         value["parameters"] = parameters;
+        if let Some(line) = line {
+            value["this_line"] = json!(line);
+        }
     }
     // The fields the function uses through `this`, as members of its
-    // class's structure: only for the whole function.
-    // Also the parameters every caller passes an object of a class in (at
-    // its start) through which the function calls a slot only that class
-    // has: their static type is the class. With --readable, the other
-    // such parameters too, typed as guesses.
-    let callers_rows = |certain: bool| -> Vec<(u32, String)> {
+    // class's structure: only for the whole function. With --readable,
+    // also the parameters every caller passes an object of a class in (at
+    // its start), typed as guesses: the callers in the image prove nothing.
+    let guessed: Option<Vec<(u32, String)>> = readable.then(|| {
         value
             .as_ref()
             .and_then(|value| value["parameters"].as_array())
             .into_iter()
             .flatten()
             .filter(|row| row["basis"] == "callers" && row["subobject_offset"] == 0)
-            .filter(|row| (row["static_type"] == true) == certain)
             .filter_map(|row| {
                 Some((
                     u32::try_from(row["parameter"].as_u64()?).ok()?,
@@ -1941,9 +1950,7 @@ fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Ad
                 ))
             })
             .collect()
-    };
-    let certain = callers_rows(true);
-    let guessed: Option<Vec<(u32, String)>> = readable.then(|| callers_rows(false));
+    });
     if offset == 0
         && !texts.is_empty()
         && answer["next_offset"].is_null()
@@ -1955,7 +1962,6 @@ fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Ad
             &mut changed,
             !evidence,
             &before,
-            &certain,
             guessed.as_deref(),
         )
     {
@@ -2007,11 +2013,17 @@ const MAX_NOTED_CANDIDATES: usize = 3;
 
 /// The comment the declaration shows after each parameter whose class is
 /// known, written into `texts`, and the rows of `classes.parameters`:
-/// `this: Dog (inferred: ...)` for the first parameter of a function a
-/// vtable holds (`this: one of Dog, Cat (...)` when the tables of classes
-/// that share no base where it points hold it), and `points to Dog (inferred: ...)` for a parameter
-/// every caller passes an object of the class in. The declaration's types
-/// are left as they are: the body's expressions are spelled for them.
+/// `this: Dog (proven: ...)` for the first parameter of a function only
+/// vtables of Dog and its derived classes enter
+/// ([`virtual_calls::proven_vtable_class`]), `this: one of Dog, Cat (...)`
+/// when the tables of classes that share no base where it points hold it,
+/// and `points to Dog (inferred: ...)` for a parameter every caller passes
+/// an object of the class in. The declaration's types are left as they
+/// are: the body's expressions are spelled for them.
+///
+/// A class the model gives `this` without proof is no comment: the line
+/// returned second (`// this: Class_Dog inferred (Dog: ...)`), which the
+/// text prints before the function, says what it rests on.
 fn declaration_classes(
     session: &Session<'_>,
     answer: &Value,
@@ -2020,7 +2032,7 @@ fn declaration_classes(
     lines: &[crate::decompile::SourceLine],
     texts: &mut [String],
     changed: &mut BTreeSet<usize>,
-) -> Option<Value> {
+) -> Option<(Value, Option<String>)> {
     let (position, ends) = lines
         .iter()
         .enumerate()
@@ -2035,7 +2047,10 @@ fn declaration_classes(
     if model.is_empty() {
         return None;
     }
-    let mut notes: BTreeMap<u32, (String, Value)> = BTreeMap::new();
+    // Per parameter: the comment after it (none for an inferred `this`,
+    // which `inferred_line` states) and its row.
+    let mut notes: BTreeMap<u32, (Option<String>, Value)> = BTreeMap::new();
+    let mut inferred_line = None;
     let name = |class: usize, offset: i64| {
         let name = &model.classes[class].name;
         if offset == 0 {
@@ -2046,7 +2061,31 @@ fn declaration_classes(
             format!("{name} - 0x{:x}", offset.unsigned_abs())
         }
     };
-    if let Some((class, offset)) = virtual_calls::method_class(&model, &index, entry) {
+    if let Some((class, offset)) = virtual_calls::proven_vtable_class(&model, entry) {
+        let class_name = &model.classes[class].name;
+        let at = if offset == 0 {
+            String::new()
+        } else {
+            format!(" for the subobject at 0x{offset:x}")
+        };
+        notes.insert(
+            1,
+            (
+                Some(format!(
+                    "this: {} (proven: only vtables of {class_name} and of classes derived from \
+                     it hold the function{at}, and no other code, data or symbol refers to it)",
+                    name(class, offset)
+                )),
+                json!({
+                    "parameter": 1,
+                    "class": class_name,
+                    "subobject_offset": offset,
+                    "basis": "vtable",
+                    "proven": true,
+                }),
+            ),
+        );
+    } else if let Some((class, offset)) = virtual_calls::method_class(&model, &index, entry) {
         let by_symbol = model.slot_functions.get(&entry).is_none_or(|held| {
             !held
                 .iter()
@@ -2078,10 +2117,23 @@ fn declaration_classes(
                 format!("{class_name}'s vtable for its base at 0x{offset:x} holds the function"),
             )
         };
+        // Why the vtables prove nothing here.
+        let open = match (
+            virtual_calls::vtable_class(&model, entry),
+            &model.entered_elsewhere,
+        ) {
+            (None, _) => "",
+            (Some(_), None) => "; the other references to it were not read",
+            (Some(_), Some(_)) => "; other code, data or a symbol refers to it too",
+        };
+        inferred_line =
+            super::fields::struct_name(session, &index, &model, class).map(|struct_name| {
+                format!("// this: {struct_name} inferred ({shown}: {reason}{open})")
+            });
         notes.insert(
             1,
             (
-                format!("this: {shown} (inferred: {reason})"),
+                None,
                 json!({
                     "parameter": 1,
                     "class": class_name,
@@ -2103,7 +2155,7 @@ fn declaration_classes(
         notes.insert(
             1,
             (
-                format!("this: one of {listed} (their vtables hold the function; no base is shared there)"),
+                Some(format!("this: one of {listed} (their vtables hold the function; no base is shared there)")),
                 json!({
                     "parameter": 1,
                     "candidates": names,
@@ -2153,13 +2205,14 @@ fn declaration_classes(
                     }
                     None => format!("points to {shown} (inferred: {callers} one)"),
                 };
-                (note, row)
+                (Some(note), row)
             });
         }
     }
     if notes.is_empty() {
         return None;
     }
+    let mut line = None;
     let stored = &lines[position].text;
     let text = texts.get_mut(position)?;
     let mut rows = Vec::new();
@@ -2180,6 +2233,11 @@ fn declaration_classes(
         let Some(&(_, end)) = ends.iter().find(|(name, _)| name == register) else {
             continue;
         };
+        let Some(note) = note else {
+            line = inferred_line.take();
+            rows.push(row.clone());
+            continue;
+        };
         let suffix = stored.get(end..)?;
         if !edited.ends_with(suffix) {
             return None;
@@ -2192,9 +2250,11 @@ fn declaration_classes(
         return None;
     }
     rows.reverse();
-    *text = edited;
-    changed.insert(position);
-    Some(json!(rows))
+    if *text != edited {
+        *text = edited;
+        changed.insert(position);
+    }
+    Some((json!(rows), line))
 }
 
 /// The slot of a virtual call the function makes through parameter

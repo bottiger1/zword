@@ -189,9 +189,11 @@ impl<'a> Presenter<'a> {
                 )
             });
         let text = shown["pseudocode"].as_str()?;
-        if let Some(lines) = shown["classes"]["fields"]["definition"].as_array() {
-            definition.extend(lines.iter().filter_map(Value::as_str).map(str::to_owned));
-        }
+        definition.extend(
+            crate::classes::present::lines_before(&shown["classes"])
+                .into_iter()
+                .map(str::to_owned),
+        );
         *guesses = Guesses::from_json(&shown["classes"]["readable"]);
         if text == pseudocode {
             return None;
