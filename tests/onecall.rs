@@ -3350,7 +3350,9 @@ fn float_idioms_print_as_the_c_they_compile_from() {
 /// branch, a shifted or unoptimised index, a reloaded memory selector or a
 /// shrink-wrapped prologue print as switches; a flag write or a write of
 /// the compared register before the branch leaves the jump unresolved; and
-/// the indirect jump of a devirtualised call in tail position is a tail call.
+/// the indirect jump of a devirtualised call in tail position is a tail call;
+/// a table indexed with a join whose compared low half is all of it is a
+/// switch.
 #[test]
 fn guarded_dispatches_in_compiler_shapes_print_as_switches() {
     for (
@@ -3371,8 +3373,8 @@ fn guarded_dispatches_in_compiler_shapes_print_as_switches() {
         (
             "sw.so",
             [
-                "0x1370", "0x13b0", "0x13f0", "0x1430", "0x1480", "0x14c0", "0x1500", "0x1560",
-                "0x15a0", "0x15e0",
+                "0x1380", "0x13c0", "0x1400", "0x1440", "0x1490", "0x14d0", "0x1510", "0x1570",
+                "0x15b0", "0x15f0",
             ],
         ),
         (
@@ -3432,6 +3434,20 @@ fn guarded_dispatches_in_compiler_shapes_print_as_switches() {
         let text = complete_row(&rows, file, devirt);
         assert!(text.contains("/* tail call */"), "{file} {devirt}: {text}");
         assert!(!text.contains("__jump"), "{file} {devirt}: {text}");
+        // The whole register the table is indexed with is the compared low
+        // half: every bit above it is zero on both paths.
+        let joined = if file == "sw.so" {
+            "0x1620"
+        } else {
+            "0x180001340"
+        };
+        let text = complete_row(&rows, file, joined);
+        assert!(text.contains("switch ("), "{file} {joined}: {text}");
+        assert!(!text.contains("__jump"), "{file} {joined}: {text}");
+        assert!(
+            text.contains("case 4:") && !text.contains("case 5:"),
+            "{file} {joined}: {text}"
+        );
     }
 }
 

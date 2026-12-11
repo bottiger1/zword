@@ -213,6 +213,9 @@ struct Evaluate<'a> {
     sel: ValueId,
     /// Values whose bits are the low bits of the selector (`narrower`).
     narrower: &'a [ValueId],
+    /// The value the selector is the low bits of, when its other bits are
+    /// zero (`wider`).
+    wide: Option<ValueId>,
     /// A load that reads the same bytes as the selector also is it.
     reloaded: bool,
     /// Decides which stores leave the selector's bytes alone, for a load
@@ -231,6 +234,7 @@ struct Evaluate<'a> {
 impl Evaluate<'_> {
     fn eval(&mut self, id: ValueId) -> Option<u128> {
         if id == self.sel
+            || self.wide == Some(id)
             || (self.reloaded && same_load(self.function, id, self.sel))
             || self
                 .narrower
@@ -557,6 +561,79 @@ fn narrower(function: &Function, sel: ValueId, reloaded: bool) -> Vec<ValueId> {
     found
 }
 
+/// Most values `upper_zero` looks at.
+const MAX_UPPER_ZERO: usize = 32;
+
+/// The value a selector is the low bits of (`Extract` at bit 0) when every
+/// bit above the selector's is zero on every path, so the value is the
+/// selector itself: a join of zero-extended values shifted right, say,
+/// which the dispatch indexes the table with while the guard compares its
+/// low half.
+fn wider(function: &Function, sel: ValueId) -> Option<ValueId> {
+    let Op::Extract { lo: 0, v } = function.value(sel).op else {
+        return None;
+    };
+    let bits = function.value(sel).bits;
+    let mut known = Vec::new();
+    upper_zero(function, v, bits, &mut known).then_some(v)
+}
+
+/// Whether `id` is below `2^bits` on every path: a narrower value, a
+/// constant below it, a zero extension of a value no wider, a right shift
+/// by a constant of a value below `2^(bits + shift)`, an AND with such a
+/// value, or a join of such values. A join met again while its inputs are
+/// looked at adds no value of its own. `known` holds what was looked at,
+/// with the answer once it is known.
+fn upper_zero(
+    function: &Function,
+    id: ValueId,
+    bits: u16,
+    known: &mut Vec<(ValueId, u16, Option<bool>)>,
+) -> bool {
+    let value = function.value(id);
+    if value.bits <= bits {
+        return true;
+    }
+    if let Some(&(_, _, answer)) = known
+        .iter()
+        .find(|&&(at, wide, _)| at == id && wide == bits)
+    {
+        return answer.unwrap_or(matches!(value.op, Op::Phi { .. }));
+    }
+    if known.len() >= MAX_UPPER_ZERO {
+        return false;
+    }
+    let slot = known.len();
+    known.push((id, bits, None));
+    let constant = |id: ValueId| match function.value(id).op {
+        Op::Const(constant) => Some(constant.get()),
+        _ => None,
+    };
+    let answer = match &value.op {
+        Op::Const(constant) => constant.get() < (1u128 << bits),
+        Op::Ext { signed: false, v } => function.value(*v).bits <= bits,
+        Op::Bin(BinaryOp::ShiftRight, x, by) => constant(*by)
+            .and_then(|by| u16::try_from(by).ok())
+            .and_then(|by| bits.checked_add(by))
+            .is_some_and(|wider| upper_zero(function, *x, wider, known)),
+        Op::Bin(BinaryOp::And, x, y) => {
+            upper_zero(function, *x, bits, known) || upper_zero(function, *y, bits, known)
+        }
+        Op::Phi { inputs, .. } => inputs
+            .iter()
+            .all(|&(_, input)| upper_zero(function, input, bits, known)),
+        _ => false,
+    };
+    // A join that turned out unbounded may have been taken as bounded by
+    // an input that leads back to it: the answers given since are not
+    // kept.
+    if !answer {
+        known.truncate(slot + 1);
+    }
+    known[slot].2 = Some(answer);
+    answer
+}
+
 /// Blocks of the dominator chain above a dispatch searched for a guard.
 const MAX_GUARD_WALK: usize = 64;
 /// Work given to the dominators of a function searched for a guard.
@@ -670,6 +747,7 @@ fn masked(
             function,
             sel,
             narrower: &[],
+            wide: None,
             reloaded: false,
             aliasing,
             frame_reload: false,
@@ -767,6 +845,7 @@ fn recover_one(
         .collect();
     let table = table_bytes(evidence).ok_or(Refusal::Table)?;
     let narrower = narrower(function, sel, reloaded);
+    let wide = wider(function, sel);
     let mut read = BTreeMap::new();
     let mut frame_reload = false;
     let mut cases = Vec::new();
@@ -783,6 +862,7 @@ fn recover_one(
             function,
             sel,
             narrower: &narrower,
+            wide,
             reloaded,
             aliasing,
             frame_reload: false,

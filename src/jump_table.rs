@@ -261,7 +261,7 @@ pub(crate) fn infer_all(
                 })
                 .or_else(|| {
                     widened
-                        .then(|| general::infer_masked(image, graph, facts, block, pe_profile))
+                        .then(|| general::infer_masked(image, facts, block, pe_profile))
                         .flatten()
                 })
         })
