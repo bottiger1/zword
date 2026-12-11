@@ -1472,7 +1472,7 @@ fn a_return_hands_on_what_its_callee_returns() {
         ),
         (
             "k_ptr_ret",
-            "// return type: unknown (RAX, or void)\n/*?*/ auto sub_1b40(uint64_t rdi, uint64_t rsi) {\n    return /*?*/ (*rdi)(rsi);\n}",
+            "// return type: unknown (RAX or XMM0 as the call whose result it returns leaves them)\n/*?*/ auto sub_1b40(uint64_t rdi, uint64_t rsi) {\n    return /*?*/ (*rdi)(rsi);\n}",
         ),
     ] {
         expect(&returns, function, "complete", &[line]);

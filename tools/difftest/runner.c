@@ -104,16 +104,68 @@ __asm__(".text\n"
         "    ret\n"
         ".size t1_ms_icall, .-t1_ms_icall\n");
 
+/* A System V call of `target` with the eight integer argument words `v`
+ * (the first six in RDI, RSI, RDX, RCX, R8 and R9, the rest on the stack)
+ * and the eight floating-point words `f` in XMM0 to XMM7 (AL = 8, for a
+ * variadic callee). What the callee leaves in RAX and XMM0 is kept as the
+ * last call's results. */
+zr_u64 t1_sysv_icall(zr_u64 target, const zr_u64 *v, const zr_u64 *f);
+__asm__(".text\n"
+        ".globl t1_sysv_icall\n"
+        ".type t1_sysv_icall, @function\n"
+        "t1_sysv_icall:\n"
+        "    push %rbp\n"
+        "    mov %rsp, %rbp\n"
+        "    sub $0x10, %rsp\n"
+        "    mov %rdi, %r11\n"
+        "    mov %rsi, %r10\n"
+        "    mov 0x30(%r10), %rax\n"
+        "    mov %rax, 0x00(%rsp)\n"
+        "    mov 0x38(%r10), %rax\n"
+        "    mov %rax, 0x08(%rsp)\n"
+        "    movq 0x00(%rdx), %xmm0\n"
+        "    movq 0x08(%rdx), %xmm1\n"
+        "    movq 0x10(%rdx), %xmm2\n"
+        "    movq 0x18(%rdx), %xmm3\n"
+        "    movq 0x20(%rdx), %xmm4\n"
+        "    movq 0x28(%rdx), %xmm5\n"
+        "    movq 0x30(%rdx), %xmm6\n"
+        "    movq 0x38(%rdx), %xmm7\n"
+        "    mov 0x00(%r10), %rdi\n"
+        "    mov 0x08(%r10), %rsi\n"
+        "    mov 0x10(%r10), %rdx\n"
+        "    mov 0x18(%r10), %rcx\n"
+        "    mov 0x20(%r10), %r8\n"
+        "    mov 0x28(%r10), %r9\n"
+        "    mov $8, %eax\n"
+        "    call *%r11\n"
+        "    mov %rax, t1_last_rax(%rip)\n"
+        "    movdqu %xmm0, t1_last_xmm0(%rip)\n"
+        "    leave\n"
+        "    ret\n"
+        ".size t1_sysv_icall, .-t1_sysv_icall\n");
+
+/* A System V call through a pointer with `ni` integer words `a` and `nf`
+ * floating-point words `f` (both counted from index 1, as zr_icall's). */
+zr_u64 t1_sysv_ficall(zr_u64 target, zr_u64 ni, const zr_u64 *a, zr_u64 nf, const zr_u64 *f) {
+    zr_u64 v[8] = {0}, x[8] = {0};
+    if (ni > 8) zr_stop("indirect call with more than 8 arguments");
+    if (nf > 8) zr_stop("indirect call with more than 8 floating-point arguments");
+    for (zr_u64 i = 0; i < ni; i++) v[i] = a[i + 1];
+    for (zr_u64 i = 0; i < nf; i++) x[i] = f[i + 1];
+    return t1_sysv_icall(target, v, x);
+}
+
 /* A call through a pointer the text makes (`(*e)(args)`): the image's
  * convention, integer arguments (under Microsoft x64 also in the XMM
- * register of each position, see `t1_ms_icall`). */
+ * register of each position, see `t1_ms_icall`; under System V the
+ * floating-point ones the text marks go through `t1_sysv_ficall`). */
 zr_u64 zr_icall(zr_u64 target, zr_u64 n, const zr_u64 *a) {
-    zr_u64 v[8] = {0};
+    zr_u64 v[8] = {0}, x[8] = {0};
     for (zr_u64 i = 0; i < n && i < 8; i++) v[i] = a[i + 1];
     if (n > 8) zr_stop("indirect call with more than 8 arguments");
     if (zr_abi == ZR_ABI_MS) return t1_ms_icall(target, v);
-    typedef zr_u64 (*fn)(zr_u64, zr_u64, zr_u64, zr_u64, zr_u64, zr_u64, zr_u64, zr_u64);
-    return ((fn)target)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+    return t1_sysv_icall(target, v, x);
 }
 
 zr_u64 zr_read_unknown(zr_u64 id) {

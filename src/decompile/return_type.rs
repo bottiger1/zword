@@ -655,6 +655,12 @@ pub(crate) fn classify(
         Double::No if shared && ty.is_none() => {
             "RAX as code another function may start at leaves it".to_owned()
         }
+        // Returns that hand on a call's result
+        // (`Function::forwarded_returns`) return what the call leaves: RAX,
+        // or a double in XMM0.
+        Double::No if shown && ty.is_none() && !function.forwarded_returns.is_empty() => {
+            "RAX or XMM0 as the call whose result it returns leaves them".to_owned()
+        }
         // RAX shows a value no write sets for the return alone: a result,
         // or one left there (a load, a copy the function also used).
         Double::No if shown && ty.is_none() => "RAX, or void".to_owned(),
