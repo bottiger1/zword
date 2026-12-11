@@ -455,6 +455,10 @@ fn convert(
     // observed in a file of this binary.
     let mark = |value: &mut Value| {
         if forced {
+            // Addresses in a file of another build say nothing of this one.
+            if let Some(map) = value.as_object_mut() {
+                map.remove("member_addresses");
+            }
             value["forced"] = json!(true);
             if value.get("layout").is_some() {
                 value["layout"] = json!("forced");

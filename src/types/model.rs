@@ -239,7 +239,15 @@ pub struct TypeDef {
     /// compiler mangles it, template argument types included, where the
     /// type's own name (`U<1>` for `U<1l>`) does not.
     pub member_linkage: Option<String>,
+    /// The addresses of the definitions of its member functions, at most
+    /// [`MAX_MEMBER_ADDRESSES`]: where two classes of one name (with
+    /// internal linkage, say) are in an image, they tell which one the type
+    /// describes.
+    pub member_addresses: Vec<u64>,
 }
+
+/// Addresses of member function definitions kept per type.
+pub const MAX_MEMBER_ADDRESSES: usize = 64;
 
 impl TypeDef {
     pub fn new(kind: DefKind, name: impl Into<String>) -> Self {
@@ -255,6 +263,7 @@ impl TypeDef {
             declaration_only: false,
             pack: None,
             member_linkage: None,
+            member_addresses: Vec::new(),
         }
     }
 }
