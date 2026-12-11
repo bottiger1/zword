@@ -5249,7 +5249,8 @@ fn build_inner(
 /// `break_forward_jumps`), and the causes of the jumps it keeps. This runs
 /// on the layout already chosen: the choice between layouts is made on
 /// the jumps they need, as before. Jumps from an `else` chain into the
-/// other arm then become `||` conditions (`or_chains`), and the tests of
+/// other arm then become `||` conditions (`or_chains`), jumps that a
+/// `break` or `continue` makes become one (`exit_jumps`), and the tests of
 /// `while (true)` loops are taken out last (`loop_tests`), once nothing
 /// looks for those loops' `break`s.
 fn finish(function: &Function, mut tree: Tree, structured: bool) -> Tree {
@@ -5271,7 +5272,8 @@ fn finish(function: &Function, mut tree: Tree, structured: bool) -> Tree {
     if structured {
         let kept = indirect_targets(function);
         let joined = super::or_chains::joined(&mut tree.nodes, &mut tree.label_used, &kept);
-        tree.stats.gotos = tree.stats.gotos.saturating_sub(joined);
+        let exits = super::exit_jumps::exits(&mut tree.nodes, &mut tree.label_used, &kept);
+        tree.stats.gotos = tree.stats.gotos.saturating_sub(joined + exits);
     }
     super::loop_tests::tested(&mut tree.nodes, &tree.label_used);
     let made = std::mem::take(&mut tree.goto_records);
