@@ -3489,6 +3489,68 @@ fn a_shift_count_a_conditional_move_chose_says_nothing_of_the_float_in_xmm0() {
 }
 
 #[test]
+fn a_shift_count_on_one_path_and_the_entry_value_on_the_other_say_nothing_of_xmm0() {
+    use crate::decompile::ssa_build::tests::{block, branch, compare, function};
+    // f(double a, int64_t b, int64_t s) { int64_t k = b; if (s > 3) k = b << (s & 63); return g(a, k); }
+    // as MSVC builds it: `cmp r8, 3; jle L; movzx ecx, r8b; shl rdx, cl;
+    // L: call g`. RCX is the entry value on one path and the shift count
+    // on the other; XMM0 still holds a.
+    let mut ir = function(vec![
+        block(
+            0,
+            &[2, 0x20],
+            vec![compare(read("r8"), constant(3)), branch(0x20, Some("le"))],
+        ),
+        block(
+            2,
+            &[0x20],
+            vec![
+                write(
+                    "rcx",
+                    Value::Binary {
+                        op: crate::ir::BinaryOp::And,
+                        left: Box::new(read("r8")),
+                        right: Box::new(constant(0xff)),
+                        bits: 64,
+                    },
+                ),
+                write(
+                    "rdx",
+                    Value::Binary {
+                        op: crate::ir::BinaryOp::X86ShiftLeft,
+                        left: Box::new(read("rdx")),
+                        right: Box::new(crate::decompile::ssa_build::tests::read_bits("rcx", 8)),
+                        bits: 64,
+                    },
+                ),
+                branch(0x20, None),
+            ],
+        ),
+        block(
+            0x20,
+            &[],
+            vec![call(CallConvention::MicrosoftX64, None), ret()],
+        ),
+    ]);
+    for instruction in ir
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions)
+    {
+        if matches!(instruction.effects.as_slice(), [Effect::AbiCall { .. }]) {
+            instruction.status = LiftStatus::Partial;
+        }
+    }
+    let output = native_with(ir, "pe", &Unbound(false));
+    assert_eq!(
+        float_passthroughs(&output),
+        vec![Some(0x20)],
+        "{}",
+        text(&output)
+    );
+}
+
+#[test]
 fn a_win64_call_through_a_pointer_may_take_a_received_float() {
     const CLAUSE: &str = "a call of a function with no known prototype may also take floating-point arguments this function received";
     let through_rax = || Effect::AbiCall {

@@ -2028,11 +2028,22 @@ fn unknown_float_passthroughs(
     };
     // Whether the function's code uses `value` other than as an argument
     // of a call (a register it hands on).
-    let used = |value: hir::ValueId| {
+    // A join of it counts only where the join is used so in turn.
+    let used_here = |value: hir::ValueId, joins: &mut Vec<hir::ValueId>| {
         let mut hit = false;
-        for other in &function.values {
-            if !matches!(other.op, Op::Call(_)) {
-                other.op.for_each_operand(|operand| hit |= operand == value);
+        for (id, other) in function.values.iter().enumerate() {
+            match other.op {
+                Op::Call(_) => {}
+                Op::Phi { .. } => {
+                    let mut operand_of = false;
+                    other
+                        .op
+                        .for_each_operand(|operand| operand_of |= operand == value);
+                    if operand_of && !joins.contains(&(id as hir::ValueId)) {
+                        joins.push(id as hir::ValueId);
+                    }
+                }
+                _ => other.op.for_each_operand(|operand| hit |= operand == value),
             }
         }
         for block in &function.blocks {
@@ -2043,6 +2054,24 @@ fn unknown_float_passthroughs(
             }
         }
         hit
+    };
+    // The value and the joins it flows into, at most 16 of them: past
+    // that, the value counts as used.
+    let joined = |value: hir::ValueId| -> Option<Vec<hir::ValueId>> {
+        let mut values = vec![value];
+        let mut at = 0;
+        while at < values.len() {
+            if values.len() > 16 {
+                return None;
+            }
+            let mut joins = values.clone();
+            if used_here(values[at], &mut joins) {
+                return None;
+            }
+            values = joins;
+            at += 1;
+        }
+        Some(values)
     };
     // Blocks from which the block of each call can be reached.
     let reaching = |target: hir::BlockId| {
@@ -2168,7 +2197,11 @@ fn unknown_float_passthroughs(
                     // An integer the function never uses as one, so
                     // nothing says it received an integer there.
                     let unused = |value: hir::ValueId| {
-                        !used(value) && !passed_elsewhere(table, call, value, callees)
+                        joined(value).is_some_and(|values| {
+                            values
+                                .iter()
+                                .all(|&value| !passed_elsewhere(table, call, value, callees))
+                        })
                     };
                     // The function never uses its own entry value of the
                     // position as an integer: it may have received a
