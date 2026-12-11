@@ -12811,10 +12811,11 @@ impl Zword {
             force: request.force,
             replace: request.replace,
             dry_run: request.dry_run,
+            types_only: request.types_only,
         };
         let arguments = json!({
             "debug_path": request.debug_path, "force": load.force, "replace": load.replace,
-            "dry_run": load.dry_run,
+            "dry_run": load.dry_run, "types_only": load.types_only,
         });
         self.one_call(
             "load_debug_info",
