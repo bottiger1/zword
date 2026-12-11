@@ -46,7 +46,7 @@ use crate::store;
 
 /// Version of the model's content: bump when [`super::build`] or anything
 /// it reads changes what it computes.
-pub const MODEL_VERSION: u32 = 1;
+pub const MODEL_VERSION: u32 = 2;
 /// Version of a function's virtual-call record: bump when
 /// [`super::virtual_calls`] or the rows `present` renders change.
 pub const CALLS_VERSION: u32 = 7;
@@ -349,6 +349,7 @@ struct StoredModel {
     stores_read: bool,
     base_only: usize,
     unsupported: Option<String>,
+    entered_elsewhere: Option<Vec<u64>>,
 }
 
 fn abi_name(abi: Abi) -> &'static str {
@@ -448,6 +449,10 @@ fn to_stored(binary_id: &str, index_id: &str, with_refs: bool, model: &ClassMode
         stores_read: model.stores_read,
         base_only: model.base_only,
         unsupported: model.unsupported.clone(),
+        entered_elsewhere: model
+            .entered_elsewhere
+            .as_ref()
+            .map(|set| set.iter().copied().collect()),
     }
 }
 
@@ -563,6 +568,13 @@ fn from_stored(stored: StoredModel) -> Result<ClassModel> {
     for reason in &stored.partial_reasons {
         bounded_text(reason)?;
     }
+    ensure!(
+        stored
+            .entered_elsewhere
+            .as_ref()
+            .is_none_or(|list| list.len() <= MAX_LIST),
+        "too many functions entered elsewhere"
+    );
     let mut model = ClassModel {
         format: stored.image_format,
         architecture: stored.architecture,
@@ -581,6 +593,9 @@ fn from_stored(stored: StoredModel) -> Result<ClassModel> {
         stores_read: stored.stores_read,
         base_only: stored.base_only,
         unsupported: stored.unsupported,
+        entered_elsewhere: stored
+            .entered_elsewhere
+            .map(|list| list.into_iter().collect()),
     };
     // The lookups are functions of the classes and tables (the last step
     // of building, which leaves a built model as it is).
@@ -886,6 +901,7 @@ mod tests {
             stores_read: true,
             base_only: 1,
             unsupported: None,
+            entered_elsewhere: None,
         };
         model.finish();
         model

@@ -103,10 +103,15 @@ pub enum Candidate {
     StackFrame,
     /// A callee named by the one library function its code resembles.
     LibraryName,
+    /// `this` of a function the class model places in a class without
+    /// proving it (`classes::virtual_calls::proven_vtable_class`): a
+    /// vtable holds it but something else may enter it too, or its symbol
+    /// names the class.
+    InferredThis,
 }
 
 impl Candidate {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::InferredReturn,
         Self::LikelyVoid,
         Self::NoNanCompare,
@@ -119,6 +124,7 @@ impl Candidate {
         Self::VirtualTarget,
         Self::StackFrame,
         Self::LibraryName,
+        Self::InferredThis,
     ];
 
     /// The key of the answer's `readable.candidates`.
@@ -136,6 +142,7 @@ impl Candidate {
             Self::VirtualTarget => "virtual_target",
             Self::StackFrame => "stack_frame",
             Self::LibraryName => "library_name",
+            Self::InferredThis => "inferred_this",
         }
     }
 
@@ -154,6 +161,7 @@ impl Candidate {
             Self::VirtualTarget => "virtual call target",
             Self::StackFrame => "stack frame",
             Self::LibraryName => "library name",
+            Self::InferredThis => "inferred this class",
         }
     }
 
