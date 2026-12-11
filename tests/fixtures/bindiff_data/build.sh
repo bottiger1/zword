@@ -66,3 +66,8 @@ for e in base next; do D=""; [ $e = next ] && D="-DEDIT_next"
 done
 #   cl /nologo /O2 /GS- /LD /TC /Fefolded_pe_base.dll folded.c
 #   cl /nologo /O2 /GS- /LD /TC /DEDIT_next /Fefolded_pe_next.dll folded.c
+# prefix.c: two builds that differ in one instruction prefix per function
+# (notrack, lock, gs, xacquire, rep).
+for o in O0 O2; do for e in base prefix; do D=""; [ $e = prefix ] && D="-DEDIT_prefix"
+  gcc -$o -fcf-protection=branch -mhle -fPIC -shared -nostdlib -Wl,--build-id=none $D -o prefix_${o}_$e.so prefix.c
+done; done

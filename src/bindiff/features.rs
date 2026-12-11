@@ -718,6 +718,29 @@ fn decode_x86(
                 | u8::from(instruction.has_repne_prefix()) << 1
                 | u8::from(instruction.has_lock_prefix()) << 2,
         );
+        // Every legacy prefix, whether or not the decoded form shows it
+        // (`notrack` and `bnd` on a branch, `xacquire`, a segment or an
+        // address size): the bytes of an instruction beyond its form and
+        // operands are then only its encoding (a redundant REX, a longer
+        // displacement), never what it does.
+        let at = (instruction.ip() - start) as usize;
+        let mut prefixes = [0_u8; 15];
+        let mut count = 0;
+        for byte in bytes.iter().skip(at).take(instruction.len().min(15)) {
+            if !matches!(
+                byte,
+                0xf0 | 0xf2 | 0xf3 | 0x2e | 0x36 | 0x3e | 0x26 | 0x64 | 0x65 | 0x66 | 0x67
+            ) {
+                break;
+            }
+            prefixes[count] = *byte;
+            count += 1;
+        }
+        let prefixes = &mut prefixes[..count];
+        prefixes.sort_unstable();
+        for byte in prefixes.iter() {
+            strict.byte(*byte);
+        }
         let flow_control = instruction.flow_control();
         let is_transfer = !matches!(flow_control, FlowControl::Next);
         let mut slot = None;
