@@ -489,6 +489,9 @@ pub(crate) fn issue_reason(kind: IssueKind) -> &'static str {
         IssueKind::X87ReturnNotRendered => "x87 return value is not rendered",
         IssueKind::FloatCallArgumentNotRendered => "floating-point call argument is not rendered",
         IssueKind::StackArgumentNotRendered => "stack argument of a tail call is not rendered",
+        IssueKind::ExceptionDirectoryNotRead => {
+            "the image's exception directory is not read: a language handler of this function is not known"
+        }
     }
 }
 

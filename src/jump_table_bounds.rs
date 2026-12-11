@@ -719,6 +719,76 @@ mod tests {
             .is_none()
         );
     }
+    /// `graph` with every address moved up by `delta`. Its instructions
+    /// address the table and each other relative to themselves.
+    fn shifted(mut graph: FunctionGraph, delta: u64) -> FunctionGraph {
+        graph.entry += delta;
+        for block in &mut graph.blocks {
+            block.start += delta;
+            block
+                .successors
+                .iter_mut()
+                .for_each(|target| *target += delta);
+            for record in &mut block.instructions {
+                record.address += delta;
+                record
+                    .successors
+                    .iter_mut()
+                    .for_each(|target| *target += delta);
+            }
+        }
+        graph
+    }
+
+    /// The switch in an image whose exception directory lists the
+    /// function's row after `fillers` filler rows: the row is what proves
+    /// the table's targets lie inside the function.
+    #[test]
+    fn the_row_of_a_function_past_many_unwind_rows_bounds_its_switch() {
+        use crate::image::test_pe::{FILLERS, IMAGE_BASE, Section, image, open};
+        // The fixture's addresses are RVAs of an image at 0, moved up by
+        // `MOVED` within the image.
+        const MOVED: u32 = 0x100000;
+        let rva = |address: u64| MOVED + address as u32;
+        let mut code = vec![0xcc_u8; 0x100];
+        code[(CASE - ENTRY) as usize] = 0xc3;
+        let mut table = vec![0_u8; 0x1000];
+        let at = (TABLE & 0xfff) as usize;
+        for row in 0..64 {
+            let entry = at + 4 * row;
+            table[entry..entry + 4].copy_from_slice(&((CASE - BASE) as u32).to_le_bytes());
+        }
+        let sections = [
+            Section {
+                name: ".text",
+                rva: rva(ENTRY),
+                bytes: code,
+                executable: true,
+            },
+            Section {
+                name: ".rdata",
+                rva: rva(TABLE & !0xfff),
+                bytes: table,
+                executable: false,
+            },
+        ];
+        for fillers in [0, FILLERS] {
+            let bytes = image(&sections, &[(rva(ENTRY), rva(0x2100), None)], fillers);
+            let opened = open(&bytes, &format!("bounds-{fillers}")).unwrap();
+            let graph = shifted(fixture(), IMAGE_BASE + u64::from(MOVED));
+            let dispatch = infer(&opened.image, &graph, &graph.blocks[1], &mut None)
+                .unwrap_or_else(|| panic!("no switch after {fillers} filler rows"));
+            assert_eq!(dispatch.evidence.entries.len(), 9);
+            assert!(
+                dispatch
+                    .evidence
+                    .entries
+                    .iter()
+                    .all(|row| row.target_address == IMAGE_BASE + u64::from(rva(CASE)))
+            );
+        }
+    }
+
     /// The fixture with `extra` one-instruction blocks away from the switch.
     fn padded_fixture(extra: u64) -> FunctionGraph {
         let mut graph = fixture();

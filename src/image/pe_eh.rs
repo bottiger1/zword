@@ -32,7 +32,7 @@ mod sparse_tests;
 pub(crate) use fh3::Fh3Data;
 pub(crate) use kinds::{KindIndex, OwnerEvidence};
 
-const MAX_RUNTIME_ROWS: usize = 64 * 1024;
+const MAX_RUNTIME_ROWS: usize = 4 * 1024 * 1024;
 const MAX_SCOPE_ROWS: usize = 256;
 const MAX_OWNER_TARGETS: usize = 128;
 const MAX_IMAGE_TARGETS: usize = 8192;
@@ -114,6 +114,10 @@ pub(crate) struct ScopeTable {
     pub fh3: Option<Box<Fh3Data>>,
 }
 
+/// How the graph warning of a function whose image's exception directory
+/// is not indexed starts, after the metadata prefix.
+pub(crate) const NOT_INDEXED: &str = "the exception directory is not indexed";
+
 /// The exception evidence for the code at `entry`, read by handler kind and
 /// returned by value. When the exception directory itself cannot be
 /// indexed, no function of the image can be shown to have no handler, and
@@ -130,7 +134,7 @@ pub(super) fn scope_table_by_kind_with_rethrows(
     match kind_index(image, unwind_in_code) {
         Ok(index) => kinds::owner_table(image, index, entry, prove_rethrows),
         Err(reason) => Err(format!(
-            "the exception directory is not indexed ({reason}), so this function's language handler, if it has one, is not read"
+            "{NOT_INDEXED} ({reason}), so this function's language handler, if it has one, is not read"
         )),
     }
 }
@@ -437,6 +441,11 @@ fn read_index(image: &Image, verified_local_handlers: bool, allow_fh4: bool) -> 
             continue;
         }
         let table = (|| {
+            if !image.pe_x64_unwind_owners_read() {
+                return Err(
+                    "the exception directory's rows are not read within the owner evidence limits",
+                );
+            }
             if image.pe_x64_unwind_owner_extent(address) != Some(address..code_end) {
                 return Err("unsupported or malformed PE x64 exception owner");
             }

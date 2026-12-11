@@ -646,6 +646,12 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
                 witnesses: local.witnesses,
             });
         }
+        if !image.pe_x64_unwind_owners_read() {
+            // The audited bodies are matched against verified rows only.
+            return Err(unidentified(&format!(
+                "{reason}; the exception directory's rows are not read within the owner evidence limits, so no statically linked runtime body is matched"
+            )));
+        }
         Err(unidentified(&reason))
     };
 

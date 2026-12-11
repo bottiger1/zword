@@ -60,6 +60,15 @@ pub struct GraphSideInfo {
     /// control flow that enters an instruction.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub graph_partial: bool,
+    /// The image's PE exception directory is not indexed, which leaves the
+    /// graph partial: the text names it
+    /// (`IssueKind::ExceptionDirectoryNotRead`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exception_directory_unread: bool,
+    /// That is the graph's only gap: the text gives it instead of the
+    /// coverage being partial.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exception_directory_only_gap: bool,
     /// Direct jumps the graph does not follow because their target is the
     /// start of another function the image declares, by jump address.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -238,6 +247,12 @@ fn warnings_leave_gaps(status: AnalysisStatus, warnings: &[String]) -> bool {
         && (warnings.is_empty() || warnings.iter().any(|warning| leaves_gap(warning)))
 }
 
+/// Whether a graph warning says the image's PE exception directory is not
+/// indexed.
+fn unread_exception_directory(warning: &str) -> bool {
+    warning.contains(crate::image::PE_EXCEPTION_DIRECTORY_NOT_INDEXED)
+}
+
 /// Whether a graph warning names a gap the text does not account for.
 pub(crate) fn leaves_gap(warning: &str) -> bool {
     !ACCOUNTED_GRAPH_WARNINGS
@@ -268,6 +283,21 @@ impl GraphSideInfo {
             architecture: graph.architecture.clone(),
             arm_mode: graph.arm_mode,
             graph_partial: has_unaccounted_gaps(graph),
+            exception_directory_unread: graph.status != AnalysisStatus::Complete
+                && graph
+                    .warnings
+                    .iter()
+                    .any(|warning| unread_exception_directory(warning)),
+            exception_directory_only_gap: graph.status != AnalysisStatus::Complete
+                && graph
+                    .warnings
+                    .iter()
+                    .any(|warning| unread_exception_directory(warning))
+                && graph
+                    .warnings
+                    .iter()
+                    .filter(|warning| leaves_gap(warning))
+                    .all(|warning| unread_exception_directory(warning)),
             call_targets: graph.call_targets.clone(),
             jump_tables: graph
                 .blocks
@@ -3198,6 +3228,27 @@ pub(crate) fn native(
                     function
                         .issues
                         .retain(|issue| issue.kind != IssueKind::SourcePartial);
+                }
+            }
+            // A graph left partial by an exception directory that is not
+            // read says so first; where that is its only gap, instead of
+            // its coverage being partial.
+            if let Some(side) = side.as_ref().filter(|side| side.exception_directory_unread) {
+                if side.exception_directory_only_gap {
+                    function
+                        .issues
+                        .retain(|issue| issue.kind != IssueKind::SourcePartial);
+                }
+                function.issues.insert(
+                    0,
+                    hir::Issue {
+                        kind: IssueKind::ExceptionDirectoryNotRead,
+                        address: None,
+                    },
+                );
+                function.issues.truncate(hir::MAX_ISSUES);
+                if function.status == Status::Complete {
+                    function.status = Status::Partial;
                 }
             }
             // A floating-point result the text will not show makes the
