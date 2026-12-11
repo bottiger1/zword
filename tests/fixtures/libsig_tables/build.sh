@@ -41,4 +41,10 @@ for copy in 0 1; do
     out=prog11-copy; [ $copy = 1 ] && out=prog11
     cl /nologo /O2 /GS- /GR /DCOPY=$copy prog11.cpp lib11.lib /Fe:$out.exe
 done
-rm -f lib6.o lib8.o lib10.o lib13.o lib13a.o lib9.obj prog9.obj lib11.obj prog11.obj
+cl /nologo /c /O2 /GS- lib16a.c lib16b.c
+lib /nologo /out:lib16.lib lib16a.obj lib16b.obj
+for copy in 0 1; do
+    out=prog16-copy; [ $copy = 1 ] && out=prog16
+    cl /nologo /O2 /GS- /DCOPY=$copy prog16.c lib16.lib /Fe:$out.exe
+done
+rm -f lib6.o lib8.o lib10.o lib13.o lib13a.o lib9.obj prog9.obj lib11.obj prog11.obj lib16a.obj lib16b.obj prog16.obj

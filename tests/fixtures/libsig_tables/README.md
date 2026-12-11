@@ -4,7 +4,8 @@ Data that mixes plain bytes with pointers (`tests/libsig.rs`): vtables and
 tables of `{id, function}` rows; and a table longer than the bytes a set
 records of a place; and a call the assembler resolved to a static function
 of the same section, with no relocation; and an MSVC class copied under
-another name. `build.sh` builds the libraries and the
+another name; and a table of static functions whose name another object's
+static function shares. `build.sh` builds the libraries and the
 programs that link them with gcc 13.3 `-O2 -fno-pie -no-pie` (programs
 stripped) and cl 19.50 `/O2 /GS-`. Never run.
 
@@ -28,6 +29,10 @@ stripped) and cl 19.50 `/O2 /GS-`. Never run.
   information before the vtable (complete object locator, type descriptor)
   differs. `initB` is `initA`'s code storing `B`'s vtable;
   `prog11-copy.exe` holds only the copy.
+- `prog16.exe` (cl): `my_apply` is `lib_apply`'s code over a table whose
+  first function is a copy of `lib16b.obj`'s static `helper` (the linker
+  folds it into that one), where `lib_apply`'s table names `lib16a.obj`'s
+  static `helper`; `prog16-copy.exe` holds only the copy.
 
 A copy over other functions or other data is never exact under the library
 name: the plain bytes of such data (offset-to-top, ids, padding) say nothing
@@ -44,6 +49,8 @@ SHA-256:
 `prog10.elf` `a47565e1d0c657ef8e93b587ab784208f5a28bc19d19eb7ca0e0a4358cd383e3`
 `prog11-copy.exe` `8409902d832a9a5061dd9e274e7f0288e3b215eb59b9b8e33b6b498f7c674684`
 `prog11.exe` `7627284170e34f0385e6f16c1cc3c43bf4d9f325fc8c86b3d6de3a631429ffbe`
+`prog16-copy.exe` `5e3b9f287e537ec4d2743eb36d4d6377eb55cb3fcfb04178131b78424b8fecd3`
+`prog16.exe` `22457ca26418a6cee8594489222da5624473fd9c39f3e91ae9bc7aa767526ec8`
 `prog13-copy.elf` `bdab98ddf2c330b292b310e92409116b636805bce92463d9268c264306d742f6`
 `prog13.elf` `b636fcecc4020aca6ce3c8dca87ef3cb31a6065ec4576c9bf21dbecdaf65c969`
 `prog9.exe` `e0b7b9e646d340aab3948d753e90d0a370241c89714f8cb541210f8e4d1afdf6`
@@ -52,5 +59,6 @@ SHA-256:
 `lib8.a` `2e036dbe9da69ca97f2e0da81b42c7897e08b665c29b51be0ee9e26e110c5cad`
 `lib10.a` `8e2415445e24931240133d439d68b241e1576249e3988d065456d514be27e8cc`
 `lib11.lib` `2a83f96fb47177e1d5ece18b8c52a1f74764f6abf2d94bb755386dc4f288c8aa`
+`lib16.lib` `0ac88aeb0a92e5ddb5a80ac98e9c0c77550c71f899d71f947781492fc0e8e085`
 `lib13.a` `d22e4ed46516c51dfd2f78aa38e1c45d0697f3aef55f4407a74676f78b7acf78`
 `lib9.lib` `93165a9e4476f1274cc5eb1b0608d7fb0f7d7a0f79e8568bb198d20d4a498b98`

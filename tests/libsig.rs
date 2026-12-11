@@ -981,6 +981,10 @@ fn tables_of_other_functions_do_not_confirm_a_copy() {
             "lib11.lib",
             &["?initA@@YAPEAUA@@PEAXH@Z"],
         ),
+        // A table naming a static function another object's shares its
+        // name with.
+        ("prog16.exe", "lib16.lib", &["lib_apply"]),
+        ("prog16-copy.exe", "lib16.lib", &["lib_apply"]),
     ] {
         let (_, _, listed) = fixture_matches(&scratch, "libsig_tables", program, library);
         let rows = listed["rows"].as_array().unwrap();

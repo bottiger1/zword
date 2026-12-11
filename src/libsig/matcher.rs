@@ -884,7 +884,14 @@ impl Checker<'_> {
         key: &dyn Fn() -> String,
     ) -> Verdict {
         // A named place without recorded bytes: those a set's data record
-        // gives under that name.
+        // gives under that name. Bytes the field records are of its own
+        // object file, whose local symbols their pointers may name.
+        let (set, _) = self.index.entries[entry as usize];
+        let (_, signature) = self.index.signature(entry);
+        let origin = field
+            .content
+            .is_some()
+            .then_some((set, signature.member.as_str()));
         let content = field
             .content
             .as_ref()
@@ -895,17 +902,17 @@ impl Checker<'_> {
             if expected == "__ImageBase" && base != 0 && target == base {
                 return Verdict::Holds;
             }
-            match self.named(target, expected, Some(entry)) {
+            match self.named(target, expected, Some(entry), None) {
                 Verdict::Holds => return Verdict::Holds,
                 Verdict::Contradicted if content.is_none() => return Verdict::Contradicted,
                 _ => {}
             }
             if content.is_none() {
-                return self.tiny(target, expected, depth);
+                return self.tiny(target, expected, depth, None);
             }
         }
         match content {
-            Some(content) => self.content(target, content, depth, key),
+            Some(content) => self.content(target, content, depth, key, origin),
             None => Verdict::Unknown,
         }
     }
@@ -919,7 +926,17 @@ impl Checker<'_> {
     /// import slot give it. A function the object file of signature `from`
     /// defines (a static one too, which other objects may name alike) is
     /// that object's.
-    fn named(&self, target: u64, expected: &str, from: Option<u32>) -> Verdict {
+    ///
+    /// `only` (a set and object file) admits only that object's function
+    /// of the name: a local symbol a pointer in its data names, which the
+    /// image's names do not tell apart from other objects' symbols.
+    fn named(
+        &self,
+        target: u64,
+        expected: &str,
+        from: Option<u32>,
+        only: Option<(u16, &str)>,
+    ) -> Verdict {
         let index = self.index;
         let mut have: Vec<&str> = self
             .own_names
@@ -936,7 +953,8 @@ impl Checker<'_> {
             index.same_name(name, expected)
                 || (slot.as_deref() == Some(name) && import_name(expected) == name)
         };
-        let own = from.and_then(|from| {
+        let own = only.or_else(|| {
+            let from = from?;
             let (set, _) = index.entries[from as usize];
             let (_, signature) = index.signature(from);
             index
@@ -946,6 +964,9 @@ impl Checker<'_> {
                 .any(|(defining, member)| *defining == set && *member == signature.member)
                 .then_some((set, signature.member.as_str()))
         });
+        if only.is_some() {
+            have.clear();
+        }
         let confirmed = self.holding.get(&target).is_some_and(|entries| {
             entries.iter().any(|&entry| {
                 let (_, signature) = index.signature(entry);
@@ -973,7 +994,7 @@ impl Checker<'_> {
     /// of another name with the same code is a rival hit the caller's own
     /// exactness already rules on). Only confirms: such a function is
     /// never named.
-    fn tiny(&self, target: u64, expected: &str, depth: u32) -> Verdict {
+    fn tiny(&self, target: u64, expected: &str, depth: u32, only: Option<(u16, &str)>) -> Verdict {
         if depth >= MAX_DEPTH {
             return Verdict::Unknown;
         }
@@ -983,6 +1004,12 @@ impl Checker<'_> {
         };
         for &entry in entries {
             if index.rivalled.contains(&entry) {
+                continue;
+            }
+            if let Some((set, member)) = only
+                && (index.entries[entry as usize].0 != set
+                    || index.signature(entry).1.member != member)
+            {
                 continue;
             }
             let (_, signature) = index.signature(entry);
@@ -1015,9 +1042,10 @@ impl Checker<'_> {
         content: &super::format::Content,
         depth: u32,
         key: &dyn Fn() -> String,
+        origin: Option<(u16, &str)>,
     ) -> Verdict {
         let mark = self.mark();
-        let found = self.content_bytes(target, content, depth);
+        let found = self.content_bytes(target, content, depth, origin);
         if found != Verdict::Holds {
             self.rewind(mark);
         } else if !matches!(
@@ -1048,7 +1076,15 @@ impl Checker<'_> {
         }
     }
 
-    fn content_bytes(&self, target: u64, content: &super::format::Content, depth: u32) -> Verdict {
+    /// `origin`: the set and object file whose data `content` is, when
+    /// known.
+    fn content_bytes(
+        &self,
+        target: u64,
+        content: &super::format::Content,
+        depth: u32,
+        origin: Option<(u16, &str)>,
+    ) -> Verdict {
         use super::format::Content;
         let (bytes, size, pointers) = match content {
             Content::Zero(count) => return zero_verdict(self.memory, target, *count),
@@ -1104,7 +1140,7 @@ impl Checker<'_> {
             let Some(place) = pointer_place(self.memory, at, &word[..width], pointer) else {
                 return Verdict::Unknown;
             };
-            if self.pointer(place, &pointer.target, depth + 1) != Verdict::Holds {
+            if self.pointer(place, pointer, depth + 1, origin) != Verdict::Holds {
                 return Verdict::Unknown;
             }
             if let Ok(from) = usize::try_from(pointer.offset) {
@@ -1121,8 +1157,23 @@ impl Checker<'_> {
     /// Whether a pointer in data addresses `expected`: a function that
     /// holds or that the image names so, a tiny function, or data whose
     /// own content holds. Only confirms.
-    fn pointer(&self, place: u64, expected: &str, depth: u32) -> Verdict {
-        if self.named(place, expected, None) == Verdict::Holds {
+    ///
+    /// A local symbol (a static function) is the one of the data's own
+    /// object file: data whose object is not known confirms none.
+    fn pointer(
+        &self,
+        place: u64,
+        pointer: &super::format::Pointer,
+        depth: u32,
+        origin: Option<(u16, &str)>,
+    ) -> Verdict {
+        let expected = pointer.target.as_str();
+        let only = match (pointer.local, origin) {
+            (false, _) => None,
+            (true, Some(origin)) => Some(origin),
+            (true, None) => return Verdict::Unknown,
+        };
+        if self.named(place, expected, None, only) == Verdict::Holds {
             return Verdict::Holds;
         }
         // Data that points back to data being checked (a complete object
@@ -1139,18 +1190,26 @@ impl Checker<'_> {
         self.visiting
             .borrow_mut()
             .push((place, expected.to_owned()));
-        let found = self.pointer_data(place, expected, depth);
+        let found = self.pointer_data(place, expected, depth, only);
         self.visiting.borrow_mut().pop();
         found
     }
 
-    fn pointer_data(&self, place: u64, expected: &str, depth: u32) -> Verdict {
-        let found = match self.data(expected) {
+    fn pointer_data(
+        &self,
+        place: u64,
+        expected: &str,
+        depth: u32,
+        only: Option<(u16, &str)>,
+    ) -> Verdict {
+        // Data records are of external symbols, whose object they do not
+        // say.
+        let found = match self.data(expected).filter(|_| only.is_none()) {
             Some(content) => {
                 let key = || format!("d\t{}", normalize(expected));
-                self.content(place, content, depth, &key)
+                self.content(place, content, depth, &key, None)
             }
-            None => self.tiny(place, expected, depth),
+            None => self.tiny(place, expected, depth, only),
         };
         if found == Verdict::Holds {
             Verdict::Holds
@@ -2206,6 +2265,7 @@ mod tests {
                 form: FieldForm::Abs64,
                 adjust: 0,
                 target: "inner".into(),
+                local: false,
             }],
         };
         // 0x1000 outer (calls 0x1100, addresses the table at 0x1200),

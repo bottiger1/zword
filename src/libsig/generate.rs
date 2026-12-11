@@ -546,7 +546,7 @@ struct Place<'data> {
     relocated: Vec<(u64, u64)>,
     /// What the section's address and displacement relocations store, by
     /// offset: a named symbol less the adjust, in a pointer form.
-    pointers: Vec<(u64, FieldForm, i64, String)>,
+    pointers: Vec<(u64, FieldForm, i64, String, bool)>,
 }
 
 impl<'a, 'data> Places<'a, 'data> {
@@ -659,14 +659,15 @@ impl<'a, 'data> Places<'a, 'data> {
                     place
                         .pointers
                         .iter()
-                        .find(|(at, form, _, _)| *at == 0 && *form == FieldForm::Abs64)
+                        .find(|(at, form, ..)| *at == 0 && *form == FieldForm::Abs64)
                 })
                 .flatten()
-                .map(|(_, form, adjust, target)| Pointer {
+                .map(|(_, form, adjust, target, local)| Pointer {
                     offset: -8,
                     form: *form,
                     adjust: *adjust,
                     target: target.clone(),
+                    local: *local,
                 });
         let pointers: Vec<Pointer> = before
             .into_iter()
@@ -674,16 +675,17 @@ impl<'a, 'data> Places<'a, 'data> {
                 place
                     .pointers
                     .iter()
-                    .filter(|(at, form, _, _)| *at >= offset && at + form.width() as u64 <= end)
-                    .filter(|(at, form, _, _)| {
+                    .filter(|(at, form, ..)| *at >= offset && at + form.width() as u64 <= end)
+                    .filter(|(at, form, ..)| {
                         let from = (at - offset) as usize;
                         bytes[from..from + form.width()].iter().all(Option::is_none)
                     })
-                    .map(|(at, form, adjust, target)| Pointer {
+                    .map(|(at, form, adjust, target, local)| Pointer {
                         offset: (at - offset) as i32,
                         form: *form,
                         adjust: *adjust,
                         target: target.clone(),
+                        local: *local,
                     }),
             )
             .take(MAX_POINTERS)
@@ -722,7 +724,7 @@ fn data_pointer(
     data: &[u8],
     offset: u64,
     relocation: &object::Relocation,
-) -> Option<(u64, FieldForm, i64, String)> {
+) -> Option<(u64, FieldForm, i64, String, bool)> {
     let RelocationTarget::Symbol(index) = relocation.target() else {
         return None;
     };
@@ -754,7 +756,13 @@ fn data_pointer(
         ("coff", Some(4)) => (FieldForm::Pc32, implicit(4)?.checked_sub(4)?),
         _ => return None,
     };
-    Some((offset, form, addend.checked_neg()?, name.to_owned()))
+    Some((
+        offset,
+        form,
+        addend.checked_neg()?,
+        name.to_owned(),
+        symbol.is_local(),
+    ))
 }
 
 /// What the relocated field at `at` of `body` addresses, for an exact

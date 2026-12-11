@@ -228,6 +228,9 @@ pub struct Pointer {
     pub form: FieldForm,
     pub adjust: i64,
     pub target: String,
+    /// `target` is a local symbol (a static function) of the object that
+    /// defines the data: written `l` before the form.
+    pub local: bool,
 }
 
 /// Pointers one content records at most.
@@ -557,7 +560,8 @@ fn content_text(content: &Content) -> String {
             for pointer in pointers {
                 let _ = write!(
                     text,
-                    ",{}{}={}={}",
+                    ",{}{}{}={}={}",
+                    if pointer.local { "l" } else { "" },
                     pointer.form.prefix(),
                     pointer.offset,
                     pointer.adjust,
@@ -614,6 +618,10 @@ fn parse_content(text: &str) -> Result<Option<Content>> {
             let mut pointers = Vec::new();
             for item in items {
                 ensure!(pointers.len() < MAX_POINTERS, "too many pointers");
+                let (local, item) = match item.strip_prefix('l') {
+                    Some(rest) => (true, rest),
+                    None => (false, item),
+                };
                 let mut parts = item.splitn(3, '=');
                 let (form, offset) = split_form_text(parts.next().context("pointer offset")?);
                 let offset: i32 = offset.parse().context("pointer offset")?;
@@ -648,6 +656,7 @@ fn parse_content(text: &str) -> Result<Option<Content>> {
                     form,
                     adjust,
                     target,
+                    local,
                 });
             }
             let cut = bytes.len() == MAX_CONTENT;
@@ -1042,12 +1051,14 @@ mod tests {
                                 form: FieldForm::Abs64,
                                 adjust: 0,
                                 target: "??_R4x@@6B@".into(),
+                                local: false,
                             },
                             Pointer {
                                 offset: 0,
                                 form: FieldForm::Abs64,
                                 adjust: -16,
                                 target: "vt:x".into(),
+                                local: false,
                             },
                         ],
                     },
@@ -1064,6 +1075,7 @@ mod tests {
                             form: FieldForm::Abs64,
                             adjust: 0,
                             target: "a+b".into(),
+                            local: true,
                         }],
                     },
                 ),
