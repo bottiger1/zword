@@ -166,10 +166,11 @@ fn a_synthetic_pair_is_classified_as_built() {
     assert_eq!(counts["removed"], 1, "{summary}");
     assert_eq!(counts["by_basis"]["name"], 10, "{summary}");
     assert_eq!(names_of(&summary["most_changed"], "old"), ["f3"]);
+    // The same instructions with another immediate.
     let changes = &summary["most_changed"][0]["changes"];
-    assert!(
-        changes.as_array().unwrap().contains(&"instructions".into())
-            && changes.as_array().unwrap().contains(&"constants".into()),
+    assert_eq!(
+        changes,
+        &serde_json::json!(["operands", "constants"]),
         "{changes}"
     );
     let added = zword(

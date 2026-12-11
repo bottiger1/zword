@@ -68,12 +68,20 @@ pub(crate) mod change {
     pub const STRINGS: u8 = 4;
     pub const CONSTANTS: u8 = 8;
     pub const SIZE: u8 = 16;
+    /// The same instructions in the same order, with other registers,
+    /// immediates, displacements or branch targets.
+    pub const OPERANDS: u8 = 32;
+    /// Data references other than strings: a function or import taken as
+    /// data, or the order of the other places referred to.
+    pub const DATA: u8 = 64;
 
     pub fn names(bits: u8) -> Vec<&'static str> {
         [
             (INSTRUCTIONS, "instructions"),
+            (OPERANDS, "operands"),
             (CALL_TARGETS, "call_targets"),
             (STRINGS, "strings"),
+            (DATA, "data"),
             (CONSTANTS, "constants"),
             (SIZE, "size"),
         ]
@@ -125,7 +133,7 @@ pub(crate) enum Identity {
     Other,
 }
 
-fn name_hash(text: &str) -> u64 {
+pub(crate) fn name_hash(text: &str) -> u64 {
     let mut hash = Hash::new(b'N');
     hash.bytes(text.as_bytes());
     hash.finish()
@@ -155,13 +163,19 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// The import an import thunk jumps through.
+    /// The import an import thunk jumps through. An ELF PLT stub is named
+    /// `<import>@plt` after the slot its relocation binds.
     pub fn thunk(&self, ordinal: usize) -> Option<&'a str> {
         let function = self.index.function(ordinal);
-        self.index
-            .function_name(&function)
-            .filter(|name| name.kind == NameKind::ImportThunk)
-            .map(|name| name.name)
+        let name = self.index.function_name(&function)?;
+        match name.kind {
+            NameKind::ImportThunk => Some(name.name),
+            NameKind::Function if function.has_evidence(evidence::IMPORT_THUNK) => name
+                .name
+                .strip_suffix("@plt")
+                .filter(|import| !import.is_empty()),
+            _ => None,
+        }
     }
 
     /// The import, function, or string a reference names.
@@ -229,6 +243,42 @@ pub(crate) struct Side<'a> {
     imports: Vec<Vec<u64>>,
     constants: Vec<Vec<u64>>,
     signatures: Vec<[u64; 5]>,
+}
+
+/// What a reference names, as two builds compare it: a matched function by
+/// its pair; an unmatched one by its observed name, when names are used,
+/// so that it is the import of that name; an import by name; a string by
+/// content; any other place by the order in which the function first
+/// refers to it among such places. The linker may lay out the places of
+/// the same code in another order, so their addresses say nothing; the
+/// order of first use does, as does which earlier place a later reference
+/// repeats.
+pub(crate) fn reference_keys(
+    identities: &[Identity],
+    targets: &[u64],
+    pair_of: &dyn Fn(u32) -> Option<u32>,
+    name_of: &dyn Fn(u32) -> Option<u64>,
+) -> Vec<(u8, u64)> {
+    let mut others: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    for (identity, target) in identities.iter().zip(targets) {
+        if *identity == Identity::Other {
+            let next = others.len() as u64;
+            others.entry(*target).or_insert(next);
+        }
+    }
+    identities
+        .iter()
+        .zip(targets)
+        .map(|(identity, target)| match *identity {
+            Identity::Function(ordinal) => match pair_of(ordinal) {
+                Some(pair) => (1, u64::from(pair)),
+                None => name_of(ordinal).map_or((2, 0), |name| (3, name)),
+            },
+            Identity::Import(name) => (3, name),
+            Identity::String(text) => (4, text),
+            Identity::Other => (5, others.get(target).copied().unwrap_or(0)),
+        })
+        .collect()
 }
 
 /// The name a function shows when it comes from a symbol or export table:
@@ -351,6 +401,33 @@ impl<'a> Side<'a> {
 
     pub fn identities(&self, ordinal: u32) -> &[Identity] {
         &self.identities[ordinal as usize]
+    }
+
+    /// The import name hash an unmatched function stands for when names
+    /// are used: its observed name.
+    fn name_key(&self, ordinal: u32, use_names: bool) -> Option<u64> {
+        use_names
+            .then(|| self.observed[ordinal as usize].map(name_hash))
+            .flatten()
+    }
+
+    /// The comparison keys of a function's references.
+    fn keys(
+        &self,
+        ordinal: u32,
+        pair_of: &dyn Fn(u32) -> Option<u32>,
+        use_names: bool,
+    ) -> Vec<(u8, u64)> {
+        let function = &self.features.functions[ordinal as usize];
+        let targets: Vec<u64> = self
+            .features
+            .references_of(function)
+            .iter()
+            .map(|reference| reference.target)
+            .collect();
+        reference_keys(self.identities(ordinal), &targets, pair_of, &|callee| {
+            self.name_key(callee, use_names)
+        })
     }
 
     fn usable(&self, ordinal: usize) -> bool {
@@ -873,25 +950,27 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
     // Classification.
     let mut pairs = std::mem::take(&mut matching.pairs);
     for pair in &mut pairs {
-        classify(old, new, &matching.old_pair, &matching.new_pair, pair);
+        classify(
+            old,
+            new,
+            &matching.old_pair,
+            &matching.new_pair,
+            use_names,
+            pair,
+        );
     }
     pairs.sort_unstable_by_key(|pair| pair.old);
     outcome.pairs = pairs;
     outcome
 }
 
-/// The tokens of one function combined with what each instruction's
-/// references name: a matched function by pair, an import by name, a
-/// string by content.
+/// The tokens of one function combined with the keys of each
+/// instruction's references (see [`reference_keys`]).
 pub(crate) fn combined_tokens(
-    side: &Side<'_>,
-    ordinal: u32,
-    pair_of: &dyn Fn(u32) -> Option<u32>,
+    strict: &[u32],
+    references: &[super::features::Reference],
+    keys: &[(u8, u64)],
 ) -> Vec<u32> {
-    let function = &side.features.functions[ordinal as usize];
-    let strict = side.features.strict_of(function);
-    let references = side.features.references_of(function);
-    let identities = side.identities(ordinal);
     let mut tokens = Vec::with_capacity(strict.len());
     let mut at = 0;
     for (index, token) in strict.iter().enumerate() {
@@ -900,7 +979,8 @@ pub(crate) fn combined_tokens(
         while at < references.len() && references[at].instruction as usize <= index {
             if references[at].instruction as usize == index {
                 hash.byte(references[at].kind as u8);
-                identity_into(&mut hash, identities[at], pair_of);
+                hash.byte(keys[at].0);
+                hash.u64(keys[at].1);
             }
             at += 1;
         }
@@ -909,88 +989,79 @@ pub(crate) fn combined_tokens(
     tokens
 }
 
-fn identity_into(hash: &mut Hash, identity: Identity, pair_of: &dyn Fn(u32) -> Option<u32>) {
-    match identity {
-        Identity::Function(ordinal) => match pair_of(ordinal) {
-            Some(pair) => {
-                hash.byte(1);
-                hash.u32(pair);
-            }
-            None => hash.byte(2),
-        },
-        Identity::Import(name) => {
-            hash.byte(3);
-            hash.u64(name);
-        }
-        Identity::String(text) => {
-            hash.byte(4);
-            hash.u64(text);
-        }
-        Identity::Other => hash.byte(5),
-    }
-}
-
-fn identity_key(identity: Identity, pair_of: &dyn Fn(u32) -> Option<u32>) -> (u8, u64) {
-    match identity {
-        Identity::Function(ordinal) => match pair_of(ordinal) {
-            Some(pair) => (1, u64::from(pair)),
-            None => (2, 0),
-        },
-        Identity::Import(name) => (3, name),
-        Identity::String(text) => (4, text),
-        Identity::Other => (5, 0),
-    }
-}
-
 fn classify(
     old: &Side<'_>,
     new: &Side<'_>,
     old_pair: &[Option<u32>],
     new_pair: &[Option<u32>],
+    use_names: bool,
     pair: &mut Pair,
 ) {
     let old_of = |ordinal: u32| old_pair.get(ordinal as usize).copied().flatten();
     let new_of = |ordinal: u32| new_pair.get(ordinal as usize).copied().flatten();
-    let left = combined_tokens(old, pair.old, &old_of);
-    let right = combined_tokens(new, pair.new, &new_of);
     let (of, nf) = (
         &old.features.functions[pair.old as usize],
         &new.features.functions[pair.new as usize],
     );
     let mut changes = 0;
-    if old.features.strict_of(of) != new.features.strict_of(nf) {
+    if of.token_count != nf.token_count || of.end - of.address != nf.end - nf.address {
+        changes |= change::SIZE;
+    }
+    // Two thunks of one import with the same instructions: what differs
+    // is the index of the stub's relocation, a placement.
+    if let (Some(left), Some(right)) = (old.thunk[pair.old as usize], new.thunk[pair.new as usize])
+        && left == right
+        && old.features.loose_of(of) == new.features.loose_of(nf)
+    {
+        pair.identical = true;
+        pair.similarity = 1000;
+        pair.changes = changes & change::SIZE;
+        return;
+    }
+    let old_keys = old.keys(pair.old, &old_of, use_names);
+    let new_keys = new.keys(pair.new, &new_of, use_names);
+    let left = combined_tokens(
+        old.features.strict_of(of),
+        old.features.references_of(of),
+        &old_keys,
+    );
+    let right = combined_tokens(
+        new.features.strict_of(nf),
+        new.features.references_of(nf),
+        &new_keys,
+    );
+    if old.features.loose_of(of) != new.features.loose_of(nf) {
         changes |= change::INSTRUCTIONS;
+    } else if old.features.strict_of(of) != new.features.strict_of(nf) {
+        changes |= change::OPERANDS;
     }
-    let keys = |side: &Side<'_>, ordinal: u32, of: &dyn Fn(u32) -> Option<u32>, calls: bool| {
-        let function = &side.features.functions[ordinal as usize];
-        let mut keys: Vec<(u8, u64)> = side
-            .features
-            .references_of(function)
-            .iter()
-            .zip(side.identities(ordinal))
-            .filter(|(reference, identity)| {
-                if calls {
-                    reference.kind.is_transfer()
-                } else {
-                    matches!(identity, Identity::String(_))
-                }
-            })
-            .map(|(_, identity)| identity_key(*identity, of))
-            .collect();
-        keys.sort_unstable();
-        keys
-    };
-    if keys(old, pair.old, &old_of, true) != keys(new, pair.new, &new_of, true) {
-        changes |= change::CALL_TARGETS;
-    }
-    if keys(old, pair.old, &old_of, false) != keys(new, pair.new, &new_of, false) {
-        changes |= change::STRINGS;
+    // Calls and strings compare as sets; other data in reference order.
+    let select =
+        |side: &Side<'_>, function: &super::features::Function, keys: &[(u8, u64)], kind: u8| {
+            let mut selected: Vec<(u8, u64)> = side
+                .features
+                .references_of(function)
+                .iter()
+                .zip(keys)
+                .filter(|(reference, key)| match kind {
+                    change::CALL_TARGETS => reference.kind.is_transfer(),
+                    change::STRINGS => !reference.kind.is_transfer() && key.0 == 4,
+                    _ => !reference.kind.is_transfer() && key.0 != 4,
+                })
+                .map(|(_, key)| *key)
+                .collect();
+            if kind != change::DATA {
+                selected.sort_unstable();
+            }
+            selected
+        };
+    for kind in [change::CALL_TARGETS, change::STRINGS, change::DATA] {
+        if select(old, of, &old_keys, kind) != select(new, nf, &new_keys, kind) {
+            changes |= kind;
+        }
     }
     if old.constants[pair.old as usize] != new.constants[pair.new as usize] {
         changes |= change::CONSTANTS;
-    }
-    if of.token_count != nf.token_count || of.end - of.address != nf.end - nf.address {
-        changes |= change::SIZE;
     }
     pair.identical = left == right && changes & !change::SIZE == 0;
     if pair.identical {
@@ -1005,5 +1076,47 @@ fn classify(
         r.sort_unstable();
         pair.similarity = dice(&l, &r).unwrap_or(0).min(999) as u16;
         pair.changes = changes;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Identity, reference_keys};
+
+    fn keys(identities: &[Identity], targets: &[u64]) -> Vec<(u8, u64)> {
+        reference_keys(
+            identities,
+            targets,
+            &|ordinal| (ordinal == 7).then_some(70),
+            &|ordinal| (ordinal == 8).then_some(0x88),
+        )
+    }
+
+    #[test]
+    fn other_places_compare_by_the_order_the_function_first_uses_them() {
+        let others = [Identity::Other, Identity::Other, Identity::Other];
+        // The same code, its two places laid out the other way round.
+        assert_eq!(
+            keys(&others, &[0x5000, 0x6000, 0x5000]),
+            keys(&others, &[0x9100, 0x9000, 0x9100])
+        );
+        // A later reference to the first place is not one to another.
+        assert_ne!(
+            keys(&others, &[0x5000, 0x6000, 0x5000]),
+            keys(&others, &[0x5000, 0x6000, 0x7000])
+        );
+    }
+
+    #[test]
+    fn functions_compare_by_pair_then_by_observed_name() {
+        let identities = [
+            Identity::Function(7),
+            Identity::Function(8),
+            Identity::Function(9),
+            Identity::Import(0x88),
+            Identity::String(5),
+        ];
+        let found = keys(&identities, &[1, 2, 3, 4, 5]);
+        assert_eq!(found, [(1, 70), (3, 0x88), (2, 0), (3, 0x88), (4, 5)]);
     }
 }
