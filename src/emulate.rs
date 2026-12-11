@@ -556,7 +556,8 @@ impl View {
 pub struct Request {
     pub entry: u64,
     pub args: Vec<ArgSpec>,
-    pub registers: Vec<(String, u64)>,
+    /// A vector register (`xmm0`) takes up to 128 bits, the others 64.
+    pub registers: Vec<(String, u128)>,
     pub patches: Vec<(u64, Vec<u8>)>,
     pub stubs: Vec<Stub>,
     pub builtin_stubs: bool,
@@ -638,12 +639,28 @@ pub fn parse_patch(text: &str) -> Result<(u64, Vec<u8>)> {
     Ok((parse_integer(address)?, bytes))
 }
 
-/// A register assignment `NAME=VALUE`.
-pub fn parse_register(text: &str) -> Result<(String, u64)> {
+/// A register assignment `NAME=VALUE`: up to 128 bits (32 hexadecimal
+/// digits) for an x86 vector register, its lanes above the first given
+/// too, 64 for the others.
+pub fn parse_register(text: &str) -> Result<(String, u128)> {
     let (name, value) = text
         .split_once('=')
         .ok_or_else(|| anyhow::anyhow!("a register is NAME=VALUE"))?;
-    Ok((name.trim().to_ascii_lowercase(), parse_integer(value)?))
+    let name = name.trim().to_ascii_lowercase();
+    let value = value.trim();
+    if name.starts_with("xmm")
+        && let Some(hex) = value
+            .strip_prefix("0x")
+            .or_else(|| value.strip_prefix("0X"))
+        && hex.len() > 16
+    {
+        ensure!(
+            hex.len() <= 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{value}: a vector register takes 1 to 32 hexadecimal digits"
+        );
+        return Ok((name, u128::from_str_radix(hex, 16)?));
+    }
+    Ok((name, u128::from(parse_integer(value)?)))
 }
 
 /// What the run may ask of the image's tables.
@@ -1141,8 +1158,8 @@ impl<'e, 'a> Run<'e, 'a> {
         for (name, value) in &request.registers {
             let bit = |index: u32| Some(*value >> index & 1 == 1);
             match name.as_str() {
-                "fs_base" => machine.fs_base = *value,
-                "gs_base" => machine.gs_base = *value,
+                "fs_base" => machine.fs_base = u64::try_from(*value).unwrap_or_default(),
+                "gs_base" => machine.gs_base = u64::try_from(*value).unwrap_or_default(),
                 // RFLAGS bits: CF 0, PF 2, AF 4, ZF 6, SF 7, DF 10, OF 11.
                 "rflags" | "eflags" => {
                     machine.flags = X86Flags {
@@ -1164,7 +1181,7 @@ impl<'e, 'a> Run<'e, 'a> {
                         v: bit(28),
                     }
                 }
-                _ => machine.set(name, u128::from(*value)),
+                _ => machine.set(name, *value),
             }
         }
         let mut assumptions = vec![

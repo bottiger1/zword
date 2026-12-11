@@ -31,9 +31,13 @@
 //!   (`((struct holder *)local_10)->flags`), as is a value the text
 //!   declares as an integer (`((struct holder *)v1)->flags`); a `float` or
 //!   `double` parameter is its XMM register (System V: the next one;
-//!   Microsoft x64: the one of its position), shown by its name where the
-//!   text reads the register as the value and as its bits where it reads
-//!   the bits (`(uint32_t)((uint128_t)__float_bits(f)) >> 0x17`);
+//!   Microsoft x64: the one of its position) or its stack slot, shown by
+//!   its name where the text reads the scalar as the value and as its bits
+//!   where it reads bits within the scalar's width
+//!   (`(uint32_t)((uint128_t)__float_bits(f)) >> 0x17`); a read of more
+//!   than the scalar keeps the register, whose other lanes are the
+//!   caller's; a `return` of a `float` or `double` prototype returns the
+//!   value;
 //! - a debug-info signature's name is shown for function tokens that have
 //!   no annotated name;
 //! - `p->field_N`, a field of a structure the struct-types layer inferred
@@ -636,7 +640,9 @@ pub(crate) fn apply(
     let mut substitutions = Vec::new();
     let mut count = 0;
     let mut seen = std::collections::BTreeSet::new();
-    for edit in edits.iter().flatten() {
+    // A register kept as itself (a read of more than a parameter's
+    // scalar) changes nothing.
+    for edit in edits.iter().flatten().filter(|edit| edit.text != edit.was) {
         count += 1;
         if substitutions.len() < MAX_LISTED && seen.insert((edit.text.clone(), edit.was.clone())) {
             substitutions.push(json!({"shown": edit.text, "was": edit.was, "kind": edit.kind}));
@@ -1678,7 +1684,14 @@ impl Context<'_> {
             // The parameter replaces the stored register and its edit.
             edits.retain(|other| other.end <= at || other.start >= semi);
             vec![edit(notes, semi, self.display(expression))]
-        } else if self.integer_vars.contains(expression) {
+        } else if self.integer_vars.contains(expression)
+            || expression
+                .strip_prefix("(uint")
+                .and_then(|rest| rest.split_once("_t)"))
+                .is_some_and(|(width, value)| {
+                    width.bytes().all(|b| b.is_ascii_digit()) && is_identifier(value)
+                })
+        {
             vec![
                 edit(notes, at, from_bits.to_owned()),
                 edit(semi, semi, ")".to_owned()),
@@ -1706,16 +1719,15 @@ impl Context<'_> {
     }
 
     /// The edit that shows the typed `float` or `double` parameter `ident`
-    /// (an XMM register) at `start` as the bits of `shown`, converted to
-    /// the integer type the stored text declares the register with, where
-    /// the text reads the register as bits (`uint128_t xmm0`):
-    /// `(uint32_t)((uint128_t)__float_bits(f)) >> 0x17`. Where the stored
-    /// text declares it as the value (`float xmm0`), the name alone is it.
-    /// Where it declares a vector (`__m128 xmm0`), the low lane read as a
-    /// scalar is the name (`_mm_cvtss_f32(xmm0)` is `f`), and the register
-    /// read whole is the value in a vector whose other lanes are zero
-    /// (`_mm_movemask_ps(_mm_set_ss(f))`): the convention leaves them
-    /// unspecified, so the text claims nothing for them.
+    /// (an XMM register or a stack slot) at `start`, where the code reads
+    /// the scalar alone: by its name where the stored text declares the
+    /// register as the value (`float xmm0`) or reads the low lane as one
+    /// (`_mm_cvtss_f32(xmm0)`, `*(double*)&stack_28`), as its bits
+    /// converted to the integer type the stored text declares the register
+    /// with where it reads bits within the scalar's width
+    /// (`(uint32_t)((uint128_t)__float_bits(f)) >> 0x17`). Any other read
+    /// keeps the register: the lanes or bytes above the scalar are the
+    /// caller's data, which the convention leaves unspecified.
     fn float_use(&self, text: &str, start: usize, ident: &str, shown: &str) -> Option<LineEdit> {
         if !self.typed_params.contains(&ident)
             || !(ident.starts_with("xmm") || ident.starts_with("stack_"))
@@ -1753,12 +1765,31 @@ impl Context<'_> {
                 was: text[start - lane.len()..end].to_owned(),
             });
         }
-        if let Some(vector) = spelled.strip_prefix("__m128") {
-            let float = bits == "__float_bits";
-            let (scalar, set) = if float {
-                ("_mm_cvtss_f32(", "_mm_set_ss")
+        let size = if bits == "__float_bits" { 4 } else { 8 };
+        // The register itself, where the code reads more than the scalar:
+        // the lanes above it are the caller's, which the name would say
+        // nothing of. The header no longer declares it, so a register the
+        // stored text declares as a vector or a narrower integer than its
+        // 128 bits is read as that type (`(__m128)xmm0`).
+        let register = LineEdit {
+            start,
+            end,
+            text: if spelled == "uint128_t" || ident.starts_with("stack_") {
+                ident.to_owned()
+            } else if text[..start].ends_with(['&', '.']) {
+                format!("(({spelled}){ident})")
             } else {
-                ("_mm_cvtsd_f64(", "_mm_set_sd")
+                format!("({spelled}){ident}")
+            },
+            kind: "register",
+            was: ident.to_owned(),
+        };
+        if spelled.starts_with("__m128") {
+            // The low lane read as the scalar: `_mm_cvtss_f32(xmm0)`.
+            let scalar = if size == 4 {
+                "_mm_cvtss_f32("
+            } else {
+                "_mm_cvtsd_f64("
             };
             if text[..start].ends_with(scalar) && text[end..].starts_with(')') {
                 return Some(LineEdit {
@@ -1769,33 +1800,38 @@ impl Context<'_> {
                     was: text[start - scalar.len()..end + 1].to_owned(),
                 });
             }
-            let value = format!("{set}({shown})");
-            let text = match (vector, float) {
-                ("", true) | ("d", false) => value,
-                ("", false) => format!("_mm_castpd_ps({value})"),
-                ("d", true) => format!("_mm_castps_pd({value})"),
-                ("i", true) => format!("_mm_castps_si128({value})"),
-                ("i", false) => format!("_mm_castpd_si128({value})"),
-                _ => return None,
-            };
-            return Some(LineEdit {
-                start,
-                end,
-                text,
-                kind: "parameter",
-                was: ident.to_owned(),
-            });
+            return Some(register);
         }
-        if !matches!(self.read_of(spelled)?, Read::Integer { .. }) {
-            return None;
+        match self.read_of(spelled)? {
+            Read::Integer { .. } => {
+                // The bits within the scalar's width: the register spelled
+                // no wider, converted to an integer no wider first
+                // (`(uint32_t)xmm0`), or an operand of a statement whose
+                // place is no wider and whose low bits depend only on its
+                // operands' low bits.
+                let narrowed = text[..start]
+                    .strip_suffix(')')
+                    .and_then(|before| before.rfind('(').map(|open| &before[open + 1..]))
+                    .is_some_and(|spelling| {
+                        spelling.contains("int")
+                            && cast_size(spelling).is_some_and(|bytes| bytes <= size)
+                    });
+                let within = cast_size(spelled).is_some_and(|bytes| bytes <= size)
+                    || narrowed
+                    || self.truncated(text, start, end, size);
+                if !within {
+                    return Some(register);
+                }
+                Some(LineEdit {
+                    start,
+                    end,
+                    text: format!("(({spelled}){bits}({shown}))"),
+                    kind: "parameter",
+                    was: ident.to_owned(),
+                })
+            }
+            _ => None,
         }
-        Some(LineEdit {
-            start,
-            end,
-            text: format!("(({spelled}){bits}({shown}))"),
-            kind: "parameter",
-            was: ident.to_owned(),
-        })
     }
 
     /// The edit that shows the typed integer parameter `ident` at `start`
@@ -3899,6 +3935,7 @@ mod tests {
                 ("0x3000", "double sel(double a, double b, long k)"),
                 ("0x4000", "float same(float f)"),
                 ("0x5000", "double pass(double d)"),
+                ("0x5100", "double pick(double a, double b)"),
             ],
             &[
                 (
@@ -3921,7 +3958,7 @@ mod tests {
                     ],
                     &[
                         "    uint128_t v1;",
-                        "    v1 = ((uint128_t)__double_bits(b));",
+                        "    v1 = xmm1;",
                         "    return /*?*/ __double_from_bits(v1);",
                         "}",
                     ],
@@ -3944,13 +3981,30 @@ mod tests {
                     ],
                     &["    return /*?*/ one(d);", "}"],
                 ),
+                (
+                    0x5100,
+                    &[
+                        "uint64_t sub_5100(uint128_t xmm0, uint128_t xmm1) {",
+                        "    uint128_t v1;",
+                        "    v1 = xmm1;",
+                        "    return /*?*/ /*double*/ (uint64_t)v1;",
+                        "}",
+                    ],
+                    &[
+                        "    uint128_t v1;",
+                        "    v1 = xmm1;",
+                        "    return /*?*/ __double_from_bits((uint64_t)v1);",
+                        "}",
+                    ],
+                ),
             ],
         );
     }
 
     /// A `float` parameter the stored text declares as a vector register:
     /// its low lane read as a scalar is the parameter, the register read
-    /// whole the parameter in a vector of zero lanes; parameters passed on
+    /// whole stays the register (its other lanes are the caller's);
+    /// parameters passed on
     /// the stack are named, and floats after an integer that went to the
     /// stack still take the next XMM registers (System V), or their
     /// position's slot (Microsoft x64).
@@ -3960,6 +4014,7 @@ mod tests {
             Abi::SYSV_X86_64,
             &[
                 ("0x6000", "long both(float f)"),
+                ("0x6100", "long upper(double d, float f)"),
                 (
                     "0x7000",
                     "long mix7(long a, long b, long c, long d, long e, long f, double x, long g, \
@@ -3976,8 +4031,22 @@ mod tests {
                         "}",
                     ],
                     &[
-                        "    return (uint64_t)((uint32_t)_mm_movemask_ps(_mm_set_ss(f)) & 1) + \
+                        "    return (uint64_t)((uint32_t)_mm_movemask_ps((__m128)xmm0) & 1) + \
                          (uint64_t)(int64_t)f;",
+                        "}",
+                    ],
+                ),
+                (
+                    0x6100,
+                    &[
+                        "uint64_t sub_6100(uint128_t xmm0, uint128_t xmm1) {",
+                        "    uint64_t v1 = xmm0 >> 0x40;",
+                        "    return v1 + (uint32_t)xmm1 + xmm1;",
+                        "}",
+                    ],
+                    &[
+                        "    uint64_t v1 = xmm0 >> 0x40;",
+                        "    return v1 + (uint32_t)((uint128_t)__float_bits(f)) + xmm1;",
                         "}",
                     ],
                 ),

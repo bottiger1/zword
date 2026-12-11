@@ -161,6 +161,26 @@ fn sysv_add_returns_the_sum() {
     assert_eq!(negative["return"]["signed"], -3);
 }
 
+#[test]
+fn a_vector_register_takes_its_upper_lanes() {
+    // movhlps xmm0, xmm0; movq rax, xmm0; ret
+    let fixture = open(
+        "emu-lanes",
+        &elf(
+            62,
+            &[0x0f, 0x12, 0xc0, 0x66, 0x48, 0x0f, 0x7e, 0xc0, 0xc3],
+            &[],
+        ),
+    );
+    let mut lanes = request(CODE, &[]);
+    lanes.registers =
+        vec![parse_register("xmm0=0x1122334455667788c3c3c3c33f800000").expect("register")];
+    let (status, body) = go(&fixture, &lanes);
+    assert_eq!(status, "complete", "{body:?}");
+    assert_eq!(body["return"]["rax"], "0x1122334455667788");
+    assert!(parse_register("rax=0x1122334455667788c3").is_err());
+}
+
 /// | 0x1000 | 48 85 f6 | test rsi, rsi        |
 /// | 0x1003 | 74 0a    | je 0x100f            |
 /// | 0x1005 | 30 17    | xor [rdi], dl        |

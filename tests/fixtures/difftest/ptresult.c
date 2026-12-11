@@ -3,7 +3,9 @@
    or handed on from a call, parameters passed to calls, clobbered by a call
    and re-read, reassigned, ten doubles, System V integer and float mixes
    past the registers, Microsoft x64 mixed positions, compare and select,
-   bools as numbers; the g_ functions are the same with integer results. */
+   bools as numbers; the g_ functions are the same with integer results.
+   Also built by GCC. */
+/* t1-gcc */
 #include "t1corpus.h"
 
 /* t1-types */

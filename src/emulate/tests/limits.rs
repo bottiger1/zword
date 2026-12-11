@@ -22,7 +22,7 @@ fn elf_bss(code: &[u8]) -> Vec<u8> {
 fn with_registers(mut request: Request, registers: &[(&str, u64)]) -> Request {
     request.registers = registers
         .iter()
-        .map(|(name, value)| ((*name).to_owned(), *value))
+        .map(|(name, value)| ((*name).to_owned(), u128::from(*value)))
         .collect();
     request
 }
