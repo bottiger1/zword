@@ -375,6 +375,10 @@ pub(crate) fn classify(
     {
         return Some(Claim::proven_by(evidence.clone()));
     }
+    // MSVC leaves a copy of a value it stores in RAX of a function that
+    // returns nothing (`stored_too`); GCC and clang write no register
+    // nothing reads, so under System V such a copy is a result.
+    let microsoft = convention == Some(CallConvention::MicrosoftX64);
     // RAX set for the return alone on every path to some return that
     // shows it, and read on no other path (`pipeline::rax_set_for_the_return`):
     // a compiler computes no value nothing reads, so RAX is the result
@@ -389,7 +393,7 @@ pub(crate) fn classify(
                 values.iter().any(|&(loc, value)| {
                     matches!(loc, RetLoc::Integer(var)
                         if super::summary::returned_value(function, var, value)
-                            && !stored_too(function, value))
+                            && !(microsoft && stored_too(function, value)))
                 }) && super::pipeline::rax_set_for_the_return(function, ir, table, callees, block)
                     == Some(true)
             }
@@ -534,7 +538,7 @@ pub(crate) fn classify(
     }
     let integer_proof = settled
         || (shown
-            && !returns_a_stored_value(function)
+            && !(microsoft && returns_a_stored_value(function))
             && super::return_uses::writes_dedicated_result(ir));
     // System V returns a two-register result in RAX:RDX or XMM0:XMM1: a
     // second register written for the return alone leaves the type open
@@ -695,7 +699,8 @@ pub(crate) fn classify(
 /// Whether the function also stores `value`, a value it hands back in
 /// RAX, or what it was copied, extended or narrowed from (through joins):
 /// `this->x = v;` leaves `v` in RAX where `return this->x = v;` does, and
-/// MSVC leaves such a copy in a function that returns nothing.
+/// MSVC leaves such a copy in a function that returns nothing. Asked only
+/// under Microsoft x64.
 fn stored_too(function: &Function, value: ValueId) -> bool {
     let mut seen: Vec<ValueId> = Vec::new();
     let mut work = vec![value];

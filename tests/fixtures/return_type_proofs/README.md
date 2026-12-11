@@ -36,7 +36,7 @@ the Microsoft x64 convention) and the constructor `Base::Base` at
 return `this`, and its placement-new caller `make_in_place` returns that
 pointer). `plus1` and `twice` in `stored.dll` (values computed for the
 return alone) and `say_twice` in `wrap.dll` (the import's prototype, for a
-function with returns of its own) are proven too. In `inf_gcc.so` the callers decide: `inc` is inferred integer
+function with returns of its own) are proven too, and so are `poke` and `keep` in `stored_sysv_gcc.so` (gcc 13.3; `*p = v; return v;` is `mov [rdi], esi; mov eax, esi; ret`: GCC and clang leave no copy in EAX of a function that returns nothing, as MSVC does). In `inf_gcc.so` the callers decide: `inc` is inferred integer
 and `hd` inferred double.
 In `pair_gcc.so`, `r_l`, `r_div` (RDX written by `cqo` and `idiv`) and
 `r_d` (XMM1 stored) return one register and are proven.
