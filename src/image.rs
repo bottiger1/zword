@@ -177,6 +177,15 @@ struct ImageTables {
     /// All original PE x64 .pdata extents, including chained and unclassified rows.
     pe_x64_declared_unwind_ranges: OnceLock<BTreeMap<u64, u64>>,
     noreturn: OnceLock<NoreturnNames>,
+    /// Direct call targets already examined for a return path, keyed by the
+    /// target and by how many calls deep the examination could still look.
+    /// `None` is "not proven". The depth is part of the key because a
+    /// shallower examination can fail where a deeper one succeeds: an answer
+    /// remembered without it would make a function's graph depend on which
+    /// other functions were analyzed first. Each answer is a function of the
+    /// image's bytes, the target and the depth, so the workers of a sweep
+    /// share them.
+    proofs: Mutex<std::collections::HashMap<(u64, u32), Option<crate::analysis::NoReturnProof>>>,
     /// ELF function symbols as `(address, size, well-known noreturn name)`,
     /// read once for both tables above.
     symbols: OnceLock<Vec<(u64, Option<u64>, Option<String>)>>,
@@ -204,13 +213,6 @@ struct ImageTables {
 struct FunctionEvidence {
     /// The tables every handle on the same verified capture shares.
     tables: Arc<ImageTables>,
-    /// Direct call targets already examined for a return path, keyed by the
-    /// target and by how many calls deep the examination could still look.
-    /// `None` is "not proven". The depth is part of the key because a
-    /// shallower examination can fail where a deeper one succeeds: an answer
-    /// remembered without it would make a function's graph depend on which
-    /// other functions were analyzed first.
-    proofs: Mutex<std::collections::HashMap<(u64, u32), Option<crate::analysis::NoReturnProof>>>,
     strict_preview_stack_failure: bool,
     macho_preview_chained_executable: OnceLock<bool>,
     macho_preview_linkage: OnceLock<Option<MachoPreviewLinkage>>,
