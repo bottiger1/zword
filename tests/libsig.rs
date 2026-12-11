@@ -376,9 +376,10 @@ fn shipped_sets_name_a_static_musl_program_once_applied() {
     for name in ["strlen", "memcpy", "malloc"] {
         assert!(names.contains(&name), "{name} missing: {names:?}");
     }
-    // free reads a thread-local variable: the static program's
-    // thread-local block confirms it.
-    assert!(names.contains(&"free"), "{names:?}");
+    // free's thread-local fields hold in the static program's block, but
+    // a callee it records reads a variable the set does not name: it is
+    // not shown.
+    assert!(!names.contains(&"free"), "{names:?}");
     assert!(
         matches["sets"]
             .as_array()
