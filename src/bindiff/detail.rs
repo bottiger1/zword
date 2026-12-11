@@ -11,7 +11,8 @@ use crate::{function_index::FunctionIndex, image::Image, onecall::hex};
 use super::{
     features::{Decoded, Features, FunctionDecoder, Hash, Isa, Layout, string_at},
     matcher::{
-        Identity, Resolver, Target, combined_tokens, dice, name_hash, observed_name, reference_keys,
+        DataMap, Identity, KeyContext, Resolver, Target, combined_tokens, dice, name_hash,
+        observed_name, reference_keys,
     },
     result::Diff,
 };
@@ -102,6 +103,7 @@ fn decode(side: &PairSide<'_>, isa: Isa) -> Decoded {
 
 /// Per instruction: the strict token combined with what its references
 /// name, as [`super::matcher::combined_tokens`] does from stored features.
+#[allow(clippy::too_many_arguments)]
 fn tokens(
     decoded: &Decoded,
     side: &PairSide<'_>,
@@ -109,26 +111,30 @@ fn tokens(
     pairs: &PairMap,
     is_new: bool,
     use_names: bool,
+    map: &DataMap,
+    exclude: Option<u32>,
 ) -> Vec<u32> {
     let references = &decoded.references;
     let identities: Vec<Identity> = references
         .iter()
         .map(|reference| resolver.identity(reference.kind, reference.target))
         .collect();
-    let targets: Vec<u64> = references
-        .iter()
-        .map(|reference| reference.target)
-        .collect();
-    let keys = reference_keys(
-        &identities,
-        &targets,
-        &|ordinal| pairs.of(is_new, ordinal),
-        &|ordinal| {
-            use_names
-                .then(|| observed_name(side.index, ordinal as usize).map(name_hash))
-                .flatten()
-        },
-    );
+    let name_of = |ordinal: u32| {
+        use_names
+            .then(|| observed_name(side.index, ordinal as usize).map(name_hash))
+            .flatten()
+    };
+    let pair_of = |ordinal| pairs.of(is_new, ordinal);
+    let context = KeyContext {
+        resolver,
+        pair_of: &pair_of,
+        name_of: &name_of,
+        use_names,
+        map,
+        is_old: !is_new,
+        exclude,
+    };
+    let keys = reference_keys(&identities, references, &context);
     let strict: Vec<u32> = decoded
         .instructions
         .iter()
@@ -311,8 +317,36 @@ pub(crate) fn code(
     let old_decoded = decode(old, isa);
     let new_decoded = decode(new, isa);
     let use_names = diff.header.use_names;
-    let old_tokens = tokens(&old_decoded, old, &old_resolver, pairs, false, use_names);
-    let new_tokens = tokens(&new_decoded, new, &new_resolver, pairs, true, use_names);
+    let map = DataMap::build(
+        &old_resolver,
+        &new_resolver,
+        diff.pairs
+            .iter()
+            .enumerate()
+            .map(|(at, pair)| (at as u32, pair.old, pair.new)),
+        use_names,
+    );
+    let exclude = pairs.of(false, old.ordinal);
+    let old_tokens = tokens(
+        &old_decoded,
+        old,
+        &old_resolver,
+        pairs,
+        false,
+        use_names,
+        &map,
+        exclude,
+    );
+    let new_tokens = tokens(
+        &new_decoded,
+        new,
+        &new_resolver,
+        pairs,
+        true,
+        use_names,
+        &map,
+        exclude,
+    );
     let labeller = Labeller {
         diff,
         pairs,
