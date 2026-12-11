@@ -727,7 +727,7 @@ fn a_stated_type_of_this_is_kept() {
     // The types layer names the member; the declaration keeps its width,
     // and the class layer's finding stays a note.
     assert!(
-        text.contains("(uint64_t rdi /* this: Dog (inferred"),
+        text.contains("(uint64_t rdi /* this: Dog (proven"),
         "{text}"
     );
     assert!(text.contains("rdi->legs"), "{text}");
@@ -817,6 +817,104 @@ fn a_virtual_call_of_a_static_type_stays_indirect() {
         assert!(
             text.contains("// guesses: 1 marked /*~*/ (virtual call target 1)"),
             "{file}: {text}"
+        );
+    }
+}
+
+/// The pseudocode of the function at `address` in the `this_proofs`
+/// fixture, in the default or the readable view.
+fn proof_text(store: &Path, file: &str, address: &str, readable: bool) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/this_proofs")
+        .join(file);
+    let path = path.to_str().unwrap();
+    let mut args = vec!["decompile", path, address];
+    if readable {
+        args.push("--readable");
+    }
+    let answer = zword(store, &args);
+    answer["pseudocode"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn this_is_proven_only_for_functions_vtables_alone_enter() {
+    let scratch = fixtures::Scratch::new("classes-this-proofs");
+    let store = scratch.0.join("store");
+    let proven = [
+        (
+            "proofs.so",
+            "0xb10",
+            "struct Class_Shape *this /* this: Shape (proven: only vtables of Shape and of classes derived from it hold the function, and no other code, data or symbol refers to it) */",
+        ),
+        (
+            "proofs.so",
+            "0xb20",
+            "struct Class_Box *this /* this: Box (proven",
+        ),
+        (
+            "proofs.so",
+            "0xb30",
+            "struct Class_Named *this /* this: Named (proven",
+        ),
+        (
+            "proofs.so",
+            "0xb50",
+            "struct Class_Square *this /* this: Square (proven",
+        ),
+        (
+            "proofs.so",
+            "0xb80",
+            "/* this: Box + 0x10 (proven: only vtables of Box and of classes derived from it hold the function for the subobject at 0x10",
+        ),
+        (
+            "proofs.dll",
+            "0x180001010",
+            "struct Class_Shape *this /* this: Shape (proven",
+        ),
+        (
+            "proofs.dll",
+            "0x180001040",
+            "struct Class_Square *this /* this: Square (proven",
+        ),
+        ("proofs.dll", "0x180001060", "/* this: Box + 0x10 (proven"),
+    ];
+    for (file, address, expected) in proven {
+        let text = proof_text(&store, file, address, false);
+        assert!(text.contains(expected), "{file} {address}: {text}");
+        assert!(!text.contains("// this: "), "{file} {address}: {text}");
+    }
+    // Entered by a direct call, or folded with a function code calls or
+    // data holds: the class is evidence only, and `this` stays untyped.
+    let entered = [
+        ("proofs.so", "0xb40", true),
+        ("proofs.so", "0xb60", true),
+        ("proofs.so", "0xb70", true),
+        ("proofs.dll", "0x180001000", true),
+        ("proofs.dll", "0x180001020", true),
+        // `peekers` reads as a slot of Box's table for Named: the holders
+        // disagree on the subobject, so nothing is proven.
+        ("proofs.dll", "0x180001030", false),
+    ];
+    for (file, address, referred) in entered {
+        let text = proof_text(&store, file, address, false);
+        assert!(
+            text.contains("// this: Class_Shape inferred (Shape: "),
+            "{file} {address}: {text}"
+        );
+        assert_eq!(
+            text.contains("other code, data or a symbol refers to it too"),
+            referred,
+            "{file} {address}: {text}"
+        );
+        assert!(!text.contains("(proven"), "{file} {address}: {text}");
+        assert!(
+            !text.contains("Class_Shape *this"),
+            "{file} {address}: {text}"
+        );
+        let readable = proof_text(&store, file, address, true);
+        assert!(
+            readable.contains("struct Class_Shape *this /*~*/"),
+            "{file} {address}: {readable}"
         );
     }
 }

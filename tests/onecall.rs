@@ -7775,7 +7775,7 @@ fn fields_through_this_share_one_structure_per_class() {
             "{file}: {shown}"
         );
         assert!(shown.contains("struct Class_Circle {\n    uint8_t pad_0[8];\n    uint32_t field_8;\n    uint8_t pad_c[4];\n    float field_10;\n};"), "{file}: {shown}");
-        assert!(shown.contains("(struct Class_Circle *this /* this: Circle (inferred: Circle's vtable holds the function) */)"), "{file}: {shown}");
+        assert!(shown.contains("(struct Class_Circle *this /* this: Circle (proven: only vtables of Circle and of classes derived from it hold the function, and no other code, data or symbol refers to it) */)"), "{file}: {shown}");
         assert!(
             shown.contains("this->field_10 * this->field_10"),
             "{file}: {shown}"
@@ -7994,16 +7994,17 @@ fn parameter_classes_come_from_vtables_and_callers() {
         assert!(!shown.contains("struct Class_Dog *"), "{file}: {shown}");
         // entry passes a Dog and a Cat, and relay hands on a Puppy: an
         // Animal, whose slots its classes override. Animal has no base, so
-        // a call of its slots is made through an Animal: that is its type.
+        // a call of its slots is made through an Animal. The callers in
+        // the image prove nothing: the default view notes the class only.
         let shown = text(poke);
         assert!(
             shown.contains(&format!(
-                "(struct Class_Animal *{register} /* points to Animal (inferred: all 3 callers pass \
-                 one, and it calls slot "
+                "*{register} /* points to Animal (inferred: all 3 callers pass one, and it calls \
+                 slot "
             )) && shown.contains(", which no base of Animal at its start has) */) {"),
             "{file}: {shown}"
         );
-        assert!(shown.contains("struct Class_Animal;"), "{file}: {shown}");
+        assert!(!shown.contains("Class_Animal"), "{file}: {shown}");
         // Animal's table is not in the image (it is abstract). Its pure
         // `sound` (slot 2): Dog and Cat each define one; Puppy inherits
         // Dog's. Its `weight` (slot 3): Dog and Puppy override it, and Cat
@@ -8040,15 +8041,22 @@ fn parameter_classes_come_from_vtables_and_callers() {
         );
         // Methods: `this` from the vtable that holds them, at the base's
         // offset for the table of the second base.
+        // Only vtables enter them: proven.
         let shown = text(sound);
         assert!(
-            shown.contains(" /* this: Dog (inferred: Dog's vtable holds the function) */, "),
+            shown.contains(
+                "struct Class_Dog *this /* this: Dog (proven: only vtables of Dog and of classes \
+                 derived from it hold the function, and no other code, data or symbol refers to \
+                 it) */, "
+            ),
             "{file}: {shown}"
         );
         let shown = text(tag);
         assert!(
             shown.contains(
-                " /* this: Dog + 0x10 (inferred: Dog's vtable for its base at 0x10 holds the function) */) {"
+                " /* this: Dog + 0x10 (proven: only vtables of Dog and of classes derived from it \
+                 hold the function for the subobject at 0x10, and no other code, data or symbol \
+                 refers to it) */) {"
             ),
             "{file}: {shown}"
         );
@@ -8075,13 +8083,19 @@ fn parameter_classes_come_from_vtables_and_callers() {
         );
         assert_eq!(details["readable"]["candidates"]["parameter_class"], 1);
         assert_eq!(details["readable"]["candidates"]["virtual_target"], 1);
-        // Methods and parameters typed by the default view are not
-        // guesses.
-        for address in [sound, poke] {
-            let (_, _, shown, _) = readable.iter().find(|row| row.0 == address).unwrap();
-            let declaration = shown.lines().find(|line| line.ends_with(") {")).unwrap();
-            assert!(!declaration.contains("/*~"), "{file}: {shown}");
-        }
+        // A method the default view types is no guess; the parameter its
+        // callers give is.
+        let (_, _, shown, _) = readable.iter().find(|row| row.0 == sound).unwrap();
+        let declaration = shown.lines().find(|line| line.ends_with(") {")).unwrap();
+        assert!(!declaration.contains("/*~"), "{file}: {shown}");
+        let (_, _, shown, _) = readable.iter().find(|row| row.0 == poke).unwrap();
+        assert!(
+            shown.contains(&format!(
+                "(struct Class_Animal *{register} /*~*/ /* points to Animal (inferred: all 3 \
+                 callers pass one, and it calls slot "
+            )),
+            "{file}: {shown}"
+        );
         // Without the class layer, none of it.
         let bare = sweep_export(&cold, "store", "bare.tsv", false);
         assert!(
@@ -8095,7 +8109,8 @@ fn parameter_classes_come_from_vtables_and_callers() {
 /// member of a class does not prove a `this` (a static member mangles
 /// like a non-static one), so the default text does not type the first
 /// parameter with the class; `--readable` does, marked. A thunk's `this`
-/// points to the base subobject the vtable that holds it places.
+/// points to the base subobject the vtable that holds it places; `entry`
+/// also calls it directly, so that is evidence, not proof.
 #[test]
 fn a_member_symbol_alone_does_not_type_this() {
     for (file, from_handle, thunk, base) in [
@@ -8125,10 +8140,12 @@ fn a_member_symbol_alone_does_not_type_this() {
         assert!(!shown.contains("Class_Both *this"), "{file}: {shown}");
         assert!(
             shown.contains(&format!(
-                "/* this: Both + {base} (inferred: Both's vtable for its base at {base} holds the function) */"
+                "// this: Class_Both inferred (Both + {base}: Both's vtable for its base at {base} \
+                 holds the function; other code, data or a symbol refers to it too)\n"
             )),
             "{file}: {shown}"
         );
+        assert!(!shown.contains("/* this:"), "{file}: {shown}");
         let rows = sweep_export_with(&cold, "store-readable", "readable.tsv", &["--readable"]);
         let shown = text(&rows, from_handle);
         assert!(
