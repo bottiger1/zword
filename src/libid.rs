@@ -478,8 +478,13 @@ pub fn is_msvc_x64_stack_probe(address: u64, bytes: &[u8]) -> bool {
 /// ```
 ///
 /// The branches and the return may carry a `bnd` prefix (the MPX form of
-/// the runtime). Every instruction, operand and branch target is compared.
-pub fn is_msvc_x64_cookie_check(address: u64, bytes: &[u8]) -> bool {
+/// the runtime). Every instruction and operand is compared, and the two
+/// branches inside the body must reach the instructions shown. The
+/// compared global must be the image's security cookie: `cookie`, the
+/// address the PE load configuration directory's `SecurityCookie` field
+/// gives (no cookie, no check). The final jump's target is not checked: it
+/// is taken to be the runtime's failure report only by this shape.
+pub fn is_msvc_x64_cookie_check(address: u64, bytes: &[u8], cookie: Option<u64>) -> bool {
     use iced_x86::Mnemonic;
     if !bytes.starts_with(&COOKIE_CHECK_START) {
         return false;
@@ -513,6 +518,7 @@ pub fn is_msvc_x64_cookie_check(address: u64, bytes: &[u8]) -> bool {
         && rcx(0)
         && body[0].op1_kind() == OpKind::Memory
         && body[0].is_ip_rel_memory_operand()
+        && cookie == Some(body[0].ip_rel_memory_address())
         && is(1, Mnemonic::Jne, 1, true)
         && branch(1, 7)
         && is(2, Mnemonic::Rol, 2, false)
@@ -534,10 +540,14 @@ pub fn is_msvc_x64_cookie_check(address: u64, bytes: &[u8]) -> bool {
 
 /// Which helper, if any, the code at the start of `bytes` (read at
 /// `address`) is.
-pub fn msvc_x64_helper_at(address: u64, bytes: &[u8]) -> Option<MsvcX64Helper> {
+pub fn msvc_x64_helper_at(
+    address: u64,
+    bytes: &[u8],
+    cookie: Option<u64>,
+) -> Option<MsvcX64Helper> {
     if is_msvc_x64_stack_probe(address, bytes) {
         Some(MsvcX64Helper::StackProbe)
-    } else if is_msvc_x64_cookie_check(address, bytes) {
+    } else if is_msvc_x64_cookie_check(address, bytes, cookie) {
         Some(MsvcX64Helper::CookieCheck)
     } else {
         None
@@ -550,9 +560,13 @@ pub fn is_msvc_x64_helper(image: &Image, address: u64, helper: MsvcX64Helper) ->
     if image.info.architecture != "x86_64" || image.info.format != "pe" {
         return false;
     }
+    let cookie = match helper {
+        MsvcX64Helper::StackProbe => None,
+        MsvcX64Helper::CookieCheck => image.pe_security_cookie(),
+    };
     image
         .read_code(address, MAX_HELPER_BYTES)
-        .is_ok_and(|bytes| msvc_x64_helper_at(address, &bytes) == Some(helper))
+        .is_ok_and(|bytes| msvc_x64_helper_at(address, &bytes, cookie) == Some(helper))
 }
 
 /// The places in the executable segments of a PE x86-64 image where the
@@ -566,6 +580,7 @@ pub fn msvc_x64_helpers(image: &Image) -> Vec<(u64, MsvcX64Helper)> {
         return found;
     }
     let (mut probes, mut checks) = (0, 0);
+    let cookie = image.pe_security_cookie();
     for segment in image
         .info
         .segments
@@ -598,7 +613,7 @@ pub fn msvc_x64_helpers(image: &Image) -> Vec<(u64, MsvcX64Helper)> {
                 if rest.starts_with(&STACK_PROBE_START) || rest.starts_with(&COOKIE_CHECK_START) {
                     let address = base + at as u64;
                     let body = &rest[..rest.len().min(MAX_HELPER_BYTES)];
-                    match msvc_x64_helper_at(address, body) {
+                    match msvc_x64_helper_at(address, body, cookie) {
                         Some(MsvcX64Helper::StackProbe) if probes < MAX_HELPERS => {
                             probes += 1;
                             found.push((address, MsvcX64Helper::StackProbe));

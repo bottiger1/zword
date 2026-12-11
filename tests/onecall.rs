@@ -7576,6 +7576,10 @@ fn the_msvc_stack_probe_makes_a_fixed_frame() {
         check.contains("// name: __security_check_cookie (inferred)\n"),
         "{check}"
     );
+    // The same body comparing another global than the load
+    // configuration's cookie is not named.
+    let other = complete_row(&rows, "probe.dll", "0x180001240");
+    assert!(!other.contains("// name:"), "{other}");
     let readable = sweep_export_with(
         &cold,
         "store-readable",

@@ -124,4 +124,34 @@ __asm__(".intel_syntax noprefix\n"
         "    ret\n"
         ".att_syntax\n");
 
-int entry(void) { return (int)big(3) + (int)big_near(4); }
+/* The same body comparing another global than the cookie the load
+ * configuration names: not the runtime's check. */
+unsigned long long other_cookie = 0x2b992ddfa232;
+__attribute__((naked, noinline)) void check_other(void) {
+    __asm__(".intel_syntax noprefix\n"
+            "cmp rcx, [rip + other_cookie]\n"
+            "jne 2f\n"
+            "rol rcx, 0x10\n"
+            "test cx, 0xffff\n"
+            "jne 1f\n"
+            "ret\n"
+            "1: ror rcx, 0x10\n"
+            "2: jmp report\n"
+            ".att_syntax\n");
+}
+
+/* The load configuration directory: IMAGE_LOAD_CONFIG_DIRECTORY64 up to
+ * its SecurityCookie field (offset 88), which names `cookie`. */
+struct load_config {
+    unsigned int size;
+    unsigned char before[84];
+    unsigned long long *security_cookie;
+    unsigned char after[16];
+};
+__attribute__((used)) const struct load_config _load_config_used = {
+    sizeof(struct load_config), {0}, &cookie, {0}};
+
+int entry(void) {
+    check_other();
+    return (int)big(3) + (int)big_near(4);
+}

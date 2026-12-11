@@ -16,3 +16,7 @@ emits for a frame of a page or more. The file is never run.
 | `report` | 0x180001120 | the failure report the check jumps to |
 | `check` | 0x180001130 | the body of `__security_check_cookie` (`amdsecgs.asm`) |
 | `fill` | 0x180001150 | a callee given the frame's buffer |
+| `check_other` | 0x180001240 | `check`'s body comparing another global than the cookie the load configuration names |
+
+The load configuration directory (`_load_config_used`) names `cookie` as
+the security cookie, as the MSVC runtime's does.

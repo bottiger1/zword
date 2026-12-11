@@ -216,7 +216,7 @@ fn the_msvc_x64_stack_probe_is_recognised_by_its_whole_body() {
         &hex(&STACK_PROBE[..STACK_PROBE.len() - 2])
     ));
     assert_eq!(
-        msvc_x64_helper_at(at, &hex(STACK_PROBE)),
+        msvc_x64_helper_at(at, &hex(STACK_PROBE), None),
         Some(MsvcX64Helper::StackProbe)
     );
 }
@@ -234,23 +234,33 @@ const COOKIE_CHECK: &str = concat!(
 );
 
 #[test]
-fn the_msvc_x64_cookie_check_is_recognised_by_its_whole_body() {
+fn the_msvc_x64_cookie_check_is_recognised_by_its_body_and_cookie() {
     let at = 0x1_8000_1130;
-    assert!(is_msvc_x64_cookie_check(at, &hex(COOKIE_CHECK)));
+    // `cmp rcx, [rip+0x2ec9]` ends at 0x1_8000_1137.
+    let cookie = Some(0x1_8000_4000);
+    assert!(is_msvc_x64_cookie_check(at, &hex(COOKIE_CHECK), cookie));
+    // Another global than the load configuration's cookie, or no cookie.
+    assert!(!is_msvc_x64_cookie_check(
+        at,
+        &hex(COOKIE_CHECK),
+        Some(0x1_8000_4008)
+    ));
+    assert!(!is_msvc_x64_cookie_check(at, &hex(COOKIE_CHECK), None));
     // The MPX form: `bnd` on the branches and the return.
     let bnd = "483b0dc92e0000f2751248c1c11066f7c1fffff27502f2c348c1c910f2e9d2ffffff";
-    assert!(is_msvc_x64_cookie_check(at, &hex(bnd)));
+    assert!(is_msvc_x64_cookie_check(at, &hex(bnd), cookie));
     // Rotated by another amount, or a return in place of the report.
     let rotated = COOKIE_CHECK.replace("48c1c110", "48c1c108");
-    assert!(!is_msvc_x64_cookie_check(at, &hex(&rotated)));
+    assert!(!is_msvc_x64_cookie_check(at, &hex(&rotated), cookie));
     let returned = COOKIE_CHECK.replace("e9d2ffffff", "c3cccccccc");
-    assert!(!is_msvc_x64_cookie_check(at, &hex(&returned)));
+    assert!(!is_msvc_x64_cookie_check(at, &hex(&returned), cookie));
     assert_eq!(
-        msvc_x64_helper_at(at, &hex(COOKIE_CHECK)),
+        msvc_x64_helper_at(at, &hex(COOKIE_CHECK), cookie),
         Some(MsvcX64Helper::CookieCheck)
     );
+    assert_eq!(msvc_x64_helper_at(at, &hex(COOKIE_CHECK), None), None);
     assert_eq!(
-        msvc_x64_helper_at(at, &hex(STACK_PROBE)),
+        msvc_x64_helper_at(at, &hex(STACK_PROBE), None),
         Some(MsvcX64Helper::StackProbe)
     );
 }

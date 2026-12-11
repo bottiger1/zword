@@ -3313,6 +3313,53 @@ impl Image {
         )))
     }
 
+    /// The address of the security cookie a PE32+ image's load
+    /// configuration directory names (`SecurityCookie`, at offset 88 of
+    /// `IMAGE_LOAD_CONFIG_DIRECTORY64` in `winnt.h`), when the directory is
+    /// long enough to hold it and the field is set.
+    pub(crate) fn pe_security_cookie(&self) -> Option<u64> {
+        self.read_pe_security_cookie().ok().flatten()
+    }
+
+    fn read_pe_security_cookie(&self) -> Result<Option<u64>> {
+        const FIELD: usize = 88;
+        if self.info.format != "pe" {
+            return Ok(None);
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object::File::Pe64(image) = object::File::parse(&bounded)? else {
+            return Ok(None);
+        };
+        let endian = object::LittleEndian;
+        let Some(config) = image
+            .data_directories()
+            .get(pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
+            .filter(|config| config.virtual_address.get(endian) != 0)
+        else {
+            return Ok(None);
+        };
+        let bytes = image
+            .section_table()
+            .pe_data_at(&bounded, config.virtual_address.get(endian))
+            .context("PE load configuration outside section data")?;
+        let declared = u32::from_le_bytes(
+            bytes
+                .get(..4)
+                .context("short PE load configuration")?
+                .try_into()?,
+        ) as usize;
+        if FIELD + 8 > declared.min(bytes.len()) {
+            return Ok(None);
+        }
+        let cookie = u64::from_le_bytes(bytes[FIELD..FIELD + 8].try_into()?);
+        Ok((cookie != 0).then_some(cookie))
+    }
+
     /// Read platform metadata only during discovery. Individual graph queries
     /// can use the executable mapping without paying to read these tables.
     pub(crate) fn runtime_function_starts(&self, limit: usize) -> Result<Option<RuntimeStarts>> {
