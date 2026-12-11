@@ -46,7 +46,7 @@ use crate::store;
 
 /// Version of the model's content: bump when [`super::build`] or anything
 /// it reads changes what it computes.
-pub const MODEL_VERSION: u32 = 4;
+pub const MODEL_VERSION: u32 = 5;
 /// Version of a function's virtual-call record: bump when
 /// [`super::virtual_calls`] or the rows `present` renders change.
 pub const CALLS_VERSION: u32 = 7;
@@ -358,6 +358,8 @@ struct StoredModel {
     base_only: usize,
     unsupported: Option<String>,
     entered_elsewhere: Option<Vec<u64>>,
+    /// `(function, [(table, slot address)])`.
+    extent_unknown: Vec<(u64, Vec<(u64, u64)>)>,
 }
 
 fn abi_name(abi: Abi) -> &'static str {
@@ -461,6 +463,11 @@ fn to_stored(binary_id: &str, index_id: &str, with_refs: bool, model: &ClassMode
             .entered_elsewhere
             .as_ref()
             .map(|set| set.iter().copied().collect()),
+        extent_unknown: model
+            .extent_unknown
+            .iter()
+            .map(|(function, slots)| (*function, slots.clone()))
+            .collect(),
     }
 }
 
@@ -583,6 +590,14 @@ fn from_stored(stored: StoredModel) -> Result<ClassModel> {
             .is_none_or(|list| list.len() <= MAX_LIST),
         "too many functions entered elsewhere"
     );
+    ensure!(
+        stored.extent_unknown.len() <= MAX_LIST
+            && stored
+                .extent_unknown
+                .iter()
+                .all(|(_, slots)| slots.len() <= super::MAX_UNKNOWN_SLOTS),
+        "too many slots of unknown extent"
+    );
     let mut model = ClassModel {
         format: stored.image_format,
         architecture: stored.architecture,
@@ -604,6 +619,7 @@ fn from_stored(stored: StoredModel) -> Result<ClassModel> {
         entered_elsewhere: stored
             .entered_elsewhere
             .map(|list| list.into_iter().collect()),
+        extent_unknown: stored.extent_unknown.into_iter().collect(),
     };
     // The lookups are functions of the classes and tables (the last step
     // of building, which leaves a built model as it is).
@@ -910,6 +926,7 @@ mod tests {
             base_only: 1,
             unsupported: None,
             entered_elsewhere: None,
+            extent_unknown: Default::default(),
         };
         model.finish();
         model

@@ -2167,28 +2167,44 @@ fn declaration_classes(
             format!("{name} - 0x{:x}", offset.unsigned_abs())
         }
     };
-    if let Some((class, offset)) = virtual_calls::proven_vtable_class(&model, entry) {
+    let proof = virtual_calls::proven_vtable_class(&model, entry)
+        .map(|(class, offset)| (class, offset, None))
+        .or_else(|| {
+            virtual_calls::annotated_vtable_class(session, &model, entry)
+                .map(|(class, offset, who)| (class, offset, Some(who)))
+        });
+    if let Some((class, offset, given)) = proof {
         let class_name = &model.classes[class].name;
         let at = if offset == 0 {
             String::new()
         } else {
             format!(" for the subobject at 0x{offset:x}")
         };
+        let proven = match &given {
+            None => "proven".to_owned(),
+            Some(who) => format!("proven given annotation {who}"),
+        };
+        let mut row = json!({
+            "parameter": 1,
+            "class": class_name,
+            "subobject_offset": offset,
+            "basis": "vtable",
+            "proven": given.is_none(),
+        });
+        if let Some(who) = &given {
+            // The vtable sizes the proof rests on are annotations.
+            row["given_annotation"] = json!(who);
+        }
         notes.insert(
             1,
             (
                 Some(format!(
-                    "this: {} (proven: only vtables of {class_name} and of classes derived from \
-                     it hold the function{at}, and no other code, data or symbol refers to it)",
+                    "this: {} ({proven}: only vtables of {class_name} and of classes derived \
+                     from it hold the function{at}, and no other code, data or symbol refers to \
+                     it)",
                     name(class, offset)
                 )),
-                json!({
-                    "parameter": 1,
-                    "class": class_name,
-                    "subobject_offset": offset,
-                    "basis": "vtable",
-                    "proven": true,
-                }),
+                row,
             ),
         );
     } else if let Some((class, offset)) = virtual_calls::method_class(&model, &index, entry) {
@@ -2230,7 +2246,11 @@ fn declaration_classes(
         ) {
             (None, _) => "",
             (Some(_), None) => "; the other references to it were not read",
-            (Some(_), Some(_)) => "; other code, data or a symbol may refer to it too",
+            (Some(_), Some(_)) if model.extent_unknown.contains_key(&entry) => {
+                "; a word holding it lies past what is known of its table's extent and may be \
+                 other data"
+            }
+            (Some(_), Some(_)) => "; other code, data or a symbol refers to it too",
         };
         inferred_line =
             super::fields::struct_name(session, &index, &model, class).map(|struct_name| {

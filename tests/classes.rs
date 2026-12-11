@@ -901,30 +901,30 @@ fn this_is_proven_only_for_functions_vtables_alone_enter() {
     // for Named, which ends there): the class is evidence only, and
     // `this` stays untyped.
     // Nothing gives the extent of a stripped ELF image's tables or of a
-    // vftable past its first slot: what follows may be other data, so
-    // every function there is evidence only too.
+    // vftable past its first slot: what follows may be other data, so every
+    // function there is evidence only too, and the line says which.
+    let referred = "; other code, data or a symbol refers to it too)";
+    let unknown = "; a word holding it lies past what is known of its table's extent and may be \
+                   other data)";
     let entered = [
-        ("proofs-tables.so", "0xb40", "Shape"),
-        ("proofs-tables.so", "0xb60", "Shape"),
-        ("proofs-tables.so", "0xb70", "Shape"),
-        ("proofs.dll", "0x180001000", "Shape"),
-        ("proofs.dll", "0x180001020", "Shape"),
-        ("proofs.dll", "0x180001030", "Shape"),
-        ("proofs.so", "0xb10", "Shape"),
-        ("proofs.so", "0xb20", "Box"),
-        ("proofs.so", "0xb50", "Square"),
-        ("proofs.dll", "0x180001010", "Shape"),
+        ("proofs-tables.so", "0xb40", "Shape", referred),
+        ("proofs-tables.so", "0xb60", "Shape", referred),
+        ("proofs-tables.so", "0xb70", "Shape", referred),
+        ("proofs.dll", "0x180001000", "Shape", referred),
+        ("proofs.dll", "0x180001020", "Shape", referred),
+        ("proofs.dll", "0x180001030", "Shape", referred),
+        ("proofs.so", "0xb10", "Shape", unknown),
+        ("proofs.so", "0xb20", "Box", unknown),
+        ("proofs.so", "0xb50", "Square", unknown),
+        ("proofs.dll", "0x180001010", "Shape", unknown),
     ];
-    for (file, address, class) in entered {
+    for (file, address, class, why) in entered {
         let text = proof_text(&store, file, address, false);
         assert!(
             text.contains(&format!("// this: Class_{class} inferred ({class}: ")),
             "{file} {address}: {text}"
         );
-        assert!(
-            text.contains("other code, data or a symbol may refer to it too"),
-            "{file} {address}: {text}"
-        );
+        assert!(text.contains(why), "{file} {address}: {text}");
         assert!(!text.contains("(proven"), "{file} {address}: {text}");
         assert!(
             !text.contains(&format!("Class_{class} *this")),
@@ -1027,20 +1027,154 @@ fn folded_names_that_disagree_type_no_parameter() {
 fn an_exported_table_after_a_vtable_is_no_slot() {
     let scratch = fixtures::Scratch::new("classes-table-after");
     let store = scratch.0.join("store");
-    for (file, address) in [
-        ("table_after.dll", "0x180001000"),
-        ("table_after.exe", "0x140001000"),
-        ("table_mid.so", "0x7b0"),
-        ("table_mid.dll", "0x180001000"),
+    for (file, address, why) in [
+        (
+            "table_after.dll",
+            "0x180001000",
+            "other code, data or a symbol refers to it too",
+        ),
+        (
+            "table_after.exe",
+            "0x140001000",
+            "other code, data or a symbol refers to it too",
+        ),
+        (
+            "table_mid.so",
+            "0x7b0",
+            "a word holding it lies past what is known of its table's extent and may be other data",
+        ),
+        (
+            "table_mid.dll",
+            "0x180001000",
+            "a word holding it lies past what is known of its table's extent and may be other data",
+        ),
     ] {
         let text = proof_text(&store, file, address, false);
         assert!(
-            text.contains(
-                "// this: Class_U inferred (U: U's vtable holds the function; other code, data or \
-                 a symbol may refer to it too)\n"
-            ),
+            text.contains(&format!(
+                "// this: Class_U inferred (U: U's vtable holds the function; {why})\n"
+            )),
             "{file}: {text}"
         );
         assert!(!text.contains("(proven"), "{file}: {text}");
     }
+}
+
+/// `tests/fixtures/vtable_groups` (see its README): words that run into a
+/// further table header of the same class's vtable group may still be
+/// other data (data shaped like such a header can follow any table, and
+/// what makes a base look dynamic can be ordinary data too), so nothing in
+/// a stripped image gives a table's extent: every function the tables
+/// hold is evidence only, wherever its table sits in the group.
+#[test]
+fn table_headers_after_a_table_prove_nothing() {
+    let scratch = fixtures::Scratch::new("classes-vtable-groups");
+    let store = scratch.0.join("store");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vtable_groups");
+    for (file, address, class) in [
+        ("groups.so", "0xc00", "M"),
+        ("groups.so", "0xc10", "M"),
+        ("groups.so", "0xc60", "M"),
+        ("groups.so", "0xb80", "N"),
+        ("groups.so", "0xbc0", "N"),
+        ("shaped.so", "0x9f0", "X"),
+        ("shaped.so", "0xa10", "X"),
+        ("fakehdr.so", "0x1100", "X"),
+        ("fakehdr.so", "0x1120", "X"),
+        ("fakehdr.so", "0x1130", "X"),
+        ("fakehdr-icf.so", "0x790", "X"),
+        ("fakehdr-icf.so", "0x7b0", "X"),
+        ("lasthdr.so", "0x960", "M"),
+        ("lasthdr.so", "0x970", "M"),
+        ("lasthdr.so", "0x990", "M"),
+        ("lasthdr.so", "0x9a0", "M"),
+        ("podbase.so", "0xc40", "Q"),
+        ("podbase.so", "0xc50", "Q"),
+        ("podbase.so", "0xc90", "T"),
+        ("podbase.so", "0xd10", "T"),
+        ("podbase.so", "0xce0", "R"),
+        ("podbase.so", "0xd00", "R"),
+        ("fakebase.so", "0x1120", "R"),
+        ("fakebase.so", "0x1140", "R"),
+        ("fakebase-chain.so", "0x1120", "R"),
+        ("fakebase-chain.so", "0x1140", "R"),
+        ("fakebase-tilist.so", "0x1120", "R"),
+        ("fakebase-tilist.so", "0x1140", "R"),
+        ("fakebase-fold.so", "0x900", "R"),
+    ] {
+        let path = dir.join(file);
+        let answer = zword(&store, &["decompile", path.to_str().unwrap(), address]);
+        let shown = answer["pseudocode"].as_str().unwrap();
+        assert!(
+            shown.contains(&format!("// this: Class_{class} inferred ({class}")),
+            "{file} {address}: {shown}"
+        );
+        assert!(!shown.contains("(proven"), "{file} {address}: {shown}");
+    }
+}
+
+/// Imported `_ZTV` sizes (`proofs-vtables.nm`, `nm -S` of the same build
+/// with symbols) give the stripped `proofs.so` its tables' extent: a
+/// function only vtables enter is typed, but the claim says it rests on
+/// the annotation, and an answer without annotations drops it. Slots the
+/// sizes do not cover stay unproven.
+#[test]
+fn annotated_vtable_sizes_prove_given_the_annotation() {
+    let scratch = fixtures::Scratch::new("classes-annotated-sizes");
+    let store = scratch.0.join("store");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/this_proofs");
+    let path = dir.join("proofs.so");
+    let path = path.to_str().unwrap();
+    let text = |extra: &[&str]| {
+        let mut args = vec!["decompile", path, "0xb10"];
+        args.extend_from_slice(extra);
+        zword(&store, &args)["pseudocode"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let before = text(&[]);
+    assert!(before.contains("// this: Class_Shape inferred"), "{before}");
+    let list = dir.join("proofs-vtables.nm");
+    let imported = zword(
+        &store,
+        &[
+            "interop-import",
+            path,
+            list.to_str().unwrap(),
+            "--format",
+            "nm",
+        ],
+    );
+    assert_eq!(imported["status"], "applied", "{imported}");
+    let shown = text(&[]);
+    assert!(
+        shown.contains(
+            "struct Class_Shape *this /* this: Shape (proven given annotation import:symbols:"
+        ),
+        "{shown}"
+    );
+    assert!(!shown.contains("(proven:"), "{shown}");
+    let bare = text(&["--no-annotations"]);
+    assert!(bare.contains("// this: Class_Shape inferred"), "{bare}");
+    assert!(!bare.contains("(proven"), "{bare}");
+    let square = |store: &Path| {
+        zword(store, &["decompile", path, "0xb50"])["pseudocode"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let shown = square(&store);
+    assert!(
+        shown.contains("/* this: Square (proven given annotation import:symbols:"),
+        "{shown}"
+    );
+    // A size that ends at Square's table header covers none of its slots:
+    // Square::area (its first slot) is no longer proven.
+    let edit = serde_json::json!({"kind": "vtable_size", "address": "0x2c78",
+                      "value": {"name": "_ZTV6Square", "size": 16}});
+    let applied = zword(&store, &["annotate", path, "--edits", &edit.to_string()]);
+    assert_eq!(applied["status"], "applied", "{applied}");
+    let shown = square(&store);
+    assert!(!shown.contains("(proven"), "{shown}");
 }

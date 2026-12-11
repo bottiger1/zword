@@ -49,3 +49,6 @@ hidden visibility, stripped, gold with `--icf=all`; SHA-256
 0x180001000), and the static `utable`, holding `uw` and `uw2`, follows U's
 vtable. Nothing refers to `utable` itself, only to its second word
 (`umid`), so nothing marks where U's vtable ends.
+
+`proofs-vtables.nm` lists the four `_ZTV` symbols of `proofs-symbols.so`
+with their sizes (`nm -S`), for importing into `proofs.so`.

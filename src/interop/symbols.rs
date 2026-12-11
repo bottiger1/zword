@@ -3,7 +3,8 @@
 //! `nm`: `address type name` or `address size type name`; a line without
 //! an address (`U name`, undefined) is skipped. Type letters `T t W w i` are
 //! functions, every other letter data. `#` lines are comments that may state
-//! facts (`zword-image-base: 0x...`).
+//! facts (`zword-image-base: 0x...`). The size of a `_ZTV` or `_ZTC` data
+//! symbol is kept too ([`crate::annotations::VTABLE_SIZE`]).
 //!
 //! CSV (RFC 4180 quoting; a quoted field may span lines): a header naming
 //! the columns `address` (or `addr`, `ea`, `location`), `name` (or `label`,
@@ -49,9 +50,11 @@ pub fn read_nm(input: impl Read, limit: u64, parsed: &mut Parsed) -> Result<()> 
         };
         // Re-split the rest so a demangled name keeps its spaces.
         let rest = trimmed[first.len()..].trim_start();
+        let mut size = None;
         let (kind, name) = match rest.split_once(char::is_whitespace) {
             Some((second, after)) if second.len() > 1 && parse_hex(second).is_some() => {
                 // `address size type name`
+                size = parse_hex(second);
                 match after.trim_start().split_once(char::is_whitespace) {
                     Some((kind, name)) => (kind, name.trim()),
                     None => ("", ""),
@@ -72,10 +75,21 @@ pub fn read_nm(input: impl Read, limit: u64, parsed: &mut Parsed) -> Result<()> 
             parsed.skipped.add("undefined", || json!({"name": name}));
             continue;
         }
+        let function = matches!(letter, b'T' | b't' | b'W' | b'w' | b'i');
+        if !function
+            && let Some(size) = size.filter(|&size| size > 0)
+            && crate::annotations::is_vtable_symbol(name)
+        {
+            parsed.push(Item::VtableSize {
+                address: Address::Absolute(address),
+                name: name.to_owned(),
+                size,
+            });
+        }
         parsed.push(Item::Name {
             address: Address::Absolute(address),
             name: name.to_owned(),
-            function: Some(matches!(letter, b'T' | b't' | b'W' | b'w' | b'i')),
+            function: Some(function),
             source: Some(kind.to_owned()),
         });
     }

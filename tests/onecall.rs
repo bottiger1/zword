@@ -8043,8 +8043,9 @@ fn parameter_classes_come_from_vtables_and_callers() {
                 )
             } else {
                 shown.contains(
-                    "// this: Class_Dog inferred (Dog: Dog's vtable holds the function; other \
-                     code, data or a symbol may refer to it too)\n",
+                    "// this: Class_Dog inferred (Dog: Dog's vtable holds the function; a word \
+                     holding it lies past what is known of its table's extent and may be other \
+                     data)\n",
                 ) && !shown.contains("(proven")
             },
             "{file}: {shown}"
@@ -8143,7 +8144,7 @@ fn a_member_symbol_alone_does_not_type_this() {
         assert!(
             shown.contains(&format!(
                 "// this: Class_Both inferred (Both + {base}: Both's vtable for its base at {base} \
-                 holds the function; other code, data or a symbol may refer to it too)\n"
+                 holds the function; other code, data or a symbol refers to it too)\n"
             )),
             "{file}: {shown}"
         );

@@ -45,7 +45,7 @@ use self::{
 use crate::{
     annotations::{
         self, ADDRESS_COMMENT, Applied, Edit, FUNCTION_COMMENT, FUNCTION_NAME, GLOBAL_NAME,
-        MAX_COMMENT_BYTES, address_key, tools::Writer,
+        MAX_COMMENT_BYTES, VTABLE_SIZE, address_key, tools::Writer,
     },
     function_index::{FunctionIndex, NameKind},
     nav_format::{self, Details, Layout, Opened},
@@ -837,7 +837,8 @@ pub fn import_parsed(
             Item::Name { address, .. }
             | Item::Comment { address, .. }
             | Item::Function { address, .. }
-            | Item::Type { address, .. } => address,
+            | Item::Type { address, .. }
+            | Item::VtableSize { address, .. } => address,
             Item::Struct { .. } => continue,
         };
         let Some(placed) = placement.place(address) else {
@@ -1146,7 +1147,8 @@ fn plan(
             Item::Name { address, .. }
             | Item::Comment { address, .. }
             | Item::Function { address, .. }
-            | Item::Type { address, .. } => address,
+            | Item::Type { address, .. }
+            | Item::VtableSize { address, .. } => address,
             Item::Struct { .. } => {
                 structs.push(item);
                 continue;
@@ -1257,6 +1259,15 @@ fn plan(
         named.insert(address);
         taken_by_file.insert(name.clone(), address);
         desired.insert((kind, address_key(address)), json!(name));
+    }
+    // Vtable group sizes.
+    for (address, item) in &placed_items {
+        if let Item::VtableSize { name, size, .. } = item {
+            desired.insert(
+                (VTABLE_SIZE, address_key(*address)),
+                json!({"name": name, "size": size, "from": from}),
+            );
+        }
     }
     // Comments: joined per address in place order.
     let mut comments: BTreeMap<(bool, u64), Vec<(Place, String)>> = BTreeMap::new();
