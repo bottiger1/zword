@@ -288,10 +288,7 @@ pub fn body_reads(
                 targets,
                 values,
             } if targets.is_empty()
-                && block
-                    .insn_count
-                    .checked_sub(1)
-                    .and_then(|last| function.insns.get((block.first_insn + last) as usize))
+                && super::calls::exit_insn(function, index, tail_jumps)
                     .is_some_and(|insn| tail_jumps.contains(&insn.address)) =>
             {
                 // A register the body never names still holds its entry
@@ -704,10 +701,7 @@ fn stack_forwarded(
                 targets,
                 values,
             } if targets.is_empty()
-                && block
-                    .insn_count
-                    .checked_sub(1)
-                    .and_then(|last| function.insns.get((block.first_insn + last) as usize))
+                && super::calls::exit_insn(function, index, tail_jumps)
                     .is_some_and(|insn| tail_jumps.contains(&insn.address))
                 && (named || !super::calls::unnamed_may_change(function, index))
                 && super::calls::in_tail_position(function, values, convention) =>
@@ -885,13 +879,20 @@ pub(crate) fn signature_of_output(
     let function = output.ssa.hir()?;
     let convention = super::calls::convention_for_image(format, architecture)?;
     let (params, typed) = typing.body_types(function, convention);
-    let void = matches!(emitted.summary.returns, super::summary::Returns::Nothing)
-        || output
-            .decompilation
-            .library_types
-            .as_ref()
-            .and_then(|types| types.returns.as_ref())
-            .is_some_and(|returns| returns.ty == "void");
+    // A return that shows XMM0 leaves a floating-point result, whatever
+    // the summary of the integer registers says.
+    let float_result = function.blocks.iter().any(|block| {
+        matches!(&block.term, super::hir::Terminator::Return { values, .. }
+            if super::emit::float_returned_lane(function, values).is_some())
+    });
+    let void = !float_result
+        && (matches!(emitted.summary.returns, super::summary::Returns::Nothing)
+            || output
+                .decompilation
+                .library_types
+                .as_ref()
+                .and_then(|types| types.returns.as_ref())
+                .is_some_and(|returns| returns.ty == "void"));
     let returns = match typed {
         Some(ty) if !void => BodyReturn::Typed(ty),
         None if void => BodyReturn::Void,

@@ -1445,15 +1445,18 @@ pub(crate) fn with_pe_catch_continuation(
 /// (`pe_catch::has_continuations`): its routine is decompiled under the
 /// function's profile, so a call there is shown as row 75 shows it.
 pub(crate) fn graph_has_pe_x64_call(graph: &crate::analysis::FunctionGraph) -> bool {
+    // The jumps the graph names as tail jumps, conditional ones included:
+    // each is a call of the function it enters.
+    let tail_jumps = super::pipeline::GraphSideInfo::tail_jumps_of(graph);
     let has_call = |block: &crate::analysis::Block| {
-        block
-            .instructions
-            .iter()
-            .any(|record| matches!(record.flow.as_str(), "call" | "indirect_call"))
-            || (block.successors.is_empty()
-                && block.instructions.last().is_some_and(|record| {
-                    matches!(record.flow.as_str(), "branch" | "indirect_branch")
-                }))
+        block.instructions.iter().any(|record| {
+            matches!(record.flow.as_str(), "call" | "indirect_call")
+                || tail_jumps.contains(&record.address)
+        }) || (block.successors.is_empty()
+            && block
+                .instructions
+                .last()
+                .is_some_and(|record| matches!(record.flow.as_str(), "branch" | "indirect_branch")))
     };
     graph.architecture == "x86_64"
         && graph.format == "pe"

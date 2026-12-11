@@ -1945,6 +1945,7 @@ impl<S: Sink> Lower<'_, S> {
                 link_address,
                 assumption,
                 preserved,
+                stack: Vec::new(),
             })),
             0,
             Class::Tuple,

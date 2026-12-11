@@ -488,6 +488,7 @@ pub(crate) fn issue_reason(kind: IssueKind) -> &'static str {
         IssueKind::FloatReturnNotRendered => "floating-point return value is not rendered",
         IssueKind::X87ReturnNotRendered => "x87 return value is not rendered",
         IssueKind::FloatCallArgumentNotRendered => "floating-point call argument is not rendered",
+        IssueKind::StackArgumentNotRendered => "stack argument of a tail call is not rendered",
     }
 }
 

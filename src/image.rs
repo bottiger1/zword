@@ -180,6 +180,9 @@ struct ImageTables {
     /// ELF function symbols as `(address, size, well-known noreturn name)`,
     /// read once for both tables above.
     symbols: OnceLock<Vec<(u64, Option<u64>, Option<String>)>>,
+    /// Starts a symbol, an export or an unchained PE32+ unwind row declares
+    /// as a function (see [`Image::function_start_proof`]), read once.
+    named_starts: OnceLock<BTreeMap<u64, &'static str>>,
     /// The RVA ranges a PE32+ image's loader metadata writes, read once for
     /// every static dispatch table check (see [`pe_loader_writes`]).
     pe_loader_writes: OnceLock<Result<Vec<Range<u64>>, String>>,
@@ -1471,6 +1474,70 @@ impl Image {
                 }
             }
             extents
+        })
+    }
+
+    /// What proves that a function, entered by a call, starts at `address`:
+    /// an ELF function symbol that does not name a part a compiler split off
+    /// another function (`f.cold`), an ELF dynamic symbol or a PE export
+    /// (other modules call it), the Go function table, or a PE32+
+    /// exception-directory row of its own (unchained, with readable unwind
+    /// data; a chained row describes a part of another function). `None`
+    /// when nothing does. An ELF unwind row alone is no proof: a cold part
+    /// entered before anything was pushed has a row like a function's.
+    pub(crate) fn function_start_proof(&self, address: u64) -> Option<&'static str> {
+        self.named_starts().get(&address).copied()
+    }
+
+    fn named_starts(&self) -> &BTreeMap<u64, &'static str> {
+        const MAX_ROWS: usize = crate::discovery::MAX_DISCOVERY_CANDIDATES;
+        self.function_evidence.named_starts.get_or_init(|| {
+            let mut starts = BTreeMap::new();
+            match self.info.format.as_str() {
+                "elf" => {
+                    if let Ok(symbols) = self.function_symbols(MAX_ROWS) {
+                        for symbol in symbols.entries.into_values() {
+                            let evidence = if symbol.dynamic {
+                                "a function the dynamic symbol table exports"
+                            } else if symbol.name.as_deref().is_some_and(|name| {
+                                !crate::decompile::calls::is_split_fragment(name)
+                            }) {
+                                "a function symbol"
+                            } else {
+                                continue;
+                            };
+                            starts.insert(symbol.address, evidence);
+                        }
+                    }
+                }
+                "pe" => {
+                    // Rows whose unwind data reads and is not chained; a
+                    // chained row, or one whose chain does not read, has
+                    // another owner or none.
+                    for (start, _, owner) in self.x64_function_rows().unwrap_or_default() {
+                        if owner == Some(start) {
+                            starts.insert(
+                                start,
+                                "a function start an unchained exception-directory row declares",
+                            );
+                        }
+                    }
+                    if let Ok((base, page)) = self.pe_discovery_exports(MAX_ROWS) {
+                        for export in page.records {
+                            if let Some(address) = base.checked_add(u64::from(export.target_rva)) {
+                                starts.insert(address, "an export");
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let Some(go) = self.go_call_index() {
+                for function in &go.table.entries {
+                    starts.insert(function.address, "a start Go's function table lists");
+                }
+            }
+            starts
         })
     }
 
@@ -10282,6 +10349,97 @@ mod tests {
             check(&damaged, None)?;
             put16(&mut damaged, 0x84, pe::IMAGE_FILE_MACHINE_ARM64.0);
             check(&damaged, None)
+        })();
+        std::fs::remove_file(&path)?;
+        result
+    }
+
+    #[test]
+    fn every_unchained_row_of_a_large_exception_directory_proves_a_function_start() -> Result<()> {
+        // More rows than a read per row would reach within the metadata
+        // read budget (65,536 reads): each row a two-byte function, every
+        // row but the second sharing one unwind record, the second chained
+        // to the first.
+        const ROWS: u32 = 40_000;
+        const OPTIONAL: usize = 0x98;
+        const DIRECTORIES: usize = OPTIONAL + 112;
+        const SECTIONS: usize = DIRECTORIES + 16 * 8;
+        const IMAGE_BASE: u64 = 0x140000000;
+        const CODE_RVA: u32 = 0x1000;
+        const CODE_RAW: u32 = 0x200;
+        const DATA_RVA: u32 = 0x20000;
+        const DATA_RAW: u32 = 0x14000;
+        const UNWIND_RVA: u32 = DATA_RVA + ROWS * 12;
+        const CHAINED_RVA: u32 = UNWIND_RVA + 0x10;
+        let code_size = (2 * ROWS).next_multiple_of(0x200);
+        let data_size = (ROWS * 12 + 0x40).next_multiple_of(0x200);
+        assert!(CODE_RAW + code_size <= DATA_RAW && CODE_RVA + code_size <= DATA_RVA);
+        let mut bytes = vec![0_u8; (DATA_RAW + data_size) as usize];
+        let put16 = |buffer: &mut [u8], offset: usize, value: u16| {
+            buffer[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        };
+        let put32 = |buffer: &mut [u8], offset: usize, value: u32| {
+            buffer[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        bytes[..2].copy_from_slice(b"MZ");
+        put32(&mut bytes, 0x3c, 0x80);
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        put16(&mut bytes, 0x84, pe::IMAGE_FILE_MACHINE_AMD64.0);
+        put16(&mut bytes, 0x86, 2);
+        put16(&mut bytes, 0x94, 240);
+        put16(&mut bytes, 0x96, pe::IMAGE_FILE_EXECUTABLE_IMAGE.0);
+        put16(&mut bytes, OPTIONAL, pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        bytes[OPTIONAL + 24..OPTIONAL + 32].copy_from_slice(&IMAGE_BASE.to_le_bytes());
+        put32(&mut bytes, OPTIONAL + 32, 0x1000);
+        put32(&mut bytes, OPTIONAL + 36, 0x200);
+        put32(&mut bytes, OPTIONAL + 56, DATA_RVA + data_size);
+        put32(&mut bytes, OPTIONAL + 60, 0x200);
+        put32(&mut bytes, OPTIONAL + 108, 16);
+        let exception = DIRECTORIES + 8 * pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION;
+        put32(&mut bytes, exception, DATA_RVA);
+        put32(&mut bytes, exception + 4, ROWS * 12);
+        let code = pe::IMAGE_SCN_CNT_CODE | pe::IMAGE_SCN_MEM_READ | pe::IMAGE_SCN_MEM_EXECUTE;
+        let data = pe::IMAGE_SCN_CNT_INITIALIZED_DATA | pe::IMAGE_SCN_MEM_READ;
+        for (header, rva, raw, size, flags) in [
+            (SECTIONS, CODE_RVA, CODE_RAW, code_size, code),
+            (SECTIONS + 40, DATA_RVA, DATA_RAW, data_size, data),
+        ] {
+            put32(&mut bytes, header + 8, size);
+            put32(&mut bytes, header + 12, rva);
+            put32(&mut bytes, header + 16, size);
+            put32(&mut bytes, header + 20, raw);
+            put32(&mut bytes, header + 36, flags.0);
+        }
+        bytes[CODE_RAW as usize..(CODE_RAW + 2 * ROWS) as usize].fill(0xc3);
+        let raw = |rva: u32| (rva - DATA_RVA + DATA_RAW) as usize;
+        for row in 0..ROWS {
+            let at = raw(DATA_RVA + row * 12);
+            let unwind = if row == 1 { CHAINED_RVA } else { UNWIND_RVA };
+            put32(&mut bytes, at, CODE_RVA + 2 * row);
+            put32(&mut bytes, at + 4, CODE_RVA + 2 * row + 2);
+            put32(&mut bytes, at + 8, unwind);
+        }
+        bytes[raw(UNWIND_RVA)] = 0x01; // V1, no codes.
+        bytes[raw(CHAINED_RVA)] = 0x21; // V1 CHAININFO, no codes.
+        put32(&mut bytes, raw(CHAINED_RVA) + 4, CODE_RVA);
+        put32(&mut bytes, raw(CHAINED_RVA) + 8, CODE_RVA + 2);
+        put32(&mut bytes, raw(CHAINED_RVA) + 12, UNWIND_RVA);
+        let path = std::env::temp_dir().join(format!("zword-pe-many-rows-{}", std::process::id()));
+        std::fs::write(&path, &bytes)?;
+        let result = (|| -> Result<()> {
+            let image = Image::open(&path)?;
+            let start = |row: u32| IMAGE_BASE + u64::from(CODE_RVA + 2 * row);
+            assert!(image.function_start_proof(start(0)).is_some());
+            assert_eq!(image.function_start_proof(start(1)), None);
+            assert_eq!(image.function_start_proof(start(2) + 1), None);
+            for row in [2, ROWS / 2, ROWS - 1] {
+                assert_eq!(
+                    image.function_start_proof(start(row)),
+                    Some("a function start an unchained exception-directory row declares"),
+                    "row {row}"
+                );
+            }
+            Ok(())
         })();
         std::fs::remove_file(&path)?;
         result

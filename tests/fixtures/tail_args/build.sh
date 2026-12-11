@@ -1,0 +1,11 @@
+#!/bin/sh
+# Compile targs.c into targs.so (x86-64 ELF) and targs.dll (x86-64 PE).
+# Needs zig (checked with 0.17.1).
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+out=${1:-$here}
+zig cc -target x86_64-linux-gnu -O2 -fomit-frame-pointer -shared -fPIC -nostdlib -s \
+    -o "$out/targs.so" "$here/targs.c"
+zig cc -target x86_64-windows-gnu -O2 -fomit-frame-pointer -shared -nostdlib -s \
+    -Wl,--entry=entry -o "$out/targs.dll" "$here/targs.c"
+rm -f "$out/targs.lib" "$out/targs.pdb"

@@ -18,7 +18,8 @@ use crate::analysis::{
 };
 use crate::arm32::ArmMode;
 use crate::ir::{
-    CallConvention, Effect, FlagRule, FunctionIr, LiftStatus, lift_function_for_schema,
+    CallConvention, ControlTarget, Effect, FlagRule, FunctionIr, LiftStatus,
+    lift_function_for_schema,
 };
 use crate::jump_table::JumpTableEvidence;
 use crate::ssa::{FunctionSsa, SsaStatus, Variable, build_ssa, effect_variables};
@@ -245,6 +246,22 @@ pub(crate) fn leaves_gap(warning: &str) -> bool {
 }
 
 impl GraphSideInfo {
+    /// The jumps `graph` names as jumps to another function's start, by
+    /// address (`tail_jumps`).
+    pub(crate) fn tail_jumps_of(graph: &FunctionGraph) -> Vec<u64> {
+        graph
+            .warnings
+            .iter()
+            .filter_map(|warning| {
+                let rest = warning
+                    .strip_prefix(TAIL_JUMP_WARNING_PREFIX)?
+                    .strip_prefix("jump at 0x")?;
+                let end = rest.find(|c: char| !c.is_ascii_hexdigit())?;
+                u64::from_str_radix(&rest[..end], 16).ok()
+            })
+            .collect()
+    }
+
     pub fn from_graph(graph: &FunctionGraph) -> Self {
         Self {
             format: graph.format.clone(),
@@ -263,17 +280,7 @@ impl GraphSideInfo {
                         .map(|table| (instruction.address, table.clone()))
                 })
                 .collect(),
-            tail_jumps: graph
-                .warnings
-                .iter()
-                .filter_map(|warning| {
-                    let rest = warning
-                        .strip_prefix(TAIL_JUMP_WARNING_PREFIX)?
-                        .strip_prefix("jump at 0x")?;
-                    let end = rest.find(|c: char| !c.is_ascii_hexdigit())?;
-                    u64::from_str_radix(&rest[..end], 16).ok()
-                })
-                .collect(),
+            tail_jumps: Self::tail_jumps_of(graph),
             fragment_exits: graph
                 .warnings
                 .iter()
@@ -1470,18 +1477,20 @@ mod tests;
 /// at the call and that the callee reads at entry as its argument: under
 /// System V XMM N, under Microsoft x64 XMM N and not the integer register
 /// of position N (`calls::callee_takes_float`). A parameter handed on in
-/// its own position is then the call's argument.
+/// its own position is then the call's argument. The jumps of `tail_jumps`
+/// (by address, the start each enters) are tail calls and count as calls.
 fn entry_values_handed_on(
     ir: &FunctionIr,
     abi: super::xmm_results::Abi,
     callees: &dyn CalleeSource,
+    tail_jumps: &BTreeMap<u64, u64>,
     sites: &mut super::xmm_results::Sites,
 ) {
     let convention = match abi {
         super::xmm_results::Abi::SystemV => CallConvention::SysvAmd64,
         super::xmm_results::Abi::Microsoft => CallConvention::MicrosoftX64,
     };
-    for (call, (target, held)) in super::xmm_results::entry_held_at_calls(ir, abi) {
+    for (call, (target, held)) in super::xmm_results::entry_held_at_calls(ir, abi, tail_jumps) {
         let Some(reads) = callees.argument_reads(target, convention) else {
             continue;
         };
@@ -1771,6 +1780,168 @@ fn dropped_float_arguments(
         }
     }
     not_rendered(function, IssueKind::FloatCallArgumentNotRendered, flagged);
+}
+
+/// Microsoft x64: where every exit is a tail call, the function returns
+/// what its callees return, in RAX or in XMM0. Where one of them may
+/// return a double (a direct callee that `CalleeSource::float_results`
+/// does not show to keep XMM0, or a jump through a pointer, neither with a
+/// declared prototype), the exits are `Function::forwarded_returns`, which
+/// the text declares `auto` (`emit_text`), as System V's are
+/// (`unknown_float_returns`). A return that shows a value decides the type
+/// by its register. Where the returns show none, the type is nothing
+/// unless one of them may leave a value the function wrote to XMM0 (one an
+/// instruction the text shows read first, which the text takes for a
+/// temporary), or the floating-point parameter it received there
+/// unchanged: then those tail calls are not rendered
+/// (`FloatReturnNotRendered`), since the function may return the double
+/// its callee leaves there. The last also holds under System V, whose
+/// all-tail exits `unknown_float_returns` forwards.
+fn tail_call_float_returns(
+    function: &mut hir::Function,
+    ir: &FunctionIr,
+    table: &CallTable,
+    callees: &dyn CalleeSource,
+) {
+    if !function.forwarded_returns.is_empty() {
+        return;
+    }
+    let sysv = function.sysv_float_returns;
+    let mut tails = Vec::new();
+    let mut flagged = Vec::new();
+    let mut returns = false;
+    let mut may = false;
+    for (index, block) in function.blocks.iter().enumerate() {
+        match &block.term {
+            Terminator::Return { values, .. } => {
+                if super::emit::returned(function, values).is_some() {
+                    return;
+                }
+                returns = true;
+            }
+            Terminator::TailCall { site, .. } => {
+                let convention = if sysv {
+                    CallConvention::SysvAmd64
+                } else {
+                    CallConvention::MicrosoftX64
+                };
+                if site.convention != Some(convention) {
+                    return;
+                }
+                tails.push(index as hir::BlockId);
+                let declared = table
+                    .of_block(index as hir::BlockId)
+                    .is_some_and(|recovered| recovered.arity == Source::Prototype);
+                let double = !declared
+                    && match site.target {
+                        Target::Direct { address } => callees
+                            .float_results(address, convention)
+                            .is_none_or(|results| results.kept & 1 == 0),
+                        Target::Indirect { .. } => true,
+                    };
+                may |= double;
+                if double {
+                    flagged.push(
+                        table
+                            .of_block(index as hir::BlockId)
+                            .and_then(|call| function.insns.get(call.instruction as usize))
+                            .map(|insn| insn.address),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    if !returns {
+        // System V forwards such exits itself (`unknown_float_returns`).
+        if may && !sysv {
+            function.forwarded_returns = tails;
+        }
+        return;
+    }
+    if flagged.is_empty() {
+        return;
+    }
+    // A floating-point parameter handed back unchanged is such a value
+    // too: XMM0 at the return still holds what the caller passed, which an
+    // instruction reads or a tail call hands on.
+    let handed_parameter = || {
+        let (returned, read) = super::xmm_results::entry_xmm0_at_returns(ir);
+        returned
+            && (read
+                || register_var(function, "xmm0").is_some_and(|xmm0| {
+                    table.calls.iter().any(|call| {
+                        call.args
+                            .iter()
+                            .any(|arg| arg.place == calls::ArgPlace::Register(xmm0))
+                    })
+                }))
+    };
+    if (!sysv && !super::xmm_results::written_at_returns(ir).is_empty()) || handed_parameter() {
+        not_rendered(function, IssueKind::FloatReturnNotRendered, flagged);
+    }
+}
+
+/// A tail call to a direct callee that loads a stack argument the
+/// recovered call does not show (`CalleeSource::stack_argument_reads`): a
+/// jump whose stack pointer is not known to be the entry one, or a
+/// register position before the stack arguments that holds nothing known
+/// (`calls::tail_stack_arguments`). The tail call gets the unrendered
+/// stack argument issue and the function is partial, rather than the
+/// argument left out. A call printed `(?)` lists no argument: the clause
+/// it prints says it may take what the function received, which its stack
+/// arguments are.
+fn dropped_stack_arguments(
+    function: &mut hir::Function,
+    table: &CallTable,
+    callees: &dyn CalleeSource,
+) {
+    let mut flagged = Vec::new();
+    for (index, block) in function.blocks.iter().enumerate() {
+        if !matches!(block.term, Terminator::TailCall { .. }) {
+            continue;
+        }
+        let Some(call) = table.of_block(index as hir::BlockId) else {
+            continue;
+        };
+        let (Some(address), Some(convention)) = (call.target, call.convention) else {
+            continue;
+        };
+        if !matches!(
+            convention,
+            CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+        ) || (call.import.is_none()
+            && call.args.is_empty()
+            && call.arity == Source::Heuristic
+            && !call.hide_arguments)
+        {
+            continue;
+        }
+        let (Some(base), Some(reads)) = (
+            calls::outgoing_stack_base(convention),
+            callees.stack_argument_reads(address, convention),
+        ) else {
+            continue;
+        };
+        let slot_bytes = calls::stack_argument_slot_bytes(convention);
+        let missing = (0..i64::from(u32::BITS))
+            .filter(|slot| reads & (1 << slot) != 0)
+            .any(|slot| {
+                let offset = base + slot_bytes * slot;
+                !call.args.iter().any(|arg| {
+                    matches!(arg.place, calls::ArgPlace::Stack { offset: shown } if i64::from(shown) == offset)
+                })
+            });
+        if missing {
+            flagged.push(
+                function
+                    .insns
+                    .get(call.instruction as usize)
+                    .map(|insn| insn.address),
+            );
+        }
+    }
+    not_rendered(function, IssueKind::StackArgumentNotRendered, flagged);
 }
 
 /// System V: a return of what a call left in RAX (`return f()`), or a
@@ -2658,7 +2829,6 @@ fn keep_floats_across_calls(
     callees: &dyn CalleeSource,
     kept: &mut Vec<(u64, Vec<String>)>,
 ) {
-    use crate::ir::ControlTarget;
     // Only a callee whose result register the caller may read after the
     // call is asked about (the System V registers cover Microsoft x64's).
     let read = super::xmm_results::results_read_after_calls(ir, super::xmm_results::Abi::SystemV);
@@ -2726,6 +2896,30 @@ fn keep_floats_across_calls(
     }
 }
 
+/// The direct jumps of `ir` that leave for another function's start, the
+/// conditional ones included, by address: the graph's tail jumps
+/// (`GraphSideInfo::tail_jumps`) and the jumps to a start left out of `ir`
+/// (`GraphSideInfo::tail_targets`), each with the start it enters.
+fn tail_jump_destinations(ir: &FunctionIr, side: &GraphSideInfo) -> BTreeMap<u64, u64> {
+    let starts: BTreeSet<u64> = ir.blocks.iter().map(|block| block.start).collect();
+    ir.blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter_map(|instruction| {
+            let destination = instruction.effects.iter().find_map(|effect| match effect {
+                Effect::Branch {
+                    target: ControlTarget::Direct { address },
+                    ..
+                } => Some(*address),
+                _ => None,
+            })?;
+            let leaves = side.tail_jumps.contains(&instruction.address)
+                || (side.tail_targets.contains(&destination) && !starts.contains(&destination));
+            leaves.then_some((instruction.address, destination))
+        })
+        .collect()
+}
+
 /// The starts of other functions Go's function table lists among those a
 /// tail call may enter: the starts left out of `ir` and the destinations of
 /// the graph's tail jumps.
@@ -2769,6 +2963,7 @@ fn call_shapes(
     super::structure_tail::indirect_tail_calls(function, side);
     super::structure_tail::fragment_exits(function, side);
     calls::complete_tail_inputs(function);
+    calls::tail_stack_arguments(function, callees);
     calls::keep_go_runtime_registers(function, callees);
     super::narrow_args::narrow_arguments(function);
     super::call_results::name_extra_results_with_objc_arc(
@@ -2845,7 +3040,7 @@ pub(crate) fn native(
     } else {
         super::xmm_results::Abi::Microsoft
     };
-    let float_sites = |ir: &FunctionIr| {
+    let float_sites = |ir: &FunctionIr, side: Option<&GraphSideInfo>| {
         let mut sites = if sysv_float {
             super::xmm_results::sites_for(ir, float_abi)
         } else if renders_xmm_values {
@@ -2854,14 +3049,16 @@ pub(crate) fn native(
             return super::xmm_results::Sites::default();
         };
         if calls_pass {
-            entry_values_handed_on(ir, float_abi, callees, &mut sites);
+            let tail_jumps =
+                side.map_or_else(BTreeMap::new, |side| tail_jump_destinations(ir, side));
+            entry_values_handed_on(ir, float_abi, callees, &tail_jumps, &mut sites);
             if !sysv_float {
                 super::xmm_results::returns_across_kept_calls(ir, &xmm0_kept, &mut sites);
             }
         }
         sites
     };
-    let sites = float_sites(&ir);
+    let sites = float_sites(&ir, side.as_ref());
     if let Some(side) = side.as_mut() {
         side.float_sites = sites.clone();
     }
@@ -2945,7 +3142,7 @@ pub(crate) fn native(
                     work_budget: options.work_budget.saturating_sub(earlier),
                     ..options.clone()
                 };
-                let retry_sites = float_sites(&again);
+                let retry_sites = float_sites(&again, Some(&trimmed_side));
                 trimmed_side.float_sites = retry_sites.clone();
                 let Ok(mut retried) = ssa_build::build_with_float_sites(
                     &again,
@@ -3104,6 +3301,7 @@ pub(crate) fn native(
                     mixed_float_returns(&mut function);
                     dropped_float_arguments(&mut function, &table, callees);
                     unknown_float_returns(&mut function, &ir, &table, callees, &moved);
+                    tail_call_float_returns(&mut function, &ir, &table, callees);
                     // A retpoline's return goes where the function sent it,
                     // and a return thunk's where the function's caller did.
                     let mut stored: BTreeSet<u64> =
@@ -3118,6 +3316,7 @@ pub(crate) fn native(
                         stored.into_iter().map(Some).collect(),
                     );
                 }
+                dropped_stack_arguments(&mut function, &table, callees);
                 if profile.renders_constant_literals() {
                     table.constants = if profile.has_names() {
                         super::names::resolve(

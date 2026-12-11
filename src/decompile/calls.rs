@@ -2179,6 +2179,9 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
     // callee reads it), which a later jump's observed values then lack.
     let entry_stack =
         stack_pointer(image_convention).is_some_and(|root| register(function, root).is_none());
+    // Likewise a register the function never names that a conversion below
+    // adds as an input: the later jumps' observed values lack it too.
+    let named = function.vars.len();
     let in_tail_position =
         |function: &Function, values: &[(RetLoc, ValueId)], convention: CallConvention| {
             in_tail_position(function, values, convention)
@@ -2187,14 +2190,15 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
         };
     for index in 0..function.blocks.len() {
         let block = &function.blocks[index];
-        if block.insn_count == 0 {
-            continue;
-        }
-        let last = block.first_insn + block.insn_count - 1;
-        let Some(insn) = function.insns.get(last as usize) else {
+        // The stub of a conditional jump's taken arm stands for the jump
+        // when the graph names that jump as a tail jump: the arm is the
+        // tail call.
+        let stub = block.insn_count == 0;
+        let Some(insn) = exit_insn(function, index, tail_jumps) else {
             continue;
         };
         let (target, values, convention, fresh) = match &block.term {
+            _ if stub && !matches!(block.term, Terminator::Unrecovered { .. }) => continue,
             // A jump through an observed import slot.
             Terminator::IndirectJump {
                 target,
@@ -2282,10 +2286,13 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
             inputs.push(var);
         }
         // The XMM registers that reach the jump with a floating-point
-        // value nothing else shows (semantic row 74, `xmm_results`).
+        // value nothing else shows (semantic row 74, `xmm_results`), and
+        // those holding the function's entry value that the callee reads
+        // as its argument (`Sites::results`).
         let mut spare: Vec<VarId> = Vec::new();
         if let Some(sites) = side.map(|side| &side.float_sites) {
-            let mask = sites.candidates(address);
+            let handed = sites.results.get(&address).copied().unwrap_or(0);
+            let mask = sites.candidates(address) | handed;
             let read = sites.spare.get(&address).copied().unwrap_or(0);
             for (position, root) in super::ssa_build::float_argument_registers(convention)
                 .iter()
@@ -2295,11 +2302,16 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
                     continue;
                 }
                 let var = match register(function, root) {
-                    Some(var) => var,
+                    Some(var)
+                        if usize::from(var) < named
+                            || values.iter().any(|(loc, _)| loc.var() == var) =>
+                    {
+                        var
+                    }
                     // A register below an argument (System V) that the
                     // function never names reaches the jump with its entry
                     // value, as long as nothing may have changed it.
-                    None if fresh && !unnamed_may_change(function, index) => {
+                    _ if fresh && !unnamed_may_change(function, index) => {
                         let (var, value) = entry_value(
                             function,
                             Variable::Register {
@@ -2311,7 +2323,7 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
                         values.push((RetLoc::Live(var), value));
                         var
                     }
-                    None => continue,
+                    _ => continue,
                 };
                 if !inputs.contains(&var) {
                     inputs.push(var);
@@ -2328,7 +2340,20 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
             // unmodeled instruction it is not known to (see
             // `unnamed_may_change`).
             for root in convention.input_registers() {
-                if register(function, root).is_none() {
+                let added = register(function, root).filter(|&var| usize::from(var) >= named);
+                if let Some(var) = added
+                    && !values.iter().any(|(loc, _)| loc.var() == var)
+                {
+                    let (_, value) = entry_value(
+                        function,
+                        Variable::Register {
+                            root: (*root).into(),
+                        },
+                        64,
+                        Class::Int,
+                    );
+                    values.push((RetLoc::Live(var), value));
+                } else if register(function, root).is_none() {
                     let (var, value) = entry_value(
                         function,
                         Variable::Register {
@@ -2387,6 +2412,10 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
             })
             .collect();
         left_by_jump |= matches!(target, Target::Direct { .. });
+        if stub {
+            // The arm now ends in a call of the function it leaves for.
+            function.blocks[index].kind = BlockKind::Code;
+        }
         let assumption = assumption(function, convention);
         function.blocks[index].term = Terminator::TailCall {
             site: Box::new(CallSite {
@@ -2397,6 +2426,7 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
                 link_address: None,
                 assumption: Some(assumption),
                 preserved: Vec::new(),
+                stack: Vec::new(),
             }),
             values: kept,
         };
@@ -2461,6 +2491,78 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
         function.recount();
     }
     converted
+}
+
+/// The instruction of the tail call that ends block `index`: the block's
+/// last instruction, or for a conditional tail jump's taken arm (an empty
+/// block, see [`prepare`]) the jump that ends its only predecessor.
+pub(crate) fn tail_call_insn(function: &Function, index: usize) -> Option<InsnIx> {
+    let block = function.blocks.get(index)?;
+    if let Some(last) = block.insn_count.checked_sub(1) {
+        return Some(block.first_insn + last);
+    }
+    let [pred] = block.preds[..] else {
+        return None;
+    };
+    let pred = function.blocks.get(pred as usize)?;
+    match pred.term {
+        Terminator::Branch { then_, .. } if then_ as usize == index => {
+            Some(pred.first_insn + pred.insn_count.checked_sub(1)?)
+        }
+        _ => None,
+    }
+}
+
+/// The instruction by which block `index` leaves: its last one, or for the
+/// stub of a conditional tail jump's taken arm the jump
+/// ([`conditional_tail_jump`]).
+pub(crate) fn exit_insn<'f>(
+    function: &'f Function,
+    index: usize,
+    tail_jumps: &[u64],
+) -> Option<&'f super::hir::Insn> {
+    let block = function.blocks.get(index)?;
+    match block.insn_count.checked_sub(1) {
+        Some(last) => function.insns.get((block.first_insn + last) as usize),
+        None => conditional_tail_jump(function, index, tail_jumps),
+    }
+}
+
+/// The conditional jump whose taken arm is the empty block `index` (the
+/// stub of a destination outside the recovered blocks), when the graph
+/// names that jump as a tail jump (`tail_jumps`) and the stub's only
+/// predecessor ends in it.
+fn conditional_tail_jump<'f>(
+    function: &'f Function,
+    index: usize,
+    tail_jumps: &[u64],
+) -> Option<&'f super::hir::Insn> {
+    let block = &function.blocks[index];
+    if block.kind != BlockKind::Leave {
+        return None;
+    }
+    let Terminator::Unrecovered {
+        target: Some(destination),
+        targets,
+        ..
+    } = &block.term
+    else {
+        return None;
+    };
+    let [pred] = block.preds[..] else {
+        return None;
+    };
+    let pred = function.blocks.get(pred as usize)?;
+    let Terminator::Branch { then_, .. } = pred.term else {
+        return None;
+    };
+    if !targets.is_empty() || then_ as usize != index || pred.insn_count == 0 {
+        return None;
+    }
+    let insn = function
+        .insns
+        .get((pred.first_insn + pred.insn_count - 1) as usize)?;
+    (tail_jumps.contains(&insn.address) && block.start == *destination).then_some(insn)
 }
 
 /// Replace a named integer call result with an unknown register value when
@@ -2568,6 +2670,118 @@ pub(super) fn void_handovers(function: &mut Function, callees: &dyn CalleeSource
         function.recount();
     }
     dropped
+}
+
+/// The stack arguments of each direct tail call under Microsoft x64 and
+/// System V (`CallSite::stack`). A jump in tail position leaves the stack
+/// pointer as the function was entered with it, so the callee finds its
+/// stack arguments where the function found its own: the slot `k` words
+/// above the first, past the return address and the convention's home
+/// area. Every slot up to the last its callee loads
+/// (`CalleeSource::stack_argument_reads`) is what memory holds there at the
+/// jump: a value the function stored for the call, or the function's own
+/// stack parameter handed on. A jump whose stack pointer is not known to be
+/// the entry one gets none. Returns how many tail calls got them.
+pub fn tail_stack_arguments(function: &mut Function, callees: &dyn CalleeSource) -> u32 {
+    let mut converted = 0;
+    for index in 0..function.blocks.len() {
+        let Terminator::TailCall { site, values } = &function.blocks[index].term else {
+            continue;
+        };
+        let (Target::Direct { address }, Some(convention)) = (site.target, site.convention) else {
+            continue;
+        };
+        if !matches!(
+            convention,
+            CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+        ) || !site.stack.is_empty()
+        {
+            continue;
+        }
+        let (Some(base), Some(root)) = (outgoing_stack_base(convention), stack_pointer(convention))
+        else {
+            continue;
+        };
+        // The stack pointer at the jump is the entry one: observed so, or
+        // never named.
+        let entry = match register(function, root) {
+            Some(sp) => values.iter().any(|&(loc, value)| {
+                loc == RetLoc::Preserved(sp) && sp_entry_offset(function, value, sp) == Some(0)
+            }),
+            None => true,
+        };
+        if !entry {
+            continue;
+        }
+        let Some(reads) = callees
+            .stack_argument_reads(address, convention)
+            .filter(|&reads| reads != 0)
+        else {
+            continue;
+        };
+        // The stack arguments come after every register position, which
+        // the call must show too: where one holds nothing known, the call
+        // gets none of them (`tail_stack_args`).
+        let known = argument_registers(convention).iter().all(|root| {
+            register(function, root).is_some_and(|var| {
+                site.args.iter().any(|arg| {
+                    arg.loc == ArgLoc::Register(var) && held(function, arg) != Held::Unknown
+                })
+            })
+        });
+        if !known {
+            continue;
+        }
+        let mem = site.mem;
+        let count = ((u32::BITS - reads.leading_zeros()) as usize).min(MAX_STACK_ARGUMENTS);
+        let origin = match tail_call_insn(function, index) {
+            Some(instruction) => function.origins.single(instruction),
+            None => EMPTY_ORIGIN,
+        };
+        let (_, sp) = entry_value(
+            function,
+            Variable::Register { root: root.into() },
+            64,
+            Class::Int,
+        );
+        let slot_bytes = stack_argument_slot_bytes(convention);
+        let push = |function: &mut Function, op: Op, positioned: bool| {
+            let id = function.values.len() as ValueId;
+            function.values.push(Value {
+                op,
+                bits: 64,
+                class: Class::Int,
+                origin,
+                basis: Basis::Derived,
+                uses: 0,
+                tainted: false,
+                rule: None,
+            });
+            if positioned {
+                function.blocks[index].body.push(id);
+            }
+            id
+        };
+        let mut stack = Vec::with_capacity(count);
+        for slot in 0..count {
+            let offset = 8 + base + slot_bytes * slot as i64;
+            let constant = push(
+                function,
+                Op::Const(super::hir::Const128::new(u128::from(offset as u64))),
+                false,
+            );
+            let addr = push(function, Op::Bin(BinaryOp::Add, sp, constant), true);
+            stack.push(push(function, Op::Load { mem, addr }, true));
+        }
+        if let Terminator::TailCall { site, .. } = &mut function.blocks[index].term {
+            site.stack = stack;
+            converted += 1;
+        }
+    }
+    if converted > 0 {
+        function.recount();
+    }
+    converted
 }
 
 /// Give every tail call an argument for each argument register of its
@@ -3366,7 +3580,7 @@ fn passed_through<'a>(
     };
     // The earlier call's own argument list, as recovered without further
     // results, must reach the register.
-    let (handed, _) = arguments(function, earlier, None, None, callees, 0, calls_at);
+    let (handed, _) = arguments(function, earlier, None, None, callees, 0, calls_at, false);
     handed
         .iter()
         .any(|handed| handed.place == ArgPlace::Register(result))
@@ -3382,6 +3596,7 @@ fn passed_through<'a>(
 /// known: the floating-point arguments (`sysv_float_arguments`) follow
 /// every other one. A call with a prototype shows none, and keeps its
 /// floating-point issue.
+#[allow(clippy::too_many_arguments)]
 fn arguments(
     function: &Function,
     site: &CallSite,
@@ -3390,9 +3605,14 @@ fn arguments(
     callees: &dyn CalleeSource,
     further: usize,
     calls_at: &BTreeSet<InsnIx>,
+    tail: bool,
 ) -> (Vec<RecoveredArg>, Source) {
-    let (mut args, source) =
-        ordered_arguments(function, site, frame, prototype, callees, further, calls_at);
+    let (mut args, source) = ordered_arguments(
+        function, site, frame, prototype, callees, further, calls_at, tail,
+    );
+    if !site.stack.is_empty() {
+        tail_stack_args(function, site, prototype, source, callees, &mut args);
+    }
     // A count a C++ symbol bounds has no floating-point parameter.
     if site.convention == Some(CallConvention::SysvAmd64)
         && source != Source::Prototype
@@ -3401,6 +3621,93 @@ fn arguments(
         args.extend(sysv_float_arguments(function, site, callees));
     }
     (args, source)
+}
+
+/// A tail call's stack arguments (`CallSite::stack`) appended to `args`,
+/// the register arguments in the convention's order. Stack arguments
+/// follow a full set of register positions: a position the list did not
+/// reach is shown with what its integer register holds at the jump, as an
+/// argument the callee may not take (`/*?*/`) unless the callee reads that
+/// register. A position whose register holds nothing known leaves the
+/// stack arguments out. A declared prototype bounds them under Microsoft
+/// x64; each slot below the last the callee loads is shown, those it does
+/// not load as arguments it may not take.
+fn tail_stack_args(
+    function: &Function,
+    site: &CallSite,
+    prototype: Option<Prototype>,
+    source: Source,
+    callees: &dyn CalleeSource,
+    args: &mut Vec<RecoveredArg>,
+) {
+    let (Some(convention), Target::Direct { address }) = (site.convention, site.target) else {
+        return;
+    };
+    let registers = argument_registers(convention);
+    if args.len() > registers.len()
+        || args
+            .iter()
+            .any(|arg| matches!(arg.place, ArgPlace::Stack { .. }))
+    {
+        return;
+    }
+    let Some(base) = outgoing_stack_base(convention) else {
+        return;
+    };
+    let register_reads = callees.argument_reads(address, convention).unwrap_or(0);
+    let mut full = args.clone();
+    for (position, root) in registers.iter().enumerate().skip(args.len()) {
+        let Some(arg) = register(function, root)
+            .and_then(|var| {
+                site.args
+                    .iter()
+                    .find(|arg| arg.loc == ArgLoc::Register(var))
+            })
+            .filter(|arg| held(function, arg) != Held::Unknown)
+        else {
+            return;
+        };
+        let ArgLoc::Register(var) = arg.loc;
+        full.push(RecoveredArg {
+            place: ArgPlace::Register(var),
+            value: arg.value,
+            confidence: if register_reads & (1 << position) != 0 {
+                Confidence::Medium
+            } else {
+                Confidence::Low
+            },
+            float: None,
+        });
+    }
+    let mut count = site.stack.len();
+    if source == Source::Prototype
+        && convention == CallConvention::MicrosoftX64
+        && let Some(prototype) = prototype
+    {
+        count = count.min(usize::from(prototype.parameters).saturating_sub(registers.len()));
+    }
+    if count == 0 {
+        return;
+    }
+    let stack_reads = callees
+        .stack_argument_reads(address, convention)
+        .unwrap_or(0);
+    let slot_bytes = stack_argument_slot_bytes(convention);
+    for (slot, &value) in site.stack.iter().take(count).enumerate() {
+        full.push(RecoveredArg {
+            place: ArgPlace::Stack {
+                offset: (base + slot_bytes * slot as i64) as u32,
+            },
+            value,
+            confidence: if stack_reads & (1 << slot) != 0 {
+                Confidence::Medium
+            } else {
+                Confidence::Low
+            },
+            float: None,
+        });
+    }
+    *args = full;
 }
 
 /// The value and lane shown for the XMM argument `arg` at `index`, given
@@ -3527,6 +3834,7 @@ fn sysv_float_arguments(
 /// [`arguments`] in the order of the convention's integer registers and
 /// stack slots, with the Microsoft x64 floating-point arguments at their
 /// positions.
+#[allow(clippy::too_many_arguments)]
 fn ordered_arguments(
     function: &Function,
     site: &CallSite,
@@ -3535,6 +3843,7 @@ fn ordered_arguments(
     callees: &dyn CalleeSource,
     further: usize,
     calls_at: &BTreeSet<InsnIx>,
+    tail: bool,
 ) -> (Vec<RecoveredArg>, Source) {
     let Some(convention) = site.convention else {
         return (Vec::new(), Source::Unknown);
@@ -3596,7 +3905,28 @@ fn ordered_arguments(
                 .iter()
                 .rposition(|entry| entry.is_some_and(|(.., uncertain)| !uncertain))
                 .map_or(0, |last| last + 1);
-            (set.max(float).max(declared), Source::Heuristic)
+            let mut count = set.max(float).max(declared);
+            // Microsoft x64: past a position a floating-point argument
+            // decided, an integer position the direct callee reads at
+            // entry is an argument too, as for a call that sets none
+            // (`read_arguments`), while every position before it holds a
+            // known value.
+            if float > set
+                && convention == CallConvention::MicrosoftX64
+                && let Target::Direct { address } = site.target
+            {
+                let integer = callees.argument_reads(address, convention).unwrap_or(0)
+                    & ((1 << registers.len()) - 1);
+                let last = (u32::BITS - integer.leading_zeros()) as usize;
+                if last > count
+                    && (0..last).all(|index| {
+                        state[index].is_some() || floats.get(index).copied().flatten().is_some()
+                    })
+                {
+                    count = last;
+                }
+            }
+            (count, Source::Heuristic)
         }
     };
     // Microsoft x64: the stack parameters a direct callee loads, asked
@@ -3615,7 +3945,7 @@ fn ordered_arguments(
         && (0..registers.len())
             .all(|index| state[index].is_some() || floats.get(index).copied().flatten().is_some())
     {
-        let slots = stack_slots(function, site, frame, convention, MAX_STACK_ARGUMENTS);
+        let slots = stack_slots(function, site, frame, convention, MAX_STACK_ARGUMENTS, tail);
         if slots
             .as_ref()
             .is_some_and(|slots| slots.first().copied().flatten().is_some())
@@ -3731,7 +4061,8 @@ fn ordered_arguments(
     let Some(base) = outgoing_stack_base(convention) else {
         return (args, source);
     };
-    let Some(slots) = walked.or_else(|| stack_slots(function, site, frame, convention, wanted))
+    let Some(slots) =
+        walked.or_else(|| stack_slots(function, site, frame, convention, wanted, tail))
     else {
         return (args, source);
     };
@@ -3758,17 +4089,24 @@ fn ordered_arguments(
 }
 
 /// The values the caller stored in the first `wanted` stack argument slots
-/// of a call (at most [`MAX_STACK_ARGUMENTS`]), slot by slot; `None` when
-/// the call's stack pointer is not known relative to the entry.
+/// of a call (at most [`MAX_STACK_ARGUMENTS`]), slot by slot, `tail` when
+/// the call is a jump; `None` when the call's stack pointer is not known
+/// relative to the entry.
 fn stack_slots(
     function: &Function,
     site: &CallSite,
     frame: Option<&Frame>,
     convention: CallConvention,
     wanted: usize,
+    tail: bool,
 ) -> Option<Vec<Option<ValueId>>> {
     let mips_o32 = convention == CallConvention::MipsO32;
-    let (frame, base) = (frame?, outgoing_stack_base(convention)?);
+    let (frame, mut base) = (frame?, outgoing_stack_base(convention)?);
+    // A jump pushes no return address: the callee finds its stack
+    // arguments a slot further from the stack pointer at the jump.
+    if tail {
+        base += 8;
+    }
     let sp_at_call = site
         .args
         .iter()
@@ -3778,6 +4116,10 @@ fn stack_slots(
     // at the previous call, at a join, or at anything else that is not a
     // store: beyond it a slot's content is not known to be for this call.
     let mut slots: Vec<Option<ValueId>> = vec![None; wanted.min(MAX_STACK_ARGUMENTS)];
+    // Slots a later store wrote in a way not read as one slot value (wider
+    // than a slot, or not aligned to one): an older store to them is
+    // overwritten, so they stay unknown.
+    let mut covered = vec![false; slots.len()];
     let slot_bytes = stack_argument_slot_bytes(convention);
     let max_offset = slot_bytes * slots.len() as i64;
     let mut memory = site.mem;
@@ -3801,9 +4143,18 @@ fn stack_slots(
                 let slot = (relative / slot_bytes) as usize;
                 if slot < slots.len()
                     && slots[slot].is_none()
+                    && !covered[slot]
                     && frame.is_outgoing(offset, slot_bytes)
                 {
                     slots[slot] = Some(*v);
+                }
+            } else if !mips_o32 {
+                let end = relative.saturating_add(i64::from(bits.div_ceil(8)));
+                for (slot, covered) in covered.iter_mut().enumerate() {
+                    let start = slot_bytes * slot as i64;
+                    if relative < start + slot_bytes && end > start {
+                        *covered = true;
+                    }
                 }
             }
         } else if mips_o32 {
@@ -4065,7 +4416,9 @@ fn describe(
             });
         (argument.into_iter().collect(), Source::Summary)
     } else {
-        arguments(function, site, frame, prototype, callees, further, calls_at)
+        arguments(
+            function, site, frame, prototype, callees, further, calls_at, tail,
+        )
     };
     // Keep the candidate ABI inputs for use analysis and the recovered
     // caller signature. The selector stub does not establish the argument
@@ -4427,16 +4780,10 @@ pub(super) fn recover_with_objc_arc(
             sites.push((Some(id), index as BlockId, instruction, site, frame));
         }
         if let Terminator::TailCall { site, .. } = &block.term
-            && block.insn_count > 0
+            && let Some(instruction) = tail_call_insn(function, index)
         {
             let frame = frame_for(site.convention);
-            sites.push((
-                None,
-                index as BlockId,
-                block.first_insn + block.insn_count - 1,
-                site,
-                frame,
-            ));
+            sites.push((None, index as BlockId, instruction, site, frame));
         }
     }
     let further = further_positions(function);

@@ -665,6 +665,29 @@ def callee_shim(proto, address, target, cname):
     return f"static uint64_t t1c_{cname}({formals}) {{\n    " + "\n    ".join(body) + "\n}\n"
 
 
+def unused_unknown(proto, target, args, notes):
+    """`args` with each `?` the callee takes no parameter for replaced by 0:
+    the text claims nothing for it, and the callee never reads it. A `?` at
+    a position the callee takes stays. Microsoft x64 places arguments by
+    position; System V lists the integer arguments before the marked
+    floating-point ones."""
+    if not any(a.strip() == "?" for a in args) or any(a.strip() == "..." for a in args):
+        return args
+    if target == "windows":
+        taken = len(proto.params)
+        positions = range(len(args))
+    else:
+        taken = sum(1 for p in proto.params if not p.floating)
+        ints = [i for i, a in enumerate(args) if not MARK.match(a)]
+        positions = [ints.index(i) if i in ints else -1 for i in range(len(args))]
+    out = list(args)
+    for i, a in enumerate(args):
+        if a.strip() == "?" and positions[i] >= taken:
+            out[i] = "0"
+            notes.add("call_unused_unknown_args")
+    return out
+
+
 def call_arguments(proto, target, args, notes):
     """The shim's arguments in source order from zword's argument list.
     Microsoft x64: by position. System V: zword lists the integer arguments,
@@ -718,6 +741,16 @@ def translate(text, proto, target, index, protos, syms, renames=None):
         raise Limit("no function header")
     m = HEADER.match(lines[head_i])
     marks, rtype, plist = m.group(1), m.group(2).strip(), m.group(4)
+    # `auto`: the function returns whatever its callees return, in rax or
+    # xmm0. The harness compiles it with the register the source's type is
+    # returned in, so the test still checks the body: a callee's result is
+    # that register as the callee left it.
+    auto_float = rtype == "auto" and proto.ret.floating
+    if rtype == "auto":
+        notes.add("auto_return")
+        rtype = "uint128_t" if auto_float else "uint64_t"
+        if auto_float:
+            marks = (marks or "") + "/*xmm0*/"
     # Structure definitions the text prints before the header.
     before = zt.strip_comments("\n".join(lines[:head_i])).strip()
     body = "\n".join(lines[head_i + 1:])
@@ -773,6 +806,7 @@ def translate(text, proto, target, index, protos, syms, renames=None):
                 raise Limit(f"call to {target_name}, which the image does not name")
             called[target_name] = True
             p = protos.get(target_name) or rt_proto(target_name)
+            args = unused_unknown(p, target, args, notes)
             kept = [a for a in args if a.strip() not in ("?", "...")]
             if len(kept) != len(args):
                 # The text does not say what these arguments are.
@@ -837,6 +871,13 @@ def translate(text, proto, target, index, protos, syms, renames=None):
             prelude.append(f"#define {ident} (*(unsigned char (*)[1])0x{ident[2:]}ULL)")
         elif re.match(r"(unknown|undefined)_\w+$", ident):
             prelude.append(f"#define {ident} (zw_unknown(\"{ident}\"))")
+    if auto_float:
+        def lane(span):
+            value = span.group(1).strip()
+            if re.match(r"t1c_\w+\(", value) and zt.matching(value, value.index("(")) == len(value) - 1:
+                return f"return ({value}, (uint128_t)t1_last_xmm0);"
+            return f"return T1_LANE({value});"
+        body = zt.sub_code(r"\breturn\b([^;]*[^;\s][^;]*);", lane, body)
     returns = re.findall(r"\breturn\b([^;]*);", zt.mask_strings(body))
     forwards = bool(returns) and all(re.match(r"\s*(t1c_\w+|\(zr_stop)\(", r) and
                                      zt.matching(r.strip(), r.strip().index("(")) == len(r.strip()) - 1

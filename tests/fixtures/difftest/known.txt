@@ -1,6 +1,24 @@
 # What the harness sees on the fixture images (difftest.py fast --update):
 # finding|limit unit target opt function category, and per function and image
 # outcome unit target opt function status inputs=N <non-ok outcome counts> <digest>
+finding ctn3.c linux O0 cn3_pass_d return_void
+finding ctn3.c linux O0 cn3_pass_d2 return_void
+finding ctn3.c linux O0 cn3_pass_f return_void
+finding ctn3.c linux O1 cn3_pass_d return_void
+finding ctn3.c linux O1 cn3_pass_d2 return_void
+finding ctn3.c linux O1 cn3_pass_f return_void
+finding ctn3.c linux O2 cn3_pass_d return_void
+finding ctn3.c linux O2 cn3_pass_d2 return_void
+finding ctn3.c linux O2 cn3_pass_f return_void
+finding ctn3.c windows O0 cn3_pass_d return_void
+finding ctn3.c windows O0 cn3_pass_d2 return_void
+finding ctn3.c windows O0 cn3_pass_f return_void
+finding ctn3.c windows O1 cn3_pass_d return_void
+finding ctn3.c windows O1 cn3_pass_d2 return_void
+finding ctn3.c windows O1 cn3_pass_f return_void
+finding ctn3.c windows O2 cn3_pass_d return_void
+finding ctn3.c windows O2 cn3_pass_d2 return_void
+finding ctn3.c windows O2 cn3_pass_f return_void
 finding repro.c linux O1 rp_identity return_void
 finding repro.c linux O2 rp_identity return_void
 finding repro.c windows O1 rp_identity return_void
@@ -34,6 +52,105 @@ limit repro.c windows O2 rp_cmpistri stop_every_input
 limit repro.c windows O2 rp_lddqu compile_error
 limit repro.c windows O2 rp_maskmov stop_every_input
 limit repro.c windows O2 rp_stream_load compile_error
+outcome ctn.c linux O0 cn_basic complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c linux O0 cn_fa complete inputs=28 all-ok ce8f896109c4
+outcome ctn.c linux O0 cn_fb complete inputs=28 all-ok ce8f896109c4
+outcome ctn.c linux O0 cn_fd complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c linux O0 cn_ff complete inputs=16 all-ok ce8f896109c4
+outcome ctn.c linux O0 cn_fpass complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c linux O0 cn_fsel complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c linux O0 cn_fz complete inputs=16 all-ok ce8f896109c4
+outcome ctn.c linux O0 cn_g complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c linux O0 cn_s7 complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome ctn.c linux O1 cn_basic complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c linux O1 cn_fa complete inputs=28 all-ok ce8f896109c4
+outcome ctn.c linux O1 cn_fb complete inputs=28 all-ok ce8f896109c4
+outcome ctn.c linux O1 cn_fd complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c linux O1 cn_ff complete inputs=16 all-ok ce8f896109c4
+outcome ctn.c linux O1 cn_fpass complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c linux O1 cn_fsel complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c linux O1 cn_fz complete inputs=16 all-ok ce8f896109c4
+outcome ctn.c linux O1 cn_g complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c linux O1 cn_s7 complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome ctn.c linux O2 cn_basic complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c linux O2 cn_fa complete inputs=28 all-ok ce8f896109c4
+outcome ctn.c linux O2 cn_fb complete inputs=28 all-ok ce8f896109c4
+outcome ctn.c linux O2 cn_fd complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c linux O2 cn_ff complete inputs=16 all-ok ce8f896109c4
+outcome ctn.c linux O2 cn_fpass complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c linux O2 cn_fsel complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c linux O2 cn_fz complete inputs=16 all-ok ce8f896109c4
+outcome ctn.c linux O2 cn_g complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c linux O2 cn_s7 complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome ctn.c windows O0 cn_basic complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c windows O0 cn_fa complete inputs=28 all-ok ce8f896109c4
+outcome ctn.c windows O0 cn_fb complete inputs=28 all-ok ce8f896109c4
+outcome ctn.c windows O0 cn_fd complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c windows O0 cn_ff complete inputs=16 all-ok ce8f896109c4
+outcome ctn.c windows O0 cn_fpass complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c windows O0 cn_fsel complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c windows O0 cn_fz complete inputs=16 all-ok ce8f896109c4
+outcome ctn.c windows O0 cn_g complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c windows O0 cn_s7 complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome ctn.c windows O0 cn_s7_pass complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome ctn.c windows O1 cn_basic complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c windows O1 cn_fa complete inputs=28 all-ok ce8f896109c4
+outcome ctn.c windows O1 cn_fb complete inputs=28 all-ok ce8f896109c4
+outcome ctn.c windows O1 cn_fd complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c windows O1 cn_ff complete inputs=16 all-ok ce8f896109c4
+outcome ctn.c windows O1 cn_fpass complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c windows O1 cn_fsel complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c windows O1 cn_fz complete inputs=16 all-ok ce8f896109c4
+outcome ctn.c windows O1 cn_g complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c windows O1 cn_s7 complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome ctn.c windows O1 cn_s7_pass complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome ctn.c windows O2 cn_basic complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c windows O2 cn_fa complete inputs=28 all-ok ce8f896109c4
+outcome ctn.c windows O2 cn_fb complete inputs=28 all-ok ce8f896109c4
+outcome ctn.c windows O2 cn_fd complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c windows O2 cn_ff complete inputs=16 all-ok ce8f896109c4
+outcome ctn.c windows O2 cn_fpass complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c windows O2 cn_fsel complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c windows O2 cn_fz complete inputs=16 all-ok ce8f896109c4
+outcome ctn.c windows O2 cn_g complete inputs=38 all-ok ce8f896109c4
+outcome ctn.c windows O2 cn_s7 complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome ctn.c windows O2 cn_s7_pass complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome ctn3.c linux O0 cn3_gd complete inputs=28 all-ok ce8f896109c4
+outcome ctn3.c linux O0 cn3_gf complete inputs=28 all-ok ce8f896109c4
+outcome ctn3.c linux O0 cn3_gi complete inputs=38 all-ok ce8f896109c4
+outcome ctn3.c linux O0 cn3_pass_d partial/partial/not-run inputs=38 all-ok ce8f896109c4
+outcome ctn3.c linux O0 cn3_pass_d2 partial/partial/not-run inputs=38 all-ok ce8f896109c4
+outcome ctn3.c linux O0 cn3_pass_f partial/partial/not-run inputs=38 all-ok ce8f896109c4
+outcome ctn3.c linux O1 cn3_gd complete inputs=28 all-ok ce8f896109c4
+outcome ctn3.c linux O1 cn3_gf complete inputs=28 all-ok ce8f896109c4
+outcome ctn3.c linux O1 cn3_gi complete inputs=38 all-ok ce8f896109c4
+outcome ctn3.c linux O1 cn3_pass_d partial/partial/not-run inputs=38 all-ok ce8f896109c4
+outcome ctn3.c linux O1 cn3_pass_d2 partial/partial/not-run inputs=38 all-ok ce8f896109c4
+outcome ctn3.c linux O1 cn3_pass_f partial/partial/not-run inputs=38 all-ok ce8f896109c4
+outcome ctn3.c linux O2 cn3_gd complete inputs=28 all-ok ce8f896109c4
+outcome ctn3.c linux O2 cn3_gf complete inputs=28 all-ok ce8f896109c4
+outcome ctn3.c linux O2 cn3_gi complete inputs=38 all-ok ce8f896109c4
+outcome ctn3.c linux O2 cn3_pass_d partial/partial/not-run inputs=38 all-ok ce8f896109c4
+outcome ctn3.c linux O2 cn3_pass_d2 partial/partial/not-run inputs=38 all-ok ce8f896109c4
+outcome ctn3.c linux O2 cn3_pass_f partial/partial/not-run inputs=38 all-ok ce8f896109c4
+outcome ctn3.c windows O0 cn3_gd complete inputs=28 all-ok ce8f896109c4
+outcome ctn3.c windows O0 cn3_gf complete inputs=28 all-ok ce8f896109c4
+outcome ctn3.c windows O0 cn3_gi complete inputs=38 all-ok ce8f896109c4
+outcome ctn3.c windows O0 cn3_pass_d partial/partial/not-run inputs=38 all-ok ce8f896109c4
+outcome ctn3.c windows O0 cn3_pass_d2 partial/partial/not-run inputs=38 all-ok ce8f896109c4
+outcome ctn3.c windows O0 cn3_pass_f partial/partial/not-run inputs=38 all-ok ce8f896109c4
+outcome ctn3.c windows O1 cn3_gd complete inputs=28 all-ok ce8f896109c4
+outcome ctn3.c windows O1 cn3_gf complete inputs=28 all-ok ce8f896109c4
+outcome ctn3.c windows O1 cn3_gi complete inputs=38 all-ok ce8f896109c4
+outcome ctn3.c windows O1 cn3_pass_d partial/partial/not-run inputs=38 all-ok ce8f896109c4
+outcome ctn3.c windows O1 cn3_pass_d2 partial/partial/not-run inputs=38 all-ok ce8f896109c4
+outcome ctn3.c windows O1 cn3_pass_f partial/partial/not-run inputs=38 all-ok ce8f896109c4
+outcome ctn3.c windows O2 cn3_gd complete inputs=28 all-ok ce8f896109c4
+outcome ctn3.c windows O2 cn3_gf complete inputs=28 all-ok ce8f896109c4
+outcome ctn3.c windows O2 cn3_gi complete inputs=38 all-ok ce8f896109c4
+outcome ctn3.c windows O2 cn3_pass_d partial/partial/not-run inputs=38 all-ok ce8f896109c4
+outcome ctn3.c windows O2 cn3_pass_d2 partial/partial/not-run inputs=38 all-ok ce8f896109c4
+outcome ctn3.c windows O2 cn3_pass_f partial/partial/not-run inputs=38 all-ok ce8f896109c4
 outcome fast.c linux O0 fx_add8 complete inputs=30 all-ok ce8f896109c4
 outcome fast.c linux O0 fx_bits_write complete inputs=38 all-ok ce8f896109c4
 outcome fast.c linux O0 fx_bool_xor complete inputs=16 all-ok ce8f896109c4
