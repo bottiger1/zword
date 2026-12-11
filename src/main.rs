@@ -4900,6 +4900,24 @@ struct DiffArgs {
     /// Match without symbol or export names, as for stripped builds.
     #[arg(long)]
     no_names: bool,
+    /// Keep only rows whose function also differs in this other diff (its
+    /// diff_id): changed, added, removed or unmatched there. The two diffs
+    /// must share a build.
+    #[arg(long)]
+    also_changed_in: Option<String>,
+    /// Leave out rows whose function differs in this other diff (its
+    /// diff_id), such as our rebuild against the shipped build. The two
+    /// diffs must share a build.
+    #[arg(long)]
+    except_changed_in: Option<String>,
+    /// Leave out rows whose name on either side is a line of this file
+    /// (as --names-out writes).
+    #[arg(long)]
+    except_names: Option<PathBuf>,
+    /// Write the names of every row of the view (all pages, both sides),
+    /// one per line, to this new file.
+    #[arg(long)]
+    names_out: Option<PathBuf>,
     #[command(flatten)]
     detail: DetailArgument,
     /// Milliseconds of preparation this call may spend before it returns
@@ -4937,7 +4955,27 @@ impl DiffArgs {
             limit: self.limit,
             use_names: !self.no_names,
             detail: self.detail.detail()?,
+            also_changed_in: self.also_changed_in.clone(),
+            except_changed_in: self.except_changed_in.clone(),
+            except_names: match &self.except_names {
+                Some(path) => std::fs::read_to_string(path)
+                    .map_err(|error| anyhow::anyhow!("reading {}: {error}", path.display()))?
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                None => Vec::new(),
+            },
+            names: self.names_out.is_some(),
         };
+        if let Some(path) = &self.names_out {
+            anyhow::ensure!(
+                !path.try_exists()?,
+                "--names-out writes a new file; {} exists",
+                path.display()
+            );
+        }
         let old = onecall::resolve_cli_target(&self.store, &self.old, self.max_input_bytes)?;
         let new = onecall::resolve_cli_target(&self.store, &self.new, self.max_input_bytes)?;
         let opener = |target: &onecall::Target| {
@@ -4970,6 +5008,24 @@ impl DiffArgs {
         let mut result = zword::bindiff::diff(&old_session, &new_session, &request)?;
         if old.path.is_some() || new.path.is_some() {
             result["input"] = serde_json::json!({ "old": old, "new": new });
+        }
+        if let Some(path) = &self.names_out
+            && let Some(names) = result.get_mut("names").map(serde_json::Value::take)
+        {
+            let names: Vec<&str> = names
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .collect();
+            let mut text = names.join("\n");
+            text.push('\n');
+            std::fs::write(path, text)
+                .map_err(|error| anyhow::anyhow!("writing {}: {error}", path.display()))?;
+            result["names"] = serde_json::json!({
+                "written": names.len(),
+                "path": path.display().to_string(),
+            });
         }
         println!("{result}");
         Ok(())

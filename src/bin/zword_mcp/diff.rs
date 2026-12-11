@@ -57,6 +57,24 @@ pub(crate) struct DiffRequest {
     /// Import thunks still match by import. Defaults to false.
     #[serde(default)]
     pub no_names: bool,
+    /// Keep only rows whose function also differs in this other diff (its
+    /// diff_id): changed, added, removed or unmatched there. The two diffs
+    /// must share a build. With our rebuild of the old source against the
+    /// new shipped build, also_changed_in the shipped old-to-new diff
+    /// leaves out what the shipped update did not touch.
+    pub also_changed_in: Option<String>,
+    /// Leave out rows whose function differs in this other diff (its
+    /// diff_id), such as a recorded residue (our source against the
+    /// shipped build). The two diffs must share a build.
+    pub except_changed_in: Option<String>,
+    /// Leave out rows whose name on either side is one of these (names a
+    /// reply with names true listed, recorded from an earlier diff).
+    #[serde(default)]
+    pub except_names: Vec<String>,
+    /// Add names: the names of every row of the view (all pages, both
+    /// sides), to record and pass as except_names later. Defaults to false.
+    #[serde(default)]
+    pub names: bool,
     /// Reply shape: brief (default) or full. full adds function sizes and
     /// extents, both builds' function index and feature IDs and coverage,
     /// and the matcher's work.
@@ -111,6 +129,10 @@ impl DiffRequest {
             limit: self.limit,
             use_names: !self.no_names,
             detail: self.detail.as_deref().unwrap_or("brief").parse()?,
+            also_changed_in: self.also_changed_in.clone(),
+            except_changed_in: self.except_changed_in.clone(),
+            except_names: self.except_names.clone(),
+            names: self.names,
         })
     }
 
@@ -130,6 +152,10 @@ impl DiffRequest {
                 "offset": self.offset,
                 "limit": self.limit,
                 "no_names": self.no_names,
+                "also_changed_in": self.also_changed_in,
+                "except_changed_in": self.except_changed_in,
+                "except_names": self.except_names,
+                "names": self.names,
                 "detail": self.detail,
                 "budget_ms": self.budget_ms,
             },
