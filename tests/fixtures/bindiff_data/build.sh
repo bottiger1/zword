@@ -18,3 +18,14 @@ for o in O0 O2; do
     strip -o places_${o}_${e}_s.elf places_${o}_$e.elf
   done
 done
+# C++ classes as shared libraries with no C++ runtime: with hidden symbols
+# the code addresses the virtual tables directly; with default ones,
+# through slots the loader binds (the tables are exported).
+for o in O0 O2; do
+  for vis in hidden default; do
+    for e in base vins vswap; do
+      zig c++ -target x86_64-linux-gnu -$o -fno-inline -fPIC -shared -nostdlib -nostdlib++ -fvisibility=$vis \
+        -fno-exceptions -g0 -Wl,--build-id=none -DEDIT_$e -o classes_${vis}_${o}_$e.so classes.cpp
+    done
+  done
+done
