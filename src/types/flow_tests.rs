@@ -78,6 +78,9 @@ pub(crate) fn stored(text: &str, site: Option<u64>) -> SourceLine {
             || word.strip_prefix("xmm").is_some_and(|number| {
                 !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
             })
+            || word.strip_prefix("stack_").is_some_and(|offset| {
+                !offset.is_empty() && offset.bytes().all(|b| b.is_ascii_hexdigit())
+            })
         {
             (TokenKind::Param, None)
         } else if ["return", "if", "while", "do", "for", "else", "struct"].contains(&word) {
