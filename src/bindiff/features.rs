@@ -10,7 +10,11 @@
 //! built from. A build that runs out of budget saves what it has between
 //! batches and continues on the next call.
 
-use std::{collections::HashMap, path::Path, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    time::Instant,
+};
 
 use anyhow::{Context, Result, ensure};
 use iced_x86::{
@@ -398,6 +402,10 @@ pub(crate) struct Layout {
     /// False when the image is mapped so low that small numbers would read
     /// as addresses. Immediates are then never taken as addresses.
     immediates_can_be_addresses: bool,
+    /// The fields a PE image's base relocations patch, when it has them:
+    /// an absolute address the code or data holds is always one of them,
+    /// so a value in a field they leave alone is a number.
+    relocated: Option<HashSet<u64>>,
 }
 
 impl Layout {
@@ -419,6 +427,7 @@ impl Layout {
         Self {
             mapped,
             immediates_can_be_addresses,
+            relocated: pe_relocated_fields(image),
         }
     }
 
@@ -434,6 +443,57 @@ impl Layout {
     fn immediate_address(&self, value: u64) -> bool {
         self.immediates_can_be_addresses && self.is_mapped(value)
     }
+
+    /// Whether `value`, held in the field at `field` of the code or data,
+    /// is an address: mapped, and patched by a base relocation where the
+    /// image lists them.
+    fn address_in_field(&self, value: u64, field: Option<u64>) -> bool {
+        self.immediate_address(value)
+            && match (&self.relocated, field) {
+                (Some(relocated), Some(field)) => relocated.contains(&field),
+                (Some(_), None) => false,
+                (None, _) => true,
+            }
+    }
+}
+
+/// Fields a PE32+ image's base relocations patch (`DIR64` and `HIGHLOW`
+/// entries), by address; `None` without a base relocation directory or
+/// past the read bound, when nothing is known.
+fn pe_relocated_fields(image: &Image) -> Option<HashSet<u64>> {
+    const MAX_RELOCATION_BYTES: u64 = 64 << 20;
+    let layout = image.pe64_layout()?;
+    let range = layout.base_relocations?;
+    let size = range.end.checked_sub(range.start)?;
+    if size == 0 || size > MAX_RELOCATION_BYTES {
+        return None;
+    }
+    let bytes = mapped_bytes(image, range.start, range.end);
+    if bytes.len() as u64 != size {
+        return None;
+    }
+    let mut fields = HashSet::new();
+    let mut at = 0;
+    while at + 8 <= bytes.len() {
+        let page = u32::from_le_bytes(bytes[at..at + 4].try_into().ok()?);
+        let block = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().ok()?) as usize;
+        if block < 8 || at + block > bytes.len() {
+            break;
+        }
+        for entry in bytes[at + 8..at + block].chunks_exact(2) {
+            let entry = u16::from_le_bytes([entry[0], entry[1]]);
+            if matches!(entry >> 12, 3 | 10) {
+                fields.insert(
+                    layout
+                        .image_base
+                        .wrapping_add(u64::from(page))
+                        .wrapping_add(u64::from(entry & 0xfff)),
+                );
+            }
+        }
+        at += block;
+    }
+    Some(fields)
 }
 
 /// The text of a string at `address`: NUL-terminated UTF-8 without control
@@ -563,6 +623,25 @@ fn ends_unknown_extent(flow: Flow, next: u64, furthest: u64) -> bool {
     matches!(flow, Flow::Stop | Flow::Jump(_) | Flow::IndirectJump) && furthest < next
 }
 
+/// Whether `operand` is the instruction's first immediate, the one
+/// [`iced_x86::ConstantOffsets::immediate_offset`] locates.
+fn operand_is_first_immediate(instruction: &Instruction, operand: u32) -> bool {
+    (0..operand).all(|before| {
+        !matches!(
+            instruction.op_kind(before),
+            OpKind::Immediate8
+                | OpKind::Immediate8_2nd
+                | OpKind::Immediate16
+                | OpKind::Immediate32
+                | OpKind::Immediate64
+                | OpKind::Immediate8to16
+                | OpKind::Immediate8to32
+                | OpKind::Immediate8to64
+                | OpKind::Immediate32to64
+        )
+    })
+}
+
 fn x86_absolute_memory(instruction: &Instruction) -> bool {
     instruction.memory_base() == Register::None
         && instruction.memory_index() == Register::None
@@ -651,7 +730,11 @@ fn decode_x86(
                         OpKind::Immediate32 | OpKind::Immediate64 | OpKind::Immediate32to64
                     );
                     loose.byte(4);
-                    if wide && layout.immediate_address(value) {
+                    let offsets = decoder.get_constant_offsets(&instruction);
+                    let field = (offsets.has_immediate()
+                        && operand_is_first_immediate(&instruction, operand))
+                    .then(|| instruction.ip() + offsets.immediate_offset() as u64);
+                    if wide && layout.address_in_field(value, field) {
                         strict.byte(4);
                         decoded.reference(RefKind::Data, value);
                     } else {
@@ -668,13 +751,21 @@ fn decode_x86(
                     strict.u32(instruction.memory_index_scale());
                     strict.u32(instruction.segment_prefix() as u32);
                     let displacement = instruction.memory_displacement64();
+                    let offsets = decoder.get_constant_offsets(&instruction);
+                    let field = offsets
+                        .has_displacement()
+                        .then(|| instruction.ip() + offsets.displacement_offset() as u64);
                     let target = if instruction.is_ip_rel_memory_operand() {
                         Some(instruction.ip_rel_memory_address())
                     } else if x86_absolute_memory(&instruction) {
-                        layout.is_mapped(displacement).then_some(displacement)
+                        (layout.is_mapped(displacement)
+                            && layout.relocated.as_ref().is_none_or(|relocated| {
+                                field.is_some_and(|field| relocated.contains(&field))
+                            }))
+                        .then_some(displacement)
                     } else {
                         (instruction.memory_displ_size() >= 4
-                            && layout.immediate_address(displacement))
+                            && layout.address_in_field(displacement, field))
                         .then_some(displacement)
                     };
                     match target {
@@ -2000,7 +2091,10 @@ fn place_rows(
             return Some(relative[at].1);
         }
         let value = u64::from_le_bytes(word.try_into().ok()?);
-        decoder.layout.immediate_address(value).then_some(value)
+        decoder
+            .layout
+            .address_in_field(value, Some(slot))
+            .then_some(value)
     };
     let mut pointers: Vec<u8> = Vec::new();
     let mut rows: Vec<(u64, u8, Vec<u8>)> = Vec::new();
@@ -2182,7 +2276,7 @@ fn vtable_rows(
 
 /// The file-backed bytes from `start` to `end`, read in mapped pages; they
 /// stop where the file stops holding them.
-fn mapped_bytes(image: &Image, start: u64, end: u64) -> Vec<u8> {
+pub(crate) fn mapped_bytes(image: &Image, start: u64, end: u64) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut at = start;
     while at < end {
@@ -2228,6 +2322,7 @@ mod tests {
         Layout {
             mapped: vec![(0x40_0000, 0x80_0000)],
             immediates_can_be_addresses: true,
+            relocated: None,
         }
     }
 

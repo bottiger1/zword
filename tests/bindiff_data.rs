@@ -493,3 +493,139 @@ fn a_number_that_is_also_a_mapped_address_stays_a_number_in_the_text() {
         "{lines:#?}"
     );
 }
+
+/// One pair of the numbers fixtures: its class and the hunk lines that
+/// differ ("-" and "+" lines).
+fn numbers_pair(
+    store: &Path,
+    old: &str,
+    new: &str,
+    function: &str,
+) -> (String, Vec<String>, Value) {
+    let path = |name: &str| fixture(&format!("../bindiff_numbers/{name}"));
+    let reply = zword(
+        store,
+        &[
+            "diff",
+            &path(old),
+            &path(new),
+            "--view",
+            "pair",
+            "--function",
+            function,
+            "--limit",
+            "256",
+        ],
+    );
+    let class = reply["pair"]["class"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{old} {new} {function}: {reply}"))
+        .to_owned();
+    let lines = reply["pseudocode_diff"]["hunk_lines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|line| line["kind"] == "-" || line["kind"] == "+")
+        .map(|line| {
+            format!(
+                "{}{}",
+                line["kind"].as_str().unwrap(),
+                line["text"].as_str().unwrap()
+            )
+        })
+        .collect();
+    (class, lines, reply)
+}
+
+#[test]
+fn an_address_printed_as_one_number_reads_as_data_and_a_number_stays_a_number() {
+    let scratch = Scratch::new("bindiff-data-numbers");
+    let store = scratch.0.join("store");
+    // A table address plus an index offset, which decompile prints as one
+    // number: a stripped PIE (lea of the table, then [reg+reg+0x10]) and
+    // MSVC (lea of the image base, then [reg+reg+rva]). The data moves
+    // only: no line differs.
+    for (old, new, function, numbers) in [
+        ("pies_a", "pies_b", "0x1180", ["0x2030", "0x3030"]),
+        ("pies_a", "pies_b", "0x1200", ["0x2030", "0x3030"]),
+        (
+            "pe_a.dll",
+            "pe_b.dll",
+            "f_addr",
+            ["0x18000e2f0", "0x18000f2f0"],
+        ),
+    ] {
+        let (_, lines, reply) = numbers_pair(&store, old, new, function);
+        for number in numbers {
+            assert!(
+                !lines.iter().any(|line| line.contains(number)),
+                "{old} {new} {function}: {lines:?} {reply}"
+            );
+        }
+    }
+    // A compare constant equal to the address of the table the function
+    // also reads, both moved: changed, and the constant shows.
+    let (class, lines, reply) = numbers_pair(&store, "pie_h", "pie_i", "f_w");
+    assert_eq!(class, "changed", "{reply}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with('-') && line.contains("0x8020"))
+            && lines
+                .iter()
+                .any(|line| line.starts_with('+') && line.contains("0x9020")),
+        "{lines:?}"
+    );
+    // A 64-bit constant no base relocation patches is a number: when it
+    // changes, the pair is changed and the line shows it.
+    let (class, lines, reply) = numbers_pair(&store, "pe_d.dll", "pe_e.dll", "f_both64");
+    assert_eq!(class, "changed", "{reply}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with('-') && line.contains("18000e2f0"))
+            && lines
+                .iter()
+                .any(|line| line.starts_with('+') && line.contains("18000f2f0")),
+        "{lines:?}"
+    );
+    // An identical pair has equal text: a table moved inside a named
+    // object whose bytes there are the same.
+    for function in ["f_addr", "f_both"] {
+        let (class, lines, reply) = numbers_pair(&store, "exe_a", "exe_b", function);
+        assert!(
+            class != "identical" || lines.is_empty(),
+            "{function}: {lines:?} {reply}"
+        );
+    }
+    // A compare constant in the mapped range shows as a number on both
+    // sides.
+    for (old, new, removed, added) in [
+        ("so_a", "so_c", "0x2000", "0x2001"),
+        ("exe_a", "exe_c", "0x2000", "0x2001"),
+    ] {
+        let (class, lines, reply) = numbers_pair(&store, old, new, "f_both");
+        assert_eq!(class, "changed", "{old} {new}: {reply}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with('-') && line.contains(removed))
+                && lines
+                    .iter()
+                    .any(|line| line.starts_with('+') && line.contains(added)),
+            "{old} {new}: {lines:?}"
+        );
+    }
+    // The constant equals the table's address in each build.
+    let (class, lines, reply) = numbers_pair(&store, "so_d", "so_e", "f_both");
+    assert_eq!(class, "changed", "{reply}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with('-') && line.contains("== 0x"))
+            && lines
+                .iter()
+                .any(|line| line.starts_with('+') && line.contains("== 0x")),
+        "{lines:?}"
+    );
+}

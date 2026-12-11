@@ -402,6 +402,66 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
     Ok(reply)
 }
 
+/// The lines of a decompile reply with evidence, each token with the
+/// addresses of the instructions it was printed from; `None` when the
+/// reply has no lines.
+fn source_text(
+    session: &Session<'_>,
+    index: &FunctionIndex,
+    ordinal: u32,
+    reply: &Value,
+) -> Option<Vec<detail::SourceText>> {
+    const MAX_PROVENANCE_BYTES: u64 = 2 * 1024 * 1024;
+    let lines = reply["lines"].as_array()?;
+    let entry = index.function(ordinal as usize).address;
+    // Without the saved provenance every token is of unknown origin.
+    let provenance = reply["decompilation"]["artifact_id"]
+        .as_str()
+        .and_then(|artifact| {
+            crate::decomp_store::read_provenance_for_evidence(
+                session.root,
+                session.binary_id,
+                entry,
+                artifact,
+                MAX_PROVENANCE_BYTES,
+            )
+            .ok()
+            .flatten()
+        });
+    let instructions = |origin: u64| -> Option<Vec<u64>> {
+        let provenance = provenance.as_ref()?;
+        let origin = u32::try_from(origin).ok()?;
+        if origin == 0 || provenance.truncated_origins.contains(&origin) {
+            return None;
+        }
+        provenance
+            .members(origin)
+            .iter()
+            .map(|at| provenance.instructions.get(*at as usize).map(|row| row.0))
+            .collect()
+    };
+    Some(
+        lines
+            .iter()
+            .map(|line| detail::SourceText {
+                text: line["text"].as_str().unwrap_or_default().to_owned(),
+                // Each token: [start, length, kind, origin, basis, ...].
+                tokens: line["tokens"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|token| {
+                        let start = token.get(0)?.as_u64()? as usize;
+                        let len = token.get(1)?.as_u64()? as usize;
+                        let origin = token.get(3)?.as_u64()?;
+                        Some((start, len, instructions(origin)))
+                    })
+                    .collect(),
+            })
+            .collect(),
+    )
+}
+
 struct PairRequest<'a, 's> {
     old: &'a Session<'s>,
     new: &'a Session<'s>,
@@ -697,13 +757,35 @@ impl Context<'_> {
             ordinal: pair.new,
         };
         let code = detail::code(diff, &pairs, &old_side, &new_side, request.isa);
+        // With each line's tokens, so a number is read as an address
+        // only where the instructions it was printed from use it as one.
         let options = onecall::DecompileOptions {
             max_bytes: onecall::MAX_DECOMPILE_BYTES,
+            with_evidence: true,
             ..onecall::DecompileOptions::default()
         };
+        // Evidence takes more of the byte bound than text: a function it
+        // cuts is read again as text alone, whose numbers are then judged
+        // by the whole function's instructions.
         let decompile = |session: &Session<'_>, ordinal: u32, index: &FunctionIndex| {
             let address = index.function(ordinal as usize).address;
-            onecall::decompile(session, &Subject::Address(address), options)
+            let reply = onecall::decompile(session, &Subject::Address(address), options)?;
+            if reply["complete_text"] == true || reply["lines"].as_array().is_none() {
+                return Ok::<_, anyhow::Error>(reply);
+            }
+            let mut reply = onecall::decompile(
+                session,
+                &Subject::Address(address),
+                onecall::DecompileOptions {
+                    with_evidence: false,
+                    ..options
+                },
+            )?;
+            if let Some(text) = reply["pseudocode"].as_str() {
+                let lines: Vec<Value> = text.lines().map(|line| json!({ "text": line })).collect();
+                reply["lines"] = json!(lines);
+            }
+            Ok(reply)
         };
         let old_text = decompile(request.old, pair.old, self.old_index)?;
         let new_text = decompile(request.new, pair.new, self.new_index)?;
@@ -722,8 +804,8 @@ impl Context<'_> {
             status
         };
         let lines = match (
-            old_text["pseudocode"].as_str(),
-            new_text["pseudocode"].as_str(),
+            source_text(request.old, self.old_index, pair.old, &old_text),
+            source_text(request.new, self.new_index, pair.new, &new_text),
         ) {
             (Some(left), Some(right)) => {
                 let mut lines = detail::pseudocode(
@@ -732,8 +814,8 @@ impl Context<'_> {
                     &old_side,
                     &new_side,
                     request.isa,
-                    left,
-                    right,
+                    &left,
+                    &right,
                     self.request.offset,
                     self.limit,
                 );
@@ -757,7 +839,7 @@ impl Context<'_> {
             "code": code,
             "pseudocode_diff": lines,
             "decompilation": { "old": status_of(&old_text), "new": status_of(&new_text) },
-            "normalised": "In pseudocode lines, a matched function's address reads as its name (old build first) or fn_<pair>, an unmatched one as fn_unmatched, an address inside the function as L<n>, a string address as its quoted text, another mapped address as data_<n>, numbered by first use on each side.",
+            "normalised": "In pseudocode lines, a matched function's address reads as its name (old build first) or fn_<pair>, an unmatched one as fn_unmatched, an address inside the function as L<n>, a string address as its quoted text, an address the function's instructions use (named, or a table plus an offset, which decompile prints as one number) as data_<n>, and an offset into a data name (&name + 0x10) that makes such an address as off_<n>, numbered by first use on each side; any other number stays as decompile prints it.",
         });
         if reply["pseudocode_diff"]["status"] != "complete" {
             reply["status"] = json!("partial");
