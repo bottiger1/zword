@@ -1171,6 +1171,11 @@ pub struct Function {
     /// a call or jump (`xmm_results::Sites::shared`): no result is certain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sysv_float_shared: bool,
+    /// The 128-bit values `wide_stores::split` stored as two halves: the
+    /// store read each whole, though the two stores that replace it read
+    /// only the halves (`calls::read_by_an_instruction` counts it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_reads: Vec<ValueId>,
     /// What loads of 4, 8 or 16 bytes at a constant address in a section
     /// that is neither writable nor executable read, by load: the bytes
     /// cannot change at run time (`literals::read_only_loads`). Filled

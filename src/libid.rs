@@ -18,8 +18,11 @@
 //!
 //! The names are inferred. The caller records them apart from the names
 //! a table gives (`NameSource::Identified` in `decompile::callees`), with
-//! the rule that matched as their evidence, and they label call targets
-//! only: nothing about a routine's convention or extent follows from them.
+//! the rule that matched as their evidence, and they label call targets:
+//! nothing about a routine's convention or extent follows from them. The
+//! C runtime's registration routines (`_initterm`, `_initterm_e`, `atexit`,
+//! `_onexit`, `_crt_atexit`, `_register_onexit_function`) also say how the
+//! functions registered with them are called (`decompile::return_uses`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -52,6 +55,9 @@ pub struct Identified {
 
 /// The integer parameters of the routine a rule names, from its C
 /// declaration: `int atexit(void (*)(void))`, `_onexit_t _onexit(_onexit_t)`,
+/// `int _crt_atexit(_PVFV)`, `int _register_onexit_function(_onexit_table_t*,
+/// _onexit_t)`, `void _initterm(_PVFV*, _PVFV*)`, `int _initterm_e(_PIFV*,
+/// _PIFV*)`,
 /// `void operator delete(void*, size_t)` and `(void*)`,
 /// `int _vsnwprintf(wchar_t*, size_t, const wchar_t*, va_list)` (and the
 /// narrow form), `unsigned __int64* __local_stdio_printf_options(void)`,
@@ -60,8 +66,15 @@ pub struct Identified {
 /// routines, which take none.
 pub fn parameters(rule: &str) -> Option<u8> {
     Some(match rule {
-        "msvc_onexit" | "msvc_atexit" | "msvc_atexit_inlined" | "msvc_delete_forward" => 1,
-        "msvc_sized_delete" => 2,
+        "msvc_onexit"
+        | "msvc_atexit"
+        | "msvc_atexit_inlined"
+        | "msvc_delete_forward"
+        | "ucrt_crt_atexit" => 1,
+        "msvc_sized_delete"
+        | "ucrt_register_onexit_function"
+        | "msvc_initterm"
+        | "msvc_initterm_e" => 2,
         "ucrt_vsnprintf" => 4,
         "tracelogging_write_transfer" => 6,
         "ucrt_printf_options" | "gcc_crtstuff" => 0,
@@ -110,7 +123,7 @@ struct Body {
 /// An import name without the `_o_` prefix of the UCRT's private exports
 /// (`api-ms-win-crt-private`): `_o__crt_atexit` is `_crt_atexit`, `_o_free`
 /// is `free`. Every other name is returned unchanged.
-fn library_name(raw: &str) -> &str {
+pub(crate) fn library_name(raw: &str) -> &str {
     raw.strip_prefix("_o_")
         .filter(|rest| !rest.is_empty())
         .unwrap_or(raw)
@@ -712,7 +725,8 @@ fn msvc(image: &Image, starts: &BTreeMap<u64, Option<u64>>, names: &mut Names<'_
     let mut getters: HashMap<u64, bool> = HashMap::new();
     let mut callers: HashMap<u64, BTreeSet<u64>> = HashMap::new();
     bodies(image, starts, |batch| {
-        exit_registration(batch, names, &mut atexits);
+        exit_registration(image, batch, names, &mut atexits);
+        initterm(image, batch, names);
         printf_wrappers(image, batch, names, &mut getters);
         delete_callers(batch, &mut callers);
         tracelogging(batch, names);
@@ -729,7 +743,12 @@ fn msvc(image: &Image, starts: &BTreeMap<u64, Option<u64>>, names: &mut Names<'_
 
 /// `_onexit` and, as candidates for `atexit`, the small bodies whose one
 /// call or jump converts its result to `0` or `-1`.
-fn exit_registration(bodies: &[Body], names: &mut Names<'_>, atexits: &mut Vec<(u64, Target)>) {
+fn exit_registration(
+    image: &Image,
+    bodies: &[Body],
+    names: &mut Names<'_>,
+    atexits: &mut Vec<(u64, Target)>,
+) {
     // `_onexit` (vcstartup `utility.cpp`): registers its argument in the
     // module's own onexit table through `_register_onexit_function`, or,
     // when the table is the `-1` sentinel of an EXE that uses the process
@@ -747,18 +766,25 @@ fn exit_registration(bodies: &[Body], names: &mut Names<'_>, atexits: &mut Vec<(
         if body.instructions.len() > 40 || body.transfers.len() != 2 {
             continue;
         }
+        let sentinel = body
+            .instructions
+            .iter()
+            .find(|instruction| {
+                instruction.code() == Code::Cmp_rm64_imm8
+                    && instruction.is_ip_rel_memory_operand()
+                    && instruction.immediate8to64() == -1
+            })
+            .map(Instruction::ip_rel_memory_address);
+        if let Some(table) = sentinel {
+            static_onexit_callees(image, body, table, names);
+        }
         let called: BTreeSet<&str> = body
             .transfers
             .iter()
             .filter(|transfer| transfer.call)
             .filter_map(|transfer| names.of(transfer.target))
             .collect();
-        let sentinel = body.instructions.iter().any(|instruction| {
-            instruction.code() == Code::Cmp_rm64_imm8
-                && instruction.is_ip_rel_memory_operand()
-                && instruction.immediate8to64() == -1
-        });
-        if sentinel
+        if sentinel.is_some()
             && called == BTreeSet::from(["_crt_atexit", "_register_onexit_function"])
             && body.transfers.iter().all(|transfer| transfer.call)
         {
@@ -774,6 +800,329 @@ fn exit_registration(bodies: &[Body], names: &mut Names<'_>, atexits: &mut Vec<(
             atexits.push((body.start, body.transfers[0].target));
         }
     }
+}
+
+/// The two routines an `_onexit` candidate calls, named when the image
+/// links the UCRT statically and no table names them. `_onexit` passes its
+/// argument to `_register_onexit_function` with the address of the
+/// module's own table, the one it compares with the `-1` sentinel (`lea
+/// rcx, [table]` just before the call); its other call goes to
+/// `_crt_atexit`, which in the static UCRT is three instructions that pass
+/// the argument on to the same `_register_onexit_function` with the
+/// process table (`mov rdx, rcx; lea rcx, [other table]; jmp`). Nothing is
+/// named unless all of that holds.
+fn static_onexit_callees(image: &Image, body: &Body, table: u64, names: &mut Names<'_>) {
+    let calls: Vec<(usize, u64)> = body
+        .transfers
+        .iter()
+        .filter_map(|transfer| match transfer.target {
+            Target::Direct(target) if transfer.call => Some((transfer.at, target)),
+            _ => None,
+        })
+        .collect();
+    let [first, second] = calls[..] else {
+        return;
+    };
+    if calls
+        .iter()
+        .any(|&(_, target)| names.of(Target::Direct(target)).is_some())
+    {
+        return;
+    }
+    let loads_table = |at: usize| {
+        at.checked_sub(1)
+            .and_then(|before| body.instructions.get(before))
+            .is_some_and(|instruction| {
+                instruction.code() == Code::Lea_r64_m
+                    && instruction.op0_register() == Register::RCX
+                    && instruction.is_ip_rel_memory_operand()
+                    && instruction.ip_rel_memory_address() == table
+            })
+    };
+    let (register, process) = match (loads_table(first.0), loads_table(second.0)) {
+        (true, false) => (first.1, second.1),
+        (false, true) => (second.1, first.1),
+        _ => return,
+    };
+    let Ok(bytes) = image.read_code(process, 32) else {
+        return;
+    };
+    let Some(forward) = decode_exact::<3>(process, &bytes) else {
+        return;
+    };
+    let passes_on = forward[0].mnemonic() == iced_x86::Mnemonic::Mov
+        && forward[0].op0_kind() == OpKind::Register
+        && forward[0].op0_register() == Register::RDX
+        && forward[0].op1_kind() == OpKind::Register
+        && forward[0].op1_register() == Register::RCX
+        && forward[1].code() == Code::Lea_r64_m
+        && forward[1].op0_register() == Register::RCX
+        && forward[1].is_ip_rel_memory_operand()
+        && forward[1].ip_rel_memory_address() != table
+        && matches!(forward[2].code(), Code::Jmp_rel32_64 | Code::Jmp_rel8_64)
+        && forward[2].near_branch_target() == register;
+    if passes_on {
+        names.add(process, "_crt_atexit", "ucrt_crt_atexit");
+        names.add(
+            register,
+            "_register_onexit_function",
+            "ucrt_register_onexit_function",
+        );
+    }
+}
+
+/// `_initterm` and `_initterm_e` (UCRT `initterm.cpp`), each named from
+/// its whole body: `_initterm(first, last)` calls every non-null entry of
+/// the table `[first, last)` in order, with no argument, and ignores what
+/// it returns; `_initterm_e` stops at the first entry that returns nonzero
+/// and returns that, or 0. The entries are the C runtime's `_PVFV` and
+/// `_PIFV` functions: the dynamic initializers of a C++ module and the C
+/// initializers.
+fn initterm(image: &Image, bodies: &[Body], names: &mut Names<'_>) {
+    for body in bodies {
+        match initterm_form(&body.instructions, &|call| dispatches_rax(image, call)) {
+            Some(false) => names.add(body.start, "_initterm", "msvc_initterm"),
+            Some(true) => names.add(body.start, "_initterm_e", "msvc_initterm_e"),
+            None => {}
+        }
+    }
+}
+
+/// Whether `instructions` are, instruction for instruction, `_initterm`
+/// (`Some(false)`) or `_initterm_e` (`Some(true)`) as MSVC compiles
+/// `initterm.cpp`:
+///
+/// ```text
+/// _initterm:                          _initterm_e:
+///       cmp   rcx, rdx                      mov   [rsp+8], P
+///       je    done                          push  E
+///       mov   [rsp+8], P                    sub   rsp, 20h
+///       push  E                             mov   E, rdx
+///       sub   rsp, 20h                      mov   P, rcx
+///       mov   E, rdx                        cmp   rcx, rdx
+///       mov   P, rcx                  test: je    zero
+/// next: mov   rax, [P]                next: mov   rax, [P]
+///       test  rax, rax                      test  rax, rax
+///       je    skip                          je    skip
+///       call  rax (dispatched)              call  rax (dispatched)
+/// skip: add   P, 8                          test  eax, eax
+///       cmp   P, E                          jne   out
+///       jne   next                    skip: add   P, 8
+///       mov   P, [rsp+30h]                  cmp   P, E
+///       add   rsp, 20h                      jne next (or jmp test)
+///       pop   E                       zero: xor   eax, eax
+/// done: ret                           out:  mov   P, [rsp+30h]
+///                                           add   rsp, 20h
+///                                           pop   E
+///                                           ret
+/// ```
+///
+/// P and E are two distinct callee-saved registers. The call is one
+/// `dispatches` accepts (`call rax` or a Control Flow Guard dispatch of
+/// RAX, [`dispatches_rax`]), which an eXtended Flow Guard build precedes
+/// with `mov r10, <type hash>`.
+fn initterm_form(
+    instructions: &[Instruction],
+    dispatches: &dyn Fn(&Instruction) -> bool,
+) -> Option<bool> {
+    use iced_x86::Mnemonic;
+    // The XFG type hash is no operand of the call.
+    let mut body: Vec<Instruction> = Vec::with_capacity(instructions.len());
+    for (at, instruction) in instructions.iter().enumerate() {
+        let hash = instruction.code() == Code::Mov_r64_imm64
+            && instruction.op0_register() == Register::R10
+            && instructions.get(at + 1).is_some_and(|next| {
+                matches!(
+                    next.flow_control(),
+                    FlowControl::Call | FlowControl::IndirectCall
+                )
+            });
+        if !hash {
+            body.push(*instruction);
+        }
+    }
+    if body.len() != 18 && body.len() != 21 {
+        return None;
+    }
+    let index = |address: u64| body.iter().position(|i| i.ip() == address);
+    let register = |at: usize, operand: u32, register: Register| {
+        body[at].op_kind(operand) == OpKind::Register && body[at].op_register(operand) == register
+    };
+    let plain = |at: usize, mnemonic: Mnemonic| {
+        body[at].mnemonic() == mnemonic
+            && !body[at].has_lock_prefix()
+            && !body[at].has_rep_prefix()
+            && !body[at].has_repne_prefix()
+    };
+    let branch = |at: usize, mnemonic: Mnemonic, to: usize| {
+        plain(at, mnemonic)
+            && body[at].op0_kind() == OpKind::NearBranch64
+            && index(body[at].near_branch_target()) == Some(to)
+    };
+    let pair = |at: usize, mnemonic: Mnemonic, a: Register, b: Register| {
+        plain(at, mnemonic) && body[at].op_count() == 2 && register(at, 0, a) && register(at, 1, b)
+    };
+    let immediate = |at: usize, mnemonic: Mnemonic, a: Register, value: u64| {
+        plain(at, mnemonic)
+            && body[at].op_count() == 2
+            && register(at, 0, a)
+            && matches!(
+                body[at].op1_kind(),
+                OpKind::Immediate8to64 | OpKind::Immediate32to64
+            )
+            && body[at].immediate(1) == value
+    };
+    // `[base + displacement]` with no index or segment override.
+    let memory = |at: usize, operand: u32, base: Register, displacement: u64| {
+        body[at].op_kind(operand) == OpKind::Memory
+            && body[at].memory_base() == base
+            && body[at].memory_index() == Register::None
+            && body[at].memory_displacement64() == displacement
+            && body[at].segment_prefix() == Register::None
+            && body[at].memory_size() == iced_x86::MemorySize::UInt64
+    };
+    let saved = |r: Register| {
+        matches!(
+            r,
+            Register::RBX
+                | Register::RBP
+                | Register::RSI
+                | Register::RDI
+                | Register::R12
+                | Register::R13
+                | Register::R14
+                | Register::R15
+        )
+    };
+    let e = body.len() == 21;
+    // The prologue's save of P and push of E.
+    let start = if e { 0 } else { 2 };
+    let p = body[start].op1_register();
+    let other = body.get(start + 1)?.op0_register();
+    if !plain(start, Mnemonic::Mov)
+        || !memory(start, 0, Register::RSP, 8)
+        || !saved(p)
+        || !saved(other)
+        || p == other
+        || !plain(start + 1, Mnemonic::Push)
+        || !register(start + 1, 0, other)
+        || !immediate(start + 2, Mnemonic::Sub, Register::RSP, 0x20)
+        || !pair(start + 3, Mnemonic::Mov, other, Register::RDX)
+        || !pair(start + 4, Mnemonic::Mov, p, Register::RCX)
+    {
+        return None;
+    }
+    let loop_start = 7;
+    let entry_test = |at: usize| {
+        plain(at, Mnemonic::Mov)
+            && register(at, 0, Register::RAX)
+            && memory(at, 1, p, 0)
+            && pair(at + 1, Mnemonic::Test, Register::RAX, Register::RAX)
+    };
+    let step =
+        |at: usize| immediate(at, Mnemonic::Add, p, 8) && pair(at + 1, Mnemonic::Cmp, p, other);
+    let epilogue = |at: usize| {
+        plain(at, Mnemonic::Mov)
+            && register(at, 0, p)
+            && memory(at, 1, Register::RSP, 0x30)
+            && immediate(at + 1, Mnemonic::Add, Register::RSP, 0x20)
+            && plain(at + 2, Mnemonic::Pop)
+            && register(at + 2, 0, other)
+            && plain(at + 3, Mnemonic::Ret)
+            && body[at + 3].op_count() == 0
+    };
+    if !e {
+        let matched = pair(0, Mnemonic::Cmp, Register::RCX, Register::RDX)
+            && branch(1, Mnemonic::Je, 17)
+            && entry_test(loop_start)
+            && branch(9, Mnemonic::Je, 11)
+            && dispatches(&body[10])
+            && step(11)
+            && branch(13, Mnemonic::Jne, loop_start)
+            && epilogue(14);
+        return matched.then_some(false);
+    }
+    let eax = |at: usize, mnemonic: Mnemonic| pair(at, mnemonic, Register::EAX, Register::EAX);
+    let matched = pair(5, Mnemonic::Cmp, Register::RCX, Register::RDX)
+        && branch(6, Mnemonic::Je, 16)
+        && entry_test(loop_start)
+        && branch(9, Mnemonic::Je, 13)
+        && dispatches(&body[10])
+        && eax(11, Mnemonic::Test)
+        && branch(12, Mnemonic::Jne, 17)
+        && step(13)
+        && (branch(15, Mnemonic::Jne, loop_start) || branch(15, Mnemonic::Jmp, 6))
+        && eax(16, Mnemonic::Xor)
+        && epilogue(17);
+    matched.then_some(true)
+}
+
+/// Whether `call` calls the routine in RAX: `call rax`, or a call of the
+/// Control Flow Guard dispatch, directly or through a read-only pointer
+/// slot: code that is `jmp rax`, or `jmp [slot]` to such code, at most two
+/// slots deep. The dispatch the loader may install instead checks RAX and
+/// then jumps to it too.
+fn dispatches_rax(image: &Image, call: &Instruction) -> bool {
+    if call.flow_control() != FlowControl::Call && call.flow_control() != FlowControl::IndirectCall
+    {
+        return false;
+    }
+    if call.code() == Code::Call_rm64 && call.op0_kind() == OpKind::Register {
+        return call.op0_register() == Register::RAX;
+    }
+    match call.code() {
+        Code::Call_rel32_64 => jumps_to_rax(image, call.near_branch_target(), 2),
+        Code::Call_rm64 if call.is_ip_rel_memory_operand() => {
+            slot_holds_rax_jump(image, call.ip_rel_memory_address(), 2)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the code at `address` is `jmp rax`, or `jmp [slot]` through a
+/// read-only slot ([`slot_holds_rax_jump`]) with `depth` slots left.
+fn jumps_to_rax(image: &Image, address: u64, depth: u8) -> bool {
+    let Ok(bytes) = image.read_code(address, 16) else {
+        return false;
+    };
+    let Some([jump]) = decode_exact::<1>(address, &bytes) else {
+        return false;
+    };
+    if jump.code() != Code::Jmp_rm64 {
+        return false;
+    }
+    if jump.op0_kind() == OpKind::Register {
+        return jump.op0_register() == Register::RAX;
+    }
+    depth > 0
+        && jump.is_ip_rel_memory_operand()
+        && slot_holds_rax_jump(image, jump.ip_rel_memory_address(), depth - 1)
+}
+
+/// Whether the eight bytes at `slot`, in a segment that is neither
+/// writable nor executable, hold the address of code that jumps to RAX
+/// ([`jumps_to_rax`]).
+fn slot_holds_rax_jump(image: &Image, slot: u64, depth: u8) -> bool {
+    let read_only = image.info.segments.iter().any(|segment| {
+        !segment.writable
+            && !segment.executable
+            && slot >= segment.address
+            && slot.checked_add(8).is_some_and(|end| {
+                end <= segment.address + segment.file_size.min(segment.memory_size)
+            })
+    });
+    if !read_only {
+        return false;
+    }
+    let Some(target) = image
+        .read_mapped_bytes(slot, 8)
+        .ok()
+        .and_then(|read| read.bytes.get(..8)?.try_into().ok())
+        .map(u64::from_le_bytes)
+    else {
+        return false;
+    };
+    jumps_to_rax(image, target, depth)
 }
 
 /// TraceLogging's event writer (`TraceLoggingProvider.h`,

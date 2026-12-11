@@ -793,28 +793,29 @@ pub(crate) fn sysv_float_result(function: &Function, var: VarId, value: ValueId)
 /// Whether an instruction other than `except` reads `value`
 /// (`calls::read_by_an_instruction`).
 fn read_by_another(function: &Function, value: ValueId, except: ValueId) -> bool {
-    function.blocks.iter().any(|block| {
-        block.body.iter().any(|&id| {
-            if id == except {
-                return false;
-            }
-            match &function.value(id).op {
-                Op::Phi { .. } => false,
-                op => {
-                    let mut found = false;
-                    op.for_each_operand(|operand| found |= operand == value);
-                    found
+    function.split_reads.contains(&value)
+        || function.blocks.iter().any(|block| {
+            block.body.iter().any(|&id| {
+                if id == except {
+                    return false;
                 }
+                match &function.value(id).op {
+                    Op::Phi { .. } => false,
+                    op => {
+                        let mut found = false;
+                        op.for_each_operand(|operand| found |= operand == value);
+                        found
+                    }
+                }
+            }) || {
+                let mut found = false;
+                match &block.term {
+                    Terminator::Return { .. } => {}
+                    term => term.for_each_operand(|operand| found |= operand == value),
+                }
+                found
             }
-        }) || {
-            let mut found = false;
-            match &block.term {
-                Terminator::Return { .. } => {}
-                term => term.for_each_operand(|operand| found |= operand == value),
-            }
-            found
-        }
-    })
+        })
 }
 
 /// The value and lane a System V return shows for what XMM0 holds: the

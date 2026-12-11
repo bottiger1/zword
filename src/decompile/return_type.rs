@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::calls::{Callee, CalleeSource};
 use super::hir::{Function, IssueKind, Op, RetLoc, Terminator, ValueId, VarId};
-use super::return_uses::UnreadResult;
+use super::return_uses::{RegisteredAs, UnreadResult};
 use crate::ir::{CallConvention, ControlTarget, Effect, FunctionIr};
 
 /// How far the code proves a function's return type.
@@ -60,16 +60,87 @@ pub struct Claim {
 
 impl Claim {
     fn proven() -> Self {
+        Self::proven_by(String::new())
+    }
+
+    fn proven_by(evidence: String) -> Self {
         Self {
             stored: ReturnType {
                 status: ReturnTypeStatus::Proven,
                 ty: None,
-                evidence: String::new(),
+                evidence,
             },
             line: None,
             mark: false,
         }
     }
+}
+
+/// The C runtime alone calls the function, as `void (*)(void)`
+/// (`return_uses::Registration`), every jump to its entry is its own, every
+/// exit is recovered and the image documents no prototype for it: what its
+/// exits leave is no result ([`forget_result`]).
+pub(crate) fn registered_void(
+    function: &Function,
+    callees: &dyn CalleeSource,
+    answer: &UnreadResult,
+) -> bool {
+    registration(function, answer) == Some(RegisteredAs::Void)
+        && !function.blocks.iter().any(|block| match &block.term {
+            Terminator::Unrecovered { .. } => true,
+            Terminator::IndirectJump { targets, .. } => targets.is_empty(),
+            _ => false,
+        })
+        && !callees
+            .prototype(&Callee::Address(function.entry))
+            .is_some_and(|prototype| !prototype.from_itanium_symbol())
+}
+
+/// The type the C runtime calls the function as, when it alone calls it
+/// and every jump to the entry is the function's own.
+fn registration(function: &Function, answer: &UnreadResult) -> Option<RegisteredAs> {
+    let registration = answer.registered.as_ref()?;
+    answer
+        .jumps
+        .iter()
+        .all(|jump| function.insns.iter().any(|insn| insn.address == *jump))
+        .then_some(registration.returns)
+}
+
+/// What the C runtime's registration of the function says, for the
+/// evidence.
+fn registered_evidence(answer: &UnreadResult) -> String {
+    let Some(registration) = &answer.registered else {
+        return String::new();
+    };
+    let ty = match registration.returns {
+        RegisteredAs::Void => "void (*)(void)",
+        RegisteredAs::Int => "int (*)(void)",
+    };
+    format!(
+        "called only by the C runtime, which takes it as {ty} ({})",
+        registration.with.join(", ")
+    )
+}
+
+/// Leave the function's exits without a result: the integer and vector
+/// return registers they observe, and the floating-point results the text
+/// would otherwise miss.
+pub(crate) fn forget_result(function: &mut Function) {
+    for block in &mut function.blocks {
+        if let Terminator::Return { values, .. } = &mut block.term {
+            values.retain(|(loc, _)| !matches!(loc, RetLoc::Integer(_) | RetLoc::Vector(_)));
+        }
+    }
+    function.issues.retain(|issue| {
+        !matches!(
+            issue.kind,
+            IssueKind::FloatReturnNotRendered | IssueKind::X87ReturnNotRendered
+        )
+    });
+    function.ambiguous_returns.clear();
+    function.forwarded_returns.clear();
+    function.recount();
 }
 
 /// What may be the result besides what the text shows as one.
@@ -131,6 +202,16 @@ pub(crate) fn classify(
         .is_some_and(|prototype| !prototype.from_itanium_symbol())
     {
         return Some(Claim::proven());
+    }
+    // The type the C runtime calls it as, when it alone calls it: a
+    // function registered as `void (*)(void)` shows no result
+    // ([`forget_result`]).
+    let registered = answer
+        .and_then(|answer| Some((registration(function, answer)?, registered_evidence(answer))));
+    if let Some((RegisteredAs::Void, evidence)) = &registered
+        && answer.is_some_and(|answer| registered_void(function, callees, answer))
+    {
+        return Some(Claim::proven_by(evidence.clone()));
     }
     let xmm0 = register(function, "xmm0");
     let (mut integer, mut certain, mut double) = (false, false, Double::No);
@@ -195,6 +276,13 @@ pub(crate) fn classify(
         integer = false;
     }
     let shown = integer || (!declared_void && !function.forwarded_returns.is_empty());
+    // An `int (*)(void)` the C runtime alone calls returns the value the
+    // text shows.
+    if let Some((RegisteredAs::Int, evidence)) = registered
+        && shown
+    {
+        return Some(Claim::proven_by(evidence));
+    }
     // RAX set for the return alone on every path to some return that
     // shows it, and read on no other path (`pipeline::rax_set_for_the_return`):
     // a compiler computes no value nothing reads, so RAX is the result

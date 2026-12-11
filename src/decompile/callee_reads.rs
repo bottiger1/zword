@@ -1061,6 +1061,9 @@ pub struct StoredReads {
     /// The image's caller index (the return-types layer), built on first
     /// use; `Some(None)` when the image has none.
     callers: Mutex<Option<Option<Arc<CallerIndex>>>>,
+    /// The C runtime's registration routines the caller index reads
+    /// (`CallerIndex::build_with`).
+    registrars: super::return_uses::Registrars,
     /// Unread-result answers (the return-types layer), by entry.
     unread: Mutex<HashMap<u64, Option<Arc<UnreadResult>>>>,
     /// The chained parts each owner's graph reaches, by owner entry
@@ -1086,9 +1089,16 @@ impl StoredReads {
             bodies: Mutex::new(HashMap::new()),
             signatures: Mutex::new(HashMap::new()),
             callers: Mutex::new(None),
+            registrars: Default::default(),
             unread: Mutex::new(HashMap::new()),
             covered_parts: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The C runtime's registration routines the image's names give.
+    pub(super) fn with_registrars(mut self, registrars: super::return_uses::Registrars) -> Self {
+        self.registrars = registrars;
+        self
     }
 
     /// Set the input before publishing this private reader to sweep workers.
@@ -1216,7 +1226,7 @@ impl StoredReads {
             return known.clone();
         }
         let image = self.image()?;
-        let built = CallerIndex::build(image).map(Arc::new);
+        let built = CallerIndex::build_with(image, &self.registrars).map(Arc::new);
         if image.capture_failure().is_some() {
             // An index cut short by a failed read of the verified capture
             // is not kept, and the sweep keeps nothing computed after it.

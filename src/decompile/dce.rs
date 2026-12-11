@@ -88,6 +88,10 @@ pub fn run(function: &mut Function, records: &Records) -> Outcome {
                 .for_each(|id| *id = remap[*id as usize]);
             block.term.map_operands(|operand| remap[operand as usize]);
         }
+        function.split_reads.retain(|&id| live[id as usize]);
+        for id in &mut function.split_reads {
+            *id = remap[*id as usize];
+        }
     }
 
     // Keep only the origin sets a surviving value names, and the set of

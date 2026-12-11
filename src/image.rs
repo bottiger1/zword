@@ -3316,9 +3316,21 @@ impl Image {
         } else {
             None
         };
+        // Data directory 5, IMAGE_DIRECTORY_ENTRY_BASERELOC.
+        let base_relocations = if directories > 5 && optional.len() >= 160 {
+            let rva = u32::from_le_bytes(optional[152..156].try_into().ok()?);
+            let size = u32::from_le_bytes(optional[156..160].try_into().ok()?);
+            (rva != 0 && size != 0).then(|| {
+                let start = image_base.wrapping_add(u64::from(rva));
+                start..start.wrapping_add(u64::from(size))
+            })
+        } else {
+            None
+        };
         Some(crate::decompile::return_uses::PeLayout {
             image_base,
             exception_directory,
+            base_relocations,
         })
     }
 

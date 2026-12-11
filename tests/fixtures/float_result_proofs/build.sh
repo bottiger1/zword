@@ -14,7 +14,7 @@ printf '\000\000\000\000' |
 zig cc -target x86_64-linux-gnu -shared -nostdlib -s -Wl,--build-id=none \
     -o "$out/proofs.so" "$here/proofs_elf.s"
 # The shapes of more_elf.s, returns_elf.s, forwards_elf.s, pads_elf.s,
-# chains_elf.s, guards_elf.s, pops_elf.s, mixed_elf.s, kept_elf.s,
+# chains_elf.s, guards_elf.s, pops_elf.s, mixed_elf.s, kept_elf.s, split_elf.s,
 # probe_pe.s, slots_pe.s and wfloat_pe.s (see README.md).
 zig cc -target x86_64-linux-gnu -shared -nostdlib -s -Wl,--build-id=none \
     -o "$out/more.so" "$here/more_elf.s"
@@ -34,6 +34,8 @@ zig cc -target x86_64-linux-gnu -shared -nostdlib -s -Wl,--build-id=none \
     -o "$out/mixed.so" "$here/mixed_elf.s"
 zig cc -target x86_64-linux-gnu -shared -nostdlib -s -Wl,--build-id=none \
     -o "$out/kept.so" "$here/kept_elf.s"
+zig cc -target x86_64-linux-gnu -shared -nostdlib -s -Wl,--build-id=none \
+    -o "$out/split.so" "$here/split_elf.s"
 tmp=$(mktemp -d)
 zig dlltool -m i386:x86-64 -d "$here/probe_ntdll.def" -l "$tmp/libntdll_probe.a"
 zig dlltool -m i386:x86-64 -d "$here/slots_other.def" -l "$tmp/libother_slots.a"

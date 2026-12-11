@@ -38,6 +38,24 @@
 //!   slots reach is answered as `lifecycle_only`; code may still reach it
 //!   through references the scan does not see (a table of 32-bit offsets),
 //!   so that answer too is evidence, not proof.
+//! - in a PE image, every place the C runtime calls a function from
+//!   ([`Registrars`]): an entry of a table that a direct call passes to
+//!   `_initterm` or `_initterm_e` as `lea rcx, [first]; lea rdx, [last]`,
+//!   and a `lea` of the function whose register goes, with nothing else
+//!   reading it, straight into the first argument of `atexit`,
+//!   `_crt_atexit`, `at_quick_exit`, `_crt_at_quick_exit` or `_onexit`
+//!   or the second of `_register_onexit_function` ([`registrations`]).
+//!   The runtime calls each with no argument; the function's type is the
+//!   one those routines declare for it, `_PVFV` (`void (*)(void)`) for
+//!   `_initterm` and the `atexit` family, `_PIFV` or `_onexit_t` (`int
+//!   (*)(void)`) for the others. A table only that call refers to (no
+//!   other instruction's operand and no data word, absolute or relative,
+//!   points into it) takes no address with its entries, and such a `lea`
+//!   takes none either. A function the runtime alone reaches this way,
+//!   with no other reference the scan sees, is answered as `registered`:
+//!   its return type is proven by the type it is registered as. One that
+//!   is also called is answered from its call sites when the runtime
+//!   ignores its result, and not at all when the runtime reads it.
 //!
 //! At each call site the instructions after the call are followed on every
 //! path (both arms of a branch, direct jumps, at most [`MAX_STEPS`]
@@ -136,6 +154,89 @@ pub struct UnreadResult {
     /// (`.init_array`, `.fini_array`, `.preinit_array`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lifecycle_arrays: Vec<String>,
+    /// The function is called only by the C runtime, which it is
+    /// registered with: no code calls it and nothing else takes its
+    /// address (see the module documentation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered: Option<Registration>,
+}
+
+/// What a function the C runtime alone calls is registered as.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Registration {
+    /// The type the registration routines declare for it.
+    pub returns: RegisteredAs,
+    /// The routines it is registered with, sorted (`_initterm`, `atexit`).
+    pub with: Vec<String>,
+}
+
+/// The function types the C runtime's registration routines take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegisteredAs {
+    /// `_PVFV`, `void (*)(void)`: `_initterm`, `atexit`, `_crt_atexit`,
+    /// `at_quick_exit`, `_crt_at_quick_exit`.
+    Void,
+    /// `_PIFV` or `_onexit_t`, `int (*)(void)`: `_initterm_e`, `_onexit`,
+    /// `_register_onexit_function`. `_initterm_e` reads the result.
+    Int,
+}
+
+/// Where a registration routine takes the function it registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistrarKind {
+    /// A table `[first, last)` of functions, first in RCX, last in RDX.
+    Table(RegisteredAs),
+    /// One function, in RCX.
+    First(RegisteredAs),
+    /// One function, in RDX.
+    Second(RegisteredAs),
+}
+
+/// A C runtime routine that registers functions it calls later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Registrar {
+    pub name: &'static str,
+    pub kind: RegistrarKind,
+}
+
+impl Registrar {
+    /// The routine of the C runtime called `name` (the library's own
+    /// spelling), if it registers functions.
+    pub fn named(name: &str) -> Option<Self> {
+        let (name, kind) = match name {
+            "_initterm" => ("_initterm", RegistrarKind::Table(RegisteredAs::Void)),
+            "_initterm_e" => ("_initterm_e", RegistrarKind::Table(RegisteredAs::Int)),
+            "atexit" => ("atexit", RegistrarKind::First(RegisteredAs::Void)),
+            "_crt_atexit" => ("_crt_atexit", RegistrarKind::First(RegisteredAs::Void)),
+            "at_quick_exit" => ("at_quick_exit", RegistrarKind::First(RegisteredAs::Void)),
+            "_crt_at_quick_exit" => (
+                "_crt_at_quick_exit",
+                RegistrarKind::First(RegisteredAs::Void),
+            ),
+            "_onexit" => ("_onexit", RegistrarKind::First(RegisteredAs::Int)),
+            "_register_onexit_function" => (
+                "_register_onexit_function",
+                RegistrarKind::Second(RegisteredAs::Int),
+            ),
+            _ => return None,
+        };
+        Some(Self { name, kind })
+    }
+}
+
+/// The C runtime's registration routines of one image: by entry for calls
+/// and jumps to them, by import slot for calls through one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Registrars {
+    pub direct: HashMap<u64, Registrar>,
+    pub slots: HashMap<u64, Registrar>,
+}
+
+impl Registrars {
+    pub fn is_empty(&self) -> bool {
+        self.direct.is_empty() && self.slots.is_empty()
+    }
 }
 
 impl UnreadResult {
@@ -178,6 +279,9 @@ pub struct CallerIndex {
     lifecycle: Vec<(u64, u64)>,
     /// The section of each lifecycle slot, by slot.
     lifecycle_arrays: HashMap<u64, &'static str>,
+    /// `(entry, table slot or lea, routine, type)` of every place the C
+    /// runtime is given a function to call ([`registrations`]), sorted.
+    registered: Vec<(u64, u64, &'static str, RegisteredAs)>,
     /// The unwind table's rows: start, exclusive end and the entry of the
     /// function the row belongs to (`None` when that is not known), sorted
     /// by start and disjoint.
@@ -187,6 +291,21 @@ pub struct CallerIndex {
     /// What the call sites and jumps of each function say on their own
     /// ([`Local`]), by entry, computed once.
     locals: std::sync::Mutex<HashMap<u64, Option<std::sync::Arc<Local>>>>,
+}
+
+/// How the C runtime calls a function ([`CallerIndex::registration`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Registered {
+    /// It is registered with no routine.
+    Not,
+    /// The runtime alone calls it: the registration, and the jumps to its
+    /// entry, all from its own code.
+    Only(Registration, Vec<u64>),
+    /// Something else reaches it too, and the runtime ignores its result:
+    /// the call sites decide.
+    Ignored,
+    /// Something else reaches it too, and the runtime reads its result.
+    Read,
 }
 
 /// What the call sites and jumps of one function say about its result,
@@ -212,6 +331,9 @@ struct Local {
 pub struct PeLayout {
     pub image_base: u64,
     pub exception_directory: Option<Range<u64>>,
+    /// The base relocation directory, whose page addresses are no
+    /// references.
+    pub base_relocations: Option<Range<u64>>,
 }
 
 /// Unwind records one index reads past the exception directory's rows.
@@ -360,11 +482,252 @@ fn elf_header_words(start: u64, bytes: &[u8]) -> Vec<u64> {
         .collect()
 }
 
+/// Entries one table of the C runtime may have.
+const MAX_TABLE_ENTRIES: u64 = 1 << 20;
+
+/// What [`registrations`] finds.
+#[derive(Debug, Default)]
+struct Registrations {
+    /// `(entry, table slot or lea, routine, type)`.
+    registered: Vec<(u64, u64, &'static str, RegisteredAs)>,
+    /// The table entries that hold a function: no references.
+    slots: HashSet<u64>,
+    /// The opcode bytes of the `lea`s that hand a function to a
+    /// registration routine: no references either.
+    leas: HashSet<u64>,
+}
+
+/// The places a PE image hands the C runtime functions to call (see the
+/// module documentation). The code is decoded linearly from the start of
+/// each executable segment and of each row of the unwind table, and every
+/// gap between rows from where it starts, so that decoding falls back in
+/// step at every function the table names. Along each such run:
+///
+/// - `lea rcx, [rip+x]` or `lea rdx, [rip+x]` holds `x` in the register
+///   until an instruction reads or writes the register (it then flows
+///   elsewhere, and the `lea` stays a reference) or control leaves the
+///   straight line (a branch, a call, a return, a trap: other paths reach
+///   what follows);
+/// - a call or jump to a registration routine (by its entry, or through
+///   its import slot) with the registers it takes held is a registration:
+///   a table `[first, last)` of eight-byte words in the image's data, or a
+///   function in the code.
+///
+/// A table is kept only when nothing but those `lea`s refers into it: no
+/// RIP-relative operand of any decoded instruction and no data word, an
+/// absolute address or (outside the exception and base relocation
+/// directories) an image-relative one, points into `[first, last)`. Its
+/// words that hold an address in the code are the runtime's calls.
+fn registrations(
+    code: &[(u64, Vec<u8>)],
+    data: &[(u64, Vec<u8>)],
+    pe: &PeLayout,
+    rows: &[(u64, u64, Option<u64>)],
+    registrars: &Registrars,
+) -> Registrations {
+    let executable = |address: u64| {
+        code.iter()
+            .any(|(start, bytes)| address >= *start && address - start < bytes.len() as u64)
+    };
+    let mut cuts: Vec<u64> = rows
+        .iter()
+        .flat_map(|&(start, end, _)| [start, end])
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    // Every RIP-relative operand: (address, instruction).
+    let mut operands: Vec<(u64, u64)> = Vec::new();
+    // (first, last, routine, type, the two leas).
+    let mut tables: Vec<(u64, u64, &'static str, RegisteredAs, [u64; 2])> = Vec::new();
+    let mut found = Registrations::default();
+    let mut factory = InstructionInfoFactory::new();
+    for (start, bytes) in code {
+        let end = start.saturating_add(bytes.len() as u64);
+        let from = cuts.partition_point(|&cut| cut <= *start);
+        let to = cuts.partition_point(|&cut| cut < end);
+        let points: Vec<u64> = std::iter::once(*start)
+            .chain(cuts[from..to].iter().copied())
+            .chain(std::iter::once(end))
+            .collect();
+        for run in points.windows(2) {
+            let (Ok(low), Ok(high)) = (
+                usize::try_from(run[0] - start),
+                usize::try_from(run[1] - start),
+            ) else {
+                continue;
+            };
+            let mut decoder = Decoder::with_ip(64, &bytes[low..high], run[0], DecoderOptions::NONE);
+            // What `lea` last put in RCX and in RDX: (instruction, address).
+            let mut held: [Option<(Instruction, u64)>; 2] = [None, None];
+            let mut instruction = Instruction::default();
+            while decoder.can_decode() {
+                decoder.decode_out(&mut instruction);
+                if instruction.is_invalid() {
+                    held = [None, None];
+                    continue;
+                }
+                if instruction.is_ip_rel_memory_operand() {
+                    operands.push((instruction.ip_rel_memory_address(), instruction.ip()));
+                }
+                match instruction.flow_control() {
+                    FlowControl::Next => {
+                        let slot = match instruction.op0_register() {
+                            Register::RCX => Some(0),
+                            Register::RDX => Some(1),
+                            _ => None,
+                        };
+                        if instruction.code() == Code::Lea_r64_m
+                            && instruction.is_ip_rel_memory_operand()
+                            && let Some(slot) = slot
+                        {
+                            held[slot] = Some((instruction, instruction.ip_rel_memory_address()));
+                            continue;
+                        }
+                        for used in factory.info(&instruction).used_registers() {
+                            match used.register().full_register() {
+                                Register::RCX => held[0] = None,
+                                Register::RDX => held[1] = None,
+                                _ => {}
+                            }
+                        }
+                    }
+                    FlowControl::Call
+                    | FlowControl::IndirectCall
+                    | FlowControl::UnconditionalBranch
+                    | FlowControl::IndirectBranch => {
+                        let registrar = match instruction.op0_kind() {
+                            OpKind::NearBranch64 => {
+                                registrars.direct.get(&instruction.near_branch_target())
+                            }
+                            OpKind::Memory if instruction.is_ip_rel_memory_operand() => {
+                                registrars.slots.get(&instruction.ip_rel_memory_address())
+                            }
+                            _ => None,
+                        };
+                        let argument = |at: usize| held[at].filter(|&(_, x)| executable(x));
+                        match registrar.map(|registrar| (registrar.name, registrar.kind)) {
+                            Some((name, RegistrarKind::Table(returns))) => {
+                                if let [Some((first_lea, first)), Some((last_lea, last))] = held
+                                    && first < last
+                                    && (last - first) % 8 == 0
+                                    && (last - first) / 8 <= MAX_TABLE_ENTRIES
+                                    && !executable(first)
+                                {
+                                    tables.push((
+                                        first,
+                                        last,
+                                        name,
+                                        returns,
+                                        [first_lea.ip(), last_lea.ip()],
+                                    ));
+                                }
+                            }
+                            Some((name, RegistrarKind::First(returns))) => {
+                                if let Some((lea, function)) = argument(0) {
+                                    found.registered.push((function, lea.ip(), name, returns));
+                                    found.leas.insert(lea.next_ip() - 6);
+                                }
+                            }
+                            Some((name, RegistrarKind::Second(returns))) => {
+                                if let Some((lea, function)) = argument(1) {
+                                    found.registered.push((function, lea.ip(), name, returns));
+                                    found.leas.insert(lea.next_ip() - 6);
+                                }
+                            }
+                            None => {}
+                        }
+                        held = [None, None];
+                    }
+                    _ => held = [None, None],
+                }
+            }
+        }
+    }
+    if tables.is_empty() {
+        return found;
+    }
+    tables.sort_unstable();
+    tables.dedup();
+    operands.sort_unstable();
+    let allowed: HashSet<u64> = tables.iter().flat_map(|table| table.4).collect();
+    let mut blocked = vec![false; tables.len()];
+    for (index, &(first, last, ..)) in tables.iter().enumerate() {
+        let from = operands.partition_point(|&(address, _)| address < first);
+        let to = operands.partition_point(|&(address, _)| address < last);
+        if operands[from..to]
+            .iter()
+            .any(|(_, instruction)| !allowed.contains(instruction))
+        {
+            blocked[index] = true;
+        }
+    }
+    let directories = [&pe.exception_directory, &pe.base_relocations];
+    let mut block = |value: u64| {
+        for (index, &(first, last, ..)) in tables.iter().enumerate() {
+            if value >= first && value < last {
+                blocked[index] = true;
+            }
+        }
+    };
+    for (start, bytes) in data {
+        let mut offset = 0usize;
+        while offset + 4 <= bytes.len() {
+            let address = start.wrapping_add(offset as u64);
+            if let Some(word) = bytes.get(offset..offset + 8) {
+                block(u64::from_le_bytes(word.try_into().expect("eight bytes")));
+            }
+            if !directories.iter().any(|directory| {
+                directory
+                    .as_ref()
+                    .is_some_and(|range| range.contains(&address))
+            }) {
+                let rva =
+                    u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("four bytes"));
+                block(pe.image_base.wrapping_add(u64::from(rva)));
+            }
+            offset += 4;
+        }
+    }
+    let word = |address: u64| -> Option<u64> {
+        data.iter().find_map(|(start, bytes)| {
+            let offset = usize::try_from(address.checked_sub(*start)?).ok()?;
+            Some(u64::from_le_bytes(
+                bytes.get(offset..offset.checked_add(8)?)?.try_into().ok()?,
+            ))
+        })
+    };
+    for (index, &(first, last, name, returns, _)) in tables.iter().enumerate() {
+        if blocked[index] {
+            continue;
+        }
+        let Some(values) = (first..last)
+            .step_by(8)
+            .map(|slot| Some((slot, word(slot)?)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        for (slot, value) in values {
+            if value != 0 && executable(value) {
+                found.registered.push((value, slot, name, returns));
+                found.slots.insert(slot);
+            }
+        }
+    }
+    found
+}
+
 impl CallerIndex {
     /// The index of an x86-64 PE or ELF image; `None` for any other image,
     /// or when a bound is reached or a read fails (no answer is then
     /// better than one that missed a caller).
     pub fn build(image: &Image) -> Option<Self> {
+        Self::build_with(image, &Registrars::default())
+    }
+
+    /// [`build`](Self::build), with the C runtime's registration routines
+    /// of a PE image ([`registrations`]).
+    pub fn build_with(image: &Image, registrars: &Registrars) -> Option<Self> {
         if image.info.architecture != "x86_64" {
             return None;
         }
@@ -482,10 +845,27 @@ impl CallerIndex {
                     .flat_map(|(start, bytes)| elf_header_words(*start, bytes)),
             );
         }
-        let mut index = Self::scan_skipping(code, &data, pe.as_ref(), lowest, &skipped);
+        let rows = image.x64_function_rows();
+        // The C runtime's tables and registration arguments.
+        let found = match &pe {
+            Some(pe) if !registrars.is_empty() => registrations(
+                &code,
+                &data,
+                pe,
+                rows.as_deref().unwrap_or_default(),
+                registrars,
+            ),
+            _ => Registrations::default(),
+        };
+        skipped.extend(found.slots.iter().copied());
+        let mut index =
+            Self::scan_skipping(code, &data, pe.as_ref(), lowest, &skipped, &found.leas);
         index.lifecycle = lifecycle;
         index.lifecycle.sort_unstable();
         index.lifecycle_arrays = lifecycle_arrays;
+        index.registered = found.registered;
+        index.registered.sort_unstable();
+        index.registered.dedup();
         if let Some(entry) = image.info.entry {
             index.taken.push(entry);
         }
@@ -514,7 +894,7 @@ impl CallerIndex {
         }
         index.taken.sort_unstable();
         index.taken.dedup();
-        if let Some(rows) = image.x64_function_rows() {
+        if let Some(rows) = rows {
             index.set_rows(rows);
         }
         Some(index)
@@ -568,17 +948,20 @@ impl CallerIndex {
         pe: Option<&PeLayout>,
         lowest: u64,
     ) -> Self {
-        Self::scan_skipping(code, data, pe, lowest, &HashSet::new())
+        Self::scan_skipping(code, data, pe, lowest, &HashSet::new(), &HashSet::new())
     }
 
     /// [`scan`](Self::scan), with the eight-byte data words at `skipped`
-    /// taking no address (ELF lifecycle array slots).
+    /// (ELF lifecycle array slots, the C runtime's table entries) and the
+    /// `lea`s whose opcode byte is at an address in `leas` (registration
+    /// arguments) taking no address.
     fn scan_skipping(
         code: Vec<(u64, Vec<u8>)>,
         data: &[(u64, Vec<u8>)],
         pe: Option<&PeLayout>,
         lowest: u64,
         skipped: &HashSet<u64>,
+        leas: &HashSet<u64>,
     ) -> Self {
         let ranges: Vec<Range<u64>> = code
             .iter()
@@ -639,6 +1022,7 @@ impl CallerIndex {
                     0x8d => {
                         if let Some(modrm) = bytes.get(offset + 1)
                             && modrm & 0xc7 == 0x05
+                            && !leas.contains(&at(offset))
                             && let Some(displacement) = rel32(offset + 2)
                         {
                             let target = at(offset + 6).wrapping_add_signed(displacement);
@@ -735,6 +1119,7 @@ impl CallerIndex {
             reads: None,
             lifecycle_only: false,
             lifecycle_arrays: Vec::new(),
+            registered: None,
         })
     }
 
@@ -746,9 +1131,29 @@ impl CallerIndex {
     /// ([`ResultReads`]); a jump to the entry from another function, or a
     /// caller's return reached with the result live, hands it on. A
     /// function the loader alone calls from lifecycle slots, with no call
-    /// site and nothing else taking its address, is `lifecycle_only`.
+    /// site and nothing else taking its address, is `lifecycle_only`; one
+    /// the C runtime alone calls is `registered` ([`registration`]).
     /// `None` when a call site's code cannot be followed.
+    ///
+    /// [`registration`]: Self::registration
     pub fn result_use(&self, entry: u64) -> Option<UnreadResult> {
+        match self.registration(entry) {
+            Registered::Not | Registered::Ignored => {}
+            Registered::Only(registration, jumps) => {
+                return Some(UnreadResult {
+                    calls: Vec::new(),
+                    jumps,
+                    float_handed_on: false,
+                    lifecycle: Vec::new(),
+                    via: Vec::new(),
+                    reads: None,
+                    lifecycle_only: false,
+                    lifecycle_arrays: Vec::new(),
+                    registered: Some(registration),
+                });
+            }
+            Registered::Read => return None,
+        }
         if let Some(mut unread) = self.unread_result(entry) {
             if unread.calls.is_empty() && unread.jumps.is_empty() && !unread.lifecycle.is_empty() {
                 let mut arrays: Vec<String> = unread
@@ -799,6 +1204,7 @@ impl CallerIndex {
                 reads: None,
                 lifecycle_only: true,
                 lifecycle_arrays: arrays,
+                registered: None,
             });
         }
         if sites.len() > MAX_CALL_SITES || jumps.len() > MAX_JUMPS {
@@ -853,7 +1259,47 @@ impl CallerIndex {
             reads: Some(reads),
             lifecycle_only: false,
             lifecycle_arrays: Vec::new(),
+            registered: None,
         })
+    }
+
+    /// How the C runtime calls `entry` (see the module documentation).
+    fn registration(&self, entry: u64) -> Registered {
+        let from = self.registered.partition_point(|row| row.0 < entry);
+        let to = self.registered.partition_point(|row| row.0 <= entry);
+        let rows = &self.registered[from..to];
+        if rows.is_empty() {
+            return Registered::Not;
+        }
+        let read = rows.iter().any(|row| row.3 == RegisteredAs::Int);
+        let only = self.taken.binary_search(&entry).is_err()
+            && targeted(&self.calls, entry).is_empty()
+            && targeted(&self.lifecycle, entry).is_empty()
+            && rows.iter().all(|row| row.3 == rows[0].3);
+        // Jumps to the entry only from its own code: a loop back to it.
+        let own = self.owner(entry);
+        let jumps: Option<Vec<u64>> = targeted(&self.jumps, entry)
+            .iter()
+            .map(|&(_, jump)| (own.is_some() && self.owner(jump) == own).then_some(jump))
+            .collect();
+        match jumps {
+            Some(mut jumps) if only && jumps.len() <= MAX_JUMPS => {
+                jumps.sort_unstable();
+                jumps.dedup();
+                let mut with: Vec<String> = rows.iter().map(|row| row.2.to_owned()).collect();
+                with.sort_unstable();
+                with.dedup();
+                Registered::Only(
+                    Registration {
+                        returns: rows[0].3,
+                        with,
+                    },
+                    jumps,
+                )
+            }
+            _ if read => Registered::Read,
+            _ => Registered::Ignored,
+        }
     }
 
     /// Whether the result of every function the entry's result is handed
@@ -973,6 +1419,13 @@ impl CallerIndex {
 
     fn compute_local(&self, entry: u64) -> Option<Local> {
         if self.taken.binary_search(&entry).is_ok() {
+            return None;
+        }
+        // The C runtime reads the result of what `_initterm_e` calls.
+        if matches!(
+            self.registration(entry),
+            Registered::Only(..) | Registered::Read
+        ) {
             return None;
         }
         let sites = targeted(&self.calls, entry);

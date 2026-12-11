@@ -267,6 +267,11 @@ pub(crate) fn split(function: &mut Function, ir: &FunctionIr) -> usize {
                 v: high,
             };
             value.origin = origin;
+            // The stored value is no longer an operand, but the store
+            // read it whole.
+            if !function.split_reads.contains(&v) {
+                function.split_reads.push(v);
+            }
             let added = new.values;
             let at = index - 1;
             function.blocks[block]
