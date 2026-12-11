@@ -661,3 +661,85 @@ fn a_field_or_element_read_behind_a_global_shows_its_offset_on_both_sides() {
         }
     }
 }
+
+/// Pairs of a view as (old name, new name), named by each side's symbols.
+fn named_pairs(
+    store: &Path,
+    old: &str,
+    new: &str,
+    view: &str,
+    extra: &[&str],
+) -> Vec<(String, String)> {
+    let (old_names, new_names) = (symbols(old), symbols(new));
+    let mut args = vec!["diff", old, new, "--view", view, "--limit", "256"];
+    args.extend_from_slice(extra);
+    let answer = zword(store, &args);
+    let name = |names: &HashMap<u64, String>, row: &Value| {
+        let address = u64::from_str_radix(
+            row["address"].as_str().unwrap().trim_start_matches("0x"),
+            16,
+        )
+        .unwrap();
+        names
+            .get(&address)
+            .cloned()
+            .unwrap_or_else(|| format!("{address:#x}"))
+    };
+    answer["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{answer}"))
+        .iter()
+        .map(|row| (name(&old_names, &row["old"]), name(&new_names, &row["new"])))
+        .collect()
+}
+
+#[test]
+fn virtual_tables_of_compiled_classes_pair_their_slots_and_never_hide_a_shift() {
+    let scratch = Scratch::new("bindiff-data-classes");
+    let store = scratch.0.join("store");
+    for visibility in ["hidden", "default"] {
+        for optimisation in ["O0", "O2"] {
+            let build =
+                |edit: &str| fixture(&format!("classes_{visibility}_{optimisation}_{edit}.so"));
+            let base = build("base");
+            let case = format!("{visibility} {optimisation}");
+            // Without names the slot functions are twins: only their
+            // tables pair them, directly or through the loader's slots.
+            let summary = zword(&store, &["diff", &base, &base, "--no-names"]);
+            assert!(
+                summary["counts"]["by_basis"]["vtable_slot"]
+                    .as_u64()
+                    .is_some_and(|count| count > 0),
+                "{case}: {summary}"
+            );
+            // A slot pair proves which function a slot holds, not the data
+            // it reads: same_code unless other pairs prove that.
+            let pairs: Vec<_> = ["identical", "same_code"]
+                .into_iter()
+                .flat_map(|view| named_pairs(&store, &base, &base, view, &["--no-names"]))
+                .collect();
+            for (old, new) in &pairs {
+                assert_eq!(old, new, "{case}: base against itself");
+            }
+            // One twin of each class, the second named by two letters.
+            for twin in ["_ZN5Shape4sideEi", "_ZN2Ox4seedEi"] {
+                assert!(
+                    pairs.iter().any(|(old, _)| old == twin),
+                    "{case}: {twin} unpaired in {pairs:?}"
+                );
+            }
+            // A shifted or swapped table pairs other functions, which then
+            // read other data: changed, never identical or the same code.
+            for edit in ["vins", "vswap"] {
+                let new = build(edit);
+                for extra in [&[][..], &["--no-names"][..]] {
+                    for view in ["identical", "same_code"] {
+                        for (old, new) in named_pairs(&store, &base, &new, view, extra) {
+                            assert_eq!(old, new, "{case} {edit} {extra:?}: {view} pair");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

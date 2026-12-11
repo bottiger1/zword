@@ -30,7 +30,7 @@ use crate::{
     store::object_directory,
 };
 
-pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v7");
+pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v8");
 const MAGIC: &[u8; 8] = b"ZWDFEA01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWDFPT01";
 const FILE_NAME: &str = "diff-features-v1.zwi";
@@ -2086,7 +2086,14 @@ fn place_rows(
         rows.sort_unstable();
         rows
     };
+    // A slot the loader binds to a symbol of this image (a global or a
+    // table reached through the GOT, an exported table's entries) holds
+    // that symbol's address: what it points to is part of what it holds.
+    let bound = image.elf_defined_symbol_slots(MAX_RELATIVE_RELOCATIONS);
     let pointer_at = |slot: u64, word: &[u8]| -> Option<u64> {
+        if let Some(target) = bound.get(&slot) {
+            return Some(*target);
+        }
         if let Ok(at) = relative.binary_search_by_key(&slot, |row| row.0) {
             return Some(relative[at].1);
         }
@@ -2194,7 +2201,7 @@ fn place_rows(
     }
     rows.sort_unstable_by_key(|row| (row.0, row.1));
     let places = rows.into_iter().flat_map(|row| row.2).collect();
-    let (vtables, slots) = vtable_rows(image, &targets, &pointer_at);
+    let (vtables, slots) = vtable_rows(image, &targets, &bound, &pointer_at);
     (places, pointers, vtables, slots)
 }
 
@@ -2206,6 +2213,7 @@ fn place_rows(
 fn vtable_rows(
     image: &Image,
     targets: &[(u64, u8)],
+    bound: &HashMap<u64, u64>,
     pointer_at: &dyn Fn(u64, &[u8]) -> Option<u64>,
 ) -> (Vec<u8>, Vec<u8>) {
     let word = |address: u64| -> Option<(u64, Option<u64>)> {
@@ -2214,10 +2222,19 @@ fn vtable_rows(
         Some((u64::from_le_bytes(bytes), pointer_at(address, &bytes)))
     };
     // A table's address, or its start when the code adds the 16 bytes
-    // itself.
+    // itself; read directly or through a slot the loader binds to it.
     let mut addresses: Vec<u64> = targets
         .iter()
-        .flat_map(|(target, _)| [*target, target.saturating_add(16)])
+        .flat_map(|(target, _)| {
+            let through = bound.get(target).copied();
+            [
+                Some(*target),
+                Some(target.saturating_add(16)),
+                through,
+                through.map(|table| table.saturating_add(16)),
+            ]
+        })
+        .flatten()
         .filter(|target| target % 8 == 0)
         .collect();
     addresses.sort_unstable();
@@ -2237,12 +2254,20 @@ fn vtable_rows(
         let Some((_, Some(name_at))) = type_info.checked_add(8).and_then(word) else {
             continue;
         };
-        let Some(name) = string_at(image, name_at) else {
+        // A mangled class name may be as short as two bytes ("1A").
+        let name = mapped_bytes(
+            image,
+            name_at,
+            name_at.saturating_add(MAX_STRING_BYTES as u64),
+        );
+        let Some(length) = name.iter().position(|byte| *byte == 0) else {
             continue;
         };
-        if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_graphic()) {
+        let name = &name[..length];
+        if name.is_empty() || !name.iter().all(u8::is_ascii_graphic) {
             continue;
         }
+        let name = String::from_utf8_lossy(name);
         let slot_start = (slots.len() / 8) as u32;
         let (mut count, mut filled) = (0_u32, 0_u32);
         for at in 0..MAX_VTABLE_SLOTS as u64 {

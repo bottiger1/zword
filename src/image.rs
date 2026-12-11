@@ -3505,6 +3505,66 @@ impl Image {
         self.read_elf_symbol_slots(limit).unwrap_or_default()
     }
 
+    /// Every pointer slot an x86-64 ELF image's dynamic relocations bind
+    /// to a symbol the image defines (`GLOB_DAT`, `64`), with the address
+    /// it binds (the symbol's value plus the addend); at most `limit`.
+    pub(crate) fn elf_defined_symbol_slots(
+        &self,
+        limit: usize,
+    ) -> std::collections::HashMap<u64, u64> {
+        self.read_elf_defined_symbol_slots(limit)
+            .unwrap_or_default()
+    }
+
+    fn read_elf_defined_symbol_slots(
+        &self,
+        limit: usize,
+    ) -> Result<std::collections::HashMap<u64, u64>> {
+        use object::{Object, ObjectSymbol, ObjectSymbolTable, RelocationFlags, RelocationTarget};
+        let mut slots = std::collections::HashMap::new();
+        if self.info.format != "elf" || self.info.architecture != "x86_64" {
+            return Ok(slots);
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object::File::Elf64(image) = object::File::parse(&bounded)? else {
+            return Ok(slots);
+        };
+        let (Some(relocations), Some(symbols)) =
+            (image.dynamic_relocations(), image.dynamic_symbol_table())
+        else {
+            return Ok(slots);
+        };
+        for (address, relocation) in relocations {
+            if slots.len() >= limit {
+                break;
+            }
+            let RelocationFlags::Elf { r_type } = relocation.flags() else {
+                continue;
+            };
+            if !matches!(r_type.0, 1 | 6) {
+                continue;
+            }
+            let RelocationTarget::Symbol(index) = relocation.target() else {
+                continue;
+            };
+            let Ok(symbol) = symbols.symbol_by_index(index) else {
+                continue;
+            };
+            if !symbol.is_undefined() && symbol.address() != 0 {
+                slots.insert(
+                    address,
+                    symbol.address().wrapping_add_signed(relocation.addend()),
+                );
+            }
+        }
+        Ok(slots)
+    }
+
     fn read_elf_symbol_slots(
         &self,
         limit: usize,
