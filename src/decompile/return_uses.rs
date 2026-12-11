@@ -2229,8 +2229,8 @@ fn zeroing_idiom(instruction: &Instruction) -> Option<Register> {
 /// included), where it clears a register that never holds a result (RCX,
 /// RSI, RDI, R8 to R11). Such a run clears every register the function
 /// used, so its clearing of RAX, RDX or an XMM register proves no result.
-pub(crate) fn hardening_zeroes(ir: &FunctionIr) -> HashSet<u64> {
-    let mut found = HashSet::new();
+pub(crate) fn hardening_zeroes(ir: &FunctionIr) -> HashMap<u64, Register> {
+    let mut found = HashMap::new();
     for block in &ir.blocks {
         let mut decoded = Vec::with_capacity(block.instructions.len());
         for insn in &block.instructions {
@@ -2260,7 +2260,7 @@ pub(crate) fn hardening_zeroes(ir: &FunctionIr) -> HashSet<u64> {
                         | Register::R10
                         | Register::R11
                 );
-                run.push(instruction.ip());
+                run.push((instruction.ip(), register));
             } else if !matches!(instruction.mnemonic(), Mnemonic::Pop | Mnemonic::Leave) {
                 break;
             }
@@ -2301,6 +2301,22 @@ pub(crate) fn lifted_kept_for_its_effect(insn: &crate::ir::InstructionIr) -> boo
 /// gives the conservative answer: the function may return a value.
 pub(crate) fn writes_dedicated_result(ir: &FunctionIr) -> bool {
     dedicated_write(ir, Register::RAX, false)
+}
+
+/// Under System V, the two registers a result may span where a register
+/// cleared for hardening before a return is the second of them
+/// ([`hardening_zeroes`]): the clear proves nothing, and the same code is
+/// what a result with a zero member gives (`struct { long a, b; }` with `b`
+/// 0, a widened `unsigned __int128`).
+pub(crate) fn hardened_second_register(ir: &FunctionIr) -> Option<&'static str> {
+    let cleared = hardening_zeroes(ir);
+    if cleared.values().any(|register| *register == Register::RDX) {
+        Some("RAX:RDX")
+    } else if cleared.values().any(|register| *register == Register::ZMM1) {
+        Some("XMM0:XMM1")
+    } else {
+        None
+    }
 }
 
 /// Under System V, the second register of a two-register result that some
@@ -2787,7 +2803,7 @@ fn dedicated_write_with(ir: &FunctionIr, target: Register, any: bool, pops: bool
                 instruction.flow_control(),
                 FlowControl::Call | FlowControl::IndirectCall
             );
-            step.candidate = if hardening.contains(&instruction.ip()) {
+            step.candidate = if hardening.contains_key(&instruction.ip()) {
                 false
             } else if any {
                 step.writes && names && !call && (pops || instruction.mnemonic() != Mnemonic::Pop)

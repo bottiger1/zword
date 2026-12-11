@@ -663,7 +663,7 @@ def wrapper(proto, target, header, index, renames, forwards=False):
         # eightbyte of its register.
         (r0, _), (r1, _), _ = PAIR_STRUCTS[src.base]
         if pair is None:
-            if "/*?*/" in (marks or ""):
+            if "/*?*/" in (marks or "") or "/*~*/" in (marks or ""):
                 raise Limit(f"the text returns {rt}, unknown; the function returns {r0} and {r1}")
             raise Finding("return_pair_missing", f"the text returns {rt}; the function returns {r0} and {r1}")
         if set(pair) != {r0, r1}:
@@ -835,6 +835,10 @@ def translate(text, proto, target, index, protos, syms, renames=None, types=None
         raise Limit("no function header")
     m = HEADER.match(lines[head_i])
     marks, rtype, plist = m.group(1), m.group(2).strip(), m.group(4)
+    # A guessed return type (`uint64_t /*~*/ f(`, the readable view) claims
+    # no more than an unknown one.
+    if "/*~*/" in lines[head_i].split("(")[0]:
+        marks = (marks or "") + "/*~*/"
     # `auto`: the function returns whatever its callees return, in rax or
     # xmm0. The harness compiles it with the register the source's type is
     # returned in, so the test still checks the body: a callee's result is
