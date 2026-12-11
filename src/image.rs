@@ -3550,6 +3550,59 @@ impl Image {
         })
     }
 
+    /// The address range of a little-endian ELF64 image's `PT_GNU_RELRO`
+    /// segment: data the loader makes read-only once it has relocated it.
+    pub(crate) fn elf_relro_range(&self) -> Option<Range<u64>> {
+        use object::read::elf::ProgramHeader;
+        if self.info.format != "elf" {
+            return None;
+        }
+        let file = self.file.lock().ok()?;
+        let cache = object::read::ReadCache::new(file.try_clone().ok()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object::File::Elf64(image) = object::File::parse(&bounded).ok()? else {
+            return None;
+        };
+        let endian = image.endian();
+        image
+            .elf_program_headers()
+            .iter()
+            .find(|header| header.p_type(endian) == object::elf::PT_GNU_RELRO)
+            .and_then(|header| {
+                let start = header.p_vaddr(endian);
+                Some(start..start.checked_add(header.p_memsz(endian))?)
+            })
+    }
+
+    /// The address ranges of the image's sections, sorted: no object lies
+    /// across the start or end of one. Empty when the section headers
+    /// cannot be read.
+    pub(crate) fn section_ranges(&self) -> Vec<(u64, u64)> {
+        let Ok(file) = self.file.lock() else {
+            return Vec::new();
+        };
+        let Ok(clone) = file.try_clone() else {
+            return Vec::new();
+        };
+        let cache = object::read::ReadCache::new(clone);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let Ok(parsed) = object::File::parse(&bounded) else {
+            return Vec::new();
+        };
+        let mut ranges: Vec<(u64, u64)> = parsed
+            .sections()
+            .filter(|section| section.address() != 0 && section.size() != 0)
+            .map(|section| {
+                (
+                    section.address(),
+                    section.address().saturating_add(section.size()),
+                )
+            })
+            .collect();
+        ranges.sort_unstable();
+        ranges
+    }
+
     pub(crate) fn pe_security_cookie(&self) -> Option<u64> {
         self.read_pe_security_cookie().ok().flatten()
     }

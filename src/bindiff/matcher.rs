@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::function_index::{FunctionIndex, NameKind, evidence};
 
-use super::features::{Features, Hash, RefKind, flag, sequence_hash};
+use super::features::{Features, Hash, Place, RefKind, flag, sequence_hash};
 
 /// Lowest structural score a match needs.
 pub(crate) const MIN_SCORE: u32 = 450;
@@ -72,7 +72,7 @@ pub(crate) mod change {
     /// immediates, displacements or branch targets.
     pub const OPERANDS: u8 = 32;
     /// Data references other than strings: a function or import taken as
-    /// data, or the order of the other places referred to.
+    /// data, another place, or read-only data that holds something else.
     pub const DATA: u8 = 64;
 
     pub fn names(bits: u8) -> Vec<&'static str> {
@@ -145,21 +145,65 @@ pub(crate) struct Resolver<'a> {
     pub index: &'a FunctionIndex,
     /// Import names by slot address.
     pub imports_at: HashMap<u64, &'a str>,
+    /// Data names the tables give, as (address, name hash), by address.
+    data_names: Vec<(u64, u64)>,
 }
+
+/// Furthest a reference may lie past a data name and still be read as an
+/// offset into it, or past a mapped place to be placed by it.
+const MAX_DATA_SPAN: u64 = 64 * 1024;
 
 impl<'a> Resolver<'a> {
     pub fn new(features: &'a Features, index: &'a FunctionIndex) -> Self {
         let mut imports_at = HashMap::new();
+        let mut data_names = Vec::new();
         for ordinal in 0..index.name_count() {
             let name = index.name(ordinal);
             if name.kind == NameKind::Import && !name.name.is_empty() {
                 imports_at.entry(name.address).or_insert(name.name);
             }
+            if name.kind == NameKind::Data && name.inferred_from.is_none() && !name.name.is_empty()
+            {
+                data_names.push((name.address, name_hash(name.name)));
+            }
         }
+        data_names.sort_unstable();
+        data_names.dedup_by_key(|row| row.0);
         Self {
             features,
             index,
             imports_at,
+            data_names,
+        }
+    }
+
+    /// A data reference as the name the tables give the place at or
+    /// before it, and the offset into that place.
+    pub fn data_name_key(&self, target: u64) -> Option<u64> {
+        let at = self.data_names.partition_point(|row| row.0 <= target);
+        let (address, name) = *self.data_names.get(at.checked_sub(1)?)?;
+        (target - address < MAX_DATA_SPAN).then(|| {
+            let mut hash = Hash::new(b'D');
+            hash.u64(name);
+            hash.u64(target - address);
+            hash.finish()
+        })
+    }
+
+    /// How a reference to a place that is no function, import or string
+    /// compares: `width` is the bytes the reference accesses, None for a
+    /// pointer stored in data.
+    pub fn place(&self, target: u64, width: Option<u8>, use_names: bool) -> PlaceKind<'a> {
+        let place = match width {
+            Some(width) => self.features.place_at(target, width),
+            None => self.features.place_any(target),
+        };
+        if let Some(place) = place {
+            PlaceKind::ReadOnly(place)
+        } else if let Some(key) = use_names.then(|| self.data_name_key(target)).flatten() {
+            PlaceKind::Named(key)
+        } else {
+            PlaceKind::Plain
         }
     }
 
@@ -216,6 +260,192 @@ impl<'a> Resolver<'a> {
     }
 }
 
+/// How a data place compares between builds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PlaceKind<'a> {
+    /// Read-only data: by what it holds, never by where it lies or the
+    /// name before it (the tables give no sizes, so the nearest name may
+    /// belong to another object).
+    ReadOnly(&'a Place),
+    /// By the data name the tables give and the offset into it.
+    Named(u64),
+    /// By where the pairing maps it (see [`DataMap`]).
+    Plain,
+}
+
+/// Where the places of the old build lie in the new one, learnt from the
+/// pairs whose instructions are the same: their references to places that
+/// are neither read-only nor named, taken in order, are votes. A place
+/// with no vote from other pairs is placed by the nearest place that two
+/// pairs agree on, at the same distance.
+pub(crate) struct DataMap {
+    /// Old place to (new place, pair) votes, one per pair.
+    votes: HashMap<u64, Vec<(u64, u32)>>,
+    /// Old places two or more pairs map to one new place.
+    anchors: BTreeMap<u64, u64>,
+}
+
+impl DataMap {
+    /// `pairs` gives (pair index, old ordinal, new ordinal).
+    pub fn build(
+        old: &Resolver<'_>,
+        new: &Resolver<'_>,
+        pairs: impl Iterator<Item = (u32, u32, u32)>,
+        use_names: bool,
+    ) -> Self {
+        let mut votes: HashMap<u64, Vec<(u64, u32)>> = HashMap::new();
+        for (at, o, n) in pairs {
+            let (of, nf) = (
+                &old.features.functions[o as usize],
+                &new.features.functions[n as usize],
+            );
+            if old.features.loose_of(of) != new.features.loose_of(nf) {
+                continue;
+            }
+            let (left, right) = (
+                old.features.references_of(of),
+                new.features.references_of(nf),
+            );
+            if left.len() != right.len() {
+                continue;
+            }
+            for (l, r) in left.iter().zip(right) {
+                if l.kind != r.kind || l.instruction != r.instruction {
+                    continue;
+                }
+                if old.identity(l.kind, l.target) != Identity::Other
+                    || new.identity(r.kind, r.target) != Identity::Other
+                    || !matches!(
+                        old.place(l.target, Some(l.width), use_names),
+                        PlaceKind::Plain
+                    )
+                    || !matches!(
+                        new.place(r.target, Some(r.width), use_names),
+                        PlaceKind::Plain
+                    )
+                {
+                    continue;
+                }
+                let list = votes.entry(l.target).or_default();
+                if !list.contains(&(r.target, at)) {
+                    list.push((r.target, at));
+                }
+            }
+        }
+        let mut anchors = BTreeMap::new();
+        for (place, list) in &votes {
+            if let Some((target, count)) = Self::winner(list, None)
+                && count >= 2
+            {
+                anchors.insert(*place, target);
+            }
+        }
+        Self { votes, anchors }
+    }
+
+    /// The new place most pairs other than `exclude` vote for, and by how
+    /// many, when no other place has as many.
+    fn winner(list: &[(u64, u32)], exclude: Option<u32>) -> Option<(u64, usize)> {
+        let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
+        for (target, pair) in list {
+            if Some(*pair) != exclude {
+                *counts.entry(*target).or_default() += 1;
+            }
+        }
+        let best = counts.values().copied().max()?;
+        let mut leaders = counts.iter().filter(|(_, count)| **count == best);
+        let (target, _) = leaders.next()?;
+        leaders.next().is_none().then_some((*target, best))
+    }
+
+    /// Where the old place `old` lies in the new build, on the evidence of
+    /// pairs other than `exclude`.
+    pub fn mapped(&self, old: u64, exclude: Option<u32>) -> Option<u64> {
+        if let Some(list) = self.votes.get(&old)
+            && let Some((target, _)) = Self::winner(list, exclude)
+        {
+            return Some(target);
+        }
+        let below = self
+            .anchors
+            .range(..old)
+            .next_back()
+            .filter(|(anchor, _)| old - **anchor < MAX_DATA_SPAN)
+            .and_then(|(anchor, target)| target.checked_add(old - anchor));
+        let above = self
+            .anchors
+            .range(old.saturating_add(1)..)
+            .next()
+            .filter(|(anchor, _)| **anchor - old < MAX_DATA_SPAN)
+            .and_then(|(anchor, target)| target.checked_sub(anchor - old));
+        below.or(above)
+    }
+}
+
+/// How one build's references are keyed for comparison with the other's.
+pub(crate) struct KeyContext<'k, 'a> {
+    pub resolver: &'k Resolver<'a>,
+    pub pair_of: &'k dyn Fn(u32) -> Option<u32>,
+    pub name_of: &'k dyn Fn(u32) -> Option<u64>,
+    pub use_names: bool,
+    pub map: &'k DataMap,
+    /// The old build's side: places are keyed by where the map puts them.
+    pub is_old: bool,
+    /// The pair whose references are keyed: its own votes do not count.
+    pub exclude: Option<u32>,
+}
+
+impl KeyContext<'_, '_> {
+    fn function(&self, ordinal: u32) -> (u8, u64) {
+        match (self.pair_of)(ordinal) {
+            Some(pair) => (1, u64::from(pair)),
+            None => (self.name_of)(ordinal).map_or((2, 0), |name| (3, name)),
+        }
+    }
+
+    /// A place that is no function, import or string. A plain place of the
+    /// old build that the map cannot place gets a key no new place has.
+    fn place(&self, target: u64, width: Option<u8>, depth: u32) -> (u8, u64) {
+        match self.resolver.place(target, width, self.use_names) {
+            PlaceKind::ReadOnly(place) => {
+                let mut hash = Hash::new(b'R');
+                hash.u64(place.content);
+                for pointee in self.resolver.features.pointers_of(place) {
+                    let (tag, value) = if depth == 0 {
+                        self.pointee(*pointee)
+                    } else {
+                        (0, 0)
+                    };
+                    hash.byte(tag);
+                    hash.u64(value);
+                }
+                (7, hash.finish())
+            }
+            PlaceKind::Named(key) => (6, key),
+            PlaceKind::Plain if !self.is_old => (5, target),
+            PlaceKind::Plain => match self.map.mapped(target, self.exclude) {
+                Some(mapped) => (5, mapped),
+                None => (9, target),
+            },
+        }
+    }
+
+    fn pointee(&self, target: u64) -> (u8, u64) {
+        match self.resolver.target(RefKind::Data, target) {
+            Target::Function(ordinal) => self.function(ordinal),
+            Target::Import(name) => (3, name_hash(name)),
+            Target::String(hash) => (4, hash),
+            Target::Other => {
+                let inner = KeyContext {
+                    exclude: None,
+                    ..*self
+                };
+                inner.place(target, None, 1)
+            }
+        }
+    }
+}
+
 /// A reference target with the import's name.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Target<'a> {
@@ -248,35 +478,29 @@ pub(crate) struct Side<'a> {
 /// What a reference names, as two builds compare it: a matched function by
 /// its pair; an unmatched one by its observed name, when names are used,
 /// so that it is the import of that name; an import by name; a string by
-/// content; any other place by the order in which the function first
-/// refers to it among such places. The linker may lay out the places of
-/// the same code in another order, so their addresses say nothing; the
-/// order of first use does, as does which earlier place a later reference
-/// repeats.
+/// content; read-only data by what it holds; a named place by its name and
+/// offset; any other place by where the pairing maps it (see [`DataMap`]).
+/// A direct call or jump to code that starts no function (a cold part of
+/// another function) is keyed by the order in which the function first
+/// goes to such code: the pairing does not place code it has not indexed.
 pub(crate) fn reference_keys(
     identities: &[Identity],
-    targets: &[u64],
-    pair_of: &dyn Fn(u32) -> Option<u32>,
-    name_of: &dyn Fn(u32) -> Option<u64>,
+    references: &[super::features::Reference],
+    context: &KeyContext<'_, '_>,
 ) -> Vec<(u8, u64)> {
-    let mut others: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
-    for (identity, target) in identities.iter().zip(targets) {
-        if *identity == Identity::Other {
-            let next = others.len() as u64;
-            others.entry(*target).or_insert(next);
-        }
-    }
+    let mut code: HashMap<u64, u64> = HashMap::new();
     identities
         .iter()
-        .zip(targets)
-        .map(|(identity, target)| match *identity {
-            Identity::Function(ordinal) => match pair_of(ordinal) {
-                Some(pair) => (1, u64::from(pair)),
-                None => name_of(ordinal).map_or((2, 0), |name| (3, name)),
-            },
+        .zip(references)
+        .map(|(identity, reference)| match *identity {
+            Identity::Function(ordinal) => context.function(ordinal),
             Identity::Import(name) => (3, name),
             Identity::String(text) => (4, text),
-            Identity::Other => (5, others.get(target).copied().unwrap_or(0)),
+            Identity::Other if matches!(reference.kind, RefKind::Call | RefKind::Jump) => {
+                let next = code.len() as u64;
+                (8, *code.entry(reference.target).or_insert(next))
+            }
+            Identity::Other => context.place(reference.target, Some(reference.width), 0),
         })
         .collect()
 }
@@ -417,17 +641,26 @@ impl<'a> Side<'a> {
         ordinal: u32,
         pair_of: &dyn Fn(u32) -> Option<u32>,
         use_names: bool,
+        map: &DataMap,
+        is_old: bool,
+        exclude: Option<u32>,
     ) -> Vec<(u8, u64)> {
         let function = &self.features.functions[ordinal as usize];
-        let targets: Vec<u64> = self
-            .features
-            .references_of(function)
-            .iter()
-            .map(|reference| reference.target)
-            .collect();
-        reference_keys(self.identities(ordinal), &targets, pair_of, &|callee| {
-            self.name_key(callee, use_names)
-        })
+        let name_of = |callee| self.name_key(callee, use_names);
+        let context = KeyContext {
+            resolver: &self.resolver,
+            pair_of,
+            name_of: &name_of,
+            use_names,
+            map,
+            is_old,
+            exclude,
+        };
+        reference_keys(
+            self.identities(ordinal),
+            self.features.references_of(function),
+            &context,
+        )
     }
 
     fn usable(&self, ordinal: usize) -> bool {
@@ -949,13 +1182,24 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
     outcome.scores = matching.scores;
     // Classification.
     let mut pairs = std::mem::take(&mut matching.pairs);
-    for pair in &mut pairs {
+    let map = DataMap::build(
+        &old.resolver,
+        &new.resolver,
+        pairs
+            .iter()
+            .enumerate()
+            .map(|(at, pair)| (at as u32, pair.old, pair.new)),
+        use_names,
+    );
+    for (at, pair) in pairs.iter_mut().enumerate() {
         classify(
             old,
             new,
             &matching.old_pair,
             &matching.new_pair,
             use_names,
+            &map,
+            at as u32,
             pair,
         );
     }
@@ -989,12 +1233,15 @@ pub(crate) fn combined_tokens(
     tokens
 }
 
+#[allow(clippy::too_many_arguments)]
 fn classify(
     old: &Side<'_>,
     new: &Side<'_>,
     old_pair: &[Option<u32>],
     new_pair: &[Option<u32>],
     use_names: bool,
+    map: &DataMap,
+    at: u32,
     pair: &mut Pair,
 ) {
     let old_of = |ordinal: u32| old_pair.get(ordinal as usize).copied().flatten();
@@ -1018,8 +1265,8 @@ fn classify(
         pair.changes = changes & change::SIZE;
         return;
     }
-    let old_keys = old.keys(pair.old, &old_of, use_names);
-    let new_keys = new.keys(pair.new, &new_of, use_names);
+    let old_keys = old.keys(pair.old, &old_of, use_names, map, true, Some(at));
+    let new_keys = new.keys(pair.new, &new_of, use_names, map, false, Some(at));
     let left = combined_tokens(
         old.features.strict_of(of),
         old.features.references_of(of),
@@ -1060,10 +1307,33 @@ fn classify(
             changes |= kind;
         }
     }
+    // The same calls or strings in another order.
+    let ordered =
+        |side: &Side<'_>, function: &super::features::Function, keys: &[(u8, u64)], kind: u8| {
+            side.features
+                .references_of(function)
+                .iter()
+                .zip(keys)
+                .filter(|(reference, key)| match kind {
+                    change::CALL_TARGETS => reference.kind.is_transfer(),
+                    _ => !reference.kind.is_transfer() && key.0 == 4,
+                })
+                .map(|(_, key)| *key)
+                .collect::<Vec<_>>()
+        };
+    for kind in [change::CALL_TARGETS, change::STRINGS] {
+        if ordered(old, of, &old_keys, kind) != ordered(new, nf, &new_keys, kind) {
+            changes |= kind;
+        }
+    }
     if old.constants[pair.old as usize] != new.constants[pair.new as usize] {
         changes |= change::CONSTANTS;
     }
     pair.identical = left == right && changes & !change::SIZE == 0;
+    if !pair.identical && changes & !change::SIZE == 0 {
+        // The tokens differ where no kind above looks: say so.
+        changes |= change::INSTRUCTIONS;
+    }
     if pair.identical {
         // Equal tokens and references with another byte size: padding or
         // encoding length only.
@@ -1081,42 +1351,68 @@ fn classify(
 
 #[cfg(test)]
 mod tests {
-    use super::{Identity, reference_keys};
+    use std::collections::{BTreeMap, HashMap};
 
-    fn keys(identities: &[Identity], targets: &[u64]) -> Vec<(u8, u64)> {
-        reference_keys(
-            identities,
-            targets,
-            &|ordinal| (ordinal == 7).then_some(70),
-            &|ordinal| (ordinal == 8).then_some(0x88),
-        )
+    use super::DataMap;
+
+    fn map(votes: &[(u64, u64, u32)]) -> DataMap {
+        let mut list: HashMap<u64, Vec<(u64, u32)>> = HashMap::new();
+        for (old, new, pair) in votes {
+            list.entry(*old).or_default().push((*new, *pair));
+        }
+        let mut anchors = BTreeMap::new();
+        for (place, rows) in &list {
+            if let Some((target, count)) = DataMap::winner(rows, None)
+                && count >= 2
+            {
+                anchors.insert(*place, target);
+            }
+        }
+        DataMap {
+            votes: list,
+            anchors,
+        }
     }
 
     #[test]
-    fn other_places_compare_by_the_order_the_function_first_uses_them() {
-        let others = [Identity::Other, Identity::Other, Identity::Other];
-        // The same code, its two places laid out the other way round.
-        assert_eq!(
-            keys(&others, &[0x5000, 0x6000, 0x5000]),
-            keys(&others, &[0x9100, 0x9000, 0x9100])
-        );
-        // A later reference to the first place is not one to another.
-        assert_ne!(
-            keys(&others, &[0x5000, 0x6000, 0x5000]),
-            keys(&others, &[0x5000, 0x6000, 0x7000])
-        );
+    fn a_place_maps_where_the_other_pairs_put_it() {
+        // Pairs 1, 2 and 4 read the old place 0x5000 at 0x9000; pair 3
+        // reads another place there.
+        let map = map(&[
+            (0x5000, 0x9000, 1),
+            (0x5000, 0x9000, 2),
+            (0x5000, 0x9000, 4),
+            (0x5000, 0x9100, 3),
+        ]);
+        assert_eq!(map.mapped(0x5000, Some(3)), Some(0x9000));
+        assert_eq!(map.mapped(0x5000, Some(1)), Some(0x9000));
+        // Without pair 1's vote, pairs 2 and 3 tie: nothing is placed.
+        let even = self::map(&[
+            (0x5000, 0x9000, 1),
+            (0x5000, 0x9000, 2),
+            (0x5000, 0x9100, 3),
+        ]);
+        assert_eq!(even.mapped(0x5000, Some(1)), None);
+        // A pair's own vote is no evidence for it.
+        let alone = self::map(&[(0x6000, 0x9200, 4)]);
+        assert_eq!(alone.mapped(0x6000, Some(4)), None);
+        assert_eq!(alone.mapped(0x6000, None), Some(0x9200));
+        // A tie places nothing.
+        let tie = self::map(&[(0x7000, 0x9300, 5), (0x7000, 0x9400, 6)]);
+        assert_eq!(tie.mapped(0x7000, Some(7)), None);
     }
 
     #[test]
-    fn functions_compare_by_pair_then_by_observed_name() {
-        let identities = [
-            Identity::Function(7),
-            Identity::Function(8),
-            Identity::Function(9),
-            Identity::Import(0x88),
-            Identity::String(5),
-        ];
-        let found = keys(&identities, &[1, 2, 3, 4, 5]);
-        assert_eq!(found, [(1, 70), (3, 0x88), (2, 0), (3, 0x88), (4, 5)]);
+    fn a_place_no_other_pair_reads_keeps_its_distance_from_its_neighbour() {
+        // 0x5000 is placed by two pairs; 0x5008 is read only by pair 9.
+        let map = map(&[
+            (0x5000, 0x9000, 1),
+            (0x5000, 0x9000, 2),
+            (0x5008, 0x900c, 9),
+        ]);
+        assert_eq!(map.mapped(0x5008, Some(9)), Some(0x9008));
+        assert_eq!(map.mapped(0x4ff0, Some(9)), Some(0x8ff0));
+        // Too far from every anchor: unplaced.
+        assert_eq!(map.mapped(0x5000 + 0x20000, Some(9)), None);
     }
 }
