@@ -2,7 +2,7 @@
 //! constants and data places from a fresh decode of both bodies, and a line
 //! diff of the two pseudocode texts with addresses normalised.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -446,11 +446,14 @@ pub(crate) fn code(
 /// Rewrites the addresses in pseudocode of one build so the text of two
 /// builds compares: a function becomes its pair label, an address inside
 /// the function `L<n>`, a string its quoted text, other mapped addresses
-/// `data_<n>`, numbered by first use.
+/// `data_<n>`, numbered by first use. A bare number is an address only
+/// when the function's instructions use it as one: an immediate that
+/// happens to fall in a mapped range stays a number, as decompile shows it.
 pub(crate) struct Normaliser<'a> {
     labeller: &'a Labeller<'a>,
     side: &'a PairSide<'a>,
     layout: Layout,
+    addresses: HashSet<u64>,
     is_new: bool,
     labels: HashMap<u64, String>,
     next_label: usize,
@@ -458,11 +461,17 @@ pub(crate) struct Normaliser<'a> {
 }
 
 impl<'a> Normaliser<'a> {
-    fn new(labeller: &'a Labeller<'a>, side: &'a PairSide<'a>, is_new: bool) -> Self {
+    fn new(
+        labeller: &'a Labeller<'a>,
+        side: &'a PairSide<'a>,
+        is_new: bool,
+        addresses: HashSet<u64>,
+    ) -> Self {
         Self {
             labeller,
             side,
             layout: Layout::new(side.image),
+            addresses,
             is_new,
             labels: HashMap::new(),
             next_label: 0,
@@ -470,9 +479,14 @@ impl<'a> Normaliser<'a> {
         }
     }
 
-    fn address(&mut self, value: u64, label: bool) -> Option<String> {
+    /// The text for a number of the decompiled text; `named` when the
+    /// decompiler wrote it as an address (`sub_`, `g_`, `L_`).
+    fn address(&mut self, value: u64, label: bool, named: bool) -> Option<String> {
         if let Some(known) = self.labels.get(&value) {
             return Some(known.clone());
+        }
+        if !named && !self.addresses.contains(&value) {
+            return None;
         }
         let function = &self.side.features.functions[self.side.ordinal as usize];
         let inside = value >= function.address && value < function.end.max(function.address + 1);
@@ -517,17 +531,25 @@ impl<'a> Normaliser<'a> {
                 }
                 let word = &line[start..at];
                 let parsed = if let Some(digits) = word.strip_prefix("0x") {
-                    u64::from_str_radix(digits, 16).ok().map(|v| (v, false))
+                    u64::from_str_radix(digits, 16)
+                        .ok()
+                        .map(|v| (v, false, false))
                 } else if let Some(digits) = word.strip_prefix("sub_") {
-                    u64::from_str_radix(digits, 16).ok().map(|v| (v, false))
+                    u64::from_str_radix(digits, 16)
+                        .ok()
+                        .map(|v| (v, false, true))
                 } else if let Some(digits) = word.strip_prefix("L_") {
-                    u64::from_str_radix(digits, 16).ok().map(|v| (v, true))
+                    u64::from_str_radix(digits, 16)
+                        .ok()
+                        .map(|v| (v, true, true))
                 } else if let Some(digits) = word.strip_prefix("g_") {
-                    u64::from_str_radix(digits, 16).ok().map(|v| (v, false))
+                    u64::from_str_radix(digits, 16)
+                        .ok()
+                        .map(|v| (v, false, true))
                 } else {
                     None
                 };
-                match parsed.and_then(|(value, label)| self.address(value, label)) {
+                match parsed.and_then(|(value, label, named)| self.address(value, label, named)) {
                     Some(text) => out.push_str(&text),
                     None => out.push_str(word),
                 }
@@ -700,11 +722,21 @@ pub(crate) fn pseudocode(
     pairs: &PairMap,
     old: &PairSide<'_>,
     new: &PairSide<'_>,
+    isa: Isa,
     old_text: &str,
     new_text: &str,
     offset: usize,
     limit: usize,
 ) -> Value {
+    // The addresses each body's instructions use as addresses (memory
+    // operands, transfers, immediates the decoder proved to be addresses).
+    let addresses = |side: &PairSide<'_>| -> HashSet<u64> {
+        decode(side, isa)
+            .references
+            .iter()
+            .map(|reference| reference.target)
+            .collect()
+    };
     let labeller = Labeller {
         diff,
         pairs,
@@ -713,7 +745,7 @@ pub(crate) fn pseudocode(
     };
     let mut cut = false;
     let mut normalise = |text: &str, side: &PairSide<'_>, is_new: bool| -> Vec<String> {
-        let mut normaliser = Normaliser::new(&labeller, side, is_new);
+        let mut normaliser = Normaliser::new(&labeller, side, is_new, addresses(side));
         let lines: Vec<String> = text
             .lines()
             .filter(|line| !line.starts_with("// "))
