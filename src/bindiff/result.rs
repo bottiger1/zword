@@ -15,7 +15,7 @@ use crate::{
 
 use super::matcher::{MAX_GROUP_MEMBERS, Outcome, Pair};
 
-pub(crate) const DIFF_PROFILE: &str = crate::with_fork_revision!("diff-v2");
+pub(crate) const DIFF_PROFILE: &str = crate::with_fork_revision!("diff-v3");
 const MAGIC: &[u8; 8] = b"ZWDIFF01";
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const PAIR_BYTES: usize = 16;
@@ -392,7 +392,7 @@ mod tests {
         let root = &scratch.work;
         let mut header = header(1);
         // The profile of the first diff format, and of another revision.
-        for profile in ["diff-v1", "diff-v2+fork/0"] {
+        for profile in ["diff-v1", "diff-v2+fork/145", "diff-v3+fork/0"] {
             header.profile = profile.to_owned();
             let id = profiled_diff_id(&header.profile, &header.old, &header.new, header.use_names);
             write(root, &id, header.clone(), Outcome::default()).unwrap();
