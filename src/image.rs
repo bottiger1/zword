@@ -69,6 +69,8 @@ pub(crate) struct ElfTls {
     pub pairs: std::collections::HashMap<u64, (u64, bool)>,
     /// Thread-local symbols: offset and name.
     pub names: Vec<(u64, String)>,
+    /// Thread-local symbols with a size: offset and size, by offset.
+    pub extents: Vec<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3595,18 +3597,29 @@ impl Image {
             align: header.p_align(endian).max(1),
             ..ElfTls::default()
         };
-        if let Some(symbols) = image.symbol_table() {
+        for (table, named) in [
+            (image.symbol_table(), true),
+            (image.dynamic_symbol_table(), false),
+        ] {
+            let Some(symbols) = table else { continue };
             for symbol in symbols.symbols() {
-                if symbol.kind() == object::SymbolKind::Tls
-                    && !symbol.is_undefined()
+                if symbol.kind() != object::SymbolKind::Tls || symbol.is_undefined() {
+                    continue;
+                }
+                if symbol.size() != 0 && tls.extents.len() < limit {
+                    tls.extents.push((symbol.address(), symbol.size()));
+                }
+                if named
+                    && tls.names.len() < limit
                     && let Ok(name) = symbol.name()
                     && !name.is_empty()
-                    && tls.names.len() < limit
                 {
                     tls.names.push((symbol.address(), name.to_owned()));
                 }
             }
         }
+        tls.extents.sort_unstable();
+        tls.extents.dedup();
         let (Some(relocations), Some(symbols)) =
             (image.dynamic_relocations(), image.dynamic_symbol_table())
         else {
@@ -3649,6 +3662,17 @@ impl Image {
                 16 => {
                     let named = matches!(relocation.target(), RelocationTarget::Symbol(index) if index.0 != 0);
                     modules.push((address, named.then(|| offset(&relocation)).flatten()));
+                }
+                // R_X86_64_TLSDESC: a descriptor whose resolver returns the
+                // variable's offset from the thread pointer. One naming
+                // only the module (local-dynamic) has no symbol and offset
+                // zero; the code adds the variable's offset to it.
+                36 => {
+                    if let Some(offset) = offset(&relocation) {
+                        let module = !matches!(relocation.target(), RelocationTarget::Symbol(index) if index.0 != 0)
+                            && offset == 0;
+                        tls.pairs.insert(address, (offset, module));
+                    }
                 }
                 // R_X86_64_DTPOFF64
                 17 => {
