@@ -7840,6 +7840,124 @@ fn find_function_marks_a_data_symbol_as_not_code() {
     assert_eq!(inside["data_symbol"]["kind"], "data");
 }
 
+/// `tests/fixtures/class_layouts` (see its README): accesses at different
+/// offsets over the same bytes make no field of a type, and a method the
+/// model places in a class only as the shared base of the classes whose
+/// tables hold it adds no field past the bytes the class's own methods
+/// use.
+#[test]
+fn class_layouts_leave_out_fields_the_accesses_do_not_agree_on() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_layouts/layouts.so"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-class-layouts", &bytes);
+    sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+    let block = |class: &str| {
+        let start = header
+            .find(&format!("struct Class_{class} {{\n"))
+            .unwrap_or_else(|| panic!("no {class} in {header}"));
+        let end = start + header[start..].find("\n};").unwrap();
+        header[start..end].to_owned()
+    };
+    // Timer: 8 bytes at 0x8 and a float at 0xc.
+    let timer = block("Timer");
+    assert!(
+        timer.contains(
+            "    uint8_t bytes_8[8];  // accessed at different offsets (8 at 0x8, 4 at 0xc), so \
+             no one field"
+        ),
+        "{timer}"
+    );
+    assert!(
+        !timer.contains("field_8") && !timer.contains("field_c"),
+        "{timer}"
+    );
+    // Tally: an 8-byte field and a 4-byte one after it.
+    let tally = block("Tally");
+    assert!(tally.contains("    uint64_t field_8;\n"), "{tally}");
+    assert!(tally.contains("    uint32_t field_10"), "{tally}");
+    // Pair: an 8-byte move over two fields each also read alone.
+    let pair = block("Pair");
+    assert!(
+        pair.contains("    uint32_t field_8;  // also accessed as uint64_t\n"),
+        "{pair}"
+    );
+    assert!(pair.contains("    uint32_t field_c;"), "{pair}");
+    // Base: the folded bodies of Left and Right add `a` (inside Base's
+    // bytes) but not their own `x` and `y` past them.
+    let base = block("Base");
+    assert!(base.contains("    uint32_t field_8;\n"), "{base}");
+    assert!(base.contains("    uint32_t field_c;"), "{base}");
+    assert!(
+        !base.contains("field_10") && !base.contains("field_14"),
+        "{base}"
+    );
+}
+
+/// A class whose layout the loaded types give gets no inferred structure,
+/// and a class derived from one lays out no field in that base's bytes.
+#[test]
+fn loaded_types_take_precedence_over_inferred_class_layouts() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_fields/fields-tables.so"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-class-known-layouts", &bytes);
+    let store = cold.store("store");
+    let (area, box_count) = ("0x2040", "0x20c0");
+    // Without types: inferred structures.
+    let before = ok(&store, &["decompile", &cold.path, area]);
+    let text = before["pseudocode"].as_str().unwrap_or_default();
+    assert!(text.contains("struct Class_Circle {"), "{before}");
+    let id = before["binary_id"].as_str().unwrap().to_owned();
+    for declared in [
+        "struct Shape { void *vtable; int size; unsigned char flags; };",
+        "struct Circle { void *vtable; int size; unsigned char flags; float radius; double weight; };",
+    ] {
+        let defined = ok(&store, &["types-define", &id, "--c", declared]);
+        assert_eq!(defined["status"], "applied", "{defined}");
+    }
+    let after = ok(&store, &["decompile", &cold.path, area]);
+    let text = after["pseudocode"].as_str().unwrap_or_default();
+    assert!(!text.contains("struct Class_Circle"), "{text}");
+    assert!(
+        text.contains(
+            "// Circle: the loaded type Circle gives its layout (declared); no structure is inferred"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("this->field_"), "{text}");
+    assert_eq!(
+        after["classes"]["fields"]["known_layouts"][0]["class"], "Circle",
+        "{after}"
+    );
+    // Box derives from Shape: its own fields stay, none in Shape's bytes.
+    let shown = ok(&store, &["decompile", &cold.path, box_count]);
+    let text = shown["pseudocode"].as_str().unwrap_or_default();
+    assert!(text.contains("struct Class_Box {"), "{text}");
+    assert!(text.contains("Shape at 0x0, its layout loaded"), "{text}");
+    assert!(text.contains("this->field_30"), "{text}");
+    assert!(!text.contains("this->field_8"), "{text}");
+    // Without annotations the types are not shown: the inferred structure
+    // is.
+    let plain = ok(&store, &["decompile", &cold.path, area, "--no-annotations"]);
+    let text = plain["pseudocode"].as_str().unwrap_or_default();
+    assert!(text.contains("struct Class_Circle {"), "{text}");
+    // The header beside an export says the same.
+    sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+    assert!(
+        header.contains(
+            "// Circle: the loaded type Circle gives its layout (declared); no structure is inferred"
+        ),
+        "{header}"
+    );
+    assert!(!header.contains("struct Class_Circle {"), "{header}");
+    assert!(header.contains("struct Class_Box {"), "{header}");
+}
+
 /// `tests/fixtures/class_fields` (see its README): one structure per
 /// class, from the fields all of its methods (and its bases' and derived
 /// classes') use through `this`, on ELF and on PE.

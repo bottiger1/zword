@@ -17,11 +17,18 @@
 //! those its bases' methods make (at each non-virtual base's offset), and
 //! those its derived classes' methods make inside the bytes the class's
 //! own methods are seen to use (a derived class does not place its own
-//! members there).
+//! members there). A method placed in the class only as the shared base of
+//! the classes whose tables hold it (none of the class's own tables does)
+//! runs on objects of those classes: its accesses count as a derived
+//! class's do.
 //!
 //! The layout: at each offset the narrowest access width, naturally
 //! aligned, not overlapping a field already placed; the class's vtable
-//! pointers first (`vftable`, `vftable_<offset>`). A field's type is the
+//! pointers first (`vftable`, `vftable_<offset>`). Where an access starts
+//! inside the bytes of a field placed before it (8 bytes at 0x10 and 4 at
+//! 0x14), the accesses do not agree on one field there: those bytes are
+//! `uint8_t bytes_<offset>[n]`, the accesses' range, and no field of a
+//! type. A field's type is the
 //! one type every access there spells, `void *` when they are all
 //! different pointers, otherwise the unsigned integer of the width, with
 //! the other spellings in a comment. Bytes no access reads are padding.
@@ -35,7 +42,7 @@
 //! each expression keeps its value and type. The declaration becomes
 //! `struct Class_<name> *this`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Value, json};
@@ -100,6 +107,10 @@ pub(crate) struct Field {
     /// Widest first; the first has the field's plain name.
     pub members: Vec<Member>,
     pub note: Option<String>,
+    /// Bytes accesses at different offsets overlap in: `uint8_t
+    /// bytes_<offset>[n]`, no field of a type (its one member is that
+    /// array).
+    pub touched: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +143,9 @@ pub(crate) struct Layout {
     /// The vtable pointers the class's tables may prove, by offset (see
     /// [`vtable_proofs`]).
     pub vtable_proofs: BTreeMap<i64, VtableProof>,
+    /// Bases whose layout the loaded types give: no field is laid out in
+    /// their bytes ([`without_known_bases`]).
+    pub loaded_bases: Vec<String>,
 }
 
 /// What shows that a class's objects hold a vtable pointer at an offset.
@@ -1025,6 +1039,7 @@ pub(crate) fn select(accesses: &BTreeSet<Access>, vtables: &BTreeSet<i64>) -> Ve
             bytes: widest,
             members,
             note,
+            touched: false,
         }
     };
     let mut fields: Vec<Field> = vtables
@@ -1063,9 +1078,34 @@ pub(crate) fn select(accesses: &BTreeSet<Access>, vtables: &BTreeSet<i64>) -> Ve
         if vtables.contains(&offset) {
             continue;
         }
-        let Some((&narrowest, _)) = widths.iter().next() else {
+        let (Some((&narrowest, _)), Some((&widest, _))) =
+            (widths.iter().next(), widths.iter().last())
+        else {
             continue;
         };
+        // An access inside the bytes of the field placed last: the
+        // accesses there do not agree on one field, and the bytes they
+        // reach together are no field of a type.
+        if offset < placed_end
+            && let Some(last) = fields.last_mut()
+            && last.offset < offset
+        {
+            let end = placed_end.max(offset + widest as i64);
+            let end = if overlaps(last.offset, (end - last.offset) as u64) {
+                placed_end
+            } else {
+                end
+            };
+            last.bytes = (end - last.offset) as u64;
+            last.members = vec![Member {
+                bytes: last.bytes,
+                ty: "uint8_t".to_owned(),
+                name: format!("bytes_{:x}", last.offset),
+            }];
+            last.touched = true;
+            placed_end = end;
+            continue;
+        }
         if !aligned(offset, narrowest) || offset < placed_end || overlaps(offset, narrowest) {
             continue;
         }
@@ -1089,6 +1129,22 @@ pub(crate) fn select(accesses: &BTreeSet<Access>, vtables: &BTreeSet<i64>) -> Ve
         let widest = *kept.last().unwrap_or(&narrowest);
         placed_end = offset + widest as i64;
         fields.push(field(offset, &kept, format!("field_{offset:x}")));
+    }
+    // What the accesses inside touched bytes are.
+    for field in fields.iter_mut().filter(|field| field.touched) {
+        let end = field.offset + field.bytes as i64;
+        let seen: Vec<String> = by_offset
+            .range(field.offset..end)
+            .flat_map(|(&offset, widths)| {
+                widths
+                    .keys()
+                    .map(move |&bytes| format!("{bytes} at {offset:#x}"))
+            })
+            .collect();
+        field.note = Some(format!(
+            "accessed at different offsets ({}), so no one field",
+            seen.join(", ")
+        ));
     }
     fields.sort_by_key(|field| field.offset);
     fields
@@ -1183,6 +1239,11 @@ struct Family {
     /// Class -> its methods and the subobject offset the tables place
     /// each at.
     methods: HashMap<usize, Vec<(u64, i64)>>,
+    /// Methods placed in a class only as the base shared by the classes
+    /// whose tables hold them: they run on objects of those classes, so
+    /// their accesses count only inside the bytes the class's own methods
+    /// use, as a derived class's do.
+    shared: HashSet<u64>,
     names: Vec<String>,
     /// Accesses of each class's own methods.
     own: Mutex<HashMap<usize, Slot<Arc<Accesses>>>>,
@@ -1267,6 +1328,7 @@ fn family(
     }
     entries.extend(structor_classes.keys().copied());
     let mut methods: HashMap<usize, Vec<(u64, i64)>> = HashMap::new();
+    let mut shared = HashSet::new();
     for entry in entries {
         let found = virtual_calls::method_class(model, index, entry).or_else(|| {
             structor_classes
@@ -1276,6 +1338,16 @@ fn family(
                 .map(|class| (class, 0))
         });
         if let Some((class, offset)) = found {
+            // Placed in the class only as the base its holders share: none
+            // of the class's own tables holds it.
+            let held = model.slot_functions.get(&entry);
+            if held.is_some_and(|held| {
+                !held
+                    .iter()
+                    .any(|&(table, _)| model.vtables[table].class == Some(class))
+            }) {
+                shared.insert(entry);
+            }
             methods.entry(class).or_default().push((entry, offset));
         }
     }
@@ -1284,6 +1356,7 @@ fn family(
         model: model.clone(),
         register,
         methods,
+        shared,
         names: struct_names(model),
         own: Mutex::default(),
         owned: Mutex::default(),
@@ -1356,38 +1429,42 @@ impl Family {
     /// offset.
     fn own(&self, session: &Session<'_>, class: usize) -> Arc<Accesses> {
         slot(&self.own, class)
-            .get_or_init(|| {
-                let mut accesses = Accesses::default();
-                let Some(methods) = self.methods.get(&class) else {
-                    return Arc::new(accesses);
-                };
-                if methods.len() > MAX_CLASS_FUNCTIONS {
-                    return Arc::new(accesses);
-                }
-                // A method of a subobject a virtual base places is left
-                // out: that offset holds only in the complete object.
-                let fixed = self.fixed_offsets(class);
-                for &(entry, offset) in methods {
-                    if !fixed.contains(&offset) {
-                        continue;
-                    }
-                    let Some(lines) = stored_lines(session, entry) else {
-                        continue;
-                    };
-                    let Some(found) = function_accesses(&lines, entry, self.register) else {
-                        continue;
-                    };
-                    if !found.is_empty() {
-                        accesses.functions.insert(entry);
-                    }
-                    accesses.set.extend(found.into_iter().map(|access| Access {
-                        offset: access.offset + offset,
-                        spelling: access.spelling,
-                    }));
-                }
-                Arc::new(accesses)
-            })
+            .get_or_init(|| Arc::new(self.methods_accesses(session, class, false)))
             .clone()
+    }
+
+    /// The accesses of the methods of `class` the tables of other classes
+    /// alone hold (`shared`), or of the others.
+    fn methods_accesses(&self, session: &Session<'_>, class: usize, shared: bool) -> Accesses {
+        let mut accesses = Accesses::default();
+        let Some(methods) = self.methods.get(&class) else {
+            return accesses;
+        };
+        if methods.len() > MAX_CLASS_FUNCTIONS {
+            return accesses;
+        }
+        // A method of a subobject a virtual base places is left out: that
+        // offset holds only in the complete object.
+        let fixed = self.fixed_offsets(class);
+        for &(entry, offset) in methods {
+            if !fixed.contains(&offset) || self.shared.contains(&entry) != shared {
+                continue;
+            }
+            let Some(lines) = stored_lines(session, entry) else {
+                continue;
+            };
+            let Some(found) = function_accesses(&lines, entry, self.register) else {
+                continue;
+            };
+            if !found.is_empty() {
+                accesses.functions.insert(entry);
+            }
+            accesses.set.extend(found.into_iter().map(|access| Access {
+                offset: access.offset + offset,
+                spelling: access.spelling,
+            }));
+        }
+        accesses
     }
 
     /// Where the bytes `class`'s own methods (and its bases') are seen to
@@ -1410,35 +1487,28 @@ impl Family {
     }
 
     /// The accesses of `class`'s methods and those of its derived
-    /// classes' methods inside the bytes `class` uses.
+    /// classes' methods and its `shared` methods inside the bytes `class`
+    /// uses.
     fn owned(&self, session: &Session<'_>, class: usize) -> Arc<Accesses> {
         slot(&self.owned, class)
             .get_or_init(|| {
                 let own = self.own(session, class);
-                let derived = self.model.descendants(class, MAX_DERIVED + 1);
+                let shared = self.methods_accesses(session, class, true);
+                let mut derived = self.model.descendants(class, MAX_DERIVED + 1);
                 let functions: usize = derived
                     .iter()
                     .map(|d| self.methods.get(d).map_or(0, Vec::len))
                     .sum();
-                if derived.is_empty()
-                    || derived.len() > MAX_DERIVED
-                    || functions > MAX_DERIVED_FUNCTIONS
-                {
+                if derived.len() > MAX_DERIVED || functions > MAX_DERIVED_FUNCTIONS {
+                    derived.clear();
+                }
+                if derived.is_empty() && shared.set.is_empty() {
                     return own;
                 }
                 let extent = self.extent(session, class, 0);
                 let mut accesses = Accesses::default();
                 accesses.add_shifted(&own, 0);
-                for derived in derived {
-                    let Some(&(_, offset)) = self
-                        .bases(derived)
-                        .0
-                        .iter()
-                        .find(|(base, _)| *base == class)
-                    else {
-                        continue;
-                    };
-                    let theirs = self.own(session, derived);
+                let inside = |theirs: &Accesses, offset: i64| {
                     let mut inside = Accesses::default();
                     for access in &theirs.set {
                         let Some(bytes) = spelling_bytes(&access.spelling) else {
@@ -1454,8 +1524,20 @@ impl Family {
                     }
                     if !inside.set.is_empty() {
                         inside.functions = theirs.functions.clone();
-                        accesses.add_shifted(&inside, 0);
                     }
+                    inside
+                };
+                accesses.add_shifted(&inside(&shared, 0), 0);
+                for derived in derived {
+                    let Some(&(_, offset)) = self
+                        .bases(derived)
+                        .0
+                        .iter()
+                        .find(|(base, _)| *base == class)
+                    else {
+                        continue;
+                    };
+                    accesses.add_shifted(&inside(&self.own(session, derived), offset), 0);
                 }
                 Arc::new(accesses)
             })
@@ -1490,6 +1572,7 @@ impl Family {
                 let vtable_proofs = vtable_proofs(model, class, &fixed);
                 Some(Arc::new(Layout {
                     vtable_proofs,
+                    loaded_bases: Vec::new(),
                     struct_name: self.names[class].clone(),
                     class_name: model.classes[class].name.clone(),
                     fields: select(&accesses.set, &vtables),
@@ -1658,6 +1741,15 @@ fn access_text(
         .fields
         .iter()
         .position(|field| field.offset == access.offset);
+    if let Some(index) = exact
+        && layout.fields[index].touched
+    {
+        let field = &layout.fields[index];
+        return (
+            format!("{star}({pointer})&{name}->{}", field.name()),
+            Some(index),
+        );
+    }
     if let Some(index) = exact {
         let field = &layout.fields[index];
         let bytes = spelling_bytes(spelling);
@@ -1740,7 +1832,13 @@ fn definition(
         let bases: Vec<String> = layout
             .bases
             .iter()
-            .map(|(name, offset)| format!("{name} at {offset:#x}"))
+            .map(|(name, offset)| {
+                if layout.loaded_bases.contains(name) {
+                    format!("{name} at {offset:#x}, its layout loaded")
+                } else {
+                    format!("{name} at {offset:#x}")
+                }
+            })
             .collect();
         about.push_str(&format!("; bases: {}", bases.join(", ")));
     }
@@ -1797,7 +1895,14 @@ fn definition(
             (None, Some(note)) => format!("  // {note}"),
             (None, None) => String::new(),
         };
-        if let [member] = field.members.as_slice() {
+        if field.touched {
+            let size = if field.bytes < 10 {
+                field.bytes.to_string()
+            } else {
+                format!("{:#x}", field.bytes)
+            };
+            lines.push(format!("    uint8_t {}[{size}];{note}", field.name()));
+        } else if let [member] = field.members.as_slice() {
             lines.push(format!("    {}{note}", declare(member)));
         } else {
             lines.push(format!("    union {{{note}"));
@@ -1871,8 +1976,9 @@ pub(crate) fn class_register(
     if model.is_empty() {
         return None;
     }
-    let (_, offset) = function_class(&model, &index, entry)?;
-    if offset != 0 {
+    let (class, offset) = function_class(&model, &index, entry)?;
+    // A class the loaded types lay out is left to the types layer.
+    if offset != 0 || known_layout(session, &model.classes[class].name).is_some() {
         return None;
     }
     let register = family(session, &index, &model)?.register;
@@ -2013,7 +2119,24 @@ pub(super) fn apply(
     let mut guesses = Guesses::default();
     let mut guessed = Vec::new();
     let mut kept = Vec::new();
+    let mut known = Vec::new();
     for typing in &typings {
+        // A class whose layout the loaded types give (debug information,
+        // a types-only import, a declared type) gets no inferred one.
+        let class_name = &model.classes[typing.class].name;
+        if let Some(loaded) = known_layout(session, class_name) {
+            if !known
+                .iter()
+                .any(|row: &Value| row["class"] == class_name.as_str())
+            {
+                known.push(json!({
+                    "class": class_name,
+                    "type": loaded.name,
+                    "source": loaded.source,
+                }));
+            }
+            continue;
+        }
         let header = if typing.name == "this" {
             header(lines, entry, typing.register)
         } else {
@@ -2030,7 +2153,7 @@ pub(super) fn apply(
             continue;
         }
         let done = header.as_ref().and_then(|header| {
-            let layout = family.layout(session, typing.class)?;
+            let layout = without_known_bases(session, family.layout(session, typing.class)?);
             let done = rewrite(lines, texts, changed, header, typing, &layout)?;
             Some((layout, done))
         });
@@ -2062,14 +2185,35 @@ pub(super) fn apply(
             None => classes.push((typing.class, layout, used)),
         }
     }
-    let declaration = declaration?;
+    let known_lines: Vec<String> = known
+        .iter()
+        .map(|row| {
+            format!(
+                "// {}: the loaded type {} gives its layout ({}); no structure is inferred",
+                row["class"].as_str().unwrap_or_default(),
+                row["type"].as_str().unwrap_or_default(),
+                row["source"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let Some(declaration) = declaration else {
+        return (!known.is_empty()).then(|| {
+            json!({
+                "accesses": 0,
+                "definition": known_lines,
+                "known_layouts": known,
+                "inferred": true,
+                "note": NOTE,
+            })
+        });
+    };
     let hidden = if hide_unused {
         hide_unused_structures(texts, declaration, changed)
     } else {
         0
     };
     let full = FULL_DEFINITIONS.load(std::sync::atomic::Ordering::Relaxed);
-    let mut lines_before = Vec::new();
+    let mut lines_before = known_lines;
     for (_, layout, used) in &classes {
         let annotated = annotated_vtables(session, layout);
         lines_before.extend(definition(layout, &annotated, used, full));
@@ -2102,7 +2246,91 @@ pub(super) fn apply(
     if !kept.is_empty() {
         value["kept_stated_types"] = json!(kept);
     }
+    if !known.is_empty() {
+        value["known_layouts"] = json!(known);
+    }
     Some(value)
+}
+
+/// Struct and union names of the loaded types, without spaces, each with
+/// its name and source (`store::provenance`); only those with a layout.
+type KnownLayouts = HashMap<String, KnownLayout>;
+
+/// A loaded type's name, source and size.
+#[derive(Debug, Clone)]
+pub(crate) struct KnownLayout {
+    pub name: String,
+    pub source: &'static str,
+    pub size: u64,
+}
+
+/// The loaded type that gives the layout of the class `class_name` (the
+/// same name, spaces aside): its name and source. A declaration without a
+/// layout (`struct S;`) gives none, and none is given where the answer
+/// does not show annotations.
+pub(crate) fn known_layout(session: &Session<'_>, class_name: &str) -> Option<KnownLayout> {
+    if !session.annotations_shown.get() {
+        return None;
+    }
+    let set = crate::annotations::load(session.root, session.binary_id).ok()?;
+    let known = set.memo("classes.known_layouts", || {
+        let mut known = KnownLayouts::new();
+        for kind in [crate::types::store::STRUCT, crate::types::store::UNION] {
+            for (name, entry) in set.kind(kind) {
+                let value = crate::types::store::unpack(&entry.value);
+                let Some(size) = value["size"].as_u64() else {
+                    continue;
+                };
+                if value["declaration_only"] == true {
+                    continue;
+                }
+                let source = crate::types::store::provenance(&set, &entry.value);
+                known.entry(spaceless(name)).or_insert_with(|| KnownLayout {
+                    name: name.to_owned(),
+                    source,
+                    size,
+                });
+            }
+        }
+        known
+    });
+    known.get(&spaceless(class_name)).cloned()
+}
+
+/// `layout` without the fields inside a non-virtual base whose layout the
+/// loaded types give: those bytes are the base's, as its type lays them
+/// out, and the accesses there are shown at their offsets. The definition
+/// says so after the base (`Base at 0x0, its layout loaded`).
+fn without_known_bases(session: &Session<'_>, layout: Arc<Layout>) -> Arc<Layout> {
+    let known: Vec<(i64, i64)> = layout
+        .bases
+        .iter()
+        .filter_map(|(name, offset)| {
+            let loaded = known_layout(session, name)?;
+            Some((*offset, offset + i64::try_from(loaded.size).ok()?))
+        })
+        .collect();
+    if known.is_empty() {
+        return layout;
+    }
+    let mut layout = (*layout).clone();
+    layout.fields.retain(|field| {
+        let end = field.offset + field.bytes as i64;
+        !known
+            .iter()
+            .any(|&(start, stop)| field.offset < stop && start < end)
+    });
+    layout.loaded_bases = layout
+        .bases
+        .iter()
+        .filter(|(name, _)| known_layout(session, name).is_some())
+        .map(|(name, _)| name.clone())
+        .collect();
+    Arc::new(layout)
+}
+
+fn spaceless(name: &str) -> String {
+    name.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 /// Whether the declaration at `line` as `texts` show it gives parameter
@@ -2170,6 +2398,7 @@ fn guessed_this(
             .filter(|access| {
                 layout.fields.iter().any(|field| {
                     field.offset == access.offset
+                        && !field.touched
                         && field
                             .members
                             .iter()
@@ -2329,6 +2558,7 @@ fn rewrite(
                 Use::Address(access) => {
                     let exact = layout.fields.iter().position(|field| {
                         field.offset == access.offset
+                            && !field.touched
                             && field
                                 .members
                                 .iter()
@@ -2523,10 +2753,18 @@ pub(crate) fn class_header(session: &Session<'_>) -> Option<Vec<String>> {
     let mut bodies = Vec::new();
     let mut vectors = false;
     for class in order {
+        if let Some(loaded) = known_layout(session, &model.classes[class].name) {
+            bodies.push(String::new());
+            bodies.push(format!(
+                "// {}: the loaded type {} gives its layout ({}); no structure is inferred",
+                model.classes[class].name, loaded.name, loaded.source
+            ));
+            continue;
+        }
         let Some(layout) = family.layout(session, class) else {
             continue;
         };
-        let mut layout = (*layout).clone();
+        let mut layout = (*without_known_bases(session, layout)).clone();
         for field in &mut layout.fields {
             for member in &mut field.members {
                 if !header_type(&member.ty, &mut structs) {
@@ -2769,7 +3007,12 @@ mod tests {
                     None
                 ),
                 (0x14, vec![("float", "field_14")], None),
-                (0x18, vec![("uint32_t *", "field_18")], None),
+                // 2 bytes at 0x1a inside the 8 at 0x18: no one field.
+                (
+                    0x18,
+                    vec![("uint8_t", "bytes_18")],
+                    Some("accessed at different offsets (8 at 0x18, 2 at 0x1a), so no one field")
+                ),
                 (
                     0x20,
                     vec![("void *", "field_20")],
@@ -2781,6 +3024,103 @@ mod tests {
                     None
                 ),
             ]
+        );
+    }
+
+    /// Accesses that overlap at different offsets (two floats stored with
+    /// one 8-byte move, one of them read alone) make no field of a type:
+    /// the bytes they reach together are an array, and each access is
+    /// shown at its offset in it. Accesses at one offset of several widths
+    /// stay one union, and a wider access that only reaches the next field
+    /// leaves both fields.
+    #[test]
+    fn accesses_at_different_offsets_over_the_same_bytes_make_no_field() {
+        let fields = select(
+            &set(&[
+                (8, "uint64_t"),
+                (0xc, "float"),
+                (0xc, "uint32_t"),
+                (0x10, "uint32_t"),
+                (0x10, "uint64_t"),
+                (0x14, "uint32_t"),
+                (0x18, "uint64_t"),
+                (0x20, "uint32_t"),
+            ]),
+            &BTreeSet::from([0]),
+        );
+        let shown: Vec<(i64, u64, bool, Vec<&str>)> = fields
+            .iter()
+            .map(|field| {
+                (
+                    field.offset,
+                    field.bytes,
+                    field.touched,
+                    field
+                        .members
+                        .iter()
+                        .map(|member| member.name.as_str())
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                (0, 8, false, vec!["vftable"]),
+                (8, 8, true, vec!["bytes_8"]),
+                (0x10, 4, false, vec!["field_10"]),
+                (0x14, 4, false, vec!["field_14"]),
+                (0x18, 8, false, vec!["field_18"]),
+                (0x20, 4, false, vec!["field_20"]),
+            ]
+        );
+        assert_eq!(
+            fields[1].note.as_deref(),
+            Some("accessed at different offsets (8 at 0x8, 4 at 0xc), so no one field")
+        );
+        let layout = Layout {
+            struct_name: "Class_Timer".to_owned(),
+            class_name: "Timer".to_owned(),
+            fields,
+            functions: 2,
+            bases: Vec::new(),
+            virtual_bases: Vec::new(),
+            vtable_proofs: BTreeMap::new(),
+            loaded_bases: Vec::new(),
+        };
+        let text = |offset: i64, spelling: &str, address: bool| {
+            access_text(
+                &layout,
+                &Access {
+                    offset,
+                    spelling: spelling.to_owned(),
+                },
+                address,
+                "this",
+            )
+            .0
+        };
+        assert_eq!(text(8, "uint64_t", false), "*(uint64_t *)&this->bytes_8");
+        assert_eq!(text(8, "uint8_t", false), "*(uint8_t *)&this->bytes_8");
+        assert_eq!(text(8, "uint64_t", true), "(uint64_t *)&this->bytes_8");
+        assert_eq!(
+            text(0xc, "float", false),
+            "*(float *)((uint8_t *)&this->bytes_8 + 4)"
+        );
+        assert_eq!(text(0x10, "uint32_t", false), "this->field_10");
+        let lines = definition(
+            &layout,
+            &BTreeMap::new(),
+            &(0..layout.fields.len()).collect(),
+            true,
+        );
+        assert!(
+            lines.contains(
+                &"    uint8_t bytes_8[8];  // accessed at different offsets (8 at 0x8, 4 at 0xc), \
+                  so no one field"
+                    .to_owned()
+            ),
+            "{lines:?}"
         );
     }
 
@@ -2797,6 +3137,7 @@ mod tests {
             bases: vec![("Animal".to_owned(), 0)],
             virtual_bases: Vec::new(),
             vtable_proofs: BTreeMap::from([(0, VtableProof::Proven)]),
+            loaded_bases: Vec::new(),
         };
         let text = |offset: i64, spelling: &str, address: bool| {
             access_text(
