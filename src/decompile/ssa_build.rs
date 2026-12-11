@@ -4211,6 +4211,26 @@ impl<'a> Builder<'a> {
                     }
                     recorder.defs.clear();
                 }
+                // A jump out of the function (through a loader-bound
+                // slot, a PLT entry's) hands on the XMM registers
+                // `FloatSites::results` lists for it, as a call does.
+                let handed = self
+                    .float_sites
+                    .results
+                    .get(&instruction.address)
+                    .copied()
+                    .unwrap_or(0);
+                if handed != 0
+                    && unknowns != Unknowns::All
+                    && !instruction.effects.iter().any(|effect| {
+                        matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. })
+                    })
+                {
+                    for index in (0..8).filter(|index| handed & (1 << index) != 0) {
+                        let var = recorder.register(&format!("xmm{index}"))?;
+                        recorder.read(var)?;
+                    }
+                }
                 if recorder.go_call
                     && let Some(convention) =
                         instruction.effects.iter().find_map(|effect| match effect {

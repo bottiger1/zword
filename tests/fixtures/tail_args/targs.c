@@ -11,7 +11,13 @@
 #define P1 "rcx"
 #define FX "edx" /* the integer argument after a double */
 #else
+#if defined(VIA_PLT)
+/* Default visibility: a call or jump to another function of the image
+ * goes through its PLT entry. */
+#define EXPORT __attribute__((visibility("default")))
+#else
 #define EXPORT __attribute__((visibility("protected")))
+#endif
 #define A1 "edi"
 #define A2 "esi"
 #define P1 "rdi"

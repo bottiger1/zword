@@ -4028,7 +4028,8 @@ fn a_part_proven_by_its_own_row_is_called_with_the_conventions_arguments() {
 /// function whose returns show nothing may return its callee's float, or
 /// any function returns its floating-point parameter unchanged, the
 /// function is partial. A stack slot a wider store wrote holds the part of
-/// it that lies there.
+/// it that lies there. The same holds where every jump goes through the
+/// image's PLT (`targs_plt.so`).
 #[test]
 fn tail_calls_pass_floating_point_and_stack_arguments_and_return_xmm0() {
     for (file, addresses, regs, last) in [
@@ -4037,6 +4038,15 @@ fn tail_calls_pass_floating_point_and_stack_arguments_and_return_xmm0() {
             [
                 "0x18d0", "0x18e0", "0x18f0", "0x1910", "0x1920", "0x1930", "0x1940", "0x1950",
                 "0x1970", "0x1980", "0x19a0",
+            ],
+            ["rdi", "rsi", "rdx", "rcx", "r8", "r9"].join(", "),
+            "stack_8",
+        ),
+        (
+            "targs_plt.so",
+            [
+                "0x1960", "0x1970", "0x1980", "0x19a0", "0x19b0", "0x19c0", "0x19d0", "0x19e0",
+                "0x1a00", "0x1a10", "0x1a30",
             ],
             ["rdi", "rsi", "rdx", "rcx", "r8", "r9"].join(", "),
             "stack_8",
@@ -4201,13 +4211,20 @@ fn tail_calls_pass_floating_point_and_stack_arguments_and_return_xmm0() {
         let answer = cold.cold("decompile", &[passd, "--quiet"]);
         settled(&answer);
         let text = answer["pseudocode"].as_str().unwrap();
-        let (at, call) = if elf {
-            ("0x19a3", "td(rdi, /*xmm0*/ xmm0); return; /* tail call */")
+        // The jump follows a three-byte compare; through the PLT the value
+        // leaves at the entry's own jump (td@plt).
+        let at = if file == "targs_plt.so" {
+            "0x1a60".to_owned()
         } else {
-            (
-                "0x180001193",
-                "td(/*xmm0*/ xmm0, rdx); return; /* tail call */",
+            format!(
+                "0x{:x}",
+                u64::from_str_radix(passd.trim_start_matches("0x"), 16).unwrap() + 3
             )
+        };
+        let call = if elf {
+            "td(rdi, /*xmm0*/ xmm0); return; /* tail call */"
+        } else {
+            "td(/*xmm0*/ xmm0, rdx); return; /* tail call */"
         };
         assert!(
             text.contains(&format!(

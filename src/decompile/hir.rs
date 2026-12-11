@@ -158,6 +158,9 @@ pub enum IssueKind {
     /// A tail call at the address does not show a stack argument its
     /// callee loads (`calls::tail_stack_arguments`).
     StackArgumentNotRendered,
+    /// A call at the address does not show a stack argument its callee
+    /// loads (`pipeline::dropped_stack_arguments`).
+    CallStackArgumentNotRendered,
     /// The image's PE exception directory is not indexed (malformed, or
     /// past the reader's limits): whether a language handler covers the
     /// function is not known, so its graph is partial.
