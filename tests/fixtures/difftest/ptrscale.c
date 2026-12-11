@@ -1,7 +1,8 @@
-/* Fixture: texts read with the unit's own types (DWARF from the image).
- * A typed pointer the text computes with in bytes, members of another
- * signedness than the access, and members that are arrays or structures
- * read as one integer must keep the value the machine code computes. */
+/* Fixture: texts read with the unit's own types (DWARF from the ELF image,
+ * the PDB beside the PE image). A typed pointer the text computes with in
+ * bytes, members of another signedness than the access, and members that
+ * are arrays or structures read as one integer must keep the value the
+ * machine code computes. */
 #include "t1corpus.h"
 
 /* t1-types */

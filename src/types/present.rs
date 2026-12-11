@@ -21,7 +21,14 @@
 //!   `g`, `g.field` or `g[i]`;
 //! - a signature names the function's parameters (by the ABI's argument
 //!   registers, as the pseudocode prints them) and replaces the header
-//!   line with the declared prototype when the counts agree;
+//!   line with the declared prototype when the counts agree; an integer
+//!   parameter the prototype declares with another signedness or width
+//!   than the stored header is then converted to the stored type where
+//!   the text computes with it (`(uint64_t)x < (uint64_t)y`), as a member
+//!   of another signedness is, and a frame slot that debug information
+//!   names like a parameter keeps its own name (`local_10 = n;`), read
+//!   through as the pointer type that reaches it
+//!   (`((struct holder *)local_10)->flags`);
 //! - a debug-info signature's name is shown for function tokens that have
 //!   no annotated name;
 //! - `p->field_N`, a field of a structure the struct-types layer inferred
@@ -254,6 +261,9 @@ struct Context<'a> {
     typed_params: Vec<&'static str>,
     /// The bytes of the integer the stored header returns.
     return_bytes: Option<u64>,
+    /// The types the stored header declares the parameters with, by
+    /// register, once the header shows the prototype instead.
+    stored_params: HashMap<String, String>,
 }
 
 /// The bytes of the integer the stored header of a function returns
@@ -442,6 +452,7 @@ pub(crate) fn apply(
         structs: fields::LocalStructs::new(),
         stated: HashMap::new(),
         typed_params: Vec::new(),
+        stored_params: HashMap::new(),
         return_bytes: return_bytes(
             if function.is_empty() { lines } else { function }
                 .iter()
@@ -1033,6 +1044,43 @@ impl Context<'_> {
         }
     }
 
+    /// `ident` shown as a pointer of its type `ty`: a frame slot the text
+    /// declares as an integer (`uint64_t local_10;`, where unoptimized
+    /// code keeps a pointer argument) is converted to it,
+    /// `((struct holder *)local_10)`.
+    fn typed_base(&self, ident: &str, ty: Option<&Ty>) -> String {
+        let shown = self.display(ident);
+        let slot = shown == ident && (ident.starts_with("local_") || ident.starts_with("home_"));
+        let integer = self
+            .decls
+            .get(ident)
+            .and_then(|decl| decl.declared.as_ref())
+            .is_none_or(|declared| matches!(declared, fields::Declared::Integer(_)));
+        match ty.map(|ty| self.strip(ty)) {
+            Some(Ty::Pointer { to, size, .. }) if slot && integer => {
+                let pointer = Ty::Pointer {
+                    to,
+                    size,
+                    reference: false,
+                };
+                format!("(({}){shown})", c::render(&pointer, ""))
+            }
+            _ => shown,
+        }
+    }
+
+    /// Whether the frame slot `var` has the name the prototype gives a
+    /// parameter: the slot unoptimized code spills the argument to. The
+    /// text shows the argument by that name and the slot as it was, so
+    /// the spill reads `local_10 = n;`.
+    fn names_a_parameter(&self, var: &Var) -> bool {
+        var.name.as_deref().is_some_and(|name| {
+            self.typed_params
+                .iter()
+                .any(|register| self.display(register) == name)
+        })
+    }
+
     /// The name shown for an identifier: an annotated variable name, else
     /// a typed variable's name, else the identifier.
     fn display(&self, ident: &str) -> String {
@@ -1157,6 +1205,25 @@ impl Context<'_> {
         // Every name in the prototype is printed as code.
         let shown_sig = safe_signature(&shown_sig);
         let start = line.text.len() - line.text.trim_start().len();
+        // The body computes with each parameter as the stored header
+        // declares it (`uint32_t rdi`).
+        for token in line
+            .tokens
+            .iter()
+            .filter(|token| token.kind == TokenKind::Param)
+        {
+            let at = token.start as usize;
+            let Some(name) = line.text.get(at..at + usize::from(token.len)) else {
+                continue;
+            };
+            let before = &line.text[..at];
+            let Some(open) = before.rfind(['(', ',']) else {
+                continue;
+            };
+            let spelled = before[open + 1..].trim();
+            self.stored_params
+                .insert(name.to_owned(), spelled.to_owned());
+        }
         Some(LineEdit {
             start,
             end,
@@ -1242,6 +1309,13 @@ impl Context<'_> {
                     // of the element it steps by), parenthesised; as the
                     // target of an update, through its address.
                     if let Some(edit) = self.pointer_use(text, start, original, &shown) {
+                        edits.push(edit);
+                        continue;
+                    }
+                    // An integer the prototype declares with another
+                    // signedness or width than the text computes with is
+                    // converted where the value it holds would differ.
+                    if let Some(edit) = self.integer_use(text, start, original, &shown) {
                         edits.push(edit);
                         continue;
                     }
@@ -1345,6 +1419,44 @@ impl Context<'_> {
         })
     }
 
+    /// The edit that shows the typed integer parameter `ident` at `start`
+    /// of `text` as `shown` converted to the integer type the stored text
+    /// declares it with, where the prototype's type has the other
+    /// signedness or another width and the conversion changes what the
+    /// text computes ([`Self::exact`]): `(uint64_t)x < (uint64_t)y` for
+    /// an `int64_t` the code compares unsigned, `return (uint32_t)x;` for
+    /// an `int32_t` it zero-extends.
+    fn integer_use(&self, text: &str, start: usize, ident: &str, shown: &str) -> Option<LineEdit> {
+        if !self.typed_params.contains(&ident) {
+            return None;
+        }
+        let ty = self.strip(&self.vars.get(ident)?.ty);
+        if !matches!(
+            ty,
+            Ty::Base { .. }
+                | Ty::Named {
+                    kind: DefKind::Enum,
+                    ..
+                }
+        ) {
+            return None;
+        }
+        let spelled = self.stored_params.get(ident)?;
+        let read = self.read_of(spelled)?;
+        if !matches!(read, Read::Integer { .. }) {
+            return None;
+        }
+        let end = start + ident.len();
+        let converted = self.exact(text, start, end, shown.to_owned(), &ty, read, spelled)?;
+        (converted != shown).then(|| LineEdit {
+            start,
+            end,
+            text: converted,
+            kind: "parameter",
+            was: ident.to_owned(),
+        })
+    }
+
     /// How the bytes are read when the stored text spells their type
     /// `spelling` (`uint32_t`, `int16_t`, `float`, `uint32_t *`).
     fn read_of(&self, spelling: &str) -> Option<Read> {
@@ -1418,6 +1530,17 @@ impl Context<'_> {
                 },
             ) => Fit::Through,
             (Read::Integer { signed }, Ty::Base { encoding, .. }) => match encoding {
+                // Another width converts whatever the signedness.
+                _ if cast_size(spelled).is_some_and(|read| self.size_of(ty) != Some(read)) => {
+                    match encoding {
+                        Encoding::Signed
+                        | Encoding::SignedChar
+                        | Encoding::Unsigned
+                        | Encoding::UnsignedChar
+                        | Encoding::Bool => Fit::Convert,
+                        _ => Fit::Through,
+                    }
+                }
                 Encoding::Signed | Encoding::SignedChar if signed => Fit::Same,
                 Encoding::Unsigned | Encoding::UnsignedChar | Encoding::Bool if !signed => {
                     Fit::Same
@@ -1616,7 +1739,7 @@ impl Context<'_> {
                 let offset = i64::from_str_radix(hex, 16).ok()?;
                 let offset = if above { offset } else { offset.checked_neg()? };
                 let var = self.slots.get(&offset)?.clone();
-                if self.size_of(&var.ty) != Some(size) {
+                if self.size_of(&var.ty) != Some(size) || self.names_a_parameter(&var) {
                     return None;
                 }
                 self.note_type(&var.ty);
@@ -1703,8 +1826,8 @@ impl Context<'_> {
             Ty::Pointer { to, .. } => *to,
             _ => return None,
         };
-        let shown = self.display(ident);
-        let base_text = if shown.contains(' ') {
+        let shown = self.typed_base(ident, Some(&ty));
+        let base_text = if shown.contains(' ') && !shown.starts_with("((") {
             format!("({shown})")
         } else {
             shown
@@ -2480,7 +2603,7 @@ impl Context<'_> {
             Node::Ident(ident) => {
                 let ty = self.vars.get(ident).map(|var| var.ty.clone());
                 Some(Shown {
-                    text: self.display(ident),
+                    text: self.typed_base(ident, ty.as_ref()),
                     ty,
                     rewritten: false,
                     kind: "variable",
@@ -2526,7 +2649,10 @@ impl Context<'_> {
                     && ident == self.stack_pointer
                 {
                     let var = self.slots.get(&offset)?.clone();
-                    if self.size_of(&var.ty) != Some(*size) || self.floating(&var.ty) != *float {
+                    if self.size_of(&var.ty) != Some(*size)
+                        || self.floating(&var.ty) != *float
+                        || self.names_a_parameter(&var)
+                    {
                         return None;
                     }
                     self.note_type(&var.ty);
@@ -2566,7 +2692,7 @@ impl Context<'_> {
                     Ty::Array { of, .. } => *of,
                     _ => return None,
                 };
-                let base_text = if inner.text.contains(' ') {
+                let base_text = if inner.text.contains(' ') && !inner.text.starts_with("((") {
                     format!("({})", inner.text)
                 } else {
                     inner.text
@@ -3108,7 +3234,7 @@ mod tests {
                 "    v1 = ((uint32_t *)c)[3] + (uint32_t)c->state;",
                 "    v2 = (uint32_t)c->fd + *((uint32_t *)c + 2);",
                 "    (*(uint32_t **)&c)++;",
-                "    (*(uint32_t **)&c) += n;",
+                "    (*(uint32_t **)&c) += (uint64_t)n;",
                 "    v3 = c;",
                 "}",
             ]
@@ -3122,6 +3248,77 @@ mod tests {
                 "}",
             ]),
             ["    v1 = (uint16_t)c->in.b[1] + ((uint16_t *)c)[-1];", "}"]
+        );
+    }
+
+    /// An integer parameter the prototype declares with another
+    /// signedness or width than the stored header is converted where the
+    /// text computes with it, and left alone where only its low bits reach
+    /// a place no wider; a frame slot named like a parameter (where
+    /// unoptimized code spills it) keeps its own name.
+    #[test]
+    fn a_typed_integer_parameter_keeps_the_value_the_text_computes() {
+        let mut set = set();
+        set.insert_for_tests(
+            store::VARIABLE,
+            "0x1000/rsp-0x10",
+            entry(json!({"source": "debug_info", "name": "n", "type": store::ty_to_json(&Ty::Base{name: "int".into(), size: 4, encoding: Encoding::Signed})})),
+        );
+        let texts = [
+            "uint64_t sub_1000(uint64_t rdi, uint32_t rsi) {",
+            "    uint32_t local_10;",
+            "    local_10 = rsi;",
+            "    v1 = rsi >> 3;",
+            "    v2 = rsi < 5;",
+            "    *(uint32_t*)(rdi + 4) = rsi + 1;",
+            "    v3 = (uint32_t)rsi;",
+            "    return rsi;",
+            "}",
+        ];
+        let lines: Vec<SourceLine> = texts
+            .iter()
+            .map(|text| crate::types::flow::tests::stored(text, None))
+            .collect();
+        let applied = apply(
+            &set,
+            &"a".repeat(64),
+            0x1000,
+            &"b".repeat(64),
+            &lines,
+            &[],
+            &lines,
+            None,
+            None,
+        )
+        .unwrap();
+        let shown: Vec<String> = texts
+            .iter()
+            .zip(&applied.edits)
+            .skip(1)
+            .map(|(text, edits)| {
+                let mut out = String::new();
+                let mut last = 0;
+                for edit in edits {
+                    out.push_str(&text[last..edit.start]);
+                    out.push_str(&edit.text);
+                    last = edit.end;
+                }
+                out.push_str(&text[last..]);
+                out
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "    uint32_t local_10;",
+                "    local_10 = n;",
+                "    v1 = (uint32_t)n >> 3;",
+                "    v2 = (uint32_t)n < 5;",
+                "    c->state = n + 1;",
+                "    v3 = (uint32_t)n;",
+                "    return (uint32_t)n;",
+                "}",
+            ]
         );
     }
 

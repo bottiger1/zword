@@ -372,17 +372,17 @@ def zig():
 
 
 # A unit whose texts are read with its types: the C between these markers
-# declares them. Its Linux images carry DWARF, which zword loads
-# (`types-load`) before it decompiles, and the harness compiles each text
-# with the declarations, as a reader of the text has them.
+# declares them. Its Linux images carry DWARF and its Windows images come
+# with a PDB, which zword loads (`types-load`) before it decompiles, and the
+# harness compiles each text with the declarations, as a reader of the text
+# has them.
 UNIT_TYPES = re.compile(r"/\* t1-types \*/(.*?)/\* t1-types-end \*/", re.S)
 
 
 def unit_types(source, target):
-    """The type declarations of a typed unit, on the target whose images
-    carry debug information (Linux); None otherwise."""
+    """The type declarations of a typed unit; None for an untyped one."""
     m = UNIT_TYPES.search(source)
-    return m.group(1).strip() if m and target == "linux" else None
+    return m.group(1).strip() if m else None
 
 
 def zig_lib():
@@ -416,7 +416,7 @@ def build_image(unit, target, opt, out):
                "-x", "c", rt, "-ffreestanding", "-fno-builtin"]
     else:
         path = out + ".dll"
-        cmd = [zig(), "cc", "-target", "x86_64-windows-gnu", *cflags(target, opt), *inc, "-shared", "-nostdlib",
+        cmd = [zig(), "cc", "-target", "x86_64-windows-gnu", *cflags(target, opt, types), *inc, "-shared", "-nostdlib",
                "-Wl,--entry=t1_entry", "-Wl,--export-all-symbols", "-o", path, unit, "-x", "c", rt,
                "-ffreestanding", "-fno-builtin"]
     # The runtime file must not get the unit's builtins rules: compile it apart.
@@ -432,7 +432,7 @@ def build_image(unit, target, opt, out):
     cmd = [c for c in cmd if c not in (rt, "-x", "c", "-ffreestanding", "-fno-builtin")]
     cmd.append(obj)
     r = run(cmd, TOOL_TIMEOUT)
-    for ext in (".lib", ".pdb"):
+    for ext in ((".lib",) if types else (".lib", ".pdb")):
         try:
             os.remove(out + ext)
         except FileNotFoundError:
@@ -944,6 +944,10 @@ def zword_text(zword_bin, store, image, name):
     except ValueError:
         return None, (r.stdout + r.stderr)[-500:]
     text = j.get("pseudocode")
+    if text:
+        # A PDB prototype's spelling of the convention and of 64-bit
+        # integers, as the corpus declares them.
+        text = text.replace(" __cdecl ", " ").replace("unsigned long long", "uint64_t").replace("long long", "int64_t")
     if not text:
         return None, json.dumps({k: j.get(k) for k in ("status", "message")})[:500]
     renames = {}
@@ -1094,7 +1098,9 @@ def run_image(job):
     run([zword_bin, "import", "--store", store, image], TOOL_TIMEOUT)
     types = unit_types(source, target)
     if types is not None:
-        r = run([zword_bin, "types-load", "--store", store, image], TOOL_TIMEOUT)
+        # A PE image's types are in the PDB beside it.
+        pdb = [image[:-4] + ".pdb"] if image.endswith(".dll") else []
+        r = run([zword_bin, "types-load", "--store", store, image, *pdb], TOOL_TIMEOUT)
         try:
             loaded = json.loads(r.stdout).get("status") == "applied"
         except ValueError:
