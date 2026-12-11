@@ -812,10 +812,14 @@ def translate(text, proto, target, index, protos, syms, renames=None):
                 # The text does not say what these arguments are.
                 notes.add("call_unknown_args")
                 return f"(zr_stop(\"call of {target_name} with unknown arguments\"), (uint64_t)0)"
-            if target == "linux" and any(pl[0] == "stack" for pl in places(p, target)):
-                # System V: the list has no rule for where stack arguments go.
+            if target == "linux" and any(pl[0] == "stack" and q.floating
+                                         for pl, q in zip(places(p, target), p.params)):
+                # System V: the integer arguments, stack ones included, are
+                # listed in order, and so are the marked floating-point ones;
+                # the list has no rule for a floating-point argument that
+                # travels on the stack.
                 notes.add("call_stack_args")
-                return f"(zr_stop(\"call of {target_name} with stack arguments\"), (uint64_t)0)"
+                return f"(zr_stop(\"call of {target_name} with floating-point stack arguments\"), (uint64_t)0)"
             # `reg=value`: a register set for the call that the convention
             # does not pass; not an argument.
             regs = [a for a in kept if re.match(r"\s*(\w+)\s*=(?!=)", a) and

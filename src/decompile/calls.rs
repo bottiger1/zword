@@ -12,7 +12,7 @@
 //! one. Each call therefore records where its convention and arity came
 //! from, and each argument carries a confidence.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -196,6 +196,13 @@ pub(super) fn objc_arc_calls(
 /// nothing, so a function decompiled without any index gets the same
 /// output wherever it is decompiled.
 pub trait CalleeSource {
+    /// Whether `address` is an import with no body in the image: an import
+    /// slot, a PLT entry or an import stub that no relocation binds to a
+    /// function the image defines. What it takes is not known.
+    fn unbound_import(&self, _address: u64) -> bool {
+        false
+    }
+
     /// The name of the function that starts at `address`.
     fn name(&self, _address: u64) -> Option<String> {
         None
@@ -1874,6 +1881,17 @@ pub struct RecoveredCall {
     pub(super) float_withheld: u8,
     #[serde(skip)]
     pub(super) hide_arguments: bool,
+    /// The callee has a declared prototype: a database row, or the
+    /// parameters its C++ symbol gives, every one passed in an integer
+    /// register (`Prototype::from_itanium_symbol`).
+    #[serde(skip)]
+    pub(crate) prototyped: bool,
+    /// A call of a function with no known prototype that may also take a
+    /// floating-point argument the function received in XMM0 and hands on
+    /// untouched, with nothing to say whether it does
+    /// (`pipeline::unknown_float_passthroughs`): the text says so.
+    #[serde(skip)]
+    pub(crate) float_unshown: bool,
     /// The selector stub does not prove the method's full arity, but x0 is
     /// still its receiver. Keep that one observed input in the text.
     #[serde(skip)]
@@ -3097,6 +3115,8 @@ pub(crate) struct Frame {
     sp: VarId,
     /// Entry-relative offset and width in bytes of every load.
     loaded: Vec<(i64, i64)>,
+    /// The memory state each of those loads reads, in the same order.
+    load_states: Vec<ValueId>,
     /// Entry-relative offsets whose address is used as a value.
     escaped: BTreeSet<i64>,
 }
@@ -3116,9 +3136,17 @@ impl Frame {
     }
 
     pub(crate) fn new(function: &Function, sp: VarId) -> Self {
+        Self::without(function, sp, &HashSet::new())
+    }
+
+    /// The frame as [`new`](Self::new) finds it, but for the loads of
+    /// `ignored`: loads of stack slots whose value the text does not show
+    /// (`unshown_stack_loads`).
+    fn without(function: &Function, sp: VarId, ignored: &HashSet<ValueId>) -> Self {
         let mut frame = Self {
             sp,
             loaded: Vec::new(),
+            load_states: Vec::new(),
             escaped: BTreeSet::new(),
         };
         let escape = |frame: &mut Self, id: ValueId| {
@@ -3128,15 +3156,17 @@ impl Frame {
                 frame.escaped.insert(offset);
             }
         };
-        for value in &function.values {
+        for (id, value) in function.values.iter().enumerate() {
             match &value.op {
-                Op::Load { addr, .. } => {
+                Op::Load { mem, addr } if !ignored.contains(&(id as ValueId)) => {
                     if let Some(offset) = entry_stack_offset(function, *addr, sp) {
                         frame
                             .loaded
                             .push((offset, i64::from(value.bits.div_ceil(8))));
+                        frame.load_states.push(*mem);
                     }
                 }
+                Op::Load { .. } => {}
                 Op::Store { v, .. } => escape(&mut frame, *v),
                 Op::Call(site) => {
                     for arg in &site.args {
@@ -3156,6 +3186,27 @@ impl Frame {
         frame
     }
 
+    /// Whether `store`, of the slot at `offset`, only passes a call its
+    /// argument: no address in the slot is used as a value, and no load of
+    /// it may read what the store wrote (its memory state does not go back
+    /// to the store through stores, calls and joins). A load that reads the
+    /// slot before the store (a chained part of a function reading its
+    /// owner's frame, a slot reused for the arguments of a later call) is
+    /// no use of it.
+    fn passes_only(&self, function: &Function, store: ValueId, offset: i64, bytes: i64) -> bool {
+        let end = offset.saturating_add(bytes);
+        !self.escapes_slot(offset, bytes)
+            && !self
+                .loaded
+                .iter()
+                .zip(&self.load_states)
+                .any(|(&(start, width), &state)| {
+                    start < end
+                        && offset < start.saturating_add(width)
+                        && may_follow(function, self.sp, state, store, (start, width))
+                })
+    }
+
     /// Whether this slot is free of loads and escapes.
     fn is_outgoing(&self, offset: i64, bytes: i64) -> bool {
         let end = offset.saturating_add(bytes);
@@ -3165,6 +3216,155 @@ impl Frame {
             .any(|&(start, bytes)| start < end && offset < start.saturating_add(bytes))
             && !self.escapes_slot(offset, bytes)
     }
+}
+
+/// The loads of a stack slot of one of `frames` whose every use is an
+/// argument register of a call or tail call that `table` does not show as
+/// an argument.
+fn unshown_stack_loads(
+    function: &Function,
+    frames: &[(VarId, Frame)],
+    table: &CallTable,
+) -> HashSet<ValueId> {
+    let mut candidates: HashSet<ValueId> = function
+        .values
+        .iter()
+        .enumerate()
+        .filter(|(_, value)| match value.op {
+            Op::Load { addr, .. } => frames
+                .iter()
+                .any(|&(sp, _)| entry_stack_offset(function, addr, sp).is_some()),
+            _ => false,
+        })
+        .map(|(id, _)| id as ValueId)
+        .collect();
+    if candidates.is_empty() {
+        return candidates;
+    }
+    let shown = |call: Option<&u32>, id: ValueId| {
+        call.and_then(|&index| table.calls.get(index as usize))
+            .is_none_or(|call| call.args.iter().any(|arg| arg.value == id))
+    };
+    // Whether `site` uses `id` only as an argument register it does not show.
+    let unshown = |site: &CallSite, call: Option<&u32>, id: ValueId| {
+        !matches!(site.target, Target::Indirect { value } if value == id)
+            && !site.stack.contains(&id)
+            && site.mem != id
+            && !shown(call, id)
+    };
+    for (index, value) in function.values.iter().enumerate() {
+        let call = table.by_value.get(&(index as ValueId));
+        let site = match &value.op {
+            Op::Call(site) => Some(site),
+            _ => None,
+        };
+        value.op.for_each_operand(|operand| {
+            if candidates.contains(&operand)
+                && !site.is_some_and(|site| unshown(site, call, operand))
+            {
+                candidates.remove(&operand);
+            }
+        });
+    }
+    for (index, block) in function.blocks.iter().enumerate() {
+        let call = table.by_block.get(&(index as BlockId));
+        let site = match &block.term {
+            Terminator::TailCall { site, values } => Some((site, values)),
+            _ => None,
+        };
+        block.term.for_each_operand(|operand| {
+            if candidates.contains(&operand)
+                && !site.is_some_and(|(site, values)| {
+                    unshown(site, call, operand)
+                        && !values.iter().any(|&(_, value)| value == operand)
+                })
+            {
+                candidates.remove(&operand);
+            }
+        });
+    }
+    candidates
+}
+
+/// Whether a call of `table` shows one of `values` as an argument.
+fn shows_any(table: &CallTable, values: &HashSet<ValueId>) -> bool {
+    table
+        .calls
+        .iter()
+        .any(|call| call.args.iter().any(|arg| values.contains(&arg.value)))
+}
+
+/// The 128-bit stores that write two whole stack argument slots of a later
+/// ordinary call under System V or Microsoft x64, found as `stack_slots`
+/// finds a call's stores: from the call's memory state back, in the slots
+/// the function itself neither reads nor takes the address of. The slots
+/// are 8 bytes by the convention, so the store is the two slot values
+/// (`wide_stores::split`).
+pub(crate) fn wide_argument_stores(function: &Function) -> HashSet<ValueId> {
+    let mut found = HashSet::new();
+    let mut frames: Vec<(VarId, Frame)> = Vec::new();
+    for block in &function.blocks {
+        for &id in &block.body {
+            let Op::Call(site) = &function.value(id).op else {
+                continue;
+            };
+            let Some(convention) = site.convention.filter(|convention| {
+                matches!(
+                    convention,
+                    CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+                )
+            }) else {
+                continue;
+            };
+            let (Some(sp), Some(base)) = (
+                stack_pointer(convention).and_then(|root| register(function, root)),
+                outgoing_stack_base(convention),
+            ) else {
+                continue;
+            };
+            let position = match frames.iter().position(|(known, _)| *known == sp) {
+                Some(position) => position,
+                None => {
+                    frames.push((sp, Frame::new(function, sp)));
+                    frames.len() - 1
+                }
+            };
+            let frame = &frames[position].1;
+            let Some(sp_at_call) = site
+                .args
+                .iter()
+                .find(|arg| arg.loc == ArgLoc::Register(sp))
+                .and_then(|arg| entry_stack_offset(function, arg.value, sp))
+            else {
+                continue;
+            };
+            let end = 8 * MAX_STACK_ARGUMENTS as i64;
+            let mut memory = site.mem;
+            for _ in 0..MAX_STORE_WALK {
+                let Some(Op::Store { mem_in, addr, v }) =
+                    function.values.get(memory as usize).map(|value| &value.op)
+                else {
+                    break;
+                };
+                // A register's entry value stored whole is a save of it.
+                if function.value(*v).bits == 128
+                    && !matches!(function.value(*v).op, Op::LiveIn(_))
+                    && let Some(offset) = entry_stack_offset(function, *addr, sp)
+                {
+                    let relative = offset.wrapping_sub(sp_at_call).wrapping_sub(base);
+                    if relative >= 0
+                        && relative % 8 == 0
+                        && relative + 16 <= end
+                        && frame.is_outgoing(offset, 16)
+                    {
+                        found.insert(memory);
+                    }
+                }
+                memory = *mem_in;
+            }
+        }
+    }
+    found
 }
 
 /// The return register of a convention that passes nothing in it.
@@ -3458,6 +3658,65 @@ fn read_arguments(
         });
     }
     Some(args)
+}
+
+/// The stack arguments of a direct call whose register arguments are its
+/// callee's own reads, all of them (`read_arguments`): the slots its callee
+/// loads, in order, each what the caller stored there, up to the last slot
+/// it loads. A slot the caller's stores do not show ends them; the call
+/// then does not show a stack argument its callee loads, and the function
+/// says so (`pipeline::dropped_stack_arguments`). A tail call's stack
+/// arguments are read where the jump is (`tail_stack_arguments`).
+fn read_stack_arguments(
+    function: &Function,
+    site: &CallSite,
+    frame: Option<&Frame>,
+    convention: CallConvention,
+    callees: &dyn CalleeSource,
+) -> Vec<RecoveredArg> {
+    let mut args = Vec::new();
+    if !matches!(
+        convention,
+        CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+    ) || !matches!(site.target, Target::Direct { .. })
+    {
+        return args;
+    }
+    let (Some(address), Some(base)) = (
+        reads_address(function, site, convention),
+        outgoing_stack_base(convention),
+    ) else {
+        return args;
+    };
+    let reads = callees
+        .stack_argument_reads(address, convention)
+        .unwrap_or(0);
+    let wanted = (u32::BITS - reads.leading_zeros()) as usize;
+    if wanted == 0 {
+        return args;
+    }
+    let Some(slots) = stack_slots(function, site, frame, convention, wanted, false) else {
+        return args;
+    };
+    let slot_bytes = stack_argument_slot_bytes(convention);
+    for (index, slot) in slots.iter().enumerate() {
+        let Some(value) = slot else {
+            break;
+        };
+        args.push(RecoveredArg {
+            place: ArgPlace::Stack {
+                offset: (base + slot_bytes * index as i64) as u32,
+            },
+            float: None,
+            value: *value,
+            confidence: if reads & (1 << index) != 0 {
+                Confidence::Medium
+            } else {
+                Confidence::Low
+            },
+        });
+    }
+    args
 }
 
 /// The argument a register holds when the function set only its low bits
@@ -4004,6 +4263,10 @@ fn ordered_arguments(
     {
         if let Some((_, most)) = bounds {
             args.truncate(most);
+        } else if args.len() == registers.len() && !tail {
+            args.extend(read_stack_arguments(
+                function, site, frame, convention, callees,
+            ));
         }
         return (args, Source::Summary);
     }
@@ -4130,57 +4393,206 @@ fn stack_slots(
         .find(|arg| arg.loc == ArgLoc::Register(frame.sp))
         .and_then(|arg| entry_stack_offset(function, arg.value, frame.sp))?;
     // Walk the stores that lead to the call's memory state. The walk ends
-    // at the previous call, at a join, or at anything else that is not a
-    // store: beyond it a slot's content is not known to be for this call.
-    let mut slots: Vec<Option<ValueId>> = vec![None; wanted.min(MAX_STACK_ARGUMENTS)];
-    // Slots a later store wrote in a way not read as one slot value (wider
-    // than a slot, or not aligned to one): an older store to them is
-    // overwritten, so they stay unknown.
-    let mut covered = vec![false; slots.len()];
-    let slot_bytes = stack_argument_slot_bytes(convention);
-    let max_offset = slot_bytes * slots.len() as i64;
-    let mut memory = site.mem;
-    for _ in 0..MAX_STORE_WALK {
-        let Some(Op::Store { mem_in, addr, v }) =
-            function.values.get(memory as usize).map(|value| &value.op)
-        else {
-            break;
+    // at the previous call, or at anything else that is not a store or a
+    // join: beyond it a slot's content is not known to be for this call.
+    let wanted = wanted.min(MAX_STACK_ARGUMENTS);
+    let mut walk = SlotWalk {
+        function,
+        frame,
+        mips_o32,
+        relative_to: sp_at_call.wrapping_add(base),
+        slot_bytes: stack_argument_slot_bytes(convention),
+        budget: MAX_STORE_WALK,
+        joins: Vec::new(),
+    };
+    let (slots, _) = walk.walk(site.mem, vec![None; wanted], vec![false; wanted]);
+    Some(slots)
+}
+
+/// Whether a load of the `bytes` (entry offset and width) in memory state
+/// `state` may read what `store` wrote: walking back from it through
+/// stores, calls and joins reaches the store without passing a store that
+/// writes all of those bytes again. Anything else that makes a memory
+/// state, or a walk past its bound, may.
+fn may_follow(
+    function: &Function,
+    sp: VarId,
+    state: ValueId,
+    store: ValueId,
+    bytes: (i64, i64),
+) -> bool {
+    /// Memory states visited at most.
+    const MAX_STATES: usize = 4096;
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    let mut work = vec![state];
+    while let Some(id) = work.pop() {
+        if id == store {
+            return true;
+        }
+        if !seen.insert(id) {
+            continue;
+        }
+        if seen.len() > MAX_STATES {
+            return true;
+        }
+        let Some(value) = function.values.get(id as usize) else {
+            return true;
         };
-        if let Some(offset) = entry_stack_offset(function, *addr, frame.sp) {
-            let relative = offset.wrapping_sub(sp_at_call).wrapping_sub(base);
-            let bits = function.value(*v).bits;
-            let aligned = relative % slot_bytes == 0;
-            if mips_o32 && (!aligned || bits != 32) {
-                // A partial or crossing write can supersede an older word.
-                if relative < max_offset && relative.saturating_add(i64::from(bits.div_ceil(8))) > 0
-                {
-                    break;
-                }
-            } else if relative >= 0 && aligned && bits <= 64 {
-                let slot = (relative / slot_bytes) as usize;
-                if slot < slots.len()
-                    && slots[slot].is_none()
-                    && !covered[slot]
-                    && frame.is_outgoing(offset, slot_bytes)
-                {
-                    slots[slot] = Some(*v);
-                }
-            } else if !mips_o32 {
-                let end = relative.saturating_add(i64::from(bits.div_ceil(8)));
-                for (slot, covered) in covered.iter_mut().enumerate() {
-                    let start = slot_bytes * slot as i64;
-                    if relative < start + slot_bytes && end > start {
-                        *covered = true;
-                    }
+        match &value.op {
+            Op::Store { mem_in, addr, v } => {
+                let width = i64::from(function.value(*v).bits.div_ceil(8));
+                let rewrites = entry_stack_offset(function, *addr, sp).is_some_and(|offset| {
+                    offset <= bytes.0 && offset.saturating_add(width) >= bytes.0 + bytes.1
+                });
+                if !rewrites {
+                    work.push(*mem_in);
                 }
             }
-        } else if mips_o32 {
-            // An unproved address could change any earlier stack argument.
-            break;
+            Op::Call(site) => work.push(site.mem),
+            Op::CallResult {
+                call,
+                loc: RetLoc::Memory(_),
+            } => work.push(*call),
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            Op::LiveIn(_) => {}
+            _ => return true,
         }
-        memory = *mem_in;
     }
-    Some(slots)
+    false
+}
+
+/// Joins of memory states a slot walk looks through, nested.
+const MAX_SLOT_JOINS: usize = 4;
+
+/// The walk of [`stack_slots`] back from a call's memory state.
+struct SlotWalk<'a> {
+    function: &'a Function,
+    frame: &'a Frame,
+    mips_o32: bool,
+    /// The entry offset of the first stack argument slot.
+    relative_to: i64,
+    slot_bytes: i64,
+    /// Memory states left to visit, over every path.
+    budget: usize,
+    /// The joins on the path walked: a loop back to one is no store.
+    joins: Vec<ValueId>,
+}
+
+impl SlotWalk<'_> {
+    /// The slots as the stores before `memory` leave them, given those a
+    /// later store wrote (`slots`) or overwrote in a way not read as one
+    /// slot value (`covered`). At a join of memory states (not under MIPS
+    /// O32) a slot is known where every path into it stores the same value
+    /// there: the same value, or equal constants.
+    fn walk(
+        &mut self,
+        mut memory: ValueId,
+        mut slots: Vec<Option<ValueId>>,
+        mut covered: Vec<bool>,
+    ) -> (Vec<Option<ValueId>>, Vec<bool>) {
+        let function = self.function;
+        let max_offset = self.slot_bytes * slots.len() as i64;
+        loop {
+            if self.budget == 0 {
+                break;
+            }
+            self.budget -= 1;
+            let op = function.values.get(memory as usize).map(|value| &value.op);
+            if let Some(Op::Phi { inputs, .. }) = op
+                && !self.mips_o32
+                && function.value(memory).class == Class::Mem
+            {
+                if self.joins.len() >= MAX_SLOT_JOINS || self.joins.contains(&memory) {
+                    break;
+                }
+                let open = |slots: &[Option<ValueId>], covered: &[bool]| {
+                    slots
+                        .iter()
+                        .zip(covered)
+                        .any(|(slot, covered)| slot.is_none() && !covered)
+                };
+                if !open(&slots, &covered) {
+                    break;
+                }
+                self.joins.push(memory);
+                let mut merged: Option<(Vec<Option<ValueId>>, Vec<bool>)> = None;
+                for &(_, input) in inputs.iter() {
+                    let found = self.walk(input, slots.clone(), covered.clone());
+                    merged = Some(match merged {
+                        None => found,
+                        Some((known, known_covered)) => {
+                            let slots = known
+                                .iter()
+                                .zip(&found.0)
+                                .map(|(&a, &b)| match (a, b) {
+                                    (Some(a), Some(b)) if same_value(function, a, b) => Some(a),
+                                    _ => None,
+                                })
+                                .collect();
+                            let covered = known_covered
+                                .iter()
+                                .zip(&found.1)
+                                .map(|(&a, &b)| a || b)
+                                .collect();
+                            (slots, covered)
+                        }
+                    });
+                }
+                self.joins.pop();
+                return merged.unwrap_or((slots, covered));
+            }
+            let Some(Op::Store { mem_in, addr, v }) = op else {
+                break;
+            };
+            if let Some(offset) = entry_stack_offset(function, *addr, self.frame.sp) {
+                let relative = offset.wrapping_sub(self.relative_to);
+                let bits = function.value(*v).bits;
+                let aligned = relative % self.slot_bytes == 0;
+                if self.mips_o32 && (!aligned || bits != 32) {
+                    // A partial or crossing write can supersede an older word.
+                    if relative < max_offset
+                        && relative.saturating_add(i64::from(bits.div_ceil(8))) > 0
+                    {
+                        break;
+                    }
+                } else if relative >= 0 && aligned && bits <= 64 {
+                    let slot = (relative / self.slot_bytes) as usize;
+                    if slot < slots.len()
+                        && slots[slot].is_none()
+                        && !covered[slot]
+                        && self
+                            .frame
+                            .passes_only(function, memory, offset, self.slot_bytes)
+                    {
+                        slots[slot] = Some(*v);
+                    }
+                } else if !self.mips_o32 {
+                    let end = relative.saturating_add(i64::from(bits.div_ceil(8)));
+                    for (slot, covered) in covered.iter_mut().enumerate() {
+                        let start = self.slot_bytes * slot as i64;
+                        if relative < start + self.slot_bytes && end > start {
+                            *covered = true;
+                        }
+                    }
+                }
+            } else if self.mips_o32 {
+                // An unproved address could change any earlier stack argument.
+                break;
+            }
+            memory = *mem_in;
+        }
+        (slots, covered)
+    }
+}
+
+/// Whether two values are the same: one value, or constants of one width
+/// and value.
+fn same_value(function: &Function, a: ValueId, b: ValueId) -> bool {
+    if a == b {
+        return true;
+    }
+    let (a, b) = (function.value(a), function.value(b));
+    matches!((&a.op, &b.op), (Op::Const(x), Op::Const(y)) if x == y) && a.bits == b.bits
 }
 
 fn describe(
@@ -4520,6 +4932,8 @@ fn describe(
         }),
         incomplete_arguments,
         hide_arguments,
+        prototyped: prototype.is_some(),
+        float_unshown: false,
         show_objc_receiver,
         result: None,
         tail,
@@ -4776,7 +5190,6 @@ pub(super) fn recover_with_objc_arc(
     carry_through_loads: bool,
     guard_dispatch: bool,
 ) -> CallTable {
-    let mut table = CallTable::default();
     let mut frames: Vec<(VarId, Frame)> = Vec::new();
     let mut frame_for = |convention: Option<CallConvention>| -> Option<usize> {
         let sp = register(function, stack_pointer(convention?)?)?;
@@ -4814,38 +5227,63 @@ pub(super) fn recover_with_objc_arc(
         .filter(|(value, ..)| value.is_some())
         .map(|&(_, _, instruction, ..)| instruction)
         .collect();
-    for (value, block, instruction, site, frame) in sites {
-        let frame = frame.map(|index| &frames[index].1);
-        let reach = value.and_then(|id| further.get(&id).copied()).unwrap_or(0);
-        let call = describe(
-            function,
-            site,
-            instruction,
-            callees,
-            frame,
-            value.is_none(),
-            reach,
-            &calls_at,
-            if value.is_some() {
-                function
-                    .insns
-                    .get(instruction as usize)
-                    .and_then(|insn| objc_arc_calls.get(&insn.address))
-                    .copied()
-            } else {
-                None
-            },
-            explicit_call_arguments,
-            arc_contracts,
-            guard_dispatch,
-        );
-        let index = table.calls.len() as u32;
-        match value {
-            Some(id) => table.by_value.insert(id, index),
-            None => table.by_block.insert(block, index),
-        };
-        table.calls.push(call);
-    }
+    let describe_all = |frames: &[(VarId, Frame)]| {
+        let mut table = CallTable::default();
+        for &(value, block, instruction, site, frame) in &sites {
+            let frame = frame.map(|index| &frames[index].1);
+            let reach = value.and_then(|id| further.get(&id).copied()).unwrap_or(0);
+            let call = describe(
+                function,
+                site,
+                instruction,
+                callees,
+                frame,
+                value.is_none(),
+                reach,
+                &calls_at,
+                if value.is_some() {
+                    function
+                        .insns
+                        .get(instruction as usize)
+                        .and_then(|insn| objc_arc_calls.get(&insn.address))
+                        .copied()
+                } else {
+                    None
+                },
+                explicit_call_arguments,
+                arc_contracts,
+                guard_dispatch,
+            );
+            let index = table.calls.len() as u32;
+            match value {
+                Some(id) => table.by_value.insert(id, index),
+                None => table.by_block.insert(block, index),
+            };
+            table.calls.push(call);
+        }
+        table
+    };
+    let first = describe_all(&frames);
+    // A load of a stack slot whose value only stays in an argument
+    // register of later calls that do not take it (the `pop` with which
+    // GCC drops the arguments it pushed) is no read of the slot: the
+    // frame is found again without such loads, and the calls with it,
+    // unless one of them then takes the value.
+    let ignored = unshown_stack_loads(function, &frames, &first);
+    let mut table = if ignored.is_empty() {
+        first
+    } else {
+        let again: Vec<(VarId, Frame)> = frames
+            .iter()
+            .map(|&(sp, _)| (sp, Frame::without(function, sp, &ignored)))
+            .collect();
+        let second = describe_all(&again);
+        if shows_any(&second, &ignored) {
+            first
+        } else {
+            second
+        }
+    };
     for (index, value) in function.values.iter().enumerate() {
         if let Op::CallResult {
             call,

@@ -2385,6 +2385,379 @@ fn system_v_stack_arguments_the_callee_loads_are_not_marked() {
     assert!(printed.contains("sub_9000(1, 2, 3)"), "{printed}");
 }
 
+/// `sub_9000(1, 2, 3, 4, slot)` under Microsoft x64 after a branch whose
+/// two arms store `left` and `right` in the fifth argument's slot.
+fn joined_slot_call(left: u64, right: u64) -> FunctionIr {
+    use crate::decompile::ssa_build::tests::{block, branch, compare, function};
+    function(vec![
+        block(
+            0,
+            &[3, 0x30],
+            vec![
+                adjust("rsp", -0x38),
+                compare(read("rcx"), constant(0)),
+                branch(0x30, Some("e")),
+            ],
+        ),
+        block(
+            3,
+            &[0x40],
+            vec![
+                store(based("rsp", 0x20), constant(left)),
+                branch(0x40, None),
+            ],
+        ),
+        block(
+            0x30,
+            &[0x40],
+            vec![
+                store(based("rsp", 0x20), constant(right)),
+                branch(0x40, None),
+            ],
+        ),
+        block(
+            0x40,
+            &[],
+            vec![
+                set("r9", 4),
+                set("r8", 3),
+                set("rdx", 2),
+                set("rcx", 1),
+                call(CallConvention::MicrosoftX64, None),
+                adjust("rsp", 0x38),
+                ret(),
+            ],
+        ),
+    ])
+}
+
+#[test]
+fn a_stack_argument_every_path_stores_alike_is_shown() {
+    let decompiled = |ir: FunctionIr| {
+        native_with(
+            ir,
+            "pe",
+            &StackReads {
+                stack: 0b1,
+                registers: 0b1111,
+            },
+        )
+    };
+    let dropped = |output: &crate::decompile::pipeline::Output| {
+        output.decompilation.unknowns.iter().any(|unknown| {
+            unknown
+                .reason
+                .starts_with("stack argument of a call is not rendered")
+        })
+    };
+    let output = decompiled(joined_slot_call(5, 5));
+    let printed = text(&output);
+    assert!(printed.contains("sub_9000(1, 2, 3, 4, 5)"), "{printed}");
+    assert!(!dropped(&output), "{printed}");
+    // Different values on the two paths: no one value is the argument.
+    let output = decompiled(joined_slot_call(5, 6));
+    let printed = text(&output);
+    assert!(!printed.contains("sub_9000(1, 2, 3, 4, 5)"), "{printed}");
+    assert!(dropped(&output), "{printed}");
+}
+
+/// `sub_9000(1, 2, 3, 4, 5)` under Microsoft x64, then a load of the
+/// fifth argument's slot into RAX, after a store of 9 there when
+/// `rewrite`.
+fn slot_reused_call(rewrite: bool) -> FunctionIr {
+    let mut effects = vec![
+        adjust("rsp", -0x38),
+        store(based("rsp", 0x20), constant(5)),
+        set("r9", 4),
+        set("r8", 3),
+        set("rdx", 2),
+        set("rcx", 1),
+        call(CallConvention::MicrosoftX64, None),
+    ];
+    if rewrite {
+        effects.push(store(based("rsp", 0x20), constant(9)));
+    }
+    effects.extend([
+        write("rax", load(based("rsp", 0x20))),
+        adjust("rsp", 0x38),
+        ret(),
+    ]);
+    program(effects)
+}
+
+#[test]
+fn a_call_handing_on_its_registers_takes_the_stack_slots_its_callee_loads() {
+    // The wrapper sets no register and stores the fifth argument: the
+    // callee reads the four registers and loads that slot.
+    let ir = || {
+        program(vec![
+            adjust("rsp", -0x38),
+            store(based("rsp", 0x20), constant(5)),
+            call(CallConvention::MicrosoftX64, None),
+            adjust("rsp", 0x38),
+            ret(),
+        ])
+    };
+    let printed = text(&native_with(
+        ir(),
+        "pe",
+        &StackReads {
+            stack: 0b1,
+            registers: 0b1111,
+        },
+    ));
+    assert!(
+        printed.contains("sub_9000(rcx, rdx, r8, r9, 5)"),
+        "{printed}"
+    );
+    // A callee that loads no stack slot takes none.
+    let printed = text(&native_with(
+        ir(),
+        "pe",
+        &StackReads {
+            stack: 0,
+            registers: 0b1111,
+        },
+    ));
+    assert!(printed.contains("sub_9000(rcx, rdx, r8, r9)"), "{printed}");
+}
+
+#[test]
+fn a_slot_loaded_only_after_it_is_written_again_is_an_argument() {
+    let decompiled = |ir: FunctionIr| {
+        native_with(
+            ir,
+            "pe",
+            &StackReads {
+                stack: 0b1,
+                registers: 0b1111,
+            },
+        )
+    };
+    let dropped = |output: &crate::decompile::pipeline::Output| {
+        output.decompilation.unknowns.iter().any(|unknown| {
+            unknown
+                .reason
+                .starts_with("stack argument of a call is not rendered")
+        })
+    };
+    let output = decompiled(slot_reused_call(true));
+    let printed = text(&output);
+    assert!(printed.contains("sub_9000(1, 2, 3, 4, 5)"), "{printed}");
+    assert!(!dropped(&output), "{printed}");
+    // The load may read the 5 the call's argument store left: the store
+    // is the function's own, and the call is flagged.
+    let output = decompiled(slot_reused_call(false));
+    let printed = text(&output);
+    assert!(!printed.contains("sub_9000(1, 2, 3, 4, 5)"), "{printed}");
+    assert!(dropped(&output), "{printed}");
+}
+
+/// Two System V calls `sub_9000(1, 2, 3, 4, 5, 6, 7)` whose seventh
+/// argument is pushed, each followed by the two `pop`s GCC drops the
+/// pushed slot and its padding with. The second call sets RCX again
+/// unless `keep_rcx`, which leaves it the first call's popped slot.
+fn sysv_pushed_calls(keep_rcx: bool) -> FunctionIr {
+    let mut effects = Vec::new();
+    for second in [false, true] {
+        effects.extend([
+            adjust("rsp", -8),
+            adjust("rsp", -8),
+            store(based("rsp", 0), constant(7)),
+            set("r9", 6),
+            set("r8", 5),
+        ]);
+        if !(second && keep_rcx) {
+            effects.push(set("rcx", 4));
+        }
+        effects.extend([
+            set("rdx", 3),
+            set("rsi", 2),
+            set("rdi", 1),
+            call(CallConvention::SysvAmd64, None),
+            write("rcx", load(based("rsp", 0))),
+            adjust("rsp", 8),
+            write("rsi", load(based("rsp", 0))),
+            adjust("rsp", 8),
+        ]);
+    }
+    effects.push(ret());
+    program(effects)
+}
+
+#[test]
+fn a_pushed_stack_argument_popped_into_an_unused_register_is_shown() {
+    let dropped = |output: &crate::decompile::pipeline::Output| {
+        output.decompilation.unknowns.iter().any(|unknown| {
+            unknown
+                .reason
+                .starts_with("stack argument of a call is not rendered")
+        })
+    };
+    let decompiled = |ir: FunctionIr| {
+        native_with(
+            ir,
+            "elf",
+            &StackReads {
+                stack: 0b1,
+                registers: 0b11_1111,
+            },
+        )
+    };
+    let output = decompiled(sysv_pushed_calls(false));
+    let printed = text(&output);
+    assert_eq!(
+        printed.matches("sub_9000(1, 2, 3, 4, 5, 6, 7)").count(),
+        2,
+        "{printed}"
+    );
+    assert!(!dropped(&output), "{printed}");
+    // The first popped slot is RCX at the second call, which takes it:
+    // that load reads the slot, so the store stays a store and the first
+    // call is flagged for the argument it does not show.
+    let output = decompiled(sysv_pushed_calls(true));
+    let printed = text(&output);
+    assert!(printed.contains("= 7;"), "{printed}");
+    assert!(dropped(&output), "{printed}");
+}
+
+/// 0x9000 is a PLT entry or import of a function the image does not
+/// define: nothing says what it takes. The function decompiled (at 0)
+/// reads XMM0's entry value as a number when the field says so.
+struct Unbound(bool);
+
+impl CalleeSource for Unbound {
+    fn unbound_import(&self, address: u64) -> bool {
+        address == 0x9000
+    }
+
+    fn argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
+        (address == 0 && self.0).then_some(1 << crate::decompile::callee_reads::FLOAT_READS_SHIFT)
+    }
+}
+
+/// The addresses at which `output` says a call may take a floating-point
+/// argument the function received.
+fn float_passthroughs(output: &crate::decompile::pipeline::Output) -> Vec<Option<u64>> {
+    output
+        .decompilation
+        .unknowns
+        .iter()
+        .filter(|unknown| {
+            unknown.reason.starts_with(
+                "a call of a function with no known prototype may take a floating-point argument",
+            )
+        })
+        .map(|unknown| unknown.address)
+        .collect()
+}
+
+#[test]
+fn a_call_of_an_unknown_import_may_take_the_received_xmm0_under_system_v() {
+    const CLAUSE: &str = "a call of a function with no known prototype may also take a floating-point argument this function received";
+    let decompiled = |effects: Vec<Effect>| native_with(program(effects), "elf", &Unbound(false));
+    let reading = |effects: Vec<Effect>| native_with(program(effects), "elf", &Unbound(true));
+    // f(a, x) { g(a + 1, x); }: XMM0 still holds what f received, and the
+    // call shows only RDI. Nothing says f received a float: the text says
+    // the call may take one.
+    let output = decompiled(vec![
+        write("rdi", add(read("rdi"), constant(1))),
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    let printed = text(&output);
+    assert!(float_passthroughs(&output).is_empty(), "{printed}");
+    assert!(printed.contains(CLAUSE), "{printed}");
+    // f reads XMM0 itself as a number, so it received a float there,
+    // which the call may take as well: partial.
+    let output = reading(vec![
+        store(based("rsp", -0x10), read("xmm0")),
+        write("rdi", add(read("rdi"), constant(1))),
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    assert_eq!(
+        float_passthroughs(&output),
+        vec![Some(0x1002)],
+        "{}",
+        text(&output)
+    );
+    // XMM0 written before the call is the function's own value, which a
+    // call shows where it passes it.
+    let output = decompiled(vec![
+        write("xmm0", constant(0)),
+        write("rdi", add(read("rdi"), constant(1))),
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    let printed = text(&output);
+    assert!(float_passthroughs(&output).is_empty(), "{printed}");
+    assert!(!printed.contains(CLAUSE), "{printed}");
+    // After an earlier call XMM0 no longer holds what the function
+    // received: only the first call may take it.
+    let output = reading(vec![
+        store(based("rsp", -0x10), read("xmm0")),
+        write("rdi", add(read("rdi"), constant(1))),
+        call(CallConvention::SysvAmd64, None),
+        write("rdi", constant(2)),
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    assert_eq!(
+        float_passthroughs(&output),
+        vec![Some(0x1002)],
+        "{}",
+        text(&output)
+    );
+    // A function of the image the call reaches is no unknown import.
+    let output = native_with(
+        program(vec![
+            write("rdi", add(read("rdi"), constant(1))),
+            call(CallConvention::SysvAmd64, None),
+            ret(),
+        ]),
+        "elf",
+        &NoCallees,
+    );
+    let printed = text(&output);
+    assert!(float_passthroughs(&output).is_empty(), "{printed}");
+    assert!(!printed.contains(CLAUSE), "{printed}");
+}
+
+#[test]
+fn a_call_of_an_unknown_import_may_take_the_received_float_of_a_handed_position() {
+    let decompiled = |effects: Vec<Effect>| native_with(program(effects), "pe", &Unbound(false));
+    // f(x, b) { return g(x, b + 1); } with x a double: RCX only reaches
+    // the call, and XMM0 is untouched, so the first argument may be XMM0.
+    let output = decompiled(vec![
+        write("rdx", add(read("rdx"), constant(1))),
+        call(CallConvention::MicrosoftX64, None),
+        ret(),
+    ]);
+    assert_eq!(
+        float_passthroughs(&output),
+        vec![Some(0x1001)],
+        "{}",
+        text(&output)
+    );
+    // The function uses RCX itself: it received an integer there.
+    let output = decompiled(vec![
+        store(based("rsp", 8), read("rcx")),
+        write("rdx", add(read("rdx"), constant(1))),
+        call(CallConvention::MicrosoftX64, None),
+        ret(),
+    ]);
+    assert!(float_passthroughs(&output).is_empty(), "{}", text(&output));
+    // Every shown argument is a value the function computed.
+    let output = decompiled(vec![
+        write("rcx", constant(1)),
+        write("rdx", add(read("rdx"), constant(1))),
+        call(CallConvention::MicrosoftX64, None),
+        ret(),
+    ]);
+    assert!(float_passthroughs(&output).is_empty(), "{}", text(&output));
+}
+
 fn pe_tail_jump_alone() -> FunctionIr {
     use crate::decompile::ssa_build::tests::{block, branch, function};
     // jmp 0x9000, a function start: the wrapper sets nothing.

@@ -490,6 +490,9 @@ pub(crate) fn issue_reason(kind: IssueKind) -> &'static str {
         IssueKind::FloatCallArgumentNotRendered => "floating-point call argument is not rendered",
         IssueKind::StackArgumentNotRendered => "stack argument of a tail call is not rendered",
         IssueKind::CallStackArgumentNotRendered => "stack argument of a call is not rendered",
+        IssueKind::UnknownFloatArgument => {
+            "a call of a function with no known prototype may take a floating-point argument this function received"
+        }
         IssueKind::ExceptionDirectoryNotRead => {
             "the image's exception directory is not read: a language handler of this function is not known"
         }

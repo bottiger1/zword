@@ -69,6 +69,35 @@ fn stack_parameters_are_the_slots_loaded_and_never_stored() {
 }
 
 #[test]
+fn a_stack_slot_loaded_before_the_function_stores_to_it_is_a_parameter() {
+    // sub rsp, 0x28; the fifth parameter (entry RSP + 0x28) is loaded,
+    // then the slot is reused; a store to the sixth's slot (+ 0x30) before
+    // its load leaves it no parameter.
+    let adjust = |by: i64| write("rsp", add(read("rsp"), constant(by as u64)));
+    let ir = program(vec![
+        adjust(-0x28),
+        write("rax", load(based("rsp", 0x50))),
+        store(based("rsp", 0x50), constant(0)),
+        store(based("rsp", 0x58), constant(0)),
+        write("rdx", load(based("rsp", 0x58))),
+        adjust(0x28),
+        ret(),
+    ]);
+    let found = reads(&ir, CallConvention::MicrosoftX64);
+    assert_eq!((found.stack, found.stack_stored), (0b1, 0b11));
+    // A store to other bytes before the load does not hide it.
+    let ir = program(vec![
+        adjust(-0x28),
+        store(based("rsp", 0x58), constant(0)),
+        write("rax", load(based("rsp", 0x50))),
+        store(based("rsp", 0x50), constant(0)),
+        adjust(0x28),
+        ret(),
+    ]);
+    assert_eq!(reads(&ir, CallConvention::MicrosoftX64).stack, 0b1);
+}
+
+#[test]
 fn registers_read_before_written_are_read() {
     // rax = rcx + r8: the first and third Microsoft x64 argument registers.
     let ir = program(vec![write("rax", add(read("rcx"), read("r8"))), ret()]);
@@ -200,6 +229,61 @@ fn a_spill_of_an_argument_register_is_a_read() {
     // mov [rsp+8], rcx: the home-space spill MSVC writes for a parameter.
     let ir = program(vec![store(based("rsp", 8), read("rcx")), ret()]);
     assert_eq!(reads(&ir, CallConvention::MicrosoftX64).direct, 0b0001);
+}
+
+#[test]
+fn a_register_handed_in_another_position_is_read_where_that_position_is() {
+    // mov r8, rdx; mov edx, 2; call 0x9000: RDX's entry value
+    // goes in as the third argument, after a new second one.
+    let ir = program(vec![
+        write("r8", read("rdx")),
+        write("rdx", constant(2)),
+        call(CallConvention::MicrosoftX64, None),
+        ret(),
+    ]);
+    let found = reads(&ir, CallConvention::MicrosoftX64);
+    assert_eq!(found.direct, 0);
+    assert_eq!(found.moved, vec![(0x9000, 0b0010, 0b0100)]);
+    // RDX counts when the destination reads R8, and only then.
+    assert_eq!(found.resolve(|_| Some(0b0100)), 0b0010);
+    assert_eq!(found.resolve(|_| Some(0b1011)) & 0b0010, 0);
+    assert_eq!(found.resolve(|_| None), 0);
+}
+
+#[test]
+fn moved_registers_are_followed_through_chains() {
+    // A hands its RDX to B as R8; B hands its R8 to C in place; C reads
+    // R8. RDX is read from A, R8 from B.
+    let table = |address: u64| match address {
+        0xa => Some(BodyReads {
+            moved: vec![(0xb, 0b0010, 0b0100)],
+            ..BodyReads::default()
+        }),
+        0xb => Some(BodyReads {
+            forwarded: vec![(0xc, 0b0100)],
+            ..BodyReads::default()
+        }),
+        0xc => Some(BodyReads {
+            direct: 0b0100,
+            ..BodyReads::default()
+        }),
+        _ => None,
+    };
+    assert_eq!(resolve_reads(0xa, table), Some(0b0010));
+    assert_eq!(resolve_reads(0xb, table), Some(0b0100));
+    // A destination that does not read the position adds nothing.
+    let table = |address: u64| match address {
+        0xa => Some(BodyReads {
+            moved: vec![(0xb, 0b0010, 0b0100)],
+            ..BodyReads::default()
+        }),
+        0xb => Some(BodyReads {
+            direct: 0b0011,
+            ..BodyReads::default()
+        }),
+        _ => None,
+    };
+    assert_eq!(resolve_reads(0xa, table), Some(0));
 }
 
 #[test]
