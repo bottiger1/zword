@@ -63,6 +63,12 @@ pub const MAX_BASES: usize = 64;
 pub const MAX_NAME_BYTES: usize = 1024;
 /// Relocations of an ELF image read.
 const MAX_RELOCATIONS: usize = 4_000_000;
+/// Vtable slots listed per function in [`ClassModel::slot_functions`]: a
+/// list this long may leave some out.
+pub const MAX_HELD: usize = 64;
+/// Code and data bytes read for the references to the functions vtables
+/// hold ([`entered_elsewhere`]).
+const MAX_SCAN_BYTES: u64 = 512 * 1024 * 1024;
 /// Binary models one process keeps.
 const MAX_CACHED_MODELS: usize = 8;
 const READ_WINDOW: usize = 64 * 1024;
@@ -207,6 +213,11 @@ pub struct ClassModel {
     pub base_only: usize,
     /// An image format or architecture whose RTTI is not read.
     pub unsupported: Option<String>,
+    /// The functions vtable slots hold that something other than a vtable
+    /// slot may enter or name ([`entered_elsewhere`]): a code or data
+    /// reference, or a symbol that is not a member of the class the
+    /// vtables give it. `None` when the image was not read whole for them.
+    pub entered_elsewhere: Option<BTreeSet<u64>>,
 }
 
 impl ClassModel {
@@ -224,6 +235,7 @@ impl ClassModel {
             stores_read: false,
             base_only: 0,
             unsupported: None,
+            entered_elsewhere: None,
         }
     }
 
@@ -354,7 +366,7 @@ impl ClassModel {
             for (slot, target) in table.slots.iter().enumerate() {
                 if let SlotTarget::Code(function) = target {
                     let held = self.slot_functions.entry(*function).or_default();
-                    if held.len() < 64 {
+                    if held.len() < MAX_HELD {
                         held.push((index, slot));
                     }
                 }
@@ -641,6 +653,19 @@ impl Data {
 pub(crate) fn elf_symbol_relocations(
     image: &Image,
 ) -> Option<(HashMap<u64, String>, HashMap<u64, u64>, bool)> {
+    // x86-64 R_X86_64_64 and GLOB_DAT; AArch64 R_AARCH64_ABS64 and
+    // GLOB_DAT.
+    elf_symbol_relocations_of(image, &[1, 6], &[257, 1025])
+}
+
+/// [`elf_symbol_relocations`] for the relocation types `x86_64` (or
+/// `aarch64`) lists.
+#[allow(clippy::type_complexity)]
+fn elf_symbol_relocations_of(
+    image: &Image,
+    x86_64: &[u64],
+    aarch64: &[u64],
+) -> Option<(HashMap<u64, String>, HashMap<u64, u64>, bool)> {
     const RELA: u64 = 24;
     const SYMBOL: u64 = 24;
     const MAX_NAME: usize = 512;
@@ -653,8 +678,8 @@ pub(crate) fn elf_symbol_relocations(
         return Some((bound, defined, true));
     };
     let wanted: &[u64] = match image.info.architecture.as_str() {
-        "x86_64" => &[1, 6],
-        "aarch64" => &[257, 1025],
+        "x86_64" => x86_64,
+        "aarch64" => aarch64,
         _ => return Some((bound, defined, true)),
     };
     let word = |bytes: &[u8], at: usize| -> Option<u64> {
@@ -848,7 +873,413 @@ pub fn build(image: &Image, index: &FunctionIndex, refs: Option<&QuickRefs>) -> 
         stores(image, &data, refs, index, &mut model);
         model.finish();
     }
+    model.entered_elsewhere =
+        refs.and_then(|refs| entered_elsewhere(image, &data, &symbols, index, refs, &model));
     model
+}
+
+/// The functions vtable slots hold that may be entered, or named, other
+/// than through a vtable slot. Every code byte of the image is read, not
+/// only the code the function index covers:
+///
+/// - code of the index's functions: each reference the reference index
+///   decoded there (calls, jumps, addresses computed, read or written,
+///   immediates);
+/// - other code (between and after those functions; padding, `nop` and
+///   `int3`, is no code): each 32-bit displacement that, from the end of an
+///   instruction it may belong to (`call`, `jmp`, `jcc` and `rip`-relative
+///   operands with up to four immediate bytes after them), reaches the
+///   function, unless it is 0 (an instruction going on to the next);
+/// - a vtable's end: its slots stop before the first address past its
+///   address point that a data symbol names or something above refers to,
+///   and at the end of its section; a function in a slot past that is
+///   held by no proven table;
+/// - absolute addresses: in a position-independent ELF image (one linked
+///   at 0 whose data the loader relocates), each relocation (relative,
+///   absolute, GOT or PLT slot) that writes the function's address outside
+///   a vtable slot, as the image can hold an absolute address nowhere else;
+///   in any other image, each 64-bit (and, below 4 GiB, 32-bit) word equal
+///   to it at any byte of the other code and of the data other than the
+///   loader's and the unwinder's tables (relocations, symbols, unwind data)
+///   and the vtable slots;
+/// - symbols: each name of the function that is not an Itanium member of
+///   the class [`virtual_calls::vtable_class`] gives it, or of a class
+///   placing that class at offset 0 (a function folded with another one
+///   has both names).
+///
+/// A byte sequence that only looks like a reference counts too: the set
+/// may hold functions nothing else enters, never miss one that something
+/// does. `None` for an image other than PE or ELF x86-64, or one whose
+/// data, code or reference index is not read whole.
+fn entered_elsewhere(
+    image: &Image,
+    data: &Data,
+    symbols: &Symbols,
+    index: &FunctionIndex,
+    refs: &QuickRefs,
+    model: &ClassModel,
+) -> Option<BTreeSet<u64>> {
+    let elf = image.info.format == "elf";
+    let coverage = &refs.header.coverage;
+    if image.info.architecture != "x86_64"
+        || !(elf || image.info.format == "pe")
+        || !data.complete
+        || refs.header.function_index_id != index.index_id()
+        || coverage.unreadable_functions > 0
+        || coverage.row_limit_reached
+        || coverage.decode_limit_reached
+    {
+        return None;
+    }
+    let targets: HashSet<u64> = model.slot_functions.keys().copied().collect();
+    let mut found = BTreeSet::new();
+    let (Some(&low), Some(&high)) = (targets.iter().min(), targets.iter().max()) else {
+        return Some(found);
+    };
+    let narrow = high <= u64::from(u32::MAX);
+    let slots: HashSet<u64> = model
+        .vtables
+        .iter()
+        .flat_map(|table| {
+            table
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, target)| matches!(target, SlotTarget::Code(_)))
+                .map(move |(slot, _)| table.address.wrapping_add(8 * slot as u64))
+        })
+        .collect();
+    let hit = |value: u64| (low..=high).contains(&value) && targets.contains(&value);
+    // The slots of each table, past its address point: an address there
+    // that something refers to starts other data, which the table's end
+    // (inferred) may have run into.
+    let mut spans: Vec<(u64, u64)> = model
+        .vtables
+        .iter()
+        .map(|table| {
+            (
+                table.address,
+                table.address.wrapping_add(8 * table.slots.len() as u64),
+            )
+        })
+        .filter(|&(start, end)| start < end)
+        .collect();
+    spans.sort_unstable();
+    let interior = |value: u64| {
+        let after = spans.partition_point(|&(start, _)| start < value);
+        after > 0 && value < spans[after - 1].1
+    };
+    // A data symbol (an export, an ELF object) names other data.
+    let mut inside: BTreeSet<u64> = symbols
+        .data
+        .keys()
+        .copied()
+        .filter(|&address| interior(address))
+        .collect();
+    // ELF slots the loader writes with a symbol's address (absolute, GOT
+    // and PLT slots), for a symbol this image defines.
+    let defined = if elf {
+        let (_, defined, complete) = elf_symbol_relocations_of(image, &[1, 6, 7], &[])?;
+        // Relocations in a table the model does not read (`DT_REL`,
+        // `DT_RELR`, Android's packed tables) may write any address.
+        let other_tables = image.elf_dynamic_bytes().ok()?.is_some_and(|(dynamic, _)| {
+            dynamic.as_chunks::<16>().0.iter().any(|row| {
+                let tag = u64::from_le_bytes(row[..8].try_into().unwrap_or_default());
+                matches!(tag, 17 | 36 | 0x6000_000f | 0x6000_0011)
+            })
+        });
+        if !complete || other_tables {
+            return None;
+        }
+        defined
+    } else {
+        HashMap::new()
+    };
+    let position_independent = elf
+        && image
+            .info
+            .segments
+            .iter()
+            .map(|segment| segment.address)
+            .min()
+            .is_some_and(|base| base < 0x10000)
+        && (!data.relative.is_empty() || !defined.is_empty());
+    for (slot, value) in data.relative.iter().chain(&defined) {
+        if hit(*value) && !slots.contains(slot) {
+            found.insert(*value);
+        }
+        if interior(*value) {
+            inside.insert(*value);
+        }
+    }
+    // Words equal to a function's address at every byte of `bytes` (at
+    // `start`), other than the vtable slots holding it, and words that
+    // point into a table.
+    let words =
+        |start: u64, bytes: &[u8], found: &mut BTreeSet<u64>, inside: &mut BTreeSet<u64>| {
+            for at in 0..bytes.len() {
+                let address = start.wrapping_add(at as u64);
+                if let Some(word) = bytes.get(at..at + 8) {
+                    let value = u64::from_le_bytes(word.try_into().unwrap_or_default());
+                    if hit(value) && !slots.contains(&address) {
+                        found.insert(value);
+                    }
+                    if interior(value) {
+                        inside.insert(value);
+                    }
+                }
+                if narrow && let Some(word) = bytes.get(at..at + 4) {
+                    let value = u64::from(u32::from_le_bytes(word.try_into().unwrap_or_default()));
+                    if hit(value)
+                        && !slots.contains(&address)
+                        && !slots.contains(&address.wrapping_sub(4))
+                    {
+                        found.insert(value);
+                    }
+                    if interior(value) {
+                        inside.insert(value);
+                    }
+                }
+            }
+        };
+    for ordinal in 0..refs.len() {
+        let row = refs.row(ordinal);
+        if row.kind != RefKind::DataPointer && hit(row.target) {
+            found.insert(row.target);
+        }
+        if interior(row.target) {
+            inside.insert(row.target);
+        }
+    }
+    // The code the reference index decoded: each function's extent, up to
+    // its decode bound.
+    let mut decoded: Vec<(u64, u64)> = (0..index.len())
+        .map(|ordinal| index.function(ordinal))
+        .filter(|function| function.end > function.address)
+        .map(|function| {
+            let bound = function
+                .address
+                .saturating_add(crate::quick_refs::MAX_FUNCTION_BYTES);
+            (function.address, function.end.min(bound))
+        })
+        .collect();
+    decoded.sort_unstable();
+    let mut read = 0u64;
+    if !position_independent {
+        // The loader's and unwinder's tables of an ELF image (the blocks
+        // already leave out those of a PE image).
+        let tables: Vec<(u64, u64)> = image
+            .info
+            .segments
+            .iter()
+            .filter(|segment| {
+                elf && segment.name.as_deref().is_some_and(|name| {
+                    name.starts_with(".rel")
+                        || name.starts_with(".dyn")
+                        || name.starts_with(".gnu")
+                        || name.starts_with(".note")
+                        || name.starts_with(".eh_frame")
+                        || matches!(
+                            name,
+                            ".hash" | ".gcc_except_table" | ".interp" | ".symtab" | ".strtab"
+                        )
+                })
+            })
+            .map(|segment| {
+                (
+                    segment.address,
+                    segment.address.saturating_add(segment.memory_size),
+                )
+            })
+            .collect();
+        for (start, bytes) in &data.blocks {
+            if tables
+                .iter()
+                .any(|&(from, to)| *start >= from && *start < to)
+            {
+                continue;
+            }
+            read += bytes.len() as u64;
+            words(*start, bytes, &mut found, &mut inside);
+        }
+    }
+    let mut code: Vec<&crate::image::Segment> = image
+        .info
+        .segments
+        .iter()
+        .filter(|segment| segment.executable)
+        .collect();
+    code.sort_by_key(|segment| segment.address);
+    let mut covered = 0u64;
+    for segment in code {
+        let backed = segment.file_size.min(segment.memory_size);
+        // Sections inside a segment already read.
+        let skip = covered.saturating_sub(segment.address).min(backed);
+        let start = segment.address.saturating_add(skip);
+        let length = backed - skip;
+        if length == 0 {
+            continue;
+        }
+        read += length;
+        if read > MAX_SCAN_BYTES {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(length as usize);
+        while (bytes.len() as u64) < length {
+            let want = (length - bytes.len() as u64).min(READ_WINDOW as u64) as usize;
+            let chunk = image
+                .read_code(start.wrapping_add(bytes.len() as u64), want)
+                .ok()?;
+            if chunk.is_empty() {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        bytes.truncate(length as usize);
+        // Bytes of no decoded function that are not padding.
+        let mut other = vec![true; bytes.len()];
+        let end = start.saturating_add(length);
+        let first = decoded.partition_point(|&(_, to)| to <= start);
+        for &(from, to) in decoded[first..].iter().take_while(|&&(from, _)| from < end) {
+            if to <= start {
+                continue;
+            }
+            let from = (from.max(start) - start) as usize;
+            let to = (to.min(end) - start) as usize;
+            other[from..to].fill(false);
+        }
+        let mut at = 0;
+        while at < bytes.len() {
+            let size = if other[at] { padding(&bytes[at..]) } else { 0 };
+            if size == 0 {
+                at += 1;
+            } else {
+                let size = size.min(bytes.len() - at);
+                other[at..at + size].fill(false);
+                at += size;
+            }
+        }
+        for at in (0..bytes.len()).filter(|&at| other[at]) {
+            let address = start.wrapping_add(at as u64);
+            if !position_independent {
+                words(
+                    address,
+                    &bytes[at..(at + 8).min(bytes.len())],
+                    &mut found,
+                    &mut inside,
+                );
+            }
+            let Some(word) = bytes.get(at..at + 4) else {
+                continue;
+            };
+            let displacement = i64::from(i32::from_le_bytes(word.try_into().unwrap_or_default()));
+            if displacement == 0 {
+                continue;
+            }
+            for end in [4u64, 5, 6, 8] {
+                let target = address.wrapping_add(end).wrapping_add_signed(displacement);
+                if hit(target) {
+                    found.insert(target);
+                }
+                if interior(target) {
+                    inside.insert(target);
+                }
+            }
+        }
+        covered = covered.max(end);
+    }
+    // Slots past the first address something refers to, or past the
+    // section the table starts in, may be other data: a function there is
+    // held by no proven table.
+    for table in &model.vtables {
+        let section_end = image
+            .info
+            .segments
+            .iter()
+            .filter(|segment| {
+                segment.address <= table.address
+                    && table.address - segment.address < segment.memory_size
+            })
+            .map(|segment| segment.address.saturating_add(segment.memory_size))
+            .min()
+            .unwrap_or(table.address);
+        let referenced = inside
+            .range(table.address.saturating_add(1)..)
+            .next()
+            .copied()
+            .unwrap_or(u64::MAX);
+        let cut = section_end.min(referenced);
+        for (slot, target) in table.slots.iter().enumerate() {
+            let at = table.address.wrapping_add(8 * slot as u64);
+            if let SlotTarget::Code(function) = target
+                && at.saturating_add(8) > cut
+            {
+                found.insert(*function);
+            }
+        }
+    }
+    for (address, name) in &symbols.functions {
+        if !targets.contains(address) || found.contains(address) {
+            continue;
+        }
+        let Some((class, _)) = virtual_calls::vtable_class(model, *address) else {
+            continue;
+        };
+        let member = name
+            .starts_with("_Z")
+            .then(|| demangle::itanium_symbol(name))
+            .flatten()
+            .filter(|symbol| symbol.special.is_none())
+            .and_then(|symbol| model.class(symbol.scope.as_deref()?));
+        if !member.is_some_and(|scope| propagate::at_zero(model, scope).contains(&class)) {
+            found.insert(*address);
+        }
+    }
+    Some(found)
+}
+
+/// The length of the padding instruction at the start of `bytes`: `int3`,
+/// `nop`, or a multi-byte `nop` (`0f 1f /0`, after `66` and `2e`
+/// prefixes). 0 when it is none of those.
+fn padding(bytes: &[u8]) -> usize {
+    match bytes.first() {
+        Some(0x90 | 0xcc) => return 1,
+        None => return 0,
+        _ => {}
+    }
+    let prefixes = bytes
+        .iter()
+        .take(14)
+        .take_while(|&&byte| matches!(byte, 0x66 | 0x2e))
+        .count();
+    let rest = &bytes[prefixes..];
+    if prefixes > 0 && rest.first() == Some(&0x90) {
+        return prefixes + 1;
+    }
+    let (Some(0x0f), Some(0x1f), Some(&modrm)) = (rest.first(), rest.get(1), rest.get(2)) else {
+        return 0;
+    };
+    if (modrm >> 3) & 7 != 0 {
+        return 0;
+    }
+    let (mode, rm) = (modrm >> 6, modrm & 7);
+    let mut size = 3;
+    if mode != 3 && rm == 4 {
+        let Some(&sib) = rest.get(3) else {
+            return 0;
+        };
+        size += 1;
+        if mode == 0 && sib & 7 == 5 {
+            size += 4;
+        }
+    }
+    size += match (mode, rm) {
+        (0, 5) => 4,
+        (1, _) => 1,
+        (2, _) => 4,
+        _ => 0,
+    };
+    prefixes + size
 }
 
 /// Code that writes vtable addresses: constructors and destructors of the

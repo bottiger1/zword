@@ -1552,6 +1552,49 @@ pub(crate) fn method_class_of(
     shared_holder_base(model, &holders)
 }
 
+/// The class whose vtables, and those of classes that place it at offset
+/// 0, are all the tables of the model holding the function at `entry`,
+/// and the subobject offset every one of them serves: each call through
+/// those tables passes a pointer to that subobject of an object of the
+/// class or of a class derived from it. `None` when a table of no known
+/// class holds the function, the tables serve different offsets, no
+/// holder's class sits at offset 0 of every other one's, or the model may
+/// list only some of the tables ([`super::MAX_HELD`]).
+pub(crate) fn vtable_class(model: &ClassModel, entry: u64) -> Option<(usize, i64)> {
+    let held = model.slot_functions.get(&entry)?;
+    if held.len() >= super::MAX_HELD {
+        return None;
+    }
+    let mut holders = BTreeSet::new();
+    for &(table, _) in held {
+        let table = &model.vtables[table];
+        holders.insert((table.class?, table.offset));
+    }
+    let &(_, offset) = holders.first()?;
+    if holders.iter().any(|&(_, other)| other != offset) {
+        return None;
+    }
+    let placed: Vec<(usize, Vec<usize>)> = holders
+        .iter()
+        .map(|&(class, _)| (class, super::propagate::at_zero(model, class)))
+        .collect();
+    placed
+        .iter()
+        .map(|&(class, _)| class)
+        .find(|class| placed.iter().all(|(_, zero)| zero.contains(class)))
+        .map(|class| (class, offset))
+}
+
+/// [`vtable_class`] where nothing but those vtables enters or names the
+/// function ([`ClassModel::entered_elsewhere`]): every call into it is one
+/// through them, so `this` is proven to point there.
+pub(crate) fn proven_vtable_class(model: &ClassModel, entry: u64) -> Option<(usize, i64)> {
+    if model.entered_elsewhere.as_ref()?.contains(&entry) {
+        return None;
+    }
+    vtable_class(model, entry)
+}
+
 /// The class every vtable holding a function points `this` to when no one
 /// of the tables' classes is the one the others derive from: the most
 /// derived class that each holder places where its table's subobject

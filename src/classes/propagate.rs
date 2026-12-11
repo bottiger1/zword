@@ -463,7 +463,7 @@ fn summary_of(
 
 /// The classes whose subobject starts at offset 0 of `class`: itself and
 /// its non-virtual bases placed there, directly or not.
-fn at_zero(model: &ClassModel, class: usize) -> Vec<usize> {
+pub(crate) fn at_zero(model: &ClassModel, class: usize) -> Vec<usize> {
     let mut out = vec![class];
     let mut work = vec![class];
     while let Some(next) = work.pop() {
