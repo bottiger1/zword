@@ -71,6 +71,10 @@ pub const MAX_HELD: usize = 64;
 const MAX_SCAN_BYTES: u64 = 512 * 1024 * 1024;
 /// PE exports read to end tables at the data they name.
 const MAX_EXPORTS: usize = 65_536;
+/// Sized ELF vtable symbols read for the extent of vtables.
+const MAX_OBJECTS: usize = 1 << 20;
+/// Symbols starting at or before a table checked for one covering it.
+const MAX_COVERING: usize = 64;
 /// Binary models one process keeps.
 const MAX_CACHED_MODELS: usize = 8;
 const READ_WINDOW: usize = 64 * 1024;
@@ -1303,22 +1307,53 @@ fn entered_elsewhere(
         }
         covered = covered.max(end);
     }
-    // Slots past the first address something refers to, or past the
-    // section the table starts in, may be other data: a function there is
-    // held by no proven table.
-    for table in &model.vtables {
-        let section_end = section_end(image, table.address);
-        let referenced = inside
-            .range(table.address.saturating_add(1)..)
-            .next()
-            .copied()
-            .unwrap_or(u64::MAX);
-        let cut = section_end.min(referenced);
-        for (slot, target) in table.slots.iter().enumerate() {
-            let at = table.address.wrapping_add(8 * slot as u64);
-            if let SlotTarget::Code(function) = target
-                && at.saturating_add(8) > cut
-            {
+    // A slot is one only where the table's extent is known to reach it
+    // (other data the linker placed after a table reads as more slots,
+    // and that data may be entered only through a pointer into its
+    // middle, so no reference need mark where it starts):
+    // - the sized symbol of a vtable group (ELF `_ZTV`, `_ZTC`) covers it;
+    // - it is the first slot of an MSVC table (a vftable has one).
+    // Another table's header after the words read ends the table but says
+    // nothing of the words before it. Slots past those known, or past the
+    // section the table starts in, may be other data holding the
+    // function: it is held by no proven table.
+    let mut objects = match image.elf_vtable_extents(MAX_OBJECTS) {
+        Ok((objects, false)) => objects,
+        _ => Vec::new(),
+    };
+    objects.sort_unstable();
+    let object_end = |address: u64| {
+        let after = objects.partition_point(|&(start, _)| start <= address);
+        objects[..after]
+            .iter()
+            .rev()
+            .take(MAX_COVERING)
+            .map(|&(start, size)| start.saturating_add(size))
+            .filter(|&end| end > address)
+            .max()
+    };
+    let known: Vec<usize> = model
+        .vtables
+        .iter()
+        .map(|table| {
+            let read = table.slots.len();
+            let in_section = usize::try_from(
+                section_end(image, table.address).saturating_sub(table.address) / 8,
+            )
+            .unwrap_or(usize::MAX);
+            let count = if let Some(end) = object_end(table.address) {
+                usize::try_from(end.saturating_sub(table.address) / 8).unwrap_or(usize::MAX)
+            } else if table.source == Source::MsvcRtti {
+                1
+            } else {
+                0
+            };
+            count.min(read).min(in_section)
+        })
+        .collect();
+    for (table, &count) in model.vtables.iter().zip(&known) {
+        for target in table.slots.iter().skip(count) {
+            if let SlotTarget::Code(function) = target {
                 found.insert(*function);
             }
         }

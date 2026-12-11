@@ -4,7 +4,10 @@
 `build.sh` from `fields.cpp` with zig 0.17.1 (`zig c++ -O2`, hidden
 visibility, no runtime libraries, stripped). Both keep their Itanium RTTI;
 the three C++ runtime vtables it points to are undefined on ELF and imported
-on PE. The build is reproducible.
+on PE. The build is reproducible. `fields-tables.so` is the same code with
+only its `_ZTV` vtable symbols (SHA-256
+`87944596c499d91977037164892cf6bee0fdeb0d16c4f4e7e4186a3a51bf9faa`): their
+sizes give the tables' extent, which a stripped image does not.
 
 Each method touches a few fields of its class, so a class's structure is
 known only from all of its methods together.

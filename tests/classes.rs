@@ -691,7 +691,8 @@ fn corrupted_rtti_never_panics() {
 fn a_stated_type_of_this_is_kept() {
     let scratch = fixtures::Scratch::new("classes-stated-this");
     let store = scratch.0.join("store");
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/this_classes/shapes.so");
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/this_classes/shapes-tables.so");
     let path = path.to_str().unwrap();
     // Dog::weight, which its vtable holds: `legs * 9`.
     let weight = "0x1c90";
@@ -792,9 +793,25 @@ fn a_virtual_call_of_a_static_type_stays_indirect() {
     let scratch = fixtures::Scratch::new("classes-virtual-static");
     let store = scratch.0.join("store");
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/virtual_static");
-    for (file, entry, site, count) in [
-        ("virt.so", "0x16f0", "0x16fb", "rsi"),
-        ("virt.dll", "0x180001120", "0x180001130", "rdx"),
+    // On PE nothing gives the extent of the (Itanium) table, so `this` is
+    // not proven and the call reads through the untyped parameter.
+    for (file, entry, site, count, table, guesses) in [
+        (
+            "virt-tables.so",
+            "0x16f0",
+            "0x16fb",
+            "rsi",
+            "this->vftable",
+            "1 marked /*~*/ (virtual call target 1)",
+        ),
+        (
+            "virt.dll",
+            "0x180001120",
+            "0x180001130",
+            "rdx",
+            "*rcx",
+            "2 marked /*~*/ (virtual call target 1, inferred this class 1)",
+        ),
     ] {
         let path = dir.join(file);
         let path = path.to_str().unwrap();
@@ -807,7 +824,7 @@ fn a_virtual_call_of_a_static_type_stays_indirect() {
         let text = answer["pseudocode"].as_str().unwrap();
         let line = text.lines().find(|line| line.contains(" * ")).unwrap();
         assert!(
-            line.contains("(**(uint64_t*)(this->vftable + 0x10))(")
+            line.contains(&format!("(**(uint64_t*)({table} + 0x10))("))
                 && line.ends_with(&format!("* {count} + 1;  // virtual: Crate::slot_2")),
             "{file}: {text}"
         );
@@ -815,7 +832,7 @@ fn a_virtual_call_of_a_static_type_stays_indirect() {
         let text = readable["pseudocode"].as_str().unwrap();
         assert!(text.contains("Crate::slot_2/*~*/("), "{file}: {text}");
         assert!(
-            text.contains("// guesses: 1 marked /*~*/ (virtual call target 1)"),
+            text.contains(&format!("// guesses: {guesses}")),
             "{file}: {text}"
         );
     }
@@ -842,35 +859,31 @@ fn this_is_proven_only_for_functions_vtables_alone_enter() {
     let store = scratch.0.join("store");
     let proven = [
         (
-            "proofs.so",
+            "proofs-tables.so",
             "0xb10",
             "struct Class_Shape *this /* this: Shape (proven: only vtables of Shape and of classes derived from it hold the function, and no other code, data or symbol refers to it) */",
         ),
         (
-            "proofs.so",
+            "proofs-tables.so",
             "0xb20",
             "struct Class_Box *this /* this: Box (proven",
         ),
         (
-            "proofs.so",
+            "proofs-tables.so",
             "0xb30",
             "struct Class_Named *this /* this: Named (proven",
         ),
         (
-            "proofs.so",
+            "proofs-tables.so",
             "0xb50",
             "struct Class_Square *this /* this: Square (proven",
         ),
         (
-            "proofs.so",
+            "proofs-tables.so",
             "0xb80",
             "/* this: Box + 0x10 (proven: only vtables of Box and of classes derived from it hold the function for the subobject at 0x10",
         ),
-        (
-            "proofs.dll",
-            "0x180001010",
-            "struct Class_Shape *this /* this: Shape (proven",
-        ),
+        // The first slot of a vftable is one; Shape::sides is the second.
         (
             "proofs.dll",
             "0x180001040",
@@ -887,32 +900,39 @@ fn this_is_proven_only_for_functions_vtables_alone_enter() {
     // data holds (on PE, the exported `peekers` right after Box's table
     // for Named, which ends there): the class is evidence only, and
     // `this` stays untyped.
+    // Nothing gives the extent of a stripped ELF image's tables or of a
+    // vftable past its first slot: what follows may be other data, so
+    // every function there is evidence only too.
     let entered = [
-        ("proofs.so", "0xb40"),
-        ("proofs.so", "0xb60"),
-        ("proofs.so", "0xb70"),
-        ("proofs.dll", "0x180001000"),
-        ("proofs.dll", "0x180001020"),
-        ("proofs.dll", "0x180001030"),
+        ("proofs-tables.so", "0xb40", "Shape"),
+        ("proofs-tables.so", "0xb60", "Shape"),
+        ("proofs-tables.so", "0xb70", "Shape"),
+        ("proofs.dll", "0x180001000", "Shape"),
+        ("proofs.dll", "0x180001020", "Shape"),
+        ("proofs.dll", "0x180001030", "Shape"),
+        ("proofs.so", "0xb10", "Shape"),
+        ("proofs.so", "0xb20", "Box"),
+        ("proofs.so", "0xb50", "Square"),
+        ("proofs.dll", "0x180001010", "Shape"),
     ];
-    for (file, address) in entered {
+    for (file, address, class) in entered {
         let text = proof_text(&store, file, address, false);
         assert!(
-            text.contains("// this: Class_Shape inferred (Shape: "),
+            text.contains(&format!("// this: Class_{class} inferred ({class}: ")),
             "{file} {address}: {text}"
         );
         assert!(
-            text.contains("other code, data or a symbol refers to it too"),
+            text.contains("other code, data or a symbol may refer to it too"),
             "{file} {address}: {text}"
         );
         assert!(!text.contains("(proven"), "{file} {address}: {text}");
         assert!(
-            !text.contains("Class_Shape *this"),
+            !text.contains(&format!("Class_{class} *this")),
             "{file} {address}: {text}"
         );
         let readable = proof_text(&store, file, address, true);
         assert!(
-            readable.contains("struct Class_Shape *this /*~*/"),
+            readable.contains(&format!("struct Class_{class} *this /*~*/")),
             "{file} {address}: {readable}"
         );
     }
@@ -997,10 +1017,12 @@ fn folded_names_that_disagree_type_no_parameter() {
     assert!(text.contains("Box::Box(Box* rdi, long rsi)"), "{text}");
 }
 
-/// MSVC `/OPT:ICF` folds `U::u` with `uw`, whose address the exported
-/// `utable` holds, and puts `utable` right after U's vtable. The export
-/// ends the table, and its word refers to the function: `this` is not
-/// proven, in a DLL and in an executable without relocations.
+/// The linker folds `U::u` with `uw`, whose address `utable` holds, and
+/// puts `utable` right after U's vtable: exported (`table_after`; the
+/// export ends the table, in a DLL and in an executable without
+/// relocations), or static and entered only through a pointer to its
+/// second word (`table_mid`; nothing marks where the table ends). Either
+/// way the word may be other data: `this` is not proven.
 #[test]
 fn an_exported_table_after_a_vtable_is_no_slot() {
     let scratch = fixtures::Scratch::new("classes-table-after");
@@ -1008,12 +1030,14 @@ fn an_exported_table_after_a_vtable_is_no_slot() {
     for (file, address) in [
         ("table_after.dll", "0x180001000"),
         ("table_after.exe", "0x140001000"),
+        ("table_mid.so", "0x7b0"),
+        ("table_mid.dll", "0x180001000"),
     ] {
         let text = proof_text(&store, file, address, false);
         assert!(
             text.contains(
                 "// this: Class_U inferred (U: U's vtable holds the function; other code, data or \
-                 a symbol refers to it too)\n"
+                 a symbol may refer to it too)\n"
             ),
             "{file}: {text}"
         );
