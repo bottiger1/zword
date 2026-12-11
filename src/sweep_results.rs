@@ -924,12 +924,24 @@ pub(crate) fn claim_batch_with_hint(
     Ok(claims)
 }
 
+/// A claim of a range of rows: the range's lock file, held until the claim
+/// is dropped. Dropping it unlocks the file before closing it: a child
+/// process started meanwhile by any thread holds a copy of the descriptor
+/// until it runs its program, and a lock only closed stays held as long.
+pub(crate) struct RangeClaim(File);
+
+impl Drop for RangeClaim {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub(crate) fn claim_adjacent_groups_with_hint(
     claims_dir: &Path,
     max_rows: usize,
     statuses: &mut Vec<Option<SweepResultStatus>>,
     mut scan_statuses: impl FnMut() -> Result<Vec<Option<SweepResultStatus>>>,
-) -> Result<(Vec<usize>, Vec<File>)> {
+) -> Result<(Vec<usize>, Vec<RangeClaim>)> {
     let mut rows = Vec::with_capacity(max_rows);
     let mut locks = Vec::new();
     let mut next = 0;
@@ -947,7 +959,7 @@ pub(crate) fn claim_adjacent_groups_with_hint(
             match io_stats::timed(Op::Lock, || lock.try_lock()) {
                 Ok(()) => {
                     rows.extend(std::iter::once(first_pending).chain(pending));
-                    locks.push(lock);
+                    locks.push(RangeClaim(lock));
                 }
                 Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Error(error)) => return Err(error.into()),
@@ -2090,6 +2102,28 @@ mod tests {
             Ok(committed.clone())
         })?;
         assert_eq!(third, [2]);
+        Ok(())
+    }
+
+    /// A dropped claim frees its range even while another descriptor of
+    /// the lock file is open, as in a child process started by another
+    /// thread between its fork and its program.
+    #[test]
+    fn a_dropped_claim_frees_its_range_while_a_copy_of_its_descriptor_lives() -> Result<()> {
+        let staging = test_materialization()?;
+        let directory = checked_directory(staging.directory(), "claims", true)?;
+        let statuses = vec![None; MAX_BATCH_ROWS];
+        let mut hint = statuses.clone();
+        let (rows, guards) =
+            claim_adjacent_groups_with_hint(&directory, 1, &mut hint, || Ok(statuses.clone()))?;
+        assert_eq!(rows, [0]);
+        let copy = guards[0].0.try_clone()?;
+        drop(guards);
+        let mut hint = statuses.clone();
+        let (rows, _guards) =
+            claim_adjacent_groups_with_hint(&directory, 1, &mut hint, || Ok(statuses.clone()))?;
+        assert_eq!(rows, [0]);
+        drop(copy);
         Ok(())
     }
 
