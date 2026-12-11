@@ -13,7 +13,7 @@
 use crate::decompile::emit::tests::{check_citations, check_traces, run, side, text};
 use crate::decompile::pipeline::Output;
 use crate::decompile::ssa_build::tests::{
-    absolute, add, block, branch, compare, constant, function, read, store, write,
+    absolute, add, block, branch, compare, constant, function, load, read, store, write,
 };
 use crate::decompile::structure_check::{TextCheck, check};
 use crate::ir::{BinaryOp, Effect, FunctionIr, Value};
@@ -751,7 +751,8 @@ fn a_block_only_jumps_reach_stays_in_its_loop() {
 
 /// As `checked`, under the current profile, which has the
 /// readable-structure layer. Returns the text.
-fn checked_current(name: &str, ir: &FunctionIr) -> String {
+/// The text and the number of chain `switch`es the coverage counts.
+fn checked_current(name: &str, ir: &FunctionIr) -> (String, u32) {
     let output = crate::decompile::emit::tests::run_profile(
         ir,
         Some(side("pe", "x86_64")),
@@ -763,7 +764,7 @@ fn checked_current(name: &str, ir: &FunctionIr) -> String {
         other => panic!("{name}: {other:?}\n{}", text(&output)),
     }
     check_citations(name, &output);
-    text(&output)
+    (text(&output), output.decompilation.coverage.chain_switches)
 }
 
 /// ```c
@@ -779,12 +780,17 @@ fn checked_current(name: &str, ir: &FunctionIr) -> String {
 /// a short `switch`. With `third_arm` 0x50 the third test shares the
 /// second one's arm.
 fn compare_chain(third: u64, third_arm: u64) -> FunctionIr {
+    compare_chain_of(third, third_arm, || read("rcx"))
+}
+
+/// [`compare_chain`] testing what `tested` gives at each test.
+fn compare_chain_of(third: u64, third_arm: u64, tested: fn() -> Value) -> FunctionIr {
     let test = |at: u64, value: u64, target: u64| {
         block(
             at,
             &[target, at + 2],
             vec![
-                compare(read("rcx"), constant(value)),
+                compare(tested(), constant(value)),
                 branch(target, Some("e")),
             ],
         )
@@ -807,7 +813,7 @@ fn compare_chain(third: u64, third_arm: u64) -> FunctionIr {
             &[0x40, 3],
             vec![
                 masked("rcx", 7),
-                compare(read("rcx"), constant(1)),
+                compare(tested(), constant(1)),
                 branch(0x40, Some("e")),
             ],
         ),
@@ -825,8 +831,9 @@ fn compare_chain(third: u64, third_arm: u64) -> FunctionIr {
 
 #[test]
 fn a_chain_of_equality_tests_on_one_value_is_a_switch() {
-    let printed = checked_current("compare_chain", &compare_chain(3, 0x60));
+    let (printed, chains) = checked_current("compare_chain", &compare_chain(3, 0x60));
     assert!(printed.contains("switch ("), "{printed}");
+    assert_eq!(chains, 1);
     for label in ["case 1:", "case 2:", "case 3:", "case 5:", "default:"] {
         assert!(printed.contains(label), "{label}\n{printed}");
     }
@@ -837,13 +844,25 @@ fn a_chain_of_equality_tests_on_one_value_is_a_switch() {
 fn a_chain_that_tests_a_constant_twice_stays_a_chain() {
     // The second test of 2 never holds: the first one wins, which a
     // `switch` cannot say.
-    let printed = checked_current("compare_chain_repeated", &compare_chain(2, 0x60));
+    let (printed, chains) = checked_current("compare_chain_repeated", &compare_chain(2, 0x60));
     assert!(!printed.contains("switch ("), "{printed}");
+    assert_eq!(chains, 0);
+}
+
+#[test]
+fn a_chain_that_loads_the_value_at_each_test_stays_a_chain() {
+    // A compiled `switch` reads its value once; four reads of one address
+    // are an `if` chain (unoptimized code, or a `volatile` object).
+    let ir = compare_chain_of(3, 0x60, || load(absolute(0x8000)));
+    let (printed, chains) = checked_current("compare_chain_loads", &ir);
+    assert!(!printed.contains("switch ("), "{printed}");
+    assert!(printed.contains("else if"), "{printed}");
+    assert_eq!(chains, 0);
 }
 
 #[test]
 fn two_constants_that_share_an_arm_share_a_case() {
-    let printed = checked_current("compare_chain_shared", &compare_chain(3, 0x50));
+    let (printed, _) = checked_current("compare_chain_shared", &compare_chain(3, 0x50));
     assert!(printed.contains("switch ("), "{printed}");
     assert!(printed.contains("case 2: case 3:"), "{printed}");
     assert_eq!(printed.matches("= 2;").count(), 1, "{printed}");

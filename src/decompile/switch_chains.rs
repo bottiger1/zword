@@ -14,10 +14,10 @@
 //! Compilers emit a short `switch` as such a chain. The tree is rewritten
 //! only when every step is shown:
 //!
-//! * each test compares the same value with a constant for equality: one
-//!   SSA value, or loads of one width from addresses with the same
-//!   expression in one memory state, so that no store, call or other
-//!   memory effect lies between them;
+//! * each test compares one SSA value with a constant for equality. Tests
+//!   that each load the value again (code compiled without optimization,
+//!   or a `volatile` object) stay a chain: a compiled `switch` reads its
+//!   value once, and each printed test reads it again;
 //! * each `else` arm holds the next test and nothing else (labels no jump
 //!   names and memory joins do nothing), so nothing runs between two
 //!   tests;
@@ -118,12 +118,6 @@ fn equality(function: &Function, cond: ValueId) -> Option<(ValueId, u64, bool)> 
     Some((x, c, equal))
 }
 
-/// Whether two tested values are one: the same SSA value, or loads of
-/// one width in one memory state from addresses computed the same way.
-fn same_value(function: &Function, a: ValueId, b: ValueId) -> bool {
-    a == b || super::switch::same_load(function, a, b)
-}
-
 /// Whether `nodes` hold a `break` that a `switch` around them would take
 /// for its own: one not inside a loop, `switch` or once block in them.
 fn breaks(nodes: &[Node]) -> bool {
@@ -161,7 +155,7 @@ fn chain(function: &Function, node: &Node, label_used: &[bool]) -> Option<Node> 
             break vec![at.clone()];
         };
         if let Some(sel) = sel {
-            if !same_value(function, sel, x) {
+            if sel != x {
                 break vec![at.clone()];
             }
         } else {

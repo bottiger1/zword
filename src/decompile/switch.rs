@@ -329,7 +329,7 @@ impl Evaluate<'_> {
 
 /// Whether `a` and `b` are loads of one width, in one memory state, from
 /// addresses with the same expression.
-pub(super) fn same_load(function: &Function, a: ValueId, b: ValueId) -> bool {
+fn same_load(function: &Function, a: ValueId, b: ValueId) -> bool {
     let (Some(left), Some(right)) = (
         function.values.get(a as usize),
         function.values.get(b as usize),

@@ -243,6 +243,9 @@ pub struct TreeStats {
     pub duplicated_blocks: u32,
     /// Jump table dispatches laid out as `switch` statements.
     pub switches: u32,
+    /// Equality chains on one value printed as `switch` statements
+    /// (`switch_chains`); not counted in `switches`.
+    pub chain_switches: u32,
     /// Copies of a tail printed once and jumped to instead
     /// (`structure_merge`): each is one of the `gotos`.
     pub merged_tails: u32,
@@ -5401,7 +5404,8 @@ fn finish(function: &Function, mut tree: Tree, structured: bool) -> Tree {
     }
     super::loop_tests::tested(&mut tree.nodes, &tree.label_used);
     if structured {
-        super::switch_chains::switches(function, &mut tree.nodes, &tree.label_used);
+        tree.stats.chain_switches =
+            super::switch_chains::switches(function, &mut tree.nodes, &tree.label_used);
     }
     let made = std::mem::take(&mut tree.goto_records);
     tree.goto_causes = kept_causes(&tree.nodes, made);
