@@ -2747,7 +2747,7 @@ pub(crate) fn rax_set_for_the_return(
                 return None;
             };
             if writes.contains(&rax) {
-                if read || hardening.contains(&instruction.address) {
+                if read || hardening.contains_key(&instruction.address) {
                     return None;
                 }
                 // A write of RSP as well (`pop rax`) moves the stack: a
@@ -4481,9 +4481,12 @@ pub(crate) fn native(
                     || (profile.has_readable_declarations()
                         && matches!(summary.returns, summary::Returns::Nothing));
                 // A two-register result the text cannot show keeps the
-                // unknown evidence.
-                if function.result_pair.is_some() && !super::emit::pair_shown(&function) {
+                // unknown evidence, and no one-register type is proven.
+                if let Some(proof) = function.result_pair
+                    && !super::emit::pair_shown(&function)
+                {
                     function.result_pair = None;
+                    function.pair_declined = Some(proof.pair);
                 }
                 function.return_claim = super::return_type::classify(
                     &function,

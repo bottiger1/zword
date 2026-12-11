@@ -556,8 +556,13 @@ pub(crate) fn classify(
             format!("{name} written for a return and read by a caller")
         }));
     }
-    let pair = if function.sysv_float_returns {
+    // A pair whose text cannot show both registers, or a second register
+    // cleared for hardening, leaves the same: the result may be the pair.
+    let pair = if let Some(declined) = function.pair_declined {
+        Some(declined.name())
+    } else if function.sysv_float_returns {
         super::return_uses::second_result_register(ir)
+            .or_else(|| super::return_uses::hardened_second_register(ir))
     } else {
         None
     };

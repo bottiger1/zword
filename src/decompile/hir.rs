@@ -1180,6 +1180,11 @@ pub struct Function {
     /// every return.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_pair: Option<super::return_uses::PairProof>,
+    /// A two-register result proven by the code or the callers whose text
+    /// cannot show both registers (`emit::pair_shown`): the result may
+    /// still be the pair, so no one-register type is proven.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_declined: Option<super::return_uses::ResultPair>,
     /// The 128-bit values `wide_stores::split` stored as two halves: the
     /// store read each whole, though the two stores that replace it read
     /// only the halves (`calls::read_by_an_instruction` counts it).

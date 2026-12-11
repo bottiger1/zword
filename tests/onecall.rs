@@ -2967,6 +2967,11 @@ fn return_types_the_code_leaves_open_are_not_proven() {
                     "unknown",
                     "RAX:RDX may hold a two-register result",
                 ),
+                (
+                    "x_ffl",
+                    "unknown",
+                    "RAX and XMM0 may hold a two-register result",
+                ),
             ],
         ),
         (
@@ -2974,7 +2979,13 @@ fn return_types_the_code_leaves_open_are_not_proven() {
             &[
                 ("v_copy", "unknown", "RAX, or its first double argument"),
                 ("v_store", "unknown", "RAX, or its first double argument"),
-                ("s_div", "proven", ""),
+                ("s_div", "unknown", "RAX:RDX may hold a two-register result"),
+                ("z_hi", "unknown", "RAX:RDX may hold a two-register result"),
+                (
+                    "z_widen",
+                    "unknown",
+                    "RAX:RDX may hold a two-register result",
+                ),
                 ("r_i128", "proven", "RAX:RDX written for every return"),
             ],
         ),

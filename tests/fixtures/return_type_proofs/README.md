@@ -57,11 +57,15 @@ assignment stays before the return. `r_fff` packs two floats in XMM0
 (`unpcklps`), shown as the whole register. At -O0, `r_il` and `r_fff`
 store their members one by one and load the structure whole, which the
 text keeps in variables of other widths: they stay unknown, and so does
-`pr_mulhi`, whose `xor edx, edx` before the return clears the high half
-of the shifted product (a cleared register proves no result). Under
+`x_ffl` (`{float, float, long}`: an 8-byte load over two 4-byte stores
+makes XMM0): a declined pair is never a proven one-register result. So
+does `pr_mulhi`, whose `xor edx, edx` before the return clears the high
+half of the shifted product (a cleared register proves no result). Under
 `-fzero-call-used-regs`, `v_copy` and `v_store` clear RAX with every other
-register they used before the return, which proves nothing; `s_div` is
-proven by its quotient.
+register they used before the return, which proves nothing; `z_hi`
+(`{a * 3, 0}`), `z_widen` (`(unsigned __int128)a`) and `s_div` clear RDX
+the same way, which a pair with a zero member and a scalar both give:
+they stay unknown.
 
 `crt.dll` (cl `/MD /LD`) and `crt_mt.exe` (cl `/MT`) are built from
 `crt.c`, whose functions the C runtime calls from `.CRT$XCU` (`_initterm`),
