@@ -40,6 +40,7 @@ int refuse_flags(int, int);
 int refuse_overwrite(int, int);
 int devirt(void *);
 int known(void *);
+int sw_joined(int, int);
 
 /* A flag-preserving frame instruction between the bounds check and its
    branch (shrink-wrapping), the index zero-extended after the guard. */
@@ -221,6 +222,35 @@ FUNCTION(devirt,
 
 FUNCTION(known, "mov eax, 1\nret\n")
 
+/* The guard compares the low half of a join of two zero-extended values
+   shifted right; the dispatch indexes the table with the whole register.
+   Each path into the guard leaves 0 out (`test eax, eax; je`), and row 0
+   is the default. */
+FUNCTION(sw_joined,
+         "test " A1 ", " A1 "\n"
+         "je sw_joined_b\n"
+         "mov eax, " A0 "\n"
+         "shr eax, 3\n"
+         "test eax, eax\n"
+         "je sw_joined_d\n"
+         "jmp sw_joined_g\n"
+         "sw_joined_b: mov eax, " A0 "\n"
+         "shr eax, 4\n"
+         "test eax, eax\n"
+         "je sw_joined_d\n"
+         "sw_joined_g: cmp eax, 4\n"
+         "ja sw_joined_d\n"
+         "lea r8, [rip + sw_joined_T]\n"
+         "movsxd rax, dword ptr [r8 + rax*4]\n"
+         "add rax, r8\n"
+         "jmp rax\n"
+         CASE(sw_joined, 1, "") CASE(sw_joined, 2, "") CASE(sw_joined, 3, "")
+         CASE(sw_joined, 4, "")
+         "sw_joined_d: mov eax, -1\nret\n"
+         TABLE "sw_joined_T:\n.long sw_joined_d - sw_joined_T\n"
+         ROW(sw_joined, 1) ROW(sw_joined, 2) ROW(sw_joined, 3)
+         ROW(sw_joined, 4) CODE)
+
 #if defined(_WIN32)
 #define EXPORT __declspec(dllexport)
 #else
@@ -230,5 +260,5 @@ FUNCTION(known, "mov eax, 1\nret\n")
 EXPORT int entry(int x, int y, void *p) {
     return sw_gap(x) + sw_shift(x, y) + sw_shift_unaligned(x, y) + sw_o0(x) +
            sw_below(x) + sw_memory(p, y) + sw_wrapped(x) + refuse_flags(x, y) +
-           refuse_overwrite(x, y) + devirt(p) + known(p);
+           refuse_overwrite(x, y) + devirt(p) + known(p) + sw_joined(x, y);
 }

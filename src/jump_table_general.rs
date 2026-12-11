@@ -866,7 +866,6 @@ pub(super) fn infer(
 /// index, and no transfer may enter between it and the jump.
 pub(super) fn infer_masked(
     image: &Image,
-    graph: &FunctionGraph,
     facts: &Facts,
     block: &crate::analysis::Block,
     pe_profile: PeSwitchProfile,
