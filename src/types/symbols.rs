@@ -588,7 +588,9 @@ fn imported(set: &AnnotationSet, record: &CodeView) -> Option<(bool, Value)> {
     let mut other = None;
     for (sha256, entry) in set.kind(type_store::DEBUG_FILE) {
         let value = &entry.value;
-        if value["format"] != "pdb" {
+        // A types-only import took no names, signatures or globals: the
+        // PDB is not loaded, and loading one replaces only its types.
+        if value["format"] != "pdb" || value["types_only"] == true {
             continue;
         }
         let identity = &value["identity"];
@@ -605,6 +607,24 @@ fn imported(set: &AnnotationSet, record: &CodeView) -> Option<(bool, Value)> {
         other.get_or_insert(row);
     }
     other.map(|row| (false, row))
+}
+
+/// The PDBs whose types alone were imported (types-load --types-only), as
+/// rows: they do not make the image's PDB loaded.
+fn types_only_imports(set: &AnnotationSet) -> Vec<Value> {
+    set.kind(type_store::DEBUG_FILE)
+        .filter(|(_, entry)| entry.value["format"] == "pdb" && entry.value["types_only"] == true)
+        .map(|(sha256, entry)| {
+            let value = &entry.value;
+            json!({
+                "sha256": sha256,
+                "path_basename": value["path"].as_str().and_then(|path| path.rsplit(['\\', '/']).next()),
+                "guid": value["identity"]["pdb_guid"],
+                "age": value["identity"]["pdb_age"],
+                "match": value["match"]["result"],
+            })
+        })
+        .collect()
 }
 
 /// The PE image of a session and its CodeView record, or the reason there
@@ -678,18 +698,26 @@ fn try_auto_load(
         }
         None => {}
     }
+    let types_only = types_only_imports(&set);
     drop(set);
     let mut located = locate(&record, search);
+    let note_types_only = |value: &mut Value| {
+        if !types_only.is_empty() {
+            value["types_only_imports"] = json!(types_only);
+        }
+    };
     if !load && let Some(found) = &located.found {
         let mut value = block(&record, located.state.as_str());
         value["path"] = json!(found.path.display().to_string());
         value["next"] = json!(LOAD_ON_REQUEST);
         add_located(&mut value, &located);
+        note_types_only(&mut value);
         return Ok(Some(value));
     }
     let Some(found) = located.found.take() else {
         let mut value = block(&record, located.state.as_str());
         add_located(&mut value, &located);
+        note_types_only(&mut value);
         return Ok(Some(value));
     };
     let pinned = store::pin_input_from_file(found.file, store_root, debug::MAX_DEBUG_FILE_BYTES)?;
@@ -775,6 +803,12 @@ pub fn inspect(
         value["next"] = json!(LOAD_ON_REQUEST);
     }
     add_located(&mut value, &located);
+    if let Some(set) = set {
+        let types_only = types_only_imports(set);
+        if !types_only.is_empty() {
+            value["types_only_imports"] = json!(types_only);
+        }
+    }
     Some(value)
 }
 
@@ -795,6 +829,7 @@ pub fn shown(block: Value, brief: bool) -> Value {
         "age",
         "path",
         "already_loaded",
+        "types_only_imports",
         "next",
         "reason",
         "message",
@@ -1112,5 +1147,74 @@ mod tests {
         assert_eq!(inspected["state"], "loaded", "{inspected}");
         let fresh = inspect(&snapshot.path, true, &search, None).unwrap();
         assert_eq!(fresh["state"], "matched", "{fresh}");
+    }
+
+    /// T1 and T2: a types-only import, of the image's own PDB or of another
+    /// build's, leaves the PDB not loaded, and loading it then brings its
+    /// names and signatures.
+    #[test]
+    fn a_types_only_import_does_not_count_as_a_loaded_pdb() {
+        for (taken, state_before) in [("t64.pdb", "matched"), ("c64.pdb", "matched")] {
+            let scratch = Scratch::new("symbols-types-only");
+            let store_root = scratch.0.join("store");
+            let input = scratch.0.join("in");
+            let anchor = anchored(&input);
+            fs::copy(fixture("t64.exe"), input.join("t64.exe")).unwrap();
+            let snapshot =
+                store::snapshot_input(&input.join("t64.exe"), &store_root, 1 << 24).unwrap();
+            let open = || {
+                let image = lookup::open_image_in_store(&store_root, &snapshot.binary_id)?;
+                Ok((snapshot.path.clone(), image))
+            };
+            let session = Session::new(&store_root, &snapshot.binary_id, &open);
+            let writer = Writer {
+                by: Source::Agent,
+                author: None,
+                expected_revision: None,
+            };
+            let types = debug::load_debug_info(
+                &session,
+                &debug::Load {
+                    path: Some(fixture(taken)),
+                    force: false,
+                    replace: false,
+                    dry_run: false,
+                    types_only: true,
+                },
+                &writer,
+            )
+            .unwrap();
+            assert_eq!(types["status"], "applied", "{taken}: {types}");
+            assert_eq!(types["debug_file"]["types_only"], true, "{taken}");
+            let signatures = |set: &AnnotationSet| set.kind(type_store::SIGNATURE).count();
+            let set = annotations::load(&store_root, &snapshot.binary_id).unwrap();
+            assert_eq!(signatures(&set), 0, "{taken}");
+            // The image's own PDB next to the input: found, not loaded.
+            fs::copy(fixture("t64.pdb"), input.join("t64.pdb")).unwrap();
+            let search = Search {
+                input_dir: Some((anchor.path().to_owned(), &anchor)),
+                ..Default::default()
+            };
+            let inspected = inspect(&snapshot.path, true, &search, Some(&set)).unwrap();
+            assert_eq!(inspected["state"], state_before, "{taken}: {inspected}");
+            assert_eq!(
+                inspected["types_only_imports"].as_array().map(Vec::len),
+                Some(1),
+                "{taken}: {inspected}"
+            );
+            let found = auto_load(&session, &search, &store_root, false).unwrap();
+            assert_eq!(found["state"], state_before, "{taken}: {found}");
+            assert_ne!(found["already_loaded"], true, "{taken}: {found}");
+            let loaded = auto_load(&session, &search, &store_root, true).unwrap();
+            assert_eq!(loaded["state"], "loaded", "{taken}: {loaded}");
+            assert_eq!(
+                loaded["import"]["match"]["result"], "match",
+                "{taken}: {loaded}"
+            );
+            let set = annotations::load(&store_root, &snapshot.binary_id).unwrap();
+            assert!(signatures(&set) > 0, "{taken}: the PDB's signatures arrive");
+            let again = auto_load(&session, &search, &store_root, false).unwrap();
+            assert_eq!(again["already_loaded"], true, "{taken}: {again}");
+        }
     }
 }
