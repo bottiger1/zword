@@ -849,6 +849,13 @@ pub fn load_debug_info_with_display(
         "units": info.units,
         "units_failed": info.units_failed,
     });
+    // A types-only import of a file already imported in full leaves its
+    // names, signatures and globals in the store: the record still says
+    // they were taken.
+    let types_only = request.types_only
+        && set
+            .get(store::DEBUG_FILE, &sha256)
+            .is_none_or(|earlier| earlier.value["types_only"] == true);
     // The stored record names the file, not where it lay on this host (E2):
     // the SHA-256 identifies it, and the operator supplies the path again
     // to read it again. The reply below still shows the path given.
@@ -865,7 +872,7 @@ pub fn load_debug_info_with_display(
         // Only the types were taken: the file's names, signatures and
         // globals are not in the store, so the file does not count as
         // loaded (symbols.rs).
-        "types_only": request.types_only,
+        "types_only": types_only,
         "counts": counts,
         "partial": partial,
         "problem_count": info.problem_count + import.dropped_count,

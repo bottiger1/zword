@@ -1151,7 +1151,8 @@ mod tests {
 
     /// T1 and T2: a types-only import, of the image's own PDB or of another
     /// build's, leaves the PDB not loaded, and loading it then brings its
-    /// names and signatures.
+    /// names and signatures; T3: a types-only import of it after that does
+    /// not undo that.
     #[test]
     fn a_types_only_import_does_not_count_as_a_loaded_pdb() {
         for (taken, state_before) in [("t64.pdb", "matched"), ("c64.pdb", "matched")] {
@@ -1215,6 +1216,32 @@ mod tests {
             assert!(signatures(&set) > 0, "{taken}: the PDB's signatures arrive");
             let again = auto_load(&session, &search, &store_root, false).unwrap();
             assert_eq!(again["already_loaded"], true, "{taken}: {again}");
+            // T3: a types-only import of the PDB already loaded in full
+            // leaves its signatures, so it still counts as loaded.
+            let later = debug::load_debug_info(
+                &session,
+                &debug::Load {
+                    path: Some(fixture("t64.pdb")),
+                    force: false,
+                    replace: false,
+                    dry_run: false,
+                    types_only: true,
+                },
+                &writer,
+            )
+            .unwrap();
+            assert_eq!(later["debug_file"]["types_only"], false, "{taken}: {later}");
+            let set = annotations::load(&store_root, &snapshot.binary_id).unwrap();
+            assert!(signatures(&set) > 0, "{taken}");
+            let inspected = inspect(&snapshot.path, true, &search, Some(&set)).unwrap();
+            assert_eq!(inspected["state"], "loaded", "{taken}: {inspected}");
+            // A loaded PDB lists no types-only imports beside it.
+            assert!(
+                inspected.get("types_only_imports").is_none(),
+                "{taken}: {inspected}"
+            );
+            let after = auto_load(&session, &search, &store_root, false).unwrap();
+            assert_eq!(after["already_loaded"], true, "{taken}: {after}");
         }
     }
 }
