@@ -7,8 +7,8 @@
 
 use super::*;
 use crate::decompile::ssa_build::tests::{
-    add, based, block, call, compare, constant, function, instruction, load, read, read_bits,
-    store, straight_line, write,
+    absolute, add, based, block, branch, call, compare, constant, function, instruction, load,
+    read, read_bits, store, straight_line, write,
 };
 use crate::ir::{Effect, FunctionIr, LiftStatus};
 
@@ -332,6 +332,79 @@ fn registers_in_place_at_a_jump_out_are_forwarded() {
     let found = reads(&ir, CallConvention::MicrosoftX64);
     assert_eq!(found.direct, 0b0001);
     assert!(found.forwarded.is_empty());
+}
+
+#[test]
+fn a_jump_through_a_pointer_may_load_every_stack_argument_not_stored() {
+    // cmp rcx, 100; jne 2; rdx = 0; 2: jmp [0x4000]. The destination is
+    // not known: it may load the caller's stack arguments, which the body
+    // itself does not. The registers stay the body's own reads.
+    let through = || Effect::Branch {
+        target: crate::ir::ControlTarget::Indirect {
+            value: load(absolute(0x4000)),
+        },
+        condition: None,
+    };
+    let ir = function(vec![
+        block(
+            0,
+            &[1, 2],
+            vec![compare(read("rcx"), constant(100)), branch(2, Some("ne"))],
+        ),
+        block(1, &[2], vec![write("rdx", constant(0))]),
+        block(2, &[], vec![through()]),
+    ]);
+    let found = reads(&ir, CallConvention::MicrosoftX64);
+    assert_eq!((found.direct & 0b1111, found.stack), (0b0001, 0));
+    assert!(found.unknown_exit);
+    // A slot the body stores is still one it stores.
+    let ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            store(based("rsp", 0x28), constant(1)),
+            write("rdx", constant(0)),
+            through(),
+        ],
+    )]);
+    let found = reads(&ir, CallConvention::MicrosoftX64);
+    assert!(found.unknown_exit);
+    assert_eq!((found.stack, found.stack_stored), (0, 1));
+    // The same body returning reads none of them.
+    let ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            store(based("rsp", 0x28), constant(1)),
+            write("rdx", constant(0)),
+            ret(),
+        ],
+    )]);
+    let found = reads(&ir, CallConvention::MicrosoftX64);
+    assert_eq!((found.direct, found.stack), (0, 0));
+    assert!(!found.unknown_exit);
+    // A thunk that jumps on to such a function hands the stack on to it.
+    let mut bodies = std::collections::HashMap::new();
+    bodies.insert(
+        0x10,
+        BodyReads {
+            stack_forwarded: vec![0x20],
+            ..BodyReads::default()
+        },
+    );
+    bodies.insert(
+        0x20,
+        BodyReads {
+            unknown_exit: true,
+            ..BodyReads::default()
+        },
+    );
+    assert!(resolve_unknown_exit(0x10, |address| bodies
+        .get(&address)
+        .cloned()));
+    assert!(!resolve_unknown_exit(0x30, |address| bodies
+        .get(&address)
+        .cloned()));
 }
 
 #[test]

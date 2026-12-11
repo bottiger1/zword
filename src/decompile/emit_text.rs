@@ -6866,7 +6866,7 @@ impl Printer<'_> {
         // nothing says whether the call takes it.
         if self.calls.calls.iter().any(|call| call.float_unshown) {
             parts.push(
-                "a call of a function with no known prototype may also take a floating-point argument this function received"
+                "a call of a function with no known prototype may also take floating-point arguments this function received"
                     .to_owned(),
             );
         }

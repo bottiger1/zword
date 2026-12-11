@@ -31,8 +31,10 @@
 //! jump to another function of the image in tail position (the stack
 //! pointer as at entry, as a thunk leaves it) hands that function the
 //! caller's stack arguments: the slots it reads count, except those the
-//! body stored. Stack slots are not followed into called functions, whose
-//! own stack arguments start below the return address the call pushes.
+//! body stored. A jump through a pointer to a destination the body does
+//! not know may load any of them ([`BodyReads::unknown_exit`]). Stack
+//! slots are not followed into called functions, whose own stack
+//! arguments start below the return address the call pushes.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -101,6 +103,10 @@ pub struct BodyReads {
     /// stack pointer as at entry), by address: their stack parameters are
     /// the slots the body's caller wrote, unless the body stores them.
     pub stack_forwarded: Vec<u64>,
+    /// Whether some exit jumps through a pointer to a destination the body
+    /// does not know, which may load any stack argument the body's caller
+    /// wrote (the reads above are a lower bound there).
+    pub unknown_exit: bool,
     /// System V and Microsoft x64: what the body leaves in XMM0 and XMM1
     /// where it returns (`xmm_results::result_paths`); `None` when that is
     /// not known.
@@ -241,6 +247,8 @@ pub fn body_reads(
             0
         }
     };
+    // Whether some exit jumps to a destination the body does not know.
+    let mut unknown_exit = false;
     let mut operands: Vec<ValueId> = Vec::new();
     // Values the body only stores, decided below.
     let mut stored: Vec<(ValueId, ValueId)> = Vec::new();
@@ -302,7 +310,6 @@ pub fn body_reads(
         match &block.term {
             Terminator::Branch { cond, .. } => operands.push(*cond),
             Terminator::Switch { sel, .. } => operands.push(*sel),
-            Terminator::IndirectJump { target, .. } => operands.push(*target),
             Terminator::Unrecovered {
                 target: Some(destination),
                 targets,
@@ -324,6 +331,20 @@ pub fn body_reads(
                         &mut forwarded,
                     );
                     move_to(*destination, usize::from(loc.var()), value);
+                }
+            }
+            // A jump to a destination the body does not know
+            // (`BodyReads::unknown_exit`).
+            Terminator::IndirectJump {
+                target, targets, ..
+            } => {
+                operands.push(*target);
+                unknown_exit |= targets.is_empty();
+            }
+            Terminator::TailCall { site, .. } => {
+                if let Target::Indirect { value } = site.target {
+                    operands.push(value);
+                    unknown_exit = true;
                 }
             }
             // A return's observed state and the return address are not
@@ -399,6 +420,7 @@ pub fn body_reads(
     moved.sort_unstable();
     result.moved = moved;
     (result.stack, result.stack_stored) = stack_reads(function, convention);
+    result.unknown_exit = unknown_exit;
     result.stack_forwarded = stack_forwarded(function, convention, tail_jumps);
     let floats = match convention {
         CallConvention::SysvAmd64 => float_reads(function, &used, &save_area),
@@ -1413,6 +1435,13 @@ impl StoredReads {
     pub fn stack_argument_reads(&self, entry: u64, convention: CallConvention) -> Option<u32> {
         resolve_stack_reads(entry, |address| self.body(address, convention))
     }
+
+    /// Whether the function at `entry`, or a function it jumps to in tail
+    /// position, jumps to a destination it does not know with its caller's
+    /// stack arguments in place; see [`resolve_unknown_exit`].
+    pub fn hands_on_stack(&self, entry: u64, convention: CallConvention) -> bool {
+        resolve_unknown_exit(entry, |address| self.body(address, convention))
+    }
 }
 
 /// The bounds a sweep traverses the function at `owner` with: those of
@@ -1737,6 +1766,42 @@ pub fn resolve_stack_reads(
         }
         chain.pop();
         Some(mask)
+    }
+    visit(entry, &mut Vec::new(), &mut limited)
+}
+
+/// Whether the function at `entry`, or one it jumps to in tail position
+/// (followed [`MAX_DEPTH`] steps, as for [`resolve_stack_reads`]), has an
+/// exit to a destination it does not know ([`BodyReads::unknown_exit`]).
+/// A function without an answer has none. At most [`MAX_BODIES`] bodies
+/// are asked.
+pub fn resolve_unknown_exit(entry: u64, mut body: impl FnMut(u64) -> Option<BodyReads>) -> bool {
+    let mut budget = MAX_BODIES;
+    let mut limited = |address: u64| {
+        budget = budget.checked_sub(1)?;
+        body(address)
+    };
+    fn visit(
+        entry: u64,
+        chain: &mut Vec<u64>,
+        body: &mut dyn FnMut(u64) -> Option<BodyReads>,
+    ) -> bool {
+        let Some(reads) = body(entry) else {
+            return false;
+        };
+        if reads.unknown_exit {
+            return true;
+        }
+        if chain.len() >= MAX_DEPTH {
+            return false;
+        }
+        chain.push(entry);
+        let found = reads
+            .stack_forwarded
+            .iter()
+            .any(|&destination| !chain.contains(&destination) && visit(destination, chain, body));
+        chain.pop();
+        found
     }
     visit(entry, &mut Vec::new(), &mut limited)
 }

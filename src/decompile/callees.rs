@@ -1921,7 +1921,7 @@ impl CalleeSource for CalleeNames {
     /// A PLT entry or an import slot bound to a function the image defines
     /// reads what that function reads, unless another module interposes it:
     /// only reads without a skipped register before the last are taken
-    /// from there. Another import slot has no body.
+    /// from there. Another import slot, or an import's stub, has no body.
     fn argument_reads(&self, address: u64, convention: crate::ir::CallConvention) -> Option<u32> {
         let address = match self.bound_functions.get(&address) {
             Some(&function) => {
@@ -1929,7 +1929,10 @@ impl CalleeSource for CalleeNames {
                 let integer = mask & ((1 << super::callee_reads::FLOAT_READS_SHIFT) - 1);
                 return (integer & integer.wrapping_add(1) == 0).then_some(mask);
             }
-            None if self.elf_slots.contains(&address) || self.slots.contains_key(&address) => {
+            None if self.elf_slots.contains(&address)
+                || self.slots.contains_key(&address)
+                || self.import_stub(address) =>
+            {
                 return None;
             }
             None => address,
@@ -1994,7 +1997,8 @@ impl CalleeSource for CalleeNames {
 
     /// A PLT entry or an import slot bound to a function the image defines
     /// loads what that function loads, as for its register reads
-    /// (`argument_reads`); another import slot has no body.
+    /// (`argument_reads`); another import slot, or an import's stub, has no
+    /// body.
     fn stack_argument_reads(
         &self,
         address: u64,
@@ -2002,7 +2006,10 @@ impl CalleeSource for CalleeNames {
     ) -> Option<u32> {
         let address = match self.bound_functions.get(&address) {
             Some(&function) => function,
-            None if self.elf_slots.contains(&address) || self.slots.contains_key(&address) => {
+            None if self.elf_slots.contains(&address)
+                || self.slots.contains_key(&address)
+                || self.import_stub(address) =>
+            {
                 return None;
             }
             None => address,
@@ -2010,6 +2017,25 @@ impl CalleeSource for CalleeNames {
         self.reads
             .as_ref()?
             .stack_argument_reads(address, convention)
+    }
+
+    /// As for `stack_argument_reads`: through a PLT entry or an import
+    /// slot bound to a function the image defines, that function's; none
+    /// for another import, which has no body here.
+    fn hands_on_stack(&self, address: u64, convention: crate::ir::CallConvention) -> bool {
+        let address = match self.bound_functions.get(&address) {
+            Some(&function) => function,
+            None if self.elf_slots.contains(&address)
+                || self.slots.contains_key(&address)
+                || self.import_stub(address) =>
+            {
+                return false;
+            }
+            None => address,
+        };
+        self.reads
+            .as_ref()
+            .is_some_and(|reads| reads.hands_on_stack(address, convention))
     }
 
     fn body_signature(
@@ -2063,6 +2089,15 @@ impl CalleeSource for CalleeNames {
 }
 
 impl CalleeNames {
+    /// Whether `address` is the stub of an import that no function of the
+    /// image binds: the stub jumps to code the loader picks, which has no
+    /// body here.
+    fn import_stub(&self, address: u64) -> bool {
+        self.functions
+            .get(&address)
+            .is_some_and(|entry| entry.source == NameSource::ImportStub)
+    }
+
     /// What the image holds at `address` (`CalleeSource::address_name`):
     /// an import stub's import, else what the address book says.
     fn names_layer_address(&self, address: u64) -> Option<super::names::AddressName> {

@@ -402,6 +402,16 @@ pub trait CalleeSource {
         None
     }
 
+    /// Whether the function of the image at `address`, or one it jumps to
+    /// in tail position, jumps through a pointer to a destination it does
+    /// not know with its caller's stack arguments still in place
+    /// (`callee_reads::BodyReads::unknown_exit`): that destination may
+    /// load any of them, so `stack_argument_reads` is no bound on what the
+    /// call takes there.
+    fn hands_on_stack(&self, _address: u64, _convention: CallConvention) -> bool {
+        false
+    }
+
     /// The signature the text of the function of the image at `address`
     /// gives itself when it is decompiled on its own under `profile`: the
     /// library types of its parameters and result, and whether it is
@@ -4319,6 +4329,9 @@ fn ordered_arguments(
             stack_reads = callees
                 .stack_argument_reads(address, convention)
                 .unwrap_or(0);
+            if callees.hands_on_stack(address, convention) {
+                stack_reads |= stored_slots(slots.as_deref());
+            }
             if stack_reads != 0 && count < registers.len() {
                 register_reads = callees.argument_reads(address, convention).unwrap_or(0);
             }
@@ -4337,6 +4350,12 @@ fn ordered_arguments(
         stack_reads = callees
             .stack_argument_reads(address, convention)
             .unwrap_or(0);
+        if callees.hands_on_stack(address, convention) {
+            stack_reads |= stored_slots(
+                stack_slots(function, site, frame, convention, MAX_STACK_ARGUMENTS, tail)
+                    .as_deref(),
+            );
+        }
     }
     let count = if stack_reads != 0 && convention == CallConvention::MicrosoftX64 {
         count.max(registers.len())
@@ -4462,6 +4481,17 @@ fn ordered_arguments(
 /// of a call (at most [`MAX_STACK_ARGUMENTS`]), slot by slot, `tail` when
 /// the call is a jump; `None` when the call's stack pointer is not known
 /// relative to the entry.
+/// The stack argument slots `slots` (`stack_slots`) holds a known value
+/// in, from the first up to the first unknown one, as a mask (bit `k` for
+/// slot `k`): what a call whose callee may load any of them
+/// (`CalleeSource::hands_on_stack`) is handed.
+fn stored_slots(slots: Option<&[Option<ValueId>]>) -> u32 {
+    let known = slots.map_or(0, |slots| {
+        slots.iter().take_while(|slot| slot.is_some()).count()
+    });
+    (0..known.min(MAX_STACK_ARGUMENTS)).fold(0, |mask, slot| mask | 1 << slot)
+}
+
 fn stack_slots(
     function: &Function,
     site: &CallSite,

@@ -1956,18 +1956,22 @@ fn dropped_stack_arguments(
     }
 }
 
-/// Calls of a function whose prototype is not known (an import, or a PLT
-/// entry of a function the image does not define) that may take a
-/// floating-point argument this function received and hands on untouched:
-/// the call shows the integer arguments its registers give, and nothing
-/// shows whether the XMM register of a position also holds one. Microsoft
-/// x64: a position whose integer argument is this function's own entry
-/// value, which the function only hands on, while the XMM register of that
-/// position still holds what the function received. System V: XMM0 still
-/// holds what the function received (no call can come before this one,
-/// and the function does not write it) and the call shows no XMM
-/// argument; the function is partial only where it reads XMM0's entry
-/// value as a number itself, as a parameter: otherwise the call is `RecoveredCall::float_unshown`, and
+/// Calls of a function whose prototype is not known (an import, a PLT
+/// entry of a function the image does not define, or, under System V, a
+/// call through a pointer) that may take a floating-point argument this function received
+/// and hands on untouched: the call shows the integer arguments its
+/// registers give, and nothing shows whether the XMM register of a
+/// position also holds one. Microsoft x64: the XMM register of a position
+/// still holds what the function received, and the position's integer
+/// argument is either this function's own entry value, which the function
+/// only hands on, or what an earlier call was handed in that register and
+/// left there while the function never uses its own entry value of the
+/// position as an integer. System V: XMM0 still holds what the function
+/// received (no call can come before this one, and the function does not
+/// write it) and the call shows no XMM argument; the function is partial
+/// only where it reads the entry value of an XMM register as a number
+/// itself, as a parameter (the convention fills XMM0 first): otherwise the
+/// call is `RecoveredCall::float_unshown`, and
 /// the text says it may also take one. A callee with a declared prototype
 /// (a database row, or the parameters its C++ symbol gives) is not one,
 /// and a call shown with `(?)` already says it may take what the function
@@ -2064,7 +2068,8 @@ fn unknown_float_passthroughs(
             || call.args.is_empty()
             || call.prototyped
             || !(call.import.is_some()
-                || address.is_some_and(|address| callees.unbound_import(address)))
+                || address.is_some_and(|address| callees.unbound_import(address))
+                || (address.is_none() && convention == CallConvention::SysvAmd64))
         {
             continue;
         }
@@ -2100,11 +2105,42 @@ fn unknown_float_passthroughs(
                             matches!(function.value(value).op, Op::LiveIn(held) if held == xmm)
                         })
                     });
+                    // An integer the function never uses as one, so
+                    // nothing says it received an integer there.
+                    let unused = |value: hir::ValueId| {
+                        !used(value) && !passed_elsewhere(table, call, value, callees)
+                    };
+                    // The register holds what an earlier call was handed
+                    // there and kept (a compiler that knows that callee
+                    // leaves both registers as they were), while the
+                    // function's own value of the position is no integer
+                    // it uses.
+                    let left_over = || {
+                        let Some(value) = at_call(int) else {
+                            return false;
+                        };
+                        let reach = reaching(*block);
+                        let earlier = sites.iter().any(|(other, other_position, other_site, _)| {
+                            (reach[*other as usize]
+                                || (*other == *block
+                                    && match (other_position, position) {
+                                        (Some(a), Some(b)) => a < b,
+                                        (Some(_), None) => true,
+                                        _ => false,
+                                    }))
+                                && other_site.args.iter().any(|arg| {
+                                    arg.loc == ArgLoc::Register(int) && arg.value == value
+                                })
+                        });
+                        earlier
+                            && function.values.iter().enumerate().all(|(id, entry)| {
+                                !matches!(entry.op, Op::LiveIn(held) if held == int)
+                                    || unused(id as hir::ValueId)
+                            })
+                    };
                     shows(int)
                         && float_kept
-                        && handed.is_some_and(|value| {
-                            !used(value) && !passed_elsewhere(table, call, value, callees)
-                        })
+                        && (handed.is_some_and(unused) || (handed.is_none() && left_over()))
                 }),
             CallConvention::SysvAmd64 => {
                 let kept = var_of("xmm0").is_none_or(|xmm0| {
@@ -2129,20 +2165,22 @@ fn unknown_float_passthroughs(
                         || matches!(arg.place, calls::ArgPlace::Register(var) if function.var_name(var).starts_with("xmm"))
                 });
                 if kept && first && !float_shown {
-                    // Without a read of XMM0's entry value as a number of
+                    // Without a read of an XMM entry value as a number of
                     // its own (`callee_reads::FLOAT_READS_SHIFT`) nothing
                     // says the function received a float there: the text
                     // says the call may take one
                     // (`RecoveredCall::float_unshown`).
-                    let reads_xmm0 = callees
+                    // A read of a later XMM register says so too: the
+                    // convention fills XMM0 first.
+                    let reads_float = callees
                         .argument_reads(function.entry, convention)
                         .is_some_and(|reads| {
-                            reads & (1 << super::callee_reads::FLOAT_READS_SHIFT) != 0
+                            (reads >> super::callee_reads::FLOAT_READS_SHIFT) & 0xff != 0
                         });
-                    if !reads_xmm0 {
+                    if !reads_float {
                         unshown.push(call.instruction);
                     }
-                    reads_xmm0
+                    reads_float
                 } else {
                     false
                 }
