@@ -8182,6 +8182,7 @@ fn emit_with(
         ..Coverage::default()
     };
     if profile.has_readable_structure() {
+        coverage.chain_switches = tree.stats.chain_switches;
         for cause in &tree.goto_causes {
             *coverage
                 .goto_causes
