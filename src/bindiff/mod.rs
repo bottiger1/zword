@@ -16,6 +16,7 @@ pub(crate) mod detail;
 mod features;
 mod matcher;
 mod result;
+mod shifts;
 
 use std::{
     collections::HashSet,
@@ -57,6 +58,7 @@ pub enum View {
     Removed,
     Unmatched,
     Pair,
+    Shifts,
 }
 
 impl std::str::FromStr for View {
@@ -72,8 +74,9 @@ impl std::str::FromStr for View {
             "removed" => Self::Removed,
             "unmatched" => Self::Unmatched,
             "pair" => Self::Pair,
+            "shifts" => Self::Shifts,
             _ => anyhow::bail!(
-                "view must be summary, changed, same_code, identical, added, removed, unmatched or pair"
+                "view must be summary, changed, same_code, identical, added, removed, unmatched, pair or shifts"
             ),
         })
     }
@@ -90,6 +93,7 @@ impl View {
             Self::Removed => "removed",
             Self::Unmatched => "unmatched",
             Self::Pair => "pair",
+            Self::Shifts => "shifts",
         }
     }
 }
@@ -518,6 +522,16 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
             };
             context.pair(&pair)?
         }
+        View::Shifts => {
+            let pair = PairRequest {
+                old,
+                new,
+                old_features: &old_features,
+                new_features: &new_features,
+                isa,
+            };
+            context.shifts(&pair)?
+        }
         _ => context.listing(),
     };
     reply["view"] = json!(request.view.as_str());
@@ -709,6 +723,68 @@ fn function_ref(index: &FunctionIndex, ordinal: u32, full: bool) -> Value {
 impl Context<'_> {
     fn full(&self) -> bool {
         self.request.detail == onecall::Detail::Full
+    }
+
+    /// What the operand changes of the changed pairs (kept by the
+    /// filters) have in common, one row per shift: kind, amount, how many
+    /// pairs it explains, and example pairs.
+    fn shifts(&self, request: &PairRequest<'_, '_>) -> Result<Value> {
+        let images = (image_of(request.old)?, image_of(request.new)?);
+        let (old_image, new_image) = match images {
+            (Ok(old), Ok(new)) => (old, new),
+            (Err(reply), _) | (_, Err(reply)) => return Ok(reply),
+        };
+        let diff = self.diff;
+        let pairs: Vec<(u32, &Pair)> = diff
+            .changed
+            .iter()
+            .map(|at| (*at, &diff.pairs[*at as usize]))
+            .filter(|(_, pair)| self.keep_pair(pair))
+            .collect();
+        let operands = pairs
+            .iter()
+            .filter(|(_, pair)| pair.changes & change::OPERANDS != 0)
+            .count();
+        let Some((rows, read)) = shifts::shifts(
+            request.isa,
+            &pairs,
+            (&old_image, request.old_features),
+            (&new_image, request.new_features),
+        ) else {
+            return Ok(unsupported(
+                "view shifts reads x86 and x86-64 instructions; this instruction set is not read"
+                    .to_owned(),
+            ));
+        };
+        let rows: Vec<Value> = rows
+            .into_iter()
+            .map(|(mut row, examples)| {
+                row["examples"] = examples
+                    .iter()
+                    .map(|at| {
+                        let pair = &diff.pairs[*at as usize];
+                        json!({
+                            "old": function_ref(self.old_index, pair.old, false),
+                            "new": function_ref(self.new_index, pair.new, false),
+                        })
+                    })
+                    .collect();
+                row
+            })
+            .collect();
+        let mut reply = self.page(rows);
+        reply["status"] = json!("complete");
+        reply["changed_pairs"] = json!(pairs.len());
+        reply["operand_pairs"] = json!(operands);
+        reply["operand_pairs_read"] = json!(read);
+        if self.filtered() {
+            reply["filters"] = self.filters_json(None);
+            reply["filters"]["changed_pairs_before_filters"] = json!(self.total_before_filters());
+        }
+        reply["note"] = json!(
+            "Each row is one change of an operand among changed pairs whose instructions are the same in kind and order (changes operands): a displacement from a register (member_offset), the slot of a call or jump through memory (call_slot), a stack displacement (stack_offset) or an immediate, moved by delta. pairs counts the pairs with at least one such change; a pair can be in several rows. A member_offset or call_slot row with many pairs is usually one change to a structure or class; old_from and old_to bound the old values that moved. Pairs whose instruction counts differ are not read."
+        );
+        Ok(reply)
     }
 
     fn pair_json(&self, pair: &Pair) -> Value {
@@ -1098,7 +1174,7 @@ impl Context<'_> {
                     })
                     .collect(),
             ),
-            View::Pair => unreachable!("the pair view has its own answer"),
+            View::Pair | View::Shifts => unreachable!("the pair and shifts views have their own answer"),
         };
         reply["status"] = json!("complete");
         if self.request.view != View::Summary {
@@ -1111,7 +1187,8 @@ impl Context<'_> {
         reply
     }
 
-    /// Rows of the view with the range and name_contains filters only.
+    /// Rows of the view with the range and name_contains filters only; for
+    /// the shifts view, the changed pairs it would read.
     fn total_before_filters(&self) -> usize {
         let unfiltered = Context {
             against: Against::default(),
@@ -1122,7 +1199,7 @@ impl Context<'_> {
         };
         let diff = self.diff;
         match self.request.view {
-            View::Changed => diff
+            View::Changed | View::Shifts => diff
                 .changed
                 .iter()
                 .filter(|at| unfiltered.keep_pair(&diff.pairs[**at as usize]))

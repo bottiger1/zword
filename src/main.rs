@@ -4872,7 +4872,9 @@ struct DiffArgs {
     /// summary (counts and the most changed pairs), changed, same_code
     /// (the same code with references not proven to correspond),
     /// identical, added, removed, unmatched (ambiguous groups), or pair
-    /// (with --function).
+    /// (with --function), or shifts (operand changes many changed pairs
+    /// share: a member offset, a call slot or an immediate moved by the
+    /// same amount).
     #[arg(long, default_value = "summary")]
     view: String,
     /// For --view pair: a function name, or an address with 0x, of the

@@ -1,0 +1,231 @@
+//! What the operand changes of many changed pairs have in common: the same
+//! displacement from a register moved by the same amount (a member added
+//! to a structure), the same slot of a call through a table moved (a
+//! virtual added to a class), or the same immediate changed. One line per
+//! shift says how many pairs it explains, instead of one row per pair.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind, Register};
+use serde_json::{Value, json};
+
+use super::{
+    features::{Features, Isa, mapped_bytes},
+    matcher::{Pair, change},
+};
+use crate::image::Image;
+
+/// Shifts listed, most pairs first.
+pub(crate) const MAX_SHIFTS: usize = 64;
+/// Pairs named per shift.
+const MAX_EXAMPLES: usize = 5;
+/// Bytes of one function decoded for its operands.
+const MAX_FUNCTION_BYTES: u64 = 1 << 20;
+
+/// The kind of operand that moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    /// A displacement from a register other than the stack: a member.
+    Member,
+    /// The displacement of a call or jump through memory: a table slot.
+    Slot,
+    /// A displacement from the stack or frame pointer.
+    Stack,
+    /// An immediate.
+    Immediate,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Member => "member_offset",
+            Self::Slot => "call_slot",
+            Self::Stack => "stack_offset",
+            Self::Immediate => "immediate",
+        }
+    }
+}
+
+#[derive(Default)]
+struct Moved {
+    /// Pair indexes.
+    pairs: BTreeSet<u32>,
+    instructions: usize,
+    /// The old values that moved, smallest and largest.
+    low: Option<i64>,
+    high: Option<i64>,
+}
+
+fn instructions(
+    image: &Image,
+    features: &Features,
+    ordinal: u32,
+    bits: u32,
+) -> Option<Vec<Instruction>> {
+    let function = features.functions.get(ordinal as usize)?;
+    let end = function
+        .end
+        .min(function.address.saturating_add(MAX_FUNCTION_BYTES));
+    if end <= function.address {
+        return None;
+    }
+    let bytes = mapped_bytes(image, function.address, end);
+    let mut decoder = Decoder::with_ip(bits, &bytes, function.address, DecoderOptions::NONE);
+    let mut out = Vec::new();
+    while decoder.can_decode() {
+        let instruction = decoder.decode();
+        if instruction.is_invalid() {
+            return None;
+        }
+        out.push(instruction);
+    }
+    Some(out)
+}
+
+fn is_stack(register: Register) -> bool {
+    matches!(
+        register.full_register(),
+        Register::RSP | Register::RBP | Register::ESP | Register::EBP
+    )
+}
+
+fn is_immediate(kind: OpKind) -> bool {
+    matches!(
+        kind,
+        OpKind::Immediate8
+            | OpKind::Immediate8_2nd
+            | OpKind::Immediate16
+            | OpKind::Immediate32
+            | OpKind::Immediate64
+            | OpKind::Immediate8to16
+            | OpKind::Immediate8to32
+            | OpKind::Immediate8to64
+            | OpKind::Immediate32to64
+    )
+}
+
+/// The operands that differ between two instructions of the same shape,
+/// as (kind, old value, new minus old).
+fn moved(old: &Instruction, new: &Instruction) -> Vec<(Kind, i64, i64)> {
+    if old.mnemonic() != new.mnemonic() || old.op_count() != new.op_count() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for operand in 0..old.op_count() {
+        let (left, right) = (old.op_kind(operand), new.op_kind(operand));
+        if left != right {
+            return Vec::new();
+        }
+        if left == OpKind::Memory {
+            if old.is_ip_rel_memory_operand()
+                || old.memory_base() != new.memory_base()
+                || old.memory_index() != new.memory_index()
+                || old.memory_index_scale() != new.memory_index_scale()
+                || old.memory_base() == Register::None
+            {
+                continue;
+            }
+            let (from, to) = (
+                old.memory_displacement64() as i64,
+                new.memory_displacement64() as i64,
+            );
+            if from != to {
+                let kind = if matches!(
+                    old.flow_control(),
+                    FlowControl::IndirectCall | FlowControl::IndirectBranch
+                ) {
+                    Kind::Slot
+                } else if is_stack(old.memory_base()) {
+                    Kind::Stack
+                } else {
+                    Kind::Member
+                };
+                out.push((kind, from, to.wrapping_sub(from)));
+            }
+        } else if is_immediate(left) {
+            let (from, to) = (old.immediate(operand) as i64, new.immediate(operand) as i64);
+            if from != to {
+                out.push((Kind::Immediate, from, to.wrapping_sub(from)));
+            }
+        }
+    }
+    out
+}
+
+/// The shifts among `pairs` (changed pairs, by index), most pairs first:
+/// each names the kind, the amount, how many pairs and instructions it
+/// explains, the old values that moved, and example pair indexes.
+/// `None` for an instruction set this does not read.
+pub(crate) fn shifts(
+    isa: Isa,
+    pairs: &[(u32, &Pair)],
+    old: (&Image, &Features),
+    new: (&Image, &Features),
+) -> Option<(Vec<(Value, Vec<u32>)>, usize)> {
+    let Isa::X86 { bits } = isa else {
+        return None;
+    };
+    let mut table: BTreeMap<(Kind, i64), Moved> = BTreeMap::new();
+    let mut read = 0;
+    for (at, pair) in pairs {
+        if pair.changes & change::OPERANDS == 0 {
+            continue;
+        }
+        let (Some(left), Some(right)) = (
+            instructions(old.0, old.1, pair.old, bits),
+            instructions(new.0, new.1, pair.new, bits),
+        ) else {
+            continue;
+        };
+        if left.len() != right.len() {
+            continue;
+        }
+        read += 1;
+        let mut seen: BTreeSet<(Kind, i64)> = BTreeSet::new();
+        for (old, new) in left.iter().zip(&right) {
+            for (kind, from, delta) in moved(old, new) {
+                let entry = table.entry((kind, delta)).or_default();
+                entry.instructions += 1;
+                entry.low = Some(entry.low.map_or(from, |low| low.min(from)));
+                entry.high = Some(entry.high.map_or(from, |high| high.max(from)));
+                if seen.insert((kind, delta)) {
+                    entry.pairs.insert(*at);
+                }
+            }
+        }
+    }
+    let mut rows: Vec<((Kind, i64), Moved)> = table.into_iter().collect();
+    rows.sort_by(|a, b| {
+        b.1.pairs
+            .len()
+            .cmp(&a.1.pairs.len())
+            .then(b.1.instructions.cmp(&a.1.instructions))
+            .then(a.0.cmp(&b.0))
+    });
+    let hex = |value: i64| {
+        if value < 0 {
+            format!("-{:#x}", value.unsigned_abs())
+        } else {
+            format!("{value:#x}")
+        }
+    };
+    let rows = rows
+        .into_iter()
+        .take(MAX_SHIFTS)
+        .map(|((kind, delta), moved)| {
+            let examples: Vec<u32> = moved.pairs.iter().take(MAX_EXAMPLES).copied().collect();
+            (
+                json!({
+                    "kind": kind.name(),
+                    "delta": hex(delta),
+                    "pairs": moved.pairs.len(),
+                    "instructions": moved.instructions,
+                    "old_from": moved.low.map(hex),
+                    "old_to": moved.high.map(hex),
+                }),
+                examples,
+            )
+        })
+        .collect();
+    Some((rows, read))
+}
