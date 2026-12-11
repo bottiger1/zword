@@ -862,6 +862,10 @@ pub fn load_debug_info_with_display(
         "binary_identity": identity_json(&binary),
         "match": identity_check,
         "forced": (request.force || request.types_only) && identity_check["result"] == "forced",
+        // Only the types were taken: the file's names, signatures and
+        // globals are not in the store, so the file does not count as
+        // loaded (symbols.rs).
+        "types_only": request.types_only,
         "counts": counts,
         "partial": partial,
         "problem_count": info.problem_count + import.dropped_count,
