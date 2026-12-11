@@ -538,6 +538,9 @@ pub(crate) struct FunctionDecoder<'a> {
     pub image: &'a Image,
     pub isa: Isa,
     pub layout: Layout,
+    /// Slots the loader binds to a symbol of this image (GOT entries of
+    /// exported data), with the address each holds.
+    bound: HashMap<u64, u64>,
     buffer: Vec<u8>,
 }
 
@@ -547,6 +550,7 @@ impl<'a> FunctionDecoder<'a> {
             image,
             isa,
             layout: Layout::new(image),
+            bound: image.elf_defined_symbol_slots(MAX_RELATIVE_RELOCATIONS),
             buffer: Vec::new(),
         }
     }
@@ -608,7 +612,15 @@ impl<'a> FunctionDecoder<'a> {
         }
         let bytes = std::mem::take(&mut self.buffer);
         match self.isa {
-            Isa::X86 { bits } => decode_x86(&self.layout, bits, start, &bytes, known, &mut decoded),
+            Isa::X86 { bits } => decode_x86(
+                &self.layout,
+                &self.bound,
+                bits,
+                start,
+                &bytes,
+                known,
+                &mut decoded,
+            ),
             Isa::Aarch64 => decode_aarch64(&self.layout, start, &bytes, known, &mut decoded),
         }
         self.buffer = bytes;
@@ -650,6 +662,7 @@ fn x86_absolute_memory(instruction: &Instruction) -> bool {
 
 fn decode_x86(
     layout: &Layout,
+    bound: &HashMap<u64, u64>,
     bits: u32,
     start: u64,
     bytes: &[u8],
@@ -780,7 +793,20 @@ fn decode_x86(
                                 && instruction.memory_index() == Register::None
                             {
                                 let width = instruction.memory_size().size();
-                                decoded.access(target, u8::try_from(width).unwrap_or(0));
+                                match bound.get(&target) {
+                                    // A pointer loaded from a slot the loader
+                                    // binds: the code takes that address, as
+                                    // `lea` of it would, and what lies there
+                                    // is compared as for a direct reference.
+                                    Some(&address)
+                                        if width == 8
+                                            && instruction.mnemonic() == Mnemonic::Mov
+                                            && instruction.op0_kind() == OpKind::Register =>
+                                    {
+                                        decoded.reference(RefKind::Data, address);
+                                    }
+                                    _ => decoded.access(target, u8::try_from(width).unwrap_or(0)),
+                                }
                             } else {
                                 decoded.reference(RefKind::Data, target);
                             }
@@ -2353,7 +2379,15 @@ mod tests {
 
     fn x86(start: u64, bytes: &[u8]) -> Decoded {
         let mut decoded = Decoded::default();
-        decode_x86(&layout(), 64, start, bytes, true, &mut decoded);
+        decode_x86(
+            &layout(),
+            &HashMap::new(),
+            64,
+            start,
+            bytes,
+            true,
+            &mut decoded,
+        );
         decoded
     }
 
@@ -2462,6 +2496,7 @@ mod tests {
         let mut decoded = Decoded::default();
         decode_x86(
             &layout(),
+            &HashMap::new(),
             64,
             0x40_1000,
             &[0x31, 0xc0, 0xc3, 0x0f, 0x0b],

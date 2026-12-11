@@ -537,6 +537,10 @@ pub(crate) struct KeyContext<'k, 'a> {
     /// Keys of code with no pair already computed, by function ordinal
     /// or piece address and depth.
     pub deep: &'k DeepKeys,
+    /// Whether a pair (by index) rests on a virtual table slot alone: it
+    /// says which function the slot holds, so a table that points to it
+    /// is not proven by it.
+    pub slot_only: &'k dyn Fn(u32) -> bool,
 }
 
 /// See [`KeyContext::deep`].
@@ -701,7 +705,10 @@ impl KeyContext<'_, '_> {
 
     fn pointee(&self, target: u64, level: u32) -> (u8, u64) {
         match self.resolver.target(RefKind::Data, target) {
-            Target::Function(ordinal) => self.function(ordinal, level + 1),
+            Target::Function(ordinal) => match self.function(ordinal, level + 1) {
+                (1, pair) if (self.slot_only)(pair as u32) => (1 | UNPROVEN, pair),
+                key => key,
+            },
             Target::Import(name) => (3, name_hash(name)),
             Target::String(hash) => (4, hash),
             Target::Other => self.place(target, None, 1, level),
@@ -1003,10 +1010,12 @@ impl<'a> Side<'a> {
     }
 
     /// The comparison keys of a function's references.
+    #[allow(clippy::too_many_arguments)]
     fn keys(
         &self,
         ordinal: u32,
         pair_of: &dyn Fn(u32) -> Option<u32>,
+        slot_only: &dyn Fn(u32) -> bool,
         use_names: bool,
         map: &DataMap,
         is_old: bool,
@@ -1022,6 +1031,7 @@ impl<'a> Side<'a> {
             map,
             is_old,
             deep,
+            slot_only,
         };
         reference_keys(
             self.identities(ordinal),
@@ -1627,6 +1637,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         .filter(|pair| {
             let old_of = |ordinal: u32| matching.old_pair[ordinal as usize];
             let new_of = |ordinal: u32| matching.new_pair[ordinal as usize];
+            let slot_only = |pair: u32| matching.pairs[pair as usize].basis == basis::VTABLE_SLOT;
             let data = |side: &Side<'_>, ordinal: u32, keys: Vec<(u8, u64)>| -> Vec<(u8, u64)> {
                 let function = &side.features.functions[ordinal as usize];
                 side.features
@@ -1640,11 +1651,15 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             data(
                 old,
                 pair.old,
-                old.keys(pair.old, &old_of, use_names, &map, true, &old_deep),
+                old.keys(
+                    pair.old, &old_of, &slot_only, use_names, &map, true, &old_deep,
+                ),
             ) != data(
                 new,
                 pair.new,
-                new.keys(pair.new, &new_of, use_names, &map, false, &new_deep),
+                new.keys(
+                    pair.new, &new_of, &slot_only, use_names, &map, false, &new_deep,
+                ),
             )
         })
         .map(|pair| (pair.old, pair.new))
@@ -1765,12 +1780,17 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         use_names,
     );
     let (old_deep, new_deep) = (DeepKeys::default(), DeepKeys::default());
+    let slot_pairs: Vec<bool> = pairs
+        .iter()
+        .map(|pair| pair.basis == basis::VTABLE_SLOT)
+        .collect();
     for pair in pairs.iter_mut() {
         classify(
             old,
             new,
             &matching.old_pair,
             &matching.new_pair,
+            &slot_pairs,
             use_names,
             &map,
             (&old_deep, &new_deep),
@@ -1890,6 +1910,7 @@ fn classify(
     new: &Side<'_>,
     old_pair: &[Option<u32>],
     new_pair: &[Option<u32>],
+    slot_pairs: &[bool],
     use_names: bool,
     map: &DataMap,
     deep: (&DeepKeys, &DeepKeys),
@@ -1897,6 +1918,7 @@ fn classify(
 ) {
     let old_of = |ordinal: u32| old_pair.get(ordinal as usize).copied().flatten();
     let new_of = |ordinal: u32| new_pair.get(ordinal as usize).copied().flatten();
+    let slot_only = |pair: u32| slot_pairs.get(pair as usize).copied().unwrap_or(false);
     let (of, nf) = (
         &old.features.functions[pair.old as usize],
         &new.features.functions[pair.new as usize],
@@ -1916,8 +1938,8 @@ fn classify(
         pair.changes = changes & change::SIZE;
         return;
     }
-    let old_keys = old.keys(pair.old, &old_of, use_names, map, true, deep.0);
-    let new_keys = new.keys(pair.new, &new_of, use_names, map, false, deep.1);
+    let old_keys = old.keys(pair.old, &old_of, &slot_only, use_names, map, true, deep.0);
+    let new_keys = new.keys(pair.new, &new_of, &slot_only, use_names, map, false, deep.1);
     let left = combined_tokens(
         old.features.strict_of(of),
         old.features.references_of(of),
