@@ -355,7 +355,11 @@ fn same_initial(left: Option<&Place>, right: Option<&Place>) -> bool {
 /// nearest anchors put it at the same distance and no vote says otherwise.
 /// A place with votes for two targets, two places voted onto one target,
 /// and two places voted onto each other are not mapped: no majority
-/// decides.
+/// decides. With names, a function that has several (a body a linker
+/// folded, `/OPT:ICF` or `--icf`) is one target under each: where the
+/// other build gives one of its names to another function, that function
+/// votes too, so the folded body's places must map the same way under
+/// every name it has.
 pub(crate) struct DataMap {
     /// Old place to the new place every vote names.
     voted: HashMap<u64, u64>,
@@ -367,6 +371,80 @@ pub(crate) struct DataMap {
     targets: BTreeMap<u64, u64>,
 }
 
+/// Each function's names from the symbol or export tables (not inferred),
+/// and the function each name gives, `None` when it names several.
+fn function_names<'a>(
+    resolver: &Resolver<'a>,
+) -> (HashMap<u32, Vec<&'a str>>, HashMap<&'a str, Option<u32>>) {
+    let index = resolver.index;
+    let mut names: HashMap<u32, Vec<&'a str>> = HashMap::new();
+    let mut by_name: HashMap<&'a str, Option<u32>> = HashMap::new();
+    for ordinal in 0..index.name_count().min(MAX_ALIAS_NAMES) {
+        let name = index.name(ordinal);
+        if name.kind != NameKind::Function || name.inferred_from.is_some() || name.name.is_empty() {
+            continue;
+        }
+        let Some(function) = index.at_entry(name.address) else {
+            continue;
+        };
+        let function = function.ordinal as u32;
+        let list = names.entry(function).or_default();
+        if !list.contains(&name.name) {
+            list.push(name.name);
+        }
+        by_name
+            .entry(name.name)
+            .and_modify(|slot| {
+                if *slot != Some(function) {
+                    *slot = None;
+                }
+            })
+            .or_insert(Some(function));
+    }
+    (names, by_name)
+}
+
+/// Most names read for [`with_aliases`].
+const MAX_ALIAS_NAMES: usize = 1 << 22;
+
+/// The pairs, and for each one whose function has a name the other build
+/// gives to another function, that function with the same pair index:
+/// what one body does under each of its names.
+fn with_aliases(
+    old: &Resolver<'_>,
+    new: &Resolver<'_>,
+    pairs: Vec<(u32, u32, u32)>,
+) -> Vec<(u32, u32, u32)> {
+    let (old_names, old_by_name) = function_names(old);
+    let (new_names, new_by_name) = function_names(new);
+    let mut out = Vec::with_capacity(pairs.len());
+    for (at, o, n) in pairs {
+        out.push((at, o, n));
+        let (left, right) = (
+            old_names.get(&o).map_or(&[][..], Vec::as_slice),
+            new_names.get(&n).map_or(&[][..], Vec::as_slice),
+        );
+        if left.len() < 2 && right.len() < 2 {
+            continue;
+        }
+        for name in left.iter().filter(|name| !right.contains(name)) {
+            if let Some(Some(other)) = new_by_name.get(name)
+                && *other != n
+            {
+                out.push((at, o, *other));
+            }
+        }
+        for name in right.iter().filter(|name| !left.contains(name)) {
+            if let Some(Some(other)) = old_by_name.get(name)
+                && *other != o
+            {
+                out.push((at, *other, n));
+            }
+        }
+    }
+    out
+}
+
 impl DataMap {
     /// `pairs` gives (pair index, old ordinal, new ordinal).
     pub fn build(
@@ -376,6 +454,12 @@ impl DataMap {
         use_names: bool,
     ) -> Self {
         let mut votes: HashMap<u64, Vec<(u64, u32)>> = HashMap::new();
+        let pairs: Vec<(u32, u32, u32)> = pairs.collect();
+        let pairs = if use_names {
+            with_aliases(old, new, pairs)
+        } else {
+            pairs
+        };
         for (at, o, n) in pairs {
             let (of, nf) = (
                 &old.features.functions[o as usize],
@@ -1807,6 +1891,13 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         );
     }
     compare_parts(old, new, &matching.old_pair, &matching.new_pair, &mut pairs);
+    // A pair that lists a kind of change is never identical.
+    for pair in &mut pairs {
+        if pair.identical && pair.changes != 0 {
+            pair.identical = false;
+            pair.similarity = pair.similarity.min(999);
+        }
+    }
     pairs.sort_unstable_by_key(|pair| pair.old);
     outcome.pairs = pairs;
     outcome
@@ -1944,7 +2035,7 @@ fn classify(
     {
         pair.identical = true;
         pair.similarity = 1000;
-        pair.changes = changes & change::SIZE;
+        pair.changes = 0;
         return;
     }
     let old_keys = old.keys(pair.old, &old_of, &slot_only, use_names, map, true, deep.0);
@@ -2063,9 +2154,9 @@ fn classify(
     }
     if pair.identical {
         // Equal tokens and references with another byte size: padding or
-        // encoding length only.
+        // encoding length only, which is no change.
         pair.similarity = 1000;
-        pair.changes = changes;
+        pair.changes = 0;
     } else {
         let mut l = left;
         let mut r = right;

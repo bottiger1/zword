@@ -860,3 +860,56 @@ fn a_thread_local_variable_is_compared_by_which_it_is_and_its_initial_value() {
         }
     }
 }
+
+#[test]
+fn a_body_a_linker_folded_maps_its_places_the_same_way_under_each_name() {
+    let scratch = Scratch::new("bindiff-data-folded");
+    let store = scratch.0.join("store");
+    // The old build folds g_fld into f_fld and g_idx into f_idx (MSVC's
+    // default /OPT:ICF, lld and gold --icf=all); the new one reads the
+    // next field or element, whose bytes are equal, in f_fld, f_idx and
+    // f_w2, while g_fld and g_idx still read the first. The folded body
+    // under the name g_idx says the old place is the new first element,
+    // so no reader of the moved place is identical.
+    for (build, readers) in [
+        ("pe", &["f_fld", "f_idx", "f_w2"][..]),
+        ("lld", &["f_fld", "f_idx", "f_w2"][..]),
+        ("gold", &["f_fld"][..]),
+    ] {
+        let extension = if build == "pe" { "dll" } else { "so" };
+        let base = fixture(&format!("folded_{build}_base.{extension}"));
+        let next = fixture(&format!("folded_{build}_next.{extension}"));
+        for function in readers {
+            let reply = zword(
+                &store,
+                &[
+                    "diff",
+                    &base,
+                    &next,
+                    "--view",
+                    "pair",
+                    "--function",
+                    function,
+                ],
+            );
+            assert_ne!(
+                reply["pair"]["class"], "identical",
+                "{build} {function}: {reply}"
+            );
+        }
+        // An identical pair lists no kind of change.
+        for (old, new) in [(&base, &next), (&base, &base)] {
+            let answer = zword(
+                &store,
+                &["diff", old, new, "--view", "identical", "--limit", "256"],
+            );
+            for row in answer["rows"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{answer}"))
+            {
+                let changes = row["changes"].as_array().map_or(0, Vec::len);
+                assert_eq!(changes, 0, "{build}: {row}");
+            }
+        }
+    }
+}
