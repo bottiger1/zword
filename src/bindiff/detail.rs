@@ -1,6 +1,6 @@
-//! What differs inside one matched pair: basic blocks, calls, strings and
-//! constants from a fresh decode of both bodies, and a line diff of the two
-//! pseudocode texts with addresses normalised.
+//! What differs inside one matched pair: basic blocks, calls, strings,
+//! constants and data places from a fresh decode of both bodies, and a line
+//! diff of the two pseudocode texts with addresses normalised.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -102,7 +102,8 @@ fn decode(side: &PairSide<'_>, isa: Isa) -> Decoded {
 }
 
 /// Per instruction: the strict token combined with what its references
-/// name, as [`super::matcher::combined_tokens`] does from stored features.
+/// name, as [`super::matcher::combined_tokens`] does from stored features;
+/// and the key of each reference.
 #[allow(clippy::too_many_arguments)]
 fn tokens(
     decoded: &Decoded,
@@ -113,7 +114,7 @@ fn tokens(
     use_names: bool,
     map: &DataMap,
     exclude: Option<u32>,
-) -> Vec<u32> {
+) -> (Vec<u32>, Vec<(u8, u64)>) {
     let references = &decoded.references;
     let identities: Vec<Identity> = references
         .iter()
@@ -140,7 +141,34 @@ fn tokens(
         .iter()
         .map(|instruction| instruction.strict)
         .collect();
-    combined_tokens(&strict, references, &keys)
+    (combined_tokens(&strict, references, &keys), keys)
+}
+
+/// The data places one body refers to that the other does not refer to
+/// the same way (where it lies, or what it holds), as display labels.
+fn data_places(
+    decoded: &Decoded,
+    resolver: &Resolver<'_>,
+    keys: &[(u8, u64)],
+    other: &[(u8, u64)],
+) -> Vec<String> {
+    let mut counts: HashMap<(u8, u64), usize> = HashMap::new();
+    for key in other {
+        *counts.entry(*key).or_default() += 1;
+    }
+    let mut out = Vec::new();
+    for (reference, key) in decoded.references.iter().zip(keys) {
+        if reference.kind.is_transfer() || !matches!(key.0, 5 | 6 | 7 | 9) {
+            continue;
+        }
+        match counts.get_mut(key) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => out.push(resolver.data_label(reference.target)),
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn block_json(decoded: &Decoded, first: u32, end: u32) -> Value {
@@ -327,7 +355,7 @@ pub(crate) fn code(
         use_names,
     );
     let exclude = pairs.of(false, old.ordinal);
-    let old_tokens = tokens(
+    let (old_tokens, old_keys) = tokens(
         &old_decoded,
         old,
         &old_resolver,
@@ -337,7 +365,7 @@ pub(crate) fn code(
         &map,
         exclude,
     );
-    let new_tokens = tokens(
+    let (new_tokens, new_keys) = tokens(
         &new_decoded,
         new,
         &new_resolver,
@@ -370,6 +398,10 @@ pub(crate) fn code(
         "constants": {
             "added": listed(minus(&new_constants, &old_constants)),
             "removed": listed(minus(&old_constants, &new_constants)),
+        },
+        "data": {
+            "added": listed(data_places(&new_decoded, &new_resolver, &new_keys, &old_keys)),
+            "removed": listed(data_places(&old_decoded, &old_resolver, &old_keys, &new_keys)),
         },
         "instructions": {"old": old_decoded.instructions.len(), "new": new_decoded.instructions.len()},
     })

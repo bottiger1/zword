@@ -26,8 +26,8 @@ pub(crate) struct DiffRequest {
     /// only in the new build. removed: functions only in the old build.
     /// unmatched: groups of functions with several equally good
     /// candidates, never paired. pair: one matched pair named by function:
-    /// changed blocks, calls, strings and constants, and a pseudocode line
-    /// diff.
+    /// changed blocks, calls, strings, constants and data places, and a
+    /// pseudocode line diff.
     pub view: Option<String>,
     /// For view pair: a function name, or an address with 0x anywhere in
     /// the function, of the build side names.
