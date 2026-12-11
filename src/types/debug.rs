@@ -107,6 +107,10 @@ pub struct Load {
     pub replace: bool,
     /// Read and report; store nothing.
     pub dry_run: bool,
+    /// Import the type definitions only: no signature, variable or global,
+    /// which name addresses of the build the file describes. Allowed from
+    /// a file of another build (its entries are then marked forced).
+    pub types_only: bool,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -409,6 +413,7 @@ fn convert(
     set: &annotations::AnnotationSet,
     replace: bool,
     forced: bool,
+    types_only: bool,
 ) -> Import {
     let resolver = DebugResolver {
         defs: info
@@ -461,7 +466,12 @@ fn convert(
         Keep::Matched => import.skipped_matched += 1,
         Keep::Write => {}
     };
-    for function in &info.functions {
+    let (functions, globals) = if types_only {
+        (&[][..], &[][..])
+    } else {
+        (&info.functions[..], &info.globals[..])
+    };
+    for function in functions {
         if import.truncated {
             break;
         }
@@ -520,7 +530,7 @@ fn convert(
             break;
         }
     }
-    for global in &info.globals {
+    for global in globals {
         if import.truncated {
             break;
         }
@@ -679,6 +689,7 @@ pub fn load_debug_info_with_display(
                 }
             };
             if !request.force
+                && !request.types_only
                 && let Err(reason) = matches(&binary, &file_identity, "pdb")
             {
                 return Ok(refused(
@@ -749,6 +760,7 @@ pub fn load_debug_info_with_display(
             };
             if !own
                 && !request.force
+                && !request.types_only
                 && let Err(reason) = matches(&binary, &file_identity, "dwarf")
             {
                 return Ok(refused(
@@ -821,6 +833,7 @@ pub fn load_debug_info_with_display(
         &set,
         request.replace,
         forced,
+        request.types_only,
     );
     let mut problems: Vec<String> = extra_problems;
     problems.extend(info.problems.iter().cloned());
@@ -848,7 +861,7 @@ pub fn load_debug_info_with_display(
         "identity": identity_json(&file_identity),
         "binary_identity": identity_json(&binary),
         "match": identity_check,
-        "forced": request.force && identity_check["result"] == "forced",
+        "forced": (request.force || request.types_only) && identity_check["result"] == "forced",
         "counts": counts,
         "partial": partial,
         "problem_count": info.problem_count + import.dropped_count,
@@ -890,10 +903,17 @@ pub fn load_debug_info_with_display(
         answer["truncated"] =
             json!("The import reached its size bound; the remaining items were not stored.");
     }
-    if request.force && identity_check["result"] == "forced" {
-        answer["forced"] = json!(
-            "The identity did not match; the caller forced the import. Names and types may not describe this binary."
+    if request.types_only {
+        answer["types_only"] = json!(
+            "Only type definitions were imported: no signature, variable or global, since those name addresses of the build the file describes."
         );
+    }
+    if (request.force || request.types_only) && identity_check["result"] == "forced" {
+        answer["forced"] = json!(if request.types_only {
+            "The identity did not match; the types come from another build. Their layouts may not describe this binary."
+        } else {
+            "The identity did not match; the caller forced the import. Names and types may not describe this binary."
+        });
     }
     if request.dry_run {
         answer["status"] = json!(if partial { "partial" } else { "checked" });
@@ -1097,7 +1117,7 @@ mod section_budget_tests {
                 })
                 .collect()
         };
-        let forced = convert(&info, &Abi::SYSV_X86_64, &other, &set, false, true);
+        let forced = convert(&info, &Abi::SYSV_X86_64, &other, &set, false, true, false);
         assert_eq!(forced.skipped_matched, 1);
         let rows = written(&forced);
         assert_eq!(rows.len(), 1);
@@ -1105,9 +1125,9 @@ mod section_budget_tests {
         assert_eq!(rows[0].1["forced"], true);
         assert_eq!(rows[0].1["layout"], "forced");
         // With replace, or when matched, the entry is written as before.
-        let replaced = convert(&info, &Abi::SYSV_X86_64, &other, &set, true, true);
+        let replaced = convert(&info, &Abi::SYSV_X86_64, &other, &set, true, true, false);
         assert_eq!(written(&replaced).len(), 2);
-        let matched_import = convert(&info, &Abi::SYSV_X86_64, &other, &set, false, false);
+        let matched_import = convert(&info, &Abi::SYSV_X86_64, &other, &set, false, false, false);
         let rows = written(&matched_import);
         assert_eq!(rows.len(), 2);
         assert!(

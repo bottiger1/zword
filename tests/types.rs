@@ -135,6 +135,46 @@ fn dwarf_of_the_binary_is_loaded_and_applied() {
 }
 
 #[test]
+fn types_only_import_takes_the_types_of_another_build_and_no_addresses() {
+    let scratch = fixtures::Scratch::new("types-only");
+    let store = scratch.0.join("store");
+    let elf = fixture("dwarf/c_gcc_dwarf4_O0.elf", &scratch.0.join("in"));
+    let other = fixture("dwarf/c_gcc_dwarf5_O0.debug", &scratch.0.join("in"));
+    let plain = run(&store, &["decompile", elf.to_str().unwrap(), "process"]);
+    let id = plain["binary_id"].as_str().unwrap().to_owned();
+    // The file describes another build: its signatures and globals name
+    // that build's addresses, so only its types are taken, and they say
+    // where they came from.
+    let loaded = run(
+        &store,
+        &["types-load", &id, other.to_str().unwrap(), "--types-only"],
+    );
+    assert_eq!(loaded["status"], "applied", "{loaded}");
+    assert_eq!(
+        loaded["debug_file"]["match"]["result"], "forced",
+        "{loaded}"
+    );
+    assert_eq!(loaded["debug_file"]["forced"], true, "{loaded}");
+    let imported = loaded["imported"].as_object().unwrap();
+    assert!(imported.get("function_signature").is_none(), "{loaded}");
+    assert!(imported.get("global").is_none(), "{loaded}");
+    assert!(
+        imported.get("struct").and_then(Value::as_u64).unwrap_or(0) > 0,
+        "{loaded}"
+    );
+    assert!(loaded["types_only"].is_string(), "{loaded}");
+    let listed = run(&store, &["types", &id, "--name", "node", "--full"]);
+    let row = &listed["rows"][0];
+    assert_eq!(row["source"], "debug_info", "{listed}");
+    assert_eq!(row["definition"]["size"], 128, "{listed}");
+    // No signature was planted: the text keeps its inferred prototype.
+    let after = run(&store, &["decompile", &id, "process"]);
+    let text = after["pseudocode"].as_str().unwrap();
+    assert!(text.contains("uint64_t process(uint64_t rdi"), "{text}");
+    assert!(after["types"]["signature"].is_null(), "{after}");
+}
+
+#[test]
 fn declared_types_are_laid_out_and_applied() {
     let scratch = fixtures::Scratch::new("types-declared");
     let store = scratch.0.join("store");

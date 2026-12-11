@@ -180,6 +180,11 @@ pub struct LoadArgs {
     /// Read and report only; store nothing.
     #[arg(long)]
     pub dry_run: bool,
+    /// Import type definitions only (no signatures, variables or globals),
+    /// also from a debug file of another build, such as a rebuild with
+    /// debug information of nearby source.
+    #[arg(long)]
+    pub types_only: bool,
     #[command(flatten)]
     pub writer: WriterArgs,
 }
@@ -192,6 +197,7 @@ pub fn load(session: &Session<'_>, args: &LoadArgs) -> Result<Value> {
             force: args.force,
             replace: args.replace,
             dry_run: args.dry_run,
+            types_only: args.types_only,
         },
         &writer(&args.writer)?,
     )

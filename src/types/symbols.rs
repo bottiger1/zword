@@ -705,6 +705,7 @@ fn try_auto_load(
             force: false,
             replace: false,
             dry_run: false,
+            types_only: false,
         },
         &writer,
         Some(&found.path),
