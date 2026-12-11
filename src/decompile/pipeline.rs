@@ -2171,7 +2171,9 @@ fn unknown_float_returns(
 /// return. `sub rax, [guard]; jne` is not one (the jump tests what the
 /// subtraction set), nor is `mov rax, [slot]; mov [rax], edx`, nor `pop
 /// rax`, which compilers use to release a slot they pushed to align the
-/// stack, nor a write read on another path ([`rax_read_after`]; `table`
+/// stack, nor a load or another write a compiler makes for its effect
+/// alone (`return_uses::kept_for_its_effect`: `mov eax, [rdi]` is a
+/// volatile read as well), nor a write read on another path ([`rax_read_after`]; `table`
 /// says which calls may read RAX). `None` where some path has no such
 /// write (past the bound, at an instruction not lifted exactly or at the
 /// entry too); otherwise whether every path has one, that is no path's RAX
@@ -2249,7 +2251,8 @@ pub(crate) fn rax_set_for_the_return(
                 // compiler uses it to adjust the frame whatever RAX holds.
                 let alone = writes
                     .iter()
-                    .all(|written| *written == rax || *written == Variable::Flags);
+                    .all(|written| *written == rax || *written == Variable::Flags)
+                    && !super::return_uses::lifted_kept_for_its_effect(instruction);
                 let instruction = function.insns.iter().position(|insn| {
                     insn.ir_block as usize == at && insn.ir_index as usize == index
                 });
@@ -2565,13 +2568,21 @@ fn ambiguous_returns(
         .filter_map(|id| Some((table.of_value(id)?.instruction, id)))
         .collect();
     let declared = |call: hir::ValueId| {
-        table
-            .of_value(call)
-            .is_some_and(|recovered| recovered.arity == Source::Prototype)
+        table.of_value(call).is_some_and(|recovered| {
+            recovered.arity == Source::Prototype && !recovered.float_result
+        })
     };
     // A call that may leave a double in XMM0: a direct callee not shown to
-    // keep XMM0, or a call through a pointer, neither declared.
+    // keep XMM0, or a call through a pointer, neither declared to return
+    // no floating-point value.
     let mut may = |call: hir::ValueId| match &function.value(call).op {
+        Op::Call(_)
+            if table
+                .of_value(call)
+                .is_some_and(|recovered| recovered.float_result) =>
+        {
+            true
+        }
         Op::Call(site) if !declared(call) => match site.target {
             Target::Direct { address } => open(address),
             Target::Indirect { .. } => true,
@@ -2764,6 +2775,15 @@ fn ambiguous_returns(
                 continue;
             }
             let settled = match function.value(source).op {
+                // RAX after a call declared to return a floating-point
+                // value is nothing the callee returns.
+                Op::CallResult { call, .. }
+                    if table
+                        .of_value(call)
+                        .is_some_and(|recovered| recovered.float_result) =>
+                {
+                    false
+                }
                 Op::CallResult { call, .. } => {
                     let writes_xmm0 = may(call);
                     held.iter()
@@ -2881,6 +2901,9 @@ fn win64_float_returns(
     let mut leaves = |instruction: &crate::ir::InstructionIr| {
         use super::xmm_results::CallXmm0;
         match recovered.get(&instruction.address) {
+            // A prototype says what the callee leaves: its floating-point
+            // result, or nothing that may be one.
+            Some(call) if call.float_result => return CallXmm0::Callee,
             Some(call) if call.arity == Source::Prototype => return CallXmm0::Nothing,
             // A stack-cookie check is taken to change no register a caller
             // reads (`calls::keep_checked_results`).
@@ -3959,6 +3982,31 @@ pub(crate) fn native(
                             if let Some(insn) = function.insns.get_mut(instruction as usize) {
                                 insn.fate = Fate::Eliminated { reason };
                             }
+                        }
+                        // A partial body proves no return type: what the
+                        // text does not show may decide it. An unknown one
+                        // says so among its evidence.
+                        if decompilation.status == DecompilationStatus::Partial
+                            && let Some(stored) = decompilation.return_type.as_mut()
+                            && stored.status != super::return_type::ReturnTypeStatus::Inferred
+                            // That evidence already says why.
+                            && !stored
+                                .evidence
+                                .starts_with("a floating-point result the text does not show")
+                        {
+                            let reason = decompilation
+                                .unknowns
+                                .first()
+                                .map_or("the text is partial", |first| {
+                                    first.reason.lines().next().unwrap_or_default()
+                                });
+                            stored.status = super::return_type::ReturnTypeStatus::Unknown;
+                            stored.ty = None;
+                            stored.evidence = if stored.evidence.is_empty() {
+                                format!("partial: {reason}")
+                            } else {
+                                format!("partial: {reason}; {}", stored.evidence)
+                            };
                         }
                         // The status of the function is the status of what
                         // was emitted: an assumed convention alone does not

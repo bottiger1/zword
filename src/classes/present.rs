@@ -719,6 +719,9 @@ mod signature {
     /// parameter location, and what the decompiler's own type of each
     /// location says.
     struct Header<'a> {
+        /// Comments before the type (`/*?*/ ` where the code does not
+        /// decide the return type), kept as they are.
+        lead: &'a str,
         return_type: &'a str,
         open: usize,
         names: Vec<&'a str>,
@@ -762,8 +765,9 @@ mod signature {
         let [first, function, params @ ..] = line.tokens.as_slice() else {
             return None;
         };
+        let lead = line.text.get(..usize::try_from(first.start).ok()?)?;
         if first.kind != TokenKind::Type
-            || first.start != 0
+            || !crate::classes::fields::only_comments(lead)
             || function.kind != TokenKind::Function
             || function.entity != Some(EntityRef::Address { address: entry })
             || !line.call_sites.is_empty()
@@ -774,7 +778,7 @@ mod signature {
         let name = token_text(line, function)?;
         let mut names = Vec::with_capacity(params.len());
         let mut stored = Vec::with_capacity(params.len());
-        let prefix = format!("{return_type} {name}(");
+        let prefix = format!("{lead}{return_type} {name}(");
         let open = prefix.len();
         if line.text.get(..open)? != prefix {
             return None;
@@ -802,6 +806,7 @@ mod signature {
             at = start.checked_add(name.len())?;
         }
         (line.text.get(at..)? == ") {").then_some(Header {
+            lead,
             return_type,
             open,
             names,
@@ -1286,8 +1291,12 @@ mod signature {
         };
         if !annotated {
             let mut text = String::with_capacity(line.text.len() + 32);
+            text.push_str(header.lead);
             text.push_str(if narrow { NARROW } else { header.return_type });
-            text.push_str(line.text.get(header.return_type.len()..header.open)?);
+            text.push_str(
+                line.text
+                    .get(header.lead.len() + header.return_type.len()..header.open)?,
+            );
             for (index, (parameter, name)) in typed.iter().zip(&header.names).enumerate() {
                 if index > 0 {
                     text.push_str(", ");

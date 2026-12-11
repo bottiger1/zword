@@ -193,8 +193,19 @@ pub(crate) fn classify(
             _ => {}
         }
     }
+    // A function that never returns has no return type the code decides:
+    // every declared type compiles to the same code.
     if !returns {
-        return Some(Claim::proven());
+        let evidence = "never returns".to_owned();
+        return Some(Claim {
+            line: Some(format!("// return type: unknown ({evidence})")),
+            stored: ReturnType {
+                status: ReturnTypeStatus::Unknown,
+                ty: None,
+                evidence,
+            },
+            mark: true,
+        });
     }
     // A prototype the image documents for the function itself.
     if callees
@@ -215,6 +226,15 @@ pub(crate) fn classify(
     }
     let xmm0 = register(function, "xmm0");
     let (mut integer, mut certain, mut double) = (false, false, Double::No);
+    // A floating-point result the text does not show makes the function
+    // partial: what the code decides is not the result's type, and only the
+    // callers may say more.
+    let unrendered = function.issues.iter().any(|issue| {
+        matches!(
+            issue.kind,
+            IssueKind::FloatReturnNotRendered | IssueKind::X87ReturnNotRendered
+        )
+    });
     for block in &function.blocks {
         let values = match &block.term {
             Terminator::Return {
@@ -237,6 +257,17 @@ pub(crate) fn classify(
                 RetLoc::Vector(var) if Some(var) == xmm0 => {
                     if function.sysv_float_returns {
                         match super::emit::sysv_float_result(function, var, value) {
+                            // A load is made for a volatile read nothing
+                            // uses as well.
+                            super::emit::FloatResult::Certain
+                                if super::emit::from_a_load(function, value) =>
+                            {
+                                if !unrendered
+                                    && (double == Double::No || double == Double::Argument)
+                                {
+                                    double = Double::Value;
+                                }
+                            }
                             super::emit::FloatResult::Certain => certain = true,
                             super::emit::FloatResult::Uncertain => {
                                 if double == Double::No || double == Double::Argument {
@@ -249,8 +280,16 @@ pub(crate) fn classify(
                                 }
                             }
                         }
-                    } else if super::summary::returned_value(function, var, value) {
+                    } else if super::summary::returned_value(function, var, value)
+                        && !super::emit::from_a_load(function, value)
+                    {
                         certain = true;
+                    } else if super::summary::returned_value(function, var, value) {
+                        // A load is made for a volatile read nothing uses
+                        // as well.
+                        if !unrendered && (double == Double::No || double == Double::Argument) {
+                            double = Double::Value;
+                        }
                     } else if double == Double::No
                         && received(function, var, value)
                         && !reads_register(function, "rcx")
@@ -263,6 +302,16 @@ pub(crate) fn classify(
                 _ => {}
             }
         }
+    }
+    // System V passes the first floating-point argument in XMM0: where it
+    // reaches a return untouched, the function may return it (`double
+    // f(double a) { return a; }` is `ret`, as `void f(void)` is).
+    if function.sysv_float_returns
+        && double == Double::No
+        && xmm0.is_none()
+        && entry_xmm0_returned(function, callees)
+    {
+        double = Double::Argument;
     }
     if let Some((_, evidence)) = function.ambiguous_returns.first() {
         let more = function.ambiguous_returns.len() - 1;
@@ -306,15 +355,6 @@ pub(crate) fn classify(
     // (`return_uses::writes_dedicated_result`): a compiler removes such a
     // write from a function that returns nothing. A value it computed for
     // XMM0 alone is one in the same way.
-    // A floating-point result the text does not show makes the function
-    // partial: what the code decides is not the result's type, and only the
-    // callers may say more.
-    let unrendered = function.issues.iter().any(|issue| {
-        matches!(
-            issue.kind,
-            IssueKind::FloatReturnNotRendered | IssueKind::X87ReturnNotRendered
-        )
-    });
     // Code another function starts at (one the tables name, or one this
     // function also calls), which the graph takes in where this one jumps
     // to it: what that code sets for its return is that function's result,
@@ -335,9 +375,14 @@ pub(crate) fn classify(
             _ => None,
         })
         .collect();
+    // Code below the entry, or past the padding between two functions, is
+    // another function's as well, whether or not a table names it (a
+    // leaf with no unwind entry the function jumps to).
     let shared = ir.blocks.iter().any(|block| {
         block.start != ir.entry
             && (called.contains(&block.start)
+                || block.start < ir.entry
+                || callees.after_padding(block.start)
                 || matches!(
                     callees.start(block.start),
                     Some(super::calls::Start::Function | super::calls::Start::Go)
@@ -412,6 +457,9 @@ pub(crate) fn classify(
         Double::No if shared && ty.is_none() => {
             "RAX as code another function starts at leaves it".to_owned()
         }
+        // RAX shows a value no write sets for the return alone: a result,
+        // or one left there (a load, a copy the function also used).
+        Double::No if shown && ty.is_none() => "RAX, or void".to_owned(),
         Double::No => String::new(),
         Double::Argument if !shown => match ty {
             Some("double") => "its first double argument unchanged".to_owned(),
@@ -496,6 +544,53 @@ fn received(function: &Function, var: VarId, value: ValueId) -> bool {
             }
             _ => {}
         }
+    }
+    false
+}
+
+/// System V: whether XMM0 may reach a return as it was at the entry, in a
+/// function that never names it: on some path from the entry to a return,
+/// every call is to a callee shown to keep XMM0. Past the bound, yes.
+fn entry_xmm0_returned(function: &Function, callees: &dyn CalleeSource) -> bool {
+    const BOUND: usize = 256;
+    let keeps = |call: ValueId| match &function.value(call).op {
+        Op::Call(site) => match site.target {
+            super::hir::Target::Direct { address } => callees
+                .float_results(address, CallConvention::SysvAmd64)
+                .is_some_and(|results| (results.kept & !results.written) & 1 != 0),
+            super::hir::Target::Indirect { .. } => false,
+        },
+        _ => true,
+    };
+    let mut work: Vec<usize> = function
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| matches!(block.term, Terminator::Return { target: None, .. }))
+        .map(|(index, _)| index)
+        .collect();
+    let mut seen = vec![false; function.blocks.len()];
+    let mut steps = 0;
+    while let Some(index) = work.pop() {
+        if std::mem::replace(&mut seen[index], true) {
+            continue;
+        }
+        steps += 1;
+        if steps > BOUND {
+            return true;
+        }
+        let block = &function.blocks[index];
+        let cut = block
+            .body
+            .iter()
+            .any(|&id| matches!(function.value(id).op, Op::Call(_)) && !keeps(id));
+        if cut {
+            continue;
+        }
+        if block.preds.is_empty() || block.idom as usize == index {
+            return true;
+        }
+        work.extend(block.preds.iter().map(|&pred| pred as usize));
     }
     false
 }

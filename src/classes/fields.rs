@@ -722,7 +722,7 @@ pub(crate) fn parameter_ends(line: &SourceLine, entry: u64) -> Option<Vec<(&str,
 }
 
 /// Whether `text` is nothing but `/* ... */` comments and spaces.
-fn only_comments(mut text: &str) -> bool {
+pub(crate) fn only_comments(mut text: &str) -> bool {
     loop {
         text = text.trim_start();
         if text.is_empty() {

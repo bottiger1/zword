@@ -1720,6 +1720,15 @@ impl CalleeSource for CalleeNames {
         self.data_slots.get(&slot).map(|name| name.to_string())
     }
 
+    fn after_padding(&self, address: u64) -> bool {
+        address % 16 == 0
+            && self
+                .reads
+                .as_ref()
+                .and_then(|reads| reads.code_byte(address.wrapping_sub(1)))
+                == Some(0xcc)
+    }
+
     fn start(&self, address: u64) -> Option<calls::Start> {
         let Some(entry) = self.functions.get(&address) else {
             // A stub or function of another image of a dyld cache.

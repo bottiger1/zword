@@ -168,6 +168,7 @@ fn the_mapped_elf_headers_take_no_address() {
             None,
             0,
             skipped,
+            &HashSet::new(),
         )
         .unread_result(0x1000 + CALLEE)
     };
@@ -563,8 +564,11 @@ fn a_write_of_rax_only_a_return_observes_is_a_result() {
     // Counter-cases. The call's own result reaches the return.
     assert!(!dedicated(vec![coded(0, &[], &["e800000000", "c3"])]));
     // A load only a return observes: a result, or a discarded volatile
-    // read that the text must keep.
-    assert!(dedicated(vec![coded(0, &[], &["8b07", "c3"])]));
+    // read (`void v(volatile int *p) { (void)*p; }`), so no evidence of
+    // one. Before, it was counted as a result.
+    assert!(!dedicated(vec![coded(0, &[], &["8b07", "c3"])]));
+    // Nor is an exchange (an atomic exchange whose old value is dropped).
+    assert!(!dedicated(vec![coded(0, &[], &["8707", "c3"])]));
     // A register pop.
     assert!(!dedicated(vec![coded(0, &[], &["58", "c3"])]));
     // The value is stored before the return: mov eax, 1; mov [rdi], eax.
@@ -685,13 +689,15 @@ fn a_result_no_caller_reads_is_inferred_void() {
     check_citations("unread result", &after);
     let old = before.decompilation.text();
     let text = after.decompilation.text();
-    assert!(old.contains("return 0x4000;"), "{old}");
+    // The function never names XMM0, so it may return its first double
+    // argument as well: no type is claimed without the callers either.
+    assert!(old.contains("return /*?*/ 0x4000;"), "{old}");
     assert!(!old.contains("void sub_"), "{old}");
     // The callers are evidence, not proof: the text keeps the value and
     // claims no type, and says what the type rests on.
     assert!(
         text.contains(
-            "// return type: inferred void (no caller reads RAX, RDX or XMM0)\n/*?*/ uint64_t sub_"
+            "// return type: inferred void (RAX, or its first double argument unchanged; no caller reads RAX, RDX or XMM0)\n/*?*/ uint64_t sub_"
         ),
         "{text}"
     );
@@ -703,7 +709,10 @@ fn a_result_no_caller_reads_is_inferred_void() {
         .expect("classified");
     assert_eq!(returned.status, ReturnTypeStatus::Inferred);
     assert_eq!(returned.ty.as_deref(), Some("void"));
-    assert_eq!(returned.evidence, "no caller reads RAX, RDX or XMM0");
+    assert_eq!(
+        returned.evidence,
+        "RAX, or its first double argument unchanged; no caller reads RAX, RDX or XMM0"
+    );
     // No library type says `void`.
     assert!(
         after
@@ -734,7 +743,7 @@ fn a_function_only_the_loader_calls_is_inferred_void() {
     let text = after.decompilation.text();
     assert!(
         text.contains(
-            "// return type: inferred void (called only by the loader from its .init_array as far as the image shows)\n/*?*/ uint64_t sub_"
+            "// return type: inferred void (RAX, or its first double argument unchanged; called only by the loader from its .init_array as far as the image shows)\n/*?*/ uint64_t sub_"
         ),
         "{text}"
     );
@@ -759,7 +768,7 @@ fn a_function_only_the_loader_calls_is_inferred_void() {
     );
     let text = after.decompilation.text();
     assert!(
-        text.contains("// return type: inferred void (no caller reads RAX, RDX or XMM0)"),
+        text.contains("// return type: inferred void (RAX, or its first double argument unchanged; no caller reads RAX, RDX or XMM0)"),
         "{text}"
     );
 }
@@ -795,11 +804,21 @@ fn without_an_answer_the_result_stays() {
     ] {
         let after = decompile(&ir, &source, profile::current());
         let text = after.decompilation.text();
-        if !source.documented {
+        if source.documented {
+            // The prototype decides.
+            assert!(text.contains("return 0x4000;"), "{text}");
+            assert!(!text.contains("// return type:"), "{text}");
+        } else {
+            // What the code allows, and no callers' type.
             assert_eq!(text, before.decompilation.text());
+            assert!(text.contains("return /*?*/ 0x4000;"), "{text}");
+            assert!(
+                text.contains(
+                    "// return type: unknown (RAX, or its first double argument unchanged)\n"
+                ),
+                "{text}"
+            );
         }
-        assert!(text.contains("return 0x4000;"), "{text}");
-        assert!(!text.contains("// return type:"), "{text}");
     }
     // A jump from the function's own code (a loop back to its entry) is
     // no other way in.
@@ -814,7 +833,7 @@ fn without_an_answer_the_result_stays() {
     let text = own.decompilation.text();
     assert!(
         text.contains(
-            "// return type: inferred void (no caller reads RAX, RDX or XMM0)\n/*?*/ uint64_t sub_"
+            "// return type: inferred void (RAX, or its first double argument unchanged; no caller reads RAX, RDX or XMM0)\n/*?*/ uint64_t sub_"
         ),
         "{text}"
     );
@@ -879,7 +898,7 @@ fn a_float_a_caller_may_hand_on_keeps_the_result() {
     floating.blocks[0].instructions[0].bytes = "0f28c1".into();
     let after = decompile(&floating, &source, profile::current());
     let text = after.decompilation.text();
-    assert!(text.contains("return 0x4000;"), "{text}");
+    assert!(text.contains("return /*?*/ 0x4000;"), "{text}");
     assert!(!text.contains("inferred void"), "{text}");
     // Without a caller that could, it does not matter.
     answer.float_handed_on = false;

@@ -207,7 +207,7 @@ fn the_status_word_left_in_ax_is_no_result() {
     complete_without_helpers(&run);
     let text = run.text();
     assert!(text.contains("void "), "{text}");
-    assert!(!text.contains("return "), "{text}");
+    assert!(!text.contains("    return "), "{text}");
     assert!(
         stores_call(
             &run,

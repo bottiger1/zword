@@ -315,10 +315,15 @@ const UNCLAIMED: &str = "/*?*/ ";
 
 /// The line of the function's declaration: the first line that starts a
 /// definition (`T name(...) {`) at the left margin, perhaps claiming no
-/// return type ([`UNCLAIMED`]).
+/// return type ([`UNCLAIMED`]) and noting the bits of a floating-point
+/// result (`/*double*/ uint64_t`).
 fn declaration(lines: &[String]) -> Option<usize> {
     lines.iter().position(|line| {
         let line = line.strip_prefix(UNCLAIMED).unwrap_or(line);
+        let line = ["/*double*/ ", "/*float*/ "]
+            .iter()
+            .find_map(|note| line.strip_prefix(note))
+            .unwrap_or(line);
         !line.starts_with([' ', '\t', '/', '}'])
             && !line.starts_with("struct ")
             && !line.starts_with("union ")
@@ -785,7 +790,7 @@ fn returns(line: &str) -> Vec<(Returned<'_>, Range<usize>)> {
         let expression = line[from..end].trim();
         let returned = if expression.is_empty() {
             Returned::Nothing
-        } else if constant(expression) {
+        } else if constant(expression.strip_prefix(UNCLAIMED).unwrap_or(expression)) {
             Returned::Constant
         } else {
             Returned::Value(expression)
@@ -914,6 +919,13 @@ fn inferred_return(lines: &mut [String]) -> usize {
                     return 0;
                 }
                 format!(" /*~ {value} */")
+            } else if ty == "double" {
+                // The double itself, not the bits the register holds.
+                let value = value
+                    .strip_prefix("/*double*/ __double_bits(")
+                    .and_then(|bits| bits.strip_suffix(')'))
+                    .unwrap_or(value);
+                format!(" {value}")
             } else {
                 format!(" {value}")
             };
@@ -948,9 +960,13 @@ fn likely_void(lines: &mut [String]) -> usize {
     let Some(at) = declaration(lines) else {
         return 0;
     };
-    if !lines[at].starts_with(TYPE) {
+    // A declaration that claims no return type (`/*?*/`) is guessed the
+    // same way.
+    let declared = lines[at].strip_prefix(UNCLAIMED).unwrap_or(&lines[at]);
+    if !declared.starts_with(TYPE) {
         return 0;
     }
+    let rest = declared[TYPE.len()..].to_owned();
     let Some(end) = lines[at + 1..].iter().position(|line| line == "}") else {
         return 0;
     };
@@ -968,15 +984,16 @@ fn likely_void(lines: &mut [String]) -> usize {
     if !nothing {
         return 0;
     }
-    lines[at] = format!("void {MARKER} {}", &lines[at][TYPE.len()..]);
+    lines[at] = format!("void {MARKER} {rest}");
     for line in &mut lines[body] {
         let found = returns(line);
         let mut text = line.clone();
         for (returned, range) in found.into_iter().rev() {
-            if let Returned::Value(expression) = returned
-                && commentable(expression)
-            {
-                text.replace_range(range, &format!(" /*~ {expression} */"));
+            if let Returned::Value(expression) = returned {
+                let expression = expression.strip_prefix(UNCLAIMED).unwrap_or(expression);
+                if commentable(expression) {
+                    text.replace_range(range, &format!(" /*~ {expression} */"));
+                }
             }
         }
         *line = text;

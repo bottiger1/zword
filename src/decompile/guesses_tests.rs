@@ -283,3 +283,61 @@ fn an_inferred_void_return_of_a_call_is_not_guessed() {
     assert_eq!(shown, text);
     assert_eq!(guesses.total(), 0);
 }
+
+#[test]
+fn an_inferred_double_return_declares_a_double() {
+    // The header notes the bits of a double before its register type: the
+    // guess applies all the same, and returns the double, not its bits.
+    // Before, the declaration was not found and nothing changed.
+    let (shown, guesses) = readable(
+        "// return type: inferred double (XMM0 may hold a double result; 2 call sites read XMM0)\n\
+         /*?*/ /*double*/ uint64_t hd(uint64_t *rdi) {\n\
+         \x20   double v1 = 1.0 + *(double*)rdi;\n\
+         \x20   *(double*)rdi = v1;\n\
+         \x20   return /*?*/ /*double*/ __double_bits(v1);\n\
+         }",
+    );
+    assert_eq!(
+        shown,
+        "// return type: inferred double (XMM0 may hold a double result; 2 call sites read XMM0)\n\
+         // guesses: 1 marked /*~*/ (inferred return type 1)\n\
+         double /*~*/ hd(uint64_t *rdi) {\n\
+         \x20   double v1 = 1.0 + *(double*)rdi;\n\
+         \x20   *(double*)rdi = v1;\n\
+         \x20   return v1;\n\
+         }"
+    );
+    assert_eq!(guesses.count(Candidate::InferredReturn), 1);
+}
+
+#[test]
+fn a_declaration_claiming_no_type_is_likely_void_too() {
+    // The code leaves the type open (`/*?*/`): a path returning nothing
+    // makes the same guess, and the value's mark does not nest in the
+    // guess's comment. Before, the declaration was not guessed.
+    let (shown, guesses) = readable(
+        "// return type: unknown (RAX, or its first double argument unchanged)\n\
+         /*?*/ uint64_t f(uint64_t *rdi) {\n\
+         \x20   if (*rdi == 0) return;\n\
+         \x20   return /*?*/ rdi[1];\n\
+         }",
+    );
+    assert_eq!(
+        shown,
+        "// return type: unknown (RAX, or its first double argument unchanged)\n\
+         // guesses: 1 marked /*~*/ (likely void 1)\n\
+         void /*~*/ f(uint64_t *rdi) {\n\
+         \x20   if (*rdi == 0) return;\n\
+         \x20   return /*~ rdi[1] */;\n\
+         }"
+    );
+    assert_eq!(guesses.count(Candidate::LikelyVoid), 1);
+    // A constant returned on another path is still no void guess.
+    let text = "/*?*/ uint64_t f(uint64_t *rdi) {\n\
+                \x20   if (*rdi == 0) return;\n\
+                \x20   return /*?*/ 0;\n\
+                }";
+    let (shown, guesses) = readable(text);
+    assert_eq!(shown, text);
+    assert_eq!(guesses.total(), 0);
+}
