@@ -24,6 +24,9 @@ typedef __SIZE_TYPE__ size_t;
 extern int t1_unclaimed;
 extern unsigned long long t1_last_rax, t1_last_rdx;
 extern unsigned __int128 t1_last_xmm0, t1_last_xmm1;
+unsigned long long t1_sysv_ficall(unsigned long long target, unsigned long long ni,
+                                  const unsigned long long *a, unsigned long long nf,
+                                  const unsigned long long *f);
 
 #define islessgreater __builtin_islessgreater
 #define isunordered __builtin_isunordered

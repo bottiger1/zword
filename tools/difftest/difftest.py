@@ -823,6 +823,35 @@ def call_arguments(proto, target, args, notes):
     return out
 
 
+def sysv_float_icalls(body):
+    """`zr_icall`s with arguments marked floating-point (`T1FM_double v`)
+    become `t1_sysv_ficall`, which passes those in XMM registers."""
+    out, at = [], 0
+    for m in re.finditer(r"\bzr_icall\(", body):
+        if m.start() < at:
+            continue
+        close = zt.matching(body, m.end() - 1)
+        parts = zt.split_args(body[m.end():close])
+        if len(parts) != 3:
+            continue
+        array = parts[2].strip()
+        brace = array.find("{")
+        if not array.startswith("(zr_u64[])") or brace < 0:
+            continue
+        words = [w.strip() for w in zt.split_args(array[brace + 1:zt.matching(array, brace)])][1:]
+        floats = [w for w in words if re.match(r"T1FM_\w+\s", w)]
+        if not floats:
+            continue
+        ints = [w for w in words if w not in floats]
+        out.append(body[at:m.start()])
+        out.append(f"t1_sysv_ficall({parts[0].strip()}, {len(ints)}, "
+                   f"(zr_u64[]){{0{''.join(', ' + w for w in ints)}}}, {len(floats)}, "
+                   f"(zr_u64[]){{0{''.join(', (zr_u64)(' + w + ')' for w in floats)}}})")
+        at = close + 1
+    out.append(body[at:])
+    return "".join(out)
+
+
 def translate(text, proto, target, index, protos, syms, renames=None, types=None):
     """zword's text of one function as a C unit defining t1w_<index>; also
     the notes on harness rules it needed. `types` are the declarations of a
@@ -948,6 +977,10 @@ def translate(text, proto, target, index, protos, syms, renames=None, types=None
         return state
 
     body = zt.rewrite_calls(body, call)
+    if target == "linux":
+        # System V passes the arguments the text marks floating-point in
+        # XMM registers, in order after the integer ones.
+        body = sysv_float_icalls(zt.rewrite_indirect(body))
     body = re.sub(r"\bT1FM_\w+\s+", "", body)
     body = zt.rewrite_indirect(body)
     # Image names used as values: functions and data are their addresses.
@@ -979,12 +1012,12 @@ def translate(text, proto, target, index, protos, syms, renames=None, types=None
             value = span.group(1).strip()
             if re.match(r"t1c_\w+\(", value) and zt.matching(value, value.index("(")) == len(value) - 1:
                 return f"return ({value}, (uint128_t)t1_last_xmm0);"
-            # A Microsoft x64 call through a pointer keeps what the callee
-            # left in XMM0 too (`t1_ms_icall` in runner.c).
+            # A call through a pointer keeps what the callee left in XMM0
+            # too (`t1_ms_icall` and `t1_sysv_icall` in runner.c).
             call = value
             while call.startswith("(") and zt.matching(call, 0) == len(call) - 1:
                 call = call[1:-1].strip()
-            if (target == "windows" and re.match(r"zr_icall\(", call)
+            if (re.match(r"(zr_icall|t1_sysv_ficall)\(", call)
                     and zt.matching(call, call.index("(")) == len(call) - 1):
                 return f"return ({call}, (uint128_t)t1_last_xmm0);"
             return f"return T1_LANE({value});"
