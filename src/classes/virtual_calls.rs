@@ -1596,10 +1596,10 @@ pub(crate) fn proven_vtable_class(model: &ClassModel, entry: u64) -> Option<(usi
 }
 
 /// The vtable group sizes saved as annotations ([`VTABLE_SIZE`]):
-/// `(start, end, who stated it)`, by start.
+/// `(start, end, who stated it, whether it is a `_ZTV` group)`, by start.
 ///
 /// [`VTABLE_SIZE`]: crate::annotations::VTABLE_SIZE
-type VtableSizes = Vec<(u64, u64, String)>;
+type VtableSizes = Vec<(u64, u64, String, bool)>;
 
 fn vtable_sizes(set: &crate::annotations::AnnotationSet) -> std::sync::Arc<VtableSizes> {
     set.memo("classes.vtable_sizes", || {
@@ -1622,12 +1622,35 @@ fn vtable_sizes(set: &crate::annotations::AnnotationSet) -> std::sync::Arc<Vtabl
                     (None, Some(from)) => format!("{}/{from}", entry.by.as_str()),
                     (None, None) => entry.by.as_str().to_owned(),
                 };
-                Some((start, start.checked_add(size)?, who))
+                Some((
+                    start,
+                    start.checked_add(size)?,
+                    who,
+                    name.starts_with("_ZTV"),
+                ))
             })
             .collect();
         sizes.sort_unstable();
         sizes
     })
+}
+
+/// Who stated an annotated `_ZTV` group size (`vtable_size`) that covers
+/// the header and address point of the table at `table`: that object is
+/// the group, so the table is one of it, given the annotation.
+pub(crate) fn annotated_group(
+    set: &crate::annotations::AnnotationSet,
+    table: u64,
+) -> Option<String> {
+    let header = table.checked_sub(16)?;
+    let sizes = vtable_sizes(set);
+    let after = sizes.partition_point(|&(start, ..)| start <= header);
+    sizes[..after]
+        .iter()
+        .rev()
+        .take(MAX_COVERING_SIZES)
+        .find(|&&(_, end, _, whole)| whole && table < end)
+        .map(|(_, _, who, _)| who.clone())
 }
 
 /// Annotated vtable group sizes read per image.
@@ -1655,12 +1678,12 @@ pub(crate) fn annotated_vtable_class(
     let sizes = vtable_sizes(&set);
     let mut who: Vec<&str> = Vec::new();
     for &(table, slot) in slots {
-        let after = sizes.partition_point(|&(start, _, _)| start <= table);
+        let after = sizes.partition_point(|&(start, ..)| start <= table);
         let covering = sizes[..after]
             .iter()
             .rev()
             .take(MAX_COVERING_SIZES)
-            .find(|(_, end, _)| slot.checked_add(8).is_some_and(|slot_end| slot_end <= *end))?;
+            .find(|(_, end, ..)| slot.checked_add(8).is_some_and(|slot_end| slot_end <= *end))?;
         if !who.contains(&covering.2.as_str()) {
             who.push(&covering.2);
         }

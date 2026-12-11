@@ -7899,8 +7899,12 @@ fn fields_through_this_share_one_structure_per_class() {
         assert!(at("// Class_Box: ") < at("// Class_Crate: "), "{file}");
         assert!(at("// Class_Labelled: ") < at("// Class_Box: "), "{file}");
         assert!(
-            header.contains("struct Class_Circle {\n    void *vftable;")
-                || header.contains("struct Class_Circle {\n    uint64_t vftable;"),
+            ["void *vftable;", "uint64_t vftable;"]
+                .iter()
+                .any(|member| header.contains(&format!(
+                    "struct Class_Circle {{\n    {member}  // vtable pointer (proven: the RTTI of \
+                     Circle places one at 0x0)\n"
+                ))),
             "{file}: {header}"
         );
         assert!(header.contains("    float field_10;\n"), "{file}: {header}");
@@ -8788,5 +8792,131 @@ fn a_store_in_the_dispatch_block_keeps_the_switch() {
             "{name}: {}",
             row.2
         );
+    }
+}
+
+/// `tests/fixtures/vptr_fields` (see its README): the vtable pointers a
+/// class's tables place, at its start and at a non-virtual base, are
+/// proven fields of its structure where the image proves the tables (an
+/// MSVC complete object locator, an ELF `_ZTV` symbol), or proven given
+/// an annotated `_ZTV` size; one in a virtual base (placed elsewhere in a
+/// derived class) is not laid out, and without RTTI, or in a stripped ELF
+/// image without sizes, nothing is proven.
+#[test]
+fn rtti_proves_vtable_pointer_fields() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vptr_fields");
+    let field = |offset: u64| {
+        if offset == 0 {
+            "vftable".to_owned()
+        } else {
+            format!("vftable_{offset:x}")
+        }
+    };
+    let header_of = |file: &str, import: Option<&str>| {
+        let bytes = fs::read(dir.join(file)).unwrap();
+        let cold = Cold::new(
+            &format!("onecall-vptr-fields-{file}-{}", import.is_some()),
+            &bytes,
+        );
+        if let Some(list) = import {
+            let list = dir.join(list);
+            let imported = ok(
+                &cold.store("store"),
+                &[
+                    "interop-import",
+                    cold.path.as_str(),
+                    list.to_str().unwrap(),
+                    "--format",
+                    "nm",
+                ],
+            );
+            assert_eq!(imported["status"], "applied", "{imported}");
+        }
+        sweep_export_with(&cold, "store", "rows.tsv", &[]);
+        fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap()
+    };
+    let block = |file: &str, header: &str, class: &str| {
+        let start = header
+            .find(&format!("struct Class_{class} {{\n"))
+            .unwrap_or_else(|| panic!("{file}: no {class} in {header}"));
+        let end = start + header[start..].find("\n};").unwrap();
+        header[start..end].to_owned()
+    };
+    for (file, import) in [
+        ("vptrs-symbols.so", None),
+        ("vptrs.dll", None),
+        ("vptrs.so", Some("vptrs-vtables.nm")),
+    ] {
+        let header = header_of(file, import);
+        let given = if import.is_some() {
+            " given annotation import:symbols:"
+        } else {
+            ":"
+        };
+        let proven = |class: &str, offset: u64| {
+            format!("{};  // vtable pointer (proven{given}", field(offset))
+                + &if import.is_some() {
+                    String::new()
+                } else {
+                    format!(" the RTTI of {class} places one at {offset:#x})\n")
+                }
+        };
+        let c = block(file, &header, "C");
+        assert!(c.contains(&proven("C", 0)), "{file}: {c}");
+        assert!(c.contains(&proven("C", 0x10)), "{file}: {c}");
+        if import.is_some() {
+            assert!(
+                c.contains("the RTTI of C places one at 0x10)\n"),
+                "{file}: {c}"
+            );
+        }
+        // W (ELF) or X, derived from W (PE): V is a virtual base, whose
+        // vtable pointer is at no fixed offset.
+        let derived = if file.ends_with(".so") { "W" } else { "X" };
+        let w = block(file, &header, derived);
+        assert_eq!(w.matches("(proven").count(), 1, "{file}: {w}");
+        assert!(w.contains(&proven(derived, 0)), "{file}: {w}");
+        if file.ends_with(".so") {
+            assert!(
+                header.contains("virtual bases not laid out: V)"),
+                "{file}: {header}"
+            );
+        }
+    }
+    // Stripped, without the sizes: the tables' headers may be other data.
+    let header = header_of("vptrs.so", None);
+    assert!(header.contains("struct Class_C {"), "{header}");
+    assert!(!header.contains("(proven"), "{header}");
+    // Data shaped like table headers (a `type_info` list naming a class
+    // with no vtable after a zero word, and a header of R for its plain
+    // base at 0x10 after R's table) proves no vtable pointer, though the
+    // tables in the `_ZTV` symbols do.
+    let header = {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/vtable_groups/fakebase-tilist-symbols.so"),
+        )
+        .unwrap();
+        let cold = Cold::new("onecall-vptr-fields-tilist", &bytes);
+        sweep_export_with(&cold, "store", "rows.tsv", &[]);
+        fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap()
+    };
+    let r = block("fakebase-tilist-symbols.so", &header, "R");
+    assert!(
+        r.contains("void *vftable;  // vtable pointer (proven: the RTTI of R places one at 0x0)\n"),
+        "{r}"
+    );
+    assert!(r.contains("void *vftable_10;\n"), "{r}");
+    let p = block("fakebase-tilist-symbols.so", &header, "P");
+    assert!(!p.contains("(proven"), "{p}");
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vptr_fields/vptrs-nortti.so"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-vptr-fields-nortti", &bytes);
+    let rows = sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    assert!(rows.iter().all(|row| !row.2.contains("(proven: the RTTI")));
+    if let Ok(header) = fs::read_to_string(cold.store("rows.tsv.classes.h")) {
+        assert!(!header.contains("(proven"), "{header}");
     }
 }

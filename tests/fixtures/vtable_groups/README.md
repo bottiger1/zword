@@ -1,8 +1,9 @@
 # vtable_groups
 
 `groups.so`, `shaped.so`, `fakehdr.so`, `fakehdr-icf.so`, `lasthdr.so`,
-`podbase.so`, `fakebase.so`, `fakebase-chain.so`, `fakebase-tilist.so` and
-`fakebase-fold.so` (x86-64 ELF: g++ 13.3, `-O2 -fPIC`, hidden visibility,
+`podbase.so`, `fakebase.so`, `fakebase-chain.so`, `fakebase-tilist.so`,
+`fakebase-fold.so` and `fakebase-tilist-symbols.so` (`fakebase-tilist.so`
+before stripping) (x86-64 ELF: g++ 13.3, `-O2 -fPIC`, hidden visibility,
 `-ffunction-sections -fdata-sections`, stripped; gold with `--icf=all`,
 but the default linker for `fakehdr.so` and the `fakebase` builds other
 than `fakebase-fold.so`) are built by `build.sh` from `groups.cpp`,
@@ -27,7 +28,9 @@ reproducible. SHA-256: `groups.so`
 `fakebase-tilist.so`
 `17c83e9cbb0a24eb0aa276504745ebd9b3e43577413bafedcb93e25cbd896915`,
 `fakebase-fold.so`
-`1b6c0d3a0a6a44bd500db9e5c7164d53a65f8ccd2eb8cbdd40772c924de4b281`.
+`1b6c0d3a0a6a44bd500db9e5c7164d53a65f8ccd2eb8cbdd40772c924de4b281`,
+`fakebase-tilist-symbols.so`
+`70c1e7683ef82bc2b236a3aee18a2f0b791823342d0291bd9fcccaef3910df29`.
 
 An Itanium class's vtables form one object: its primary table, then a
 table for each further base, each after an offset-to-top word and the
@@ -66,3 +69,8 @@ image below, every function the tables hold is evidence only.
 | `R::r`, `twin` | 0x1120, 0x1140 | `fakebase-chain.so`: P's base PB, plain data too, is the one `fakeP` names |
 | `R::r`, `twin` | 0x1120, 0x1140 | `fakebase-tilist.so`: an ordinary list of `type_info` pointers that code reads names P after a null word |
 | `R::r` and `twin` | 0x900 | `fakebase-fold.so`: gold folds the two |
+
+With its symbols (`fakebase-tilist-symbols.so`), the tables inside the
+`_ZTV` symbols of A and R prove the vtable pointers of A and R at 0; the
+header shapes do not: P's "table" (from `tlist`) and R's for 0x10 (from
+`shaped`) prove no vtable pointer.

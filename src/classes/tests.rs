@@ -70,6 +70,7 @@ fn model() -> ClassModel {
         unsupported: None,
         entered_elsewhere: None,
         extent_unknown: Default::default(),
+        symbol_vtables: Default::default(),
     };
     model.finish();
     model
@@ -167,6 +168,7 @@ fn derived_and_member_lists_are_linked_without_rescanning() {
         unsupported: None,
         entered_elsewhere: None,
         extent_unknown: Default::default(),
+        symbol_vtables: Default::default(),
     };
     SCAN_WORK.with(|work| work.set(0));
     model.finish();

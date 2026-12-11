@@ -2326,11 +2326,11 @@ impl Image {
         Ok((found, false))
     }
 
-    /// The extent (address, size) of up to `limit` Itanium vtable groups
-    /// (`_ZTV`, and construction vtables `_ZTC`) an ELF image's symbol
-    /// tables (static and dynamic) define with a size, and whether more
-    /// were left unread.
-    pub(crate) fn elf_vtable_extents(&self, limit: usize) -> Result<(Vec<(u64, u64)>, bool)> {
+    /// The extent of up to `limit` Itanium vtable groups (`_ZTV`, and
+    /// construction vtables `_ZTC`) an ELF image's symbol tables (static
+    /// and dynamic) define with a size ([`VtableExtent`]), and whether
+    /// more were left unread.
+    pub(crate) fn elf_vtable_extents(&self, limit: usize) -> Result<(Vec<VtableExtent>, bool)> {
         let mut found = Vec::new();
         if self.info.format != "elf" || !self.elf_metadata.linked_sections {
             return Ok((found, false));
@@ -2356,7 +2356,10 @@ impl Image {
             if found.len() == limit {
                 return Ok((found, true));
             }
-            found.push((symbol.address(), symbol.size()));
+            let whole = symbol
+                .name_bytes()
+                .is_ok_and(|name| name.starts_with(b"_ZTV"));
+            found.push((symbol.address(), symbol.size(), whole));
         }
         Ok((found, false))
     }
@@ -11752,3 +11755,6 @@ mod tests {
 mod import_slot_tests;
 #[cfg(test)]
 pub(crate) mod test_pe;
+
+/// An ELF vtable group symbol: `(address, size, whether it is a _ZTV)`.
+pub(crate) type VtableExtent = (u64, u64, bool);
