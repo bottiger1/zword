@@ -977,3 +977,81 @@ fn an_avx512_operand_decoration_is_part_of_what_the_code_does() {
         }
     }
 }
+
+#[test]
+fn a_pair_is_found_by_a_name_annotated_in_a_stripped_build() {
+    let scratch = Scratch::new("bindiff-data-annotated");
+    let store = scratch.0.join("store");
+    let (old, new) = (
+        fixture("places_O2_base_s.elf"),
+        fixture("places_O2_cold_s.elf"),
+    );
+    // The stripped builds keep the addresses of the builds with symbols.
+    let address = symbols(&fixture("places_O2_cold.elf"))
+        .into_iter()
+        .find_map(|(address, name)| (name == "t_glob").then_some(address))
+        .unwrap();
+    let pair = |side: &str| {
+        zword(
+            &store,
+            &[
+                "diff",
+                &old,
+                &new,
+                "--view",
+                "pair",
+                "--function",
+                "parse_globals",
+                "--side",
+                side,
+            ],
+        )
+    };
+    assert_eq!(pair("new")["status"], "not_found", "no such name yet");
+    let annotated = zword(
+        &store,
+        &[
+            "annotate",
+            &new,
+            "--kind",
+            "function_name",
+            "--address",
+            &format!("{address:#x}"),
+            "--value",
+            "parse_globals",
+        ],
+    );
+    assert_eq!(annotated["status"], "applied", "{annotated}");
+    let found = pair("new");
+    assert_eq!(
+        found["pair"]["new"]["address"],
+        format!("{address:#x}"),
+        "{found}"
+    );
+    // The name belongs to the new build only.
+    assert_eq!(pair("old")["status"], "not_found");
+}
+
+#[test]
+fn an_imported_mangled_name_is_found_and_printed_demangled() {
+    let scratch = Scratch::new("bindiff-data-imported-name");
+    let store = scratch.0.join("store");
+    let stripped = fixture("places_O2_base_s.elf");
+    let address = symbols(&fixture("places_O2_base.elf"))
+        .into_iter()
+        .find_map(|(address, name)| (name == "t_glob").then_some(address))
+        .unwrap();
+    let list = scratch.0.join("names.nm");
+    std::fs::write(&list, format!("{address:016x} T _ZN6parser9take_globEv\n")).unwrap();
+    let imported = zword(
+        &store,
+        &["interop-import", &stripped, list.to_str().unwrap()],
+    );
+    assert_eq!(imported["status"], "applied", "{imported}");
+    let text = zword(&store, &["decompile", &stripped, "_ZN6parser9take_globEv"]);
+    let pseudocode = text["pseudocode"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(pseudocode.contains("parser::take_glob("), "{pseudocode}");
+    assert!(!pseudocode.contains("_ZN6parser"), "{pseudocode}");
+}

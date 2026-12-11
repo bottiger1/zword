@@ -1168,9 +1168,18 @@ fn rewrite_line(
             && name != original
         {
             out.push_str(&line.text[last..start]);
-            if kind == libsig::present::KIND {
-                // A library symbol is printed as the image's own symbols
-                // are: demangled and qualified (`std::locale::operator==`).
+            let imported = (kind == FUNCTION_NAME || kind == GLOBAL_NAME)
+                && matches!(
+                    (token.kind, token.entity),
+                    (_, Some(EntityRef::Address { address }))
+                        if import_origin(set, kind, address).is_some()
+                );
+            if kind == libsig::present::KIND || imported {
+                // A library symbol, or a name imported from another tool's
+                // symbols (nm, a map file), is printed as the image's own
+                // symbols are: demangled and qualified
+                // (`std::locale::operator==`), without a version or the
+                // address an import tells repeated names apart by.
                 out.push_str(&crate::decompile::callees::display_name(name, "elf"));
             } else {
                 // A stored name is printed as one identifier (crate::ident);
@@ -1220,7 +1229,34 @@ pub fn by_name(
     let Ok(set) = super::load(session.root, session.binary_id) else {
         return Ok(answer);
     };
-    let Some((address, function)) = set.named(name) else {
+    // A name an import told apart by address (`name@0x<address>`) at
+    // several addresses: one is the answer; several are listed.
+    let named = set
+        .named(name)
+        .or_else(|| match set.addresses_named(name).as_slice() {
+            [(_, full)] => set.named(full),
+            _ => None,
+        });
+    let several = set.addresses_named(name);
+    if named.is_none() && several.len() > 1 {
+        return Ok(json!({
+            "status": "ambiguous",
+            "binary_id": session.binary_id,
+            "name": name,
+            "candidates": several
+                .iter()
+                .take(32)
+                .map(|(address, full)| json!({
+                    "address": hex(*address),
+                    "name": full,
+                    "source": "annotation",
+                }))
+                .collect::<Vec<_>>(),
+            "total": several.len(),
+            "message": "Several addresses carry this annotated name, told apart by address (an import of local symbols). Repeat the call with the address or the full name of the one you mean.",
+        }));
+    }
+    let Some((address, function)) = named else {
         // A function name from a saved signature (types track).
         let found = crate::types::present::signature_names(&set, name, false, false, 2);
         let [(address, _, source)] = found.as_slice() else {

@@ -192,7 +192,7 @@ fn is_generated_parameter(name: &str) -> bool {
 
 fn is_identifier(name: &str) -> bool {
     !name.is_empty()
-        && name.len() <= crate::annotations::MAX_NAME_BYTES
+        && name.len() <= crate::annotations::MAX_VARIABLE_NAME_BYTES
         && name
             .bytes()
             .next()

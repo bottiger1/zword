@@ -667,15 +667,21 @@ impl Context<'_> {
         reply
     }
 
-    /// The ordinal a function argument names in one build.
-    fn locate(&self, index: &FunctionIndex, subject: &Subject) -> Option<u32> {
+    /// The ordinal a function argument names in one build: by address, by a
+    /// name of the image, else by an annotated name of that build (typed,
+    /// or imported from another tool), when exactly one address has it.
+    fn locate(
+        &self,
+        session: &Session<'_>,
+        index: &FunctionIndex,
+        subject: &Subject,
+    ) -> Option<u32> {
+        let containing = |address: u64| match index.containing(address) {
+            crate::function_index::Containing::Inside(function) => Some(function.ordinal as u32),
+            _ => None,
+        };
         match subject {
-            Subject::Address(address) => match index.containing(*address) {
-                crate::function_index::Containing::Inside(function) => {
-                    Some(function.ordinal as u32)
-                }
-                _ => None,
-            },
+            Subject::Address(address) => containing(*address),
             Subject::Name(text) => {
                 let found = index.search(&NameQuery {
                     text: text.clone(),
@@ -686,6 +692,13 @@ impl Context<'_> {
                     .into_iter()
                     .find_map(|ordinal| index.name(ordinal).function)
                     .map(|ordinal| ordinal as u32)
+                    .or_else(|| {
+                        let set = crate::annotations::load(session.root, session.binary_id).ok()?;
+                        match set.addresses_named(text).as_slice() {
+                            [(address, _)] => containing(*address),
+                            _ => None,
+                        }
+                    })
             }
         }
     }
@@ -698,7 +711,11 @@ impl Context<'_> {
             Which::Old => self.old_index,
             Which::New => self.new_index,
         };
-        let Some(ordinal) = self.locate(index, subject) else {
+        let session = match which {
+            Which::Old => request.old,
+            Which::New => request.new,
+        };
+        let Some(ordinal) = self.locate(session, index, subject) else {
             return Ok(json!({
                 "status": "not_found",
                 "message": format!(

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::{cli, model::Format, *};
 use crate::{
     annotations::{self, Edit, WriteOptions},
-    onecall::Session,
+    onecall::{Session, Subject},
     strings::{fixtures, import_fixture},
 };
 
@@ -628,4 +628,88 @@ fn ten_thousand_names_import_within_the_speed_goal() {
     let (reply, python) = export_text(root, &binary_id, Format::IdaPython);
     assert_eq!(reply["written"][GLOBAL_NAME], 10_000);
     assert!(python.len() > 10_000 * 20);
+}
+
+#[test]
+fn symbol_names_are_kept_long_repeated_and_reserved_and_every_lookup_finds_them() {
+    let (scratch, binary_id) = elf_store("interop-symbol-names");
+    let root = &scratch.0;
+    let long = format!("long_{}", "x".repeat(300));
+    let text = format!(
+        "0000000000400100 T {long}\n0000000000400110 t local_clone\n\
+         0000000000400120 t local_clone\n0000000000600200 D __greeting_table\n"
+    );
+    let imported = import_text(root, &binary_id, &text, &ImportOptions::default());
+    assert_eq!(imported["status"], "applied", "{imported:#}");
+    assert_eq!(imported["skipped"], json!({}), "{imported:#}");
+    let set = annotations::load(root, &binary_id).unwrap();
+    let name = |kind: &str, key: &str| set.get(kind, key).map(|entry| entry.value.clone());
+    assert_eq!(name(FUNCTION_NAME, "0x400100"), Some(json!(long)));
+    // One name at two addresses: told apart by address at both.
+    assert_eq!(
+        name(FUNCTION_NAME, "0x400110"),
+        Some(json!("local_clone@0x400110"))
+    );
+    assert_eq!(
+        name(FUNCTION_NAME, "0x400120"),
+        Some(json!("local_clone@0x400120"))
+    );
+    assert_eq!(
+        name(GLOBAL_NAME, "0x600200"),
+        Some(json!("__greeting_table")),
+        "{:?} {imported:#}",
+        entries(root, &binary_id)
+    );
+    // An agent still may not write a `__` name.
+    assert!(annotations::validate_name("__greeting_table").is_err());
+    let typed = annotations::apply(
+        root,
+        &binary_id,
+        &[Edit::set(GLOBAL_NAME, "0x700280", "__typed")],
+        &WriteOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        matches!(typed, annotations::Applied::Rejected { .. }),
+        "{typed:?}"
+    );
+    with_session(root, &binary_id, |session| {
+        // As the tools look a name up: the image's tables, then annotations.
+        let lookup = |name: &str, callers: bool| {
+            annotations::present::by_name(
+                session,
+                &Subject::Name(name.to_owned()),
+                true,
+                |subject| {
+                    if callers {
+                        crate::onecall::call_graph(session, subject, false, 0, 8)
+                    } else {
+                        crate::onecall::xrefs(session, subject, 0, 8)
+                    }
+                },
+            )
+            .unwrap()
+        };
+        let by_long = lookup(&long, false);
+        assert_eq!(
+            by_long["annotation_match"]["name"],
+            json!(long),
+            "{by_long:#}"
+        );
+        assert_eq!(by_long["annotation_match"]["name_source"], "imported");
+        assert_eq!(by_long["subject"]["targets"][0]["address"], "0x400100");
+        let callers = lookup("local_clone@0x400120", true);
+        assert_eq!(
+            callers["subject"]["targets"][0]["address"], "0x400120",
+            "{callers:#}"
+        );
+        let both = lookup("local_clone", false);
+        assert_eq!(both["status"], "ambiguous", "{both:#}");
+        assert_eq!(both["total"], 2);
+        let global = lookup("__greeting_table", false);
+        assert_eq!(
+            global["subject"]["targets"][0]["address"], "0x600200",
+            "{global:#}"
+        );
+    });
 }
