@@ -2688,7 +2688,10 @@ pub fn tail_stack_arguments(function: &mut Function, callees: &dyn CalleeSource)
         let Terminator::TailCall { site, values } = &function.blocks[index].term else {
             continue;
         };
-        let (Target::Direct { address }, Some(convention)) = (site.target, site.convention) else {
+        let Some(convention) = site.convention else {
+            continue;
+        };
+        let Some(address) = reads_address(function, site, convention) else {
             continue;
         };
         if !matches!(
@@ -3640,7 +3643,10 @@ fn tail_stack_args(
     callees: &dyn CalleeSource,
     args: &mut Vec<RecoveredArg>,
 ) {
-    let (Some(convention), Target::Direct { address }) = (site.convention, site.target) else {
+    let Some(convention) = site.convention else {
+        return;
+    };
+    let Some(address) = reads_address(function, site, convention) else {
         return;
     };
     let registers = argument_registers(convention);
@@ -3966,7 +3972,7 @@ fn ordered_arguments(
     if source == Source::Heuristic
         && convention == CallConvention::SysvAmd64
         && count >= registers.len()
-        && let Target::Direct { address } = site.target
+        && let Some(address) = reads_address(function, site, convention)
     {
         stack_reads = callees
             .stack_argument_reads(address, convention)

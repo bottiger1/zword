@@ -9,7 +9,12 @@ images is ever run.
 | File | From | SHA-256 |
 |---|---|---|
 | `targs.so` | `targs.c`, `zig cc -target x86_64-linux-gnu -O2 -fomit-frame-pointer`, stripped | `7b841a83be70941a9b4d39593f1c93d85f0892502cf531eece4ab96f04cb1e5a` |
+| `targs_plt.so` | `targs.c` with `-DVIA_PLT` (default visibility: every call and jump to another function goes through the PLT), otherwise as `targs.so` | `2a05ef70afcee6e62ea75caabc043084b161f5b89cf8efa8c89f2a1fc37b9a08` |
 | `targs.dll` | `targs.c`, `zig cc -target x86_64-windows-gnu -O2 -fomit-frame-pointer`, stripped | `ca5819f476b36749f90058e3137c4181b0928c270b302f8c68b903af0eb1cfd5` |
+
+In `targs_plt.so` the functions are at fpass 0x1960, fcond 0x1970, fz 0x1980,
+fzr 0x19a0, fsel 0x19b0, s7pass 0x19c0, s7last 0x19d0, s7touch 0x19e0, ibasic
+0x1a00, s7frame 0x1a10 and passd 0x1a30.
 
 | Function | ELF | PE | Code |
 |---|---|---|---|

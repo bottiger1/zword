@@ -1868,11 +1868,21 @@ impl CalleeSource for CalleeNames {
             .float_results(address, convention, import)
     }
 
+    /// A PLT entry or an import slot bound to a function the image defines
+    /// loads what that function loads, as for its register reads
+    /// (`argument_reads`); another import slot has no body.
     fn stack_argument_reads(
         &self,
         address: u64,
         convention: crate::ir::CallConvention,
     ) -> Option<u32> {
+        let address = match self.bound_functions.get(&address) {
+            Some(&function) => function,
+            None if self.elf_slots.contains(&address) || self.slots.contains_key(&address) => {
+                return None;
+            }
+            None => address,
+        };
         self.reads
             .as_ref()?
             .stack_argument_reads(address, convention)

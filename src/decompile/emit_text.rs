@@ -6853,11 +6853,12 @@ impl Printer<'_> {
         // A call of a function of the image whose reads show no argument
         // prints `(?)`: the reads are a lower bound, so it may take
         // arguments this function received, and the parameters below list
-        // only what its own code reads.
+        // only what its own code reads. So does a call of an import (a PLT
+        // entry of a function the image defines, for one) whose reads show
+        // none.
         if self.explicit_call_arguments
             && self.calls.calls.iter().any(|call| {
-                call.import.is_none()
-                    && call.target.is_some()
+                (call.import.is_some() || call.target.is_some())
                     && call.arity == Source::Heuristic
                     && call.args.is_empty()
                     && !call.hide_arguments

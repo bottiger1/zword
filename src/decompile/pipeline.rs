@@ -1774,7 +1774,7 @@ fn dropped_float_arguments(
                 .filter_map(|(index, _)| table.of_block(index as hir::BlockId)),
         );
     for call in calls {
-        let (Some(address), Some(convention)) = (call.target, call.convention) else {
+        let (Some(address), Some(convention)) = (call.target.or(call.slot), call.convention) else {
             continue;
         };
         let registers = match convention {
@@ -1926,52 +1926,66 @@ fn dropped_stack_arguments(
     table: &CallTable,
     callees: &dyn CalleeSource,
 ) {
-    let mut flagged = Vec::new();
-    for (index, block) in function.blocks.iter().enumerate() {
-        if !matches!(block.term, Terminator::TailCall { .. }) {
-            continue;
-        }
-        let Some(call) = table.of_block(index as hir::BlockId) else {
-            continue;
-        };
-        let (Some(address), Some(convention)) = (call.target, call.convention) else {
-            continue;
-        };
-        if !matches!(
-            convention,
-            CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
-        ) || (call.import.is_none()
-            && call.args.is_empty()
-            && call.arity == Source::Heuristic
-            && !call.hide_arguments)
-        {
-            continue;
-        }
-        let (Some(base), Some(reads)) = (
-            calls::outgoing_stack_base(convention),
-            callees.stack_argument_reads(address, convention),
-        ) else {
-            continue;
-        };
-        let slot_bytes = calls::stack_argument_slot_bytes(convention);
-        let missing = (0..i64::from(u32::BITS))
-            .filter(|slot| reads & (1 << slot) != 0)
-            .any(|slot| {
-                let offset = base + slot_bytes * slot;
-                !call.args.iter().any(|arg| {
-                    matches!(arg.place, calls::ArgPlace::Stack { offset: shown } if i64::from(shown) == offset)
-                })
-            });
-        if missing {
-            flagged.push(
+    let tail_calls: Vec<&calls::RecoveredCall> = function
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| matches!(block.term, Terminator::TailCall { .. }))
+        .filter_map(|(index, _)| table.of_block(index as hir::BlockId))
+        .collect();
+    // An ordinary call drops a stack argument the same way: one the caller
+    // wrote in a way not read as one slot value (a 128-bit store across two
+    // slots), for one.
+    let ordinary: Vec<&calls::RecoveredCall> =
+        table.calls.iter().filter(|call| !call.tail).collect();
+    for (calls, kind) in [
+        (tail_calls, IssueKind::StackArgumentNotRendered),
+        (ordinary, IssueKind::CallStackArgumentNotRendered),
+    ] {
+        let flagged = calls
+            .into_iter()
+            .filter(|call| drops_stack_argument(call, callees))
+            .map(|call| {
                 function
                     .insns
                     .get(call.instruction as usize)
-                    .map(|insn| insn.address),
-            );
-        }
+                    .map(|insn| insn.address)
+            })
+            .collect();
+        not_rendered(function, kind, flagged);
     }
-    not_rendered(function, IssueKind::StackArgumentNotRendered, flagged);
+}
+
+/// Whether `call` does not show a stack argument its callee loads.
+fn drops_stack_argument(call: &calls::RecoveredCall, callees: &dyn CalleeSource) -> bool {
+    let (Some(address), Some(convention)) = (call.target.or(call.slot), call.convention) else {
+        return false;
+    };
+    if !matches!(
+        convention,
+        CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+    ) || (call.import.is_none()
+        && call.args.is_empty()
+        && call.arity == Source::Heuristic
+        && !call.hide_arguments)
+    {
+        return false;
+    }
+    let (Some(base), Some(reads)) = (
+        calls::outgoing_stack_base(convention),
+        callees.stack_argument_reads(address, convention),
+    ) else {
+        return false;
+    };
+    let slot_bytes = calls::stack_argument_slot_bytes(convention);
+    (0..i64::from(u32::BITS))
+        .filter(|slot| reads & (1 << slot) != 0)
+        .any(|slot| {
+            let offset = base + slot_bytes * slot;
+            !call.args.iter().any(|arg| {
+                matches!(arg.place, calls::ArgPlace::Stack { offset: shown } if i64::from(shown) == offset)
+            })
+        })
 }
 
 /// System V: a return of what a call left in RAX (`return f()`), or a
@@ -2926,6 +2940,44 @@ fn keep_floats_across_calls(
     }
 }
 
+/// The calls and jumps of `ir` through a constant memory slot (`call
+/// [rip+X]`, a PLT entry's `jmp [rip+X]`), by instruction address, with
+/// the slot's address. `CalleeSource::argument_reads` answers for a slot
+/// the loader binds to a function the image defines, and for no other.
+fn slot_transfers(ir: &FunctionIr) -> BTreeMap<u64, u64> {
+    let slot = |target: &crate::ir::ControlTarget| match target {
+        crate::ir::ControlTarget::Indirect {
+            value: crate::ir::Value::Read { location },
+        } => match &**location {
+            crate::ir::Location::Memory { address, bits: 64 }
+                if address.base.is_none()
+                    && address.index.is_none()
+                    && address.segment.is_none() =>
+            {
+                address.absolute
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut out = BTreeMap::new();
+    for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
+        let found = instruction.effects.iter().find_map(|effect| match effect {
+            Effect::Call { target }
+            | Effect::AbiCall { target, .. }
+            | Effect::Branch {
+                target,
+                condition: None,
+            } => slot(target),
+            _ => None,
+        });
+        if let Some(found) = found {
+            out.insert(instruction.address, found);
+        }
+    }
+    out
+}
+
 /// The direct jumps of `ir` that leave for another function's start, the
 /// conditional ones included, by address: the graph's tail jumps
 /// (`GraphSideInfo::tail_jumps`) and the jumps to a start left out of `ir`
@@ -3079,8 +3131,13 @@ pub(crate) fn native(
             return super::xmm_results::Sites::default();
         };
         if calls_pass {
-            let tail_jumps =
+            let mut tail_jumps =
                 side.map_or_else(BTreeMap::new, |side| tail_jump_destinations(ir, side));
+            // A transfer through a loader-bound slot (a PLT entry's jump)
+            // asks the reads of the function the slot binds.
+            for (at, slot) in slot_transfers(ir) {
+                tail_jumps.entry(at).or_insert(slot);
+            }
             entry_values_handed_on(ir, float_abi, callees, &tail_jumps, &mut sites);
             if !sysv_float {
                 super::xmm_results::returns_across_kept_calls(ir, &xmm0_kept, &mut sites);
