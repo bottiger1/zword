@@ -107,8 +107,9 @@ __asm__(".text\n"
 /* A System V call of `target` with the eight integer argument words `v`
  * (the first six in RDI, RSI, RDX, RCX, R8 and R9, the rest on the stack)
  * and the eight floating-point words `f` in XMM0 to XMM7 (AL = 8, for a
- * variadic callee). What the callee leaves in RAX and XMM0 is kept as the
- * last call's results. */
+ * variadic callee). What the callee leaves in RAX, RDX, XMM0 and XMM1 is
+ * kept as the last call's results (a two-register result included, so
+ * `t1_pair_known` is set). */
 zr_u64 t1_sysv_icall(zr_u64 target, const zr_u64 *v, const zr_u64 *f);
 __asm__(".text\n"
         ".globl t1_sysv_icall\n"
@@ -140,7 +141,10 @@ __asm__(".text\n"
         "    mov $8, %eax\n"
         "    call *%r11\n"
         "    mov %rax, t1_last_rax(%rip)\n"
+        "    mov %rdx, t1_last_rdx(%rip)\n"
         "    movdqu %xmm0, t1_last_xmm0(%rip)\n"
+        "    movdqu %xmm1, t1_last_xmm1(%rip)\n"
+        "    movl $1, t1_pair_known(%rip)\n"
         "    leave\n"
         "    ret\n"
         ".size t1_sysv_icall, .-t1_sysv_icall\n");

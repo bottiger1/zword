@@ -737,14 +737,16 @@ def callee_shim(proto, address, target, cname):
     ptypes = ", ".join(p.c() for p in proto.params) or "void"
     fn = f"(({proto.ret.c()} ({abi}*)({ptypes})){address:#x}ULL)"
     call = f"{fn}({', '.join(actual)})"
-    body = ["t1_last_rax = 0x5a5a5a5a5a5a5a5aULL;", "t1_last_xmm0 = t1_xmm_pattern(0);"]
+    # RDX and XMM1 are known only after a callee returning a pair: a call
+    # through a pointer may have set `t1_pair_known` before this one.
+    body = ["t1_pair_known = 0;", "t1_last_rax = 0x5a5a5a5a5a5a5a5aULL;", "t1_last_xmm0 = t1_xmm_pattern(0);"]
     if proto.ret.kind == "v":
         body.append(f"{call};")
     elif proto.ret.kind == "s":
         # Each eightbyte in the register it is returned in.
         (r0, _), (r1, _), _ = PAIR_STRUCTS[proto.ret.base]
         # RDX and XMM1 are read only after such a callee (`t1_pair_known`,
-        # cleared as the text is entered).
+        # cleared as the text is entered and at every callee).
         body.append(f"{{ {proto.ret.base} v = {call}; uint64_t w[2] = {{0, 0}}; __builtin_memcpy(w, &v, sizeof v); "
                     f"t1_last_{r0} = w[0]; t1_last_{r1} = w[1]; t1_pair_known = 1; }}")
     elif proto.ret.floating:
