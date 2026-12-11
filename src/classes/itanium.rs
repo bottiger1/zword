@@ -567,6 +567,7 @@ mod fuzz_regressions {
             data: HashMap::new(),
             imports: HashMap::new(),
             functions: Vec::new(),
+            starts: Default::default(),
         };
         let mut model = ClassModel::empty(&image);
 

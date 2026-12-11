@@ -884,26 +884,25 @@ fn this_is_proven_only_for_functions_vtables_alone_enter() {
         assert!(!text.contains("// this: "), "{file} {address}: {text}");
     }
     // Entered by a direct call, or folded with a function code calls or
-    // data holds: the class is evidence only, and `this` stays untyped.
+    // data holds (on PE, the exported `peekers` right after Box's table
+    // for Named, which ends there): the class is evidence only, and
+    // `this` stays untyped.
     let entered = [
-        ("proofs.so", "0xb40", true),
-        ("proofs.so", "0xb60", true),
-        ("proofs.so", "0xb70", true),
-        ("proofs.dll", "0x180001000", true),
-        ("proofs.dll", "0x180001020", true),
-        // `peekers` reads as a slot of Box's table for Named: the holders
-        // disagree on the subobject, so nothing is proven.
-        ("proofs.dll", "0x180001030", false),
+        ("proofs.so", "0xb40"),
+        ("proofs.so", "0xb60"),
+        ("proofs.so", "0xb70"),
+        ("proofs.dll", "0x180001000"),
+        ("proofs.dll", "0x180001020"),
+        ("proofs.dll", "0x180001030"),
     ];
-    for (file, address, referred) in entered {
+    for (file, address) in entered {
         let text = proof_text(&store, file, address, false);
         assert!(
             text.contains("// this: Class_Shape inferred (Shape: "),
             "{file} {address}: {text}"
         );
-        assert_eq!(
+        assert!(
             text.contains("other code, data or a symbol refers to it too"),
-            referred,
             "{file} {address}: {text}"
         );
         assert!(!text.contains("(proven"), "{file} {address}: {text}");
@@ -916,5 +915,108 @@ fn this_is_proven_only_for_functions_vtables_alone_enter() {
             readable.contains("struct Class_Shape *this /*~*/"),
             "{file} {address}: {readable}"
         );
+    }
+}
+
+/// A vtable ends at the end of its section and before data a symbol or
+/// export names: the slots read past it (the loader's `.fini_array` and
+/// `.init_array` entries on ELF, the exported `peekers` on PE) are no
+/// slots, and their functions get no `Class::slot_N` name.
+#[test]
+fn a_vtable_ends_before_other_data() {
+    let scratch = fixtures::Scratch::new("classes-table-ends");
+    let store = scratch.0.join("store");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/this_proofs");
+    for (file, class, offset, slots) in [("proofs.so", "Shape", 0, 4), ("proofs.dll", "Box", 16, 1)]
+    {
+        let path = dir.join(file);
+        let answer = zword(
+            &store,
+            &["classes", path.to_str().unwrap(), "--detail", "full"],
+        );
+        let tables = answer["classes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == class)
+            .unwrap_or_else(|| panic!("{file}: no {class}: {answer}"))["vtable_list"]
+            .clone();
+        let table = tables
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|table| table["offset"] == offset)
+            .unwrap_or_else(|| panic!("{file}: {tables}"));
+        assert_eq!(table["slots"], slots, "{file}: {tables}");
+    }
+    // The loader's routines after Shape's table keep the decompiler's
+    // names.
+    let path = dir.join("proofs.so");
+    for (address, name) in [("0xac0", "sub_ac0("), ("0xb00", "sub_b00(")] {
+        let answer = zword(&store, &["decompile", path.to_str().unwrap(), address]);
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert!(text.contains(name), "{address}: {text}");
+        assert!(!text.contains("::slot_"), "{address}: {text}");
+    }
+}
+
+/// A linker that folds identical functions gives one body every name:
+/// `Shape::width() const` and `Counter::get() const` share one in
+/// `proofs-symbols.so`. Their classes differ, so neither symbol types the
+/// declaration; a function with one name is typed from it. (The full
+/// answer: a brief one does not say which table named the function.)
+#[test]
+fn folded_names_that_disagree_type_no_parameter() {
+    let scratch = fixtures::Scratch::new("classes-folded-names");
+    let store = scratch.0.join("store");
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/this_proofs/proofs-symbols.so");
+    let path = path.to_str().unwrap();
+    let folded = zword(&store, &["decompile", path, "0xb60", "--detail", "full"]);
+    let text = folded["pseudocode"].as_str().unwrap();
+    assert!(text.contains("(uint64_t rdi)"), "{text}");
+    assert!(!text.contains("Shape const*"), "{text}");
+    assert!(!text.contains("Counter const*"), "{text}");
+    let single = zword(&store, &["decompile", path, "0xb10", "--detail", "full"]);
+    let text = single["pseudocode"].as_str().unwrap();
+    assert!(text.contains("Shape::sides(Shape const* rdi"), "{text}");
+    // The complete and base object constructors share one body and agree.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/symbol_void/box.so");
+    let store = scratch.0.join("store-box");
+    let shared = zword(
+        &store,
+        &[
+            "decompile",
+            path.to_str().unwrap(),
+            "0x1640",
+            "--detail",
+            "full",
+        ],
+    );
+    let text = shared["pseudocode"].as_str().unwrap();
+    assert!(text.contains("Box::Box(Box* rdi, long rsi)"), "{text}");
+}
+
+/// MSVC `/OPT:ICF` folds `U::u` with `uw`, whose address the exported
+/// `utable` holds, and puts `utable` right after U's vtable. The export
+/// ends the table, and its word refers to the function: `this` is not
+/// proven, in a DLL and in an executable without relocations.
+#[test]
+fn an_exported_table_after_a_vtable_is_no_slot() {
+    let scratch = fixtures::Scratch::new("classes-table-after");
+    let store = scratch.0.join("store");
+    for (file, address) in [
+        ("table_after.dll", "0x180001000"),
+        ("table_after.exe", "0x140001000"),
+    ] {
+        let text = proof_text(&store, file, address, false);
+        assert!(
+            text.contains(
+                "// this: Class_U inferred (U: U's vtable holds the function; other code, data or \
+                 a symbol refers to it too)\n"
+            ),
+            "{file}: {text}"
+        );
+        assert!(!text.contains("(proven"), "{file}: {text}");
     }
 }
