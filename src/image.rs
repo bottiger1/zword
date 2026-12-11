@@ -1857,12 +1857,11 @@ impl Image {
     }
 
     /// GOT slots of an ELF64 image whose dynamic relocation binds a symbol
-    /// with a well-known noreturn name. Reads are bounded: at most 65,536
-    /// relocations, one symbol row and at most 64 name bytes for each.
+    /// with a well-known noreturn name. Every relocation is read (in pages),
+    /// one symbol row and at most 64 name bytes for each.
     fn elf_noreturn_slots(&self) -> Result<BTreeMap<u64, String>> {
         const RELA_BYTES: u64 = 24;
         const SYMBOL_BYTES: u64 = 24;
-        const MAX_RELOCATIONS: u64 = 65_536;
         const MAX_NAME_BYTES: u64 = 64;
         let mut slots = BTreeMap::new();
         if !self.elf_metadata.little_endian_elf64 {
@@ -1893,7 +1892,9 @@ impl Image {
             _ => return Ok(slots),
         };
         let mut names: BTreeMap<u64, Option<String>> = BTreeMap::new();
-        let mut remaining = MAX_RELOCATIONS;
+        // Every row is read, in pages: a table cannot hold more rows than
+        // the file has bytes for, and one it does not hold fails the read.
+        let mut remaining = self.source_size(0)? / RELA_BYTES;
         // DT_JMPREL with DT_PLTRELSZ (when DT_PLTREL says RELA), then DT_RELA.
         let tables = [
             (tags.get(&23), tags.get(&2), tags.get(&20) == Some(&7)),
@@ -2149,7 +2150,6 @@ impl Image {
     fn elf_import_slots(&self) -> Result<BTreeMap<u64, ImportSlot>> {
         const RELA_BYTES: u64 = 24;
         const SYMBOL_BYTES: u64 = 24;
-        const MAX_RELOCATIONS: u64 = 262_144;
         const MAX_NAME_BYTES: u64 = 256;
         let mut slots = BTreeMap::new();
         if !self.elf_metadata.little_endian_elf64 {
@@ -2186,7 +2186,9 @@ impl Image {
         };
         type Named = Option<(String, u64, u64)>;
         let mut names: BTreeMap<u64, Named> = BTreeMap::new();
-        let mut remaining = MAX_RELOCATIONS;
+        // Every row is read, in pages: a table cannot hold more rows than
+        // the file has bytes for, and one it does not hold fails the read.
+        let mut remaining = self.source_size(0)? / RELA_BYTES;
         // DT_JMPREL with DT_PLTRELSZ (when DT_PLTREL says RELA), then DT_RELA.
         let tables = [
             (tags.get(&23), tags.get(&2), tags.get(&20) == Some(&7)),

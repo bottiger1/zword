@@ -1,4 +1,5 @@
-//! Mach-O import slots against hostile load commands (finding 2-H3).
+//! Import slots: Mach-O against hostile load commands (finding 2-H3); ELF
+//! relocation tables read whole.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -135,4 +136,94 @@ fn slots_of_one_dylib_share_one_copy_of_its_name() {
     assert!(image.import_slots().values().all(|slot| {
         slot.library.is_none() && slot.name.as_ref().is_some_and(|(name, _)| name == "_imp")
     }));
+}
+
+/// A sectionless x86-64 ELF shared object whose `DT_RELA` table holds
+/// `relative` `R_X86_64_RELATIVE` rows, then one `GLOB_DAT` row binding the
+/// slot at 0x1000 to the undefined data symbol `stderr`.
+fn elf_with_relocations(relative: usize) -> Vec<u8> {
+    let put64 = |buffer: &mut Vec<u8>, offset: usize, value: u64| {
+        buffer[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    };
+    let put32 = |buffer: &mut Vec<u8>, offset: usize, value: u32| {
+        buffer[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    let put16 = |buffer: &mut Vec<u8>, offset: usize, value: u16| {
+        buffer[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    };
+    let (dynamic, symbols, strings, slot, rela) = (0x200, 0x300, 0x400, 0x1000, 0x2000);
+    let rows = relative + 1;
+    let mut bytes = vec![0_u8; rela + rows * 24];
+    bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    put16(&mut bytes, 16, 3); // ET_DYN
+    put16(&mut bytes, 18, 62); // EM_X86_64
+    put32(&mut bytes, 20, 1);
+    put64(&mut bytes, 32, 0x40); // e_phoff
+    put16(&mut bytes, 52, 64);
+    put16(&mut bytes, 54, 56);
+    put16(&mut bytes, 56, 2);
+    // PT_LOAD of the whole file at address 0, then PT_DYNAMIC.
+    let size = bytes.len() as u64;
+    for (index, (kind, flags, offset, length)) in
+        [(1_u32, 6_u32, 0_u64, size), (2, 6, dynamic as u64, 0x80)]
+            .into_iter()
+            .enumerate()
+    {
+        let at = 0x40 + index * 56;
+        put32(&mut bytes, at, kind);
+        put32(&mut bytes, at + 4, flags);
+        put64(&mut bytes, at + 8, offset);
+        put64(&mut bytes, at + 16, offset);
+        put64(&mut bytes, at + 24, offset);
+        put64(&mut bytes, at + 32, length);
+        put64(&mut bytes, at + 40, length);
+        put64(&mut bytes, at + 48, 8);
+    }
+    for (index, (tag, value)) in [
+        (6_u64, symbols as u64), // DT_SYMTAB
+        (5, strings as u64),     // DT_STRTAB
+        (10, 8),                 // DT_STRSZ
+        (11, 24),                // DT_SYMENT
+        (7, rela as u64),        // DT_RELA
+        (8, (rows * 24) as u64), // DT_RELASZ
+        (9, 24),                 // DT_RELAENT
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        put64(&mut bytes, dynamic + index * 16, tag);
+        put64(&mut bytes, dynamic + index * 16 + 8, value);
+    }
+    // Symbol 1: `stderr`, GLOBAL OBJECT, undefined.
+    put32(&mut bytes, symbols + 24, 1);
+    bytes[symbols + 24 + 4] = 0x11;
+    bytes[strings + 1..strings + 7].copy_from_slice(b"stderr");
+    for row in 0..relative {
+        let at = rela + row * 24;
+        put64(&mut bytes, at, 0x800 + (row as u64 % 64) * 8);
+        put64(&mut bytes, at + 8, 8); // R_X86_64_RELATIVE
+    }
+    let at = rela + relative * 24;
+    put64(&mut bytes, at, slot as u64);
+    put64(&mut bytes, at + 8, (1 << 32) | 6); // GLOB_DAT
+    bytes
+}
+
+#[test]
+fn every_relocation_row_is_read() {
+    // More rows than the reader once stopped at (262,144): the binding at
+    // the end is still read.
+    for relative in [0, 300_000] {
+        let image = Image::open_snapshot_bytes(
+            Path::new("import-slots.elf"),
+            Arc::from(elf_with_relocations(relative)),
+        )
+        .unwrap();
+        let slot = image.import_slots().get(&0x1000);
+        assert!(
+            slot.and_then(|slot| slot.name.as_ref())
+                .is_some_and(|(name, _)| name == "stderr"),
+            "{relative}: {slot:?}"
+        );
+    }
 }
