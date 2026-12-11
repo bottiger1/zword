@@ -9,7 +9,9 @@
 //! ```
 //!
 //! runs `R` exactly when `a || b || c` holds (in that order) and `E`
-//! otherwise, so it is `if (a || b || c) R else E`. The tree keeps what
+//! otherwise, so it is `if (a || b || c) R else E`. The label may also
+//! head the body of a loop that starts `R` (a `while`'s prelude): a jump
+//! there runs the loop from its start, as entering it does. The tree keeps what
 //! runs: each `goto L` becomes a copy of `R`, which is what control does
 //! there, and the label goes. The printer prints the arms of `if (a) X
 //! else { if (b) X else Y }` once, under `a || b`.
@@ -105,6 +107,36 @@ fn children_mut(node: &mut Node) -> Vec<&mut Vec<Node>> {
     }
 }
 
+/// The label control reaches first in `nodes`: one leading the list, or
+/// one heading the body of a loop that leads it (the prelude of a
+/// `while`), where entering runs the loop from its start.
+fn head_label(nodes: &[Node], depth: usize) -> Option<BlockId> {
+    if depth > MAX_NESTING * 2 {
+        return None;
+    }
+    match nodes.first()? {
+        Node::Label(label) => Some(*label),
+        Node::DoWhile { body, .. } | Node::Loop { body, .. } => head_label(body, depth + 1),
+        Node::While { prelude, .. } => head_label(prelude, depth + 1),
+        _ => None,
+    }
+}
+
+/// Take away the label `head_label` finds.
+fn strip_head(nodes: &mut Vec<Node>, depth: usize) {
+    if depth > MAX_NESTING * 2 {
+        return;
+    }
+    match nodes.first_mut() {
+        Some(Node::Label(_)) => {
+            nodes.remove(0);
+        }
+        Some(Node::DoWhile { body, .. } | Node::Loop { body, .. }) => strip_head(body, depth + 1),
+        Some(Node::While { prelude, .. }) => strip_head(prelude, depth + 1),
+        _ => {}
+    }
+}
+
 fn is_jump_to(nodes: &[Node], label: BlockId) -> bool {
     matches!(nodes, [Node::Goto { target, .. }] if *target == label)
 }
@@ -123,16 +155,16 @@ impl State<'_> {
         }
     }
 
-    /// Whether a region may be copied: no label a jump names and no
-    /// landing in it.
-    fn copyable(&self, nodes: &[Node], depth: usize) -> bool {
+    /// Whether a region may be copied: no label a jump names other than
+    /// `own`, the one that goes, and no landing in it.
+    fn copyable(&self, nodes: &[Node], own: BlockId, depth: usize) -> bool {
         depth <= MAX_NESTING * 2
             && nodes.iter().all(|node| {
                 !matches!(node, Node::Landing { .. })
-                    && !matches!(node, Node::Label(block) if self.used(*block))
+                    && !matches!(node, Node::Label(block) if *block != own && self.used(*block))
                     && children(node)
                         .into_iter()
-                        .all(|list| self.copyable(list, depth + 1))
+                        .all(|list| self.copyable(list, own, depth + 1))
             })
     }
 
@@ -167,12 +199,10 @@ impl State<'_> {
     /// The label that starts `labeled` and the number of tests of the
     /// chain in `other` that jump to it, when they are all its jumps.
     fn links(&self, labeled: &[Node], other: &[Node]) -> Option<(BlockId, u32)> {
-        let Some(&Node::Label(label)) = labeled.first() else {
-            return None;
-        };
+        let label = head_label(labeled, 0)?;
         if !self.used(label)
             || self.kept.get(label as usize).copied().unwrap_or(false)
-            || !self.copyable(&labeled[1..], 0)
+            || !self.copyable(labeled, label, 0)
         {
             return None;
         }
@@ -216,7 +246,8 @@ impl State<'_> {
             return;
         };
         let labeled = if swap { &*else_ } else { &*then_ };
-        let region: Vec<Node> = labeled[1..].to_vec();
+        let mut region: Vec<Node> = labeled.to_vec();
+        strip_head(&mut region, 0);
         let size = count(&region, self.budget.saturating_add(1)).saturating_mul(links);
         if size > self.budget {
             return;
@@ -232,7 +263,7 @@ impl State<'_> {
         for (target, jumps) in copied {
             *self.jumps.entry(target).or_default() += jumps * links;
         }
-        then_.remove(0);
+        strip_head(then_, 0);
         self.label_used[label as usize] = false;
         self.jumps.remove(&label);
         self.removed += links;
@@ -465,6 +496,54 @@ mod tests {
             }],
             default: None,
         });
+        let before = nodes.clone();
+        assert_eq!(joined(&mut nodes, &mut label_used, &[]), 0);
+        assert_eq!(nodes, before);
+    }
+
+    #[test]
+    fn a_label_heading_a_loop_body_joins_the_loop_and_one_in_a_while_body_does_not() {
+        let mut label_used = vec![false; 10];
+        label_used[9] = true;
+        let do_loop = |head: Option<BlockId>| {
+            let mut body: Vec<Node> = head.map(Node::Label).into_iter().collect();
+            body.push(effect(20));
+            Node::DoWhile {
+                latch: 4,
+                body,
+                cond: Cond {
+                    value: 4,
+                    negate: false,
+                },
+            }
+        };
+        let mut nodes = vec![test(
+            1,
+            vec![do_loop(Some(9)), effect(21)],
+            vec![test(2, jump(9), vec![effect(30)])],
+        )];
+        assert_eq!(joined(&mut nodes, &mut label_used, &[]), 1);
+        assert!(!label_used[9]);
+        let arm = vec![do_loop(None), effect(21)];
+        assert_eq!(
+            nodes,
+            vec![test(1, arm.clone(), vec![test(2, arm, vec![effect(30)])])]
+        );
+        // Entering a `while`'s body skips its test.
+        label_used[9] = true;
+        let mut nodes = vec![test(
+            1,
+            vec![Node::While {
+                header: 4,
+                prelude: Vec::new(),
+                cond: Cond {
+                    value: 4,
+                    negate: false,
+                },
+                body: vec![Node::Label(9), effect(20)],
+            }],
+            vec![test(2, jump(9), vec![effect(30)])],
+        )];
         let before = nodes.clone();
         assert_eq!(joined(&mut nodes, &mut label_used, &[]), 0);
         assert_eq!(nodes, before);
