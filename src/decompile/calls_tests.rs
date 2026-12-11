@@ -3348,6 +3348,147 @@ fn a_received_float_under_an_integer_the_function_uses_for_itself_may_be_handed_
 }
 
 #[test]
+fn a_register_an_earlier_call_was_set_up_in_says_nothing_of_the_float_beside_it() {
+    use crate::decompile::ssa_build::tests::{block, branch, compare, function};
+    // f(double a, int64_t b) { if (b > 5) b = loc(b); return g(a, b); }
+    // as MSVC builds it: `mov rcx, rdx; cmp rdx, 5; jle L; call loc;
+    // mov rcx, rax; L: mov rdx, rcx; call g`. loc keeps XMM0, so it still
+    // holds a; RCX is loc's argument on one path and a temporary on both.
+    let ir = |uses_rcx: bool| {
+        let mut head = Vec::new();
+        if uses_rcx {
+            head.push(store(based("rsp", 8), read("rcx")));
+        }
+        let start = head.len() as u64;
+        head.extend([
+            write("rcx", read("rdx")),
+            compare(read("rdx"), constant(5)),
+            branch(0x20, Some("le")),
+        ]);
+        let mut ir = function(vec![
+            block(0, &[start + 3, 0x20], head),
+            block(
+                start + 3,
+                &[0x20],
+                vec![
+                    Effect::AbiCall {
+                        target: ControlTarget::Direct { address: 0x8000 },
+                        convention: CallConvention::MicrosoftX64,
+                        link_address: None,
+                        go_evidence: None,
+                    },
+                    write("rcx", read("rax")),
+                    branch(0x20, None),
+                ],
+            ),
+            block(
+                0x20,
+                &[],
+                vec![
+                    write("rdx", read("rcx")),
+                    call(CallConvention::MicrosoftX64, None),
+                    ret(),
+                ],
+            ),
+        ]);
+        for instruction in ir
+            .blocks
+            .iter_mut()
+            .flat_map(|block| &mut block.instructions)
+        {
+            if matches!(instruction.effects.as_slice(), [Effect::AbiCall { .. }]) {
+                instruction.status = LiftStatus::Partial;
+            }
+        }
+        ir
+    };
+    let decompiled = |ir: FunctionIr| {
+        let mut side = side("pe", "x86_64");
+        side.kept_across_calls = vec![(0x8000, vec!["xmm0".to_owned()])];
+        crate::decompile::pipeline::native(
+            ir,
+            Some(side),
+            crate::decompile::profile::native(),
+            &crate::decompile::ssa_build::BuildOptions {
+                call_results: true,
+                ..Default::default()
+            },
+            &Unbound(false),
+        )
+    };
+    let output = decompiled(ir(false));
+    assert_eq!(
+        float_passthroughs(&output),
+        vec![Some(0x21)],
+        "{}",
+        text(&output)
+    );
+    // f uses RCX's entry value itself: it received an integer there.
+    let output = decompiled(ir(true));
+    assert!(float_passthroughs(&output).is_empty(), "{}", text(&output));
+}
+
+#[test]
+fn a_shift_count_a_conditional_move_chose_says_nothing_of_the_float_in_xmm0() {
+    use crate::decompile::ssa_build::tests::{compare, location};
+    // f(double a, int64_t b, int64_t s) { return g(a, s > 3 ? b << (s & 63) : b); }
+    // as clang builds it: `cmp r8, 4; mov ecx, r8d; and ecx, 0x3f;
+    // cmovl ecx, 0; shl rdx, cl; call g`.
+    let write32 = |root: &str, value: Value| Effect::Write {
+        destination: location(root, 0, 32),
+        value,
+        zero_extend_upper: true,
+    };
+    let output = native_with(
+        program(vec![
+            compare(read("r8"), constant(4)),
+            write32(
+                "rcx",
+                Value::Binary {
+                    op: crate::ir::BinaryOp::And,
+                    left: Box::new(crate::decompile::ssa_build::tests::read_bits("r8", 32)),
+                    right: Box::new(Value::Constant {
+                        value: 0x3f,
+                        bits: 32,
+                    }),
+                    bits: 32,
+                },
+            ),
+            write32(
+                "rcx",
+                Value::Select {
+                    condition: crate::ir::SelectCondition::X86 {
+                        code: "l".to_owned(),
+                    },
+                    when_true: Box::new(Value::Constant { value: 0, bits: 32 }),
+                    when_false: Box::new(crate::decompile::ssa_build::tests::read_bits("rcx", 32)),
+                    bits: 32,
+                },
+            ),
+            write(
+                "rdx",
+                Value::Binary {
+                    op: crate::ir::BinaryOp::X86ShiftLeft,
+                    left: Box::new(read("rdx")),
+                    right: Box::new(crate::decompile::ssa_build::tests::read_bits("rcx", 8)),
+                    bits: 64,
+                },
+            ),
+            call(CallConvention::MicrosoftX64, None),
+            ret(),
+        ]),
+        "pe",
+        &Unbound(false),
+    );
+    assert_eq!(
+        float_passthroughs(&output),
+        vec![Some(0x1004)],
+        "{}",
+        text(&output)
+    );
+}
+
+#[test]
 fn a_win64_call_through_a_pointer_may_take_a_received_float() {
     const CLAUSE: &str = "a call of a function with no known prototype may also take floating-point arguments this function received";
     let through_rax = || Effect::AbiCall {

@@ -1963,12 +1963,12 @@ fn dropped_stack_arguments(
 /// and hands on untouched: the call shows the integer arguments its
 /// registers give, and nothing shows whether the XMM register of a
 /// position also holds one. Microsoft x64: the XMM register of a position
-/// still holds what the function received, and the position's integer
-/// argument is this function's own entry value, which the function only
-/// hands on; or, while the function never uses its own entry value of the
-/// position as an integer, the count of its own shift in RCX (x86 takes it
-/// in CL) or what an earlier call was handed in that register and left
-/// there. The XMM register counts as still holding what the function
+/// still holds what the function received, the function never uses its
+/// own entry value of the position's integer register as an integer, and
+/// nothing says the caller set that register for this call
+/// (`undecided_integer`: its entry value on some path, a value also passed
+/// to an earlier call, or a count of the function's own shift in RCX,
+/// which x86 takes in CL). The XMM register counts as still holding what the function
 /// received only where nothing has written it on any path to the call and
 /// every call between is known to leave it (`entry_xmm`, by instruction
 /// address: `xmm_results::entry_held_before`). Past the positions shown,
@@ -2158,9 +2158,9 @@ fn unknown_float_passthroughs(
                     let Some(int) = var_of(root) else {
                         return false;
                     };
-                    let handed = at_call(int).filter(|&value| {
-                        matches!(function.value(value).op, Op::LiveIn(held) if held == int)
-                    });
+                    let Some(value) = at_call(int) else {
+                        return false;
+                    };
                     // XMM of the position still holds what the function
                     // received on every path: nothing wrote it, and every
                     // call between leaves it as it was (`kept_across_calls`).
@@ -2170,50 +2170,23 @@ fn unknown_float_passthroughs(
                     let unused = |value: hir::ValueId| {
                         !used(value) && !passed_elsewhere(table, call, value, callees)
                     };
-                    // The register holds what an earlier call was handed
-                    // there and kept (a compiler that knows that callee
-                    // leaves both registers as they were), while the
-                    // function's own value of the position is no integer
-                    // it uses.
-                    let left_over = || {
-                        let Some(value) = at_call(int) else {
-                            return false;
-                        };
-                        let reach = reaching(*block);
-                        let earlier = sites.iter().any(|(other, other_position, other_site, _)| {
-                            (reach[*other as usize]
-                                || (*other == *block
-                                    && match (other_position, position) {
-                                        (Some(a), Some(b)) => a < b,
-                                        (Some(_), None) => true,
-                                        _ => false,
-                                    }))
-                                && other_site.args.iter().any(|arg| {
-                                    arg.loc == ArgLoc::Register(int) && arg.value == value
-                                })
-                        });
-                        earlier
-                            && function.values.iter().enumerate().all(|(id, entry)| {
-                                !matches!(entry.op, Op::LiveIn(held) if held == int)
-                                    || unused(id as hir::ValueId)
-                            })
+                    // The function never uses its own entry value of the
+                    // position as an integer: it may have received a
+                    // float there instead.
+                    let own_unused = || {
+                        function.values.iter().enumerate().all(|(id, entry)| {
+                            !matches!(entry.op, Op::LiveIn(held) if held == int)
+                                || unused(id as hir::ValueId)
+                        })
                     };
-                    // RCX holding a count the function's own shift takes,
-                    // which x86 requires in CL, while the function never
-                    // uses its own entry value of RCX as an integer: the
-                    // register may be set for the shift, not the call.
-                    let reused = || {
-                        index == 0
-                            && at_call(int).is_some_and(|value| shift_count(function, value))
-                            && function.values.iter().enumerate().all(|(id, entry)| {
-                                !matches!(entry.op, Op::LiveIn(held) if held == int)
-                                    || unused(id as hir::ValueId)
-                            })
-                    };
+                    // What the register holds is no evidence that the
+                    // caller set it for this call (`undecided_integer`).
                     shows(int)
                         && float_kept
-                        && (handed.is_some_and(unused)
-                            || (handed.is_none() && (reused() || left_over())))
+                        && own_unused()
+                        && undecided_integer(
+                            function, site, &sites, *block, *position, int, value, index, &reaching,
+                        )
                 }),
             CallConvention::SysvAmd64 => {
                 let kept = var_of("xmm0").is_none_or(|xmm0| {
@@ -2262,6 +2235,124 @@ fn unknown_float_passthroughs(
     for call in &mut table.calls {
         call.float_unshown = unshown.contains(&call.instruction);
     }
+}
+
+/// Whether `value`, what integer register `int` (argument position
+/// `index`) holds at the Microsoft x64 call `site`, says nothing of whether
+/// the caller set the register for this call: a position passes either its
+/// integer or its XMM register, and only an integer written for this call
+/// rules the XMM register out. It is not one where, on some path, it is
+/// the function's own entry value of the register; or a value it may be
+/// (through joins) is an integer register argument of a call that may
+/// come before this one (that call's argument setup, left in place, as
+/// where a register set for a call on one path carries a value on to
+/// another position); or, in RCX, it is, or is made from or into, the
+/// count of a shift, which x86 takes in CL.
+#[allow(clippy::too_many_arguments)]
+fn undecided_integer(
+    function: &hir::Function,
+    site: &hir::CallSite,
+    sites: &[(
+        hir::BlockId,
+        Option<usize>,
+        hir::CallSite,
+        &calls::RecoveredCall,
+    )],
+    block: hir::BlockId,
+    position: Option<usize>,
+    int: hir::VarId,
+    value: hir::ValueId,
+    index: usize,
+    reaching: &dyn Fn(hir::BlockId) -> Vec<bool>,
+) -> bool {
+    use crate::decompile::hir::{ArgLoc, Op};
+    /// Values followed back from the register's, at most: past it, the
+    /// register is taken to be undecided.
+    const MAX_SOURCES: usize = 64;
+    // The convention's integer argument registers (a call also lists
+    // registers it observes, and XMM candidates).
+    let integer =
+        |var: hir::VarId| matches!(function.var_name(var).as_str(), "rcx" | "rdx" | "r8" | "r9");
+    // What the register may hold, through joins.
+    let mut sources = vec![value];
+    let mut at = 0;
+    while at < sources.len() {
+        if sources.len() > MAX_SOURCES {
+            return true;
+        }
+        if let Op::Phi { inputs, .. } = &function.value(sources[at]).op {
+            for &(_, input) in inputs {
+                if !sources.contains(&input) {
+                    sources.push(input);
+                }
+            }
+        }
+        at += 1;
+    }
+    if sources
+        .iter()
+        .any(|&source| matches!(function.value(source).op, Op::LiveIn(held) if held == int))
+    {
+        return true;
+    }
+    let reach = reaching(block);
+    let earlier = sites.iter().any(|(other, other_position, other_site, _)| {
+        !std::ptr::eq(other_site, site)
+            && (reach[*other as usize]
+                || (*other == block
+                    && match (*other_position, position) {
+                        (Some(a), Some(b)) => a < b,
+                        (Some(_), None) => true,
+                        _ => false,
+                    }))
+            && other_site.args.iter().any(|arg| {
+                matches!(arg.loc, ArgLoc::Register(var) if integer(var))
+                    && sources.contains(&arg.value)
+            })
+    });
+    if earlier {
+        return true;
+    }
+    if index != 0 {
+        return false;
+    }
+    // In RCX: the values the count is made from, through cuts, masks,
+    // extensions and selections, as well as what the register holds.
+    let mut related = sources;
+    let mut at = 0;
+    while at < related.len() {
+        if related.len() > MAX_SOURCES {
+            return true;
+        }
+        let mut inputs = Vec::new();
+        match &function.value(related[at]).op {
+            Op::Ext { .. } | Op::Extract { .. } | Op::Phi { .. } => {
+                function
+                    .value(related[at])
+                    .op
+                    .for_each_operand(|input| inputs.push(input));
+            }
+            Op::Select { t, f, .. } => inputs.extend([*t, *f]),
+            Op::Bin(crate::ir::BinaryOp::And, a, b) => {
+                if matches!(function.value(*b).op, Op::Const(_)) {
+                    inputs.push(*a);
+                } else if matches!(function.value(*a).op, Op::Const(_)) {
+                    inputs.push(*b);
+                }
+            }
+            _ => {}
+        }
+        for input in inputs {
+            if !related.contains(&input) {
+                related.push(input);
+            }
+        }
+        at += 1;
+    }
+    // A constant count is the instruction's own, not CL's.
+    related.iter().any(|&count| {
+        !matches!(function.value(count).op, Op::Const(_)) && shift_count(function, count)
+    })
 }
 
 /// Whether `value` is the count of a shift or rotation (the count operand

@@ -173,6 +173,33 @@ finding ctn3.c windows O1 cn3_pass_f return_void
 finding ctn3.c windows O2 cn3_pass_d return_void
 finding ctn3.c windows O2 cn3_pass_d2 return_void
 finding ctn3.c windows O2 cn3_pass_f return_void
+finding fltpos.c linux O0 f_between return
+finding fltpos.c linux O0 f_cond_call return
+finding fltpos.c linux O0 f_onepath return
+finding fltpos.c linux O0 f_pos2 return
+finding fltpos.c linux O0 f_pos2_some return
+finding fltpos.c linux O0 f_shift return
+finding fltpos.c linux O0 f_shift_select return
+finding fltpos.c linux O0 f_shift_some return
+finding fltpos.c linux O0 f_two return
+finding fltpos.c linux O1 f_between return
+finding fltpos.c linux O1 f_cond_call return
+finding fltpos.c linux O2 f_between return
+finding fltpos.c linux O2 f_cond_call return
+finding fltpos.c windows O0 f_between return_register
+finding fltpos.c windows O0 f_cond_call return_register
+finding fltpos.c windows O0 f_onepath return_register
+finding fltpos.c windows O0 f_pos2 return_register
+finding fltpos.c windows O0 f_pos2_some return_register
+finding fltpos.c windows O0 f_shift return_register
+finding fltpos.c windows O0 f_shift_select return_register
+finding fltpos.c windows O0 f_shift_some return_register
+finding fltpos.c windows O0 f_two return_register
+finding fltpos.c windows O0 n_ptrf return
+finding fltpos.c windows O1 f_between return
+finding fltpos.c windows O1 f_cond_call return
+finding fltpos.c windows O2 f_between return
+finding fltpos.c windows O2 f_cond_call return
 finding ordered.c linux O1 fo_not_lt_not_gt return
 finding ordered.c linux O1 fo_not_lt_not_gt_d return
 finding ordered.c linux O2 fo_not_lt_not_gt return
@@ -265,6 +292,40 @@ limit argtail.c windows O1 fw compile_error
 limit argtail.c windows O1 fwd compile_error
 limit argtail.c windows O2 fw compile_error
 limit argtail.c windows O2 fwd compile_error
+limit fltpos.c linux O1 f_onepath compile_error
+limit fltpos.c linux O1 f_pos2 compile_error
+limit fltpos.c linux O1 f_pos2_some compile_error
+limit fltpos.c linux O1 f_shift compile_error
+limit fltpos.c linux O1 f_shift_select compile_error
+limit fltpos.c linux O1 f_shift_some compile_error
+limit fltpos.c linux O1 f_two compile_error
+limit fltpos.c linux O2 f_onepath compile_error
+limit fltpos.c linux O2 f_pos2 compile_error
+limit fltpos.c linux O2 f_pos2_some compile_error
+limit fltpos.c linux O2 f_shift compile_error
+limit fltpos.c linux O2 f_shift_select compile_error
+limit fltpos.c linux O2 f_shift_some compile_error
+limit fltpos.c linux O2 f_two compile_error
+limit fltpos.c windows O1 f_onepath compile_error
+limit fltpos.c windows O1 f_pos2 compile_error
+limit fltpos.c windows O1 f_pos2_some compile_error
+limit fltpos.c windows O1 f_shift compile_error
+limit fltpos.c windows O1 f_shift_select compile_error
+limit fltpos.c windows O1 f_shift_some compile_error
+limit fltpos.c windows O1 f_two compile_error
+limit fltpos.c windows O1 n_ptr compile_error
+limit fltpos.c windows O1 n_ptr32 compile_error
+limit fltpos.c windows O1 n_ptrf compile_error
+limit fltpos.c windows O2 f_onepath compile_error
+limit fltpos.c windows O2 f_pos2 compile_error
+limit fltpos.c windows O2 f_pos2_some compile_error
+limit fltpos.c windows O2 f_shift compile_error
+limit fltpos.c windows O2 f_shift_select compile_error
+limit fltpos.c windows O2 f_shift_some compile_error
+limit fltpos.c windows O2 f_two compile_error
+limit fltpos.c windows O2 n_ptr compile_error
+limit fltpos.c windows O2 n_ptr32 compile_error
+limit fltpos.c windows O2 n_ptrf compile_error
 limit repro.c linux O0 rp_cmpistri stop_every_input
 limit repro.c linux O0 rp_lddqu stop_every_input
 limit repro.c linux O0 rp_maskmov stop_every_input
@@ -984,6 +1045,126 @@ outcome fast.c windows O2 fx_sum_to complete inputs=38 all-ok ce8f896109c4
 outcome fast.c windows O2 fx_swap complete inputs=16 all-ok ce8f896109c4
 outcome fast.c windows O2 fx_switch complete inputs=38 all-ok ce8f896109c4
 outcome fast.c windows O2 fx_to_i32_f complete inputs=28 all-ok ce8f896109c4
+outcome fltpos.c linux O0 f_between complete inputs=42 return=42 e645dfc3f262
+outcome fltpos.c linux O0 f_cond_call complete inputs=42 return=41 8ff29aaa0923
+outcome fltpos.c linux O0 f_onepath complete inputs=42 return=42 b2968ef28307
+outcome fltpos.c linux O0 f_pos2 complete inputs=42 return=35 967dddb5d752
+outcome fltpos.c linux O0 f_pos2_some complete inputs=42 return=34 5dcecdd87c3e
+outcome fltpos.c linux O0 f_shift complete inputs=42 return=42 dd947f0c97ff
+outcome fltpos.c linux O0 f_shift_select complete inputs=42 return=42 6e8de17831f2
+outcome fltpos.c linux O0 f_shift_some complete inputs=42 return=42 a270b57d89af
+outcome fltpos.c linux O0 f_two complete inputs=42 return=32 adfb3e28e90f
+outcome fltpos.c linux O0 kd complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O0 kd3 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O0 kd4 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O0 ki complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome fltpos.c linux O0 kn complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome fltpos.c linux O0 loc1 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O0 n_direct complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O0 n_ptr complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O0 n_ptr32 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O1 f_between complete inputs=42 return=42 e645dfc3f262
+outcome fltpos.c linux O1 f_cond_call complete inputs=42 return=41 8ff29aaa0923
+outcome fltpos.c linux O1 f_onepath complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O1 f_pos2 complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O1 f_pos2_some complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O1 f_shift complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O1 f_shift_select complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O1 f_shift_some complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O1 f_two complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O1 kd complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O1 kd3 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O1 kd4 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O1 ki complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome fltpos.c linux O1 kn complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome fltpos.c linux O1 loc1 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O1 n_direct complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O1 n_ptr complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O1 n_ptr32 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O2 f_between complete inputs=42 return=42 e645dfc3f262
+outcome fltpos.c linux O2 f_cond_call complete inputs=42 return=41 8ff29aaa0923
+outcome fltpos.c linux O2 f_onepath complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O2 f_pos2 complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O2 f_pos2_some complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O2 f_shift complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O2 f_shift_select complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O2 f_shift_some complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O2 f_two complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O2 kd complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O2 kd3 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O2 kd4 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O2 ki complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome fltpos.c linux O2 kn complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome fltpos.c linux O2 loc1 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O2 n_direct complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O2 n_ptr complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O2 n_ptr32 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O0 f_between partial/partial/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O0 f_cond_call partial/partial/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O0 f_onepath complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O0 f_pos2 complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O0 f_pos2_some complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O0 f_shift complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O0 f_shift_select complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O0 f_shift_some complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O0 f_two complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O0 kb complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome fltpos.c windows O0 kd complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O0 kd3 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O0 kd4 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O0 kf complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome fltpos.c windows O0 ki complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome fltpos.c windows O0 kn complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome fltpos.c windows O0 loc1 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O0 n_bool complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O0 n_direct complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O0 n_ptr complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O0 n_ptr32 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O0 n_ptrf complete inputs=42 return=42 9ca116f6d068
+outcome fltpos.c windows O1 f_between partial/partial inputs=42 return=42 e645dfc3f262
+outcome fltpos.c windows O1 f_cond_call complete inputs=42 return=41 8ff29aaa0923
+outcome fltpos.c windows O1 f_onepath complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O1 f_pos2 complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O1 f_pos2_some complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O1 f_shift partial/partial/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O1 f_shift_select partial/partial/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O1 f_shift_some partial/partial/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O1 f_two partial/partial/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O1 kb complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome fltpos.c windows O1 kd complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O1 kd3 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O1 kd4 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O1 kf complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome fltpos.c windows O1 ki complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome fltpos.c windows O1 kn complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome fltpos.c windows O1 loc1 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O1 n_bool complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O1 n_direct complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O1 n_ptr complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O1 n_ptr32 complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O1 n_ptrf complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O2 f_between partial/partial inputs=42 return=42 e645dfc3f262
+outcome fltpos.c windows O2 f_cond_call complete inputs=42 return=41 8ff29aaa0923
+outcome fltpos.c windows O2 f_onepath complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O2 f_pos2 complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O2 f_pos2_some complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O2 f_shift partial/partial/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O2 f_shift_select partial/partial/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O2 f_shift_some partial/partial/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O2 f_two partial/partial/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O2 kb complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome fltpos.c windows O2 kd complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O2 kd3 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O2 kd4 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O2 kf complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome fltpos.c windows O2 ki complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome fltpos.c windows O2 kn complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome fltpos.c windows O2 loc1 complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O2 n_bool complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O2 n_direct complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O2 n_ptr complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O2 n_ptr32 complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c windows O2 n_ptrf complete/not-run inputs=42 all-ok ce8f896109c4
 outcome frames.c linux O0 fr_lowered complete inputs=38 all-ok ce8f896109c4
 outcome frames.c linux O0 fr_walk_down complete inputs=38 all-ok ce8f896109c4
 outcome frames.c linux O0 fr_walk_from complete inputs=38 all-ok ce8f896109c4
