@@ -46,7 +46,20 @@ fn readable_text_agrees_with_machine_code() {
     run_fast(true);
 }
 
+/// The System V images of the fixtures marked `/* t1-raw */` with narrow
+/// integer arguments not extended to 32 bits, against
+/// tests/fixtures/difftest/known-raw.txt: a text that differs from the
+/// machine code there must carry the assumption that callers extend them.
+#[test]
+fn unextended_arguments_need_the_stated_assumption() {
+    run_harness(false, true);
+}
+
 fn run_fast(readable: bool) {
+    run_harness(readable, false);
+}
+
+fn run_harness(readable: bool, raw: bool) {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         eprintln!("skipped: the harness runs x86-64 code natively on Linux");
         return;
@@ -69,9 +82,13 @@ fn run_fast(readable: bool) {
         .args(["-I", "tools/difftest/difftest.py", "fast", "--zword"])
         .arg(env!("CARGO_BIN_EXE_zword"))
         .args(readable.then_some("--readable"))
+        .args(raw.then_some("--raw"))
         .current_dir(env!("CARGO_MANIFEST_DIR"));
+    if raw {
+        command.env("T1_SYSV_RAW", "1");
+    }
     let cache = std::env::temp_dir().join(format!(
-        "difftest-zig-cache-{}-{readable}",
+        "difftest-zig-cache-{}-{readable}-{raw}",
         std::process::id()
     ));
     let no_home =

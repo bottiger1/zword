@@ -3579,9 +3579,17 @@ impl Printer<'_> {
             let integer = self
                 .types
                 .is_some_and(|types| types.integer_argument(arg.value));
+            let boolean = self
+                .types
+                .is_some_and(|types| types.bool_argument(call.instruction, arg.value));
             if !integer && self.string_choice(line, arg.value, TERNARY, false) {
                 // The propagated-types layer: a choice between two strings
                 // passed where no prototype wants an integer.
+            } else if boolean && value.class == Class::Int && value.bits > 8 {
+                // A `bool` parameter: C converts the argument with `!= 0`,
+                // the callee reads the low byte. The byte is passed.
+                self.cast(line, arg.value, "uint8_t");
+                self.give(line, arg.value, Dest::Other, UNARY, false);
             } else if self.exact_casts && converts && value.class == Class::Int && value.bits == 64
             {
                 // The exact-casts layer: an argument is its 64-bit register
