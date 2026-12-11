@@ -8883,6 +8883,39 @@ fn rtti_proves_vtable_pointer_fields() {
             );
         }
     }
+    // The same store exported without annotations: nothing rests on the
+    // imported sizes, in the rows or in the header beside them.
+    {
+        let bytes = fs::read(dir.join("vptrs.so")).unwrap();
+        let cold = Cold::new("onecall-vptr-fields-no-annotations", &bytes);
+        let list = dir.join("vptrs-vtables.nm");
+        let imported = ok(
+            &cold.store("store"),
+            &[
+                "interop-import",
+                cold.path.as_str(),
+                list.to_str().unwrap(),
+                "--format",
+                "nm",
+            ],
+        );
+        assert_eq!(imported["status"], "applied", "{imported}");
+        sweep_export_with(&cold, "store", "rows.tsv", &[]);
+        let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+        assert!(
+            header.contains("(proven given annotation import:symbols:"),
+            "{header}"
+        );
+        let rows = sweep_export_with(&cold, "store", "plain.tsv", &["--no-annotations"]);
+        let header = fs::read_to_string(cold.store("plain.tsv.classes.h")).unwrap();
+        assert!(header.contains("struct Class_C {"), "{header}");
+        assert!(!header.contains("(proven"), "{header}");
+        assert!(!header.contains("import:symbols"), "{header}");
+        assert!(
+            rows.iter().all(|row| !row.2.contains("(proven")),
+            "{rows:?}"
+        );
+    }
     // Stripped, without the sizes: the tables' headers may be other data.
     let header = header_of("vptrs.so", None);
     assert!(header.contains("struct Class_C {"), "{header}");
