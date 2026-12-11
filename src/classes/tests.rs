@@ -187,6 +187,7 @@ fn derived_and_member_lists_are_linked_without_rescanning() {
         data: HashMap::new(),
         imports: HashMap::new(),
         functions,
+        starts: Default::default(),
     };
     SCAN_WORK.with(|work| work.set(0));
     itanium::symbol_members(&symbols, &mut model);

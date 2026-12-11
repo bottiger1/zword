@@ -484,7 +484,10 @@ fn replace_callee(line: &str, k: u64, name: &str) -> Option<String> {
 /// count is the decompiler's and every parameter takes exactly one integer
 /// location. Anything else leaves the stored declaration as it is.
 mod signature {
-    use std::collections::BTreeSet;
+    use std::{
+        collections::{BTreeSet, HashMap},
+        sync::{Arc, Mutex, OnceLock},
+    };
 
     use serde_json::{Value, json};
 
@@ -494,6 +497,7 @@ mod signature {
             SourceLine,
             tokens::{EntityRef, Token, TokenKind},
         },
+        function_index::{Containing, FunctionIndex, NameKind},
         onecall::Session,
         types::{c, store},
     };
@@ -714,6 +718,105 @@ mod signature {
         raw.starts_with("_Z")
             .then(|| demangle::itanium_symbol(raw))
             .flatten()
+    }
+
+    /// Function indexes whose functions with more than one name are known.
+    const MAX_CACHED_INDEXES: usize = 4;
+    /// Names of one function compared with its own symbol.
+    const MAX_NAMES: usize = 64;
+
+    type Shared = HashMap<usize, Vec<String>>;
+    /// The [`Shared`] names of recent function indexes, by index ID.
+    type SharedCache = Mutex<Vec<(String, Arc<Shared>)>>;
+
+    /// The names of each function of `index` that has more than one (a
+    /// linker that folds identical functions gives the one body every
+    /// name), built in one pass over the names and kept per index.
+    fn shared_names(index: &FunctionIndex) -> Arc<Shared> {
+        static CACHE: OnceLock<SharedCache> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+        let id = index.index_id();
+        if let Some((_, shared)) = cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .find(|(known, _)| known == id)
+        {
+            return shared.clone();
+        }
+        let mut all: HashMap<usize, Vec<String>> = HashMap::new();
+        for ordinal in 0..index.name_count() {
+            let name = index.name(ordinal);
+            let Some(function) = name.function else {
+                continue;
+            };
+            if name.kind != NameKind::Function
+                || name.inferred_from.is_some()
+                || name.name.is_empty()
+            {
+                continue;
+            }
+            let names = all.entry(function).or_default();
+            if names.len() <= MAX_NAMES && !names.iter().any(|known| known == name.name) {
+                names.push(name.name.to_owned());
+            }
+        }
+        all.retain(|_, names| names.len() > 1);
+        let shared = Arc::new(all);
+        let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
+        if cache.len() >= MAX_CACHED_INDEXES {
+            cache.remove(0);
+        }
+        cache.push((id.to_owned(), shared.clone()));
+        shared
+    }
+
+    /// Whether every name of the function at `entry` declares what
+    /// `symbol` does: a member of the same class (or the same plain
+    /// function scope) with the same parameters and qualifier. A folded
+    /// body runs for each name, so one name's parameter types, `this`
+    /// among them, hold only when all agree. `None` when the names are not
+    /// known.
+    fn every_name_agrees(
+        session: &Session<'_>,
+        entry: u64,
+        symbol: &ItaniumSymbol,
+    ) -> Option<bool> {
+        let index = session.function_index().ok()?.ok()?;
+        let Containing::Inside(function) = index.containing(entry) else {
+            return None;
+        };
+        if function.address != entry {
+            return None;
+        }
+        let shared = shared_names(&index);
+        let Some(names) = shared.get(&function.ordinal) else {
+            return Some(true);
+        };
+        if names.len() > MAX_NAMES {
+            return Some(false);
+        }
+        Some(names.iter().all(|name| {
+            let raw = if name.starts_with("__Z") {
+                &name[1..]
+            } else {
+                name.as_str()
+            };
+            raw.starts_with("_Z")
+                .then(|| demangle::itanium_symbol(raw))
+                .flatten()
+                .is_some_and(|other| {
+                    other.special.is_none()
+                        && other.scope == symbol.scope
+                        && other.params == symbol.params
+                        && other.is_const == symbol.is_const
+                        // The complete and base object variants of one
+                        // constructor or destructor (`C1`, `C2`) are
+                        // often one body.
+                        && other.structor.as_ref().map(std::mem::discriminant)
+                            == symbol.structor.as_ref().map(std::mem::discriminant)
+                })
+        }))
     }
 
     fn token_text<'a>(line: &'a SourceLine, token: &Token) -> Option<&'a str> {
@@ -1256,6 +1359,9 @@ mod signature {
         changed: &mut BTreeSet<usize>,
     ) -> Option<Value> {
         let symbol = own_symbol(&answer["function"])?;
+        if !every_name_agrees(session, entry, &symbol)? {
+            return None;
+        }
         let (position, line, header) = lines
             .iter()
             .enumerate()
