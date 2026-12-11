@@ -159,7 +159,10 @@ const MAX_SNAPSHOT_BYTES: u64 = 2 * MAX_SET_BYTES as u64;
 pub const MAX_KIND_BYTES: usize = 48;
 pub const MAX_KEY_BYTES: usize = 512;
 pub const MAX_VALUE_BYTES: usize = 64 * 1024;
-pub const MAX_NAME_BYTES: usize = 128;
+/// Bytes of a function or global name: as long as a symbol name the
+/// function index keeps (long C++ names run to hundreds of bytes).
+pub const MAX_NAME_BYTES: usize = 1024;
+pub const MAX_VARIABLE_NAME_BYTES: usize = 128;
 pub const MAX_COMMENT_BYTES: usize = 4096;
 pub const MAX_NOTE_BYTES: usize = 16 * 1024;
 pub const MAX_AUTHOR_BYTES: usize = 64;
@@ -459,6 +462,29 @@ impl AnnotationSet {
         found
     }
 
+    /// The function and global names that answer a lookup of `name`: the
+    /// name itself, else the names an import told apart by address
+    /// (`name@0x<address>`), as `(address, name)` in address order.
+    pub fn addresses_named(&self, name: &str) -> Vec<(u64, String)> {
+        if let Some((address, _)) = self.named(name) {
+            return vec![(address, name.to_owned())];
+        }
+        let prefix = format!("{name}@0x");
+        let mut found: Vec<(u64, String)> = self
+            .derived()
+            .by_name
+            .iter()
+            .filter(|(known, (address, _))| {
+                known
+                    .strip_prefix(&prefix)
+                    .is_some_and(|rest| u64::from_str_radix(rest, 16).ok() == Some(*address))
+            })
+            .map(|(known, &(address, _))| (address, known.clone()))
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
     /// A comment of `kind` ([`FUNCTION_COMMENT`] or [`ADDRESS_COMMENT`]).
     pub fn comment(&self, kind: &str, address: u64) -> Option<&str> {
         // Most sets hold no comment of a kind: skip the key allocation.
@@ -614,10 +640,21 @@ const RESERVED_WORDS: &[&str] = &[
     "flags",
 ];
 
-/// Check an annotated function or global name: 1 to 128 bytes of letters,
-/// digits and `_ $ . : @ ? ~ < >`, not starting with a digit, and not a
-/// name zword generates.
+/// Check an annotated function or global name: 1 to 1,024 bytes of
+/// letters, digits and `_ $ . : @ ? ~ < >`, not starting with a digit, and
+/// not a name zword generates.
 pub fn validate_name(name: &str) -> std::result::Result<(), String> {
+    validate_name_from(name, false)
+}
+
+/// [`validate_name`] for a name read from the binary's own symbols (an
+/// import from another tool): `__` names are real there (`__cxa_atexit`,
+/// `__tcf_0`), as the observed symbols show them.
+pub fn validate_symbol_name(name: &str) -> std::result::Result<(), String> {
+    validate_name_from(name, true)
+}
+
+fn validate_name_from(name: &str, symbol: bool) -> std::result::Result<(), String> {
     if name.is_empty() || name.len() > MAX_NAME_BYTES {
         return Err(format!("a name must be 1 to {MAX_NAME_BYTES} bytes"));
     }
@@ -636,7 +673,7 @@ pub fn validate_name(name: &str) -> std::result::Result<(), String> {
             "a name holds letters, digits and _ $ . : @ ? ~ < > only, not {bad:?}"
         ));
     }
-    if is_generated_name(name) {
+    if is_generated_name(name) && !(symbol && name.starts_with("__") && name.len() > 2) {
         return Err(format!(
             "{name} has the form of a name zword generates (sub_<hex>, v<n>, stack_<hex>, unknown_, undefined_, __)"
         ));
@@ -647,9 +684,9 @@ pub fn validate_name(name: &str) -> std::result::Result<(), String> {
 /// Check an annotated variable name: a C identifier of at most 128 bytes
 /// that is neither a C keyword, a fixed-width type, nor a generated name.
 pub fn validate_variable_name(name: &str) -> std::result::Result<(), String> {
-    if !is_identifier(name, MAX_NAME_BYTES) {
+    if !is_identifier(name, MAX_VARIABLE_NAME_BYTES) {
         return Err(format!(
-            "a variable name is a C identifier of 1 to {MAX_NAME_BYTES} bytes"
+            "a variable name is a C identifier of 1 to {MAX_VARIABLE_NAME_BYTES} bytes"
         ));
     }
     if RESERVED_WORDS.contains(&name) {
@@ -753,7 +790,10 @@ fn validate_value(kind: &str, value: &Value) -> std::result::Result<(), String> 
             .ok_or_else(|| format!("the value of {kind} is {what}, a string"))
     };
     match kind {
-        FUNCTION_NAME | GLOBAL_NAME => validate_name(text("a name")?),
+        // What a set may hold: an import's names include the binary's own
+        // `__` symbols. A name an agent or a user writes is also checked
+        // with validate_name (validate_edit).
+        FUNCTION_NAME | GLOBAL_NAME => validate_symbol_name(text("a name")?),
         FUNCTION_COMMENT | ADDRESS_COMMENT => {
             validate_text(text("a comment")?, MAX_COMMENT_BYTES, "a comment")
         }
@@ -1774,11 +1814,26 @@ fn validate_written_value(kind: &str, value: &Value) -> std::result::Result<(), 
 
 /// Check one edit on its own. The state-dependent rules (unique names)
 /// are checked on the state after the whole batch.
-fn validate_edit(edit: &Edit) -> std::result::Result<(), String> {
+/// Authors of the batches an import from another tool writes.
+pub const IMPORT_AUTHOR_PREFIX: &str = "import:";
+
+/// Check one edit of a batch. `imported`: the batch is an import of
+/// another tool's names, which may be the binary's own `__` symbols.
+fn validate_edit(edit: &Edit, imported: bool) -> std::result::Result<(), String> {
     validate_key(edit.kind(), edit.key())?;
     validate_written_key(edit.kind(), edit.key())?;
     if let Edit::Set { kind, value, .. } | Edit::Restore { kind, value, .. } = edit {
         validate_written_value(kind, value)?;
+    }
+    let imported = imported
+        || matches!(edit, Edit::Restore { author: Some(author), .. }
+            if author.starts_with(IMPORT_AUTHOR_PREFIX));
+    if let Edit::Set { kind, value, .. } | Edit::Restore { kind, value, .. } = edit
+        && (kind == FUNCTION_NAME || kind == GLOBAL_NAME)
+        && !imported
+        && let Some(name) = value.as_str()
+    {
+        validate_name(name)?;
     }
     match edit {
         Edit::Set { kind, value, .. } => validate_value(kind, value),
@@ -1843,9 +1898,14 @@ fn stage<'a>(
         .iter()
         .enumerate()
         .filter_map(|(index, edit)| {
-            validate_edit(edit)
-                .err()
-                .map(|message| EditError { index, message })
+            validate_edit(
+                edit,
+                options
+                    .author
+                    .is_some_and(|author| author.starts_with(IMPORT_AUTHOR_PREFIX)),
+            )
+            .err()
+            .map(|message| EditError { index, message })
         })
         .collect();
     if !errors.is_empty() {

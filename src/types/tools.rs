@@ -705,7 +705,7 @@ fn pseudocode(
 fn check_name(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
-            && name.len() <= annotations::MAX_NAME_BYTES
+            && name.len() <= annotations::MAX_VARIABLE_NAME_BYTES
             && name
                 .bytes()
                 .next()
@@ -714,7 +714,7 @@ fn check_name(name: &str) -> Result<()> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
         "a name is 1 to {} bytes of letters, digits and _, not starting with a digit",
-        annotations::MAX_NAME_BYTES
+        annotations::MAX_VARIABLE_NAME_BYTES
     );
     Ok(())
 }
