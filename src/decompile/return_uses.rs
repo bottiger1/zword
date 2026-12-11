@@ -257,6 +257,11 @@ impl UnreadResult {
 pub struct ResultReads {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub integer: Vec<u64>,
+    /// The result registers some call site reads on some path, past its
+    /// first read (`Mode::AllReads`), as [`ResultPair::bits`]: evidence of
+    /// a two-register result ([`result_pair`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub registers: u8,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub float: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1346,6 +1351,18 @@ impl CallerIndex {
             let call = next - 5;
             let outcome =
                 self.walk(next, LIVE_ALL, Mode::Readers, 0, &mut factory, &mut callees)?;
+            if outcome.read != 0
+                && let Some(all) = self.walk(
+                    next,
+                    LIVE_ALL,
+                    Mode::AllReads,
+                    0,
+                    &mut factory,
+                    &mut callees,
+                )
+            {
+                reads.registers |= all.read & (RAX | RDX | XMM0 | XMM1);
+            }
             if outcome.read & (RAX | RDX) != 0 {
                 reads.integer.push(call);
             }
@@ -1746,7 +1763,7 @@ impl CallerIndex {
                 if steps > MAX_STEPS {
                     // A callee too long to follow may keep RAX.
                     return match mode {
-                        Mode::Caller | Mode::Readers => None,
+                        Mode::Caller | Mode::Readers | Mode::AllReads => None,
                         Mode::Callee => {
                             outcome.keeps = true;
                             Some(outcome)
@@ -1765,6 +1782,14 @@ impl CallerIndex {
                     None if mode == Mode::Readers => {
                         outcome.read |= read_bits(factory, &instruction, live);
                         break;
+                    }
+                    None if mode == Mode::AllReads => {
+                        let read = read_bits(factory, &instruction, live);
+                        outcome.read |= read;
+                        match step(factory, &instruction, live & !read) {
+                            Some(live) => live,
+                            None => break,
+                        }
                     }
                     None => return None,
                 };
@@ -1817,7 +1842,7 @@ impl CallerIndex {
                     }
                     FlowControl::Return => {
                         match mode {
-                            Mode::Caller | Mode::Readers => {
+                            Mode::Caller | Mode::Readers | Mode::AllReads => {
                                 // The caller hands the result on: whether
                                 // that is a use is decided at its callers.
                                 if live & RAX != 0 {
@@ -1862,6 +1887,10 @@ enum Mode {
     /// As `Caller`, but a read ends its path and is recorded
     /// (`Outcome::read`) instead of ending the walk.
     Readers,
+    /// As `Readers`, but the path goes on after a read with the registers
+    /// not yet read, so that every result register some path reads is
+    /// recorded.
+    AllReads,
     /// The body of a function that code calls.
     Callee,
 }
@@ -2089,9 +2118,15 @@ fn vector_step(
 /// or a read of a counter, a random number, a port or the processor's
 /// identity. Such a write is no evidence of a result.
 pub(crate) fn kept_for_its_effect(instruction: &Instruction) -> bool {
-    // A plain move from memory; arithmetic on a loaded operand is work a
-    // compiler does only for a value it uses.
-    let loads = instruction.op_count() == 2
+    plain_load(instruction)
+        || instruction.has_lock_prefix()
+        || exchanges_or_reads_state(instruction)
+}
+
+/// A plain move from memory; arithmetic on a loaded operand is work a
+/// compiler does only for a value it uses.
+fn plain_load(instruction: &Instruction) -> bool {
+    instruction.op_count() == 2
         && instruction.op1_kind() == OpKind::Memory
         && matches!(
             instruction.mnemonic(),
@@ -2111,32 +2146,35 @@ pub(crate) fn kept_for_its_effect(instruction: &Instruction) -> bool {
                 | Mnemonic::Movdqa
                 | Mnemonic::Movdqu
                 | Mnemonic::Lddqu
-        );
-    loads
-        || instruction.has_lock_prefix()
-        || matches!(
-            instruction.mnemonic(),
-            Mnemonic::Xchg
-                | Mnemonic::Xadd
-                | Mnemonic::Cmpxchg
-                | Mnemonic::Cmpxchg8b
-                | Mnemonic::Cmpxchg16b
-                | Mnemonic::Rdtsc
-                | Mnemonic::Rdtscp
-                | Mnemonic::Rdpmc
-                | Mnemonic::Rdrand
-                | Mnemonic::Rdseed
-                | Mnemonic::Rdpid
-                | Mnemonic::Cpuid
-                | Mnemonic::Xgetbv
-                | Mnemonic::Rdmsr
-                | Mnemonic::In
-                | Mnemonic::Insb
-                | Mnemonic::Lodsb
-                | Mnemonic::Lodsw
-                | Mnemonic::Lodsd
-                | Mnemonic::Lodsq
         )
+}
+
+/// An exchanging access, or a read of a counter, a random number, a port
+/// or the processor's identity ([`kept_for_its_effect`]).
+fn exchanges_or_reads_state(instruction: &Instruction) -> bool {
+    matches!(
+        instruction.mnemonic(),
+        Mnemonic::Xchg
+            | Mnemonic::Xadd
+            | Mnemonic::Cmpxchg
+            | Mnemonic::Cmpxchg8b
+            | Mnemonic::Cmpxchg16b
+            | Mnemonic::Rdtsc
+            | Mnemonic::Rdtscp
+            | Mnemonic::Rdpmc
+            | Mnemonic::Rdrand
+            | Mnemonic::Rdseed
+            | Mnemonic::Rdpid
+            | Mnemonic::Cpuid
+            | Mnemonic::Xgetbv
+            | Mnemonic::Rdmsr
+            | Mnemonic::In
+            | Mnemonic::Insb
+            | Mnemonic::Lodsb
+            | Mnemonic::Lodsw
+            | Mnemonic::Lodsd
+            | Mnemonic::Lodsq
+    )
 }
 
 /// [`kept_for_its_effect`] of a lifted instruction; yes where its bytes do
@@ -2186,6 +2224,335 @@ pub(crate) fn second_result_register(ir: &FunctionIr) -> Option<&'static str> {
     }
 }
 
+/// A System V result in two registers: a structure of two eightbytes (or
+/// a 128-bit integer), each register holding one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultPair {
+    /// Two INTEGER eightbytes: `struct { long a, b; }`, `__int128`.
+    RaxRdx,
+    /// Two SSE eightbytes: `struct { double x, y; }`, `struct { float x,
+    /// y, z; }`.
+    Xmm0Xmm1,
+    /// One of each, in either order: `struct { long a; double b; }`.
+    RaxXmm0,
+}
+
+impl ResultPair {
+    /// The registers' names, as the text spells them.
+    pub(crate) fn registers(self) -> [&'static str; 2] {
+        match self {
+            Self::RaxRdx => ["rax", "rdx"],
+            Self::Xmm0Xmm1 => ["xmm0", "xmm1"],
+            Self::RaxXmm0 => ["rax", "xmm0"],
+        }
+    }
+
+    /// The pair as the evidence names it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::RaxRdx => "RAX:RDX",
+            Self::Xmm0Xmm1 => "XMM0:XMM1",
+            Self::RaxXmm0 => "RAX and XMM0",
+        }
+    }
+
+    /// The type the header declares (`include/zword.h`).
+    pub(crate) fn type_name(self) -> &'static str {
+        match self {
+            Self::RaxRdx => "zw_rax_rdx",
+            Self::Xmm0Xmm1 => "zw_xmm0_xmm1",
+            Self::RaxXmm0 => "zw_rax_xmm0",
+        }
+    }
+
+    fn full_registers(self) -> [Register; 2] {
+        match self {
+            Self::RaxRdx => [Register::RAX, Register::RDX],
+            Self::Xmm0Xmm1 => [Register::ZMM0, Register::ZMM1],
+            Self::RaxXmm0 => [Register::RAX, Register::ZMM0],
+        }
+    }
+
+    /// The walk's bits of the registers (`ResultReads::registers`).
+    pub(crate) fn bits(self) -> u8 {
+        match self {
+            Self::RaxRdx => RAX | RDX,
+            Self::Xmm0Xmm1 => XMM0 | XMM1,
+            Self::RaxXmm0 => RAX | XMM0,
+        }
+    }
+}
+
+/// How a System V function's two-register result is shown: what its code
+/// writes ([`written_for_every_return`]) or what its callers read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairProof {
+    pub pair: ResultPair,
+    /// Both registers written for every return; otherwise some caller
+    /// reads both after a call and the function writes both for a return.
+    pub every_return: bool,
+}
+
+/// The two-register result of a System V function, where its code or its
+/// callers prove one. `read` gives the result registers the direct
+/// callers read after a call (`ResultReads::registers`), asked only for a
+/// function whose code writes the pair's registers for a return.
+///
+/// A pair is proven where every return hands back, in both registers, a
+/// value an instruction of the function wrote for the returns alone
+/// ([`written_for_every_return`]): a compiler computes no value nothing
+/// reads, and a function returning one register leaves the other alone.
+/// Or where the code writes both registers for some return
+/// ([`pair_write`]) and the callers read both after a call: a caller
+/// reads a register the convention does not preserve only for a result,
+/// and the function's own write is what it reads, even where the compiler
+/// allocates registers across functions.
+pub(crate) fn result_pair(ir: &FunctionIr, read: impl FnOnce() -> u8) -> Option<PairProof> {
+    let pair = if pair_write(ir, Register::RDX) {
+        ResultPair::RaxRdx
+    } else if pair_write(ir, Register::ZMM1) {
+        ResultPair::Xmm0Xmm1
+    } else if pair_write(ir, Register::RAX) && pair_write(ir, Register::ZMM0) {
+        ResultPair::RaxXmm0
+    } else {
+        return None;
+    };
+    let [first, second] = pair.full_registers();
+    let every_return = written_for_every_return(ir, second)
+        && (pair != ResultPair::RaxXmm0 || written_for_every_return(ir, first));
+    if every_return {
+        return Some(PairProof { pair, every_return });
+    }
+    let both = pair.bits();
+    (pair_write(ir, first) && read() & both == both).then_some(PairProof { pair, every_return })
+}
+
+/// Whether at every return the register `target` holds a value an
+/// instruction of the function wrote for the returns alone: on every path
+/// from the entry, the last write of the register names it as its
+/// destination (a register operation or a plain load, not a call, a
+/// register pop, a locked or exchanging access or a read of machine
+/// state), and nothing
+/// reads that value on any path before a return (a jump out of the
+/// recovered blocks and a call read it). A write that sets flags counts
+/// only in a block ending in the return with no flags read after it. The
+/// function must return somewhere; an instruction that does not decode
+/// gives no.
+pub(crate) fn written_for_every_return(ir: &FunctionIr, target: Register) -> bool {
+    #[derive(Clone, Copy, Default)]
+    struct Step {
+        reads: bool,
+        writes: bool,
+        /// The write replaces the whole register.
+        kills: bool,
+        candidate: bool,
+        writes_flags: bool,
+        reads_flags: bool,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum End {
+        Return,
+        Exit,
+        Falls,
+    }
+    let vector = target.is_zmm();
+    let starts: HashMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| (block.start, index))
+        .collect();
+    let mut factory = InstructionInfoFactory::new();
+    let mut steps: Vec<Vec<Step>> = Vec::with_capacity(ir.blocks.len());
+    let mut ends: Vec<End> = Vec::with_capacity(ir.blocks.len());
+    for block in &ir.blocks {
+        let mut list = Vec::with_capacity(block.instructions.len());
+        let mut end = End::Falls;
+        for insn in &block.instructions {
+            let Some(bytes) = crate::ir::decode_hex(insn.bytes.as_str()) else {
+                return false;
+            };
+            let mut decoder = Decoder::with_ip(64, &bytes, insn.address, DecoderOptions::NONE);
+            let instruction = decoder.decode();
+            if instruction.code() == Code::INVALID {
+                return false;
+            }
+            let mut step = Step::default();
+            for used in factory.info(&instruction).used_registers() {
+                if used.register().full_register() != target {
+                    continue;
+                }
+                let whole = vector || matches!(used.register().size(), 4 | 8);
+                match used.access() {
+                    OpAccess::Read | OpAccess::CondRead => step.reads = true,
+                    OpAccess::Write => {
+                        step.writes = true;
+                        step.kills |= whole;
+                    }
+                    OpAccess::CondWrite => step.writes = true,
+                    OpAccess::ReadWrite => {
+                        step.reads = true;
+                        step.writes = true;
+                        step.kills |= whole;
+                    }
+                    OpAccess::ReadCondWrite => {
+                        step.reads = true;
+                        step.writes = true;
+                    }
+                    _ => {}
+                }
+            }
+            step.writes_flags = instruction.rflags_modified() != 0;
+            step.reads_flags = instruction.rflags_read() != 0;
+            let call = matches!(
+                instruction.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            );
+            match instruction.flow_control() {
+                FlowControl::Next | FlowControl::ConditionalBranch => {}
+                FlowControl::Return => end = End::Return,
+                FlowControl::UnconditionalBranch => {
+                    if !starts.contains_key(&instruction.near_branch_target()) {
+                        end = End::Exit;
+                    }
+                }
+                // A call may read the register and leaves what the callee
+                // left there.
+                FlowControl::Call | FlowControl::IndirectCall => {
+                    step.reads = true;
+                    step.writes = true;
+                    step.kills = true;
+                }
+                _ => {
+                    step.reads = true;
+                    end = End::Exit;
+                }
+            }
+            let names = instruction.op_count() > 0
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register().full_register() == target;
+            step.candidate = step.writes
+                && names
+                && !call
+                && instruction.mnemonic() != Mnemonic::Pop
+                && !instruction.has_lock_prefix()
+                && !exchanges_or_reads_state(&instruction);
+            list.push(step);
+            if end != End::Falls {
+                break;
+            }
+        }
+        steps.push(list);
+        ends.push(end);
+    }
+    if !ends.contains(&End::Return) {
+        return false;
+    }
+    let successors = |index: usize| -> Option<Vec<usize>> {
+        ir.blocks[index]
+            .successors
+            .iter()
+            .map(|successor| starts.get(successor).copied())
+            .collect()
+    };
+    // Whether the register is read before it is wholly written, from the
+    // start of each block; returns read nothing, other exits read it.
+    let mut live_in = vec![false; ir.blocks.len()];
+    let live_out = |index: usize, live_in: &[bool]| match ends[index] {
+        End::Return => false,
+        End::Exit => true,
+        End::Falls => match successors(index) {
+            Some(next) => next.is_empty() || next.iter().any(|&next| live_in[next]),
+            None => true,
+        },
+    };
+    let through = |list: &[Step], mut live: bool| {
+        for step in list.iter().rev() {
+            live = step.reads || (live && !step.kills);
+        }
+        live
+    };
+    let mut changed = true;
+    let mut rounds = 0usize;
+    while changed {
+        changed = false;
+        rounds += 1;
+        if rounds > ir.blocks.len() + 2 {
+            return false;
+        }
+        for index in (0..ir.blocks.len()).rev() {
+            let live = through(&steps[index], live_out(index, &live_in));
+            if live && !live_in[index] {
+                live_in[index] = true;
+                changed = true;
+            }
+        }
+    }
+    // A candidate counts only where nothing reads its value afterwards.
+    for (index, list) in steps.iter_mut().enumerate() {
+        let out = live_out(index, &live_in);
+        for at in 0..list.len() {
+            if !list[at].candidate {
+                continue;
+            }
+            let after = &list[at + 1..];
+            let flags_read = list[at].writes_flags
+                && (ends[index] != End::Return || after.iter().any(|step| step.reads_flags));
+            if flags_read || through(after, out) {
+                list[at].candidate = false;
+            }
+        }
+    }
+    // Whether, at the end of each block, every path from the entry left a
+    // counted write last: the greatest solution, the entry's own value
+    // counting as none.
+    let entry = starts.get(&ir.entry).copied();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); ir.blocks.len()];
+    for (index, end) in ends.iter().enumerate() {
+        if *end != End::Falls {
+            continue;
+        }
+        let Some(next) = successors(index) else {
+            continue;
+        };
+        for next in next {
+            preds[next].push(index);
+        }
+    }
+    let transfer = |list: &[Step], mut held: bool| {
+        for step in list {
+            if step.writes {
+                held = step.candidate && (step.kills || held);
+            }
+        }
+        held
+    };
+    let mut held_out = vec![true; ir.blocks.len()];
+    let mut changed = true;
+    let mut rounds = 0usize;
+    while changed {
+        changed = false;
+        rounds += 1;
+        if rounds > 2 * ir.blocks.len() + 2 {
+            return false;
+        }
+        for index in 0..ir.blocks.len() {
+            let held_in = Some(index) != entry
+                && !preds[index].is_empty()
+                && preds[index].iter().all(|&pred| held_out[pred]);
+            let held = transfer(&steps[index], held_in);
+            if held != held_out[index] {
+                held_out[index] = held;
+                changed = true;
+            }
+        }
+    }
+    ends.iter()
+        .enumerate()
+        .all(|(index, end)| *end != End::Return || held_out[index])
+}
+
 /// Whether some return hands back a value an instruction wrote to RAX or
 /// XMM0 for that return alone, loads included: code compiled from a
 /// function with a result. A function registered with the C runtime as
@@ -2201,6 +2568,19 @@ pub(crate) fn writes_result_for_return(ir: &FunctionIr) -> bool {
 /// register as its destination is a candidate, not only the register
 /// operations listed there.
 fn dedicated_write(ir: &FunctionIr, target: Register, any: bool) -> bool {
+    dedicated_write_with(ir, target, any, true)
+}
+
+/// [`dedicated_write`] counting any explicit write but a register pop: a
+/// compiler pops into a scratch register to free a stack slot, which
+/// says nothing of a result.
+fn pair_write(ir: &FunctionIr, target: Register) -> bool {
+    dedicated_write_with(ir, target, true, false)
+}
+
+/// [`dedicated_write`]; `pops`: a register pop is a candidate where any
+/// write is.
+fn dedicated_write_with(ir: &FunctionIr, target: Register, any: bool, pops: bool) -> bool {
     let vector = target.is_zmm();
     #[derive(Clone, Copy, Default)]
     struct Step {
@@ -2309,7 +2689,7 @@ fn dedicated_write(ir: &FunctionIr, target: Register, any: bool) -> bool {
                 FlowControl::Call | FlowControl::IndirectCall
             );
             step.candidate = if any {
-                step.writes && names && !call
+                step.writes && names && !call && (pops || instruction.mnemonic() != Mnemonic::Pop)
             } else {
                 step.writes
                     && register_only
@@ -2512,6 +2892,10 @@ pub(crate) fn bytes_write_float(address: u64, bytes: &[u8]) -> bool {
                         | OpAccess::ReadCondWrite
                 )
         })
+}
+
+fn is_zero(value: &u8) -> bool {
+    *value == 0
 }
 
 #[cfg(test)]

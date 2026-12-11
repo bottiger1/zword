@@ -5353,7 +5353,45 @@ impl Printer<'_> {
                 } else {
                     self.token(line, "return", TokenKind::Keyword, origin, Basis::Assumed);
                 }
-                if let Some(value) = emit::returned(function, values)
+                if target.is_none()
+                    && let Some(parts) = emit::pair_returned(function, values)
+                    && let Some(proof) = function.result_pair
+                {
+                    // Both registers of a two-register result, as the
+                    // structure the header declares.
+                    line.text.push(' ');
+                    if function
+                        .return_claim
+                        .as_ref()
+                        .is_some_and(|claim| claim.mark)
+                    {
+                        line.text.push_str("/*?*/ ");
+                    }
+                    line.text.push('(');
+                    self.token(
+                        line,
+                        proof.pair.type_name(),
+                        TokenKind::Type,
+                        origin,
+                        Basis::Assumed,
+                    );
+                    line.text.push_str("){ ");
+                    for (index, ((value, lane), name)) in
+                        parts.into_iter().zip(proof.pair.registers()).enumerate()
+                    {
+                        if index > 0 {
+                            line.text.push_str(", ");
+                        }
+                        match lane {
+                            Some(lane) => {
+                                self.float_label(line, lane, name, origin, None);
+                                self.float_operand(line, value, lane, TOP);
+                            }
+                            None => self.operand(line, value, TOP),
+                        }
+                    }
+                    line.text.push_str(" }");
+                } else if let Some(value) = emit::returned(function, values)
                     && let Some(lane) = emit::float_returned_lane(function, values)
                 {
                     // XMM0's value, under the type its writer's width gives.
@@ -7322,8 +7360,14 @@ impl Printer<'_> {
         if claimed {
             line.text.push_str("/*?*/ ");
         }
-        let returns = match float_lanes.first() {
-            Some(&first) if !integer_returns && returns != "void" => {
+        let returns = match (function.result_pair, float_lanes.first()) {
+            // A proven two-register result: the structure of both
+            // registers (`include/zword.h`), whatever each holds.
+            (Some(proof), _) => {
+                self.return_dest = Dest::Other;
+                proof.pair.type_name()
+            }
+            (None, Some(&first)) if !integer_returns && returns != "void" => {
                 let scalar = float_lanes
                     .iter()
                     .copied()

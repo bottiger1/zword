@@ -235,6 +235,7 @@ pub(super) fn build_with_float_sites(
     builder.float_sites = float_sites;
     builder.function.sysv_float_returns = float_sites.sysv;
     builder.function.sysv_float_shared = float_sites.shared;
+    builder.function.result_pair = float_sites.pair;
     builder.collect().map_err(stop_error)?;
     builder.solve().map_err(BuildError::Limit)?;
     builder.place_phis().map_err(BuildError::Limit)?;
@@ -4045,6 +4046,7 @@ impl<'a> Builder<'a> {
                 assumed_noreturn: Vec::new(),
                 sysv_float_returns: false,
                 sysv_float_shared: false,
+                result_pair: None,
                 split_reads: Vec::new(),
                 read_only: Default::default(),
                 vector_result_read: false,
@@ -4532,6 +4534,14 @@ impl<'a> Builder<'a> {
                 {
                     result.push((RetLoc::Vector(var), var));
                 }
+                // The second register of a proven two-register result.
+                if kind == ReturnKind::X86
+                    && let Some(proof) = self.float_sites.pair
+                    && proof.pair != super::return_uses::ResultPair::RaxXmm0
+                    && let Some(var) = lookup(proof.pair.registers()[1])
+                {
+                    result.push((RetLoc::Live(var), var));
+                }
                 // ST0 at every System V return, where a `long double`
                 // result is (`x87_results`).
                 if kind == ReturnKind::X86
@@ -4936,8 +4946,19 @@ impl<'a> Builder<'a> {
                 Some(Reach::Lazy { .. })
             );
             // Candidate state left unknown by a call or an unmodeled
-            // instruction is not created just to be listed.
-            if lazy && matches!(loc, RetLoc::Live(_)) && !self.options.observe_all_exits {
+            // instruction is not created just to be listed. The second
+            // register of a proven two-register result is: what a call
+            // left there is its result handed on (`call_results`).
+            let paired = self
+                .float_sites
+                .pair
+                .filter(|proof| proof.pair != super::return_uses::ResultPair::RaxXmm0)
+                .is_some_and(|proof| {
+                    matches!(&self.vars.list[usize::from(var)].variable,
+                        Variable::Register { root } if root == proof.pair.registers()[1])
+                });
+            if lazy && matches!(loc, RetLoc::Live(_)) && !paired && !self.options.observe_all_exits
+            {
                 if let Some(reach @ Reach::Lazy { .. }) =
                     self.stacks[usize::from(var)].last().copied()
                     && let Some(bindings) = &mut self.bindings
@@ -5462,13 +5483,34 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        // The second register of a proven two-register result is read by
+        // the returns whatever it holds there: a call's result handed on
+        // (`call_results`), or a value the text cannot show.
+        let second = self
+            .float_sites
+            .pair
+            .filter(|proof| proof.pair != super::return_uses::ResultPair::RaxXmm0)
+            .map(|proof| proof.pair.registers()[1]);
+        let vars = &self.vars;
+        let paired = |var: VarId| {
+            second.is_some_and(|name| {
+                matches!(&vars.list[usize::from(var)].variable,
+                    Variable::Register { root } if root == name)
+            })
+        };
         for block in &mut self.function.blocks {
+            let ret = matches!(block.term, Terminator::Return { .. });
             if let Terminator::Return { values, .. }
             | Terminator::IndirectJump { values, .. }
             | Terminator::Unrecovered { values, .. } = &mut block.term
             {
                 values.retain(|(loc, value)| {
-                    keep_all || !matches!(loc, RetLoc::Live(_)) || !unknown[*value as usize]
+                    keep_all
+                        || !unknown[*value as usize]
+                        || match loc {
+                            RetLoc::Live(var) => ret && paired(*var),
+                            _ => true,
+                        }
                 });
             }
         }

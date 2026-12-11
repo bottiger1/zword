@@ -4044,7 +4044,19 @@ pub(crate) fn native(
         }
         sites
     };
-    let sites = float_sites(&ir, side.as_ref());
+    let mut sites = float_sites(&ir, side.as_ref());
+    // A two-register result the code or its callers prove (the
+    // return-types layer): its second register is observed at returns.
+    if sysv_float && profile.has_return_types() {
+        sites.pair = super::return_uses::result_pair(&ir, || {
+            profile
+                .has_library_types()
+                .then(|| callees.unread_result(ir.entry))
+                .flatten()
+                .and_then(|answer| answer.reads.as_ref().map(|reads| reads.registers))
+                .unwrap_or(0)
+        });
+    }
     if let Some(side) = side.as_mut() {
         side.float_sites = sites.clone();
     }
@@ -4128,7 +4140,8 @@ pub(crate) fn native(
                     work_budget: options.work_budget.saturating_sub(earlier),
                     ..options.clone()
                 };
-                let retry_sites = float_sites(&again, Some(&trimmed_side));
+                let mut retry_sites = float_sites(&again, Some(&trimmed_side));
+                retry_sites.pair = sites.pair;
                 trimmed_side.float_sites = retry_sites.clone();
                 let Ok(mut retried) = ssa_build::build_with_float_sites(
                     &again,

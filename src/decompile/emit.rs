@@ -519,7 +519,10 @@ pub fn terminator_operands(
         Terminator::Switch { sel, .. } => out.push(*sel),
         Terminator::Return { target, values, .. } => {
             out.extend(pac_lr_return_target(function, *target));
-            out.extend(returned(function, values));
+            match pair_returned(function, values).filter(|_| target.is_none()) {
+                Some(parts) => out.extend(parts.map(|(value, _)| value)),
+                None => out.extend(returned(function, values)),
+            }
         }
         Terminator::TailCall { site, .. } => {
             let call = calls.of_block(block);
@@ -1088,6 +1091,32 @@ pub fn float_returned(function: &Function, values: &[(RetLoc, ValueId)]) -> Opti
         Some((RetLoc::Vector(_), value)) => Some(value),
         _ => None,
     }
+}
+
+/// What a return of a proven two-register result
+/// (`Function::result_pair`) hands back in each register: the value, and
+/// for an XMM register the lane the text shows it as
+/// (`shown_float_lane`; the whole register where nothing narrower is
+/// shown). `None` where a register is not observed.
+pub fn pair_returned(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+) -> Option<[(ValueId, Option<super::calls::FloatLane>); 2]> {
+    let proof = function.result_pair?;
+    let find = |name: &str| {
+        let (_, value) = values
+            .iter()
+            .find(|(loc, _)| function.var_name(loc.var()) == name)?;
+        Some(if name.starts_with("xmm") {
+            let (shown, lane) = shown_float_lane(function, *value)
+                .unwrap_or((*value, super::calls::FloatLane::Register));
+            (shown, Some(lane))
+        } else {
+            (*value, None)
+        })
+    };
+    let [first, second] = proof.pair.registers();
+    Some([find(first)?, find(second)?])
 }
 
 /// The lane of the XMM0 value a return statement shows.

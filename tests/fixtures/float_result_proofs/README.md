@@ -137,7 +137,7 @@ import slot.
 | `k_ptr_tail` | a tail jump through a pointer: `auto` |
 | `k_two` | tail jumps to `w1` and to `opaque`: `auto` |
 | `k_int_dbl` | tail jumps to `i1` and to `w1`: `auto` |
-| `k_dbl_rdx`, `k_ptr_rdx` | what `w1` or a callee through a pointer leaves, with EDX cleared after the call: not the whole result; partial for `w1`, the convention's `uint64_t` for the pointer |
+| `k_dbl_rdx`, `k_ptr_rdx` | what `w1` or a callee through a pointer leaves, with EDX cleared after the call: not the whole result; partial for `w1`; for the pointer RAX:RDX (`zw_rax_rdx`), EDX written for the return |
 | `k_ptr_kept` | what a callee through a pointer leaves in RAX, also stored from RAX: the callee returns an integer; `uint64_t` |
 | `k_mixed` | what `w1` leaves on one path, 5 on the other; partial |
 

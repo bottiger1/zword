@@ -1175,6 +1175,11 @@ pub struct Function {
     /// a call or jump (`xmm_results::Sites::shared`): no result is certain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sysv_float_shared: bool,
+    /// System V: the result proven to span two registers
+    /// (`xmm_results::Sites::pair`); its second register is observed at
+    /// every return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_pair: Option<super::return_uses::PairProof>,
     /// The 128-bit values `wide_stores::split` stored as two halves: the
     /// store read each whole, though the two stores that replace it read
     /// only the halves (`calls::read_by_an_instruction` counts it).

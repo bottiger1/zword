@@ -1526,12 +1526,13 @@ fn a_function_that_hands_on_whole_results_returns_auto() {
             &format!("// partial: floating-point return value is not rendered (at {at})"),
         );
     }
-    // Through a pointer, as before: the convention's result, and RAX read
-    // after the call (the callee returns there).
+    // Through a pointer: EDX cleared for the return, after the call, is a
+    // result no compiler writes otherwise, so the function returns
+    // RAX:RDX, RAX as the callee left it.
     expect(
         "k_ptr_rdx",
         "complete",
-        "uint64_t sub_1760(uint64_t rdi, uint64_t rsi) {\n",
+        "zw_rax_rdx sub_1760(uint64_t rdi, uint64_t rsi) {\n    return (zw_rax_rdx){ (*rdi)(rsi), 0 };\n",
     );
     expect(
         "k_ptr_kept",
@@ -2921,15 +2922,30 @@ fn return_types_the_code_leaves_open_are_not_proven() {
         (
             "pair_gcc.so",
             &[
-                ("r_ll", "unknown", "RAX:RDX may hold a two-register result"),
-                (
-                    "r_dd",
-                    "unknown",
-                    "XMM0:XMM1 may hold a two-register result",
-                ),
+                ("r_ll", "proven", "RAX:RDX written for every return"),
+                ("r_dd", "proven", "XMM0:XMM1 written for every return"),
                 ("r_l", "proven", ""),
                 ("r_div", "proven", ""),
                 ("r_d", "proven", ""),
+            ],
+        ),
+        (
+            "pair2_gcc.so",
+            &[
+                ("v_add", "proven", "XMM0:XMM1 written for every return"),
+                ("v_scale", "proven", "XMM0:XMM1 written for every return"),
+                ("r_ld", "proven", "RAX and XMM0 written for every return"),
+                (
+                    "w_some",
+                    "proven",
+                    "RAX:RDX written for a return and read by a caller",
+                ),
+                ("use_some", "proven", ""),
+                (
+                    "w_none",
+                    "unknown",
+                    "RAX:RDX may hold a two-register result",
+                ),
             ],
         ),
         (
@@ -2973,19 +2989,27 @@ fn return_types_the_code_leaves_open_are_not_proven() {
             }
         }
     }
-    // A two-register result leaves a float header and return marked.
+    // A proven two-register result declares the structure of both
+    // registers and returns both.
     let cold = Cold::new(
         "onecall-return-type-proofs-pair-text",
         &fs::read(fixtures.join("pair_gcc.so")).unwrap(),
     );
-    let found = cold.cold("decompile", &["r_dd", "--quiet"]);
-    let text = found["pseudocode"].as_str().unwrap();
-    assert!(
-        text.contains(
-            "// return type: unknown (XMM0:XMM1 may hold a two-register result)\n/*?*/ /*double*/ "
-        ) && text.contains("return /*?*/ /*double*/ "),
-        "{text}"
-    );
+    for (function, header, returned) in [
+        ("r_ll", "zw_rax_rdx r_ll(", "return (zw_rax_rdx){ "),
+        (
+            "r_dd",
+            "zw_xmm0_xmm1 r_dd(",
+            "return (zw_xmm0_xmm1){ /*double*/ ",
+        ),
+    ] {
+        let found = cold.cold("decompile", &[function, "--quiet"]);
+        let text = found["pseudocode"].as_str().unwrap();
+        assert!(
+            text.contains(header) && text.contains(returned) && !text.contains("/*?*/"),
+            "{text}"
+        );
+    }
     // A function that never returns says so before its header.
     let cold = Cold::new(
         "onecall-return-type-proofs-noret-text",

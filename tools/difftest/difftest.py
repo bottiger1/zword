@@ -546,6 +546,12 @@ def value_from_bits(ctype, bits):
 STK_ENTRY = 0x3E10000000 + 0xBFF8
 
 
+# The structures of a two-register result (include/zword.h), with their
+# members' registers in order.
+PAIR_TYPES = {"zw_rax_rdx": ("rax", "rdx"), "zw_xmm0_xmm1": ("xmm0", "xmm1"),
+              "zw_rax_xmm0": ("rax", "xmm0")}
+
+
 def wrapper(proto, target, header, index, renames, forwards=False):
     """The definition t1w_<index>: the function's real prototype, the entry
     registers set as the caller leaves them, the text called with each of
@@ -599,6 +605,19 @@ def wrapper(proto, target, header, index, renames, forwards=False):
     float_mark = FLOAT_MARK.search(marks or "")
     text_class = "void" if rt == "void" else "xmm" if (float_mark or rt in ("float", "double")) else "rax"
     src = proto.ret
+    # A two-register result (`zw_rax_rdx`, `zw_xmm0_xmm1`, `zw_rax_xmm0`):
+    # the source's scalar is the member of the register its type is
+    # returned in.
+    pair = PAIR_TYPES.get(rt)
+    if pair is not None and src.kind != "v":
+        # Every corpus function returns one scalar or nothing.
+        raise Finding("return_pair", f"the text returns {rt}; the function returns one register")
+    if pair is not None:
+        member = "xmm0" if src.floating and "xmm0" in pair else pair[0]
+        if src.kind != "v":
+            call = f"({call}).{member}"
+        rt = "uint128_t" if member.startswith("xmm") else "uint64_t"
+        text_class = "xmm" if member.startswith("xmm") else "rax"
     if src.kind == "v":
         lines.append(f"    {call};")
     elif text_class == "void":
