@@ -2,7 +2,10 @@
 //! constants and data places from a fresh decode of both bodies, and a line
 //! diff of the two pseudocode texts with addresses normalised.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    ops::Range,
+};
 
 use serde_json::{Value, json};
 
@@ -23,9 +26,15 @@ const MAX_LISTED: usize = 64;
 const MAX_BLOCK_SCORES: usize = 250_000;
 const MIN_BLOCK_SCORE: u32 = 500;
 /// Pseudocode lines compared on each side.
-pub(crate) const MAX_DIFF_LINES: usize = 4_000;
+pub(crate) const MAX_DIFF_LINES: usize = 20_000;
 /// Edit distance at which the line diff gives up.
 const MAX_EDITS: usize = 2_000;
+/// Levels of anchors the anchored diff looks for inside a part between
+/// two anchors before it gives that part as replaced.
+const MAX_ANCHOR_DEPTH: usize = 8;
+/// Line comparisons the shortest diffs of the parts between anchors may
+/// take in all (each costs up to its lines times [`MAX_EDITS`]).
+const MAX_ANCHORED_WORK: usize = 100_000_000;
 const CONTEXT_LINES: usize = 3;
 
 /// One build of the pair.
@@ -1112,6 +1121,154 @@ pub(crate) fn line_diff(old: &[String], new: &[String]) -> Option<Vec<Edit>> {
     Some(edits)
 }
 
+/// A line diff whose work is bounded however much the texts differ, not
+/// always the shortest: lines found once in each text, in the same order
+/// in both (the longest such run), are taken as equal anchors; the parts
+/// between anchors are diffed by [`line_diff`], or, when one of those is
+/// still too far apart, anchored again on the lines unique within it,
+/// and at the last level given as replaced (all removed, all added).
+/// Returns the edits and the number of parts given as replaced.
+pub(crate) fn anchored_diff(old: &[String], new: &[String]) -> (Vec<Edit>, usize) {
+    let mut state = Anchoring {
+        edits: Vec::with_capacity(old.len().max(new.len())),
+        replaced: 0,
+        work: MAX_ANCHORED_WORK,
+    };
+    anchored(old, new, 0..old.len(), 0..new.len(), 0, &mut state);
+    (state.edits, state.replaced)
+}
+
+struct Anchoring {
+    edits: Vec<Edit>,
+    replaced: usize,
+    /// Line comparisons left for shortest diffs.
+    work: usize,
+}
+
+fn anchored(
+    old: &[String],
+    new: &[String],
+    mut a: Range<usize>,
+    mut b: Range<usize>,
+    depth: usize,
+    state: &mut Anchoring,
+) {
+    while a.start < a.end && b.start < b.end && old[a.start] == new[b.start] {
+        state.edits.push(Edit::Same(a.start, b.start));
+        a.start += 1;
+        b.start += 1;
+    }
+    let mut suffix = Vec::new();
+    while a.start < a.end && b.start < b.end && old[a.end - 1] == new[b.end - 1] {
+        a.end -= 1;
+        b.end -= 1;
+        suffix.push(Edit::Same(a.end, b.end));
+    }
+    if a.is_empty() || b.is_empty() {
+        state.replace(a, b);
+    } else if let Some(part) = state.shortest(old, new, &a, &b, depth) {
+        state.edits.extend(part.into_iter().map(|edit| match edit {
+            Edit::Same(o, n) => Edit::Same(o + a.start, n + b.start),
+            Edit::Removed(o) => Edit::Removed(o + a.start),
+            Edit::Added(n) => Edit::Added(n + b.start),
+        }));
+    } else {
+        let anchors = unique_anchors(old, new, a.clone(), b.clone());
+        if anchors.is_empty() || depth >= MAX_ANCHOR_DEPTH {
+            state.replaced += 1;
+            state.replace(a, b);
+        } else {
+            let (mut o, mut n) = (a.start, b.start);
+            for (anchor_old, anchor_new) in anchors {
+                anchored(old, new, o..anchor_old, n..anchor_new, depth + 1, state);
+                state.edits.push(Edit::Same(anchor_old, anchor_new));
+                (o, n) = (anchor_old + 1, anchor_new + 1);
+            }
+            anchored(old, new, o..a.end, n..b.end, depth + 1, state);
+        }
+    }
+    state.edits.extend(suffix.into_iter().rev());
+}
+
+impl Anchoring {
+    /// Every old line of a part removed and every new line added.
+    fn replace(&mut self, a: Range<usize>, b: Range<usize>) {
+        self.edits.extend(a.map(Edit::Removed));
+        self.edits.extend(b.map(Edit::Added));
+    }
+
+    /// The shortest diff of a part, while work is left. The first level
+    /// is the whole text, which the shortest diff already gave up on.
+    fn shortest(
+        &mut self,
+        old: &[String],
+        new: &[String],
+        a: &Range<usize>,
+        b: &Range<usize>,
+        depth: usize,
+    ) -> Option<Vec<Edit>> {
+        // Up to MAX_EDITS steps, each over at most both parts' lines.
+        let lines = a.len() + b.len();
+        let cost = lines.saturating_mul(lines.min(MAX_EDITS));
+        if depth == 0 || a.len().abs_diff(b.len()) > MAX_EDITS || cost > self.work {
+            return None;
+        }
+        self.work -= cost;
+        line_diff(&old[a.clone()], &new[b.clone()])
+    }
+}
+
+/// The lines found exactly once in `a` of `old` and once in `b` of `new`,
+/// the longest run of them in the same order on both sides, as (old line,
+/// new line).
+fn unique_anchors(
+    old: &[String],
+    new: &[String],
+    a: Range<usize>,
+    b: Range<usize>,
+) -> Vec<(usize, usize)> {
+    // Per line text: (count in old, line in old, count in new, line in new).
+    let mut seen: HashMap<&str, (u32, usize, u32, usize)> = HashMap::new();
+    for at in a {
+        let entry = seen.entry(&old[at]).or_insert((0, at, 0, 0));
+        entry.0 += 1;
+    }
+    for at in b {
+        if let Some(entry) = seen.get_mut(new[at].as_str()) {
+            entry.2 += 1;
+            entry.3 = at;
+        }
+    }
+    let mut unique: Vec<(usize, usize)> = seen
+        .into_values()
+        .filter(|(old_count, _, new_count, _)| *old_count == 1 && *new_count == 1)
+        .map(|(_, o, _, n)| (o, n))
+        .collect();
+    unique.sort_unstable();
+    // The longest increasing run of new lines (patience sorting).
+    let mut tails: Vec<usize> = Vec::new();
+    let mut previous = vec![usize::MAX; unique.len()];
+    for (at, (_, n)) in unique.iter().enumerate() {
+        let place = tails.partition_point(|tail| unique[*tail].1 < *n);
+        if place > 0 {
+            previous[at] = tails[place - 1];
+        }
+        if place == tails.len() {
+            tails.push(at);
+        } else {
+            tails[place] = at;
+        }
+    }
+    let mut run = Vec::with_capacity(tails.len());
+    let mut at = tails.last().copied().unwrap_or(usize::MAX);
+    while at != usize::MAX {
+        run.push(unique[at]);
+        at = previous[at];
+    }
+    run.reverse();
+    run
+}
+
 /// Hunk lines: every changed line with up to three equal lines around it,
 /// and a `@@` header line per hunk.
 pub(crate) fn hunk_lines(edits: &[Edit], old: &[String], new: &[String]) -> Vec<Value> {
@@ -1212,33 +1369,50 @@ pub(crate) fn pseudocode(
         "new_lines": new_lines.len(),
         "lines_cut_at": if cut { Some(MAX_DIFF_LINES) } else { None },
     });
-    match line_diff(&old_lines, &new_lines) {
-        Some(edits) => {
-            let added = edits.iter().filter(|e| matches!(e, Edit::Added(_))).count();
-            let removed = edits
-                .iter()
-                .filter(|e| matches!(e, Edit::Removed(_)))
-                .count();
-            let lines = hunk_lines(&edits, &old_lines, &new_lines);
-            let total = lines.len();
-            let end = offset.saturating_add(limit).min(total);
-            reply["status"] = json!(if cut { "partial" } else { "complete" });
-            reply["equal"] = json!(added == 0 && removed == 0);
-            reply["lines_added"] = json!(added);
-            reply["lines_removed"] = json!(removed);
-            reply["total"] = json!(total);
-            reply["offset"] = json!(offset);
-            reply["hunk_lines"] = json!(lines.get(offset.min(total)..end).unwrap_or_default());
-            reply["next_offset"] = json!((end < total).then_some(end));
-        }
-        None => {
-            reply["status"] = json!("partial");
-            reply["message"] = json!(format!(
-                "The texts differ in more than {MAX_EDITS} lines; no line diff is given. Read both with decompile."
-            ));
-        }
-    }
+    diff_reply(&mut reply, &old_lines, &new_lines, cut, offset, limit);
     reply
+}
+
+/// The line diff of two normalised texts into `reply`: the shortest when
+/// the texts are within [`MAX_EDITS`] of each other, else the anchored one.
+fn diff_reply(
+    reply: &mut Value,
+    old_lines: &[String],
+    new_lines: &[String],
+    cut: bool,
+    offset: usize,
+    limit: usize,
+) {
+    let (edits, method, replaced) = match line_diff(old_lines, new_lines) {
+        Some(edits) => (edits, "shortest", 0),
+        None => {
+            let (edits, replaced) = anchored_diff(old_lines, new_lines);
+            (edits, "anchored", replaced)
+        }
+    };
+    let added = edits.iter().filter(|e| matches!(e, Edit::Added(_))).count();
+    let removed = edits
+        .iter()
+        .filter(|e| matches!(e, Edit::Removed(_)))
+        .count();
+    let lines = hunk_lines(&edits, old_lines, new_lines);
+    let total = lines.len();
+    let end = offset.saturating_add(limit).min(total);
+    reply["status"] = json!(if cut { "partial" } else { "complete" });
+    reply["equal"] = json!(added == 0 && removed == 0);
+    reply["lines_added"] = json!(added);
+    reply["lines_removed"] = json!(removed);
+    reply["total"] = json!(total);
+    reply["offset"] = json!(offset);
+    reply["hunk_lines"] = json!(lines.get(offset.min(total)..end).unwrap_or_default());
+    reply["next_offset"] = json!((end < total).then_some(end));
+    reply["method"] = json!(method);
+    if method == "anchored" {
+        reply["note"] = json!(format!(
+            "The texts differ in more than {MAX_EDITS} lines, so the diff is anchored on lines found once in each text, in the same order: every line is listed, but the edits are not always the fewest. {replaced} parts between anchors were too far apart to diff and are given as replaced: all their old lines removed, all their new lines added."
+        ));
+        reply["replaced_parts"] = json!(replaced);
+    }
 }
 
 #[cfg(test)]
@@ -1305,5 +1479,58 @@ mod tests {
         assert_eq!(hunks[0]["old_line"], 8);
         assert_eq!(hunks[4]["kind"], "-");
         assert_eq!(hunks[5]["text"], "ten");
+    }
+
+    #[test]
+    fn texts_too_far_apart_are_diffed_on_anchors_and_every_line_is_listed() {
+        // Every other line differs: far more edits than the shortest diff
+        // computes, so it gives up; the anchored diff keeps the equal
+        // lines between them.
+        let old: Vec<String> = (0..6_000).map(|i| format!("line {i}")).collect();
+        let new: Vec<String> = (0..6_000)
+            .map(|i| {
+                if i % 2 == 0 {
+                    format!("edited {i}")
+                } else {
+                    format!("line {i}")
+                }
+            })
+            .collect();
+        assert!(line_diff(&old, &new).is_none());
+        let (edits, replaced) = anchored_diff(&old, &new);
+        let (left, right) = apply(&edits, &old, &new);
+        assert_eq!(left, old);
+        assert_eq!(right, new);
+        let same = edits.iter().filter(|e| matches!(e, Edit::Same(..))).count();
+        assert_eq!(same, 3_000);
+        assert_eq!(replaced, 0);
+        let mut reply = json!({});
+        diff_reply(&mut reply, &old, &new, false, 0, 8);
+        assert_eq!(reply["status"], "complete");
+        assert_eq!(reply["method"], "anchored");
+        assert_eq!(reply["lines_added"], 3_000);
+        // A part with no line unique to it and too far apart is replaced.
+        let mut old = vec!["start".to_owned()];
+        old.extend((0..3_000).map(|_| "x".to_owned()));
+        old.push("end".to_owned());
+        let new: Vec<String> = old
+            .iter()
+            .map(|line| {
+                if line == "x" {
+                    "y".to_owned()
+                } else {
+                    line.clone()
+                }
+            })
+            .collect();
+        let (edits, replaced) = anchored_diff(&old, &new);
+        assert_eq!(replaced, 1);
+        assert_eq!(apply(&edits, &old, &new), (old, new));
+        // A moved block and repeated lines still reproduce both sides.
+        let old = lines("a x x b c d x e f");
+        let new = lines("a e f x b c x d x");
+        let (edits, _) = anchored_diff(&old, &new);
+        let (left, right) = apply(&edits, &old, &new);
+        assert_eq!((left, right), (old, new));
     }
 }
