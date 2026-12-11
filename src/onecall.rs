@@ -952,7 +952,8 @@ pub struct Session<'a> {
     references_pending: Cell<bool>,
     /// Whether this answer shows saved annotations (false under
     /// `--no-annotations`, `annotations: false`): the read-time layers use
-    /// what an annotation states only then.
+    /// what an annotation states only then. False until a view that shows
+    /// them says so (`finish_view`, a sweep export's presenter).
     pub annotations_shown: Cell<bool>,
 }
 
@@ -1069,7 +1070,7 @@ impl<'a> Session<'a> {
             returned: RefCell::new(None),
             built: RefCell::new(Vec::new()),
             references_pending: Cell::new(false),
-            annotations_shown: Cell::new(true),
+            annotations_shown: Cell::new(false),
         }
     }
 

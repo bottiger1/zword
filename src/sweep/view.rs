@@ -76,6 +76,9 @@ impl<'a> Presenter<'a> {
     ) -> Self {
         let mut session = Session::new(root, binary_id, open);
         session.cache = Some(cache);
+        // What the rows and the class header beside them rest on: an
+        // annotation counts only where the export shows annotations.
+        session.annotations_shown.set(layers.annotations);
         // The function index names each row's function; without it (a
         // store that cannot hold one) the class layer is left out rather
         // than trying to build the index again for every row.
