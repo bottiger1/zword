@@ -1395,3 +1395,62 @@ fn a_name_several_functions_carry_is_neither_recorded_nor_used_to_leave_rows_out
         assert_eq!(refused["status"], "error", "{id}: {refused}");
     }
 }
+
+#[test]
+fn one_member_added_to_a_structure_is_one_shift_over_every_reader() {
+    let scratch = Scratch::new("bindiff-data-shifts");
+    let store = scratch.0.join("store");
+    let (base, field) = (
+        fixture("shifts_O2_base.elf"),
+        fixture("shifts_O2_field.elf"),
+    );
+    let reply = zword(&store, &["diff", &base, &field, "--view", "shifts"]);
+    // Partial only where a build's function index is (as for every view).
+    assert!(
+        reply["status"] == "complete" || reply["status"] == "partial",
+        "{reply}"
+    );
+    assert_eq!(reply["operand_pairs_read"], 6, "{reply}");
+    let top = &reply["rows"][0];
+    assert_eq!(top["kind"], "member_offset", "{reply}");
+    assert_eq!(top["delta"], "0x8", "{reply}");
+    assert_eq!(top["pairs"], 6, "{reply}");
+    assert_eq!(top["old_from"], "0x0", "{reply}");
+    assert_eq!(top["old_to"], "0x28", "{reply}");
+    let examples: Vec<&str> = top["examples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|example| example["old"]["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        examples.iter().all(|name| name.starts_with("record_")),
+        "{reply}"
+    );
+    // No other shift explains as many pairs.
+    for row in reply["rows"].as_array().unwrap().iter().skip(1) {
+        assert!(row["pairs"].as_u64().unwrap() < 6, "{reply}");
+    }
+    // Filtered by itself, no changed pair is left to read, and the reply
+    // says which filter left them out and how many there were.
+    let id = reply["diff_id"].as_str().unwrap().to_owned();
+    let filtered = zword(
+        &store,
+        &[
+            "diff",
+            &base,
+            &field,
+            "--view",
+            "shifts",
+            "--except-changed-in",
+            &id,
+        ],
+    );
+    assert_eq!(filtered["changed_pairs"], 0, "{filtered}");
+    assert_eq!(filtered["total"], 0, "{filtered}");
+    assert_eq!(filtered["filters"]["except_changed_in"], id, "{filtered}");
+    assert_eq!(
+        filtered["filters"]["changed_pairs_before_filters"], reply["changed_pairs"],
+        "{filtered}"
+    );
+}

@@ -31,7 +31,10 @@ pub(crate) struct DiffRequest {
     /// unmatched: groups of functions with several equally good
     /// candidates, never paired. pair: one matched pair named by function:
     /// changed blocks, calls, strings, constants and data places, and a
-    /// pseudocode line diff.
+    /// pseudocode line diff. shifts: what the operand changes of the
+    /// changed pairs have in common, one row per shift (a member offset,
+    /// call slot, stack offset or immediate moved by the same amount) with
+    /// how many pairs it explains.
     pub view: Option<String>,
     /// For view pair: a function name, or an address with 0x anywhere in
     /// the function, of the build side names.

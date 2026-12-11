@@ -106,3 +106,8 @@ for v in 0 1 2 3; do n=$(echo A S C S2 | cut -d' ' -f$((v+1)))
   gcc -fuse-ld=gold -Wl,--icf=all -Wl,--build-id=none /tmp/filters_1_$n.o /tmp/filters_2_$n.o -o filters_$n.elf
   rm -f /tmp/filters_1_$n.o /tmp/filters_2_$n.o
 done
+# A structure member added at the front, for the shifts view.
+for e in base field; do
+  zig cc -target x86_64-linux-none -O2 -fno-inline -fPIE -pie -nostdlib -ffreestanding -g0 -fno-sanitize=all \
+    -Wl,--build-id=none -DEDIT_$e -o shifts_O2_$e.elf shifts.c
+done
