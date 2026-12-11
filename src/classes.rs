@@ -234,6 +234,10 @@ pub struct ClassModel {
     /// An annotated size of the table's group may cover them
     /// ([`virtual_calls::annotated_vtable_class`]).
     pub extent_unknown: BTreeMap<u64, Vec<(u64, u64)>>,
+    /// Address points of the Itanium tables whose header and address
+    /// point lie inside an ELF `_ZTV` data symbol: that object is the
+    /// class's vtable group, so the table is one.
+    pub symbol_vtables: BTreeSet<u64>,
 }
 
 impl ClassModel {
@@ -253,6 +257,7 @@ impl ClassModel {
             unsupported: None,
             entered_elsewhere: None,
             extent_unknown: BTreeMap::new(),
+            symbol_vtables: BTreeSet::new(),
         }
     }
 
@@ -906,7 +911,38 @@ pub fn build(image: &Image, index: &FunctionIndex, refs: Option<&QuickRefs>) -> 
         model.entered_elsewhere = Some(found);
         model.extent_unknown = unknown;
     }
+    model.symbol_vtables = symbol_vtables(image, &model);
     model
+}
+
+/// [`ClassModel::symbol_vtables`]; empty when the symbols are not read
+/// whole.
+fn symbol_vtables(image: &Image, model: &ClassModel) -> BTreeSet<u64> {
+    let Ok((mut objects, false)) = image.elf_vtable_extents(MAX_OBJECTS) else {
+        return BTreeSet::new();
+    };
+    objects.retain(|&(_, _, whole)| whole);
+    objects.sort_unstable();
+    model
+        .vtables
+        .iter()
+        .filter(|table| {
+            let Some(header) = table.address.checked_sub(16) else {
+                return false;
+            };
+            table.source == Source::ItaniumRtti
+                && objects[..objects.partition_point(|&(start, ..)| start <= header)]
+                    .iter()
+                    .rev()
+                    .take(MAX_COVERING)
+                    .any(|&(start, size, _)| {
+                        start
+                            .checked_add(size)
+                            .is_some_and(|end| table.address < end)
+                    })
+        })
+        .map(|table| table.address)
+        .collect()
 }
 
 /// The end of the section (or segment) holding `address`: no table runs
@@ -1335,8 +1371,11 @@ fn entered_elsewhere(
     // nothing of the words before it. Slots past those known, or past the
     // section the table starts in, may be other data holding the
     // function: it is held by no proven table.
-    let mut objects = match image.elf_vtable_extents(MAX_OBJECTS) {
-        Ok((objects, false)) => objects,
+    let mut objects: Vec<(u64, u64)> = match image.elf_vtable_extents(MAX_OBJECTS) {
+        Ok((objects, false)) => objects
+            .into_iter()
+            .map(|(start, size, _)| (start, size))
+            .collect(),
         _ => Vec::new(),
     };
     objects.sort_unstable();

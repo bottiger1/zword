@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds groups.so, shaped.so, fakehdr.so, fakehdr-icf.so, lasthdr.so,
-# podbase.so, fakebase.so, fakebase-chain.so, fakebase-tilist.so and
-# fakebase-fold.so (x86-64 ELF: g++ 13.3, -O2 -fPIC, hidden visibility,
+# podbase.so, fakebase.so, fakebase-chain.so, fakebase-tilist.so,
+# fakebase-fold.so and fakebase-tilist-symbols.so (fakebase-tilist.so
+# before stripping) (x86-64 ELF: g++ 13.3, -O2 -fPIC, hidden visibility,
 # -ffunction-sections -fdata-sections, stripped; gold with --icf=all, but
 # the default linker for fakehdr.so and the fakebase builds other than
 # fakebase-fold.so) from groups.cpp, shaped.cpp, fakehdr.cpp, lasthdr.cpp,
@@ -29,4 +30,5 @@ build podbase podbase -fuse-ld=gold -Wl,--icf=all
 build fakebase fakebase
 build fakebase-chain fakebase -DCHAIN
 build fakebase-tilist fakebase -DTILIST
+cp "$tmp/fakebase-tilist.so" "$out/fakebase-tilist-symbols.so"
 build fakebase-fold fakebase -DFOLD -fuse-ld=gold -Wl,--icf=all

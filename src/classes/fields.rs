@@ -40,7 +40,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Value, json};
 
-use super::{ClassModel, virtual_calls};
+use super::{ClassModel, Source, virtual_calls};
 use crate::{
     decompile::{
         SourceLine,
@@ -129,6 +129,94 @@ pub(crate) struct Layout {
     /// Virtual bases (their offset is not fixed; their fields are not
     /// laid out).
     pub virtual_bases: Vec<String>,
+    /// The vtable pointers the class's tables may prove, by offset (see
+    /// [`vtable_proofs`]).
+    pub vtable_proofs: BTreeMap<i64, VtableProof>,
+}
+
+/// What shows that a class's objects hold a vtable pointer at an offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VtableProof {
+    /// A table the image proves is the class's places one there.
+    Proven,
+    /// Only Itanium tables whose extent the image does not show do, at
+    /// these address points: an annotated `_ZTV` size covering one proves
+    /// it given the annotation ([`annotated_vtables`]).
+    Tables(Vec<u64>),
+}
+
+/// The offsets at which every object of `class` (and of each class derived
+/// from it, whose `class` subobject is at its start) holds a vtable
+/// pointer, among the offsets of its vtables at the start or at a
+/// non-virtual base (`fixed`; a virtual base's offset differs in derived
+/// classes). Proven by an MSVC table read from a complete object locator
+/// (whose self RVA no other data holds) or an Itanium table inside the
+/// class's `_ZTV` symbol ([`ClassModel::symbol_vtables`]). An Itanium
+/// header found elsewhere may be other data shaped like one (an offset
+/// word and a `type_info` pointer), and a table found only from code or a
+/// symbol proves nothing.
+pub(crate) fn vtable_proofs(
+    model: &ClassModel,
+    class: usize,
+    fixed: &BTreeSet<i64>,
+) -> BTreeMap<i64, VtableProof> {
+    let mut proofs: BTreeMap<i64, VtableProof> = BTreeMap::new();
+    for &table in &model.classes[class].vtables {
+        let table = &model.vtables[table];
+        if table.class != Some(class) || !fixed.contains(&table.offset) {
+            continue;
+        }
+        let proven = match table.source {
+            Source::MsvcRtti => true,
+            Source::ItaniumRtti => model.symbol_vtables.contains(&table.address),
+            _ => continue,
+        };
+        let proof = proofs
+            .entry(table.offset)
+            .or_insert(VtableProof::Tables(Vec::new()));
+        match proof {
+            _ if proven => *proof = VtableProof::Proven,
+            VtableProof::Tables(tables) if tables.len() < MAX_VTABLE_PROOF_TABLES => {
+                tables.push(table.address)
+            }
+            _ => {}
+        }
+    }
+    proofs
+}
+
+/// Itanium tables at one offset checked against annotated sizes.
+const MAX_VTABLE_PROOF_TABLES: usize = 16;
+
+/// The offsets of `layout`'s vtable pointers that only an annotation
+/// proves: an annotated `_ZTV` group size (`vtable_size`) covering the
+/// header and address point of one of the tables there, when the answer
+/// shows annotations; with who stated it.
+pub(crate) fn annotated_vtables(session: &Session<'_>, layout: &Layout) -> BTreeMap<i64, String> {
+    let mut found = BTreeMap::new();
+    if !session.annotations_shown.get()
+        || !layout
+            .vtable_proofs
+            .values()
+            .any(|proof| matches!(proof, VtableProof::Tables(tables) if !tables.is_empty()))
+    {
+        return found;
+    }
+    let Ok(set) = crate::annotations::load(session.root, session.binary_id) else {
+        return found;
+    };
+    for (&offset, proof) in &layout.vtable_proofs {
+        let VtableProof::Tables(tables) = proof else {
+            continue;
+        };
+        if let Some(who) = tables
+            .iter()
+            .find_map(|&table| virtual_calls::annotated_group(&set, table))
+        {
+            found.insert(offset, who);
+        }
+    }
+    found
 }
 
 /// The size in bytes of an access spelled `spelling`.
@@ -1399,7 +1487,9 @@ impl Family {
                     .map(|&table| model.vtables[table].offset)
                     .filter(|offset| fixed.contains(offset))
                     .collect();
+                let vtable_proofs = vtable_proofs(model, class, &fixed);
                 Some(Arc::new(Layout {
+                    vtable_proofs,
                     struct_name: self.names[class].clone(),
                     class_name: model.classes[class].name.clone(),
                     fields: select(&accesses.set, &vtables),
@@ -1621,7 +1711,12 @@ fn postfix_follows(after: &str) -> bool {
 
 /// The definition lines of `layout` showing the fields at `used`, or every
 /// field when `full`.
-fn definition(layout: &Layout, used: &BTreeSet<usize>, full: bool) -> Vec<String> {
+fn definition(
+    layout: &Layout,
+    annotated: &BTreeMap<i64, String>,
+    used: &BTreeSet<usize>,
+    full: bool,
+) -> Vec<String> {
     let all: BTreeSet<usize>;
     let used = if full {
         all = (0..layout.fields.len()).collect();
@@ -1677,11 +1772,31 @@ fn definition(layout: &Layout, used: &BTreeSet<usize>, full: bool) -> Vec<String
             let space = if member.ty.ends_with('*') { "" } else { " " };
             format!("{}{space}{};", member.ty, member.name)
         };
-        let note = field
-            .note
-            .as_ref()
-            .map(|note| format!("  // {note}"))
-            .unwrap_or_default();
+        let vtable = field
+            .members
+            .first()
+            .is_some_and(|member| member.name.starts_with("vftable"));
+        let given = match (
+            layout.vtable_proofs.get(&field.offset),
+            annotated.get(&field.offset),
+        ) {
+            _ if !vtable => None,
+            (Some(VtableProof::Proven), _) => Some(":".to_owned()),
+            (_, Some(who)) => Some(format!(" given annotation {who}:")),
+            _ => None,
+        };
+        let proven = given.map(|given| {
+            format!(
+                "vtable pointer (proven{given} the RTTI of {} places one at {:#x})",
+                layout.class_name, field.offset
+            )
+        });
+        let note = match (proven, &field.note) {
+            (Some(proven), Some(note)) => format!("  // {proven}; {note}"),
+            (Some(proven), None) => format!("  // {proven}"),
+            (None, Some(note)) => format!("  // {note}"),
+            (None, None) => String::new(),
+        };
         if let [member] = field.members.as_slice() {
             lines.push(format!("    {}{note}", declare(member)));
         } else {
@@ -1956,7 +2071,8 @@ pub(super) fn apply(
     let full = FULL_DEFINITIONS.load(std::sync::atomic::Ordering::Relaxed);
     let mut lines_before = Vec::new();
     for (_, layout, used) in &classes {
-        lines_before.extend(definition(layout, used, full));
+        let annotated = annotated_vtables(session, layout);
+        lines_before.extend(definition(layout, &annotated, used, full));
     }
     let mut value = match this_layout {
         Some((layout, used)) => json!({
@@ -2426,7 +2542,8 @@ pub(crate) fn class_header(session: &Session<'_>) -> Option<Vec<String>> {
         }
         structs.insert(layout.struct_name.clone());
         bodies.push(String::new());
-        bodies.extend(definition(&layout, &BTreeSet::new(), true));
+        let annotated = annotated_vtables(session, &layout);
+        bodies.extend(definition(&layout, &annotated, &BTreeSet::new(), true));
     }
     let mut lines = vec![
         "// Class structures inferred by zword from the loads and stores each class's methods \
@@ -2679,6 +2796,7 @@ mod tests {
             functions: 2,
             bases: vec![("Animal".to_owned(), 0)],
             virtual_bases: Vec::new(),
+            vtable_proofs: BTreeMap::from([(0, VtableProof::Proven)]),
         };
         let text = |offset: i64, spelling: &str, address: bool| {
             access_text(
@@ -2710,19 +2828,19 @@ mod tests {
         );
         let used = BTreeSet::from([0, 2]);
         assert_eq!(
-            definition(&layout, &used, false),
+            definition(&layout, &BTreeMap::new(), &used, false),
             vec![
                 "// Class_Dog: Dog (inferred from the accesses through `this` of 2 functions; \
                  fields this function uses, 3 known; bases: Animal at 0x0)",
                 "struct Class_Dog {",
-                "    void *vftable;",
+                "    void *vftable;  // vtable pointer (proven: the RTTI of Dog places one at 0x0)",
                 "    uint8_t pad_8[8];",
                 "    uint64_t field_10;",
                 "};",
             ]
         );
         assert_eq!(
-            definition(&layout, &BTreeSet::new(), false)[1..],
+            definition(&layout, &BTreeMap::new(), &BTreeSet::new(), false)[1..],
             ["struct Class_Dog;"]
         );
     }

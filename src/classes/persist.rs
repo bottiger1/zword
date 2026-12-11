@@ -46,7 +46,7 @@ use crate::store;
 
 /// Version of the model's content: bump when [`super::build`] or anything
 /// it reads changes what it computes.
-pub const MODEL_VERSION: u32 = 5;
+pub const MODEL_VERSION: u32 = 6;
 /// Version of a function's virtual-call record: bump when
 /// [`super::virtual_calls`] or the rows `present` renders change.
 pub const CALLS_VERSION: u32 = 7;
@@ -360,6 +360,7 @@ struct StoredModel {
     entered_elsewhere: Option<Vec<u64>>,
     /// `(function, [(table, slot address)])`.
     extent_unknown: Vec<(u64, Vec<(u64, u64)>)>,
+    symbol_vtables: Vec<u64>,
 }
 
 fn abi_name(abi: Abi) -> &'static str {
@@ -468,6 +469,7 @@ fn to_stored(binary_id: &str, index_id: &str, with_refs: bool, model: &ClassMode
             .iter()
             .map(|(function, slots)| (*function, slots.clone()))
             .collect(),
+        symbol_vtables: model.symbol_vtables.iter().copied().collect(),
     }
 }
 
@@ -598,6 +600,10 @@ fn from_stored(stored: StoredModel) -> Result<ClassModel> {
                 .all(|(_, slots)| slots.len() <= super::MAX_UNKNOWN_SLOTS),
         "too many slots of unknown extent"
     );
+    ensure!(
+        stored.symbol_vtables.len() <= MAX_LIST,
+        "too many tables inside vtable symbols"
+    );
     let mut model = ClassModel {
         format: stored.image_format,
         architecture: stored.architecture,
@@ -620,6 +626,7 @@ fn from_stored(stored: StoredModel) -> Result<ClassModel> {
             .entered_elsewhere
             .map(|list| list.into_iter().collect()),
         extent_unknown: stored.extent_unknown.into_iter().collect(),
+        symbol_vtables: stored.symbol_vtables.into_iter().collect(),
     };
     // The lookups are functions of the classes and tables (the last step
     // of building, which leaves a built model as it is).
@@ -927,6 +934,7 @@ mod tests {
             unsupported: None,
             entered_elsewhere: None,
             extent_unknown: Default::default(),
+            symbol_vtables: Default::default(),
         };
         model.finish();
         model
