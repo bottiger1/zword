@@ -3887,7 +3887,8 @@ fn read_only_float_arguments_print_as_literals() {
     let rows = sweep_export(&cold, "store", "rows.tsv", true);
     let text = |address: &str| complete_row(&rows, "calls.dll", address);
     for (address, line) in [
-        ("0x1800010f0", "/*double*/ 0.25 /* 0x180002010 */)"),
+        // The jump hands R8 and R9 on as the function received them.
+        ("0x1800010f0", "/*double*/ 0.25 /* 0x180002010 */, ?)"),
         (
             "0x180001130",
             "sub_180001110(/*xmm0*/ xmm0, /*double*/ 3.0 /* 0x180002018 */)",
@@ -4148,7 +4149,21 @@ fn guarded_dispatches_in_compiler_shapes_print_as_switches() {
             assert!(!row.2.contains("switch ("), "{file} {address}: {}", row.2);
             assert!(row.2.contains("__jump"), "{file} {address}: {}", row.2);
         }
-        let text = complete_row(&rows, file, devirt);
+        // Under Microsoft x64 the function never uses the RDX it hands on
+        // as an integer, so XMM1 may hold the second argument instead: a
+        // call through a pointer cannot tell, and the row is partial.
+        let row = rows.iter().find(|row| row.0 == devirt).unwrap();
+        assert_eq!(
+            row.1,
+            if file == "sw.dll" {
+                "partial"
+            } else {
+                "complete"
+            },
+            "{file} {devirt}: {}",
+            row.2
+        );
+        let text = row.2.clone();
         assert!(text.contains("/* tail call */"), "{file} {devirt}: {text}");
         assert!(!text.contains("__jump"), "{file} {devirt}: {text}");
         // The whole register the table is indexed with is the compared low
@@ -6075,7 +6090,7 @@ fn sweep_export_rows_show_what_decompile_shows() {
     assert_eq!(shown, verbose);
     let use_shape = text(&shown_quiet, "0x31c0");
     assert!(
-        use_shape.starts_with("uint32_t use_shape(Shape const* rdi) {\n")
+        use_shape.contains("\nuint32_t use_shape(Shape const* rdi) {\n")
             && use_shape.contains(
                 "uint32_t v1 = (**(uint64_t*)(*rdi + 0x10))(?);  // virtual: Shape::slot_2, \
                  overridden in"

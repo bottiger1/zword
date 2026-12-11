@@ -1958,16 +1958,21 @@ fn dropped_stack_arguments(
 }
 
 /// Calls of a function whose prototype is not known (an import, a PLT
-/// entry of a function the image does not define, or, under System V, a
-/// call through a pointer) that may take a floating-point argument this function received
+/// entry of a function the image does not define, a call through a
+/// pointer) that may take a floating-point argument this function received
 /// and hands on untouched: the call shows the integer arguments its
 /// registers give, and nothing shows whether the XMM register of a
 /// position also holds one. Microsoft x64: the XMM register of a position
 /// still holds what the function received, and the position's integer
-/// argument is either this function's own entry value, which the function
-/// only hands on, or what an earlier call was handed in that register and
-/// left there while the function never uses its own entry value of the
-/// position as an integer. System V: XMM0 still holds what the function
+/// argument is this function's own entry value, which the function only
+/// hands on; or, while the function never uses its own entry value of the
+/// position as an integer, a value its code uses for a purpose of its own
+/// (a shift count) or what an earlier call was handed in that register and
+/// left there. Past the
+/// positions shown, the first call leaves the XMM register of each as the
+/// function received it: the function is partial where it reads that
+/// register as a number itself, and the call is otherwise
+/// `RecoveredCall::float_unshown`. System V: XMM0 still holds what the function
 /// received (no call can come before this one, and the function does not
 /// write it) and the call shows no XMM argument; the function is partial
 /// only where it reads the entry value of an XMM register as a number
@@ -2070,7 +2075,7 @@ fn unknown_float_passthroughs(
             || call.prototyped
             || !(call.import.is_some()
                 || address.is_some_and(|address| callees.unbound_import(address))
-                || (address.is_none() && convention == CallConvention::SysvAmd64))
+                || address.is_none())
         {
             continue;
         }
@@ -2086,8 +2091,58 @@ fn unknown_float_passthroughs(
                 .iter()
                 .any(|arg| matches!(arg.place, calls::ArgPlace::Register(shown) if shown == var))
         };
+        // No other call comes before this one on any path.
+        let first = || {
+            let reach = reaching(*block);
+            sites.iter().all(|(other, other_position, _, other_call)| {
+                std::ptr::eq(*other_call, *call)
+                    || !(reach[*other as usize]
+                        || (*other == *block
+                            && match (other_position, position) {
+                                (Some(a), Some(b)) => a < b,
+                                (Some(_), None) => true,
+                                _ => false,
+                            }))
+            })
+        };
+        // Whether the function reads the entry value of XMM `index` as a
+        // number (`callee_reads::FLOAT_READS_SHIFT`): it received a float
+        // there.
+        let reads_float = |index: usize| {
+            callees
+                .argument_reads(function.entry, convention)
+                .is_some_and(|reads| {
+                    (reads >> super::callee_reads::FLOAT_READS_SHIFT) & (1 << index) != 0
+                })
+        };
+        let integers = ["rcx", "rdx", "r8", "r9"];
         let found = match convention {
-            CallConvention::MicrosoftX64 => ["rcx", "rdx", "r8", "r9"]
+            // Past the positions shown, an XMM register still holding what
+            // the function received may be an argument too: the call is
+            // the first, so nothing has changed it. The text says the call
+            // may take one (`RecoveredCall::float_unshown`), and the
+            // function is partial when it read that register as a number.
+            CallConvention::MicrosoftX64
+                if call.args.len() < 4
+                    && first()
+                    && (call.args.len()..4).any(|index| {
+                        let kept = var_of(&format!("xmm{index}")).is_none_or(|xmm| {
+                            at_call(xmm).is_none_or(|value| {
+                                matches!(function.value(value).op, Op::LiveIn(held) if held == xmm)
+                            })
+                        });
+                        let shown = var_of(integers[index]).is_some_and(shows);
+                        kept && !shown && {
+                            if !reads_float(index) {
+                                unshown.push(call.instruction);
+                            }
+                            reads_float(index)
+                        }
+                    }) =>
+            {
+                true
+            }
+            CallConvention::MicrosoftX64 => integers
                 .iter()
                 .enumerate()
                 .take(call.args.len().min(4))
@@ -2139,9 +2194,22 @@ fn unknown_float_passthroughs(
                                     || unused(id as hir::ValueId)
                             })
                     };
+                    // A value the function's code uses for a purpose of
+                    // its own (a shift count, a loop counter), while the
+                    // function never uses its own entry value of the
+                    // position as an integer: the register may be left
+                    // over from that use.
+                    let reused = || {
+                        at_call(int).is_some_and(used)
+                            && function.values.iter().enumerate().all(|(id, entry)| {
+                                !matches!(entry.op, Op::LiveIn(held) if held == int)
+                                    || unused(id as hir::ValueId)
+                            })
+                    };
                     shows(int)
                         && float_kept
-                        && (handed.is_some_and(unused) || (handed.is_none() && left_over()))
+                        && (handed.is_some_and(unused)
+                            || (handed.is_none() && (reused() || left_over())))
                 }),
             CallConvention::SysvAmd64 => {
                 let kept = var_of("xmm0").is_none_or(|xmm0| {
@@ -2149,18 +2217,7 @@ fn unknown_float_passthroughs(
                         matches!(function.value(value).op, Op::LiveIn(held) if held == xmm0)
                     })
                 });
-                // No other call comes before this one on any path.
-                let reach = reaching(*block);
-                let first = sites.iter().all(|(other, other_position, _, other_call)| {
-                    std::ptr::eq(*other_call, *call)
-                        || !(reach[*other as usize]
-                            || (*other == *block
-                                && match (other_position, position) {
-                                    (Some(a), Some(b)) => a < b,
-                                    (Some(_), None) => true,
-                                    _ => false,
-                                }))
-                });
+                let first = first();
                 let float_shown = call.args.iter().any(|arg| {
                     arg.float.is_some()
                         || matches!(arg.place, calls::ArgPlace::Register(var) if function.var_name(var).starts_with("xmm"))

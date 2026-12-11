@@ -2368,6 +2368,61 @@ fn a_callee_that_hands_its_stack_on_to_an_unknown_destination_takes_the_stored_s
     assert!(printed.contains(", 7, 8)"), "{printed}");
 }
 
+#[test]
+fn a_slot_stored_for_an_earlier_call_may_reach_a_destination_handed_the_stack() {
+    let dropped = |output: &crate::decompile::pipeline::Output| {
+        output.decompilation.unknowns.iter().any(|unknown| {
+            unknown
+                .reason
+                .starts_with("stack argument of a call is not rendered")
+        })
+    };
+    // k(a, b, c, d, 5, 6) at 0x8000, then sub_9000(1, 2, 3, 4) with no
+    // store of its own: the destination 0x9000 hands its stack on to may
+    // take the 5 and 6 still in the slots.
+    let ir = |stores: bool| {
+        let mut effects = vec![adjust("rsp", -0x38)];
+        if stores {
+            effects.extend([
+                store(based("rsp", 0x20), constant(5)),
+                store(based("rsp", 0x28), constant(6)),
+            ]);
+        }
+        effects.extend([
+            Effect::AbiCall {
+                target: ControlTarget::Direct { address: 0x8000 },
+                convention: CallConvention::MicrosoftX64,
+                link_address: None,
+                go_evidence: None,
+            },
+            set("r9", 4),
+            set("r8", 3),
+            set("rdx", 2),
+            set("rcx", 1),
+            call(CallConvention::MicrosoftX64, None),
+            adjust("rsp", 0x38),
+            ret(),
+        ]);
+        program(effects)
+    };
+    let output = native_with(ir(true), "pe", &HandsOn);
+    assert!(dropped(&output), "{}", text(&output));
+    // Nothing stored for the earlier call: no value of this function is
+    // left in a slot.
+    let output = native_with(ir(false), "pe", &HandsOn);
+    assert!(!dropped(&output), "{}", text(&output));
+    // A callee whose stack reads are known takes none of them.
+    let output = native_with(
+        ir(true),
+        "pe",
+        &StackReads {
+            stack: 0,
+            registers: 0b1111,
+        },
+    );
+    assert!(!dropped(&output), "{}", text(&output));
+}
+
 /// A source that answers which stack parameters the function at 0x9000
 /// loads (`stack`) and may load more than the low 32 bits of (`wide`).
 struct Widths {
@@ -3099,6 +3154,143 @@ fn a_register_an_earlier_call_kept_may_stand_where_a_received_float_is_handed_on
     // A loc that may change RCX leaves nothing the call shows there.
     let output = decompiled(ir(false), &["xmm0"]);
     assert!(float_passthroughs(&output).is_empty(), "{}", text(&output));
+}
+
+#[test]
+fn a_received_float_under_an_integer_the_function_uses_for_itself_may_be_handed_on() {
+    // f(x, b, s) { return g(x, b << s); } with x a double: RCX holds the
+    // shift count at the call, which f computed for the shift, and XMM0
+    // is untouched: the first argument may be XMM0.
+    let ir = |uses_rcx: bool| {
+        let mut effects = Vec::new();
+        if uses_rcx {
+            effects.push(store(based("rsp", 8), read("rcx")));
+        }
+        effects.extend([
+            write("rcx", add(read("r8"), constant(1))),
+            write("rdx", add(read("rdx"), read("rcx"))),
+            call(CallConvention::MicrosoftX64, None),
+            ret(),
+        ]);
+        program(effects)
+    };
+    let output = native_with(ir(false), "pe", &Unbound(false));
+    assert_eq!(
+        float_passthroughs(&output),
+        vec![Some(0x1002)],
+        "{}",
+        text(&output)
+    );
+    // f uses RCX's entry value itself: it received an integer there.
+    let output = native_with(ir(true), "pe", &Unbound(false));
+    assert!(float_passthroughs(&output).is_empty(), "{}", text(&output));
+}
+
+#[test]
+fn a_win64_call_through_a_pointer_may_take_a_received_float() {
+    const CLAUSE: &str = "a call of a function with no known prototype may also take floating-point arguments this function received";
+    let through_rax = || Effect::AbiCall {
+        target: ControlTarget::Indirect { value: read("rax") },
+        convention: CallConvention::MicrosoftX64,
+        link_address: None,
+        go_evidence: None,
+    };
+    // f(x, b) { g(x, b + 1); } through a pointer: RCX only reaches the
+    // call, and XMM0 is untouched.
+    let output = native_with(
+        program(vec![
+            write("rdx", add(read("rdx"), constant(1))),
+            through_rax(),
+            ret(),
+        ]),
+        "pe",
+        &UnboundFloats(0),
+    );
+    assert_eq!(
+        float_passthroughs(&output),
+        vec![Some(0x1001)],
+        "{}",
+        text(&output)
+    );
+    // f(b, x) { g(b + 1, x); }: XMM1 is past the positions shown. The
+    // text says the call may take it; the function is partial where it
+    // reads XMM1 as a number itself.
+    let second = |reads: u32| {
+        native_with(
+            program(vec![
+                write("rcx", add(read("rcx"), constant(1))),
+                through_rax(),
+                ret(),
+            ]),
+            "pe",
+            &UnboundFloats(reads),
+        )
+    };
+    let output = second(0);
+    let printed = text(&output);
+    assert!(float_passthroughs(&output).is_empty(), "{printed}");
+    assert!(printed.contains(CLAUSE), "{printed}");
+    let output = second(0b10);
+    assert_eq!(
+        float_passthroughs(&output),
+        vec![Some(0x1001)],
+        "{}",
+        text(&output)
+    );
+    // After an earlier call the XMM registers hold nothing received.
+    let output = native_with(
+        program(vec![
+            call(CallConvention::MicrosoftX64, None),
+            write("rcx", constant(1)),
+            through_rax(),
+            ret(),
+        ]),
+        "pe",
+        &UnboundFloats(0b10),
+    );
+    let printed = text(&output);
+    assert!(float_passthroughs(&output).is_empty(), "{printed}");
+}
+
+#[test]
+fn a_jump_to_an_unknown_destination_may_take_what_the_function_received() {
+    const CLAUSE: &str = "a call shown with `(?)` may take arguments this function received";
+    // jmp [0x5000]: a code pointer.
+    let jump = |mut effects: Vec<Effect>| {
+        use crate::decompile::ssa_build::tests::{block, function};
+        effects.push(Effect::Branch {
+            target: ControlTarget::Indirect {
+                value: load(absolute(0x5000)),
+            },
+            condition: None,
+        });
+        text(&crate::decompile::pipeline::native(
+            function(vec![block(0, &[], effects)]),
+            Some(side("pe", "x86_64")),
+            crate::decompile::profile::with_explicit_call_arguments(
+                crate::decompile::profile::native(),
+            ),
+            &crate::decompile::ssa_build::BuildOptions {
+                call_results: true,
+                ..Default::default()
+            },
+            &NoCallees,
+        ))
+    };
+    // f(a, b, c, d) { return g(a, b + 1, c, d); } through a pointer: R8
+    // and R9 still hold what f received.
+    let printed = jump(vec![write("rdx", add(read("rdx"), constant(1)))]);
+    assert!(printed.contains("(rcx, rdx + 1, ?)"), "{printed}");
+    assert!(printed.contains(CLAUSE), "{printed}");
+    // Every register position set: the stack arguments f received go on
+    // with them.
+    let printed = jump(vec![
+        set("rcx", 1),
+        set("rdx", 2),
+        set("r8", 3),
+        set("r9", 4),
+    ]);
+    assert!(printed.contains("(1, 2, 3, 4, ?)"), "{printed}");
 }
 
 fn pe_tail_jump_alone() -> FunctionIr {
