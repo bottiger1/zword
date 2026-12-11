@@ -5262,7 +5262,7 @@ fn finish(function: &Function, mut tree: Tree, structured: bool) -> Tree {
         );
         tree.stats.gotos = tree.stats.gotos.saturating_sub(folded + broken);
     }
-    super::loop_tests::tested(&mut tree.nodes);
+    super::loop_tests::tested(&mut tree.nodes, &tree.label_used);
     let made = std::mem::take(&mut tree.goto_records);
     tree.goto_causes = kept_causes(&tree.nodes, made);
     tree

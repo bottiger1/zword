@@ -19,7 +19,9 @@
 //! the other arm when the `break` is in the `else`, goes first in the body.
 //!
 //! The second holds when no `continue` of the loop is in `B`: in a
-//! `do`/`while` it would run the test, in `while (true)` it skips it. When
+//! `do`/`while` it would run the test, in `while (true)` it skips it.
+//! Nodes after the test that do nothing (a label no jump names, a memory
+//! join) run before it instead. When
 //! the `break` follows copies into the variables of what comes after the
 //! loop (`if (c) { v = x; break; }`) and no other `break` leaves the loop,
 //! the copies run after the loop instead: the test failing is then the
@@ -30,25 +32,34 @@
 use super::emit::{Cond, MAX_NESTING, Node, Stmt};
 
 /// Rewrite every `while (true)` of the tree that has one of the shapes.
-pub(super) fn tested(nodes: &mut Vec<Node>) {
-    rewrite(nodes, &|_| false, 0);
+pub(super) fn tested(nodes: &mut Vec<Node>, label_used: &[bool]) {
+    rewrite(nodes, label_used, &|_| false, 0);
 }
 
 /// [`tested`] once the printer's plan is known: a statement `quiet` says
 /// prints nothing of its own (a call folded into the test that reads it,
 /// or one left out) may stand before the test too. It runs in the
 /// prelude, before each test, as it did at the top of each iteration.
-pub(super) fn tested_with(nodes: &mut Vec<Node>, quiet: &dyn Fn(&Stmt) -> bool) {
-    rewrite(nodes, quiet, 0);
+pub(super) fn tested_with(
+    nodes: &mut Vec<Node>,
+    label_used: &[bool],
+    quiet: &dyn Fn(&Stmt) -> bool,
+) {
+    rewrite(nodes, label_used, quiet, 0);
 }
 
 /// Whether [`tested_with`] would rewrite a loop of the tree into a
 /// `while`.
-pub(super) fn testable(nodes: &[Node], quiet: &dyn Fn(&Stmt) -> bool) -> bool {
-    testable_in(nodes, quiet, 0)
+pub(super) fn testable(nodes: &[Node], label_used: &[bool], quiet: &dyn Fn(&Stmt) -> bool) -> bool {
+    testable_in(nodes, label_used, quiet, 0)
 }
 
-fn testable_in(nodes: &[Node], quiet: &dyn Fn(&Stmt) -> bool, depth: usize) -> bool {
+fn testable_in(
+    nodes: &[Node],
+    label_used: &[bool],
+    quiet: &dyn Fn(&Stmt) -> bool,
+    depth: usize,
+) -> bool {
     if depth > MAX_NESTING {
         return false;
     }
@@ -58,30 +69,35 @@ fn testable_in(nodes: &[Node], quiet: &dyn Fn(&Stmt) -> bool, depth: usize) -> b
                 .find(|node| !silent(node, quiet))
                 .is_some_and(|node| {
                     matches!(node, Node::If { then_, else_, .. }
-                        if is_break(then_) || is_break(else_))
+                        if lone_break(then_, label_used).is_some() || lone_break(else_, label_used).is_some())
                 })
-                || testable_in(body, quiet, depth + 1)
+                || testable_in(body, label_used, quiet, depth + 1)
         }
         Node::If { then_, else_, .. } => {
-            testable_in(then_, quiet, depth + 1) || testable_in(else_, quiet, depth + 1)
+            testable_in(then_, label_used, quiet, depth + 1) || testable_in(else_, label_used, quiet, depth + 1)
         }
         Node::While { prelude, body, .. } => {
-            testable_in(prelude, quiet, depth + 1) || testable_in(body, quiet, depth + 1)
+            testable_in(prelude, label_used, quiet, depth + 1) || testable_in(body, label_used, quiet, depth + 1)
         }
-        Node::DoWhile { body, .. } | Node::Once { body } => testable_in(body, quiet, depth + 1),
+        Node::DoWhile { body, .. } | Node::Once { body } => testable_in(body, label_used, quiet, depth + 1),
         Node::Switch { cases, default, .. } => {
             cases
                 .iter()
-                .any(|case| testable_in(&case.body, quiet, depth + 1))
+                .any(|case| testable_in(&case.body, label_used, quiet, depth + 1))
                 || default
                     .as_deref()
-                    .is_some_and(|default| testable_in(default, quiet, depth + 1))
+                    .is_some_and(|default| testable_in(default, label_used, quiet, depth + 1))
         }
         _ => false,
     })
 }
 
-fn rewrite(nodes: &mut Vec<Node>, quiet: &dyn Fn(&Stmt) -> bool, depth: usize) {
+fn rewrite(
+    nodes: &mut Vec<Node>,
+    label_used: &[bool],
+    quiet: &dyn Fn(&Stmt) -> bool,
+    depth: usize,
+) {
     if depth > MAX_NESTING {
         return;
     }
@@ -89,31 +105,32 @@ fn rewrite(nodes: &mut Vec<Node>, quiet: &dyn Fn(&Stmt) -> bool, depth: usize) {
     while index < nodes.len() {
         let mut after = Vec::new();
         if let Node::Loop { header, body } = &mut nodes[index] {
-            if let Some(replaced) = top_tested(*header, body, quiet) {
+            if let Some((replaced, labels)) = top_tested(*header, body, label_used, quiet) {
                 nodes[index] = replaced;
-            } else if let Some((replaced, copies)) = bottom_tested(body) {
+                after = labels;
+            } else if let Some((replaced, copies)) = bottom_tested(body, label_used) {
                 nodes[index] = replaced;
                 after = copies;
             }
         }
         match &mut nodes[index] {
             Node::If { then_, else_, .. } => {
-                rewrite(then_, quiet, depth + 1);
-                rewrite(else_, quiet, depth + 1);
+                rewrite(then_, label_used, quiet, depth + 1);
+                rewrite(else_, label_used, quiet, depth + 1);
             }
             Node::While { prelude, body, .. } => {
-                rewrite(prelude, quiet, depth + 1);
-                rewrite(body, quiet, depth + 1);
+                rewrite(prelude, label_used, quiet, depth + 1);
+                rewrite(body, label_used, quiet, depth + 1);
             }
             Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
-                rewrite(body, quiet, depth + 1)
+                rewrite(body, label_used, quiet, depth + 1)
             }
             Node::Switch { cases, default, .. } => {
                 for case in cases {
-                    rewrite(&mut case.body, quiet, depth + 1);
+                    rewrite(&mut case.body, label_used, quiet, depth + 1);
                 }
                 if let Some(default) = default {
-                    rewrite(default, quiet, depth + 1);
+                    rewrite(default, label_used, quiet, depth + 1);
                 }
             }
             _ => {}
@@ -134,12 +151,31 @@ fn silent(node: &Node, quiet: &dyn Fn(&Stmt) -> bool) -> bool {
     }
 }
 
-fn is_break(nodes: &[Node]) -> bool {
-    matches!(nodes, [Node::Break { .. }])
+/// The labels before a lone `break` that no jump names, when `nodes` is
+/// such a `break`.
+fn lone_break<'n>(nodes: &'n [Node], label_used: &[bool]) -> Option<&'n [Node]> {
+    let (Node::Break { .. }, labels) = nodes.split_last()? else {
+        return None;
+    };
+    labels
+        .iter()
+        .all(|node| matches!(node, Node::Label(block) if !used(label_used, *block)))
+        .then_some(labels)
+}
+
+/// Whether a jump names a block's label; a block the list does not cover
+/// counts as named.
+fn used(label_used: &[bool], block: u32) -> bool {
+    label_used.get(block as usize).copied().unwrap_or(true)
 }
 
 /// `while (true) { prelude; if (c) break; B }` as `prelude; while (!c) { B }`.
-fn top_tested(header: u32, body: &mut Vec<Node>, quiet: &dyn Fn(&Stmt) -> bool) -> Option<Node> {
+fn top_tested(
+    header: u32,
+    body: &mut Vec<Node>,
+    label_used: &[bool],
+    quiet: &dyn Fn(&Stmt) -> bool,
+) -> Option<(Node, Vec<Node>)> {
     let at = body.iter().position(|node| !silent(node, quiet))?;
     let Node::If {
         cond, then_, else_, ..
@@ -147,37 +183,48 @@ fn top_tested(header: u32, body: &mut Vec<Node>, quiet: &dyn Fn(&Stmt) -> bool) 
     else {
         return None;
     };
-    let (cond, first) = if is_break(then_) {
+    let (cond, first, labels) = if let Some(labels) = lone_break(then_, label_used) {
         (
             Cond {
                 value: cond.value,
                 negate: !cond.negate,
             },
             else_,
+            labels,
         )
-    } else if is_break(else_) {
-        (*cond, then_)
     } else {
-        return None;
+        (*cond, then_, lone_break(else_, label_used)?)
     };
     let first = first.clone();
+    let labels = labels.to_vec();
     let rest = body.split_off(at + 1);
     body.truncate(at);
     let prelude = std::mem::take(body);
     let mut inner = first;
     inner.extend(rest);
-    Some(Node::While {
-        header,
-        prelude,
-        cond,
-        body: inner,
-    })
+    Some((
+        Node::While {
+            header,
+            prelude,
+            cond,
+            body: inner,
+        },
+        labels,
+    ))
 }
 
 /// `while (true) { B if (c) { copies; break; } }` as
 /// `do { B } while (!c); copies`.
-fn bottom_tested(body: &mut Vec<Node>) -> Option<(Node, Vec<Node>)> {
-    let (last, rest) = body.split_last()?;
+fn bottom_tested(body: &mut Vec<Node>, label_used: &[bool]) -> Option<(Node, Vec<Node>)> {
+    // Nodes after the test that do nothing (a label no jump names, a
+    // memory join) run before it instead.
+    let at = body.iter().rposition(|node| match node {
+        Node::Label(block) => used(label_used, *block),
+        Node::Stmt(Stmt::MemJoin { .. }) => false,
+        _ => true,
+    })?;
+    let rest = &body[..at];
+    let last = &body[at];
     let Node::If {
         block,
         cond,
@@ -194,15 +241,16 @@ fn bottom_tested(body: &mut Vec<Node>) -> Option<(Node, Vec<Node>)> {
         return None;
     };
     if !copies.iter().all(|node| {
-        matches!(
-            node,
-            Node::Stmt(
-                Stmt::Copy { .. }
-                    | Stmt::Move { .. }
-                    | Stmt::MemJoin { .. }
-                    | Stmt::HiddenSave { .. }
+        matches!(node, Node::Label(block) if !used(label_used, *block))
+            || matches!(
+                node,
+                Node::Stmt(
+                    Stmt::Copy { .. }
+                        | Stmt::Move { .. }
+                        | Stmt::MemJoin { .. }
+                        | Stmt::HiddenSave { .. }
+                )
             )
-        )
     }) {
         return None;
     }
@@ -215,7 +263,7 @@ fn bottom_tested(body: &mut Vec<Node>) -> Option<(Node, Vec<Node>)> {
         value: cond.value,
         negate: !cond.negate,
     };
-    body.pop();
+    body.remove(at);
     let body = std::mem::take(body);
     Some((Node::DoWhile { latch, body, cond }, copies))
 }
@@ -282,7 +330,7 @@ mod tests {
                 effect(5),
             ],
         }];
-        tested(&mut nodes);
+        tested(&mut nodes, &[]);
         assert_eq!(
             nodes,
             vec![Node::While {
@@ -305,7 +353,7 @@ mod tests {
             body: body.clone(),
         }];
         // The trailing test still makes a do/while.
-        tested(&mut nodes);
+        tested(&mut nodes, &[]);
         assert!(matches!(&nodes[..], [Node::DoWhile { body: b, .. }] if b == &body[..1]));
         let mut nodes = vec![Node::Loop {
             header: 1,
@@ -315,7 +363,7 @@ mod tests {
                 effect(4),
             ],
         }];
-        tested(&mut nodes);
+        tested(&mut nodes, &[]);
         assert!(matches!(&nodes[..], [Node::Loop { .. }]));
     }
 
@@ -332,7 +380,7 @@ mod tests {
             },
             effect(8),
         ];
-        tested(&mut nodes);
+        tested(&mut nodes, &[]);
         assert_eq!(
             nodes,
             vec![
@@ -366,7 +414,7 @@ mod tests {
                     test(3, then_, vec![]),
                 ],
             }];
-            tested(&mut nodes);
+            tested(&mut nodes, &[]);
             assert!(matches!(&nodes[..], [Node::Loop { .. }]), "{inner:?}");
         }
         // A continue inside a once block still continues the loop.
@@ -379,7 +427,7 @@ mod tests {
                 test(3, vec![Node::Break { block: 7 }], vec![]),
             ],
         }];
-        tested(&mut nodes);
+        tested(&mut nodes, &[]);
         assert!(matches!(&nodes[..], [Node::Loop { .. }]));
     }
 
@@ -396,11 +444,11 @@ mod tests {
         };
         let folded = |statement: &Stmt| matches!(statement, Stmt::Effect { value: 2, .. });
         let mut nodes = vec![loop_()];
-        tested(&mut nodes);
-        assert!(!testable(&nodes, &|_| false));
+        tested(&mut nodes, &[]);
+        assert!(!testable(&nodes, &[], &|_| false));
         assert!(matches!(&nodes[..], [Node::Loop { .. }]));
-        assert!(testable(&nodes, &folded));
-        tested_with(&mut nodes, &folded);
+        assert!(testable(&nodes, &[], &folded));
+        tested_with(&mut nodes, &[], &folded);
         assert_eq!(
             nodes,
             vec![Node::While {
@@ -413,5 +461,74 @@ mod tests {
                 body: vec![effect(5)],
             }]
         );
+    }
+
+    #[test]
+    fn nodes_that_do_nothing_after_the_bottom_test_run_before_it() {
+        let loop_ = || Node::Loop {
+            header: 1,
+            body: vec![
+                effect(2),
+                test(3, vec![Node::Break { block: 7 }], vec![]),
+                Node::Label(4),
+                Node::Stmt(Stmt::MemJoin { phi: 5 }),
+            ],
+        };
+        let mut label_used = vec![false; 8];
+        let mut nodes = vec![loop_()];
+        tested(&mut nodes, &label_used);
+        assert_eq!(
+            nodes,
+            vec![Node::DoWhile {
+                latch: 7,
+                body: vec![
+                    effect(2),
+                    Node::Label(4),
+                    Node::Stmt(Stmt::MemJoin { phi: 5 })
+                ],
+                cond: Cond {
+                    value: 3,
+                    negate: true
+                },
+            }]
+        );
+        // A label a jump names after the test would be reached past it.
+        label_used[4] = true;
+        let mut nodes = vec![loop_()];
+        tested(&mut nodes, &label_used);
+        assert!(matches!(&nodes[..], [Node::Loop { .. }]));
+    }
+
+    #[test]
+    fn a_label_no_jump_names_before_the_break_follows_the_loop() {
+        let label_used = vec![false; 8];
+        let mut nodes = vec![Node::Loop {
+            header: 1,
+            body: vec![
+                test(3, vec![Node::Label(6), Node::Break { block: 6 }], vec![]),
+                effect(5),
+            ],
+        }];
+        tested(&mut nodes, &label_used);
+        assert!(matches!(&nodes[..], [Node::While { .. }, Node::Label(6)]));
+        let mut nodes = vec![Node::Loop {
+            header: 1,
+            body: vec![
+                effect(5),
+                test(3, vec![Node::Label(6), Node::Break { block: 6 }], vec![]),
+            ],
+        }];
+        tested(&mut nodes, &label_used);
+        assert!(matches!(&nodes[..], [Node::DoWhile { .. }, Node::Label(6)]));
+        // A named one stays where it is.
+        let mut nodes = vec![Node::Loop {
+            header: 1,
+            body: vec![
+                effect(5),
+                test(3, vec![Node::Label(6), Node::Break { block: 6 }], vec![]),
+            ],
+        }];
+        tested(&mut nodes, &[]);
+        assert!(matches!(&nodes[..], [Node::Loop { .. }]));
     }
 }

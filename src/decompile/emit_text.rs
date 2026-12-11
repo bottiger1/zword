@@ -8192,9 +8192,9 @@ fn emit_with(
             condensed.silent(statement)
                 || matches!(statement, Stmt::Effect { value, .. } if condensed.folds(*value))
         };
-        super::loop_tests::testable(&tree.nodes, &quiet).then(|| {
+        super::loop_tests::testable(&tree.nodes, &tree.label_used, &quiet).then(|| {
             let mut nodes = tree.nodes.clone();
-            super::loop_tests::tested_with(&mut nodes, &quiet);
+            super::loop_tests::tested_with(&mut nodes, &tree.label_used, &quiet);
             nodes
         })
     };
