@@ -157,7 +157,9 @@ fn applied_signatures_name_functions_in_later_answers() {
     // assumption line says where the name came from.
     let after = zword(&store, &["decompile", &id, "0x1000"]);
     let text = after["pseudocode"].as_str().unwrap();
-    assert!(text.contains("return lib_mix("), "{after}");
+    // XMM0 at the return still holds what the function received (the
+    // callee keeps it): the return claims no type.
+    assert!(text.contains("return /*?*/ lib_mix("), "{after}");
     assert!(
         text.contains("callee matched by library signatures: lib_mix = sub_1010"),
         "{after}"
@@ -234,7 +236,7 @@ fn applied_signatures_name_functions_in_later_answers() {
         .find(|line| line.starts_with("0x1000\t"))
         .expect("a row for 0x1000");
     let text = decode_base64(main_row.split('\t').nth(2).unwrap());
-    assert!(text.contains("return lib_mix("), "{main_row}: {text}");
+    assert!(text.contains("return /*?*/ lib_mix("), "{main_row}: {text}");
 
     // Without annotations the answer is the stored text, which names it.
     let raw = zword(&store, &["decompile", &id, "0x1000", "--no-annotations"]);

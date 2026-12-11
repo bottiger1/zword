@@ -535,6 +535,7 @@ pub fn render(ir: &FunctionIr, function: &Function, profile: &SemanticProfile) -
             omitted_unknowns: 0,
             confidence: None,
             library_types: None,
+            return_type: None,
         },
     };
     for issue in &function.issues {

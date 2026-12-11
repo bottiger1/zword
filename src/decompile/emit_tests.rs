@@ -609,9 +609,12 @@ fn a_load_is_not_folded_past_a_store_or_a_call() {
         ],
     )]);
     let (_, text) = checked("load before store", &ir);
+    // Under Microsoft x64, XMM0 at the return is what the function was
+    // entered with: `void`, or its first argument returned unchanged.
     assert_eq!(
         text,
-        "void sub_0() {\n\
+        "// return type: unknown (void, or its first float argument unchanged)\n\
+         /*?*/ void sub_0() {\n\
          \x20   uint64_t v1 = *(uint64_t*)0x1000;\n\
          \x20   *(uint64_t*)0x1000 = 5;\n\
          \x20   *(uint64_t*)0x2000 = v1;\n\
@@ -1202,14 +1205,15 @@ fn a_variable_named_outside_the_block_that_assigns_it_is_declared_at_the_top() {
     assert_eq!(
         text,
         "// assumes: microsoft_x64 at 2 calls with inferred arguments\n\
-         uint64_t sub_0() {\n\
+         // return type: unknown (RAX, or XMM0 from sub_9000())\n\
+         /*?*/ uint64_t sub_0() {\n\
          \x20   uint64_t v1;\n\
          \x20   while (true) {\n\
          \x20       v1 = sub_9000();\n\
          \x20       if (v1 != 0) break;\n\
          \x20       sub_9000(1);\n\
          \x20   }\n\
-         \x20   return v1;\n\
+         \x20   return /*?*/ v1;\n\
          }"
     );
 }

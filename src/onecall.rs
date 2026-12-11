@@ -5908,6 +5908,11 @@ fn decompile_function(
         "next_offset": next_offset,
         "complete_text": next_offset.is_none() && options.offset == 0,
     });
+    // What the return type rests on: a strict consumer reads it instead of
+    // the declaration.
+    if let Some(return_type) = &artifact.return_type {
+        result["decompilation"]["return_type"] = json!(return_type);
+    }
     if let Some(confidence) = &artifact.confidence {
         result["decompilation"]["confidence"] = json!(confidence);
         if confidence.abi_assumed_calls > 0 || confidence.heuristic_arity_calls > 0 {
@@ -6392,6 +6397,7 @@ mod brief {
                         "note",
                         "unmodeled_instructions",
                         "unmodeled_instruction_count",
+                        "return_type",
                     ],
                 )),
             );

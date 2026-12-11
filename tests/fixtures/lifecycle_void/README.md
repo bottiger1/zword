@@ -13,9 +13,11 @@ symbols kept). It is never run.
 | `again` | 0x14b0 | in `.init_array` (slot 0x2508); stores after its call of `note`; `entry` calls it and ignores the result |
 | `entry` | 0x14d0 | exported; calls through `g_hook`, then `again` |
 
-The loader calls the functions of the lifecycle arrays and ignores their
-results, but a function no instruction calls may still be reached through
-references the scan does not see (a table of 32-bit offsets, say), so the
-slots alone prove nothing: `setup` and `teardown` keep their results. `again`
-has a direct call that ignores the result besides its slot, so it is `void`;
-`hooked` may be called through `g_hook` by code that reads its result.
+The loader calls the functions of the lifecycle arrays as
+`void (*)(int, char **, char **)` and ignores what they leave, but a function
+no instruction calls may still be reached through references the scan does
+not see (a table of 32-bit offsets, say), so the slots are evidence, not
+proof: `setup` and `teardown` are inferred `void`, and so is `again`, which
+also has a direct call that ignores the result; their texts keep the values
+and claim no type. `hooked` may be called through `g_hook` by code that reads
+its result.

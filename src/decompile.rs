@@ -86,6 +86,7 @@ mod quiet_tests;
 pub(crate) mod readable_declarations;
 pub mod readable_text;
 pub(crate) mod resource_calls;
+pub mod return_type;
 pub mod return_uses;
 pub mod rules;
 pub mod sccp;
@@ -158,6 +159,11 @@ pub struct Decompilation {
     /// whose encoding is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library_types: Option<library_types::LibraryTypes>,
+    /// What the return type rests on (`return_type::classify`): proven,
+    /// inferred from the callers, or unknown. Absent where the pipeline
+    /// does not classify it (other conventions, legacy profiles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_type: Option<return_type::ReturnType>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -387,6 +393,7 @@ fn render_with_call_site_evidence(
             omitted_unknowns: 0,
             confidence: None,
             library_types: None,
+            return_type: None,
         },
     };
     if !supports_schema(ir.schema_version)

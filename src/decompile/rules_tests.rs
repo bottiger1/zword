@@ -65,6 +65,7 @@ impl Sketch {
                 entry_held: None,
                 forwarded_returns: Vec::new(),
                 ambiguous_returns: Vec::new(),
+                return_claim: None,
             },
             block: 0,
             current: 0,

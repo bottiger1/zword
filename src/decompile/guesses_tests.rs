@@ -245,3 +245,41 @@ fn conversions_to_int_given_to_calls_read_as_int_arguments() {
     );
     assert_eq!(guesses.count(Candidate::IntArgument), 5);
 }
+
+#[test]
+fn an_inferred_void_return_comments_out_its_value_without_the_notes() {
+    // The value's address note cannot stand inside the guess's comment:
+    // it is left out. Before, the value stayed, returned from a `void`
+    // function.
+    let (shown, guesses) = readable(
+        "// return type: inferred void (no caller reads RAX, RDX or XMM0)\n\
+         /*?*/ uint64_t f(uint64_t rdi) {\n\
+         \x20   *(uint64_t*)&g /* 0x5328 */ = 0;\n\
+         \x20   return /*?*/ (uint64_t)&g /* 0x5328 */;\n\
+         }",
+    );
+    assert_eq!(
+        shown,
+        "// return type: inferred void (no caller reads RAX, RDX or XMM0)\n\
+         // guesses: 1 marked /*~*/ (inferred return type 1)\n\
+         void /*~*/ f(uint64_t rdi) {\n\
+         \x20   *(uint64_t*)&g /* 0x5328 */ = 0;\n\
+         \x20   return /*~ (uint64_t)&g */;\n\
+         }"
+    );
+    assert_eq!(guesses.count(Candidate::InferredReturn), 1);
+}
+
+#[test]
+fn an_inferred_void_return_of_a_call_is_not_guessed() {
+    // C returns no call's value from a `void` function, and the call must
+    // stay: the text keeps the register's type and its marks.
+    let text = "// return type: inferred void (no caller reads RAX, RDX or XMM0)\n\
+                /*?*/ uint64_t f() {\n\
+                \x20   if (g_1 != 0) return /*?*/ 0;\n\
+                \x20   return /*?*/ sub_7000(3);\n\
+                }";
+    let (shown, guesses) = readable(text);
+    assert_eq!(shown, text);
+    assert_eq!(guesses.total(), 0);
+}

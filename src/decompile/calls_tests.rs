@@ -143,7 +143,7 @@ fn microsoft_x64_call_takes_four_registers_then_the_stack_above_the_home_space()
     // The result in RAX is the value that the function returns. The
     // stores that pass the two stack arguments are shown as arguments.
     assert!(
-        text.contains("return sub_9000(1, 2, 3, 4, /*?*/ 5, /*?*/ 6);"),
+        text.contains("return /*?*/ sub_9000(1, 2, 3, 4, /*?*/ 5, /*?*/ 6);"),
         "{text}"
     );
     assert!(
@@ -1735,7 +1735,9 @@ fn a_stack_cookie_check_keeps_the_return_value_under_the_microsoft_convention() 
     // The check passes while the cookie is intact, which the header
     // states: it runs but is not printed, and neither is the store of the
     // cookie that only it reads. The value loaded before it is returned.
-    assert!(text.contains("return *(uint64_t*)rdx;"), "{text}");
+    // XMM0 is as the function was entered (the check keeps it) and RCX's
+    // entry value is not read: the return type is open.
+    assert!(text.contains("return /*?*/ *(uint64_t*)rdx;"), "{text}");
     assert!(!text.contains("__security_check_cookie("), "{text}");
     assert!(
         header(&text).contains("the stack cookie is intact: 1 check and its store not shown"),
@@ -1787,7 +1789,8 @@ fn only_a_loaded_value_scrambled_with_the_stack_pointer_marks_a_stack_cookie_che
     ]);
     let output = run(&ir, Some(side("pe", "x86_64")));
     let text = text(&output);
-    assert!(text.contains("return sub_9000("), "{text}");
+    // A callee that may return a double: what XMM0 or RAX holds.
+    assert!(text.contains("return /*?*/ sub_9000("), "{text}");
     assert!(!header(&text).contains("stack-cookie"), "{text}");
     assert!(!output.emitted.as_ref().unwrap().calls.calls[0].keeps_result);
     assert_eq!(check_traces("not a cookie", &ir, &output), 6);
@@ -1806,7 +1809,9 @@ fn only_a_loaded_value_scrambled_with_the_stack_pointer_marks_a_stack_cookie_che
     // Its reload is not of this frame: the check is left out, the load
     // through the frame register stays with nothing to show it.
     assert!(!text.contains("__security_check_cookie("), "{text}");
-    assert!(text.contains("return *(uint64_t*)rdx;"), "{text}");
+    // XMM0 is as the function was entered (the check keeps it) and RCX's
+    // entry value is not read: the return type is open.
+    assert!(text.contains("return /*?*/ *(uint64_t*)rdx;"), "{text}");
     assert!(header(&text).contains("stack-cookie"), "{text}");
     assert!(
         header(&text).contains("the stack cookie is intact: 1 check not shown"),

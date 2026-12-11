@@ -1,6 +1,7 @@
 //! The return-types layer (`PassSet::RETURN_TYPES`, docs/pseudocode-semantics.md
-//! "Return types"): a function whose every caller in the image ignores what
-//! it leaves in the return registers is declared `void`.
+//! "Return types"): what the callers in the image do with what a function
+//! leaves in the return registers, the evidence `return_type::classify`
+//! infers a return type from.
 //!
 //! The value an x86-64 function leaves in RAX at a return is often no result
 //! at all: the last store's source, a callee's result the function never
@@ -33,9 +34,10 @@
 //!   the loader calls each entry of these arrays and ignores what it
 //!   returns, so such a slot is a call site that reads no result, and
 //!   neither the slot's word nor its relocation (nor that relocation's
-//!   addend word in the table) takes the address. The slots only add to
-//!   direct call sites: a function with none gets no answer, since code
-//!   may reach it through references the scan does not see.
+//!   addend word in the table) takes the address. A function only such
+//!   slots reach is answered as `lifecycle_only`; code may still reach it
+//!   through references the scan does not see (a table of 32-bit offsets),
+//!   so that answer too is evidence, not proof.
 //!
 //! At each call site the instructions after the call are followed on every
 //! path (both arms of a branch, direct jumps, at most [`MAX_STEPS`]
@@ -61,10 +63,10 @@
 //! function into its body past its entry, and every jump to its entry must
 //! lie in a function the unwind table names.
 //!
-//! Every `void` the layer prints is inferred and listed in the reply's
-//! `library_types` metadata with the call sites it rests on (source
-//! `callers`). A function the image's own name tables give a documented
-//! prototype keeps it.
+//! The answers change no text by themselves: the type they suggest is
+//! printed as inferred, with the evidence, and the function keeps every
+//! value it leaves (`return_type`). A function the image's own name tables
+//! give a documented prototype keeps it.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -77,8 +79,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::image::Image;
 
-use super::calls::{Callee, CalleeSource};
-use super::hir::{Function, RetLoc, Terminator};
 use crate::ir::FunctionIr;
 
 /// Executable bytes one index reads.
@@ -124,6 +124,42 @@ pub struct UnreadResult {
     /// their own callers reads it (see the module documentation).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub via: Vec<u64>,
+    /// What the call sites read, when some of them read the result
+    /// ([`CallerIndex::result_use`]); `None` when none does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<ResultReads>,
+    /// The function is called only by the loader from the lifecycle slots
+    /// it has: no code calls it and nothing else takes its address.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lifecycle_only: bool,
+    /// The sections of the lifecycle slots of a `lifecycle_only` function
+    /// (`.init_array`, `.fini_array`, `.preinit_array`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifecycle_arrays: Vec<String>,
+}
+
+impl UnreadResult {
+    /// Whether no caller reads the result: the call sites (and lifecycle
+    /// slots) read nothing of it.
+    pub fn unread(&self) -> bool {
+        self.reads.is_none()
+    }
+}
+
+/// Which result registers the call sites of a function read, every call
+/// site and jump to its entry being known (see [`CallerIndex::result_use`]):
+/// the addresses of the calls after which some path reads RAX or RDX
+/// (`integer`) or XMM0, XMM1 or ST0 (`float`) first, and of the calls and
+/// jumps whose code hands the result on to its own callers (`handed_on`: a
+/// return or a tail call, which may pass on either).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultReads {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub integer: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub float: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handed_on: Vec<u64>,
 }
 
 /// The direct calls, direct jumps and possible address references of one
@@ -140,6 +176,8 @@ pub struct CallerIndex {
     taken: Vec<u64>,
     /// `(entry, slot)` of every ELF lifecycle array slot, sorted.
     lifecycle: Vec<(u64, u64)>,
+    /// The section of each lifecycle slot, by slot.
+    lifecycle_arrays: HashMap<u64, &'static str>,
     /// The unwind table's rows: start, exclusive end and the entry of the
     /// function the row belongs to (`None` when that is not known), sorted
     /// by start and disjoint.
@@ -393,17 +431,29 @@ impl CallerIndex {
         // The loader calls the functions of the ELF lifecycle arrays and
         // ignores their results: their slots are no references. Arrays
         // that cannot be read leave their slots taking addresses.
-        let lifecycle: Vec<(u64, u64)> = if pe.is_none() {
-            image
-                .elf_lifecycle_starts()
-                .unwrap_or_default()
-                .entries
-                .iter()
-                .filter_map(|start| Some((start.address, start.slot?)))
-                .collect()
+        let starts = if pe.is_none() {
+            image.elf_lifecycle_starts().unwrap_or_default().entries
         } else {
             Vec::new()
         };
+        let lifecycle: Vec<(u64, u64)> = starts
+            .iter()
+            .filter_map(|start| Some((start.address, start.slot?)))
+            .collect();
+        let lifecycle_arrays: HashMap<u64, &'static str> = starts
+            .iter()
+            .filter_map(|start| {
+                let name = match start.kind {
+                    crate::image::ElfLifecycleKind::PreinitArray => ".preinit_array",
+                    crate::image::ElfLifecycleKind::InitArray => ".init_array",
+                    crate::image::ElfLifecycleKind::FiniArray => ".fini_array",
+                    crate::image::ElfLifecycleKind::Init | crate::image::ElfLifecycleKind::Fini => {
+                        return None;
+                    }
+                };
+                Some((start.slot?, name))
+            })
+            .collect();
         let slots: HashSet<u64> = lifecycle.iter().map(|&(_, slot)| slot).collect();
         let relocations = if pe.is_none() {
             let (rows, more) = image.elf_relative_relocation_rows(MAX_RELOCATIONS).ok()?;
@@ -435,6 +485,7 @@ impl CallerIndex {
         let mut index = Self::scan_skipping(code, &data, pe.as_ref(), lowest, &skipped);
         index.lifecycle = lifecycle;
         index.lifecycle.sort_unstable();
+        index.lifecycle_arrays = lifecycle_arrays;
         if let Some(entry) = image.info.entry {
             index.taken.push(entry);
         }
@@ -681,6 +732,127 @@ impl CallerIndex {
                 .copied()
                 .filter(|&via| via != entry)
                 .collect(),
+            reads: None,
+            lifecycle_only: false,
+            lifecycle_arrays: Vec::new(),
+        })
+    }
+
+    /// What the callers of `entry` do with its result, every way in being
+    /// known: [`unread_result`](Self::unread_result) when none reads it;
+    /// otherwise the same preconditions (no address taken, 1 to
+    /// [`MAX_CALL_SITES`] call sites, at most [`MAX_JUMPS`] jumps) and, at
+    /// each call site, what the first read on each path reads
+    /// ([`ResultReads`]); a jump to the entry from another function, or a
+    /// caller's return reached with the result live, hands it on. A
+    /// function the loader alone calls from lifecycle slots, with no call
+    /// site and nothing else taking its address, is `lifecycle_only`.
+    /// `None` when a call site's code cannot be followed.
+    pub fn result_use(&self, entry: u64) -> Option<UnreadResult> {
+        if let Some(mut unread) = self.unread_result(entry) {
+            if unread.calls.is_empty() && unread.jumps.is_empty() && !unread.lifecycle.is_empty() {
+                let mut arrays: Vec<String> = unread
+                    .lifecycle
+                    .iter()
+                    .filter_map(|slot| self.lifecycle_arrays.get(slot))
+                    .map(|name| (*name).to_owned())
+                    .collect();
+                if arrays.len() == unread.lifecycle.len() {
+                    arrays.sort_unstable();
+                    arrays.dedup();
+                    unread.lifecycle_only = true;
+                    unread.lifecycle_arrays = arrays;
+                }
+            }
+            return Some(unread);
+        }
+        if self.taken.binary_search(&entry).is_ok() {
+            return None;
+        }
+        let sites = targeted(&self.calls, entry);
+        let jumps = targeted(&self.jumps, entry);
+        let lifecycle: Vec<u64> = targeted(&self.lifecycle, entry)
+            .iter()
+            .map(|&(_, slot)| slot)
+            .collect();
+        if sites.is_empty() {
+            // The loader alone calls it, and reads nothing.
+            if lifecycle.is_empty() || !jumps.is_empty() {
+                return None;
+            }
+            let mut arrays: Vec<String> = lifecycle
+                .iter()
+                .filter_map(|slot| self.lifecycle_arrays.get(slot))
+                .map(|name| (*name).to_owned())
+                .collect();
+            if arrays.len() != lifecycle.len() {
+                return None;
+            }
+            arrays.sort_unstable();
+            arrays.dedup();
+            return Some(UnreadResult {
+                calls: Vec::new(),
+                jumps: Vec::new(),
+                float_handed_on: false,
+                lifecycle,
+                via: Vec::new(),
+                reads: None,
+                lifecycle_only: true,
+                lifecycle_arrays: arrays,
+            });
+        }
+        if sites.len() > MAX_CALL_SITES || jumps.len() > MAX_JUMPS {
+            return None;
+        }
+        let mut reads = ResultReads::default();
+        let mut calls = Vec::with_capacity(sites.len());
+        let mut factory = InstructionInfoFactory::new();
+        let mut callees = HashMap::new();
+        for &(_, next) in sites {
+            let call = next - 5;
+            let outcome =
+                self.walk(next, LIVE_ALL, Mode::Readers, 0, &mut factory, &mut callees)?;
+            if outcome.read & (RAX | RDX) != 0 {
+                reads.integer.push(call);
+            }
+            if outcome.read & (XMM0 | XMM1 | ST0) != 0 {
+                reads.float.push(call);
+            }
+            if !outcome.returns.is_empty() || outcome.float_handed_on {
+                reads.handed_on.push(call);
+            }
+            calls.push(call);
+        }
+        let own = self.owner(entry);
+        let mut listed = Vec::new();
+        for &(_, jump) in jumps {
+            match self.owner(jump) {
+                Some(owner) if Some(owner) == own => {}
+                // A tail call from another function, or from code no row
+                // places: it hands the result on.
+                _ => reads.handed_on.push(jump),
+            }
+            listed.push(jump);
+        }
+        for list in [
+            &mut calls,
+            &mut listed,
+            &mut reads.integer,
+            &mut reads.float,
+            &mut reads.handed_on,
+        ] {
+            list.sort_unstable();
+            list.dedup();
+        }
+        Some(UnreadResult {
+            calls,
+            jumps: listed,
+            float_handed_on: false,
+            lifecycle,
+            via: Vec::new(),
+            reads: Some(reads),
+            lifecycle_only: false,
+            lifecycle_arrays: Vec::new(),
         })
     }
 
@@ -993,7 +1165,7 @@ impl CallerIndex {
                 if steps > MAX_STEPS {
                     // A callee too long to follow may keep RAX.
                     return match mode {
-                        Mode::Caller => None,
+                        Mode::Caller | Mode::Readers => None,
                         Mode::Callee => {
                             outcome.keeps = true;
                             Some(outcome)
@@ -1007,7 +1179,14 @@ impl CallerIndex {
                 if instruction.code() == Code::INVALID {
                     return None;
                 }
-                live = step(factory, &instruction, live)?;
+                live = match step(factory, &instruction, live) {
+                    Some(live) => live,
+                    None if mode == Mode::Readers => {
+                        outcome.read |= read_bits(factory, &instruction, live);
+                        break;
+                    }
+                    None => return None,
+                };
                 match instruction.flow_control() {
                     FlowControl::Next => address = instruction.next_ip(),
                     FlowControl::ConditionalBranch => {
@@ -1057,7 +1236,7 @@ impl CallerIndex {
                     }
                     FlowControl::Return => {
                         match mode {
-                            Mode::Caller => {
+                            Mode::Caller | Mode::Readers => {
                                 // The caller hands the result on: whether
                                 // that is a use is decided at its callers.
                                 if live & RAX != 0 {
@@ -1099,6 +1278,9 @@ const MAX_CALL_DEPTH: usize = 2;
 enum Mode {
     /// The code after a call of the function.
     Caller,
+    /// As `Caller`, but a read ends its path and is recorded
+    /// (`Outcome::read`) instead of ending the walk.
+    Readers,
     /// The body of a function that code calls.
     Callee,
 }
@@ -1115,6 +1297,8 @@ pub struct Outcome {
     /// The returns of a caller reached with RAX as the function left it:
     /// the caller hands the result on.
     pub returns: Vec<u64>,
+    /// In `Mode::Readers`: the result registers some path read first.
+    pub read: u8,
 }
 
 /// The rows of a sorted `(target, site)` list whose target is `entry`.
@@ -1199,6 +1383,27 @@ fn step(factory: &mut InstructionInfoFactory, instruction: &Instruction, live: u
         }
     }
     Some(after)
+}
+
+/// The result registers of `live` that `instruction` reads (or may), for
+/// one [`step`] found reading: a system call reads them all.
+fn read_bits(factory: &mut InstructionInfoFactory, instruction: &Instruction, live: u8) -> u8 {
+    if matches!(
+        instruction.mnemonic(),
+        Mnemonic::Syscall | Mnemonic::Sysenter | Mnemonic::Int | Mnemonic::Into
+    ) {
+        return live;
+    }
+    let mut read = 0;
+    for used in factory.info(instruction).used_registers() {
+        if matches!(
+            used.access(),
+            OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+        ) {
+            read |= result_bit(used.register()) & live;
+        }
+    }
+    read
 }
 
 /// The XMM register a register operand names, if any.
@@ -1294,65 +1499,6 @@ fn vector_step(
         after |= 1 << number;
     }
     Some(after)
-}
-
-/// The layer's change to a built function, before it is summarised:
-/// when every caller in the image ignores the function's result
-/// (`CalleeSource::unread_result`), its returns show no value. Returns the
-/// evidence when it applied; nothing changes otherwise.
-///
-/// A function some return of which shows no value already, and whose tail
-/// calls (if any) are its only other exits, is left to the layers before.
-/// So is a function whose own prototype the image documents.
-pub(crate) fn forget_unread_result(
-    ir: &FunctionIr,
-    function: &mut Function,
-    callees: &dyn CalleeSource,
-) -> Option<UnreadResult> {
-    let mut shows = false;
-    for block in &function.blocks {
-        match &block.term {
-            Terminator::Return { values, .. } => {
-                shows |= super::emit::returned(function, values).is_some();
-            }
-            Terminator::TailCall { .. } => shows = true,
-            // An exit the function does not recover may return anything.
-            Terminator::Unrecovered { .. } => return None,
-            Terminator::IndirectJump { targets, .. } if targets.is_empty() => return None,
-            _ => {}
-        }
-    }
-    // A count read from a C++ symbol says nothing about the result.
-    if !shows
-        || callees
-            .prototype(&Callee::Address(function.entry))
-            .is_some_and(|prototype| !prototype.from_itanium_symbol())
-    {
-        return None;
-    }
-    let unread = callees.unread_result(function.entry)?;
-    // A result the function computes for its returns alone is one it has,
-    // whatever its callers do with it.
-    if writes_dedicated_result(ir) {
-        return None;
-    }
-    // A caller that returns while XMM0 or ST0 still hold what the function
-    // left there would hand on a floating-point result the function made.
-    if unread.float_handed_on && writes_float_result(ir) {
-        return None;
-    }
-    // A jump to the entry must be the function's own.
-    let own: HashSet<u64> = function.insns.iter().map(|insn| insn.address).collect();
-    if !unread.jumps.iter().all(|jump| own.contains(jump)) {
-        return None;
-    }
-    for block in &mut function.blocks {
-        if let Terminator::Return { values, .. } = &mut block.term {
-            values.retain(|(loc, _)| !matches!(loc, RetLoc::Integer(_) | RetLoc::Vector(_)));
-        }
-    }
-    function.recount();
-    Some(UnreadResult::clone(&unread))
 }
 
 /// Whether some return of the function hands back a value an instruction

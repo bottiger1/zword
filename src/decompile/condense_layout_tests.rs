@@ -124,7 +124,7 @@ fn a_call_result_read_once_as_an_argument_prints_inside_the_call() {
     let printed = checked("call in arguments", &ir);
     assert_eq!(
         body(&printed),
-        ["return sub_9100(sub_9000(3));", "}"],
+        ["return /*?*/ sub_9100(sub_9000(3));", "}"],
         "{printed}"
     );
     // The same callee twice stays two statements: `f(f(3))` would read as
@@ -143,7 +143,11 @@ fn a_call_result_read_once_as_an_argument_prints_inside_the_call() {
     let printed = checked("same callee", &ir);
     assert_eq!(
         body(&printed),
-        ["uint64_t v1 = sub_9000(3);", "return sub_9000(v1);", "}"],
+        [
+            "uint64_t v1 = sub_9000(3);",
+            "return /*?*/ sub_9000(v1);",
+            "}"
+        ],
         "{printed}"
     );
 }

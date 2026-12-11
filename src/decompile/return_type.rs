@@ -1,0 +1,424 @@
+//! What a function's return type rests on (x86-64 System V and Microsoft
+//! x64, docs/pseudocode-semantics.md "Return types").
+//!
+//! The registers a function leaves at its returns often allow more than one
+//! source type: RAX may hold a leftover of other work (`void`) or a result,
+//! XMM0 may hold a double a call left or the function's own first
+//! floating-point argument unchanged (`double f(double a) { return a; }`
+//! compiles to `ret`, as `void f(void)` does). Where the code alone decides,
+//! the return type is `proven`; where it does not, the callers' reads pick
+//! one (`inferred`, [`super::return_uses::CallerIndex::result_use`]) or
+//! nothing does (`unknown`). An inferred or unknown return type is no error
+//! in the body: the text keeps the body's status, shows what the registers
+//! hold unclaimed (`/*?*/` on the header and the returns) and says what the
+//! type rests on in a `// return type:` line before the header; the
+//! readable view (`super::guesses`) prints the inferred type.
+
+use serde::{Deserialize, Serialize};
+
+use super::calls::{Callee, CalleeSource};
+use super::hir::{Function, IssueKind, Op, RetLoc, Terminator, ValueId, VarId};
+use super::return_uses::UnreadResult;
+use crate::ir::{CallConvention, ControlTarget, Effect, FunctionIr};
+
+/// How far the code proves a function's return type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReturnTypeStatus {
+    /// The code (or a documented prototype) decides it.
+    Proven,
+    /// The code allows several types and the callers' reads pick one.
+    Inferred,
+    /// The code allows several types and nothing picks one.
+    Unknown,
+}
+
+/// A function's return type as the structured output reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReturnType {
+    pub status: ReturnTypeStatus,
+    /// The type the evidence gives where the text does not claim it
+    /// (`void`, `integer`, `double`).
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub ty: Option<String>,
+    /// What the code allows and what the callers show.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub evidence: String,
+}
+
+/// What the text prints for a function's return type, besides
+/// [`ReturnType`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claim {
+    pub stored: ReturnType,
+    /// The `// return type:` line before the header.
+    pub line: Option<String>,
+    /// The header and the integer returns are marked `/*?*/`: the text
+    /// shows what the registers hold and claims no type.
+    pub mark: bool,
+}
+
+impl Claim {
+    fn proven() -> Self {
+        Self {
+            stored: ReturnType {
+                status: ReturnTypeStatus::Proven,
+                ty: None,
+                evidence: String::new(),
+            },
+            line: None,
+            mark: false,
+        }
+    }
+}
+
+/// What may be the result besides what the text shows as one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Double {
+    /// No double: XMM0 holds no value that may be one.
+    No,
+    /// XMM0 holds, on some path, the first floating-point argument as the
+    /// function received it, never read (T1-10).
+    Argument,
+    /// XMM0 may hold a double a call left while RAX holds a leftover
+    /// (`Function::ambiguous_returns`): the evidence it states.
+    CallLeft(String),
+    /// XMM0 holds a value the function also uses or that paths disagree
+    /// on (`emit::FloatResult::Uncertain`).
+    Value,
+}
+
+/// The return type of `function` (x86-64 System V or Microsoft x64 only):
+/// see the module documentation. `answer` is the callers' answer
+/// (`CallerIndex::result_use`).
+/// `declared_void`: the text prints no value in RAX, its exits leaving what
+/// callees declared `void` left (`readable_declarations::void_return`,
+/// with its own assumption) or nothing. `None`
+/// for any other convention and for a function with an exit it does not
+/// recover.
+pub(crate) fn classify(
+    function: &Function,
+    ir: &FunctionIr,
+    table: &super::calls::CallTable,
+    callees: &dyn CalleeSource,
+    convention: Option<CallConvention>,
+    answer: Option<&UnreadResult>,
+    declared_void: bool,
+) -> Option<Claim> {
+    if !matches!(
+        convention,
+        Some(CallConvention::SysvAmd64 | CallConvention::MicrosoftX64)
+    ) {
+        return None;
+    }
+    let mut returns = false;
+    for block in &function.blocks {
+        match &block.term {
+            Terminator::Return { target: None, .. } | Terminator::TailCall { .. } => {
+                returns = true;
+            }
+            Terminator::Unrecovered { .. } => return None,
+            Terminator::IndirectJump { targets, .. } if targets.is_empty() => return None,
+            _ => {}
+        }
+    }
+    if !returns {
+        return Some(Claim::proven());
+    }
+    // A prototype the image documents for the function itself.
+    if callees
+        .prototype(&Callee::Address(function.entry))
+        .is_some_and(|prototype| !prototype.from_itanium_symbol())
+    {
+        return Some(Claim::proven());
+    }
+    let xmm0 = register(function, "xmm0");
+    let (mut integer, mut certain, mut double) = (false, false, Double::No);
+    for block in &function.blocks {
+        let values = match &block.term {
+            Terminator::Return {
+                values,
+                target: None,
+                ..
+            } => values,
+            // A tail call hands on what its callee leaves.
+            Terminator::TailCall { .. } => {
+                integer = true;
+                continue;
+            }
+            _ => continue,
+        };
+        for &(loc, value) in values {
+            match loc {
+                RetLoc::Integer(var) => {
+                    integer |= super::summary::returned_value(function, var, value);
+                }
+                RetLoc::Vector(var) if Some(var) == xmm0 => {
+                    if function.sysv_float_returns {
+                        match super::emit::sysv_float_result(function, var, value) {
+                            super::emit::FloatResult::Certain => certain = true,
+                            super::emit::FloatResult::Uncertain => {
+                                if double == Double::No || double == Double::Argument {
+                                    double = Double::Value;
+                                }
+                            }
+                            super::emit::FloatResult::None => {
+                                if double == Double::No && received(function, var, value) {
+                                    double = Double::Argument;
+                                }
+                            }
+                        }
+                    } else if super::summary::returned_value(function, var, value) {
+                        certain = true;
+                    } else if double == Double::No
+                        && received(function, var, value)
+                        && !reads_register(function, "rcx")
+                    {
+                        // Microsoft x64 passes the first argument in RCX
+                        // or in XMM0: XMM0 is one only if RCX is not.
+                        double = Double::Argument;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some((_, evidence)) = function.ambiguous_returns.first() {
+        let more = function.ambiguous_returns.len() - 1;
+        double = Double::CallLeft(if more == 0 {
+            evidence.clone()
+        } else {
+            format!("{evidence}; {more} more returns")
+        });
+    }
+    if declared_void {
+        integer = false;
+    }
+    let shown = integer || (!declared_void && !function.forwarded_returns.is_empty());
+    // RAX set for the return alone on every path to some return that
+    // shows it, and read on no other path (`pipeline::rax_set_for_the_return`):
+    // a compiler computes no value nothing reads, so RAX is the result
+    // there, and a C function returns one type.
+    let settled = integer
+        && function.blocks.iter().any(|block| match &block.term {
+            Terminator::Return {
+                values,
+                target: None,
+                ..
+            } => {
+                values.iter().any(|&(loc, value)| {
+                    matches!(loc, RetLoc::Integer(var)
+                        if super::summary::returned_value(function, var, value))
+                }) && super::pipeline::rax_set_for_the_return(function, ir, table, callees, block)
+                    == Some(true)
+            }
+            _ => false,
+        });
+    // A value the function wrote to RAX for a return alone is a result
+    // (`return_uses::writes_dedicated_result`): a compiler removes such a
+    // write from a function that returns nothing. A value it computed for
+    // XMM0 alone is one in the same way.
+    // A floating-point result the text does not show makes the function
+    // partial: what the code decides is not the result's type, and only the
+    // callers may say more.
+    let unrendered = function.issues.iter().any(|issue| {
+        matches!(
+            issue.kind,
+            IssueKind::FloatReturnNotRendered | IssueKind::X87ReturnNotRendered
+        )
+    });
+    // Code another function starts at (one the tables name, or one this
+    // function also calls), which the graph takes in where this one jumps
+    // to it: what that code sets for its return is that function's result,
+    // which this one hands on whatever it returns.
+    let called: Vec<u64> = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .flat_map(|instruction| &instruction.effects)
+        .filter_map(|effect| match effect {
+            Effect::Call {
+                target: ControlTarget::Direct { address },
+            }
+            | Effect::AbiCall {
+                target: ControlTarget::Direct { address },
+                ..
+            } => Some(*address),
+            _ => None,
+        })
+        .collect();
+    let shared = ir.blocks.iter().any(|block| {
+        block.start != ir.entry
+            && (called.contains(&block.start)
+                || matches!(
+                    callees.start(block.start),
+                    Some(super::calls::Start::Function | super::calls::Start::Go)
+                ))
+    });
+    if !unrendered
+        && !shared
+        && (settled || (shown && super::return_uses::writes_dedicated_result(ir)) || certain)
+    {
+        return Some(Claim::proven());
+    }
+    if !unrendered && !shown && double == Double::No {
+        return Some(Claim::proven());
+    }
+    // What the callers say, every way in being known.
+    let answer = answer.filter(|answer| {
+        // A jump to the entry must be the function's own.
+        answer
+            .jumps
+            .iter()
+            .all(|jump| function.insns.iter().any(|insn| insn.address == *jump))
+    });
+    let unread = answer.is_some_and(|answer| {
+        answer.unread()
+            // A caller returning with XMM0 as the function left it would
+            // hand on a double the function wrote there.
+            && !(answer.float_handed_on && super::return_uses::writes_float_result(ir))
+    });
+    let reads = answer.and_then(|answer| answer.reads.as_ref());
+    let (status, ty, callers) = if unread {
+        let registers = if shown { "RAX, RDX or XMM0" } else { "XMM0" };
+        // The loader ignores what the functions of its lifecycle arrays
+        // leave, but code may reach one through a reference the scan does
+        // not see (a table of 32-bit offsets).
+        let callers = match answer {
+            Some(answer) if answer.lifecycle_only => format!(
+                "called only by the loader from its {} as far as the image shows",
+                answer.lifecycle_arrays.join(" and ")
+            ),
+            _ => format!("no caller reads {registers}"),
+        };
+        (ReturnTypeStatus::Inferred, Some("void"), callers)
+    } else if let Some(reads) = reads {
+        let (int_read, float_read) = (!reads.integer.is_empty(), !reads.float.is_empty());
+        match (int_read, float_read) {
+            // RAX shows nothing: only XMM0 may be the result, and no
+            // caller reads it or hands it on.
+            (_, false) if !shown && reads.handed_on.is_empty() => (
+                ReturnTypeStatus::Inferred,
+                Some("void"),
+                "no caller reads XMM0".to_owned(),
+            ),
+            (true, false) if shown => (
+                ReturnTypeStatus::Inferred,
+                Some("integer"),
+                sites(reads.integer.len(), "RAX"),
+            ),
+            (false, true) if double != Double::No => (
+                ReturnTypeStatus::Inferred,
+                Some("double"),
+                sites(reads.float.len(), "XMM0"),
+            ),
+            _ => (ReturnTypeStatus::Unknown, None, String::new()),
+        }
+    } else {
+        (ReturnTypeStatus::Unknown, None, String::new())
+    };
+    let allows = match &double {
+        Double::No if unrendered && ty.is_none() => {
+            "a floating-point result the text does not show".to_owned()
+        }
+        Double::No if shared && ty.is_none() => {
+            "RAX as code another function starts at leaves it".to_owned()
+        }
+        Double::No => String::new(),
+        Double::Argument if !shown => match ty {
+            Some("double") => "its first double argument unchanged".to_owned(),
+            Some(_) => "or its first double argument unchanged".to_owned(),
+            None => "void, or its first double argument unchanged".to_owned(),
+        },
+        Double::Argument => "RAX, or its first double argument unchanged".to_owned(),
+        Double::CallLeft(evidence) => evidence.clone(),
+        Double::Value => "XMM0 may hold a double result".to_owned(),
+    };
+    let evidence = match (allows.is_empty(), callers.is_empty()) {
+        (false, false) => format!("{allows}; {callers}"),
+        (false, true) => allows,
+        (true, _) => callers,
+    };
+    let stored = ReturnType {
+        status,
+        ty: ty.map(str::to_owned),
+        evidence: evidence.clone(),
+    };
+    // Where XMM0 may hold a double the text does not show, or the callers
+    // say `void` of a value the text shows, the text claims no type and
+    // says why. A value in RAX and nothing else the text already shows as
+    // what it is (`uint64_t`, the convention's register).
+    if double == Double::No && !unread {
+        return Some(Claim {
+            stored,
+            line: None,
+            mark: false,
+        });
+    }
+    let line = match (status, ty) {
+        (ReturnTypeStatus::Inferred, Some(ty)) => {
+            format!("// return type: inferred {ty} ({evidence})")
+        }
+        _ => format!("// return type: unknown ({evidence})"),
+    };
+    Some(Claim {
+        stored,
+        line: Some(line),
+        mark: true,
+    })
+}
+
+/// "1 call site reads RAX", "3 call sites read XMM0".
+fn sites(count: usize, register: &str) -> String {
+    if count == 1 {
+        format!("1 call site reads {register}")
+    } else {
+        format!("{count} call sites read {register}")
+    }
+}
+
+/// The variable of the register named `name`.
+fn register(function: &Function, name: &str) -> Option<VarId> {
+    function
+        .vars
+        .iter()
+        .position(
+            |var| matches!(&var.variable, crate::ssa::Variable::Register { root } if root == name),
+        )
+        .and_then(|position| VarId::try_from(position).ok())
+}
+
+/// Whether some path brings to a return the value register `var` (XMM0)
+/// had at the entry, which no instruction reads: the function's first
+/// floating-point argument, returned unchanged, or nothing.
+fn received(function: &Function, var: VarId, value: ValueId) -> bool {
+    let mut seen: Vec<ValueId> = Vec::new();
+    let mut work = vec![value];
+    while let Some(id) = work.pop() {
+        if seen.contains(&id) || seen.len() >= 64 {
+            continue;
+        }
+        seen.push(id);
+        match &function.value(id).op {
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            Op::LiveIn(same)
+                if *same == var && !super::calls::read_by_an_instruction(function, id) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether an instruction reads the entry value of the register `name`.
+fn reads_register(function: &Function, name: &str) -> bool {
+    let Some(var) = register(function, name) else {
+        return false;
+    };
+    (0..function.values.len() as ValueId).any(|id| {
+        function.value(id).op == Op::LiveIn(var)
+            && super::calls::read_by_an_instruction(function, id)
+    })
+}

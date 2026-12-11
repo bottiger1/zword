@@ -375,12 +375,14 @@ pub trait CalleeSource {
         None
     }
 
-    /// Whether every caller in the image ignores what the function at
+    /// What the callers in the image do with what the function at
     /// `address` leaves in its result registers (the return-types layer,
-    /// see `return_uses`): the call sites and the jumps to its entry when
-    /// it does. Asked only under that layer, for a function whose returns
-    /// show a value. The answer must be a function of the image and the
-    /// address alone.
+    /// see `return_uses::CallerIndex::result_use`): the call sites and the
+    /// jumps to its entry, and which registers some of them read (`reads`,
+    /// `None` when none does), or that only the loader's lifecycle arrays
+    /// reach it. Evidence for `return_type::classify`, never proof. Asked
+    /// only under that layer. The answer must be a function of the image
+    /// and the address alone.
     fn unread_result(
         &self,
         _address: u64,
@@ -1867,6 +1869,11 @@ pub struct RecoveredCall {
     pub(super) float_withheld: u8,
     #[serde(skip)]
     pub(super) hide_arguments: bool,
+    /// Whether the callee's declared prototype is variadic; `None` without
+    /// one. A System V variadic callee reads AL, the count of the vector
+    /// registers its arguments use.
+    #[serde(skip)]
+    pub(crate) variadic: Option<bool>,
     /// The selector stub does not prove the method's full arity, but x0 is
     /// still its receiver. Keep that one observed input in the text.
     #[serde(skip)]
@@ -4509,6 +4516,7 @@ fn describe(
         }),
         incomplete_arguments,
         hide_arguments,
+        variadic: prototype.map(|prototype| prototype.variadic),
         show_objc_receiver,
         result: None,
         tail,

@@ -56,7 +56,7 @@ fn a_byte_written_over_an_unknown_argument_register_is_a_byte_argument() {
     let output = run(&ir, Some(side("pe", "x86_64")));
     let printed = text(&output);
     assert!(printed.contains("sub_9000(3, 1);"), "{printed}");
-    assert!(!printed.contains("unknown"), "{printed}");
+    assert!(!printed.contains("unknown_"), "{printed}");
     assert!(check_traces("narrow argument", &ir, &output) > 0);
 }
 

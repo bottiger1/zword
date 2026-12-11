@@ -316,13 +316,15 @@ fn a_double_in_the_third_position_stands_between_the_integer_arguments() {
     ]);
     assert_eq!(
         run_before(&graph).body(),
-        ["return sub_14000201a(1, 2, r8, 4) /* arguments inferred */;"]
+        ["return /*?*/ sub_14000201a(1, 2, r8, 4) /* arguments inferred */;"]
     );
     let after = rendered(
         &graph,
         (Argument, ENTRY + 10),
-        "uint64_t sub_140001000(uint64_t rcx, uint64_t rdx, uint64_t r8)",
-        &["return sub_14000201a(1, 2, /*double*/ *(uint64_t*)r8, 4) /* arguments inferred */;"],
+        "/*?*/ uint64_t sub_140001000(uint64_t rcx, uint64_t rdx, uint64_t r8)",
+        &[
+            "return /*?*/ sub_14000201a(1, 2, /*double*/ *(uint64_t*)r8, 4) /* arguments inferred */;",
+        ],
     );
     let function = after.function();
     let [call] = after
@@ -362,8 +364,10 @@ fn a_float_widened_to_a_double_is_the_argument_of_the_call() {
     rendered(
         &block(&[&[0xf3, 0x0f, 0x5a, 0xc0], CALL, RET]),
         (Argument, ENTRY),
-        "uint64_t sub_140001000(float xmm0)",
-        &["return sub_140002009(/*double*/ __double_bits((double)xmm0)) /* arguments inferred */;"],
+        "/*?*/ uint64_t sub_140001000(float xmm0)",
+        &[
+            "return /*?*/ sub_140002009(/*double*/ __double_bits((double)xmm0)) /* arguments inferred */;",
+        ],
     );
     // cvtss2sd xmm1, xmm0; call; ret: the double is the second argument.
     // The first position holds what the function received there; RCX is
@@ -373,9 +377,9 @@ fn a_float_widened_to_a_double_is_the_argument_of_the_call() {
     rendered(
         &block(&[&[0xf3, 0x0f, 0x5a, 0xc8], CALL, RET]),
         (Argument, ENTRY),
-        "uint64_t sub_140001000(uint64_t rcx)",
+        "/*?*/ uint64_t sub_140001000(uint64_t rcx)",
         &[
-            "return sub_140002009(rcx, /*double*/ __double_bits((double)_mm_cvtss_f32((__m128)xmm0))) /* arguments inferred */;",
+            "return /*?*/ sub_140002009(rcx, /*double*/ __double_bits((double)_mm_cvtss_f32((__m128)xmm0))) /* arguments inferred */;",
         ],
     );
 }
@@ -387,15 +391,15 @@ fn a_register_handed_on_whole_is_shown_under_its_name() {
     rendered(
         &block(&[&[0x0f, 0x28, 0xc8], CALL, RET]),
         (Argument, ENTRY),
-        "uint64_t sub_140001000(uint64_t rcx)",
-        &["return sub_140002008(rcx, /*xmm1*/ xmm0) /* arguments inferred */;"],
+        "/*?*/ uint64_t sub_140001000(uint64_t rcx)",
+        &["return /*?*/ sub_140002008(rcx, /*xmm1*/ xmm0) /* arguments inferred */;"],
     );
     // xorps xmm1, xmm1; call; ret: zero, as a float or as a double.
     rendered(
         &block(&[&[0x0f, 0x57, 0xc9], CALL, RET]),
         (Argument, ENTRY),
-        "uint64_t sub_140001000(uint64_t rcx)",
-        &["return sub_140002008(rcx, /*xmm1*/ 0) /* arguments inferred */;"],
+        "/*?*/ uint64_t sub_140001000(uint64_t rcx)",
+        &["return /*?*/ sub_140002008(rcx, /*xmm1*/ 0) /* arguments inferred */;"],
     );
     // call; movaps xmm6, xmm0; call; movaps xmm0, xmm6; ret: the first
     // callee's XMM0 result, kept across the second call and returned,
@@ -462,7 +466,7 @@ fn a_variadic_call_that_loads_both_registers_shows_the_value_once() {
     assert_eq!(after.text(), before.text());
     assert_eq!(
         after.body(),
-        ["return sub_14000200e(rcx, *(uint64_t*)rdx) /* arguments inferred */;"]
+        ["return /*?*/ sub_14000200e(rcx, *(uint64_t*)rdx) /* arguments inferred */;"]
     );
     // movsd xmm1, [r8]; mov rdx, [r9]; call; ret: both registers of the
     // second position are loaded for the call alone, from different
@@ -479,7 +483,7 @@ fn a_variadic_call_that_loads_both_registers_shows_the_value_once() {
     );
     assert_eq!(
         after.body(),
-        ["return sub_14000200d(rcx, *(uint64_t*)r9) /* arguments inferred */;"]
+        ["return /*?*/ sub_14000200d(rcx, *(uint64_t*)r9) /* arguments inferred */;"]
     );
 }
 
@@ -580,7 +584,7 @@ fn a_register_an_instruction_read_is_an_argument_or_a_temporary() {
     assert_eq!(
         after.body(),
         [
-            "return sub_140002011(/*float*/ __float_bits(*(float*)rdx + *(float*)rcx)) /* arguments inferred */;",
+            "return /*?*/ sub_140002011(/*float*/ __float_bits(*(float*)rdx + *(float*)rcx)) /* arguments inferred */;",
         ]
     );
     // movss xmm3, [rcx]; movaps xmm0, xmm3; call; ret: the same with a
@@ -599,7 +603,7 @@ fn a_register_an_instruction_read_is_an_argument_or_a_temporary() {
     );
     assert_eq!(
         after.body(),
-        ["return sub_14000200c(/*float*/ *(uint32_t*)rcx) /* arguments inferred */;"]
+        ["return /*?*/ sub_14000200c(/*float*/ *(uint32_t*)rcx) /* arguments inferred */;"]
     );
     // movss xmm0, [rcx]; movaps xmm1, xmm0; mulss xmm1, [rdx]; call; ret:
     // XMM1 is the second argument, so the call has a first one. XMM0 was
@@ -623,7 +627,7 @@ fn a_register_an_instruction_read_is_an_argument_or_a_temporary() {
     assert_eq!(
         after.body(),
         [
-            "return sub_140002010(rcx, /*float*/ __float_bits(*(float*)rcx * *(float*)rdx)) /* arguments inferred */;",
+            "return /*?*/ sub_140002010(rcx, /*float*/ __float_bits(*(float*)rcx * *(float*)rdx)) /* arguments inferred */;",
         ]
     );
     // call; movss xmm0, [rbx]; movaps xmm1, xmm0; mulss xmm1, [rdi]; call;
@@ -648,7 +652,7 @@ fn a_register_an_instruction_read_is_an_argument_or_a_temporary() {
         after.body(),
         [
             "sub_140002005(?);",
-            "return sub_140002015(/*?*/ /*float*/ *(uint32_t*)rbx, /*float*/ __float_bits(*(float*)rbx * *(float*)rdi)) /* arguments inferred */;",
+            "return /*?*/ sub_140002015(/*?*/ /*float*/ *(uint32_t*)rbx, /*float*/ __float_bits(*(float*)rbx * *(float*)rdi)) /* arguments inferred */;",
         ]
     );
 }

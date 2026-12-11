@@ -149,7 +149,7 @@ fn a_register_the_callee_hands_back_keeps_its_value_over_the_call() {
     kept.kept_across_calls = vec![(0x9000, vec!["r10".to_owned()])];
     let output = run(&caller(), Some(kept));
     let printed = text(&output);
-    assert!(!printed.contains("unknown"), "{printed}");
+    assert!(!printed.contains("unknown_"), "{printed}");
     assert!(printed.contains("= 7;"), "{printed}");
     assert_eq!(
         output.decompilation.status,

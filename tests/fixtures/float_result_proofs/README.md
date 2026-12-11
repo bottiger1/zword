@@ -13,8 +13,10 @@ gives), `mixed.so` from `mixed_elf.s` (gcc 11.4), `kept.so` from `kept_elf.s`
 `guards_elf.s` (the same, with
 the stack protector on), `probe.exe` from `probe_pe.s` with an import
 library `build.sh` makes from `probe_ntdll.def`, and `slots.exe` from
-`slots_pe.s` with that library and one from `slots_other.def`. The builds
-are reproducible:
+`slots_pe.s` with that library and one from `slots_other.def`, and
+`wfloat.dll` from `wfloat_pe.s` and `wfloat_ext_pe.s` (what clang 20.1
+gives for the C in their headers, MinGW target). The builds are
+reproducible:
 
 | File | Bytes | SHA-256 |
 | --- | --- | --- |
@@ -31,6 +33,7 @@ are reproducible:
 | `pops.so` | 2,456 | `30ee0bd7f87c902c440890f75048e40aedf34e43112576755c02d57d4614ee7f` |
 | `guards.so` | 4,024 | `c49642a0c4fc2a7835fd1998c13bdc5bd00c57e4a73c5cad064f63e87d867d76` |
 | `slots.exe` | 2,048 | `ecc47e6f46c456a4df47c219c3b712fb9f719b4be9711191d0d3319d4cfd2f9e` |
+| `wfloat.dll` | 3,072 | `a38ebca90cbc950fe425d6476f5acd060be290e340785b6d5ffd2b26239a5d1d` |
 
 None of them is ever run.
 
@@ -203,3 +206,18 @@ there across them.
 | `mix_ptr`, `mix_two` | one exit hands on `ia`, which keeps XMM0, the other a call through a pointer or a double callee: partial |
 | `r_keep`, `r_keep2` | after a call to `l1`, which reads the double, the double itself: partial |
 | `wrap_call`, `wrap_read_call`, `r_fwd` | a tail jump to `dd1` (a double chain past the limit), to `rx` or to `l1`: `auto`; the tail call of `r_fwd` shows the double it received |
+
+`wfloat.dll` (Microsoft x64, clang; exported by name). The builder observes
+XMM0 at a Microsoft x64 return only where it holds a value the function
+wrote and nothing it shows read; elsewhere the text shows what RAX holds.
+
+| Function | What reaches the return |
+| --- | --- |
+| `w_keep` | RAX and XMM0 as `imp_d`, a double function, left them: return type unknown |
+| `w_fwd` | a tail jump to `imp_d`: return type unknown |
+| `w_same` | RAX the address of `G`, XMM0 the float argument (RCX is not read): return type unknown |
+| `w_left` | the same, and its one caller `w_user` reads neither register: inferred `void` |
+| `w_user` | XMM0 as `w_left` left it: return type unknown |
+| `w_zero_or`, `w_pos` | 0.0f written for the return, or what `ext_f` returns: a float, proven |
+| `w_int`, `w_store` | `1`, nothing; XMM0 as it entered, with RCX read (no float argument): proven |
+| `w_void` | RAX as `ext_i` left it, XMM0 as it entered (`ext_i` keeps it, RCX is read): an integer or nothing, not proven |
