@@ -1837,7 +1837,10 @@ pub(super) fn apply(
     let register = family.register;
     let mut typings = Vec::new();
     if header(lines, entry, register).is_some() {
-        if let Some((class, 0)) = virtual_calls::proven_vtable_class(model, entry) {
+        if let Some((class, 0)) = virtual_calls::proven_vtable_class(model, entry).or_else(|| {
+            virtual_calls::annotated_vtable_class(session, model, entry)
+                .map(|(class, offset, _)| (class, offset))
+        }) {
             typings.push(Typing {
                 register,
                 name: "this",

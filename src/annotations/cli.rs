@@ -69,7 +69,8 @@ pub struct AnnotateArgs {
     #[arg(long, conflicts_with_all = ["kind", "address", "variable", "key", "value", "remove"])]
     pub edits: Option<String>,
     /// function_name, function_comment, address_comment, global_name,
-    /// variable_name, note, or tag.
+    /// variable_name, note, tag, or vtable_size (value {"name": "_ZTV...",
+    /// "size": bytes}, with --edits).
     #[arg(long)]
     pub kind: Option<String>,
     /// The address (hex); for variable_name, the function.

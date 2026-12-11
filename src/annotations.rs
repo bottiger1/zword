@@ -131,6 +131,20 @@ pub const VARIABLE_NAME: &str = "variable_name";
 pub const NOTE: &str = "note";
 /// A label on the binary. The key is the label, the value is `true`.
 pub const TAG: &str = "tag";
+/// The size of the vtable group (`_ZTV`) or construction vtable group
+/// (`_ZTC`) that starts at the key's address, as a symbol table states it:
+/// `{"name": ..., "size": <bytes>, "from": <import format, optional>}`.
+/// It lets the class layer read a table's slots up to that size, as
+/// annotated rather than observed.
+pub const VTABLE_SIZE: &str = "vtable_size";
+/// Bytes a vtable group may span by [`VTABLE_SIZE`].
+pub const MAX_VTABLE_SIZE: u64 = 1 << 24;
+
+/// Whether `name` is the mangled name of a vtable group or construction
+/// vtable group.
+pub fn is_vtable_symbol(name: &str) -> bool {
+    name.starts_with("_ZTV") || name.starts_with("_ZTC")
+}
 
 pub const FORMAT_VERSION: u32 = 1;
 const REVISION_FORMAT: &str = "zword-annotations-revision";
@@ -687,7 +701,7 @@ fn validate_key(kind: &str, key: &str) -> std::result::Result<(), String> {
         ));
     }
     match kind {
-        FUNCTION_NAME | FUNCTION_COMMENT | ADDRESS_COMMENT | GLOBAL_NAME => {
+        FUNCTION_NAME | FUNCTION_COMMENT | ADDRESS_COMMENT | GLOBAL_NAME | VTABLE_SIZE => {
             if parse_address_key(key).is_none() {
                 return Err(format!(
                     "the key of {kind} is an address: 0x and lowercase hexadecimal digits without leading zeros"
@@ -749,6 +763,41 @@ fn validate_value(kind: &str, value: &Value) -> std::result::Result<(), String> 
                 Ok(())
             } else {
                 Err("the value of a tag is true".to_owned())
+            }
+        }
+        VTABLE_SIZE => {
+            let object = value
+                .as_object()
+                .ok_or("the value of vtable_size is an object with name, size and from")?;
+            if object
+                .keys()
+                .any(|key| !["name", "size", "from"].contains(&key.as_str()))
+            {
+                return Err("a vtable_size value holds name, size and from only".to_owned());
+            }
+            let name = object
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("a vtable_size value needs a name string")?;
+            if !is_vtable_symbol(name) || name.len() > MAX_KEY_BYTES {
+                return Err("the name of a vtable_size is a _ZTV or _ZTC symbol".to_owned());
+            }
+            match object.get("size").and_then(Value::as_u64) {
+                Some(size) if size > 0 && size <= MAX_VTABLE_SIZE => {}
+                _ => {
+                    return Err(format!(
+                        "the size of a vtable_size is 1 to {MAX_VTABLE_SIZE} bytes"
+                    ));
+                }
+            }
+            match object.get("from") {
+                None => Ok(()),
+                Some(Value::String(from))
+                    if from.len() <= 64 && !from.contains(char::is_control) =>
+                {
+                    Ok(())
+                }
+                Some(_) => Err("from of a vtable_size value is a short string".to_owned()),
             }
         }
         VARIABLE_NAME => {
@@ -1667,7 +1716,7 @@ pub fn is_plain_key(key: &str) -> bool {
 fn validate_written_key(kind: &str, key: &str) -> std::result::Result<(), String> {
     match kind {
         FUNCTION_NAME | FUNCTION_COMMENT | ADDRESS_COMMENT | GLOBAL_NAME | VARIABLE_NAME | NOTE
-        | TAG => Ok(()),
+        | TAG | VTABLE_SIZE => Ok(()),
         kind if kind.starts_with("type.") => Ok(()),
         _ if is_plain_key(key) => Ok(()),
         _ => Err(format!(

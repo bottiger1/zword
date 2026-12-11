@@ -75,6 +75,9 @@ const MAX_EXPORTS: usize = 65_536;
 const MAX_OBJECTS: usize = 1 << 20;
 /// Symbols starting at or before a table checked for one covering it.
 const MAX_COVERING: usize = 64;
+/// Slots past a table's known extent kept per function for an annotated
+/// size to cover; a function in more is held by no proven table.
+pub(crate) const MAX_UNKNOWN_SLOTS: usize = 16;
 /// Classes of one hierarchy checked for virtual bases.
 const MAX_HIERARCHY: usize = 1024;
 /// Binary models one process keeps.
@@ -227,6 +230,12 @@ pub struct ClassModel {
     /// reference, or a symbol that is not a member of the class the
     /// vtables give it. `None` when the image was not read whole for them.
     pub entered_elsewhere: Option<BTreeSet<u64>>,
+    /// The functions of `entered_elsewhere` that are there only because a
+    /// slot holding them lies past what is observed of its table's
+    /// extent, with those slots: `(table address point, slot address)`.
+    /// An annotated size of the table's group may cover them
+    /// ([`virtual_calls::annotated_vtable_class`]).
+    pub extent_unknown: BTreeMap<u64, Vec<(u64, u64)>>,
 }
 
 impl ClassModel {
@@ -245,6 +254,7 @@ impl ClassModel {
             base_only: 0,
             unsupported: None,
             entered_elsewhere: None,
+            extent_unknown: BTreeMap::new(),
         }
     }
 
@@ -891,9 +901,13 @@ pub fn build(image: &Image, index: &FunctionIndex, refs: Option<&QuickRefs>) -> 
     }
     let ends_known = end_tables(image, &data, &symbols, refs, &mut model);
     model.finish();
-    model.entered_elsewhere = refs
+    if let Some((found, unknown)) = refs
         .filter(|_| ends_known)
-        .and_then(|refs| entered_elsewhere(image, &data, &symbols, index, refs, &model));
+        .and_then(|refs| entered_elsewhere(image, &data, &symbols, index, refs, &model))
+    {
+        model.entered_elsewhere = Some(found);
+        model.extent_unknown = unknown;
+    }
     model
 }
 
@@ -1096,6 +1110,10 @@ fn no_virtual_base(model: &ClassModel, class: usize) -> bool {
     true
 }
 
+/// Per function, the slots holding it past what is known of their
+/// tables' extent: `(table address point, slot address)`.
+type ExtentUnknown = BTreeMap<u64, Vec<(u64, u64)>>;
+
 fn entered_elsewhere(
     image: &Image,
     data: &Data,
@@ -1103,7 +1121,7 @@ fn entered_elsewhere(
     index: &FunctionIndex,
     refs: &QuickRefs,
     model: &ClassModel,
-) -> Option<BTreeSet<u64>> {
+) -> Option<(BTreeSet<u64>, ExtentUnknown)> {
     let elf = image.info.format == "elf";
     let coverage = &refs.header.coverage;
     if image.info.architecture != "x86_64"
@@ -1119,7 +1137,7 @@ fn entered_elsewhere(
     let targets: HashSet<u64> = model.slot_functions.keys().copied().collect();
     let mut found = BTreeSet::new();
     let (Some(&low), Some(&high)) = (targets.iter().min(), targets.iter().max()) else {
-        return Some(found);
+        return Some((found, BTreeMap::new()));
     };
     let narrow = high <= u64::from(u32::MAX);
     let slots: HashSet<u64> = model
@@ -1421,10 +1439,23 @@ fn entered_elsewhere(
             count.min(read).min(in_section)
         })
         .collect();
+    // Slots inside the table's section but past its known extent; the
+    // rest of the slots read lie in another section, which no object
+    // spans.
+    let mut unknown = ExtentUnknown::new();
     for (table, &count) in model.vtables.iter().zip(&known) {
-        for target in table.slots.iter().skip(count) {
+        let in_section =
+            usize::try_from(section_end(image, table.address).saturating_sub(table.address) / 8)
+                .unwrap_or(usize::MAX);
+        for (slot, target) in table.slots.iter().enumerate().skip(count) {
             if let SlotTarget::Code(function) = target {
-                found.insert(*function);
+                let at = table.address.wrapping_add(8 * slot as u64);
+                let positions = unknown.entry(*function).or_default();
+                if slot < in_section && positions.len() < MAX_UNKNOWN_SLOTS {
+                    positions.push((table.address, at));
+                } else {
+                    found.insert(*function);
+                }
             }
         }
     }
@@ -1445,7 +1476,9 @@ fn entered_elsewhere(
             found.insert(*address);
         }
     }
-    Some(found)
+    unknown.retain(|function, _| !found.contains(function));
+    found.extend(unknown.keys().copied());
+    Some((found, unknown))
 }
 
 /// The length of the padding instruction at the start of `bytes`: `int3`,
