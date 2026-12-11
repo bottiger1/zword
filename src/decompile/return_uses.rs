@@ -296,6 +296,87 @@ pub struct CallerIndex {
     /// What the call sites and jumps of each function say on their own
     /// ([`Local`]), by entry, computed once.
     locals: std::sync::Mutex<HashMap<u64, Option<std::sync::Arc<Local>>>>,
+    /// The code clears call-used registers before its returns
+    /// ([`clears_call_used`](Self::clears_call_used)).
+    clears_call_used: bool,
+}
+
+/// Returns an image's code must end with a clear of a register that never
+/// holds a result for the image to count as built to clear call-used
+/// registers (`CallerIndex::clears_call_used`).
+const HARDENED_RETURNS: usize = 2;
+
+/// The zeroing idiom whose bytes end just before `end` in `bytes`, as
+/// GCC and clang emit them to clear registers before a return (`xor` of a
+/// general register with itself in either direction, `pxor` and `xorps`
+/// of an XMM register with itself), or a `pop` or `leave` such a run may
+/// follow: its length, and whether it clears a register that never holds
+/// a result (RCX, RSI, RDI, R8 to R11).
+fn clear_ending(bytes: &[u8], end: usize) -> Option<(usize, bool)> {
+    let tail = |length: usize| end.checked_sub(length).map(|start| &bytes[start..end]);
+    // `xor r32, r32` and `xor r64, r64`, with a REX prefix for R8 to R15.
+    for length in [3, 2] {
+        let Some(code) = tail(length) else {
+            continue;
+        };
+        let (rex, opcode, modrm) = match code {
+            [rex, opcode, modrm] if rex & 0xf0 == 0x40 => (*rex, *opcode, *modrm),
+            // Not the end of an instruction with a REX prefix that names
+            // other registers (`41 31 c9` is `xor r9d, ecx`).
+            [opcode, modrm] if end < 3 || bytes[end - 3] & 0xf0 != 0x40 => (0x40, *opcode, *modrm),
+            _ => continue,
+        };
+        let (r, b) = (rex & 4 != 0, rex & 1 != 0);
+        if matches!(opcode, 0x31 | 0x33)
+            && modrm >> 6 == 3
+            && (modrm >> 3) & 7 == modrm & 7
+            && r == b
+        {
+            let number = (modrm & 7) | if r { 8 } else { 0 };
+            // RCX, RSI, RDI, R8 to R11.
+            return Some((length, matches!(number, 1 | 6 | 7 | 8..=11)));
+        }
+    }
+    // `pxor xmm, xmm` (66 [REX] 0f ef) and `xorps xmm, xmm` ([REX] 0f 57).
+    for length in [5, 4, 3] {
+        let Some(code) = tail(length) else {
+            continue;
+        };
+        let modrm = code[length - 1];
+        let same = modrm >> 6 == 3 && (modrm >> 3) & 7 == modrm & 7;
+        let rex = |byte: u8| byte & 0xf0 == 0x40 && (byte & 4 != 0) == (byte & 1 != 0);
+        let matched = match code {
+            [0x66, rest @ ..] if rest.len() == 3 => rest[..2] == [0x0f, 0xef],
+            [0x66, prefix, rest @ ..] if rest.len() == 3 => {
+                rex(*prefix) && rest[..2] == [0x0f, 0xef]
+            }
+            [0x0f, 0x57, _] => true,
+            [prefix, 0x0f, 0x57, _] => rex(*prefix),
+            _ => false,
+        };
+        if matched && same {
+            return Some((length, false));
+        }
+    }
+    match tail(1)? {
+        [0x58..=0x5f | 0xc9] => Some((1, false)),
+        _ => None,
+    }
+}
+
+/// Whether the return at `ret` of `bytes` follows a run of clears
+/// ([`clear_ending`]) that clears a register that never holds a result.
+fn hardened_return(bytes: &[u8], ret: usize) -> bool {
+    let mut end = ret;
+    let mut never_result = false;
+    for _ in 0..32 {
+        let Some((length, never)) = clear_ending(bytes, end) else {
+            break;
+        };
+        never_result |= never;
+        end -= length;
+    }
+    never_result
 }
 
 /// How the C runtime calls a function ([`CallerIndex::registration`]).
@@ -1105,6 +1186,7 @@ impl CallerIndex {
         let mut calls = Vec::new();
         let mut jumps = Vec::new();
         let mut taken = Vec::new();
+        let mut hardened = 0usize;
         for (start, bytes) in &code {
             let at = |offset: usize| start.wrapping_add(offset as u64);
             let rel32 = |offset: usize| -> Option<i64> {
@@ -1172,6 +1254,9 @@ impl CallerIndex {
                             }
                         }
                     }
+                    0xc3 if hardened < HARDENED_RETURNS && hardened_return(bytes, offset) => {
+                        hardened += 1;
+                    }
                     _ => {}
                 }
                 if absolute32 && let Some(value) = bytes.get(offset..offset + 4) {
@@ -1226,8 +1311,19 @@ impl CallerIndex {
             calls,
             jumps,
             taken,
+            clears_call_used: hardened >= HARDENED_RETURNS,
             ..Self::default()
         }
+    }
+
+    /// Whether the image's code clears call-used registers before its
+    /// returns (`-fzero-call-used-regs`): at least [`HARDENED_RETURNS`]
+    /// returns follow a run of zeroing idioms that clears a register that
+    /// never holds a result. In such code a function returning a call's
+    /// XMM0 after a call through RAX clears RAX alone before its return
+    /// (`lone_rax_zeroes`), which is then no result.
+    pub fn clears_call_used(&self) -> bool {
+        self.clears_call_used
     }
 
     /// Whether the entry's result is unread (see the module documentation):
@@ -2270,6 +2366,117 @@ pub(crate) fn hardening_zeroes(ir: &FunctionIr) -> HashMap<u64, Register> {
         }
     }
     found
+}
+
+/// The clears of RAX alone before a return: a run of zeroing idioms
+/// ([`zeroing_idiom`], pops and `leave` between them included) that ends a
+/// block in a return, clears RAX and no register that never holds a result
+/// (unlike [`hardening_zeroes`]), after a call whose XMM0 nothing wrote
+/// since (or, at the start of the block, in a function that calls).
+/// `call rax; xor eax, eax; ret` is `long f(void) { fp(); return 0; }`,
+/// and as much `double f(void) { return fp(); }` built to clear the
+/// registers it used (`-fzero-call-used-regs=used-gpr`: RAX alone here).
+pub(crate) fn lone_rax_zeroes(ir: &FunctionIr) -> HashSet<u64> {
+    let mut found = HashSet::new();
+    let calls = ir.blocks.iter().any(|block| {
+        block.instructions.iter().any(|instruction| {
+            instruction.effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    crate::ir::Effect::Call { .. } | crate::ir::Effect::AbiCall { .. }
+                )
+            })
+        })
+    });
+    if !calls {
+        return found;
+    }
+    let mut factory = InstructionInfoFactory::new();
+    for block in &ir.blocks {
+        let mut decoded = Vec::with_capacity(block.instructions.len());
+        for insn in &block.instructions {
+            let Some(bytes) = crate::ir::decode_hex(insn.bytes.as_str()) else {
+                break;
+            };
+            let mut decoder = Decoder::with_ip(64, &bytes, insn.address, DecoderOptions::NONE);
+            decoded.push(decoder.decode());
+        }
+        if decoded.len() != block.instructions.len()
+            || decoded
+                .last()
+                .is_none_or(|last| last.flow_control() != FlowControl::Return)
+        {
+            continue;
+        }
+        let mut rax = None;
+        let mut before = decoded.len() - 1;
+        let mut never_result = false;
+        while before > 0 {
+            let instruction = &decoded[before - 1];
+            if let Some(register) = zeroing_idiom(instruction) {
+                never_result |= matches!(
+                    register,
+                    Register::RCX
+                        | Register::RSI
+                        | Register::RDI
+                        | Register::R8
+                        | Register::R9
+                        | Register::R10
+                        | Register::R11
+                );
+                if register == Register::RAX {
+                    rax = Some(instruction.ip());
+                }
+            } else if !matches!(instruction.mnemonic(), Mnemonic::Pop | Mnemonic::Leave) {
+                break;
+            }
+            before -= 1;
+        }
+        let Some(rax) = rax.filter(|_| !never_result) else {
+            continue;
+        };
+        // What XMM0 holds at the run: a call's result, unless an
+        // instruction after the call writes it.
+        let mut live = true;
+        for instruction in decoded[..before].iter().rev() {
+            if matches!(
+                instruction.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            ) {
+                break;
+            }
+            if factory
+                .info(instruction)
+                .used_registers()
+                .iter()
+                .any(|used| {
+                    used.register().full_register() == Register::ZMM0
+                        && !matches!(used.access(), OpAccess::Read | OpAccess::CondRead)
+                })
+            {
+                live = false;
+                break;
+            }
+        }
+        if live {
+            found.insert(rax);
+        }
+    }
+    found
+}
+
+/// The clears of [`lone_rax_zeroes`] that prove no result: in an image
+/// whose code clears call-used registers before its returns (`hardened`,
+/// `CallerIndex::clears_call_used`), or in a function one of whose returns
+/// clears a register that never holds a result ([`hardening_zeroes`]).
+/// Elsewhere such a clear is taken as the result, which assumes the
+/// function was not built to clear only RAX (`Function::zero_return_assumed`).
+pub(crate) fn unproven_rax_zeroes(ir: &FunctionIr, hardened: bool) -> HashSet<u64> {
+    if hardened || !hardening_zeroes(ir).is_empty() {
+        lone_rax_zeroes(ir)
+    } else {
+        HashSet::new()
+    }
 }
 
 /// [`kept_for_its_effect`] of a lifted instruction; yes where its bytes do

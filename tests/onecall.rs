@@ -2989,6 +2989,33 @@ fn return_types_the_code_leaves_open_are_not_proven() {
                 ("r_i128", "proven", "RAX:RDX written for every return"),
             ],
         ),
+        // `call rax; xor eax, eax; ret`: in an image that clears call-used
+        // registers (and in a function whose own return clears RDI) RAX is
+        // no result; in one that does not, it is, by assumption.
+        (
+            "zr_hard_gcc.so",
+            &[
+                ("i_fwd", "unknown", "RAX = 0, or XMM0 from a call"),
+                ("i_arg", "unknown", "RAX = 0, or XMM0 from a call"),
+                ("r_zero", "proven", ""),
+            ],
+        ),
+        (
+            "zr_mixed_gcc.so",
+            &[
+                ("i_fwd", "proven", ""),
+                ("i_arg", "unknown", "RAX = 0, or XMM0 from a call"),
+                ("r_zero", "proven", ""),
+                ("h_sum", "proven", ""),
+            ],
+        ),
+        (
+            "zr_plain_gcc.so",
+            &[
+                ("i_fwd", "unknown", "RAX or XMM0 as the call"),
+                ("r_zero", "proven", ""),
+            ],
+        ),
         (
             "hidden_elf.so",
             &[(
@@ -3029,6 +3056,24 @@ fn return_types_the_code_leaves_open_are_not_proven() {
                 );
             }
         }
+    }
+    // A result 0 after a call that may leave a double, proven where the
+    // image shows no clearing of call-used registers, states what it
+    // assumes; a plain `return 0` before the epilogue does not.
+    let assumed =
+        "RAX cleared before a return after a call is the result, not cleared for hardening";
+    for (file, function, states) in [
+        ("zr_mixed_gcc.so", "i_fwd", true),
+        ("zr_mixed_gcc.so", "r_zero", false),
+        ("zr_hard_gcc.so", "r_zero", false),
+    ] {
+        let cold = Cold::new(
+            &format!("onecall-return-type-proofs-{}", file.replace('.', "-")),
+            &fs::read(fixtures.join(file)).unwrap(),
+        );
+        let found = cold.cold("decompile", &[function, "--quiet"]);
+        let text = found["pseudocode"].as_str().unwrap();
+        assert_eq!(text.contains(assumed), states, "{file} {function}: {text}");
     }
     // Both registers of a proven pair as the code leaves them: the low half
     // of a product both read is assigned before the return, and two floats

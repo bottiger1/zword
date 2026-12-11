@@ -129,6 +129,30 @@ fn a_callee_that_keeps_rax_hands_the_result_on() {
     assert!(answer(&through, &[]).is_some());
 }
 
+/// Code that clears call-used registers before its returns: returns after
+/// clears of a register that never holds a result (RDI, R9 with a REX
+/// prefix, ESI written `33 /r`, past a `pop`) count, at least two of them;
+/// clears of RAX, RDX or XMM0 alone do not.
+#[test]
+fn code_that_clears_call_used_registers_is_seen() {
+    let clears = |returns: &[(u64, &[u8])]| {
+        CallerIndex::scan(code(0x1000, &[0x31, 0xc0, 0xc3], returns), &[], None, 0)
+            .clears_call_used()
+    };
+    let rdi: &[u8] = &[0x31, 0xc0, 0x31, 0xff, 0xc3];
+    let r9: &[u8] = &[0x31, 0xd2, 0x45, 0x31, 0xc9, 0x5d, 0xc3];
+    let esi: &[u8] = &[0x33, 0xf6, 0xc3];
+    let results: &[u8] = &[0x31, 0xc0, 0x31, 0xd2, 0x66, 0x0f, 0xef, 0xc0, 0xc3];
+    assert!(!clears(&[]));
+    assert!(!clears(&[(0x100, rdi)]));
+    assert!(clears(&[(0x100, rdi), (0x120, r9)]));
+    assert!(clears(&[(0x100, esi), (0x120, r9)]));
+    assert!(!clears(&[(0x100, results), (0x120, results)]));
+    // `xor r9d, ecx` is no clear.
+    let mixed: &[u8] = &[0x41, 0x31, 0xc9, 0xc3];
+    assert!(!clears(&[(0x100, mixed), (0x120, rdi)]));
+}
+
 #[test]
 fn a_function_whose_address_may_be_taken_has_no_answer() {
     // lea rcx, [rip + f] at 0x1010.

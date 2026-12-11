@@ -3403,9 +3403,13 @@ mod callee_log {
         /// when empty.
         stack_hand_ons: BTreeSet<u64>,
         /// `CalleeSource::stack_argument_widths` answers, by function
-        /// entry. Encoded last; the stack hand-ons are then written even
-        /// when empty.
+        /// entry. Encoded after the stack hand-ons, which are then written
+        /// even when empty.
         stack_widths: BTreeMap<u64, u64>,
+        /// `CalleeSource::clears_call_used` answered yes. Encoded last, as
+        /// one byte 1, only when it did; the stack widths are then written
+        /// even when empty.
+        clears_call_used: bool,
     }
 
     impl Extension {
@@ -3432,6 +3436,7 @@ mod callee_log {
                 && self.unbound_imports.is_empty()
                 && self.stack_hand_ons.is_empty()
                 && self.stack_widths.is_empty()
+                && !self.clears_call_used
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3454,7 +3459,7 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let widths = !self.stack_widths.is_empty();
+            let widths = !self.stack_widths.is_empty() || self.clears_call_used;
             let hand_ons = !self.stack_hand_ons.is_empty() || widths;
             let unbound = !self.unbound_imports.is_empty() || hand_ons;
             let ends = !self.declared_ends.is_empty() || unbound;
@@ -3592,6 +3597,9 @@ mod callee_log {
                     push_varint(out, mask);
                     previous = address;
                 }
+            }
+            if self.clears_call_used {
+                out.push(1);
             }
         }
 
@@ -3911,7 +3919,7 @@ mod callee_log {
             } else {
                 let count = input.varint()?;
                 ensure!(
-                    count != 0 && count <= input.0.len() as u64,
+                    count <= input.0.len() as u64,
                     "callee answers have an invalid stack width section"
                 );
                 let mut widths = BTreeMap::new();
@@ -3925,7 +3933,22 @@ mod callee_log {
                     );
                     previous = address;
                 }
+                // Empty only when the call-used answer follows: one
+                // encoding.
+                ensure!(
+                    count != 0 || !input.0.is_empty(),
+                    "callee answers have an empty stack width section"
+                );
                 widths
+            };
+            let clears_call_used = if input.0.is_empty() {
+                false
+            } else {
+                ensure!(
+                    input.byte()? == 1,
+                    "callee answers have an invalid call-used section"
+                );
+                true
             };
             let extension = Self {
                 defined_names,
@@ -3950,6 +3973,7 @@ mod callee_log {
                 unbound_imports,
                 stack_hand_ons,
                 stack_widths,
+                clears_call_used,
             };
             ensure!(
                 !extension.is_empty(),
@@ -4434,6 +4458,10 @@ mod callee_log {
         fn stack_argument_widths(&self, address: u64, _convention: CallConvention) -> Option<u64> {
             self.extension.stack_widths.get(&address).copied()
         }
+
+        fn clears_call_used(&self) -> bool {
+            self.extension.clears_call_used
+        }
     }
 
     /// A callee source that records the answers of another.
@@ -4832,6 +4860,14 @@ mod callee_log {
                     .extension
                     .stack_widths
                     .insert(address, mask);
+            }
+            answer
+        }
+
+        fn clears_call_used(&self) -> bool {
+            let answer = self.inner.clears_call_used();
+            if answer {
+                self.log.borrow_mut().extension.clears_call_used = true;
             }
             answer
         }
@@ -5399,6 +5435,37 @@ mod callee_log_tests {
         let mut invalid = bytes;
         invalid.push(0);
         assert!(CalleeLog::decode(&invalid, 0x1000).is_err());
+        Ok(())
+    }
+
+    /// The call-used answer replays from the log, after the sections
+    /// before it written empty; a byte other than 1 is refused.
+    #[test]
+    fn call_used_answer_round_trips_after_empty_sections() -> Result<()> {
+        struct Hardened;
+        impl CalleeSource for Hardened {
+            fn clears_call_used(&self) -> bool {
+                true
+            }
+        }
+        let recording = Recording::new(&Hardened);
+        assert!(recording.clears_call_used());
+        let log = recording.into_log();
+        let bytes = log.encode(0x1000)?;
+        let replay = CalleeLog::decode(&bytes, 0x1000)?;
+        assert_eq!(replay, log);
+        assert!(replay.clears_call_used());
+        let mut invalid = bytes.clone();
+        *invalid.last_mut().unwrap() = 2;
+        assert!(CalleeLog::decode(&invalid, 0x1000).is_err());
+        let mut trailing = bytes;
+        trailing.push(1);
+        assert!(CalleeLog::decode(&trailing, 0x1000).is_err());
+        // Not asked or answered no: nothing written.
+        let plain = Recording::new(&Table);
+        assert!(!plain.clears_call_used());
+        let plain = plain.into_log().encode(0x1000)?;
+        assert!(!CalleeLog::decode(&plain, 0x1000)?.clears_call_used());
         Ok(())
     }
 

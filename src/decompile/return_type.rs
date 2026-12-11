@@ -536,10 +536,15 @@ pub(crate) fn classify(
     if certain && shows_integer && !unrendered && matches!(double, Double::No | Double::Argument) {
         double = Double::Value;
     }
-    let integer_proof = settled
+    // RAX cleared alone after a call that may leave a double, in code that
+    // clears call-used registers, proves no result
+    // (`return_uses::unproven_rax_zeroes`).
+    let integer_proof = (settled
         || (shown
             && !(microsoft && returns_a_stored_value(function))
-            && super::return_uses::writes_dedicated_result(ir));
+            && super::return_uses::writes_dedicated_result(ir)))
+        && (!function.sysv_float_returns
+            || super::return_uses::unproven_rax_zeroes(ir, callees.clears_call_used()).is_empty());
     // System V returns a two-register result in RAX:RDX or XMM0:XMM1: a
     // second register written for the return alone leaves the type open
     // (the text shows one register).

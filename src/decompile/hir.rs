@@ -1180,6 +1180,13 @@ pub struct Function {
     /// every return.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_pair: Option<super::return_uses::PairProof>,
+    /// The proven return type rests on a result 0 RAX is cleared to after
+    /// a call that may leave a double (`return_uses::lone_rax_zeroes`), in
+    /// code that shows no clearing of call-used registers: the text assumes
+    /// the function was not built to clear RAX alone for hardening. Not
+    /// stored.
+    #[serde(skip)]
+    pub zero_return_assumed: bool,
     /// A two-register result proven by the code or the callers whose text
     /// cannot show both registers (`emit::pair_shown`): the result may
     /// still be the pair, so no one-register type is proven.

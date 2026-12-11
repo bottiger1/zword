@@ -460,6 +460,13 @@ pub trait CalleeSource {
         false
     }
 
+    /// Whether the image's code clears call-used registers before its
+    /// returns (`CallerIndex::clears_call_used`). A function of the image
+    /// alone.
+    fn clears_call_used(&self) -> bool {
+        false
+    }
+
     /// The NUL-terminated string a read-only string section of the image
     /// holds starting at `address` (observed bytes), and whether it is
     /// UTF-16. A call argument equal to the address is printed as the

@@ -2084,6 +2084,12 @@ impl CalleeSource for CalleeNames {
             .is_some_and(|reads| reads.xmm0_vector_read(address, lane_bits))
     }
 
+    fn clears_call_used(&self) -> bool {
+        self.reads
+            .as_ref()
+            .is_some_and(|reads| reads.clears_call_used())
+    }
+
     fn string_at(&self, address: u64) -> Option<(String, bool)> {
         self.strings.string_at(address)
     }

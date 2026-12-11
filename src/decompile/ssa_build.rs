@@ -4048,6 +4048,7 @@ impl<'a> Builder<'a> {
                 sysv_float_shared: false,
                 result_pair: None,
                 pair_declined: None,
+                zero_return_assumed: false,
                 split_reads: Vec::new(),
                 read_only: Default::default(),
                 vector_result_read: false,

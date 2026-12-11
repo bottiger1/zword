@@ -1347,6 +1347,13 @@ impl StoredReads {
             .is_some_and(|index| index.xmm0_vector_read(entry, lane_bits))
     }
 
+    /// Whether the image's code clears call-used registers before its
+    /// returns (`CallerIndex::clears_call_used`).
+    pub fn clears_call_used(&self) -> bool {
+        self.caller_index()
+            .is_some_and(|index| index.clears_call_used())
+    }
+
     /// Whether every caller in the image ignores the result of the function
     /// at `entry` (the return-types layer, see `return_uses`), read once per
     /// process from the image's caller index, itself built once.

@@ -76,3 +76,14 @@ configuration's volatile metadata hold their addresses only to describe
 the image. `xc_int`, an `int` function cast into the `void` table, keeps
 the result its code computes, and `xc_called`, also called directly, is
 inferred from its callers. Addresses are in `tests/onecall.rs`.
+
+`zr.c` (gcc 13.3 -O1; `zr_plain`, `zr_hard` with `-fzero-call-used-regs=used-gpr`,
+`zr_mixed` with the attribute on `i_fwd` and `i_arg` alone): `i_fwd` returns
+what a call through a pointer left in XMM0, which built to clear the
+registers it used is `call rax; ...; xor eax, eax; ret`, the code of a
+function returning 0 after the call. In `zr_hard` the image clears
+registers that never hold a result before its returns (`h_sum`, `h_sum2`):
+`i_fwd` is unknown. `i_arg` also clears RDI: unknown in both images that
+clear. In `zr_mixed` only `i_arg` does, so the image is not taken as
+hardened and `i_fwd` is proven, stating the assumption. `r_zero` sets 0
+before its epilogue (`mov eax, 0; add rsp, 8; ret`): proven everywhere.

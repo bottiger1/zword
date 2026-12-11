@@ -6941,6 +6941,15 @@ impl Printer<'_> {
                     .to_owned(),
             );
         }
+        // RAX cleared to 0 for the return after a call that may leave a
+        // double, in code that shows no clearing of call-used registers
+        // (`Function::zero_return_assumed`).
+        if self.function.zero_return_assumed {
+            parts.push(
+                "RAX cleared before a return after a call is the result, not cleared for hardening"
+                    .to_owned(),
+            );
+        }
         // A call of a function with no known prototype, under System V, as
         // the first call: XMM0 still holds what this function received, and
         // nothing says whether the call takes it.

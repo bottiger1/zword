@@ -2708,8 +2708,11 @@ pub(crate) fn rax_set_for_the_return(
         Some((reads, writes))
     };
     // RAX cleared for hardening before a return is no result
-    // (`return_uses::hardening_zeroes`).
+    // (`return_uses::hardening_zeroes`), nor is RAX cleared alone after a
+    // call that may leave a double in code built so
+    // (`return_uses::unproven_rax_zeroes`).
     let hardening = super::return_uses::hardening_zeroes(ir);
+    let lone = super::return_uses::unproven_rax_zeroes(ir, callees.clears_call_used());
     // Each path back from the return, with whether an instruction on it
     // read RAX.
     let mut work = vec![(last.ir_block as usize, last.ir_index as usize, false)];
@@ -2747,7 +2750,10 @@ pub(crate) fn rax_set_for_the_return(
                 return None;
             };
             if writes.contains(&rax) {
-                if read || hardening.contains_key(&instruction.address) {
+                if read
+                    || hardening.contains_key(&instruction.address)
+                    || lone.contains(&instruction.address)
+                {
                     return None;
                 }
                 // A write of RSP as well (`pop rax`) moves the stack: a
@@ -4504,6 +4510,18 @@ pub(crate) fn native(
                         claim
                     }
                 });
+                // A proven result 0 after a call that may leave a double,
+                // in code that shows no clearing of call-used registers:
+                // the proof assumes the function does not clear RAX alone
+                // for hardening (`return_uses::lone_rax_zeroes`).
+                function.zero_return_assumed = function.sysv_float_returns
+                    && function.return_claim.as_ref().is_some_and(|claim| {
+                        claim.stored.status == super::return_type::ReturnTypeStatus::Proven
+                            && claim.stored.ty.is_none()
+                    })
+                    && !callees.clears_call_used()
+                    && super::return_uses::hardening_zeroes(&ir).is_empty()
+                    && !super::return_uses::lone_rax_zeroes(&ir).is_empty();
                 match emit_text::emit_typed(
                     &ir,
                     &function,
