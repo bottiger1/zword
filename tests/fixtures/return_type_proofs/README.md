@@ -87,3 +87,7 @@ registers that never hold a result before its returns (`h_sum`, `h_sum2`):
 clear. In `zr_mixed` only `i_arg` does, so the image is not taken as
 hardened and `i_fwd` is proven, stating the assumption. `r_zero` sets 0
 before its epilogue (`mov eax, 0; add rsp, 8; ret`): proven everywhere.
+
+`zravx.c` (gcc 13.3 -O1 -mavx -fzero-call-used-regs=used): every function
+that clears a register that never holds a result ends the run with VEX
+`vxorps`, which the scan steps over as a clear: `i_fwd` is unknown.

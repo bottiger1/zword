@@ -151,6 +151,16 @@ fn code_that_clears_call_used_registers_is_seen() {
     // `xor r9d, ecx` is no clear.
     let mixed: &[u8] = &[0x41, 0x31, 0xc9, 0xc3];
     assert!(!clears(&[(0x100, mixed), (0x120, rdi)]));
+    // XMM clears after the general ones: `vxorps xmm1, xmm1, xmm1`,
+    // `vpxor xmm9, xmm9, xmm9` (three-byte VEX), `xorpd xmm0, xmm0`.
+    let vex: &[u8] = &[0x31, 0xff, 0xc5, 0xf0, 0x57, 0xc9, 0xc3];
+    let vex3: &[u8] = &[0x31, 0xf6, 0xc4, 0x41, 0x31, 0xef, 0xc9, 0xc3];
+    let xorpd: &[u8] = &[0x31, 0xff, 0x66, 0x0f, 0x57, 0xc0, 0xc3];
+    assert!(clears(&[(0x100, vex), (0x120, vex3)]));
+    assert!(clears(&[(0x100, xorpd), (0x120, vex)]));
+    // `vxorps xmm1, xmm2, xmm1` is no clear.
+    let other: &[u8] = &[0x31, 0xff, 0xc5, 0xe8, 0x57, 0xc9, 0xc3];
+    assert!(!clears(&[(0x100, other), (0x120, rdi)]));
 }
 
 #[test]

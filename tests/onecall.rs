@@ -3009,6 +3009,11 @@ fn return_types_the_code_leaves_open_are_not_proven() {
                 ("h_sum", "proven", ""),
             ],
         ),
+        // The image's clears end in VEX `vxorps`: still an image that clears.
+        (
+            "zravx_gcc.so",
+            &[("i_fwd", "unknown", "RAX = 0, or XMM0 from a call")],
+        ),
         (
             "zr_plain_gcc.so",
             &[

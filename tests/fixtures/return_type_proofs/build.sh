@@ -45,3 +45,4 @@ for v in plain hard mixed; do
     case $v in hard) X=-fzero-call-used-regs=used-gpr ;; mixed) X=-DMIXED ;; *) X= ;; esac
     gcc ${F#-O2} -O1 $X -o "$out/zr_${v}_gcc.so" "$here/zr.c"
 done
+gcc ${F#-O2} -O1 -mavx -fzero-call-used-regs=used -o "$out/zravx_gcc.so" "$here/zravx.c"

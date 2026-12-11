@@ -337,7 +337,8 @@ fn clear_ending(bytes: &[u8], end: usize) -> Option<(usize, bool)> {
             return Some((length, matches!(number, 1 | 6 | 7 | 8..=11)));
         }
     }
-    // `pxor xmm, xmm` (66 [REX] 0f ef) and `xorps xmm, xmm` ([REX] 0f 57).
+    // `pxor xmm, xmm` (66 [REX] 0f ef), `xorpd xmm, xmm` (66 [REX] 0f 57)
+    // and `xorps xmm, xmm` ([REX] 0f 57).
     for length in [5, 4, 3] {
         let Some(code) = tail(length) else {
             continue;
@@ -346,15 +347,35 @@ fn clear_ending(bytes: &[u8], end: usize) -> Option<(usize, bool)> {
         let same = modrm >> 6 == 3 && (modrm >> 3) & 7 == modrm & 7;
         let rex = |byte: u8| byte & 0xf0 == 0x40 && (byte & 4 != 0) == (byte & 1 != 0);
         let matched = match code {
-            [0x66, rest @ ..] if rest.len() == 3 => rest[..2] == [0x0f, 0xef],
-            [0x66, prefix, rest @ ..] if rest.len() == 3 => {
-                rex(*prefix) && rest[..2] == [0x0f, 0xef]
-            }
+            [0x66, 0x0f, 0xef | 0x57, _] => true,
+            [0x66, prefix, 0x0f, 0xef | 0x57, _] => rex(*prefix),
             [0x0f, 0x57, _] => true,
             [prefix, 0x0f, 0x57, _] => rex(*prefix),
             _ => false,
         };
         if matched && same {
+            return Some((length, false));
+        }
+    }
+    // VEX `vxorps`, `vxorpd` and `vpxor` of a register with itself into
+    // itself: two-byte (c5) and three-byte (c4, map 0f) prefixes.
+    for length in [5, 4] {
+        let Some(code) = tail(length) else {
+            continue;
+        };
+        let (inverted_r, inverted_b, payload, opcode, modrm) = match code {
+            [0xc5, payload, opcode, modrm] => (payload >> 7, 1, *payload, *opcode, *modrm),
+            [0xc4, first, payload, opcode, modrm] if first & 0x1f == 1 => {
+                (first >> 7, (first >> 5) & 1, *payload, *opcode, *modrm)
+            }
+            _ => continue,
+        };
+        let pp = payload & 3;
+        let clear = matches!((opcode, pp), (0x57, 0 | 1) | (0xef, 1));
+        let destination = ((modrm >> 3) & 7) | if inverted_r == 0 { 8 } else { 0 };
+        let source = (modrm & 7) | if inverted_b == 0 { 8 } else { 0 };
+        let other = !(payload >> 3) & 15;
+        if clear && modrm >> 6 == 3 && destination == source && source == other {
             return Some((length, false));
         }
     }
