@@ -82,6 +82,11 @@ KEEP = False
 TOOL_TIMEOUT = 300
 RUNNER_TIMEOUT = int(os.environ.get("T1_RUNNER_TIMEOUT", "1800"))
 NO_NAN = "compares assume no NaN operands"
+# The types layer's assumption that System V callers extend narrow integer
+# arguments to 32 bits: the harness gives every such argument extended
+# (`narrow_word`), so a text resting on it runs where it holds, and the
+# outcome counts the note `assumes_extended_arguments`.
+EXTENDED_ARGUMENTS = "callers extend integer arguments narrower than 32 bits to 32 bits"
 # zword.h stops that a value the text computed causes.
 ARITHMETIC_STOPS = {"divide by zero", "divide overflow"}
 ELF_BASE = 0x30000000
@@ -564,7 +569,7 @@ class Limit(Exception):
 
 # A guessed return type (`--readable`) is marked after the type: `void /*~*/ f(`.
 HEADER = re.compile(r"^((?:/\*[^*]*\*/\s*)*)((?:(?:const|struct|union|enum|unsigned|signed)\s+)*[A-Za-z_]\w*"
-                    r"(?:\s*\*+\s*|\s+))(?:/\*~\*/\s*)?([A-Za-z_~][\w:~]*)\((.*)\)\s*\{\s*$")
+                    r"(?:\s*\*+\s*|\s+))(?:/\*~\*/\s*)?([A-Za-z_~][\w:~]*)\((.*?)\)\s*\{\s*(?://.*)?$")
 EFFECT_ARG = re.compile(r"\s*(&?)(\w+)\s*=(?!=)\s*(.*)$", re.S)
 # Comments zword puts before a call argument or a result that is a
 # floating-point register's bits: `/*xmm1*/ v`, `/*double*/ v`, `/*float*/ v`.
@@ -642,10 +647,9 @@ def wrapper(proto, target, header, index, renames, forwards=False):
         elif p.kind == "p":
             bits = f"(uint128_t)(uint64_t)(uintptr_t)a{i}"
         else:
-            # Narrow integers: the caller extends to 32 bits (as clang
-            # assumes for 8- and 16-bit ones); the upper half is unspecified.
-            ext = f"(uint32_t)(int32_t)a{i}" if p.signed else f"(uint32_t)a{i}"
-            bits = f"(uint128_t)((uint64_t){ext} | T1_UPPER32)" if p.bits < 64 else f"(uint128_t)(uint64_t)a{i}"
+            # Narrow integers: the bytes the convention leaves unspecified
+            # hold A5 (`narrow_word`).
+            bits = f"(uint128_t){narrow_word(p, f'a{i}', target)}" if p.bits < 64 else f"(uint128_t)(uint64_t)a{i}"
         if place[0] == "gpr":
             lines.append(f"    zr_entry.gpr[{GPR.index(place[1])}] = (uint64_t)({bits});")
         elif place[0] == "xmm":
@@ -883,6 +887,8 @@ def translate(text, proto, target, index, protos, syms, renames=None, types=None
     typed unit, which the text is read with."""
     renames = renames or {}
     notes = set()
+    if EXTENDED_ARGUMENTS in text:
+        notes.add("assumes_extended_arguments")
     lines = text.splitlines()
     head_i = next((i for i, l in enumerate(lines) if HEADER.match(l)), None)
     if head_i is None:
@@ -1136,11 +1142,8 @@ def emulate(zword_bin, store, image, proto, target, vector):
             w = (w & 0xFFFFFFFF) | 0xC3C3C3C300000000 if p.kind == "f" else w
             if place[0] == "xmm":
                 w |= 0xC3C3C3C3C3C3C3C3 << 64
-        elif p.kind == "i" and p.bits < 64:
-            ext = w & 0xFFFFFFFF
-            w = ext | 0xA5A5A5A500000000
-        elif p.kind == "b":
-            w = (w & 0xFFFFFFFF) | 0xA5A5A5A500000000
+        elif p.kind in ("i", "b") and p.bits < 64:
+            w = narrow_word_value(p, w, target)
         if place[0] == "stack":
             return None, "stack argument"
         reg = place[1] if place[0] == "gpr" else f"xmm{place[1]}"
@@ -1196,6 +1199,31 @@ UPPER_XMM_F = "(((unsigned __int128)0xc3c3c3c3c3c3c3c3ULL << 64) | 0xc3c3c3c3000
 UPPER_XMM_D = "((unsigned __int128)0xc3c3c3c3c3c3c3c3ULL << 64)"
 
 
+def narrow_word(p, value, target):
+    """The C expression of the 64-bit register word a narrow integer
+    argument `value` arrives in: System V callers extend it to 32 bits (as
+    the compilers assume) and leave the upper half unspecified; Microsoft
+    x64 callers leave every byte above the value's unspecified. The
+    unspecified bytes hold A5."""
+    if target == "windows":
+        mask = (1 << p.bits) - 1
+        return (f"((uint64_t)(uint{p.bits}_t)({value}) | "
+                f"{0xA5A5A5A5A5A5A5A5 & ~mask & 0xFFFFFFFFFFFFFFFF:#x}ULL)")
+    ext = f"(uint32_t)(int32_t)({value})" if p.signed else f"(uint32_t)({value})"
+    return f"((uint64_t){ext} | 0xa5a5a5a500000000ULL)"
+
+
+def narrow_word_value(p, w, target):
+    """`narrow_word` of the input word `w`, as a number (the emulator's)."""
+    mask = (1 << p.bits) - 1
+    if target == "windows":
+        return (w & mask) | (0xA5A5A5A5A5A5A5A5 & ~mask & 0xFFFFFFFFFFFFFFFF)
+    v = w & mask
+    if p.signed and v >> (p.bits - 1):
+        v |= ~mask
+    return (v & 0xFFFFFFFF) | 0xA5A5A5A500000000
+
+
 def lane_invoker(proto, target, index):
     """The native call of a function with a float or double parameter in an
     XMM register, through t1_sysv_call_lanes or t1_ms_call_lanes: every
@@ -1216,8 +1244,7 @@ def lane_invoker(proto, target, index):
         elif p.kind == "p" or p.bits >= 64:
             bits = f"(unsigned __int128)a[{i}]"
         else:
-            ext = f"(uint32_t)(int32_t)({p.c()})a[{i}]" if p.signed else f"(uint32_t)({p.c()})a[{i}]"
-            bits = f"(unsigned __int128)((uint64_t){ext} | 0xa5a5a5a500000000ULL)"
+            bits = f"(unsigned __int128){narrow_word(p, f'({p.c()})a[{i}]', target)}"
         if place[0] == "gpr":
             lines.append(f"    g[{gprs.index(place[1])}] = (zr_u64){bits};")
         elif place[0] == "xmm":
@@ -1247,7 +1274,10 @@ def lane_invoker(proto, target, index):
 
 
 def invoker(proto, target, index):
-    if proto.ret.kind != "s" and any(p.floating and place[0] == "xmm"
+    # Whole registers wherever the convention leaves bytes of an argument
+    # register unspecified: a float or double in an XMM register, a narrow
+    # integer.
+    if proto.ret.kind != "s" and any((p.floating and place[0] == "xmm") or (p.kind in ("i", "b") and p.bits < 64)
                                      for p, place in zip(proto.params, places(proto, target))):
         lanes = lane_invoker(proto, target, index)
         if lanes:

@@ -37,7 +37,12 @@
 //!   (`(uint32_t)((uint128_t)__float_bits(f)) >> 0x17`); a read of more
 //!   than the scalar keeps the register, whose other lanes are the
 //!   caller's; a `return` of a `float` or `double` prototype returns the
-//!   value;
+//!   value; a narrow integer parameter read beyond the bytes its
+//!   convention defines keeps its register (Microsoft x64 defines the
+//!   type's bytes; System V callers are taken to extend it to 32 bits,
+//!   the `// assumes:` clause [`EXTENDED_ARGUMENTS`] where a name rests
+//!   on it); a `return` of a `bool` prototype returns the byte the code
+//!   leaves in AL (`(uint8_t)(...)`);
 //! - a debug-info signature's name is shown for function tokens that have
 //!   no annotated name;
 //! - `p->field_N`, a field of a structure the struct-types layer inferred
@@ -94,6 +99,13 @@ const PROPAGATED_NOTE: &str = "Variables with source propagated were not typed b
     different values, or offered two types, gets none (conflicts lists those). Only pointers \
     to structures and unions are carried.";
 /// Nested dereferences parsed in one expression.
+/// The `// assumes:` clause of a function that shows a narrow System V
+/// integer parameter by its name where the code reads it up to 32 bits:
+/// callers extend it (GCC and clang callers do, and clang's code relies on
+/// it), which the psABI does not require.
+pub const EXTENDED_ARGUMENTS: &str =
+    "callers extend integer arguments narrower than 32 bits to 32 bits";
+
 const MAX_EXPR_DEPTH: usize = 16;
 /// Globals indexed per set.
 const MAX_GLOBALS: usize = 1_000_000;
@@ -276,6 +288,12 @@ struct Context<'a> {
     /// The bytes of the `float` or `double` the signature returns in XMM0,
     /// once the header shows the prototype.
     float_result: Option<u64>,
+    /// Whether the prototype returns a `bool` in AL under an x86-64
+    /// convention.
+    bool_result: bool,
+    /// Whether a narrow System V integer parameter is shown by its name
+    /// where the code reads it up to 32 bits ([`EXTENDED_ARGUMENTS`]).
+    extension_assumed: std::cell::Cell<bool>,
     /// The variables the text declares with an integer type only.
     integer_vars: HashSet<String>,
 }
@@ -513,6 +531,8 @@ pub(crate) fn apply(
         typed_params: Vec::new(),
         stored_params: HashMap::new(),
         float_result: None,
+        bool_result: false,
+        extension_assumed: std::cell::Cell::new(false),
         integer_vars: integer_vars(lines.iter().map(|line| line.text.as_str())),
         return_bytes: return_bytes(
             if function.is_empty() { lines } else { function }
@@ -622,6 +642,7 @@ pub(crate) fn apply(
     }
     let mut edits = Vec::with_capacity(lines.len());
     let mut header_done = false;
+    let mut header_line = None;
     for line in lines {
         let mut line_edits = Vec::new();
         if !header_done
@@ -629,13 +650,38 @@ pub(crate) fn apply(
             && let Some(edit) = context.header(line, name.as_deref(), sig)
         {
             header_done = true;
+            header_line = Some(edits.len());
             context.float_result = context.float_result(sig);
+            context.bool_result = context.bool_result(sig);
             line_edits.push(edit);
         } else {
             context.line(line, &mut line_edits);
             context.float_return(&line.text, &mut line_edits);
+            context.bool_return(&line.text, &mut line_edits);
         }
         edits.push(line_edits);
+    }
+    // The assumption a narrow parameter's name rests on, on the
+    // `// assumes:` line, or after the header where there is none.
+    if context.extension_assumed.get() {
+        let assumes = lines
+            .iter()
+            .position(|line| line.text.starts_with("// assumes: "));
+        if let Some((index, text)) = assumes
+            .map(|index| (index, format!("; {EXTENDED_ARGUMENTS}")))
+            .or_else(|| {
+                header_line.map(|index| (index, format!(" // assumes: {EXTENDED_ARGUMENTS}")))
+            })
+        {
+            let end = lines[index].text.trim_end().len();
+            edits[index].push(LineEdit {
+                start: end,
+                end,
+                text,
+                kind: "assumption",
+                was: String::new(),
+            });
+        }
     }
     let mut substitutions = Vec::new();
     let mut count = 0;
@@ -1602,6 +1648,66 @@ impl Context<'_> {
         }
     }
 
+    /// Whether `sig` returns a `bool` (in AL) under an x86-64 convention.
+    fn bool_result(&self, sig: &Signature) -> bool {
+        matches!(self.abi.name, "sysv-x86_64" | "win64")
+            && sig.ret.as_ref().is_some_and(|ret| {
+                matches!(
+                    self.strip(ret),
+                    Ty::Base {
+                        encoding: Encoding::Bool,
+                        size: 1,
+                        ..
+                    }
+                )
+            })
+    }
+
+    /// The edits that make `return` in a function whose prototype returns
+    /// a `bool` return the byte the code leaves in AL, where the stored
+    /// text returns all of RAX: `return (uint8_t)(v1 & ~0xff | v2);`, not
+    /// the whole value converted to `bool` (nonzero wherever any byte is).
+    fn bool_return(&self, text: &str, edits: &mut Vec<LineEdit>) {
+        if !self.bool_result {
+            return;
+        }
+        let indent = text.len() - text.trim_start().len();
+        if !text[indent..].starts_with("return ") {
+            return;
+        }
+        let mut at = indent + "return ".len();
+        if text[at..].starts_with("/*?*/ ") {
+            at += "/*?*/ ".len();
+        }
+        let Some(semi) = text.trim_end().strip_suffix(';').map(str::len) else {
+            return;
+        };
+        if semi <= at {
+            return;
+        }
+        let expression = &text[at..semi];
+        if ["(uint8_t)", "(int8_t)", "(bool)", "(_Bool)"]
+            .iter()
+            .any(|cast| expression.starts_with(cast))
+            || edits.iter().any(|edit| edit.start < at && at < edit.end)
+            || edits
+                .iter()
+                .any(|edit| edit.start < semi && semi < edit.end)
+        {
+            return;
+        }
+        let insert = |at: usize, new: &str| LineEdit {
+            start: at,
+            end: at,
+            text: new.to_owned(),
+            kind: "return",
+            was: String::new(),
+        };
+        edits.push(insert(at, "(uint8_t)("));
+        edits.push(insert(semi, ")"));
+        edits.sort_by_key(|edit| (edit.start, edit.end));
+    }
+
     /// The edits that make `return` in a function whose prototype returns
     /// a `float` or `double` return that value, where the stored text
     /// returns the bits of XMM0 as an integer: the value whose bits it
@@ -1809,16 +1915,8 @@ impl Context<'_> {
                 // (`(uint32_t)xmm0`), or an operand of a statement whose
                 // place is no wider and whose low bits depend only on its
                 // operands' low bits.
-                let narrowed = text[..start]
-                    .strip_suffix(')')
-                    .and_then(|before| before.rfind('(').map(|open| &before[open + 1..]))
-                    .is_some_and(|spelling| {
-                        spelling.contains("int")
-                            && cast_size(spelling).is_some_and(|bytes| bytes <= size)
-                    });
                 let within = cast_size(spelled).is_some_and(|bytes| bytes <= size)
-                    || narrowed
-                    || self.truncated(text, start, end, size);
+                    || self.within(text, start, end, size);
                 if !within {
                     return Some(register);
                 }
@@ -1832,6 +1930,20 @@ impl Context<'_> {
             }
             _ => None,
         }
+    }
+
+    /// Whether the token at `start..end` of `text` is read only for its low
+    /// `bytes`: converted to an integer no wider first (`(uint32_t)xmm0`),
+    /// or an operand of a statement whose place is no wider and whose low
+    /// bits depend only on its operands' low bits ([`Self::truncated`]).
+    fn within(&self, text: &str, start: usize, end: usize, bytes: u64) -> bool {
+        text[..start]
+            .strip_suffix(')')
+            .and_then(|before| before.rfind('(').map(|open| &before[open + 1..]))
+            .is_some_and(|spelling| {
+                spelling.contains("int") && cast_size(spelling).is_some_and(|width| width <= bytes)
+            })
+            || self.truncated(text, start, end, bytes)
     }
 
     /// The edit that shows the typed integer parameter `ident` at `start`
@@ -1862,6 +1974,42 @@ impl Context<'_> {
             return None;
         }
         let end = start + ident.len();
+        // A register or stack slot the code reads beyond the bytes the
+        // convention defines stays as it is: the bytes above are the
+        // caller's. System V callers extend an argument narrower than 32
+        // bits to 32 (what the compilers rely on), Microsoft x64 callers
+        // nothing.
+        if matches!(self.abi.name, "sysv-x86_64" | "win64")
+            && let Some(size) = self.size_of(&ty)
+        {
+            let defined = if self.abi.name == "sysv-x86_64" {
+                size.max(4)
+            } else {
+                size
+            };
+            let beyond = |bytes: u64| {
+                cast_size(spelled).is_some_and(|read| read > bytes)
+                    && !self.within(text, start, end, bytes)
+            };
+            if defined > size && !beyond(defined) && beyond(size) {
+                self.extension_assumed.set(true);
+            }
+            if beyond(defined) {
+                return Some(LineEdit {
+                    start,
+                    end,
+                    text: if spelled == "uint64_t" || ident.starts_with("stack_") {
+                        ident.to_owned()
+                    } else if text[..start].ends_with(['&', '.']) {
+                        format!("(({spelled}){ident})")
+                    } else {
+                        format!("({spelled}){ident}")
+                    },
+                    kind: "register",
+                    was: ident.to_owned(),
+                });
+            }
+        }
         let converted = self.exact(text, start, end, shown.to_owned(), &ty, read, spelled)?;
         (converted != shown).then(|| LineEdit {
             start,
@@ -3649,7 +3797,7 @@ mod tests {
                 "    v1 = ((uint32_t *)c)[3] + (uint32_t)c->state;",
                 "    v2 = (uint32_t)c->fd + *((uint32_t *)c + 2);",
                 "    (*(uint32_t **)&c)++;",
-                "    (*(uint32_t **)&c) += (uint64_t)n;",
+                "    (*(uint32_t **)&c) += rsi;",
                 "    v3 = c;",
                 "}",
             ]
@@ -3920,6 +4068,83 @@ mod tests {
             .unwrap();
             assert_eq!(edited(texts, &applied), *expected, "{texts:?}");
         }
+    }
+
+    /// A narrow integer parameter read beyond the bytes the convention
+    /// defines (System V: 32 bits, Microsoft x64: its own) stays the
+    /// register; read within them, or narrowed first, it is the parameter.
+    /// A `bool` result is the byte the code leaves in AL.
+    #[test]
+    fn narrow_parameters_read_whole_stay_registers() {
+        typed_texts(
+            Abi::SYSV_X86_64,
+            &[
+                ("0x2000", "long wide(signed char c)"),
+                ("0x3000", "long low(signed char c, long k)"),
+                ("0x3100", "long low2(signed char c)"),
+                ("0x4000", "_Bool flag(int v, long k)"),
+            ],
+            &[
+                (
+                    0x2000,
+                    &[
+                        "uint64_t sub_2000(uint64_t rdi) {",
+                        "    return rdi + (uint64_t)(int8_t)rdi;",
+                        "}",
+                    ],
+                    &["    return rdi + (uint64_t)(int8_t)c;", "}"],
+                ),
+                (
+                    0x3000,
+                    &[
+                        "uint64_t sub_3000(uint32_t rdi, uint64_t rsi) {",
+                        "    return (uint64_t)(int32_t)rdi + rsi;",
+                        "}",
+                    ],
+                    &["    return (uint64_t)(int32_t)c + k;", "}"],
+                ),
+                (
+                    0x3100,
+                    &[
+                        "uint64_t sub_3100(uint32_t rdi) {",
+                        "// assumes: saves of rbx not shown",
+                        "    return (uint64_t)(int32_t)rdi;",
+                        "}",
+                    ],
+                    &[
+                        "// assumes: saves of rbx not shown; callers extend integer arguments \
+                         narrower than 32 bits to 32 bits",
+                        "    return (uint64_t)(int32_t)c;",
+                        "}",
+                    ],
+                ),
+                (
+                    0x4000,
+                    &[
+                        "uint64_t sub_4000(uint32_t rdi, uint64_t rsi) {",
+                        "    return rsi & 0xffffffffffffff00 | (uint64_t)((int32_t)rdi > 0);",
+                        "}",
+                    ],
+                    &[
+                        "    return (uint8_t)((uint64_t)k & 0xffffffffffffff00 | (uint64_t)((int32_t)v > 0));",
+                        "}",
+                    ],
+                ),
+            ],
+        );
+        typed_texts(
+            Abi::WIN64,
+            &[("0x2000", "long wide(_Bool b)")],
+            &[(
+                0x2000,
+                &[
+                    "uint64_t sub_2000(uint32_t rcx) {",
+                    "    return (uint64_t)rcx + 1;",
+                    "}",
+                ],
+                &["    return (uint64_t)(uint32_t)rcx + 1;", "}"],
+            )],
+        );
     }
 
     /// A function whose prototype returns a `float` or `double` returns
