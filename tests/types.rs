@@ -174,6 +174,75 @@ fn types_only_import_takes_the_types_of_another_build_and_no_addresses() {
     assert!(after["types"]["signature"].is_null(), "{after}");
 }
 
+/// `tests/fixtures/dwarf_same_names` (see its README): two types the debug
+/// information names alike are stored as `Pick<64>` and `Pick<64>#2`, and
+/// each reference names the one its DIE is, in its own unit, in a unit
+/// with both and in a unit with the other. A reference by a declaration
+/// alone, which could be either, gives no signature, and in a type an
+/// unknown type; a declared type with one definition is used as before.
+#[test]
+fn references_to_types_of_one_name_follow_their_definitions() {
+    let scratch = fixtures::Scratch::new("types-same-names");
+    let store = scratch.0.join("store");
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dwarf_same_names/same.so");
+    std::fs::create_dir_all(scratch.0.join("in")).unwrap();
+    let so = scratch.0.join("in/same.so");
+    std::fs::copy(&source, &so).unwrap();
+    let imported = run(&store, &["import", so.to_str().unwrap()]);
+    let id = imported["binary_id"].as_str().unwrap().to_owned();
+    let loaded = run(&store, &["types-load", &id]);
+    assert_eq!(loaded["status"], "partial", "{loaded}");
+    let text = loaded.to_string();
+    assert!(text.contains("kept as Pick<64>#2"), "{loaded}");
+    assert!(
+        text.contains(
+            "struct Pick<64> names 2 different types, and a declaration does not say which: 1 \
+             function (declared first) and 0 globals that name it only by a declaration were \
+             not loaded, and 1 type shows it as unknown"
+        ),
+        "{loaded}"
+    );
+    let size = |name: &str| {
+        let listed = run(&store, &["types", &id, "--name", name, "--full"]);
+        listed["rows"][0]["definition"]["size"].as_u64()
+    };
+    assert_eq!(size("Pick<64>"), Some(0x28));
+    assert_eq!(size("Pick<64>#2"), Some(0x18));
+    let signature = |address: &str| {
+        let listed = run(&store, &["types", &id, "--address", address]);
+        listed["rows"]
+            .as_array()
+            .and_then(|rows| rows.first())
+            .map(|row| row["decl"].as_str().unwrap_or_default().to_owned())
+    };
+    for (address, decl) in [
+        ("0x1120", "long int first(struct Pick<64> *p)"),
+        ("0x1160", "long int second(struct Pick<64>#2 *p)"),
+        (
+            "0x1190",
+            "long int Pick<64>::g(struct Pick<64>#2 *const this)",
+        ),
+        ("0x11b0", "long int both_int(struct Pick<64>#2 *p)"),
+        ("0x11c0", "long int both_unsigned(struct Pick<64> *p)"),
+        ("0x11e0", "long int solo(struct Solo *s)"),
+        ("0x1200", "long int hold(struct Holder *h)"),
+    ] {
+        assert_eq!(signature(address).as_deref(), Some(decl), "{address}");
+    }
+    assert_eq!(signature("0x11d0"), None);
+    let holder = run(&store, &["types", &id, "--name", "Holder"]);
+    let decl = holder["rows"][0]["decl"].as_str().unwrap_or_default();
+    assert!(
+        decl.contains(
+            "/* struct Pick<64>: the debug information defines more than one type of this name */ \
+             *pick;"
+        ),
+        "{decl}"
+    );
+    assert!(decl.contains("struct Solo *solo;"), "{decl}");
+}
+
 #[test]
 fn declared_types_are_laid_out_and_applied() {
     let scratch = fixtures::Scratch::new("types-declared");

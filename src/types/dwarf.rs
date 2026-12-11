@@ -18,7 +18,7 @@ use crate::types::model::{
     DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Location, MAX_MEMBERS,
     MAX_NAME_BYTES, MAX_TYPE_DEPTH, Signature, Ty, TypeDef, Variable,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// DWARF sections of one ELF (or separate debug file), already decompressed
 /// by the caller. Absent = None.
@@ -1348,6 +1348,9 @@ struct RawField {
 }
 
 struct RawDef {
+    /// The definition's DIE, and the declaration it completes.
+    die: DieRef,
+    spec: Option<DieRef>,
     kind: DefKind,
     name: String,
     anonymous: bool,
@@ -1451,7 +1454,7 @@ struct Ctx<'a, 'l> {
     /// The same for type units (kept for the whole read).
     scope_names_types: HashMap<DieRef, String>,
     /// Resolved types by DIE, with their node counts.
-    memo: HashMap<DieRef, (Ty, usize)>,
+    memo: HashMap<DieRef, (Ty, usize, Vec<NameRef>)>,
     ty_nodes: usize,
     unit_ty_budget: usize,
     unit_ty_cut: bool,
@@ -1468,7 +1471,27 @@ struct Ctx<'a, 'l> {
     seen_funcs: HashMap<(u64, String), ()>,
     seen_globals: HashMap<(u64, String), ()>,
     items_full: bool,
+    /// The named definitions of the unit being resolved, by DIE (and by
+    /// the declaration a definition completes): their index in `defs`.
+    unit_defs: HashMap<DieRef, usize>,
+    /// Names two or more definitions of the unit being resolved share
+    /// (GCC names `T<64>` and `T<64u>` both `T<64>`).
+    unit_dup: HashSet<NameRef>,
+    /// Names the type expressions read since a mark refer to by a DIE that
+    /// is no definition of the unit (a declaration, another unit's type).
+    decl_hits: Vec<NameRef>,
+    /// The same per stored type, function and global, in their order.
+    type_hits: Vec<Vec<NameRef>>,
+    func_hits: Vec<Vec<NameRef>>,
+    global_hits: Vec<Vec<NameRef>>,
 }
+
+/// A struct, union, enum or typedef by kind and name.
+type NameRef = (DefKind, String);
+
+/// Marks the name of a definition two of a unit share until its stored
+/// name is known: `name`, the marker and the definition's index.
+const UNIT_NAME_MARK: char = '\u{1}';
 
 /// Read DWARF debug information.
 pub fn read(
@@ -1544,6 +1567,12 @@ pub fn read(
         seen_funcs: HashMap::new(),
         seen_globals: HashMap::new(),
         items_full: false,
+        unit_defs: HashMap::new(),
+        unit_dup: HashSet::new(),
+        decl_hits: Vec::new(),
+        type_hits: Vec::new(),
+        func_hits: Vec::new(),
+        global_hits: Vec::new(),
     };
     cx.read_headers(SECT_TYPES);
     cx.read_headers(SECT_INFO);
@@ -1581,6 +1610,7 @@ pub fn read(
         }
         cx.unit(ui);
     }
+    cx.leave_out_ambiguous();
     cx.out
 }
 
@@ -2035,7 +2065,10 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 if kind == DefKind::Typedef && anonymous {
                     return frame;
                 }
+                let spec = ref_of(attrs, at::SPECIFICATION).and_then(|r| self.rd.resolve_ref(r));
                 self.defs.push(RawDef {
+                    die: d,
+                    spec,
                     kind,
                     name,
                     anonymous,
@@ -2345,11 +2378,13 @@ impl<'a, 'l> Ctx<'a, 'l> {
         let budget_left = self
             .unit_ty_budget
             .min(MAX_TY_NODES.saturating_sub(self.ty_nodes));
-        if let Some((t, n)) = self.memo.get(&d) {
+        if let Some((t, n, hits)) = self.memo.get(&d) {
             if *n <= budget_left {
                 self.ty_nodes += n;
                 self.unit_ty_budget -= n;
-                return t.clone();
+                let t = t.clone();
+                self.decl_hits.extend(hits.iter().cloned());
+                return t;
             }
         }
         if budget_left == 0 || self.memo.contains_key(&d) {
@@ -2381,11 +2416,13 @@ impl<'a, 'l> Ctx<'a, 'l> {
         };
         self.visiting.push(d);
         let c0 = self.cuts;
+        let mark = self.decl_hits.len();
         let t = self.build_ty(d, &u, &die, depth);
         self.visiting.pop();
         if self.cuts == c0 {
             let n = ty_nodes(&t);
-            self.memo.insert(d, (t.clone(), n));
+            let hits = self.decl_hits[mark..].to_vec();
+            self.memo.insert(d, (t.clone(), n, hits));
         }
         t
     }
@@ -2461,13 +2498,30 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     return self.ty_opt(Some(s), depth + 1);
                 }
                 let kind = def_kind(die.tag).unwrap_or(DefKind::Struct);
-                let name = match self.scope_name(d) {
+                let mut name = match self.scope_name(d) {
                     Some(n) => n.clone(),
                     None => match self.rd.name(u, a, at::NAME) {
                         Some(n) => n,
-                        None => anon_name(kind, d),
+                        None => {
+                            return Ty::Named {
+                                kind,
+                                name: anon_name(kind, d),
+                            };
+                        }
                     },
                 };
+                // A definition of this unit is the one the reference names,
+                // even where another of the unit has its name; any other
+                // DIE (a declaration, a type of another unit) stands for
+                // whatever the name turns out to be.
+                match self.unit_defs.get(&d) {
+                    Some(&i) => {
+                        if self.unit_dup.contains(&(kind, name.clone())) {
+                            name = format!("{name}{UNIT_NAME_MARK}{i}");
+                        }
+                    }
+                    None => self.decl_hits.push((kind, name.clone())),
+                }
                 Ty::Named { kind, name }
             }
             tag::ARRAY_TYPE => {
@@ -2684,9 +2738,31 @@ impl<'a, 'l> Ctx<'a, 'l> {
         let funcs = std::mem::take(&mut self.funcs);
         let globals = std::mem::take(&mut self.globals);
 
+        // The unit's named definitions by DIE, and the names two share.
+        self.unit_defs.clear();
+        self.unit_dup.clear();
+        self.decl_hits.clear();
+        self.memo.clear();
+        let mut seen: HashSet<NameRef> = HashSet::new();
+        for (i, rd) in defs.iter().enumerate() {
+            if rd.decl || rd.anonymous {
+                continue;
+            }
+            self.unit_defs.insert(rd.die, i);
+            if let Some(spec) = rd.spec {
+                self.unit_defs.entry(spec).or_insert(i);
+            }
+            let key = (rd.kind, rd.name.clone());
+            if !seen.insert(key.clone()) {
+                self.unit_dup.insert(key);
+            }
+        }
+
         // Definitions.
         let mut resolved: Vec<TypeDef> = Vec::with_capacity(defs.len());
-        for rd in defs {
+        let mut resolved_hits: Vec<Vec<NameRef>> = Vec::with_capacity(defs.len());
+        for (index, rd) in defs.into_iter().enumerate() {
+            let mark = self.decl_hits.len();
             if rd.cut {
                 self.out.problem(format!(
                     "{} {}: more than {MAX_MEMBERS} members; the rest were cut",
@@ -2694,7 +2770,12 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     rd.name
                 ));
             }
-            let mut td = TypeDef::new(rd.kind, rd.name);
+            let name = if !rd.decl && self.unit_dup.contains(&(rd.kind, rd.name.clone())) {
+                format!("{}{UNIT_NAME_MARK}{index}", rd.name)
+            } else {
+                rd.name
+            };
+            let mut td = TypeDef::new(rd.kind, name);
             td.anonymous = rd.anonymous;
             td.size = rd.size;
             td.align = rd.align;
@@ -2756,11 +2837,14 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 });
             }
             resolved.push(td);
+            resolved_hits.push(self.decl_hits.split_off(mark));
         }
 
         // Functions.
         let mut out_funcs: Vec<Function> = Vec::with_capacity(funcs.len());
+        let mut out_funcs_hits: Vec<Vec<NameRef>> = Vec::with_capacity(funcs.len());
         for f in funcs {
+            let mark = self.decl_hits.len();
             let ci = if f.chain.is_some() {
                 self.chain_info(f.chain)
             } else {
@@ -2805,11 +2889,14 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 locals,
                 external: f.external || ci.external,
             });
+            out_funcs_hits.push(self.decl_hits.split_off(mark));
         }
 
         // Globals.
         let mut out_globals: Vec<Global> = Vec::with_capacity(globals.len());
+        let mut out_globals_hits: Vec<Vec<NameRef>> = Vec::with_capacity(globals.len());
         for g in globals {
+            let mark = self.decl_hits.len();
             let ci = if g.chain.is_some() {
                 self.chain_info(g.chain)
             } else {
@@ -2828,6 +2915,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 address: g.address,
                 ty,
             });
+            out_globals_hits.push(self.decl_hits.split_off(mark));
         }
 
         // Merge anonymous definitions with identical ones of earlier units
@@ -2902,13 +2990,57 @@ impl<'a, 'l> Ctx<'a, 'l> {
             }
         }
 
-        for (i, td) in resolved.into_iter().enumerate() {
+        // Store the definitions, those sharing a name first, and learn the
+        // name each is stored under (`name#2` for a second definition of a
+        // name): the unit's references to it name that.
+        let first_new = self.out.types.len();
+        let mut stored: HashMap<String, String> = HashMap::new();
+        let mut order: Vec<usize> = (0..resolved.len()).collect();
+        order.sort_by_key(|&i| !resolved[i].name.contains(UNIT_NAME_MARK));
+        let mut resolved: Vec<Option<TypeDef>> = resolved.into_iter().map(Some).collect();
+        for i in order {
+            let Some(mut td) = resolved[i].take() else {
+                continue;
+            };
             if drop[i] {
                 continue;
             }
-            self.add_def(td, u);
+            rename_def(&mut td, &stored);
+            let used = td.name.clone();
+            if let Some((base, _)) = used.split_once(UNIT_NAME_MARK) {
+                td.name = base.to_owned();
+            }
+            let definition = !td.declaration_only && !td.anonymous;
+            let hits = std::mem::take(&mut resolved_hits[i]);
+            if let Some(at) = self.add_def(td, u, hits)
+                && definition
+                && self.out.types[at].name != used
+            {
+                stored.insert(used, self.out.types[at].name.clone());
+            }
         }
-        for f in out_funcs {
+        let unresolved = |name: &str| name.contains(UNIT_NAME_MARK);
+        for at in first_new..self.out.types.len() {
+            let td = &mut self.out.types[at];
+            rename_def(td, &stored);
+            for f in &mut td.fields {
+                unknown_names(&mut f.ty, &unresolved);
+            }
+            if let Some(t) = &mut td.target {
+                unknown_names(t, &unresolved);
+            }
+        }
+        for (f, hits) in out_funcs.into_iter().zip(out_funcs_hits) {
+            let mut f = f;
+            rename_function(&mut f, &stored);
+            if function_names(&f, &unresolved) {
+                self.out.problem(format!(
+                    "function {}: a type its signature or variables name could not be told \
+                     from another of its name in the unit; not loaded",
+                    f.name
+                ));
+                continue;
+            }
             if self
                 .seen_funcs
                 .insert((f.low, f.name.clone()), ())
@@ -2920,8 +3052,19 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 break;
             }
             self.out.functions.push(f);
+            self.func_hits.push(hits);
         }
-        for g in out_globals {
+        for (g, hits) in out_globals.into_iter().zip(out_globals_hits) {
+            let mut g = g;
+            rename_ty(&mut g.ty, &stored);
+            if ty_names(&g.ty, &unresolved) {
+                self.out.problem(format!(
+                    "global {}: its type could not be told from another of its name in the \
+                     unit; not loaded",
+                    g.name
+                ));
+                continue;
+            }
             if self
                 .seen_globals
                 .insert((g.address, g.name.clone()), ())
@@ -2933,6 +3076,116 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 break;
             }
             self.out.globals.push(g);
+            self.global_hits.push(hits);
+        }
+    }
+
+    /// Leaves out what names a type only by a declaration (or a type of
+    /// another unit) where the read stored two or more definitions of that
+    /// name (`T<64>` and `T<64>#2`): which one it means is not known.
+    /// Functions and globals are not loaded; in a type, the reference is
+    /// Unknown. One problem line per such name says how many.
+    fn leave_out_ambiguous(&mut self) {
+        let mut ambiguous: HashSet<NameRef> = HashSet::new();
+        for td in &self.out.types {
+            if td.declaration_only {
+                continue;
+            }
+            if let Some((base, n)) = td.name.rsplit_once('#')
+                && !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_digit())
+            {
+                ambiguous.insert((td.kind, base.to_owned()));
+            }
+        }
+        if ambiguous.is_empty() {
+            return;
+        }
+        // Per name: functions, globals and types left out or changed.
+        let mut counts: HashMap<NameRef, (usize, usize, usize, Option<String>)> = HashMap::new();
+        let hit = |hits: &[NameRef]| -> Vec<NameRef> {
+            let mut out: Vec<NameRef> = hits
+                .iter()
+                .filter(|h| ambiguous.contains(*h))
+                .cloned()
+                .collect();
+            out.sort();
+            out.dedup();
+            out
+        };
+        let functions = std::mem::take(&mut self.out.functions);
+        let func_hits = std::mem::take(&mut self.func_hits);
+        for (f, hits) in functions.into_iter().zip(func_hits) {
+            let names = hit(&hits);
+            if names.is_empty() {
+                self.out.functions.push(f);
+                self.func_hits.push(hits);
+                continue;
+            }
+            for name in names {
+                let entry = counts.entry(name).or_default();
+                entry.0 += 1;
+                entry.3.get_or_insert_with(|| f.name.clone());
+            }
+        }
+        let globals = std::mem::take(&mut self.out.globals);
+        let global_hits = std::mem::take(&mut self.global_hits);
+        for (g, hits) in globals.into_iter().zip(global_hits) {
+            let names = hit(&hits);
+            if names.is_empty() {
+                self.out.globals.push(g);
+                self.global_hits.push(hits);
+                continue;
+            }
+            for name in names {
+                counts.entry(name).or_default().1 += 1;
+            }
+        }
+        for (td, hits) in self.out.types.iter_mut().zip(&self.type_hits) {
+            let names = hit(hits);
+            if names.is_empty() {
+                continue;
+            }
+            let named = |kind: DefKind, name: &str| names.contains(&(kind, name.to_owned()));
+            for f in &mut td.fields {
+                unknown_named(&mut f.ty, &named);
+            }
+            if let Some(t) = &mut td.target {
+                unknown_named(t, &named);
+            }
+            for name in names {
+                counts.entry(name).or_default().2 += 1;
+            }
+        }
+        let mut counts: Vec<_> = counts.into_iter().collect();
+        counts.sort();
+        for ((kind, name), (functions, globals, types, first)) in counts {
+            let example = first.map(|f| format!(" ({f} first)")).unwrap_or_default();
+            let count = |n: usize, one: &str, many: &str| {
+                format!("{n} {}", if n == 1 { one } else { many })
+            };
+            let defined = 1 + self
+                .out
+                .types
+                .iter()
+                .filter(|td| {
+                    td.kind == kind
+                        && !td.declaration_only
+                        && td
+                            .name
+                            .strip_prefix(name.as_str())
+                            .is_some_and(|rest| rest.starts_with('#'))
+                })
+                .count();
+            self.out.problem(format!(
+                "{} {name} names {defined} different types, and a declaration does not say \
+                 which: {}{example} and {} that name it only by a declaration were not loaded, \
+                 and {} it as unknown",
+                kind_word(kind),
+                count(functions, "function", "functions"),
+                count(globals, "global", "globals"),
+                count(types, "type shows", "types show"),
+            ));
         }
     }
 
@@ -2953,26 +3206,32 @@ impl<'a, 'l> Ctx<'a, 'l> {
         true
     }
 
-    fn add_def(&mut self, td: TypeDef, u: &Unit) {
+    /// Stores `td`; the index of the stored definition it is, or None
+    /// when it was dropped. `hits` are the names it refers to only by a
+    /// declaration.
+    fn add_def(&mut self, td: TypeDef, u: &Unit, hits: Vec<NameRef>) -> Option<usize> {
         let key = (td.kind, td.name.clone());
         let Some(list) = self.def_index.get(&key) else {
             if !self.room() {
-                return;
+                return None;
             }
             self.def_index.insert(key, vec![self.out.types.len()]);
             self.out.types.push(td);
-            return;
+            self.type_hits.push(hits);
+            return Some(self.out.types.len() - 1);
         };
         if td.declaration_only {
-            return;
+            return list.first().copied();
         }
-        if list.iter().any(|&i| same_def(&self.out.types[i], &td)) {
-            return;
+        if let Some(&i) = list.iter().find(|&&i| same_def(&self.out.types[i], &td)) {
+            self.type_hits[i].extend(hits);
+            return Some(i);
         }
         if let Some(&i) = list.iter().find(|&&i| self.out.types[i].declaration_only) {
             let name = self.out.types[i].name.clone();
             self.out.types[i] = TypeDef { name, ..td };
-            return;
+            self.type_hits[i] = hits;
+            return Some(i);
         }
         let n = list.len();
         if n >= MAX_DUPLICATE_DEFS {
@@ -2982,10 +3241,10 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 td.name,
                 u.off
             ));
-            return;
+            return None;
         }
         if !self.room() {
-            return;
+            return None;
         }
         let new_name = format!("{}#{}", td.name, n + 1);
         self.out.problem(format!(
@@ -3001,6 +3260,8 @@ impl<'a, 'l> Ctx<'a, 'l> {
             name: new_name,
             ..td
         });
+        self.type_hits.push(hits);
+        Some(self.out.types.len() - 1)
     }
 }
 
@@ -3103,6 +3364,82 @@ fn rename_def(td: &mut TypeDef, map: &HashMap<String, String>) {
     }
     if let Some(t) = &mut td.target {
         rename_ty(t, map);
+    }
+}
+
+fn rename_function(f: &mut Function, map: &HashMap<String, String>) {
+    if map.is_empty() {
+        return;
+    }
+    if let Some(r) = &mut f.signature.ret {
+        rename_ty(r, map);
+    }
+    for p in &mut f.signature.params {
+        rename_ty(&mut p.1, map);
+    }
+    for v in f.params.iter_mut().chain(f.locals.iter_mut()) {
+        rename_ty(&mut v.ty, map);
+    }
+}
+
+/// Whether `t` names a struct, union, enum or typedef `test` holds.
+fn ty_names(t: &Ty, test: &dyn Fn(&str) -> bool) -> bool {
+    match t {
+        Ty::Named { name, .. } => test(name),
+        Ty::Pointer { to, .. } => ty_names(to, test),
+        Ty::Array { of, .. } => ty_names(of, test),
+        Ty::Qualified { ty, .. } => ty_names(ty, test),
+        Ty::Function(sig) => {
+            sig.ret.as_ref().is_some_and(|r| ty_names(r, test))
+                || sig.params.iter().any(|p| ty_names(&p.1, test))
+        }
+        Ty::Void | Ty::Base { .. } | Ty::Unknown { .. } => false,
+    }
+}
+
+/// Whether `f`'s signature or variables name a type `test` holds.
+fn function_names(f: &Function, test: &dyn Fn(&str) -> bool) -> bool {
+    f.signature.ret.as_ref().is_some_and(|r| ty_names(r, test))
+        || f.signature.params.iter().any(|p| ty_names(&p.1, test))
+        || f.params
+            .iter()
+            .chain(&f.locals)
+            .any(|v| ty_names(&v.ty, test))
+}
+
+/// Each name in `t` that `test` holds made Unknown.
+fn unknown_names(t: &mut Ty, test: &dyn Fn(&str) -> bool) {
+    unknown_named(t, &|_, name| test(name));
+}
+
+/// Each named type in `t` that `test` holds for made Unknown.
+fn unknown_named(t: &mut Ty, test: &dyn Fn(DefKind, &str) -> bool) {
+    match t {
+        Ty::Named { kind, name } => {
+            if test(*kind, name) {
+                let base = name.split(UNIT_NAME_MARK).next().unwrap_or_default();
+                *t = Ty::Unknown {
+                    reason: format!(
+                        "{} {base}: the debug information defines more than one type of this \
+                         name",
+                        kind_word(*kind)
+                    ),
+                    size: None,
+                };
+            }
+        }
+        Ty::Pointer { to, .. } => unknown_named(to, test),
+        Ty::Array { of, .. } => unknown_named(of, test),
+        Ty::Qualified { ty, .. } => unknown_named(ty, test),
+        Ty::Function(sig) => {
+            if let Some(r) = &mut sig.ret {
+                unknown_named(r, test);
+            }
+            for p in &mut sig.params {
+                unknown_named(&mut p.1, test);
+            }
+        }
+        Ty::Void | Ty::Base { .. } | Ty::Unknown { .. } => {}
     }
 }
 
