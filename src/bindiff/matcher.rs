@@ -1608,6 +1608,9 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             .pairs
             .iter()
             .enumerate()
+            // A slot pairing says which function a slot holds, not which
+            // data that function reads: it casts no vote.
+            .filter(|(_, pair)| pair.basis != basis::VTABLE_SLOT)
             .map(|(at, pair)| (at as u32, pair.old, pair.new)),
         use_names,
     );
@@ -1755,6 +1758,9 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         pairs
             .iter()
             .enumerate()
+            // A slot pairing says which function a slot holds, not which
+            // data that function reads: it casts no vote.
+            .filter(|(_, pair)| pair.basis != basis::VTABLE_SLOT)
             .map(|(at, pair)| (at as u32, pair.old, pair.new)),
         use_names,
     );
