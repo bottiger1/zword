@@ -270,6 +270,7 @@ pub fn finish_view(
     shape: impl FnOnce(Value) -> Value,
 ) -> Value {
     session.annotations_shown.set(view.annotations);
+    session.types_shown.set(view.annotations && view.types);
     let page = QuietPage::of(&answer);
     let lowest_stack_pointer = view
         .readable

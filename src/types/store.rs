@@ -424,6 +424,9 @@ pub fn def_to_json(
     if let Some(align) = def.align {
         value.insert("align".into(), json!(align));
     }
+    if let Some(linkage) = &def.member_linkage {
+        value.insert("member_linkage".into(), json!(linkage));
+    }
     if let Some(pack) = def.pack {
         value.insert("pack".into(), json!(pack));
     }
@@ -570,6 +573,7 @@ pub fn def_from_json(kind: DefKind, name: &str, value: &Value) -> Result<TypeDef
     def.size = value["size"].as_u64();
     def.align = value["align"].as_u64().and_then(|n| u32::try_from(n).ok());
     def.pack = value["pack"].as_u64().and_then(|n| u32::try_from(n).ok());
+    def.member_linkage = value["member_linkage"].as_str().map(str::to_owned);
     for field in value["fields"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         def.fields.push(Field {
             name: member_name(field["name"].as_str().unwrap_or(""))?,

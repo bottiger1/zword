@@ -149,8 +149,9 @@ pub(crate) struct Layout {
     /// Bases a loaded type of their name does not fit, with what the text
     /// says of it ([`Loaded::line`]).
     pub unloaded_bases: Vec<(String, String)>,
-    /// The accesses (offset, bytes) the fields come from.
-    pub accesses: Vec<(i64, u64)>,
+    /// The accesses (offset, bytes, a float accessed) the fields come
+    /// from.
+    pub accesses: Vec<(i64, u64, bool)>,
 }
 
 /// What shows that a class's objects hold a vtable pointer at an offset.
@@ -478,6 +479,16 @@ fn number(text: &str) -> Option<(u64, usize)> {
     (!text[digits..].starts_with(|c: char| ident_byte(c as u8))).then_some((value, digits))
 }
 
+/// The byte offset of element `index` of `bytes` each: a product past
+/// `i64::MAX` is the negative offset it wraps to (`p + 0xfffffffffffffff8`
+/// is `p - 8`), and None when it wraps to a positive one.
+fn scaled(index: u64, bytes: u64) -> Option<i64> {
+    match index.checked_mul(bytes).and_then(|o| i64::try_from(o).ok()) {
+        Some(offset) => Some(offset),
+        None => Some(index.wrapping_mul(bytes) as i64).filter(|&offset| offset < 0),
+    }
+}
+
 /// `*(T*)` ending `before`: the start of the `*` and `T`'s canonical
 /// spelling.
 fn deref_cast_before(before: &str) -> Option<(usize, String)> {
@@ -532,19 +543,20 @@ pub(crate) fn occurrence(
     // Postfix forms bind before any prefix.
     let mut inner: Option<(Access, usize)> = None;
     if let Some(subscript) = after.strip_prefix('[') {
+        // `p[k]`, and `p[-k]` before the object's start.
+        let minus = usize::from(subscript.starts_with('-'));
         if let Declared::Pointer { element, bytes } = declared
-            && let Some((index, digits)) = number(subscript)
-            && after[1 + digits..].starts_with(']')
-            && let Some(offset) = index
-                .checked_mul(*bytes)
-                .and_then(|o| i64::try_from(o).ok())
+            && let Some((index, digits)) = number(&subscript[minus..])
+            && after[1 + minus + digits..].starts_with(']')
+            && let Some(offset) = scaled(index, *bytes)
+            && (minus == 0 || offset >= 0)
         {
             inner = Some((
                 Access {
-                    offset,
+                    offset: if minus == 1 { -offset } else { offset },
                     spelling: element.clone(),
                 },
-                end + digits + 2,
+                end + minus + digits + 2,
             ));
         } else {
             return bare(Use::Postfix);
@@ -620,7 +632,8 @@ pub(crate) fn occurrence(
         if let Some(sign) = [" + ", " - "].iter().find(|sign| rest.starts_with(**sign)) {
             fits = false;
             if let Some((value, digits)) = number(&rest[3..])
-                && let Some(bytes) = value.checked_mul(step).and_then(|b| i64::try_from(b).ok())
+                && let Some(bytes) = scaled(value, step)
+                && (*sign == " + " || bytes >= 0)
             {
                 rest = &rest[3 + digits..];
                 fits = true;
@@ -1585,7 +1598,11 @@ impl Family {
                         .set
                         .iter()
                         .filter_map(|access| {
-                            Some((access.offset, spelling_bytes(&access.spelling)?))
+                            Some((
+                                access.offset,
+                                spelling_bytes(&access.spelling)?,
+                                float_spelling(&access.spelling),
+                            ))
                         })
                         .collect(),
                     struct_name: self.names[class].clone(),
@@ -2284,6 +2301,9 @@ type KnownLayouts = HashMap<String, Vec<KnownLayout>>;
 #[derive(Debug, Clone)]
 pub(crate) struct KnownLayout {
     pub name: String,
+    /// The type as its member functions' linkage names spell it, when the
+    /// loaded type records one.
+    pub identity: Option<String>,
     pub kind: crate::types::model::DefKind,
     pub source: &'static str,
     pub size: u64,
@@ -2301,6 +2321,13 @@ pub(crate) enum Loaded {
     /// Several loaded types of its name (a debug file that defines two
     /// types of one name keeps the second as `Name#2`): none is chosen.
     Ambiguous(Vec<String>),
+    /// The one loaded type of its name, which its member functions' linkage
+    /// names show is another type (`U<1>` that is `U<1l>`).
+    Other(KnownLayout, String),
+    /// The one loaded type of its name, whose name has a template argument
+    /// literal whose type it does not say (the debug information writes
+    /// `U<1>` for `U<1l>`), and no member function's linkage name to tell.
+    Unconfirmed(KnownLayout),
 }
 
 impl Loaded {
@@ -2320,6 +2347,16 @@ impl Loaded {
                  structure is inferred",
                 names.join(", ")
             ),
+            Loaded::Other(known, other) => format!(
+                "// {class}: the loaded type {} ({}) is {other}, as its member functions' \
+                 linkage names spell it; its structure is inferred",
+                known.name, known.source
+            ),
+            Loaded::Unconfirmed(known) => format!(
+                "// {class}: the loaded type {} ({}) does not say the types of its template \
+                 arguments, so it may be another instance; its structure is inferred",
+                known.name, known.source
+            ),
         }
     }
 }
@@ -2328,7 +2365,7 @@ impl Loaded {
 /// where the answer does not show annotations. Declarations without a
 /// layout (`struct S;`) are left out.
 fn loaded_types(session: &Session<'_>, class_name: &str) -> Vec<KnownLayout> {
-    if !session.annotations_shown.get() {
+    if !session.annotations_shown.get() || !session.types_shown.get() {
         return Vec::new();
     }
     let Ok(set) = crate::annotations::load(session.root, session.binary_id) else {
@@ -2355,11 +2392,16 @@ fn loaded_types(session: &Session<'_>, class_name: &str) -> Vec<KnownLayout> {
                     continue;
                 }
                 let source = crate::types::store::provenance(&set, &entry.value);
+                let identity = value["member_linkage"]
+                    .as_str()
+                    .and_then(crate::classes::demangle::itanium_symbol)
+                    .and_then(|symbol| symbol.scope);
                 known
                     .entry(canonical_name(name))
                     .or_default()
                     .push(KnownLayout {
                         name: name.to_owned(),
+                        identity,
                         kind,
                         source,
                         size,
@@ -2374,21 +2416,70 @@ fn loaded_types(session: &Session<'_>, class_name: &str) -> Vec<KnownLayout> {
         .unwrap_or_default()
 }
 
+/// The loaded type that may be the class `class_name`, or what the text
+/// says instead (`Err`), before its accesses are compared with it; None
+/// when no loaded type has its name.
+///
+/// A loaded type whose member functions' linkage names spell another type
+/// is not the class. Of the rest, one spelled as the class is chosen; else
+/// one alone, unless its name has a template argument literal: the debug
+/// information writes `U<1>` for `U<1l>` too, so without the spelling the
+/// type of that literal, and so the instance, is unknown.
+fn chosen_type(session: &Session<'_>, class_name: &str) -> Option<Result<KnownLayout, Loaded>> {
+    let found = loaded_types(session, class_name);
+    if found.is_empty() {
+        return None;
+    }
+    let exact = canonical_spelling(class_name, true);
+    let (spelled, rest): (Vec<KnownLayout>, Vec<KnownLayout>) =
+        found.iter().cloned().partition(|known| {
+            known
+                .identity
+                .as_deref()
+                .is_some_and(|identity| canonical_spelling(identity, true) == exact)
+        });
+    if let [one] = spelled.as_slice() {
+        return Some(Ok(one.clone()));
+    }
+    let names = |list: &[KnownLayout]| {
+        let mut names: Vec<String> = list.iter().map(|known| known.name.clone()).collect();
+        names.sort();
+        names
+    };
+    if spelled.len() > 1 {
+        return Some(Err(Loaded::Ambiguous(names(&spelled))));
+    }
+    let unspelled: Vec<KnownLayout> = rest
+        .iter()
+        .filter(|known| known.identity.is_none())
+        .cloned()
+        .collect();
+    match unspelled.as_slice() {
+        [] => {
+            let other = rest.first()?.clone();
+            let identity = other.identity.clone().unwrap_or_default();
+            Some(Err(Loaded::Other(other, identity)))
+        }
+        [one] if has_literal(&one.name) || has_literal(class_name) => {
+            Some(Err(Loaded::Unconfirmed(one.clone())))
+        }
+        [one] => Some(Ok(one.clone())),
+        _ => Some(Err(Loaded::Ambiguous(names(&unspelled)))),
+    }
+}
+
 /// What the loaded types say of the layout of `class_name`, whose methods
-/// make `accesses` (offset and bytes) through `this`: None when no loaded
-/// type has its name.
+/// make `accesses` (offset, bytes and whether a float is accessed) through
+/// `this`: None when no loaded type has its name.
 pub(crate) fn loaded_layout(
     session: &Session<'_>,
     class_name: &str,
-    accesses: &[(i64, u64)],
+    accesses: &[(i64, u64, bool)],
 ) -> Option<Loaded> {
-    let mut found = loaded_types(session, class_name);
-    if found.len() > 1 {
-        let mut names: Vec<String> = found.into_iter().map(|known| known.name).collect();
-        names.sort();
-        return Some(Loaded::Ambiguous(names));
-    }
-    let known = found.pop()?;
+    let known = match chosen_type(session, class_name)? {
+        Ok(known) => known,
+        Err(loaded) => return Some(loaded),
+    };
     Some(match misfit(session, &known, accesses) {
         Some(why) => Loaded::Misfit(known, why),
         None => Loaded::Fits(known),
@@ -2412,7 +2503,14 @@ fn class_loaded(session: &Session<'_>, family: &Family, class: usize) -> Option<
 enum Leaf {
     /// A scalar member, the elements of an array of scalars (`elem` bytes
     /// each), or an integer or a bitfield's unit (its bytes).
-    Scalar { start: u64, end: u64, elem: u64 },
+    /// `float`: a floating-point member (or a vector), which a float or
+    /// vector access may read; an integer or pointer member may not be.
+    Scalar {
+        start: u64,
+        end: u64,
+        elem: u64,
+        float: bool,
+    },
     /// A union: an access fits it when it covers it or fits one of its
     /// members. An opaque member is a union of one member without leaves.
     Union {
@@ -2433,8 +2531,14 @@ const MAX_LEAF_DEPTH: usize = 32;
 /// than a narrower access at the member's start. An integer's bytes may be
 /// accessed alone. An access over several whole members (a copy of two
 /// adjacent floats in one move) fits. A member whose type cannot be laid
-/// out takes any access inside its bytes.
-fn misfit(session: &Session<'_>, known: &KnownLayout, accesses: &[(i64, u64)]) -> Option<String> {
+/// out takes any access inside its bytes. A float access (a scalar SSE load
+/// or store) does not fit an integer or pointer member, and an access
+/// before the object's start (`this[-1]`) fits no type.
+fn misfit(
+    session: &Session<'_>,
+    known: &KnownLayout,
+    accesses: &[(i64, u64, bool)],
+) -> Option<String> {
     use crate::types::c::Resolver;
     let Ok(set) = crate::annotations::load(session.root, session.binary_id) else {
         return Some("its definition cannot be read".to_owned());
@@ -2453,31 +2557,44 @@ fn misfit(session: &Session<'_>, known: &KnownLayout, accesses: &[(i64, u64)]) -
         return Some("a member's type cannot be laid out".to_owned());
     }
     let size = known.size;
-    for &(offset, bytes) in accesses {
+    for &(offset, bytes, float) in accesses {
+        if offset < 0 {
+            return Some(format!(
+                "{bytes} bytes at -{:#x} lie before its start",
+                offset.unsigned_abs()
+            ));
+        }
         let end = offset.checked_add(i64::try_from(bytes).unwrap_or(i64::MAX));
-        let Some(end) = end.filter(|&end| offset >= 0 && end as u64 <= size) else {
+        let Some(end) = end.filter(|&end| end as u64 <= size) else {
             return Some(format!(
                 "{bytes} bytes at {offset:#x} reach past its {size:#x} bytes"
             ));
         };
-        if let Some(why) = access_misfit(&leaves, offset as u64, end as u64) {
+        if let Some(why) = access_misfit(&leaves, offset as u64, end as u64, float) {
             return Some(format!("{bytes} bytes at {offset:#x} {why}"));
         }
     }
     None
 }
 
-/// Why the access over `start..end` contradicts `leaves`, or None.
-fn access_misfit(leaves: &[Leaf], start: u64, end: u64) -> Option<String> {
+/// Why the access over `start..end` (of a float: `float`) contradicts
+/// `leaves`, or None.
+fn access_misfit(leaves: &[Leaf], start: u64, end: u64, float: bool) -> Option<String> {
     for leaf in leaves {
         match leaf {
             Leaf::Scalar {
                 start: from,
                 end: to,
                 elem,
+                float: holds_float,
             } => {
                 if end <= *from || *to <= start {
                     continue;
+                }
+                if float && !holds_float {
+                    return Some(format!(
+                        "are a float, but its member at {from:#x} is an integer or pointer"
+                    ));
                 }
                 let element = |at: u64| from + (at - from) / elem * elem;
                 if *from <= start && element(start) != start {
@@ -2497,7 +2614,7 @@ fn access_misfit(leaves: &[Leaf], start: u64, end: u64) -> Option<String> {
                 }
                 let mut first = None;
                 let fits = members.iter().any(|member| {
-                    let why = access_misfit(member, start, end);
+                    let why = access_misfit(member, start, end, float);
                     let fits = why.is_none();
                     first = first.take().or(why);
                     fits
@@ -2539,6 +2656,7 @@ fn def_leaves(
                     start: at,
                     end: at.checked_add(size)?,
                     elem: 1,
+                    float: false,
                 });
             }
         } else if ty_leaves(&field.ty, at, abi, r, depth + 1, count, &mut leaves).is_none() {
@@ -2614,13 +2732,15 @@ fn ty_leaves(
     // An integer's bytes are read and written alone (a flag tested in
     // its second byte, a masked store to its low half): an access inside
     // one fits it. A float or a pointer is read whole.
-    let scalar = |size: u64, integer: bool, count: &mut usize, out: &mut Vec<Leaf>| {
+    // A float (or a vector, a complex) may be read by float accesses.
+    let scalar = |size: u64, integer: bool, float: bool, count: &mut usize, out: &mut Vec<Leaf>| {
         if size > 0 {
             *count += 1;
             out.push(Leaf::Scalar {
                 start: at,
                 end: at.checked_add(size)?,
                 elem: if integer { 1 } else { size },
+                float,
             });
         }
         Some(())
@@ -2628,15 +2748,15 @@ fn ty_leaves(
     match &ty {
         Ty::Base { size, encoding, .. } => {
             let integer = !matches!(encoding, Encoding::Float | Encoding::Other);
-            scalar(u64::from(*size), integer, count, out)?;
+            scalar(u64::from(*size), integer, !integer, count, out)?;
         }
-        Ty::Pointer { size, .. } => scalar(u64::from(*size), false, count, out)?,
+        Ty::Pointer { size, .. } => scalar(u64::from(*size), false, false, count, out)?,
         Ty::Named {
             kind: DefKind::Enum,
             ..
         } => {
             let (size, _) = crate::types::layout::size_align(&ty, abi, r)?;
-            scalar(size, true, count, out)?;
+            scalar(size, true, false, count, out)?;
         }
         Ty::Named {
             kind: kind @ (DefKind::Struct | DefKind::Union),
@@ -2658,6 +2778,7 @@ fn ty_leaves(
                     start: 0,
                     end,
                     elem: one,
+                    float,
                 },
             ] = inner.as_slice()
                 && *end == elem
@@ -2668,6 +2789,7 @@ fn ty_leaves(
                     start: at,
                     end: at.checked_add(elem.checked_mul(n)?)?,
                     elem: *one,
+                    float: *float,
                 });
             } else {
                 if n.saturating_mul(inner.len() as u64) > MAX_LEAVES as u64 {
@@ -2688,10 +2810,16 @@ fn ty_leaves(
 /// `leaf` moved `by` bytes on.
 fn shifted(leaf: &Leaf, by: u64) -> Leaf {
     match leaf {
-        Leaf::Scalar { start, end, elem } => Leaf::Scalar {
+        Leaf::Scalar {
+            start,
+            end,
+            elem,
+            float,
+        } => Leaf::Scalar {
             start: start + by,
             end: end + by,
             elem: *elem,
+            float: *float,
         },
         Leaf::Union {
             start,
@@ -2722,15 +2850,15 @@ fn without_known_bases(session: &Session<'_>, family: &Family, layout: Arc<Layou
     for (name, offset) in &layout.bases {
         // The accesses over the bytes of the base (of its one loaded
         // type), from the base's start.
-        let size = match loaded_types(session, name).as_slice() {
-            [one] => i64::try_from(one.size).unwrap_or(MAX_OFFSET),
+        let size = match chosen_type(session, name) {
+            Some(Ok(one)) => i64::try_from(one.size).unwrap_or(MAX_OFFSET),
             _ => 0,
         };
-        let accesses: Vec<(i64, u64)> = layout
+        let accesses: Vec<(i64, u64, bool)> = layout
             .accesses
             .iter()
-            .filter(|&&(start, bytes)| start < offset + size && *offset < start + bytes as i64)
-            .map(|&(start, bytes)| (start - offset, bytes))
+            .filter(|&&(start, bytes, _)| start < offset + size && *offset < start + bytes as i64)
+            .map(|&(start, bytes, float)| (start - offset, bytes, float))
             .collect();
         // The base's own methods' accesses must fit it too.
         let base = family
@@ -2783,11 +2911,15 @@ enum NameToken {
 
 /// The canonical spelling of a C++ type name, so two spellings of one type
 /// compare equal: what demanglers, debug information producers and source
-/// write differently for the same type, and nothing else.
+/// write differently for the same type.
 ///
 /// - Spaces only between two words or numbers (`a<b<int> >` is
 ///   `a<b<int>>`).
-/// - An integer literal without its suffix (`64u`, `64ul` are `64`).
+/// - An integer literal without its suffix (`64u`, `64ul` are `64`). This
+///   joins the demangled `T<64u>` with the debug information's `T<64>`,
+///   but also two instances (`T<64>` and `T<64u>`): a match through a
+///   literal is used only where the loaded type's member functions spell
+///   it ([`chosen_type`]).
 /// - The integer type specifiers in one order (`long unsigned int`,
 ///   `unsigned long` are `unsigned long`; `short int` is `short`;
 ///   `signed` alone is `int`).
@@ -2800,6 +2932,44 @@ enum NameToken {
 /// Default template arguments are not supplied or removed: a name that
 /// spells one matches only a name that spells it too.
 pub(crate) fn canonical_name(name: &str) -> String {
+    canonical_spelling(name, false)
+}
+
+/// Whether `name` has a number (a template argument literal) in it.
+fn has_literal(name: &str) -> bool {
+    name_tokens(name, false)
+        .iter()
+        .any(|token| matches!(token, NameToken::Number(_)))
+}
+
+/// [`canonical_name`], keeping literal suffixes where `suffixes`: the same
+/// type only.
+fn canonical_spelling(name: &str, suffixes: bool) -> String {
+    let tokens = integer_specifiers(name_tokens(name, suffixes));
+    let tokens = const_first(tokens);
+    let mut out = String::with_capacity(name.len());
+    let mut last_word = false;
+    for token in &tokens {
+        match token {
+            NameToken::Word(text) | NameToken::Number(text) => {
+                if last_word {
+                    out.push(' ');
+                }
+                out.push_str(text);
+                last_word = true;
+            }
+            NameToken::Punct(c) => {
+                out.push(*c);
+                last_word = false;
+            }
+        }
+    }
+    out
+}
+
+/// The tokens of `name` (without a `#N` suffix), literal suffixes kept
+/// where `suffixes`.
+fn name_tokens(name: &str, suffixes: bool) -> Vec<NameToken> {
     let name = match name.rsplit_once('#') {
         Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => head,
         _ => name,
@@ -2832,6 +3002,8 @@ pub(crate) fn canonical_name(name: &str) -> String {
                     end += 1;
                 }
                 tokens.push(NameToken::Word(name[start..end].to_owned()));
+            } else if suffixes {
+                tokens.push(NameToken::Number(name[start..end].to_ascii_lowercase()));
             } else {
                 tokens.push(NameToken::Number(digits.to_owned()));
             }
@@ -2848,26 +3020,7 @@ pub(crate) fn canonical_name(name: &str) -> String {
             at += c.len_utf8();
         }
     }
-    let tokens = integer_specifiers(tokens);
-    let tokens = const_first(tokens);
-    let mut out = String::with_capacity(name.len());
-    let mut last_word = false;
-    for token in &tokens {
-        match token {
-            NameToken::Word(text) | NameToken::Number(text) => {
-                if last_word {
-                    out.push(' ');
-                }
-                out.push_str(text);
-                last_word = true;
-            }
-            NameToken::Punct(c) => {
-                out.push(*c);
-                last_word = false;
-            }
-        }
-    }
-    out
+    tokens
 }
 
 /// Runs of integer type specifiers (`long unsigned int`) in one spelling
@@ -3545,6 +3698,49 @@ mod tests {
         );
     }
 
+    /// An access before the start (`rcx[-1]`) is read as one, and a
+    /// constant that wraps past the top of the address space is the
+    /// negative offset it wraps to.
+    #[test]
+    fn accesses_before_the_start_are_read_wrapped_or_not() {
+        let words = declared("uint64_t *");
+        assert_eq!(
+            shown(
+                "    v = rcx[-1] + *(uint32_t*)(rcx + 0x1fffffffffffffff);",
+                &words
+            ),
+            vec![
+                ("rcx[-1]".to_owned(), access(-8, "uint64_t")),
+                (
+                    "*(uint32_t*)(rcx + 0x1fffffffffffffff)".to_owned(),
+                    access(-8, "uint32_t")
+                ),
+            ]
+        );
+        let bytes = declared("uint64_t");
+        assert_eq!(
+            shown(
+                "    *(uint8_t*)(rcx + 0xfffffffffffffff0) = *(uint8_t*)(rcx - 0x10);",
+                &bytes
+            ),
+            vec![
+                (
+                    "*(uint8_t*)(rcx + 0xfffffffffffffff0)".to_owned(),
+                    access(-0x10, "uint8_t")
+                ),
+                (
+                    "*(uint8_t*)(rcx - 0x10)".to_owned(),
+                    access(-0x10, "uint8_t")
+                ),
+            ]
+        );
+        // A product that wraps to a positive offset is not an access.
+        assert_eq!(
+            shown("    v = *(uint32_t*)(rcx + 0x2000000000000001);", &words),
+            vec![("rcx".to_owned(), Use::Typed)]
+        );
+    }
+
     #[test]
     fn other_uses_keep_their_type() {
         let words = declared("uint32_t *");
@@ -3687,22 +3883,29 @@ mod tests {
             start: 8,
             end: 0xc,
             elem: 1,
+            float: false,
         };
         let float = Leaf::Scalar {
             start: 0xc,
             end: 0x10,
             elem: 4,
+            float: true,
         };
         let leaves = [int.clone(), float.clone()];
-        assert_eq!(access_misfit(&leaves, 9, 0xa), None);
-        assert_eq!(access_misfit(&leaves, 8, 0x10), None);
-        assert_eq!(access_misfit(&leaves, 0xc, 0xe), None);
+        assert_eq!(access_misfit(&leaves, 9, 0xa, false), None);
+        assert_eq!(access_misfit(&leaves, 8, 0x10, false), None);
+        assert_eq!(access_misfit(&leaves, 0xc, 0xe, false), None);
+        assert_eq!(access_misfit(&leaves, 0xc, 0x10, true), None);
         assert_eq!(
-            access_misfit(&leaves, 0xd, 0xe).as_deref(),
+            access_misfit(&leaves, 8, 0xc, true).as_deref(),
+            Some("are a float, but its member at 0x8 is an integer or pointer")
+        );
+        assert_eq!(
+            access_misfit(&leaves, 0xd, 0xe, false).as_deref(),
             Some("start inside its member at 0xc")
         );
         assert_eq!(
-            access_misfit(&leaves, 8, 0xe).as_deref(),
+            access_misfit(&leaves, 8, 0xe, false).as_deref(),
             Some("end inside its member at 0xc")
         );
         let union = [Leaf::Union {
@@ -3710,14 +3913,14 @@ mod tests {
             end: 0x10,
             members: vec![vec![shifted(&float, 0)], vec![]],
         }];
-        assert_eq!(access_misfit(&union, 0xd, 0xe), None);
+        assert_eq!(access_misfit(&union, 0xd, 0xe, false), None);
         let union = [Leaf::Union {
             start: 0xc,
             end: 0x10,
             members: vec![vec![float]],
         }];
         assert_eq!(
-            access_misfit(&union, 0xd, 0xe).as_deref(),
+            access_misfit(&union, 0xd, 0xe, false).as_deref(),
             Some("start inside its member at 0xc")
         );
     }
@@ -3896,6 +4099,27 @@ mod tests {
             canonical_name("A<B<unsigned int, 64u> const *, 1ul>"),
             "A<const B<unsigned int,64>*,1>"
         );
+        // The suffix decides the instance: kept, `U<1>` and `U<1l>` (and
+        // `V<1.5>` and `V<1.5l>`) differ; only their names with a literal
+        // need that spelling to be chosen.
+        for (a, b) in [
+            ("U<1>", "U<1l>"),
+            ("V<1.5>", "V<1.5l>"),
+            ("U<1u>", "U<1ul>"),
+        ] {
+            assert_eq!(canonical_name(a), canonical_name(b), "{a} / {b}");
+            assert_ne!(
+                canonical_spelling(a, true),
+                canonical_spelling(b, true),
+                "{a} / {b}"
+            );
+        }
+        assert_eq!(
+            canonical_spelling("U<long unsigned int, 1UL> const", true),
+            canonical_spelling("const U<unsigned long, 1ul>", true)
+        );
+        assert!(has_literal("U<1>") && has_literal("Ring<long int, 8>"));
+        assert!(!has_literal("Box<int>") && !has_literal("Wide") && !has_literal("S#2"));
     }
 
     #[test]

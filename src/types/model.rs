@@ -234,6 +234,11 @@ pub struct TypeDef {
     /// `#pragma pack(n)` or `__attribute__((packed))` (1) in force, when the
     /// producer knows it.
     pub pack: Option<u32>,
+    /// The linkage (mangled) name of a member function the debug
+    /// information declares in the type: it spells the type as the
+    /// compiler mangles it, template argument types included, where the
+    /// type's own name (`U<1>` for `U<1l>`) does not.
+    pub member_linkage: Option<String>,
 }
 
 impl TypeDef {
@@ -249,6 +254,7 @@ impl TypeDef {
             target: None,
             declaration_only: false,
             pack: None,
+            member_linkage: None,
         }
     }
 }

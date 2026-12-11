@@ -7967,8 +7967,9 @@ fn loaded_types_take_precedence_over_inferred_class_layouts() {
 /// spells its template arguments otherwise than the debug information
 /// (`64u` and `64`, `long` and `long int`) gets the loaded layout of that
 /// type, imported types-only. Two instances the debug information names
-/// alike (`Pick<64>`, kept as `Pick<64>` and `Pick<64>#2`) give neither
-/// class a layout.
+/// alike (`Pick<64>`, kept as `Pick<64>` and `Pick<64>#2`) each give their
+/// own class its layout, as their member functions' linkage names spell
+/// them.
 #[test]
 fn loaded_types_match_classes_by_canonical_names() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_names");
@@ -8006,29 +8007,17 @@ fn loaded_types_match_classes_by_canonical_names() {
         ("Ring<unsigned int, 64u>", "Ring<unsigned int, 64>"),
         ("Ring<long, 8u>", "Ring<long int, 8>"),
         ("Box<int, 4>", "Box<int, 4>"),
+        ("Pick<64u>", "Pick<64>"),
+        ("Pick<64>", "Pick<64>#2"),
         ("Wide", "Wide"),
         ("Kid", "Kid"),
         ("Over", "Over"),
     ] {
         assert!(fits(class, loaded), "{class}: {header}");
     }
-    for class in ["Pick<64>", "Pick<64u>"] {
-        assert!(!fits(class, "Pick<64>"), "{class}: {header}");
-        assert!(
-            header.contains(&format!(
-                "// {class}: the loaded types Pick<64>, Pick<64>#2 share its name; neither is \
-                 chosen, and its structure is inferred"
-            )),
-            "{class}: {header}"
-        );
-    }
-    for class in ["Pick_64", "Pick_64u"] {
-        assert!(
-            header.contains(&format!("struct Class_{class} {{")),
-            "{class}: {header}"
-        );
-    }
-    for class in ["Ring", "Box", "Wide", "Kid", "Over"] {
+    assert!(!fits("Pick<64>", "Pick<64>"), "{header}");
+    assert!(!fits("Pick<64u>", "Pick<64>#2"), "{header}");
+    for class in ["Ring", "Box", "Pick", "Wide", "Kid", "Over"] {
         assert!(
             !header.contains(&format!("struct Class_{class}")),
             "{class}: {header}"
@@ -8080,6 +8069,86 @@ fn loaded_types_the_accesses_contradict_give_no_layout() {
         "{texts}"
     );
     assert!(!texts.contains("gives its layout"), "{texts}");
+}
+
+/// `tests/fixtures/class_kinds` (see its README): the debug information
+/// names `U<1l>` "U<1>", and the binary's `U<1>` (int) has none of its
+/// own. The loaded "U<1>" is the class `U<1l>`'s layout, as the linkage
+/// names of its member functions spell it, and not the class `U<1>`'s. A
+/// loaded type that a float access, or an access before the object's
+/// start, contradicts gives no layout either, and `--no-types` lays out no
+/// class by a loaded type.
+#[test]
+fn loaded_types_need_the_spelling_a_literal_drops_and_the_kinds_accessed() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_kinds");
+    let bytes = fs::read(dir.join("kinds.so")).unwrap();
+    let cold = Cold::new("onecall-class-kinds", &bytes);
+    let store = cold.store("store");
+    let debug = dir.join("kinds.debug");
+    ok(&store, &["import", cold.path.as_str()]);
+    let loaded = ok(
+        &store,
+        &["types-load", &cold.binary_id, debug.to_str().unwrap()],
+    );
+    assert_eq!(loaded["status"], "applied", "{loaded}");
+    sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+    for line in [
+        "// U<1l>: the loaded type U<1> gives its layout (debug_info); no structure is inferred",
+        "// Fl: the loaded type Fl gives its layout (debug_info); no structure is inferred",
+        "// U<1>: the loaded type U<1> (debug_info) is U<1l>, as its member functions' linkage \
+         names spell it; its structure is inferred",
+        "// Back: the loaded type Back (debug_info) does not fit: 8 bytes at -0x8 lie before its \
+         start; its structure is inferred",
+    ] {
+        assert!(header.contains(line), "{line}: {header}");
+    }
+    for (class, inferred) in [
+        ("U_1", true),
+        ("Back", true),
+        ("U_1l", false),
+        ("Fl", false),
+    ] {
+        assert_eq!(
+            header.contains(&format!("struct Class_{class} {{")),
+            inferred,
+            "{class}: {header}"
+        );
+    }
+
+    // Without the saved types every class is inferred, and no line says a
+    // loaded type gives a layout.
+    let rows = sweep_export_with(&cold, "store", "plain.tsv", &["--no-types"]);
+    let header = fs::read_to_string(cold.store("plain.tsv.classes.h")).unwrap();
+    assert!(!header.contains("the loaded type"), "{header}");
+    for class in ["U_1", "U_1l", "Fl", "Back"] {
+        assert!(
+            header.contains(&format!("struct Class_{class} {{")),
+            "{class}: {header}"
+        );
+    }
+    let texts: String = rows.iter().map(|row| row.2.as_str()).collect();
+    assert!(!texts.contains("the loaded type"), "{texts}");
+
+    // A declared `int` where a float is read does not fit.
+    let declared = cold.store("declared");
+    ok(&declared, &["import", cold.path.as_str()]);
+    let defined = ok(
+        &declared,
+        &[
+            "types-define",
+            &cold.binary_id,
+            "--c",
+            "struct Fl { void *vtable; int f; int g; };",
+        ],
+    );
+    assert_eq!(defined["status"], "applied", "{defined}");
+    sweep_export_with(&cold, "declared", "declared.tsv", &[]);
+    let header = fs::read_to_string(cold.store("declared.tsv.classes.h")).unwrap();
+    let line = "// Fl: the loaded type Fl (declared) does not fit: 4 bytes at 0x8 are a float, but \
+                its member at 0x8 is an integer or pointer; its structure is inferred";
+    assert!(header.contains(line), "{header}");
+    assert!(header.contains("struct Class_Fl {"), "{header}");
 }
 
 /// `tests/fixtures/class_fields` (see its README): one structure per

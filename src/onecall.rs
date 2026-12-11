@@ -955,6 +955,11 @@ pub struct Session<'a> {
     /// what an annotation states only then. False until a view that shows
     /// them says so (`finish_view`, a sweep export's presenter).
     pub annotations_shown: Cell<bool>,
+    /// Whether this answer shows saved types (false under `--no-types` or
+    /// `--no-annotations`): the class layer lays a class out by a loaded
+    /// type only then. False until a view says so, like
+    /// `annotations_shown`.
+    pub types_shown: Cell<bool>,
 }
 
 /// The stored lines (with their tokens and call sites) that a
@@ -1071,6 +1076,7 @@ impl<'a> Session<'a> {
             built: RefCell::new(Vec::new()),
             references_pending: Cell::new(false),
             annotations_shown: Cell::new(false),
+            types_shown: Cell::new(false),
         }
     }
 

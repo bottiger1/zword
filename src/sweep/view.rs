@@ -79,6 +79,7 @@ impl<'a> Presenter<'a> {
         // What the rows and the class header beside them rest on: an
         // annotation counts only where the export shows annotations.
         session.annotations_shown.set(layers.annotations);
+        session.types_shown.set(layers.annotations && layers.types);
         // The function index names each row's function; without it (a
         // store that cannot hold one) the class layer is left out rather
         // than trying to build the index again for every row.
