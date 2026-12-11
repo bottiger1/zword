@@ -706,6 +706,11 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
                 }
             } else if !returned_value(function, var, value) {
                 return None;
+            } else if sysv_float_result(function, var, value) == FloatResult::Uncertain {
+                // Microsoft x64, classified as under System V: a value the
+                // function also uses, or one paths disagree on, may be
+                // what is left of other work as RAX may.
+                uncertain = true;
             }
             // The lane itself where the register holds it zero-extended;
             // nothing where it holds a vector (System V: the register).
