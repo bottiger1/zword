@@ -3,7 +3,9 @@
    virtual tables tell them apart. Built as a shared library with no
    C++ runtime. Edits (-DEDIT_x): vins (a virtual inserted in the middle
    of Shape's table and the last one removed, so the slots after it
-   shift), vswap (two of Shape's bodies trade places). */
+   shift), vswap (two of Shape's bodies trade places), ops (an exported
+   table of function pointers, which the code loads through the GOT, has
+   its two entries swapped). */
 #define N __attribute__((noinline))
 /* The entry points stay exported whatever the default visibility. */
 #define API extern "C" __attribute__((visibility("default")))
@@ -55,3 +57,12 @@ API Shape *make_shape(void *where) { return new (where) Shape; }
 API Ox *make_ox(void *where) { return new (where) Ox; }
 API int call_shape(Shape *shape, int x) { return shape->area(x) + shape->side(x); }
 API int call_ox(Ox *ox, int x) { return ox->grow(x) + ox->seed(x); }
+
+N int op_a(int x) { return x + 1; }
+N int op_b(int x) { return x + 2; }
+#ifdef EDIT_ops
+API int (*ops[2])(int) = {op_b, op_a};
+#else
+API int (*ops[2])(int) = {op_a, op_b};
+#endif
+API int t_ops(int i, int x) { return ops[i & 1](x); }
