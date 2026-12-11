@@ -516,12 +516,34 @@ fn virtual_tables_of_compiled_classes_pair_their_slots_and_never_hide_a_shift() 
             }
             // A shifted or swapped table pairs other functions, which then
             // read other data: changed, never identical or the same code.
-            for edit in ["vins", "vswap"] {
+            // The code that installs a changed table, or loads a changed
+            // table of pointers (through the GOT when it is exported), is
+            // never identical: with names it is changed.
+            // The constructor installs Shape's table, or make_shape where
+            // the constructor is inlined.
+            let names = symbols(&base);
+            let installer = ["_ZN5ShapeC2Ev", "_ZN5ShapeC1Ev"]
+                .into_iter()
+                .find(|name| names.values().any(|known| known == name))
+                .unwrap_or("make_shape");
+            for (edit, users) in [
+                ("vins", &[installer][..]),
+                ("vswap", &[][..]),
+                ("ops", &["t_ops"][..]),
+            ] {
                 let new = build(edit);
                 for extra in [&[][..], &["--no-names"][..]] {
                     for view in ["identical", "same_code"] {
-                        for (old, new) in named_pairs(&store, &base, &new, view, extra) {
+                        let pairs = named_pairs(&store, &base, &new, view, extra);
+                        for (old, new) in &pairs {
                             assert_eq!(old, new, "{case} {edit} {extra:?}: {view} pair");
+                        }
+                        for user in users {
+                            assert!(
+                                view == "same_code" && !extra.is_empty()
+                                    || !pairs.iter().any(|(old, _)| old == user),
+                                "{case} {edit} {extra:?}: {user} is {view}"
+                            );
                         }
                     }
                 }
