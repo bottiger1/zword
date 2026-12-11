@@ -589,3 +589,43 @@ fn a_hidden_table_read_through_a_relative_got_slot_is_compared_by_what_it_holds(
         );
     }
 }
+
+#[test]
+fn a_thread_local_variable_is_compared_by_which_it_is_and_its_initial_value() {
+    let scratch = Scratch::new("bindiff-data-tls");
+    let store = scratch.0.join("store");
+    for optimisation in ["O0", "O2"] {
+        for model in ["gd_{}.so", "ie_{}.so", "ld_{}.so", "le_{}.elf"] {
+            let build =
+                |edit: &str| fixture(&format!("tls_{optimisation}_{}", model.replace("{}", edit)));
+            let base = build("base");
+            let case = format!("{optimisation} {model}");
+            // The same build: the reader pairs, and is never changed.
+            let same = named_pairs(&store, &base, &base, "changed", &[]);
+            assert!(same.is_empty(), "{case}: {same:?}");
+            // Another variable read, or another initial value: never
+            // identical, with names or without.
+            for edit in ["tread", "tval"] {
+                let new = build(edit);
+                for extra in [&[][..], &["--no-names"][..]] {
+                    let identical = named_pairs(&store, &base, &new, "identical", extra);
+                    assert!(
+                        !identical.iter().any(|(old, _)| old == "t_tls"),
+                        "{case} {edit} {extra:?}: t_tls is identical"
+                    );
+                }
+            }
+            // A reader of a variable with no initial value whose
+            // neighbour's initial value changes stays what it was.
+            let identical = named_pairs(&store, &base, &build("tval"), "identical", &[]);
+            let same_code = named_pairs(&store, &base, &build("tval"), "same_code", &[]);
+            assert!(
+                identical
+                    .iter()
+                    .chain(&same_code)
+                    .any(|(old, _)| old == "t_zero"),
+                "{case}: t_zero changed"
+            );
+        }
+    }
+}
