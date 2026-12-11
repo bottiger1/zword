@@ -5072,7 +5072,7 @@ fn passes_through(nodes: &[Node]) -> bool {
 /// leaves by a jump or an exit, or is an `if` neither of whose arms falls
 /// through, or is a `while (true)` loop without a `break` of its own. A
 /// trailing label may still be jumped to, so it falls through.
-fn never_falls_through(nodes: &[Node]) -> bool {
+pub(super) fn never_falls_through(nodes: &[Node]) -> bool {
     let last = nodes
         .iter()
         .rev()
@@ -5373,8 +5373,10 @@ fn build_inner(
 /// the jumps they need, as before. Jumps from an `else` chain into the
 /// other arm then become `||` conditions (`or_chains`), jumps that a
 /// `break` or `continue` makes become one (`exit_jumps`), and the tests of
-/// `while (true)` loops are taken out last (`loop_tests`), once nothing
-/// looks for those loops' `break`s.
+/// `while (true)` loops are taken out (`loop_tests`), once nothing
+/// looks for those loops' `break`s. Proven chains of equality tests on one
+/// value then become `switch`es (`switch_chains`), after which a `break`
+/// in their arms belongs to the `switch`.
 fn finish(function: &Function, mut tree: Tree, structured: bool) -> Tree {
     if structured {
         let kept = indirect_targets(function);
@@ -5398,6 +5400,9 @@ fn finish(function: &Function, mut tree: Tree, structured: bool) -> Tree {
         tree.stats.gotos = tree.stats.gotos.saturating_sub(joined + exits);
     }
     super::loop_tests::tested(&mut tree.nodes, &tree.label_used);
+    if structured {
+        super::switch_chains::switches(function, &mut tree.nodes, &tree.label_used);
+    }
     let made = std::mem::take(&mut tree.goto_records);
     tree.goto_causes = kept_causes(&tree.nodes, made);
     tree

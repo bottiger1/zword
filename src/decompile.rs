@@ -112,6 +112,7 @@ mod structure_merge;
 pub mod structure_tail;
 pub mod summary;
 pub mod switch;
+mod switch_chains;
 pub mod tailcall;
 pub mod tokens;
 pub(crate) mod try_regions;

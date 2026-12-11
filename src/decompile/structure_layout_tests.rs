@@ -748,3 +748,103 @@ fn a_block_only_jumps_reach_stays_in_its_loop() {
     assert!(printed.contains("continue"), "{printed}");
     assert!(tree.stats.gotos <= 2, "{printed}");
 }
+
+/// As `checked`, under the current profile, which has the
+/// readable-structure layer. Returns the text.
+fn checked_current(name: &str, ir: &FunctionIr) -> String {
+    let output = crate::decompile::emit::tests::run_profile(
+        ir,
+        Some(side("pe", "x86_64")),
+        crate::decompile::profile::current(),
+    );
+    assert_eq!(check_traces(name, ir, &output), 6, "{name}: tree seeds");
+    match check(ir, &output, 1..9) {
+        TextCheck::Passed { compared } => assert_eq!(compared, 8, "{name}: text seeds"),
+        other => panic!("{name}: {other:?}\n{}", text(&output)),
+    }
+    check_citations(name, &output);
+    text(&output)
+}
+
+/// ```c
+/// rcx &= 7;
+/// if (rcx == 1) rax = 1;             // 0x40
+/// else if (rcx == 2) rax = 2;        // 0x50
+/// else if (rcx == `third`) rax = 3;  // 0x60
+/// else if (rcx == 5) rax = 5;        // 0x70
+/// else rax = 9;                      // 9
+/// 48 stores of rax; return;          // 0x90
+/// ```
+/// Four equality tests of one value against constants, as a compiler emits
+/// a short `switch`. With `third_arm` 0x50 the third test shares the
+/// second one's arm.
+fn compare_chain(third: u64, third_arm: u64) -> FunctionIr {
+    let test = |at: u64, value: u64, target: u64| {
+        block(
+            at,
+            &[target, at + 2],
+            vec![
+                compare(read("rcx"), constant(value)),
+                branch(target, Some("e")),
+            ],
+        )
+    };
+    let arm = |at: u64, value: u64| {
+        block(
+            at,
+            &[0x90],
+            vec![write("rax", constant(value)), branch(0x90, None)],
+        )
+    };
+    let mut tail = Vec::new();
+    for slot in 0..48u64 {
+        tail.push(store(absolute(0xa000 + slot * 8), read("rax")));
+    }
+    tail.push(ret());
+    function(vec![
+        block(
+            0,
+            &[0x40, 3],
+            vec![
+                masked("rcx", 7),
+                compare(read("rcx"), constant(1)),
+                branch(0x40, Some("e")),
+            ],
+        ),
+        test(3, 2, 0x50),
+        test(5, third, third_arm),
+        test(7, 5, 0x70),
+        arm(9, 9),
+        arm(0x40, 1),
+        arm(0x50, 2),
+        arm(0x60, 3),
+        arm(0x70, 5),
+        block(0x90, &[], tail),
+    ])
+}
+
+#[test]
+fn a_chain_of_equality_tests_on_one_value_is_a_switch() {
+    let printed = checked_current("compare_chain", &compare_chain(3, 0x60));
+    assert!(printed.contains("switch ("), "{printed}");
+    for label in ["case 1:", "case 2:", "case 3:", "case 5:", "default:"] {
+        assert!(printed.contains(label), "{label}\n{printed}");
+    }
+    assert!(!printed.contains("else if"), "{printed}");
+}
+
+#[test]
+fn a_chain_that_tests_a_constant_twice_stays_a_chain() {
+    // The second test of 2 never holds: the first one wins, which a
+    // `switch` cannot say.
+    let printed = checked_current("compare_chain_repeated", &compare_chain(2, 0x60));
+    assert!(!printed.contains("switch ("), "{printed}");
+}
+
+#[test]
+fn two_constants_that_share_an_arm_share_a_case() {
+    let printed = checked_current("compare_chain_shared", &compare_chain(3, 0x50));
+    assert!(printed.contains("switch ("), "{printed}");
+    assert!(printed.contains("case 2: case 3:"), "{printed}");
+    assert_eq!(printed.matches("= 2;").count(), 1, "{printed}");
+}
