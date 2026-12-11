@@ -23,7 +23,7 @@ done
 # through slots the loader binds (the tables are exported).
 for o in O0 O2; do
   for vis in hidden default; do
-    for e in base vins vswap; do
+    for e in base vins vswap ops; do
       zig c++ -target x86_64-linux-gnu -$o -fno-inline -fPIC -shared -nostdlib -nostdlib++ -fvisibility=$vis \
         -fno-exceptions -g0 -Wl,--build-id=none -DEDIT_$e -o classes_${vis}_${o}_$e.so classes.cpp
     done

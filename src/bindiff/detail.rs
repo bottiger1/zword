@@ -113,6 +113,7 @@ fn tokens(
     is_new: bool,
     use_names: bool,
     map: &DataMap,
+    slot_only: &dyn Fn(u32) -> bool,
 ) -> (Vec<u32>, Vec<(u8, u64)>) {
     let references = &decoded.references;
     let identities: Vec<Identity> = references
@@ -134,6 +135,7 @@ fn tokens(
         map,
         is_old: !is_new,
         deep: &deep,
+        slot_only,
     };
     let keys = reference_keys(&identities, references, &context);
     let strict: Vec<u32> = decoded
@@ -386,9 +388,16 @@ pub(crate) fn code(
         diff.pairs
             .iter()
             .enumerate()
+            // As in the matcher: a slot pairing casts no vote on data.
+            .filter(|(_, pair)| pair.basis != super::matcher::basis::VTABLE_SLOT)
             .map(|(at, pair)| (at as u32, pair.old, pair.new)),
         use_names,
     );
+    let slot_only = |pair: u32| {
+        diff.pairs
+            .get(pair as usize)
+            .is_some_and(|pair| pair.basis == super::matcher::basis::VTABLE_SLOT)
+    };
     let (old_tokens, old_keys) = tokens(
         &old_decoded,
         old,
@@ -397,6 +406,7 @@ pub(crate) fn code(
         false,
         use_names,
         &map,
+        &slot_only,
     );
     let (new_tokens, new_keys) = tokens(
         &new_decoded,
@@ -406,6 +416,7 @@ pub(crate) fn code(
         true,
         use_names,
         &map,
+        &slot_only,
     );
     let labeller = Labeller {
         diff,
