@@ -1180,3 +1180,77 @@ fn a_callee_that_changes_to_another_function_printed_alike_shows_as_a_changed_ca
     }
     check(&base, &new);
 }
+
+#[test]
+fn another_diff_that_shares_a_build_keeps_or_leaves_out_rows() {
+    let scratch = Scratch::new("bindiff-data-against");
+    let store = scratch.0.join("store");
+    let (base, order, glob) = (
+        fixture("places_O2_base.elf"),
+        fixture("places_O2_order.elf"),
+        fixture("places_O2_glob.elf"),
+    );
+    // A: what the glob edit changed. B: from the order edit to the glob
+    // edit, which changes t_order and t_glob. The two share the glob build.
+    let a = zword(&store, &["diff", &base, &glob]);
+    let a_id = a["diff_id"].as_str().unwrap().to_owned();
+    let changed = |extra: &[&str]| -> Vec<String> {
+        let mut args = vec!["diff", &order, &glob, "--view", "changed"];
+        args.extend_from_slice(extra);
+        let reply = zword(&store, &args);
+        let mut names: Vec<String> = reply["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{reply}"))
+            .iter()
+            .map(|row| row["old"]["name"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(changed(&[]), ["t_glob", "t_order"]);
+    assert_eq!(changed(&["--also-changed-in", &a_id]), ["t_glob"]);
+    assert_eq!(changed(&["--except-changed-in", &a_id]), ["t_order"]);
+    // Recorded names leave rows out the same way.
+    let recorded = scratch.0.join("residue.txt");
+    let written = zword(
+        &store,
+        &[
+            "diff",
+            &base,
+            &glob,
+            "--view",
+            "changed",
+            "--names-out",
+            recorded.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(written["names"]["written"], 1, "{written}");
+    assert_eq!(
+        changed(&["--except-names", recorded.to_str().unwrap()]),
+        ["t_order"]
+    );
+    let summary = zword(&store, &["diff", &order, &glob, "--also-changed-in", &a_id]);
+    assert_eq!(summary["filtered_counts"]["changed"], 1, "{summary}");
+    // A diff that shares no build cannot be joined.
+    let other = zword(
+        &store,
+        &[
+            "diff",
+            &fixture("places_O0_base.elf"),
+            &fixture("places_O0_glob.elf"),
+        ],
+    );
+    let refused = zword(
+        &store,
+        &[
+            "diff",
+            &order,
+            &glob,
+            "--view",
+            "changed",
+            "--also-changed-in",
+            other["diff_id"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(refused["status"], "unsupported", "{refused}");
+}

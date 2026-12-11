@@ -18,6 +18,7 @@ mod matcher;
 mod result;
 
 use std::{
+    collections::HashSet,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -41,6 +42,8 @@ pub const DEFAULT_LINE_LIMIT: usize = 64;
 const SUMMARY_ROWS: usize = 10;
 const MAX_NAME_BYTES: usize = 256;
 const MAX_FILTER_BYTES: usize = 512;
+/// Names one except_names filter may hold.
+const MAX_EXCEPT_NAMES: usize = 1_000_000;
 
 /// What a diff call answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -132,6 +135,20 @@ pub struct Request {
     /// False to match without names, as for stripped builds.
     pub use_names: bool,
     pub detail: onecall::Detail,
+    /// Keep only rows whose function also differs in this other diff (by
+    /// its diff_id): changed, added, removed or unmatched there. The two
+    /// diffs must share a build.
+    pub also_changed_in: Option<String>,
+    /// Leave out rows whose function differs in this other diff (by its
+    /// diff_id), for example a recorded residue: our rebuild against the
+    /// shipped build. The two diffs must share a build.
+    pub except_changed_in: Option<String>,
+    /// Leave out rows whose name on either side is one of these, for
+    /// example names recorded from an earlier diff with `names`.
+    pub except_names: Vec<String>,
+    /// Add `names`: the names of every row of the view (all pages), to
+    /// record them.
+    pub names: bool,
 }
 
 impl Default for Request {
@@ -147,8 +164,79 @@ impl Default for Request {
             limit: None,
             use_names: true,
             detail: onecall::Detail::Brief,
+            also_changed_in: None,
+            except_changed_in: None,
+            except_names: Vec::new(),
+            names: false,
         }
     }
+}
+
+/// The functions of one build that differ in another diff that shares
+/// that build: by ordinal in this diff's `side`.
+struct Differs {
+    side: Which,
+    ordinals: HashSet<u32>,
+}
+
+impl Differs {
+    /// The functions of `this` diff's builds that differ in `other`, which
+    /// shares one of its builds (the same function index); `None` when it
+    /// shares none.
+    fn of(this: &Diff, other: &Diff) -> Option<Self> {
+        let sides = [
+            (Which::New, &this.header.new),
+            (Which::Old, &this.header.old),
+        ];
+        let others = [
+            (Which::New, &other.header.new),
+            (Which::Old, &other.header.old),
+        ];
+        for (side, header) in sides {
+            for (other_side, other_header) in others {
+                if header.function_index_id != other_header.function_index_id
+                    || header.binary_id != other_header.binary_id
+                {
+                    continue;
+                }
+                let on = |pair: &Pair| match other_side {
+                    Which::Old => pair.old,
+                    Which::New => pair.new,
+                };
+                let mut ordinals: HashSet<u32> = other
+                    .pairs
+                    .iter()
+                    .filter(|pair| !pair.identical && !pair.same_code)
+                    .map(on)
+                    .collect();
+                ordinals.extend(match other_side {
+                    Which::Old => &other.removed,
+                    Which::New => &other.added,
+                });
+                for (olds, news) in &other.groups {
+                    ordinals.extend(match other_side {
+                        Which::Old => olds,
+                        Which::New => news,
+                    });
+                }
+                return Some(Self { side, ordinals });
+            }
+        }
+        None
+    }
+
+    /// Whether the function at `ordinal` of this diff's `side` differs.
+    fn contains(&self, side: Which, ordinal: u32) -> Option<bool> {
+        (side == self.side).then(|| self.ordinals.contains(&ordinal))
+    }
+}
+
+/// The filters that relate a diff to other diffs and recorded names.
+#[derive(Default)]
+struct Against {
+    also: Option<Differs>,
+    except: Option<Differs>,
+    names: HashSet<String>,
 }
 
 const INFERRED: [&str; 4] = [
@@ -285,6 +373,14 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         (1..=MAX_LIMIT).contains(&limit),
         "limit must be 1..={MAX_LIMIT}"
     );
+    ensure!(
+        request.except_names.len() <= MAX_EXCEPT_NAMES
+            && request
+                .except_names
+                .iter()
+                .all(|name| !name.is_empty() && name.len() <= 4096),
+        "except_names holds at most {MAX_EXCEPT_NAMES} names of 1 to 4096 bytes"
+    );
     if let Some(text) = &request.name_contains {
         ensure!(
             !text.is_empty() && text.len() <= MAX_FILTER_BYTES,
@@ -355,12 +451,48 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
             result::write(old.root, &id, header, outcome)?
         }
     };
+    let mut against = Against {
+        names: request.except_names.iter().cloned().collect(),
+        ..Against::default()
+    };
+    for (id, slot, label) in [
+        (
+            &request.also_changed_in,
+            &mut against.also,
+            "also_changed_in",
+        ),
+        (
+            &request.except_changed_in,
+            &mut against.except,
+            "except_changed_in",
+        ),
+    ] {
+        let Some(id) = id else { continue };
+        let Some(other) = result::load(old.root, id)? else {
+            return Ok(json!({
+                "status": "not_found",
+                "message": format!(
+                    "{label}: no diff with this diff_id is in the store. Run that diff first; its replies give its diff_id."
+                ),
+            }));
+        };
+        let Some(differs) = Differs::of(&diff, &other) else {
+            return Ok(json!({
+                "status": "unsupported",
+                "message": format!(
+                    "{label}: that diff shares no build with this one, so its functions cannot be told apart here. Record its names (view changed with names) and pass them as except_names."
+                ),
+            }));
+        };
+        *slot = Some(differs);
+    }
     let context = Context {
         diff: &diff,
         old_index: &old_index,
         new_index: &new_index,
         request,
         limit,
+        against,
     };
     let mut reply = match request.view {
         View::Pair => {
@@ -517,6 +649,7 @@ struct Context<'a> {
     new_index: &'a FunctionIndex,
     request: &'a Request,
     limit: usize,
+    against: Against,
 }
 
 fn clip(text: &str) -> String {
@@ -614,18 +747,68 @@ impl Context<'_> {
         range
             && (self.name_matches(self.old_index, pair.old)
                 || self.name_matches(self.new_index, pair.new))
+            && self.kept_against(&[(Which::Old, pair.old), (Which::New, pair.new)])
+    }
+
+    /// The other diffs and recorded names leave this function in: each
+    /// joins through the build it shares with this diff. A function of
+    /// the build a filter does not share is kept (nothing is known of it).
+    fn kept_against(&self, functions: &[(Which, u32)]) -> bool {
+        let differs = |filter: &Differs| {
+            functions
+                .iter()
+                .find_map(|(side, ordinal)| filter.contains(*side, *ordinal))
+        };
+        if let Some(filter) = &self.against.also
+            && differs(filter) == Some(false)
+        {
+            return false;
+        }
+        if let Some(filter) = &self.against.except
+            && differs(filter) == Some(true)
+        {
+            return false;
+        }
+        if !self.against.names.is_empty() {
+            for (side, ordinal) in functions {
+                let index = match side {
+                    Which::Old => self.old_index,
+                    Which::New => self.new_index,
+                };
+                let function = index.function(*ordinal as usize);
+                if index.function_name(&function).is_some_and(|name| {
+                    self.against.names.contains(name.name)
+                        || self.against.names.contains(&clip(name.name))
+                }) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn page(&self, rows: Vec<Value>) -> Value {
         let total = rows.len();
         let offset = self.request.offset.min(total);
         let end = offset.saturating_add(self.limit).min(total);
-        json!({
+        let mut page = json!({
             "total": total,
             "offset": offset,
             "rows": rows[offset..end],
             "next_offset": (end < total).then_some(end),
-        })
+        });
+        if self.request.names {
+            // Every row's names, both sides, for except_names later.
+            let mut names: Vec<&str> = rows
+                .iter()
+                .flat_map(|row| [&row["old"]["name"], &row["new"]["name"], &row["name"]])
+                .filter_map(Value::as_str)
+                .collect();
+            names.sort_unstable();
+            names.dedup();
+            page["names"] = json!(names);
+        }
+        page
     }
 
     fn listing(&self) -> Value {
@@ -640,11 +823,35 @@ impl Context<'_> {
                     .take(SUMMARY_ROWS)
                     .map(|pair| self.pair_json(pair))
                     .collect();
-                json!({
+                let mut summary = json!({
                     "counts": diff.header.counts,
                     "most_changed": top,
                     "next": "view changed pages every changed pair, least similar first; view same_code pages pairs whose code is the same but whose references (calls or data) are not proven to correspond, so each needs a look; view pair with a function gives the blocks, calls, strings, constants, data and pseudocode lines that differ",
-                })
+                });
+                if self.request.also_changed_in.is_some()
+                    || self.request.except_changed_in.is_some()
+                    || !self.request.except_names.is_empty()
+                {
+                    let pairs = |keep: &dyn Fn(&Pair) -> bool| {
+                        diff.pairs
+                            .iter()
+                            .filter(|pair| keep(pair) && self.keep_pair(pair))
+                            .count()
+                    };
+                    let unpaired = |list: &[u32], side: Which| {
+                        list.iter()
+                            .filter(|ordinal| self.kept_against(&[(side, **ordinal)]))
+                            .count()
+                    };
+                    summary["filtered_counts"] = json!({
+                        "changed": pairs(&|pair| !pair.identical && !pair.same_code),
+                        "same_code": pairs(&|pair| pair.same_code),
+                        "identical": pairs(&|pair| pair.identical),
+                        "added": unpaired(&diff.added, Which::New),
+                        "removed": unpaired(&diff.removed, Which::Old),
+                    });
+                }
+                summary
             }
             View::Changed => self.page(
                 diff.changed
@@ -677,7 +884,14 @@ impl Context<'_> {
                 self.page(
                     list.iter()
                         .filter(|ordinal| {
-                            self.in_range(index, **ordinal) && self.name_matches(index, **ordinal)
+                            let side = if self.request.view == View::Added {
+                                Which::New
+                            } else {
+                                Which::Old
+                            };
+                            self.in_range(index, **ordinal)
+                                && self.name_matches(index, **ordinal)
+                                && self.kept_against(&[(side, **ordinal)])
                         })
                         .map(|ordinal| function_ref(index, *ordinal, self.full()))
                         .collect(),
