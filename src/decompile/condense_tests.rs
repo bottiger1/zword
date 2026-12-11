@@ -129,7 +129,11 @@ fn a_call_whose_result_is_returned_is_printed_in_the_return() {
         ],
     )]);
     let (_, printed) = checked("returned call", &ir, "pe");
-    assert_eq!(body(&printed), ["return sub_9000(3);", "}"], "{printed}");
+    assert_eq!(
+        body(&printed),
+        ["return /*?*/ sub_9000(3);", "}"],
+        "{printed}"
+    );
 }
 
 #[test]

@@ -689,10 +689,18 @@ impl Context<'_> {
         let old_text = decompile(request.old, pair.old, self.old_index)?;
         let new_text = decompile(request.new, pair.new, self.new_index)?;
         let status_of = |reply: &Value| {
-            json!({
+            let mut status = json!({
                 "status": reply["status"],
                 "complete_text": reply["complete_text"],
-            })
+            });
+            // A return type the text does not claim (`/*?*/`): inferred
+            // from the callers of that build, or unknown. A difference in
+            // it is no difference in the code.
+            let return_type = &reply["decompilation"]["return_type"];
+            if return_type.is_object() && return_type["status"] != "proven" {
+                status["return_type"] = return_type.clone();
+            }
+            status
         };
         let lines = match (
             old_text["pseudocode"].as_str(),

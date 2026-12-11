@@ -15,7 +15,7 @@ zig cc -target x86_64-linux-gnu -shared -nostdlib -s -Wl,--build-id=none \
     -o "$out/proofs.so" "$here/proofs_elf.s"
 # The shapes of more_elf.s, returns_elf.s, forwards_elf.s, pads_elf.s,
 # chains_elf.s, guards_elf.s, pops_elf.s, mixed_elf.s, kept_elf.s,
-# probe_pe.s and slots_pe.s (see README.md).
+# probe_pe.s, slots_pe.s and wfloat_pe.s (see README.md).
 zig cc -target x86_64-linux-gnu -shared -nostdlib -s -Wl,--build-id=none \
     -o "$out/more.so" "$here/more_elf.s"
 zig cc -target x86_64-linux-gnu -shared -nostdlib -s -Wl,--build-id=none \
@@ -43,7 +43,10 @@ zig cc -target x86_64-windows-gnu -nostdlib -Wl,--entry=main -s \
     -o "$out/slots.exe" "$here/slots_pe.s" "$tmp/libntdll_probe.a" \
     "$tmp/libother_slots.a"
 rm -rf "$tmp"
-for exe in probe.exe slots.exe; do
+zig cc -target x86_64-windows-gnu -shared -nostdlib -Wl,--entry=entry -s \
+    -o "$out/wfloat.dll" "$here/wfloat_pe.s" "$here/wfloat_ext_pe.s"
+rm -f "$out/wfloat_pe.lib" "$out/wfloat.lib"
+for exe in probe.exe slots.exe wfloat.dll; do
     pe=$(od -An -tu4 -j60 -N4 "$out/$exe" | tr -d ' ')
     printf '\000\000\000\000' |
         dd of="$out/$exe" bs=1 seek=$((pe + 8)) conv=notrunc status=none

@@ -289,6 +289,56 @@ fn a_synthetic_pair_is_classified_as_built() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+/// A pair's decompilation status labels a return type the text does not
+/// claim: `lone` (`call f3; ret`) leaves RAX as `f3` left it and XMM0 as
+/// it received it (`f3` keeps it), so it may return either; `f3` sets RAX
+/// for its return, a proven integer, and carries no label.
+#[test]
+fn a_pair_labels_a_return_type_its_text_does_not_claim() {
+    let scratch = std::env::temp_dir().join(format!("zword-bindiff-return-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).unwrap();
+    let (old, new) = (scratch.join("old.elf"), scratch.join("new.elf"));
+    let builds = [0x1111, 0x2222].map(|a| {
+        build(&[
+            ("lone", vec![0xe8, 0, 0, 0, 0, 0xc3], Some("f3")),
+            ("f3", function(a, 0x33, false), None),
+        ])
+    });
+    std::fs::write(&old, &builds[0]).unwrap();
+    std::fs::write(&new, &builds[1]).unwrap();
+    let store = scratch.join("store");
+    let (old, new) = (old.to_str().unwrap(), new.to_str().unwrap());
+    let budget = ["--budget-ms", "600000"];
+    let pair = |function: &str| {
+        zword(
+            &store,
+            &[
+                &["diff", old, new, "--view", "pair", "--function", function][..],
+                &budget,
+            ]
+            .concat(),
+        )
+    };
+    let lone = pair("lone");
+    for side in ["old", "new"] {
+        let label = &lone["decompilation"][side]["return_type"];
+        assert_eq!(label["status"], "unknown", "{lone}");
+        assert_eq!(
+            label["evidence"], "RAX, or its first double argument unchanged",
+            "{lone}"
+        );
+    }
+    let f3 = pair("f3");
+    for side in ["old", "new"] {
+        assert!(
+            f3["decompilation"][side].get("return_type").is_none(),
+            "{f3}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 #[test]
 fn an_address_gap_does_not_pair_unrelated_aarch64_functions() {
     // The former routine loops over its input. Its replacement occupies the

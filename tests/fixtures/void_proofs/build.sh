@@ -17,6 +17,13 @@ zig ld.lld -shared --icf=all -s -o "$out/icf_ctor_s.so" "$tmp/icf_ctor.o" "$tmp/
 zig cc -target x86_64-linux-gnu -O2 -fPIC -shared -o "$out/returned_arg.so" "$here/returned_arg.c"
 zig cc -target x86_64-windows-gnu -O2 -shared -o "$out/returned_arg.dll" "$here/returned_arg.c"
 rm -f "$out/returned_arg.pdb" "$out/returned_arg.lib"
+zig cc -target x86_64-linux-gnu -shared -nostdlib -o "$out/rax_copy.so" "$here/rax_copy.s"
+zig cc -target x86_64-windows-gnu -O2 -fomit-frame-pointer -shared -nostdlib \
+    -Wl,--entry=init_all -s -o "$out/shared_tail.dll" "$here/shared_tail.c"
+rm -f "$out/shared_tail.lib" "$out/shared_tail.pdb"
+pe=$(od -An -tu4 -j60 -N4 "$out/shared_tail.dll" | tr -d ' ')
+printf '\000\000\000\000' |
+    dd of="$out/shared_tail.dll" bs=1 seek=$((pe + 8)) conv=notrunc status=none
 for f in volatile_drop volatile_drop_lifecycle lifecycle_reltab first_function; do
     zig cc -target x86_64-linux-gnu -O2 -fvisibility=hidden -shared -fPIC -nostdlib -o "$out/$f.so" "$here/$f.c"
 done

@@ -13,6 +13,13 @@
 //! stored text.)
 //!
 //! Candidates made here, from the shown text of a whole function:
+//! - inferred return type: a function whose return type the callers
+//!   decide (`// return type: inferred T (...)`, `return_type`) and whose
+//!   declaration claims none (`/*?*/`) is declared `T /*~*/` (`void`,
+//!   `uint64_t` or `double`); its returns drop the `/*?*/`, and under
+//!   `void` a value without a call moves into a comment, `return /*~ v1
+//!   */;`. Such a type rests on the callers alone: it is no signature to
+//!   hook or detour the function with.
 //! - likely void: a function declared `uint64_t` that returns on some path
 //!   with no value (`return;`: the return register holds its entry value
 //!   or an unknown one there) and returns no constant on any other is
@@ -69,6 +76,8 @@ pub const NOTE: &str = "--readable: each /*~*/ marks the likelier of the renderi
 /// A kind of guess.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Candidate {
+    /// The return type the callers' reads give (`return_type`).
+    InferredReturn,
     /// `void` for a function returning a value only on some paths.
     LikelyVoid,
     /// `a != b` / `a == b` for an equality compare without NaN checks.
@@ -97,7 +106,8 @@ pub enum Candidate {
 }
 
 impl Candidate {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
+        Self::InferredReturn,
         Self::LikelyVoid,
         Self::NoNanCompare,
         Self::ParameterClass,
@@ -114,6 +124,7 @@ impl Candidate {
     /// The key of the answer's `readable.candidates`.
     pub fn key(self) -> &'static str {
         match self {
+            Self::InferredReturn => "inferred_return",
             Self::LikelyVoid => "likely_void",
             Self::NoNanCompare => "no_nan_compare",
             Self::ParameterClass => "parameter_class",
@@ -131,6 +142,7 @@ impl Candidate {
     /// The words of the count line.
     fn label(self) -> &'static str {
         match self {
+            Self::InferredReturn => "inferred return type",
             Self::LikelyVoid => "likely void",
             Self::NoNanCompare => "compare without NaNs",
             Self::ParameterClass => "parameter class",
@@ -250,6 +262,7 @@ pub fn apply_framed(
             }
         }
         guesses.add(Candidate::NoNanCompare, compares);
+        guesses.add(Candidate::InferredReturn, inferred_return(lines));
         guesses.add(Candidate::LikelyVoid, likely_void(lines));
         guesses.add(Candidate::CountedLoop, counted_loops(lines));
         let mut arguments = 0;
@@ -381,10 +394,15 @@ fn library_names(lines: &mut [String]) -> usize {
     named
 }
 
+/// The mark of a declaration that claims no return type (`return_type`).
+const UNCLAIMED: &str = "/*?*/ ";
+
 /// The line of the function's declaration: the first line that starts a
-/// definition (`T name(...) {`) at the left margin.
+/// definition (`T name(...) {`) at the left margin, perhaps claiming no
+/// return type ([`UNCLAIMED`]).
 fn declaration(lines: &[String]) -> Option<usize> {
     lines.iter().position(|line| {
+        let line = line.strip_prefix(UNCLAIMED).unwrap_or(line);
         !line.starts_with([' ', '\t', '/', '}'])
             && !line.starts_with("struct ")
             && !line.starts_with("union ")
@@ -919,6 +937,93 @@ fn commentable(expression: &str) -> bool {
             let next = bytes.get(at + 1).copied();
             !matches!(previous, Some(b'=' | b'!' | b'<' | b'>')) && next != Some(b'=')
         })
+}
+
+/// The inferred-return-type guess on the whole function `lines`: 1 when
+/// made.
+fn inferred_return(lines: &mut [String]) -> usize {
+    const LINE: &str = "// return type: inferred ";
+    let Some(at) = declaration(lines) else {
+        return 0;
+    };
+    let Some(rest) = lines[at].strip_prefix(UNCLAIMED) else {
+        return 0;
+    };
+    let Some(ty) = lines[..at]
+        .iter()
+        .rev()
+        .take_while(|line| line.starts_with("//"))
+        .find_map(|line| line.strip_prefix(LINE))
+        .and_then(|inferred| inferred.split(' ').next())
+    else {
+        return 0;
+    };
+    let ty = match ty {
+        "void" => "void",
+        "integer" => "uint64_t",
+        "double" => "double",
+        _ => return 0,
+    };
+    // The declared type: what precedes the name, the last word before `(`.
+    let Some(open) = rest.find('(') else {
+        return 0;
+    };
+    let head = rest[..open].trim_end();
+    let Some(name) = head.rfind([' ', '*']).map(|space| space + 1) else {
+        return 0;
+    };
+    let Some(end) = lines[at + 1..].iter().position(|line| line == "}") else {
+        return 0;
+    };
+    let mut body = lines[at + 1..at + 1 + end].to_vec();
+    for line in &mut body {
+        if !line.contains(UNCLAIMED) {
+            continue;
+        }
+        let found = returns(line);
+        let mut text = line.clone();
+        for (returned, range) in found.into_iter().rev() {
+            let Returned::Value(expression) = returned else {
+                continue;
+            };
+            let Some(value) = expression.strip_prefix(UNCLAIMED) else {
+                continue;
+            };
+            let replaced = if ty == "void" {
+                // A `void` function returns no value: the value goes into
+                // the guess's comment, without the notes on it, or the
+                // guess is not made (a call, which C cannot return there).
+                let value = without_notes(value);
+                if !commentable(&value) {
+                    return 0;
+                }
+                format!(" /*~ {value} */")
+            } else {
+                format!(" {value}")
+            };
+            text.replace_range(range, &replaced);
+        }
+        *line = text;
+    }
+    lines[at] = format!("{ty} {MARKER} {}", &rest[name..]);
+    lines[at + 1..at + 1 + end].clone_from_slice(&body);
+    1
+}
+
+/// `expression` without the `/* ... */` notes the text puts after its
+/// operands (`&g /* 0x5328 */`).
+fn without_notes(expression: &str) -> String {
+    let mut out = String::new();
+    let mut rest = expression;
+    while let Some(open) = rest.find("/*") {
+        let Some(close) = rest[open + 2..].find("*/") else {
+            break;
+        };
+        out.push_str(rest[..open].trim_end());
+        rest = &rest[open + 2 + close + 2..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The likely-void guess on the whole function `lines`: 1 when made.

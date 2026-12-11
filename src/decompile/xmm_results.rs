@@ -614,6 +614,138 @@ pub(crate) fn returns_across_kept_calls(ir: &FunctionIr, kept: &BTreeSet<u64>, s
     }
 }
 
+/// What a call leaves in XMM0, for [`xmm0_at_exits`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallXmm0 {
+    /// The callee's value: its result, if it returns one there.
+    Callee,
+    /// What XMM0 held before the call (a callee shown to keep it).
+    Kept,
+    /// Nothing that may be a result (a callee whose prototype is known).
+    Nothing,
+}
+
+/// What XMM0 may hold where a function leaves, on some path: the value it
+/// had at the entry, one an instruction of the function wrote, what calls
+/// left, or something unknown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Xmm0Origins {
+    pub entry: bool,
+    pub written: bool,
+    pub unknown: bool,
+    /// The addresses of the calls whose callee's value it may be.
+    pub calls: BTreeSet<u64>,
+}
+
+impl Xmm0Origins {
+    fn merge(&mut self, other: &Self) -> bool {
+        let before = (self.entry, self.written, self.unknown, self.calls.len());
+        self.entry |= other.entry;
+        self.written |= other.written;
+        self.unknown |= other.unknown;
+        self.calls.extend(other.calls.iter().copied());
+        before != (self.entry, self.written, self.unknown, self.calls.len())
+    }
+}
+
+/// At each place a function leaves (a return, or a jump out of its blocks),
+/// by the address of that instruction: what XMM0 may hold there
+/// ([`Xmm0Origins`]). `call` says what a call instruction leaves in XMM0.
+/// `None` without a fixed point.
+pub(crate) fn xmm0_at_exits(
+    ir: &FunctionIr,
+    call: &mut dyn FnMut(&InstructionIr) -> CallXmm0,
+) -> Option<BTreeMap<u64, Xmm0Origins>> {
+    let index: BTreeMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let mut calls: BTreeMap<u64, CallXmm0> = BTreeMap::new();
+    let mut state_in: Vec<Option<Xmm0Origins>> = vec![None; ir.blocks.len()];
+    if let Some(first) = state_in.first_mut() {
+        *first = Some(Xmm0Origins {
+            entry: true,
+            ..Xmm0Origins::default()
+        });
+    }
+    let leaves = |block: &crate::ir::IrBlock, instruction: &InstructionIr| {
+        instruction.effects.iter().any(|effect| match effect {
+            Effect::Return { .. } => true,
+            Effect::Branch { target, .. } => match target {
+                ControlTarget::Direct { address } => !index.contains_key(address),
+                _ => block.successors.is_empty(),
+            },
+            _ => false,
+        })
+    };
+    let mut exits: BTreeMap<u64, Xmm0Origins> = BTreeMap::new();
+    for pass in 0..=MAX_PASSES {
+        let report = pass == MAX_PASSES;
+        let mut changed = false;
+        for (position, block) in ir.blocks.iter().enumerate() {
+            let Some(mut held) = state_in[position].clone() else {
+                continue;
+            };
+            for instruction in &block.instructions {
+                if leaves(block, instruction) {
+                    changed |= exits.entry(instruction.address).or_default().merge(&held);
+                }
+                match step(instruction, ir.schema_version, &Sites::NONE) {
+                    Step::Plain { writes, .. } => {
+                        if writes & 1 != 0 {
+                            held = Xmm0Origins {
+                                written: true,
+                                ..Xmm0Origins::default()
+                            };
+                        }
+                    }
+                    Step::Call { .. } => {
+                        match *calls
+                            .entry(instruction.address)
+                            .or_insert_with(|| call(instruction))
+                        {
+                            CallXmm0::Callee => {
+                                held = Xmm0Origins::default();
+                                held.calls.insert(instruction.address);
+                            }
+                            CallXmm0::Kept => {}
+                            CallXmm0::Nothing => held = Xmm0Origins::default(),
+                        }
+                    }
+                    Step::Unknown => {
+                        held = Xmm0Origins {
+                            unknown: true,
+                            ..Xmm0Origins::default()
+                        }
+                    }
+                }
+            }
+            for next in block
+                .successors
+                .iter()
+                .filter_map(|start| index.get(start).copied())
+            {
+                match &mut state_in[next] {
+                    Some(known) => changed |= known.merge(&held),
+                    slot => {
+                        *slot = Some(held.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return Some(exits);
+        }
+        if report {
+            break;
+        }
+    }
+    None
+}
+
 /// At each direct call of `ir`, by target, and each call through an import
 /// slot, by slot ([`call_slot`]), the result registers (bit 0 for XMM0, bit
 /// 1 for XMM1 under System V) whose value after the call some path may
