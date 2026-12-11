@@ -2335,6 +2335,39 @@ fn a_callee_loading_a_stack_parameter_takes_every_register_position() {
     assert!(printed.contains("sub_9000(1, 2, 3)"), "{printed}");
 }
 
+/// A callee at 0x9000 that loads no stack parameter itself but jumps
+/// through a pointer with its caller's stack arguments in place.
+struct HandsOn;
+
+impl CalleeSource for HandsOn {
+    fn argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
+        (address == 0x9000).then_some(0b0001)
+    }
+
+    fn stack_argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
+        (address == 0x9000).then_some(0)
+    }
+
+    fn hands_on_stack(&self, address: u64, _convention: CallConvention) -> bool {
+        address == 0x9000
+    }
+}
+
+#[test]
+fn a_callee_that_hands_its_stack_on_to_an_unknown_destination_takes_the_stored_slots() {
+    // The slots the caller stored, and the register positions before
+    // them, are what the destination may take; R9, which the caller did
+    // not set, is marked, as the callee's own code does not read it.
+    let printed = text(&native_with(add6_call(false), "pe", &HandsOn));
+    assert!(
+        printed.contains("sub_9000(1, 2, 3, /*?*/ r9, 5, 6)"),
+        "{printed}"
+    );
+    // System V: past the six registers, the same.
+    let printed = text(&native_with(sysv_stack_call(true), "elf", &HandsOn));
+    assert!(printed.contains(", 7, 8)"), "{printed}");
+}
+
 /// `sub_9000(1, 2, 3, 4, 5, 6, 7, 8)` under System V when `registers`,
 /// else only the first three registers set: the seventh and eighth
 /// arguments are stored at the bottom of the frame.
@@ -2737,7 +2770,7 @@ fn float_passthroughs(output: &crate::decompile::pipeline::Output) -> Vec<Option
 
 #[test]
 fn a_call_of_an_unknown_import_may_take_the_received_xmm0_under_system_v() {
-    const CLAUSE: &str = "a call of a function with no known prototype may also take a floating-point argument this function received";
+    const CLAUSE: &str = "a call of a function with no known prototype may also take floating-point arguments this function received";
     let decompiled = |effects: Vec<Effect>| native_with(program(effects), "elf", &Unbound(false));
     let reading = |effects: Vec<Effect>| native_with(program(effects), "elf", &Unbound(true));
     // f(a, x) { g(a + 1, x); }: XMM0 still holds what f received, and the
@@ -2838,6 +2871,146 @@ fn a_call_of_an_unknown_import_may_take_the_received_float_of_a_handed_position(
         call(CallConvention::MicrosoftX64, None),
         ret(),
     ]);
+    assert!(float_passthroughs(&output).is_empty(), "{}", text(&output));
+}
+
+/// 0x9000 is an unbound import as for [`Unbound`]; the function
+/// decompiled (at 0) reads as numbers the entry values of the XMM
+/// registers of `.0` (bit `n` for XMMn).
+struct UnboundFloats(u32);
+
+impl CalleeSource for UnboundFloats {
+    fn unbound_import(&self, address: u64) -> bool {
+        address == 0x9000
+    }
+
+    fn argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
+        (address == 0).then_some(self.0 << crate::decompile::callee_reads::FLOAT_READS_SHIFT)
+    }
+}
+
+#[test]
+fn a_received_float_may_reach_an_unknown_callee_past_xmm0_and_through_a_pointer() {
+    const CLAUSE: &str = "a call of a function with no known prototype may also take floating-point arguments this function received";
+    let through_rsi = || Effect::AbiCall {
+        target: ControlTarget::Indirect { value: read("rsi") },
+        convention: CallConvention::SysvAmd64,
+        link_address: None,
+        go_evidence: None,
+    };
+    // f(a, b, x) reads only its second double: it received the first in
+    // XMM0 too, which the call may take: partial.
+    let output = native_with(
+        program(vec![
+            store(based("rsp", -0x10), read("xmm1")),
+            write("rdi", add(read("rdi"), constant(1))),
+            call(CallConvention::SysvAmd64, None),
+            ret(),
+        ]),
+        "elf",
+        &UnboundFloats(0b10),
+    );
+    assert_eq!(
+        float_passthroughs(&output),
+        vec![Some(0x1002)],
+        "{}",
+        text(&output)
+    );
+    // f(a, x, g) { g(a, x + 1); }: a call through a pointer knows no more
+    // of what its callee takes than an import's.
+    let output = native_with(
+        program(vec![
+            write("rdi", add(read("rdi"), constant(1))),
+            through_rsi(),
+            ret(),
+        ]),
+        "elf",
+        &UnboundFloats(0),
+    );
+    let printed = text(&output);
+    assert!(float_passthroughs(&output).is_empty(), "{printed}");
+    assert!(printed.contains(CLAUSE), "{printed}");
+    let output = native_with(
+        program(vec![
+            store(based("rsp", -0x10), read("xmm0")),
+            write("rdi", add(read("rdi"), constant(1))),
+            through_rsi(),
+            ret(),
+        ]),
+        "elf",
+        &UnboundFloats(0b1),
+    );
+    assert_eq!(
+        float_passthroughs(&output),
+        vec![Some(0x1002)],
+        "{}",
+        text(&output)
+    );
+    // A function of the image reached through no pointer is still known.
+    let output = native_with(
+        program(vec![
+            write("rdi", add(read("rdi"), constant(1))),
+            call(CallConvention::SysvAmd64, None),
+            ret(),
+        ]),
+        "elf",
+        &NoCallees,
+    );
+    assert!(!text(&output).contains(CLAUSE), "{}", text(&output));
+}
+
+#[test]
+fn a_register_an_earlier_call_kept_may_stand_where_a_received_float_is_handed_on() {
+    // f(a, b) { k = loc(b); return g(a, k); } with a a double, where loc
+    // (0x8000) leaves RCX and XMM0 as they were: RCX at the call to g is
+    // what loc was handed, and XMM0 what f received.
+    let ir = |uses_rcx: bool| {
+        let mut effects = Vec::new();
+        if uses_rcx {
+            effects.push(store(based("rsp", 8), read("rcx")));
+        }
+        effects.extend([
+            write("rcx", read("rdx")),
+            Effect::AbiCall {
+                target: ControlTarget::Direct { address: 0x8000 },
+                convention: CallConvention::MicrosoftX64,
+                link_address: None,
+                go_evidence: None,
+            },
+            write("rdx", read("rax")),
+            call(CallConvention::MicrosoftX64, None),
+            ret(),
+        ]);
+        program(effects)
+    };
+    let decompiled = |ir: FunctionIr, kept: &[&str]| {
+        let options = crate::decompile::ssa_build::BuildOptions {
+            call_results: true,
+            ..Default::default()
+        };
+        let mut side = side("pe", "x86_64");
+        side.kept_across_calls = vec![(0x8000, kept.iter().map(|&root| root.to_owned()).collect())];
+        crate::decompile::pipeline::native(
+            ir,
+            Some(side),
+            crate::decompile::profile::native(),
+            &options,
+            &Unbound(false),
+        )
+    };
+    let output = decompiled(ir(false), &["rcx", "xmm0"]);
+    assert_eq!(
+        float_passthroughs(&output),
+        vec![Some(0x1003)],
+        "{}",
+        text(&output)
+    );
+    // The function uses RCX's entry value itself: it received an integer
+    // in the first position, so XMM0 held no argument.
+    let output = decompiled(ir(true), &["rcx", "xmm0"]);
+    assert!(float_passthroughs(&output).is_empty(), "{}", text(&output));
+    // A loc that may change RCX leaves nothing the call shows there.
+    let output = decompiled(ir(false), &["xmm0"]);
     assert!(float_passthroughs(&output).is_empty(), "{}", text(&output));
 }
 

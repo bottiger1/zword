@@ -1650,3 +1650,65 @@ fn a_return_through_a_moved_return_address_is_unresolved() {
     let home = block(&[ADDSD, &[0x48, 0x89, 0x4c, 0x24, 0x08], RET]);
     assert_eq!(unresolved(&run(&home)), Vec::<u64>::new());
 }
+
+/// A source whose every callee reads the four integer argument registers
+/// and the two stack argument slots after them, and leaves XMM0 and XMM1
+/// as they were.
+struct Keeps;
+
+impl CalleeSource for Keeps {
+    fn argument_reads(&self, _address: u64, _convention: crate::ir::CallConvention) -> Option<u32> {
+        Some(0b1111)
+    }
+
+    fn stack_argument_reads(
+        &self,
+        _address: u64,
+        _convention: crate::ir::CallConvention,
+    ) -> Option<u32> {
+        Some(0b11)
+    }
+
+    fn float_results(
+        &self,
+        _address: u64,
+        _convention: crate::ir::CallConvention,
+    ) -> Option<FloatResults> {
+        Some(FloatResults {
+            written: 0,
+            kept: 0b11,
+        })
+    }
+}
+
+#[test]
+fn a_value_left_in_xmm0_across_a_call_that_the_function_used_is_no_certain_result() {
+    // sub rsp, 0x48; movq xmm4, rcx; movq xmm5, rdx; movq xmm0, r8;
+    // punpcklqdq xmm5, xmm0; movlps [rsp+0x20], xmm4;
+    // movhps [rsp+0x28], xmm5; call f; add rsp, 0x48; ret.
+    // f keeps XMM0, so R8 is still there at the return, but the function
+    // put it there to build f's sixth argument, and RAX holds f's result:
+    // either may be what it returns.
+    let graph = block(&[
+        &[0x48, 0x83, 0xec, 0x48],
+        &[0x66, 0x48, 0x0f, 0x6e, 0xe1],
+        &[0x66, 0x48, 0x0f, 0x6e, 0xea],
+        &[0x66, 0x49, 0x0f, 0x6e, 0xc0],
+        &[0x66, 0x0f, 0x6c, 0xe8],
+        &[0x0f, 0x13, 0x64, 0x24, 0x20],
+        &[0x0f, 0x17, 0x6c, 0x24, 0x28],
+        CALL,
+        &[0x48, 0x83, 0xc4, 0x48],
+        RET,
+    ]);
+    let selected = profile::for_graph(dispatcher(), &graph);
+    let run = run_with_callees(&graph, selected, &Keeps);
+    let text = run.text();
+    assert!(!text.contains("/*double*/ r8"), "{text}");
+    assert!(
+        run.body()
+            .iter()
+            .any(|line| line.starts_with("return /*?*/ sub_")),
+        "{text}"
+    );
+}
