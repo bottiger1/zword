@@ -913,3 +913,31 @@ fn a_body_a_linker_folded_maps_its_places_the_same_way_under_each_name() {
         }
     }
 }
+
+#[test]
+fn an_instruction_prefix_is_part_of_what_the_code_does() {
+    let scratch = Scratch::new("bindiff-data-prefix");
+    let store = scratch.0.join("store");
+    // Each function differs from the other build in one prefix only:
+    // notrack on an indirect call or jump (which drops the indirect
+    // branch check), lock, gs, xacquire, rep. None is identical; the same
+    // build is.
+    for optimisation in ["O0", "O2"] {
+        let base = fixture(&format!("prefix_{optimisation}_base.so"));
+        let edited = fixture(&format!("prefix_{optimisation}_prefix.so"));
+        let identical = named_pairs(&store, &base, &edited, "identical", &[]);
+        for function in ["nc", "nj", "lk", "sg", "hl", "rp"] {
+            assert!(
+                !identical.iter().any(|(old, _)| old == function),
+                "{optimisation}: {function} is identical: {identical:?}"
+            );
+        }
+        let same = named_pairs(&store, &base, &base, "identical", &[]);
+        for function in ["nc", "nj", "lk", "sg", "hl", "rp"] {
+            assert!(
+                same.iter().any(|(old, _)| old == function),
+                "{optimisation}: {function} is not identical to itself: {same:?}"
+            );
+        }
+    }
+}
