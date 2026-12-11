@@ -2462,6 +2462,12 @@ struct Builder<'a> {
     /// The readable-declarations layer: loop forms with copies moved
     /// before the latch's test (`back_copies_sink`).
     loop_forms: bool,
+    /// While blocks moved into their loop are laid out (`strays`): the
+    /// cost a region copied there may have at most when only the loop's
+    /// `break` or `continue` ends it (`stray_copyable`).
+    stray_copy_limit: Option<u32>,
+    /// The lines those copies printed so far.
+    stray_copied: u32,
 }
 
 /// Whether a pending tree must be written out before `store` runs: it
@@ -3046,7 +3052,7 @@ impl Builder<'_> {
             if (follow.is_some() || !self.loops.is_empty() || self.short_circuit(from, to))
                 && !self.tail[to as usize]
                 && self.depth < MAX_NESTING
-                && self.region_copyable(to, end)
+                && self.stray_copyable(to, end)
             {
                 self.stats.duplicated_blocks += 1;
                 self.depth += 1;
@@ -3107,6 +3113,54 @@ impl Builder<'_> {
     /// such copies stay within half the function's own statements (at
     /// least one such copy), so that copies do not grow a function's text
     /// much in place of its `goto`s.
+    /// `region_copyable`, for a block moved into its loop (`strays`): a
+    /// region some path of which the loop's `continue` ends is copied only
+    /// when it is one short block (`MAX_STRAY_COPY_COST`), and such copies
+    /// add at most `MAX_STRAY_COPIED_COST` lines to a function; outside the
+    /// loop such a region reached the loop's header and was a jump. Other
+    /// regions are copied as anywhere else: one that leaves the loop was
+    /// copied there too, on to where it ends, and now ends at `break`.
+    fn stray_copyable(&mut self, start: BlockId, end: BlockId) -> bool {
+        match self.stray_copy_limit {
+            Some(limit) if self.region_continues_loop(start, end) => {
+                match self.region_cost(start, end, limit) {
+                    Some(cost) if self.stray_copied + cost <= MAX_STRAY_COPIED_COST => {
+                        self.stray_copied += cost;
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            _ => self.region_copyable(start, end),
+        }
+    }
+
+    /// Whether a path of the region at `start`, up to `end`, reaches the
+    /// header of the innermost loop, which the copy would reach by
+    /// `continue`. Gives up (true) past `MAX_REGION_COST` blocks.
+    fn region_continues_loop(&self, start: BlockId, end: BlockId) -> bool {
+        let Some(ctx) = self.loops.last().copied() else {
+            return false;
+        };
+        let mut seen = vec![start];
+        let mut work = vec![start];
+        while let Some(block) = work.pop() {
+            if seen.len() > MAX_REGION_COST as usize {
+                return true;
+            }
+            for &next in &self.function.blocks[block as usize].succs {
+                if ctx.continue_ok && next == ctx.header {
+                    return true;
+                }
+                if !self.region_stops(next, end) && !seen.contains(&next) {
+                    seen.push(next);
+                    work.push(next);
+                }
+            }
+        }
+        false
+    }
+
     fn region_copyable(&mut self, start: BlockId, end: BlockId) -> bool {
         if self.region_fits(start, end, MAX_REGION_COST) {
             return true;
@@ -4244,9 +4298,12 @@ impl Builder<'_> {
     /// a `continue` and is reached by its `goto`s, but inside the loop its
     /// own way back to the header is a `continue`, not a jump into the
     /// loop from after it. Only blocks whose innermost loop this is and
-    /// that no block outside the loop reaches are laid out here; nothing
-    /// is copied. A loop whose `continue` would not reach the header (one
-    /// tested at its latch) keeps them where they were.
+    /// that no block outside the loop reaches are laid out here, and they
+    /// are not copied. A path from them that leaves or continues the loop
+    /// is copied in place of a jump only when it is one short block
+    /// (`MAX_STRAY_COPY_COST`): outside the loop such a path was a jump.
+    /// A loop whose `continue` would not reach the header (one tested at
+    /// its latch) keeps them where they were.
     fn strays(&mut self, header: BlockId, body: &mut Vec<Node>) -> Result<(), EmitError> {
         let graph = self.graph;
         let Some(info) = graph.loops[header as usize].as_ref() else {
@@ -4281,7 +4338,10 @@ impl Builder<'_> {
                     body.push(Node::Continue { block: header });
                 }
                 self.label_used[slot] = true;
-                self.nested(block, None, body)?;
+                let outer = self.stray_copy_limit.replace(MAX_STRAY_COPY_COST);
+                let result = self.nested(block, None, body);
+                self.stray_copy_limit = outer;
+                result?;
                 progressed = true;
             }
             if !progressed {
@@ -4725,6 +4785,13 @@ impl Builder<'_> {
     }
 }
 
+/// Most lines a region copied from a block moved into its loop
+/// (`Builder::strays`) may print: one block of at most two statements
+/// before its `continue`, or of one statement and the test that chooses
+/// between `continue` and leaving.
+const MAX_STRAY_COPY_COST: u32 = 4;
+/// Most lines all such copies may add to one function.
+const MAX_STRAY_COPIED_COST: u32 = 10;
 /// Most statements a copied tail may print, its control lines included.
 const MAX_TAIL_COST: u32 = 8;
 /// Most lines a copied tail may print when it is not where the arms of a
@@ -5612,6 +5679,8 @@ fn build_layout(
                 Vec::new()
             },
             loop_forms: readable && declared,
+            stray_copy_limit: None,
+            stray_copied: 0,
         };
         let nodes = builder.layout(&graph)?;
         if compound_ok && (builder.compound_overflow || labels_repeat(&nodes, &builder.label_used))
