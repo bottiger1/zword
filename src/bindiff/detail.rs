@@ -2,14 +2,14 @@
 //! constants and data places from a fresh decode of both bodies, and a line
 //! diff of the two pseudocode texts with addresses normalised.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Value, json};
 
 use crate::{function_index::FunctionIndex, image::Image, onecall::hex};
 
 use super::{
-    features::{Decoded, Features, FunctionDecoder, Hash, Isa, Layout, string_at},
+    features::{Decoded, Features, FunctionDecoder, Hash, Isa, Layout, mapped_bytes, string_at},
     matcher::{
         DataMap, DeepKeys, Identity, KeyContext, Resolver, Target, UNPROVEN, combined_tokens, dice,
         name_hash, observed_name, reference_keys,
@@ -443,21 +443,125 @@ pub(crate) fn code(
     })
 }
 
+/// One pseudocode line and, per token, the addresses of the instructions
+/// it was printed from (`None` where that is not known).
+pub(crate) struct SourceText {
+    pub text: String,
+    pub tokens: Vec<(usize, usize, Option<Vec<u64>>)>,
+}
+
+/// What the operands of a function's instructions use as addresses.
+#[derive(Default)]
+pub(crate) struct OperandAddresses {
+    /// Per instruction: the addresses its operands name (a target, a
+    /// proven immediate) and the displacements it adds to a register.
+    by_instruction: HashMap<u64, (Vec<u64>, Vec<u64>)>,
+    /// Every address an operand names.
+    targets: Vec<u64>,
+}
+
+/// Most displacements combined with the targets when a line's
+/// instructions are not known.
+const MAX_FOLDED: usize = 1 << 16;
+
+impl OperandAddresses {
+    fn new(side: &PairSide<'_>, isa: Isa, decoded: &Decoded) -> Self {
+        let mut out = Self::default();
+        for reference in &decoded.references {
+            let Some(instruction) = decoded.instructions.get(reference.instruction as usize) else {
+                continue;
+            };
+            out.by_instruction
+                .entry(instruction.address)
+                .or_default()
+                .0
+                .push(reference.target);
+            out.targets.push(reference.target);
+        }
+        out.targets.sort_unstable();
+        out.targets.dedup();
+        if let Isa::X86 { bits } = isa {
+            let function = &side.features.functions[side.ordinal as usize];
+            let bytes = mapped_bytes(side.image, function.address, function.end);
+            let mut decoder = iced_x86::Decoder::with_ip(
+                bits,
+                &bytes,
+                function.address,
+                iced_x86::DecoderOptions::NONE,
+            );
+            for instruction in &mut decoder {
+                for operand in 0..instruction.op_count() {
+                    if instruction.op_kind(operand) == iced_x86::OpKind::Memory
+                        && !instruction.is_ip_rel_memory_operand()
+                        && (instruction.memory_base() != iced_x86::Register::None
+                            || instruction.memory_index() != iced_x86::Register::None)
+                        && instruction.memory_displacement64() != 0
+                    {
+                        out.by_instruction
+                            .entry(instruction.ip())
+                            .or_default()
+                            .1
+                            .push(instruction.memory_displacement64());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether `value` is an address the operands of `instructions` use:
+    /// one they name, or one they compute by adding a displacement to an
+    /// address the function names (`lea` of a table, then an index with an
+    /// offset; MSVC's image base plus an offset), as decompile folds them
+    /// into one number. `None`: any instruction of the function.
+    fn contains(&self, value: u64, instructions: Option<&[u64]>) -> bool {
+        let facts = |address: &u64| self.by_instruction.get(address);
+        let folded = |displacement: &u64| {
+            self.targets
+                .iter()
+                .any(|target| target.wrapping_add(*displacement) == value)
+        };
+        match instructions {
+            Some(instructions) => instructions
+                .iter()
+                .filter_map(facts)
+                .any(|(named, added)| named.contains(&value) || added.iter().any(folded)),
+            None => {
+                self.targets.binary_search(&value).is_ok()
+                    || self
+                        .by_instruction
+                        .values()
+                        .flat_map(|(_, added)| added)
+                        .take(MAX_FOLDED)
+                        .any(folded)
+            }
+        }
+    }
+}
+
 /// Rewrites the addresses in pseudocode of one build so the text of two
 /// builds compares: a function becomes its pair label, an address inside
 /// the function `L<n>`, a string its quoted text, other mapped addresses
-/// `data_<n>`, numbered by first use. A bare number is an address only
-/// when the function's instructions use it as one: an immediate that
-/// happens to fall in a mapped range stays a number, as decompile shows it.
+/// `data_<n>`, and the offset into a data name `off_<n>`, numbered by
+/// first use. A number is rewritten only where the instructions the
+/// decompiler printed it from use it as an address: a constant that
+/// equals an address used elsewhere, or that falls in a mapped range,
+/// stays a number, as decompile shows it.
 pub(crate) struct Normaliser<'a> {
     labeller: &'a Labeller<'a>,
     side: &'a PairSide<'a>,
     layout: Layout,
-    addresses: HashSet<u64>,
+    addresses: &'a OperandAddresses,
     is_new: bool,
     labels: HashMap<u64, String>,
+    offsets: HashMap<u64, String>,
+    data_names: Option<HashMap<&'a str, u64>>,
+    /// The address last written as a label on the current line, and where
+    /// its label ends in the output.
+    last: Option<(usize, u64)>,
     next_label: usize,
     next_data: usize,
+    next_offset: usize,
 }
 
 impl<'a> Normaliser<'a> {
@@ -465,7 +569,7 @@ impl<'a> Normaliser<'a> {
         labeller: &'a Labeller<'a>,
         side: &'a PairSide<'a>,
         is_new: bool,
-        addresses: HashSet<u64>,
+        addresses: &'a OperandAddresses,
     ) -> Self {
         Self {
             labeller,
@@ -474,19 +578,51 @@ impl<'a> Normaliser<'a> {
             addresses,
             is_new,
             labels: HashMap::new(),
+            offsets: HashMap::new(),
+            data_names: None,
+            last: None,
             next_label: 0,
             next_data: 0,
+            next_offset: 0,
         }
     }
 
+    /// The address of a data name the tables give.
+    fn data_name(&mut self, name: &str) -> Option<u64> {
+        let index = self.side.index;
+        self.data_names
+            .get_or_insert_with(|| {
+                (0..index.name_count())
+                    .map(|ordinal| index.name(ordinal))
+                    .filter(|name| name.kind == crate::function_index::NameKind::Data)
+                    .map(|name| (name.name, name.address))
+                    .collect()
+            })
+            .get(name)
+            .copied()
+    }
+
     /// The text for a number of the decompiled text; `named` when the
-    /// decompiler wrote it as an address (`sub_`, `g_`, `L_`).
-    fn address(&mut self, value: u64, label: bool, named: bool) -> Option<String> {
+    /// decompiler wrote it as an address (`sub_`, `g_`, `L_`); `from` the
+    /// instructions it was printed from, when known.
+    fn address(
+        &mut self,
+        value: u64,
+        label: bool,
+        named: bool,
+        from: Option<&[u64]>,
+    ) -> Option<String> {
+        let used = match from {
+            Some(_) => self.addresses.contains(value, from),
+            None => named || self.addresses.contains(value, None),
+        };
+        // A name the decompiler gave a value no operand uses as an address
+        // (an immediate with no relocation) stays as printed.
+        if !used && !label {
+            return None;
+        }
         if let Some(known) = self.labels.get(&value) {
             return Some(known.clone());
-        }
-        if !named && !self.addresses.contains(&value) {
-            return None;
         }
         let function = &self.side.features.functions[self.side.ordinal as usize];
         let inside = value >= function.address && value < function.end.max(function.address + 1);
@@ -518,9 +654,17 @@ impl<'a> Normaliser<'a> {
         Some(text)
     }
 
-    pub fn line(&mut self, line: &str) -> String {
-        let line = strip_address_comments(line);
+    pub fn line(&mut self, source: &SourceText) -> String {
+        let line = source.text.as_str();
+        let instructions_at = |at: usize| -> Option<&[u64]> {
+            source
+                .tokens
+                .iter()
+                .find(|(start, len, _)| *start <= at && at < start + len)
+                .and_then(|(_, _, from)| from.as_deref())
+        };
         let bytes = line.as_bytes();
+        self.last = None;
         let mut out = String::with_capacity(line.len());
         let mut at = 0;
         while at < bytes.len() {
@@ -549,8 +693,47 @@ impl<'a> Normaliser<'a> {
                 } else {
                     None
                 };
-                match parsed.and_then(|(value, label, named)| self.address(value, label, named)) {
-                    Some(text) => out.push_str(&text),
+                // An address note after a name or a string (`&table /*
+                // 0x8020 */`) is the number of the token before it: left
+                // out when its instructions use it as an address, kept
+                // when they use it as a number.
+                if let Some((value, false, false)) = parsed
+                    && out.ends_with(" /* ")
+                    && line[at..].starts_with(" */")
+                {
+                    let before = start - " /* ".len();
+                    let from = before
+                        .checked_sub(1)
+                        .and_then(instructions_at)
+                        .map(<[u64]>::to_vec);
+                    if self.addresses.contains(value, from.as_deref())
+                        || from.is_none() && self.layout.is_mapped(value)
+                    {
+                        out.truncate(out.len() - " /* ".len());
+                        at += " */".len();
+                    } else {
+                        out.push_str(word);
+                    }
+                    continue;
+                }
+                let from = instructions_at(start).map(<[u64]>::to_vec);
+                let offset = parsed.and_then(|(value, label, named)| {
+                    (!label && !named)
+                        .then(|| self.name_offset(&out, value, from.as_deref()))
+                        .flatten()
+                });
+                let is_offset = offset.is_some();
+                match offset.or_else(|| {
+                    parsed.and_then(|(value, label, named)| {
+                        self.address(value, label, named, from.as_deref())
+                    })
+                }) {
+                    Some(text) => {
+                        out.push_str(&text);
+                        if !is_offset && let Some((value, false, _)) = parsed {
+                            self.last = Some((out.len(), value));
+                        }
+                    }
                     None => out.push_str(word),
                 }
             } else {
@@ -563,26 +746,39 @@ impl<'a> Normaliser<'a> {
     }
 }
 
-/// Remove ` /* 0x1234 */` address notes the decompiler puts after strings.
-fn strip_address_comments(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some(at) = rest.find(" /* 0x") {
-        let after = &rest[at + 6..];
-        let digits = after
-            .bytes()
-            .take_while(|byte| byte.is_ascii_hexdigit())
-            .count();
-        if digits > 0 && after[digits..].starts_with(" */") {
-            out.push_str(&rest[..at]);
-            rest = &after[digits + 3..];
-        } else {
-            out.push_str(&rest[..at + 6]);
-            rest = after;
+impl Normaliser<'_> {
+    /// The offset in `&name + 0x10` or `data_1 + 0x10`, where the address
+    /// it makes is one the instructions use: `off_<n>`, numbered by first
+    /// use.
+    fn name_offset(&mut self, before: &str, offset: u64, from: Option<&[u64]>) -> Option<String> {
+        let rest = before.strip_suffix(" + ")?;
+        let base = match self.last {
+            Some((end, value)) if end == rest.len() => value,
+            _ => {
+                let start = rest
+                    .rfind(|character: char| {
+                        !(character.is_ascii_alphanumeric() || character == '_')
+                    })
+                    .map_or(0, |at| at + 1);
+                let name = rest[start..].to_owned();
+                if !rest[..start].ends_with('&') || name.is_empty() {
+                    return None;
+                }
+                self.data_name(&name)?
+            }
+        };
+        let value = base.wrapping_add(offset);
+        if !self.addresses.contains(value, from) {
+            return None;
         }
+        if let Some(known) = self.offsets.get(&value) {
+            return Some(known.clone());
+        }
+        self.next_offset += 1;
+        let text = format!("off_{}", self.next_offset);
+        self.offsets.insert(value, text.clone());
+        Some(text)
     }
-    out.push_str(rest);
-    out
 }
 
 /// One line of a hunk.
@@ -723,20 +919,16 @@ pub(crate) fn pseudocode(
     old: &PairSide<'_>,
     new: &PairSide<'_>,
     isa: Isa,
-    old_text: &str,
-    new_text: &str,
+    old_text: &[SourceText],
+    new_text: &[SourceText],
     offset: usize,
     limit: usize,
 ) -> Value {
     // The addresses each body's instructions use as addresses (memory
-    // operands, transfers, immediates the decoder proved to be addresses).
-    let addresses = |side: &PairSide<'_>| -> HashSet<u64> {
-        decode(side, isa)
-            .references
-            .iter()
-            .map(|reference| reference.target)
-            .collect()
-    };
+    // operands, transfers, immediates the decoder proved to be addresses,
+    // and those plus a displacement).
+    let old_addresses = OperandAddresses::new(old, isa, &decode(old, isa));
+    let new_addresses = OperandAddresses::new(new, isa, &decode(new, isa));
     let labeller = Labeller {
         diff,
         pairs,
@@ -744,11 +936,15 @@ pub(crate) fn pseudocode(
         new_index: new.index,
     };
     let mut cut = false;
-    let mut normalise = |text: &str, side: &PairSide<'_>, is_new: bool| -> Vec<String> {
-        let mut normaliser = Normaliser::new(&labeller, side, is_new, addresses(side));
+    let mut normalise = |text: &[SourceText],
+                         side: &PairSide<'_>,
+                         is_new: bool,
+                         addresses: &OperandAddresses|
+     -> Vec<String> {
+        let mut normaliser = Normaliser::new(&labeller, side, is_new, addresses);
         let lines: Vec<String> = text
-            .lines()
-            .filter(|line| !line.starts_with("// "))
+            .iter()
+            .filter(|line| !line.text.starts_with("// "))
             .take(MAX_DIFF_LINES + 1)
             .map(|line| normaliser.line(line))
             .collect();
@@ -757,8 +953,8 @@ pub(crate) fn pseudocode(
         }
         lines.into_iter().take(MAX_DIFF_LINES).collect()
     };
-    let old_lines = normalise(old_text, old, false);
-    let new_lines = normalise(new_text, new, true);
+    let old_lines = normalise(old_text, old, false, &old_addresses);
+    let new_lines = normalise(new_text, new, true, &new_addresses);
     let mut reply = json!({
         "old_lines": old_lines.len(),
         "new_lines": new_lines.len(),
@@ -857,13 +1053,5 @@ mod tests {
         assert_eq!(hunks[0]["old_line"], 8);
         assert_eq!(hunks[4]["kind"], "-");
         assert_eq!(hunks[5]["text"], "ten");
-    }
-
-    #[test]
-    fn address_notes_are_removed() {
-        assert_eq!(
-            strip_address_comments("f(\"a\" /* 0x56848 */, 1) /* 0xzz */"),
-            "f(\"a\", 1) /* 0xzz */"
-        );
     }
 }
