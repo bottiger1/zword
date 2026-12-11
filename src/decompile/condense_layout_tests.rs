@@ -4,7 +4,7 @@
 //! pipeline; the tree is run against the IR's trace and the printed text by
 //! the mechanised check. The expected text is written out by hand.
 
-use crate::decompile::emit::tests::{check_citations, check_traces, run, side, text};
+use crate::decompile::emit::tests::{check_citations, check_traces, run, side, text, unclaimed};
 use crate::decompile::ssa_build::tests::{
     absolute, block, branch, call, compare, constant, function, read, store, write,
 };
@@ -44,7 +44,7 @@ fn checked(name: &str, ir: &FunctionIr) -> String {
         TextCheck::Passed { compared } => assert!(compared > 0, "{name}: nothing compared"),
         other => panic!("{name}: {other:?}\n{}", text(&output)),
     }
-    text(&output)
+    unclaimed(&text(&output))
 }
 
 fn body(text: &str) -> Vec<&str> {
@@ -124,7 +124,7 @@ fn a_call_result_read_once_as_an_argument_prints_inside_the_call() {
     let printed = checked("call in arguments", &ir);
     assert_eq!(
         body(&printed),
-        ["return /*?*/ sub_9100(sub_9000(3));", "}"],
+        ["return sub_9100(sub_9000(3));", "}"],
         "{printed}"
     );
     // The same callee twice stays two statements: `f(f(3))` would read as
@@ -143,11 +143,7 @@ fn a_call_result_read_once_as_an_argument_prints_inside_the_call() {
     let printed = checked("same callee", &ir);
     assert_eq!(
         body(&printed),
-        [
-            "uint64_t v1 = sub_9000(3);",
-            "return /*?*/ sub_9000(v1);",
-            "}"
-        ],
+        ["uint64_t v1 = sub_9000(3);", "return sub_9000(v1);", "}"],
         "{printed}"
     );
 }

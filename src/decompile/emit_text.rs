@@ -5356,7 +5356,7 @@ impl Printer<'_> {
                         || function
                             .return_claim
                             .as_ref()
-                            .is_some_and(super::return_type::Claim::pair)
+                            .is_some_and(|claim| claim.floats)
                     {
                         line.text.push_str("/*?*/ ");
                     }
@@ -7275,10 +7275,11 @@ impl Printer<'_> {
         }
         // A return type the code alone does not decide: the header claims
         // none (`return_type::Claim::mark`).
-        if function.return_claim.as_ref().is_some_and(|claim| {
+        let claimed = function.return_claim.as_ref().is_some_and(|claim| {
             claim.mark
-                && (float_lanes.is_empty() || integer_returns || returns == "void" || claim.pair())
-        }) {
+                && (float_lanes.is_empty() || integer_returns || returns == "void" || claim.floats)
+        });
+        if claimed {
             line.text.push_str("/*?*/ ");
         }
         let returns = match float_lanes.first() {
@@ -7296,7 +7297,7 @@ impl Printer<'_> {
                 } else {
                     FloatLane::Register
                 };
-                if uncertain {
+                if uncertain && !claimed {
                     line.text.push_str("/*?*/ ");
                 }
                 self.header_uncertain = uncertain;

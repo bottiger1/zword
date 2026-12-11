@@ -312,7 +312,7 @@ fn declarations_take_parameter_types_from_the_own_symbol() {
         // function hands on its whole result (`auto`).
         (
             "_Z8use_basePK4Base",
-            "auto use_base(Base const* rdi) {",
+            "/*?*/ auto use_base(Base const* rdi) {",
             "uint64_t use_base(Base const* x0) {",
         ),
         // virtual int Animal::describe(int k) const

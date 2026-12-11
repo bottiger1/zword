@@ -364,7 +364,7 @@ fn an_import_for_a_symbol_that_is_not_mangled_reports_the_import_alone() {
     let store = scratch.0.join("store");
     let path = fixture();
     let before = zword(&store, &["decompile", &path, PLAIN]);
-    assert_eq!(header(&before), "auto zw_entry() {", "{before:#}");
+    assert_eq!(header(&before), "/*?*/ auto zw_entry() {", "{before:#}");
     assert!(before.get("classes").is_none(), "{before:#}");
     let id = import(
         &scratch.0,

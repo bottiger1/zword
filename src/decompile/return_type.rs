@@ -58,17 +58,28 @@ pub struct Claim {
     /// The header and the integer returns are marked `/*?*/`: the text
     /// shows what the registers hold and claims no type.
     pub mark: bool,
+    /// A float header and its returns are marked too: the type is unknown,
+    /// or the result may span two registers (RAX:RDX, XMM0:XMM1) of which
+    /// the text shows one.
+    pub floats: bool,
 }
 
 /// The evidence of a two-register System V result.
 const PAIR_EVIDENCE: &str = "may hold a two-register result";
 
 impl Claim {
-    /// Whether the claim leaves the type open because the result may span
-    /// two registers (RAX:RDX, XMM0:XMM1): the text shows one of them, so
-    /// a float header and its returns are marked too.
-    pub(crate) fn pair(&self) -> bool {
-        self.mark && self.stored.evidence.contains(PAIR_EVIDENCE)
+    /// The claim with an unknown type always told: the line, and the
+    /// header and returns marked, a float header too, so that a plain
+    /// header is a proven or inferred type.
+    pub(crate) fn marked_if_unknown(mut self) -> Self {
+        if self.stored.status == ReturnTypeStatus::Unknown {
+            let evidence = &self.stored.evidence;
+            self.line
+                .get_or_insert_with(|| format!("// return type: unknown ({evidence})"));
+            self.mark = true;
+            self.floats = true;
+        }
+        self
     }
 
     fn proven() -> Self {
@@ -84,6 +95,7 @@ impl Claim {
             },
             line: None,
             mark: false,
+            floats: false,
         }
     }
 }
@@ -221,6 +233,7 @@ pub(crate) fn classify(
                 evidence,
             },
             mark: true,
+            floats: false,
         });
     }
     // A prototype the image documents for the function itself, unless
@@ -653,13 +666,16 @@ pub(crate) fn classify(
     };
     // Where XMM0 may hold a double the text does not show, or the callers
     // say `void` of a value the text shows, the text claims no type and
-    // says why. A value in RAX and nothing else the text already shows as
-    // what it is (`uint64_t`, the convention's register).
+    // says why. A type the callers infer from RAX alone the text already
+    // shows as what it is (`uint64_t`, the convention's register); one
+    // left unknown is marked under the return-types layer
+    // (`Claim::marked_if_unknown`).
     if double == Double::No && !unread && !hidden && pair.is_none() {
         return Some(Claim {
             stored,
             line: None,
             mark: false,
+            floats: false,
         });
     }
     let line = match (status, ty) {
@@ -672,6 +688,7 @@ pub(crate) fn classify(
         stored,
         line: Some(line),
         mark: true,
+        floats: pair.is_some(),
     })
 }
 

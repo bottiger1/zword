@@ -3948,7 +3948,14 @@ pub(crate) fn native(
                     convention,
                     answer.as_deref(),
                     declared_void,
-                );
+                )
+                .map(|claim| {
+                    if profile.has_return_types() {
+                        claim.marked_if_unknown()
+                    } else {
+                        claim
+                    }
+                });
                 match emit_text::emit_typed(
                     &ir,
                     &function,

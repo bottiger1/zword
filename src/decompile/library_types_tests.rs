@@ -1395,10 +1395,7 @@ fn a_call_to_an_own_function_takes_the_types_its_text_gives_itself() {
     assert!(old.contains("uint64_t rsi"), "{old}");
     assert!(!old.contains("size_t"), "{old}");
     assert!(text.contains("const char *rsi"), "{text}");
-    assert!(
-        text.starts_with("size_t sub_0(") || text.contains("\nsize_t sub_0("),
-        "{text}"
-    );
+    assert!(text.contains("\n/*?*/ size_t sub_0("), "{text}");
     let report = report(&after);
     let rsi = typed_name(report, "rsi").expect("rsi typed");
     assert_eq!(rsi.source, "callee_body");
@@ -1410,9 +1407,11 @@ fn a_call_to_an_own_function_takes_the_types_its_text_gives_itself() {
     let mut unread = Library::new("elf", "x86_64");
     unread.symbols = vec![(0x9000, "strlen", true)];
     assert_eq!(
-        decompile(&ir, &unread, profile::current())
-            .decompilation
-            .text(),
+        crate::decompile::emit::tests::unclaimed(
+            &decompile(&ir, &unread, profile::current())
+                .decompilation
+                .text()
+        ),
         old
     );
 }

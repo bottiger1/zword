@@ -1150,7 +1150,7 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         &pe,
         "0x140001230",
         "partial",
-        &["    return (uint32_t)r8 + 1;\n"],
+        &["    return /*?*/ (uint32_t)r8 + 1;\n"],
         &["/*double*/"],
     );
     // A double on one return, nothing on the other.
@@ -1208,7 +1208,7 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         &elf,
         "0x1680",
         "complete",
-        &["    return sub_14e0(1, /*xmm0*/ v1);\n"],
+        &["    return /*?*/ sub_14e0(1, /*xmm0*/ v1);\n"],
         &[],
     );
     // sub_1530 keeps XMM0, so XMM0 at the return still holds what
@@ -1231,14 +1231,14 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         &elf,
         "0x16c0",
         "complete",
-        &["    return sub_15a0(rdi, /*xmm0*/ v1);\n"],
+        &["    return /*?*/ sub_15a0(rdi, /*xmm0*/ v1);\n"],
         &["/*float*/"],
     );
     expect(
         &elf,
         "0x16e0",
         "complete",
-        &["    return sub_15b0(rdi, /*float*/ (uint32_t)v1);\n"],
+        &["    return /*?*/ sub_15b0(rdi, /*float*/ (uint32_t)v1);\n"],
         &[],
     );
 }
@@ -1472,7 +1472,7 @@ fn a_return_hands_on_what_its_callee_returns() {
         ),
         (
             "k_ptr_ret",
-            "auto sub_1b40(uint64_t rdi, uint64_t rsi) {\n    return (*rdi)(rsi);\n}",
+            "// return type: unknown (RAX, or void)\n/*?*/ auto sub_1b40(uint64_t rdi, uint64_t rsi) {\n    return /*?*/ (*rdi)(rsi);\n}",
         ),
     ] {
         expect(&returns, function, "complete", &[line]);
@@ -1786,8 +1786,11 @@ fn stack_pops_and_kept_xmm0_exits_leave_the_return_unclaimed() {
         &mixed,
         "after_call2",
         "complete",
-        &["/*double*/ uint64_t after_call2(uint64_t rdi) {\n"],
-        &["auto ", "/*?*/"],
+        &[
+            "// return type: unknown (XMM0 may hold a double result)\n/*?*/ /*double*/ uint64_t after_call2(uint64_t rdi) {\n",
+            "    return /*?*/ /*double*/ ",
+        ],
+        &["auto "],
     );
 }
 
@@ -1864,11 +1867,10 @@ fn microsoft_x64_returns_that_may_be_in_xmm0_leave_the_return_type_open() {
     assert!(!text.contains("/*?*/"), "{text}");
     // A float written for the return, or XMM0 holding nothing that may be
     // a result: no line. RAX as `ext_i` left it may be a leftover or the
-    // result: the text shows it as the convention's register, and the
-    // structured status says it is not proven. `w_pos` (no unwind row)
-    // returns from a block after its tail jump, entered only by `jbe`,
-    // which a function the linker placed there with no padding would
-    // look like: not proven either.
+    // result: the type is unknown, and the text says so with the line and
+    // the mark. `w_pos` (no unwind row) returns from a block after its
+    // tail jump, entered only by `jbe`, which a function the linker placed
+    // there with no padding would look like: unknown too.
     for (function, status) in [
         ("w_zero_or", "proven"),
         ("w_pos", "unknown"),
@@ -1878,8 +1880,13 @@ fn microsoft_x64_returns_that_may_be_in_xmm0_leave_the_return_type_open() {
     ] {
         let found = answer(function, "--quiet");
         let text = found["pseudocode"].as_str().unwrap();
-        assert!(!text.contains("// return type:"), "{function}: {text}");
-        assert!(!text.contains("/*?*/"), "{function}: {text}");
+        let open = status == "unknown";
+        assert_eq!(
+            text.contains("// return type: unknown ("),
+            open,
+            "{function}: {text}"
+        );
+        assert_eq!(text.contains("/*?*/ "), open, "{function}: {text}");
         assert_eq!(
             found["decompilation"]["return_type"]["status"], status,
             "{function}: {found}"
@@ -1887,7 +1894,7 @@ fn microsoft_x64_returns_that_may_be_in_xmm0_leave_the_return_type_open() {
     }
     // A float result the text does not show leaves the function partial,
     // and its header's type is not the result's: the status says unknown,
-    // with no line beside the partial note.
+    // and so does the line.
     let found = cold.cold("decompile", &["w_user", "--quiet"]);
     settled(&found);
     assert_eq!(found["status"], "partial", "{found}");
@@ -1896,7 +1903,12 @@ fn microsoft_x64_returns_that_may_be_in_xmm0_leave_the_return_type_open() {
         text.contains("// partial: floating-point return value is not rendered"),
         "{text}"
     );
-    assert!(!text.contains("// return type:"), "{text}");
+    assert!(
+        text.contains(
+            "// return type: unknown (a floating-point result the text does not show)\n/*?*/ "
+        ),
+        "{text}"
+    );
     assert_eq!(
         found["decompilation"]["return_type"],
         json!({
@@ -2174,7 +2186,7 @@ fn try_regions_mark_the_calls_their_landing_pads_cover() {
     );
     let again = text("0x2330");
     assert!(
-        again.contains("    try { // catch-all region 1\n        return risky(rdi);\n    } catch (...) {\n        __continue_in(landing_pad_2345); // rdx = 1\n    }\n}\n"),
+        again.contains("    try { // catch-all region 1\n        return /*?*/ risky(rdi);\n    } catch (...) {\n        __continue_in(landing_pad_2345); // rdx = 1\n    }\n}\n"),
         "{again}"
     );
     // A sweep, whose profile does not store the calls of each line, prints
@@ -2505,7 +2517,7 @@ fn a_register_a_callee_zeroes_is_no_argument_of_it() {
 /// one the image also calls directly without reading the result, is
 /// inferred to return nothing (the line names the array), and its text
 /// keeps the value; one whose address is also held elsewhere keeps its
-/// result with no line.
+/// result, unknown.
 #[test]
 fn lifecycle_slots_add_to_unread_direct_calls() {
     let bytes = fs::read(
@@ -2534,7 +2546,11 @@ fn lifecycle_slots_add_to_unread_direct_calls() {
                 "// return type: inferred void (RAX, or its first double argument unchanged; called only by the loader from its .fini_array as far as the image shows)",
             ),
         ),
-        ("0x14a0", "uint64_t hooked(", None),
+        (
+            "0x14a0",
+            "/*?*/ uint64_t hooked(",
+            Some("// return type: unknown (RAX, or void)"),
+        ),
         (
             "0x14b0",
             "/*?*/ uint64_t again(",
@@ -2941,6 +2957,20 @@ fn return_types_the_code_leaves_open_are_not_proven() {
                 *status == "proven" || !stated.is_empty(),
                 "{file} {function}: {found}"
             );
+            // An unknown type is never shown as a plain header: the default
+            // view prints the line and marks the header.
+            if *status == "unknown" {
+                let text = found["pseudocode"].as_str().unwrap();
+                assert!(
+                    text.lines()
+                        .zip(text.lines().skip(1))
+                        .any(
+                            |(line, header)| line.starts_with("// return type: unknown (")
+                                && header.starts_with("/*?*/ ")
+                        ),
+                    "{file} {function}: {text}"
+                );
+            }
         }
     }
     // A two-register result leaves a float header and return marked.
@@ -3354,11 +3384,9 @@ fn the_readable_view_marks_its_guesses_and_leaves_the_default_text_alone() {
             .as_str()
             .unwrap()
             .to_owned();
-        // Under the System V convention XMM0 may still hold a double
-        // argument the function never touched: the header claims no type.
-        // Under Microsoft x64 a double argument is in XMM0 only when it is
-        // the first, and RAX shown is what the text says.
-        let unclaimed = if file.ends_with(".so") { "/*?*/ " } else { "" };
+        // The type is unknown under both conventions: the header claims
+        // none.
+        let unclaimed = "/*?*/ ";
         assert!(
             text.contains(&format!("\n{unclaimed}uint64_t sub_")),
             "{file}: {text}"
@@ -3762,10 +3790,12 @@ fn system_v_functions_show_a_float_result_and_are_void_only_without_one() {
     let cold = Cold::new("onecall-float-returns", &bytes);
     let rows = sweep_export(&cold, "store", "rows.tsv", true);
     let text = |address: &str| complete_row(&rows, "calls.so", address);
-    // MOVSS from memory, ADDSD: XMM0 holds what only the return reads.
+    // MOVSS from memory, ADDSD: XMM0 holds what only the return reads,
+    // shown as such; the type stays unknown (marked) where nothing
+    // decides it.
     let get_x = text("0x14d0");
     assert!(get_x.contains("/*float*/ uint32_t sub_14d0("), "{get_x}");
-    assert!(get_x.contains("return /*float*/ "), "{get_x}");
+    assert!(get_x.contains("return /*?*/ /*float*/ "), "{get_x}");
     let twice = text("0x14e0");
     assert!(twice.contains("/*double*/ uint64_t sub_14e0("), "{twice}");
     // The parameter in XMM0 reaches the return: void or the parameter.
@@ -4847,7 +4877,7 @@ fn tail_calls_pass_floating_point_and_stack_arguments_and_return_xmm0() {
         // call shows the float.
         let text = complete_row(&rows, file, fsel);
         assert!(text.contains("auto fsel("), "{file}: {text}");
-        assert!(!text.contains("void"), "{file}: {text}");
+        assert!(!text.contains("void fsel("), "{file}: {text}");
         for callee in ["tfa", "tfb"] {
             assert!(
                 text.lines()

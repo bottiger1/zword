@@ -78,7 +78,9 @@ fn texts(instructions: &[&[u8]]) -> (String, String, Output) {
 
 fn has(text: &str, line: &str) {
     assert!(
-        text.lines().any(|candidate| candidate.trim() == line),
+        crate::decompile::emit::tests::unclaimed(text)
+            .lines()
+            .any(|candidate| candidate.trim() == line.replace("/*?*/ ", "")),
         "missing `{line}` in:\n{text}"
     );
 }

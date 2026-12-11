@@ -45,6 +45,17 @@ pub(crate) fn text(output: &Output) -> String {
     output.decompilation.text()
 }
 
+/// `text` without what it says of the return type (the `// return type:`
+/// line and the `/*?*/` marks), for tests of the structure and names of
+/// code whose return type other tests check (`return_type`).
+pub(crate) fn unclaimed(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.starts_with("// return type: "))
+        .map(|line| line.replace("/*?*/ ", ""))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn mips_division_output(left: Value, right: Value, signed: bool) -> (FunctionIr, Output) {
     let write = |root, value| Effect::Write {
         destination: location(root, 0, 32),
@@ -242,7 +253,7 @@ fn checked(name: &str, ir: &FunctionIr) -> (Output, String) {
     let output = run(ir, Some(side("pe", "x86_64")));
     assert_eq!(check_traces(name, ir, &output), 6, "{name}");
     check_citations(name, &output);
-    let text = text(&output);
+    let text = unclaimed(&text(&output));
     (output, text)
 }
 
@@ -609,12 +620,9 @@ fn a_load_is_not_folded_past_a_store_or_a_call() {
         ],
     )]);
     let (_, text) = checked("load before store", &ir);
-    // Under Microsoft x64, XMM0 at the return is what the function was
-    // entered with: `void`, or its first argument returned unchanged.
     assert_eq!(
         text,
-        "// return type: unknown (void, or its first float argument unchanged)\n\
-         /*?*/ void sub_0() {\n\
+        "void sub_0() {\n\
          \x20   uint64_t v1 = *(uint64_t*)0x1000;\n\
          \x20   *(uint64_t*)0x1000 = 5;\n\
          \x20   *(uint64_t*)0x2000 = v1;\n\

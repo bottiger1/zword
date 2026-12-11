@@ -73,7 +73,9 @@ fn texts(instructions: &[&[u8]]) -> (String, String) {
 
 fn has(text: &str, line: &str) {
     assert!(
-        text.lines().any(|candidate| candidate.trim() == line),
+        crate::decompile::emit::tests::unclaimed(text)
+            .lines()
+            .any(|candidate| candidate.trim() == line.replace("/*?*/ ", "")),
         "missing `{line}` in:\n{text}"
     );
 }
@@ -95,7 +97,7 @@ fn an_index_scaled_by_the_element_size_is_a_subscript() {
 fn an_index_scaled_by_another_size_is_no_subscript() {
     // mov eax, [rcx+rdx*8]; ret: 32 bits at a stride of 8 bytes.
     let (before, after) = texts(&[&[0x8b, 0x04, 0xd1], RET]);
-    assert_eq!(before, after);
+    assert_eq!(before, crate::decompile::emit::tests::unclaimed(&after));
     assert!(!after.contains("rcx[rdx]"), "{after}");
 }
 
