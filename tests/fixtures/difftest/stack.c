@@ -209,3 +209,36 @@ T1 int64_t sb_adjacent(int64_t v) {
     sb_walk(&s.b[0], v);
     return s.a[0] + s.a[1] * 10 + s.b[0] * 100 + s.b[1] * 1000;
 }
+
+/* 18. `mov eax, N; call f; sub rsp, rax` where f is no stack probe: the
+ *     code allocates f's result (0x40), not N (8). The frame's bottom is
+ *     not known, so no frame structure is guessed. */
+T1_NOINLINE T1 int64_t sc_below(int64_t *p) { p[-1] = 77; p[-2] = 78; return p[0]; }
+T1_NOINLINE T1 int64_t sc_ret64(void) { return 0x40; }
+#if !defined(_WIN32)
+T1 int64_t sc_fake_probe(int64_t v);
+__asm__(
+    ".intel_syntax noprefix\n"
+    ".text\n"
+    ".globl sc_fake_probe\n"
+    "sc_fake_probe:\n"
+    "    push rbp\n"
+    "    mov rbp, rsp\n"
+    "    push rbx\n"
+    "    sub rsp, 8\n"
+    "    mov rbx, rdi\n"
+    "    mov eax, 8\n"
+    "    call sc_ret64\n"
+    "    sub rsp, rax\n"
+    "    mov qword ptr [rsp], 5\n"
+    "    mov qword ptr [rsp + 0x20], rbx\n"
+    "    lea rdi, [rsp + 0x10]\n"
+    "    call sc_below\n"
+    "    mov rax, qword ptr [rsp]\n"
+    "    add rax, qword ptr [rsp + 0x20]\n"
+    "    lea rsp, [rbp - 8]\n"
+    "    pop rbx\n"
+    "    pop rbp\n"
+    "    ret\n"
+    ".att_syntax\n");
+#endif

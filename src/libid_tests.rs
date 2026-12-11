@@ -159,3 +159,98 @@ fn rules_declare_their_routines_parameters() {
     assert_eq!(parameters("gcc_crtstuff"), Some(0));
     assert_eq!(parameters("no_such_rule"), None);
 }
+
+/// The Microsoft x64 stack probe as the runtime's object encodes it.
+const STACK_PROBE: &str = concat!(
+    "4883ec10",           // sub rsp, 0x10
+    "4c891424",           // mov [rsp], r10
+    "4c895c2408",         // mov [rsp+8], r11
+    "4d33db",             // xor r11, r11
+    "4c8d542418",         // lea r10, [rsp+0x18]
+    "4c2bd0",             // sub r10, rax
+    "4d0f42d3",           // cmovb r10, r11
+    "654c8b1c2510000000", // mov r11, gs:[0x10]
+    "4d3bd3",             // cmp r10, r11
+    "7316",               // jae done
+    "664181e200f0",       // and r10w, 0xf000
+    "4d8d9b00f0ffff",     // next: lea r11, [r11-0x1000]
+    "41c60300",           // mov byte [r11], 0
+    "4d3bd3",             // cmp r10, r11
+    "75f0",               // jne next
+    "4c8b1424",           // done: mov r10, [rsp]
+    "4c8b5c2408",         // mov r11, [rsp+8]
+    "4883c410",           // add rsp, 0x10
+    "c3",                 // ret
+);
+
+fn hex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn the_msvc_x64_stack_probe_is_recognised_by_its_whole_body() {
+    let at = 0x1_4000_2000;
+    assert!(is_msvc_x64_stack_probe(at, &hex(STACK_PROBE)));
+    // Another assembler's encodings of the same instructions (tests/
+    // fixtures/stack_probe).
+    let other = "4883ec104c8914244c895c24084d31db4c8d5424184929c24d0f42d3654c8b1c25100000004d39da7316664181e200f04d8d9b00f0ffff41c603004d39da75f04c8b14244c8b5c24084883c410c3";
+    assert!(is_msvc_x64_stack_probe(at, &hex(other)));
+    // The system libraries' form: a read of each page, `jb next`.
+    let read = STACK_PROBE
+        .replace("41c60300", "45841b")
+        .replace("75f0", "72f1")
+        .replace("7316", "7315");
+    assert!(is_msvc_x64_stack_probe(at, &hex(&read)));
+    // R11 is not restored, RAX is replaced: another routine.
+    let replaced = STACK_PROBE.replace("4c8b5c2408", "488b442408");
+    assert!(!is_msvc_x64_stack_probe(at, &hex(&replaced)));
+    // The loop goes back to the wrong place.
+    let looped = STACK_PROBE.replace("75f0", "75ec");
+    assert!(!is_msvc_x64_stack_probe(at, &hex(&looped)));
+    // A store into the frame's slots of another size, or no return.
+    assert!(!is_msvc_x64_stack_probe(
+        at,
+        &hex(&STACK_PROBE[..STACK_PROBE.len() - 2])
+    ));
+    assert_eq!(
+        msvc_x64_helper_at(at, &hex(STACK_PROBE)),
+        Some(MsvcX64Helper::StackProbe)
+    );
+}
+
+/// The Microsoft x64 stack-cookie check.
+const COOKIE_CHECK: &str = concat!(
+    "483b0dc92e0000", // cmp rcx, [rip+cookie]
+    "7510",           // jne fail
+    "48c1c110",       // rol rcx, 0x10
+    "66f7c1ffff",     // test cx, 0xffff
+    "7501",           // jne restore
+    "c3",             // ret
+    "48c1c910",       // restore: ror rcx, 0x10
+    "e9d2ffffff",     // fail: jmp report
+);
+
+#[test]
+fn the_msvc_x64_cookie_check_is_recognised_by_its_whole_body() {
+    let at = 0x1_8000_1130;
+    assert!(is_msvc_x64_cookie_check(at, &hex(COOKIE_CHECK)));
+    // The MPX form: `bnd` on the branches and the return.
+    let bnd = "483b0dc92e0000f2751248c1c11066f7c1fffff27502f2c348c1c910f2e9d2ffffff";
+    assert!(is_msvc_x64_cookie_check(at, &hex(bnd)));
+    // Rotated by another amount, or a return in place of the report.
+    let rotated = COOKIE_CHECK.replace("48c1c110", "48c1c108");
+    assert!(!is_msvc_x64_cookie_check(at, &hex(&rotated)));
+    let returned = COOKIE_CHECK.replace("e9d2ffffff", "c3cccccccc");
+    assert!(!is_msvc_x64_cookie_check(at, &hex(&returned)));
+    assert_eq!(
+        msvc_x64_helper_at(at, &hex(COOKIE_CHECK)),
+        Some(MsvcX64Helper::CookieCheck)
+    );
+    assert_eq!(
+        msvc_x64_helper_at(at, &hex(STACK_PROBE)),
+        Some(MsvcX64Helper::StackProbe)
+    );
+}

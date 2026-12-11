@@ -78,7 +78,20 @@ fn a_probed_allocation_counts_its_size() {
         &[0x48, 0x81, 0xc4, 0x10, 0x20, 0, 0],
         RET,
     ];
-    assert_eq!(lowest_stack_pointer(&graph(code)), Some(-0x2010));
+    // The call goes to the next instruction, ENTRY + 10.
+    let probed = |probe: u64| {
+        let mut graph = graph(code);
+        graph.warnings.push(format!(
+            "{}0x{probe:x} rax",
+            crate::analysis::STACK_PROBE_WARNING_PREFIX
+        ));
+        graph
+    };
+    assert_eq!(lowest_stack_pointer(&probed(ENTRY + 10)), Some(-0x2010));
+    // Any other callee may return anything in RAX: the allocation is not
+    // known (a callee that returns 0x40 allocates 0x40, not N).
+    assert_eq!(lowest_stack_pointer(&graph(code)), None);
+    assert_eq!(lowest_stack_pointer(&probed(ENTRY + 0x20)), None);
 }
 
 #[test]

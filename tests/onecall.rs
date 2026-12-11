@@ -1080,7 +1080,7 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         &pe,
         "0x140001100",
         "complete",
-        &["    sub_1400010e0(/*xmm0*/ xmm0, v1 + 0x20);\n"],
+        &["    sub_1400010e0(/*xmm0*/ xmm0, rsp - 0x2008);\n"],
         &["__result_xmm0"],
     );
     expect(
@@ -7525,4 +7525,78 @@ fn mask_bounded_dispatches_print_as_switches() {
         let sparse = text("ms_sparse_mask");
         assert!(sparse.contains("default:"), "{file}: {sparse}");
     }
+}
+
+/// `tests/fixtures/stack_probe` (see its README): a frame of a page or
+/// more allocated through the Microsoft x64 stack probe is a fixed frame,
+/// the probe and the stack-cookie check are named from their code, and the
+/// check is left out as any cookie check is; through a routine that only
+/// resembles the probe, RAX after the call is the callee's, and the frame's
+/// bottom is not known.
+#[test]
+fn the_msvc_stack_probe_makes_a_fixed_frame() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stack_probe/probe.dll"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-stack-probe", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    let big = complete_row(&rows, "probe.dll", "0x180001000");
+    assert!(big.contains("    __chkstk(?);\n"), "{big}");
+    assert!(big.contains("sub_180001150(rsp - 0x2018, rcx)"), "{big}");
+    assert!(
+        big.contains("the stack cookie is intact: 1 check and its store not shown"),
+        "{big}"
+    );
+    let near = complete_row(&rows, "probe.dll", "0x18000104c");
+    assert!(near.contains("sub_1800010d0(?, rax=0x2030)"), "{near}");
+    assert!(!near.contains("__chkstk"), "{near}");
+    let probe = complete_row(&rows, "probe.dll", "0x180001080");
+    assert!(probe.contains("// name: __chkstk (inferred)\n"), "{probe}");
+    let near_probe = complete_row(&rows, "probe.dll", "0x1800010d0");
+    assert!(!near_probe.contains("// name:"), "{near_probe}");
+    let check = complete_row(&rows, "probe.dll", "0x180001130");
+    assert!(
+        check.contains("// name: __security_check_cookie (inferred)\n"),
+        "{check}"
+    );
+    let readable = sweep_export_with(
+        &cold,
+        "store-readable",
+        "readable.tsv",
+        &["--no-annotations", "--readable"],
+    );
+    let big = complete_row(&readable, "probe.dll", "0x180001000");
+    assert!(
+        big.contains("struct frame_big frame __attribute__((aligned(16))) /*~*/; /*~ 0x2038 bytes from rsp - 0x2038 */"),
+        "{big}"
+    );
+    let near = complete_row(&readable, "probe.dll", "0x18000104c");
+    assert!(!near.contains("struct frame_"), "{near}");
+}
+
+/// `tests/fixtures/difftest/stack.c` item 18: `mov eax, 8; call f; sub rsp,
+/// rax` where `f` returns 0x40 allocates 0x40 bytes; the frame's bottom is
+/// not known there, so the readable text guesses no frame structure.
+#[test]
+fn a_call_that_is_no_stack_probe_leaves_the_frame_bottom_unknown() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/difftest/stack.O1.elf"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-fake-probe", &bytes);
+    let readable = sweep_export_with(
+        &cold,
+        "store-readable",
+        "readable.tsv",
+        &["--no-annotations", "--readable"],
+    );
+    // The function is written in assembly with no symbol type: it is
+    // found by the allocation it makes.
+    let row = readable
+        .iter()
+        .find(|row| row.2.contains("(rsp - 0x18 - sc_ret64(?))"))
+        .expect("sc_fake_probe");
+    assert!(!row.2.contains("struct frame_"), "{}", row.2);
+    assert!(row.2.contains("sc_below(v1 + 2"), "{}", row.2);
 }
