@@ -692,9 +692,10 @@ def wrapper(proto, target, header, index, renames, forwards=False):
         lines.append(f"    {call};")
     elif text_class == "void":
         raise Finding("return_void", "the text returns nothing; the function returns a value")
-    elif src.floating and text_class == "rax" and forwards:
+    elif src.floating and forwards:
         # Every return hands on a callee's result (`return f(x);`): the
-        # function returns whatever registers the callee left.
+        # function returns whatever registers the callee left, whichever
+        # the text's header names.
         conv = "t1_as_float" if src.kind == "f" else "t1_as_double"
         lines.append(f"    {call};")
         lines.append(f"    return {conv}(t1_last_xmm0);")
@@ -1072,23 +1073,32 @@ def zword_text(zword_bin, store, image, name):
     # A typed unit's parameters, named by its signature: the header the
     # signature replaces names the registers in the same order.
     for n in (j.get("types") or {}).get("substitutions", []):
-        if n.get("kind") == "parameter" and n.get("was"):
+        # A register or stack slot replaced by the parameter's name (not an
+        # expression around one: `*(double*)&stack_30`, `_mm_cvtss_f32(xmm0)`).
+        if n.get("kind") == "parameter" and re.fullmatch(r"\w+", n.get("was") or ""):
             renames[n["shown"]] = n["was"]
         if n.get("kind") == "signature" and n.get("was"):
             shown, was = (re.split(r",\s*", side[side.index("(") + 1:side.rindex(")")])
                           for side in (n["shown"], n["was"]))
             if len(shown) == len(was):
                 # Floating-point parameters are the XMM registers in order,
-                # the others the rest in order (System V lists the integer
-                # registers first whatever the prototype's order).
+                # the others the general registers in order (System V lists
+                # the integer registers first whatever the prototype's
+                # order), and those left the stack slots in order.
                 def floating(decl):
                     return re.match(r"\s*(const\s+)?(float|double)\s+\w+\s*$", decl) is not None
 
                 def xmm(decl):
                     return re.search(r"\bxmm\d+\s*$", decl) is not None
 
+                def stack(decl):
+                    return re.search(r"\bstack_[0-9a-f]+\s*$", decl) is not None
+
                 pairs = (list(zip([a for a in shown if floating(a)], [b for b in was if xmm(b)]))
-                         + list(zip([a for a in shown if not floating(a)], [b for b in was if not xmm(b)])))
+                         + list(zip([a for a in shown if not floating(a)],
+                                    [b for b in was if not xmm(b) and not stack(b)])))
+                paired = {a for a, _ in pairs}
+                pairs += list(zip([a for a in shown if a not in paired], [b for b in was if stack(b)]))
                 for a, b in pairs:
                     ma, mb = re.search(r"(\w+)\s*$", a), re.search(r"(\w+)\s*$", b)
                     if ma and mb and ma.group(1) != mb.group(1):
