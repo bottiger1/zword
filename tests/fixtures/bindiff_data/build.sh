@@ -54,3 +54,15 @@ for o in O0 O2; do
     $Z -$o -fno-pic -static -ftls-model=local-exec -Wl,-s -DEDIT_$e -o tls_${o}_les_$e.elf tls_def.c tls_use.c tls_exe.c
   done
 done
+# folded.c: MSVC with its default identical-code folding (/OPT:ICF), and
+# shared objects linked with lld and gold --icf=all, symbol table stripped
+# (the dynamic one names the functions; the data has no name).
+for e in base next; do D=""; [ $e = next ] && D="-DEDIT_next"
+  zig cc -target x86_64-linux-gnu -O2 -fPIC -g0 -fno-sanitize=all -ffunction-sections $D -c -o folded_$e.o folded.c
+  zig ld.lld -shared --icf=all -s --build-id=none -o folded_lld_$e.so folded_$e.o
+  rm -f folded_$e.o
+  gcc -O2 -fPIC -shared -nostdlib -ffunction-sections -fuse-ld=gold -Wl,--icf=all -Wl,-s \
+    -Wl,--build-id=none $D -o folded_gold_$e.so folded.c
+done
+#   cl /nologo /O2 /GS- /LD /TC /Fefolded_pe_base.dll folded.c
+#   cl /nologo /O2 /GS- /LD /TC /DEDIT_next /Fefolded_pe_next.dll folded.c
