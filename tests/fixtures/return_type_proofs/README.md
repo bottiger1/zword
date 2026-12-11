@@ -26,7 +26,6 @@ proven return type, except the counter-cases at the end.
 | `leaf.dll` | `install` | a store, then a jump to a leaf at a 4-byte boundary after `int3` (MSVC `/O1`), with no unwind entry | the leaf sets RAX for its own return |
 | `adjacent.dll` | `vi` | two stores, then `jmp` to the very next address, where the linker placed the leaf `zz_geti` (no `int3` between) | the leaf sets RAX for its own return |
 | `tail.dll` | `vc`, `vd` | `cmp; mov; jg zz_geti; ret`, and stores then `jmp zz_getj` to the very next address | the unnamed leaves, past each function's own code and entered only by its jump, set RAX for their own returns |
-| `pair_gcc.so` (gcc 13.3) | `r_ll`, `r_dd` | `lea rax, ...; lea rdx, ...; ret`, and `mulsd xmm1; addsd xmm0; ret` | System V returns `struct { long a, b; }` in RAX:RDX and `struct { double x, y; }` in XMM0:XMM1; the text shows one register |
 | `hidden_elf.so` (assembled) | `make` | `mov rcx, rdi; ...; call blend; mov rax, rcx; ret` | a result returned in memory, its pointer kept in RCX across a leaf the IR does not summarize: the text shows no value, yet RAX holds one |
 
 Counter-cases, proven: `k_comp` in `keep_gcc.so` (a double computed for
@@ -38,8 +37,31 @@ pointer). `plus1` and `twice` in `stored.dll` (values computed for the
 return alone) and `say_twice` in `wrap.dll` (the import's prototype, for a
 function with returns of its own) are proven too, and so are `poke` and `keep` in `stored_sysv_gcc.so` (gcc 13.3; `*p = v; return v;` is `mov [rdi], esi; mov eax, esi; ret`: GCC and clang leave no copy in EAX of a function that returns nothing, as MSVC does). In `inf_gcc.so` the callers decide: `inc` is inferred integer
 and `hd` inferred double.
-In `pair_gcc.so`, `r_l`, `r_div` (RDX written by `cqo` and `idiv`) and
-`r_d` (XMM1 stored) return one register and are proven.
+In `pair_gcc.so` (gcc 13.3), `r_l`, `r_div` (RDX written by `cqo` and
+`idiv`) and `r_d` (XMM1 stored) return one register and are proven; `r_ll`
+(`lea rax, ...; lea rdx, ...; ret`) and `r_dd` (`mulsd xmm1; addsd xmm0;
+ret`) are proven two-register results (`struct { long a, b; }` in RAX:RDX,
+`struct { double x, y; }` in XMM0:XMM1): both registers are written for
+every return. So are, in `pair2_gcc.so` (gcc 13.3,
+`-fno-semantic-interposition`), `v_add` and `v_scale` (`struct { float x,
+y, z; }` in XMM0:XMM1) and `r_ld` (`struct { long a; double b; }` in RAX
+and XMM0). `w_some` writes RDX for one return and hands on `mk`'s pair at
+the other; its caller `use_some` reads RAX and RDX after the call, which
+proves the pair; `w_none`, the same code under a caller that reads RAX
+alone, stays unknown.
+`pair3_O0_gcc.so`, `pair3_O2_gcc.so` and `pair3_hard_gcc.so` (gcc 13.3,
+`-O0`, `-O2`, and `-O1 -fzero-call-used-regs=used-gpr`) hold results whose
+text must give both registers right. `r_i128` (`imul rsi; add rax, 1; adc
+rdx, 0`) reads the low half of the product in both registers: its
+assignment stays before the return. `r_fff` packs two floats in XMM0
+(`unpcklps`), shown as the whole register. At -O0, `r_il` and `r_fff`
+store their members one by one and load the structure whole, which the
+text keeps in variables of other widths: they stay unknown, and so does
+`pr_mulhi`, whose `xor edx, edx` before the return clears the high half
+of the shifted product (a cleared register proves no result). Under
+`-fzero-call-used-regs`, `v_copy` and `v_store` clear RAX with every other
+register they used before the return, which proves nothing; `s_div` is
+proven by its quotient.
 
 `crt.dll` (cl `/MD /LD`) and `crt_mt.exe` (cl `/MT`) are built from
 `crt.c`, whose functions the C runtime calls from `.CRT$XCU` (`_initterm`),

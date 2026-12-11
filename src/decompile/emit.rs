@@ -522,7 +522,10 @@ pub fn terminator_operands(
         Terminator::Switch { sel, .. } => out.push(*sel),
         Terminator::Return { target, values, .. } => {
             out.extend(pac_lr_return_target(function, *target));
-            out.extend(returned(function, values));
+            match pair_returned(function, values).filter(|_| target.is_none()) {
+                Some(parts) => out.extend(parts.map(|(value, _)| value)),
+                None => out.extend(returned(function, values)),
+            }
         }
         Terminator::TailCall { site, .. } => {
             let call = calls.of_block(block);
@@ -1091,6 +1094,88 @@ pub fn float_returned(function: &Function, values: &[(RetLoc, ValueId)]) -> Opti
         Some((RetLoc::Vector(_), value)) => Some(value),
         _ => None,
     }
+}
+
+/// What a return of a proven two-register result
+/// (`Function::result_pair`) hands back in each register: the value, and
+/// for an XMM register the lane the text shows it as
+/// (`shown_float_lane`; the whole register where nothing narrower is
+/// shown or where lanes were moved together). `None` where a register is not observed.
+pub fn pair_returned(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+) -> Option<[(ValueId, Option<super::calls::FloatLane>); 2]> {
+    let proof = function.result_pair?;
+    let find = |name: &str| {
+        let (_, value) = values
+            .iter()
+            .find(|(loc, _)| function.var_name(loc.var()) == name)?;
+        Some(if name.starts_with("xmm") {
+            // Lanes moved together (`struct { float a, b, c; }` packs `a`
+            // and `b` in XMM0) are the whole register: the eightbyte may
+            // hold more than the low lane.
+            let (shown, lane) = if shuffle_result(function, *value) {
+                (*value, super::calls::FloatLane::Register)
+            } else {
+                shown_float_lane(function, *value)
+                    .unwrap_or((*value, super::calls::FloatLane::Register))
+            };
+            (shown, Some(lane))
+        } else {
+            (*value, None)
+        })
+    };
+    let [first, second] = proof.pair.registers();
+    Some([find(first)?, find(second)?])
+}
+
+/// Whether every return of a proven two-register result
+/// (`Function::result_pair`) shows what the code leaves in both registers.
+/// A function that loads from the stack where a store of another width or
+/// place overlaps the load shows no such result: the text keeps the stored
+/// part in a variable of its own, which the load does not read (`-O0` code
+/// that stores the parts of a structure one by one and loads it whole),
+/// and the loaded value may reach a register by way of other slots.
+pub fn pair_shown(function: &Function) -> bool {
+    let sp = function
+        .vars
+        .iter()
+        .position(|var| matches!(&var.variable, Variable::Register { root } if root == "rsp"))
+        .map(|sp| sp as VarId);
+    let Some(sp) = sp else {
+        return true;
+    };
+    let bytes = |id: ValueId| i64::from(function.value(id).bits.div_ceil(8));
+    let stores: Vec<(i64, i64)> = function
+        .values
+        .iter()
+        .filter_map(|value| match value.op {
+            Op::Store { addr, v, .. } => Some((entry_stack_offset(function, addr, sp)?, bytes(v))),
+            _ => None,
+        })
+        .collect();
+    let split = function.values.iter().enumerate().any(|(id, value)| {
+        let Op::Load { addr, .. } = value.op else {
+            return false;
+        };
+        let Some(offset) = entry_stack_offset(function, addr, sp) else {
+            return false;
+        };
+        let size = bytes(id as ValueId);
+        stores.iter().any(|&(at, width)| {
+            at < offset + size && offset < at + width && (at, width) != (offset, size)
+        })
+    });
+    !split
+        && function.blocks.iter().all(|block| {
+            let Terminator::Return { target, values, .. } = &block.term else {
+                return true;
+            };
+            if target.is_some() {
+                return true;
+            }
+            pair_returned(function, values).is_some()
+        })
 }
 
 /// The lane of the XMM0 value a return statement shows.

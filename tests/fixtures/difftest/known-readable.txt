@@ -204,6 +204,7 @@ finding ordered.c windows O1 fo_not_lt_not_gt return
 finding ordered.c windows O1 fo_not_lt_not_gt_d return
 finding ordered.c windows O2 fo_not_lt_not_gt return
 finding ordered.c windows O2 fo_not_lt_not_gt_d return
+finding pairs.c linux O0 r_u128 return_pair_missing
 finding repro.c linux O1 rp_eq_or_unordered return
 finding repro.c linux O1 rp_identity return_void
 finding repro.c linux O2 rp_eq_or_unordered return
@@ -322,6 +323,14 @@ limit fltpos.c windows O2 f_two compile_error
 limit fltpos.c windows O2 n_ptr compile_error
 limit fltpos.c windows O2 n_ptr32 compile_error
 limit fltpos.c windows O2 n_ptrf compile_error
+limit pairs.c linux O0 r_fff untranslatable
+limit pairs.c linux O0 r_il untranslatable
+limit pairs.c linux O0 v_add untranslatable
+limit pairs.c linux O0 v_scale untranslatable
+limit pairs.c linux O1 r_cond untranslatable
+limit pairs.c linux O1 r_tail untranslatable
+limit pairs.c linux O2 r_cond untranslatable
+limit pairs.c linux O2 r_tail untranslatable
 limit repro.c linux O0 rp_cmpistri stop_every_input
 limit repro.c linux O0 rp_lddqu stop_every_input
 limit repro.c linux O0 rp_maskmov stop_every_input
@@ -387,7 +396,7 @@ outcome argalias.c windows O2 kk6 complete inputs=42 emulator_stopped=2 62a86926
 outcome argalias.c windows O2 s_call partial/partial inputs=42 return=42 3f8f6dab4f49
 outcome argalias.c windows O2 s_ptr complete inputs=42 all-ok ce8f896109c4
 outcome argalias.c windows O2 setp complete inputs=16 all-ok ce8f896109c4
-outcome argfwd.c linux O0 i_d complete inputs=42 return=42 322cd7a4ce3f
+outcome argfwd.c linux O0 i_d complete inputs=42 return=42 a30462e728ac
 outcome argfwd.c linux O0 i_d2 complete inputs=42 return=37 b32e205dfabf
 outcome argfwd.c linux O0 i_dn complete inputs=42 return=42 821f8f056aba
 outcome argfwd.c linux O0 kd complete inputs=42 all-ok ce8f896109c4
@@ -1041,15 +1050,15 @@ outcome fast.c windows O2 fx_sum_to complete inputs=38 all-ok ce8f896109c4
 outcome fast.c windows O2 fx_swap complete inputs=16 all-ok ce8f896109c4
 outcome fast.c windows O2 fx_switch complete inputs=38 all-ok ce8f896109c4
 outcome fast.c windows O2 fx_to_i32_f complete inputs=28 all-ok ce8f896109c4
-outcome fltpos.c linux O0 f_between complete inputs=42 return=42 4c80d7a3c815
-outcome fltpos.c linux O0 f_cond_call complete inputs=42 return=42 b046e7faf814
-outcome fltpos.c linux O0 f_onepath complete inputs=42 return=42 41bbef5f7012
+outcome fltpos.c linux O0 f_between complete inputs=42 return=42 e71ec06b038c
+outcome fltpos.c linux O0 f_cond_call complete inputs=42 return=42 b41baca3def8
+outcome fltpos.c linux O0 f_onepath complete inputs=42 return=42 60712ec1b9fa
 outcome fltpos.c linux O0 f_pos2 complete inputs=42 return=35 967dddb5d752
 outcome fltpos.c linux O0 f_pos2_some complete inputs=42 return=34 5dcecdd87c3e
-outcome fltpos.c linux O0 f_shift complete inputs=42 return=42 8fd3902f6b15
-outcome fltpos.c linux O0 f_shift_select complete inputs=42 return=42 294199537461
-outcome fltpos.c linux O0 f_shift_some complete inputs=42 return=42 7a2903cf87c0
-outcome fltpos.c linux O0 f_two complete inputs=42 return=42 cb42a7c3d2b2
+outcome fltpos.c linux O0 f_shift complete inputs=42 return=42 9860ea83f506
+outcome fltpos.c linux O0 f_shift_select complete inputs=42 return=42 9f17bc5af29c
+outcome fltpos.c linux O0 f_shift_some complete inputs=42 return=42 d83549e60478
+outcome fltpos.c linux O0 f_two complete inputs=42 return=42 a6dca101cd2b
 outcome fltpos.c linux O0 kd complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O0 kd3 complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O0 kd4 complete inputs=42 all-ok ce8f896109c4
@@ -1059,8 +1068,8 @@ outcome fltpos.c linux O0 loc1 complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O0 n_direct complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O0 n_ptr complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O0 n_ptr32 complete inputs=42 all-ok ce8f896109c4
-outcome fltpos.c linux O1 f_between complete inputs=42 return=42 173a7b1ddecd
-outcome fltpos.c linux O1 f_cond_call complete inputs=42 return=42 058c2ea06977
+outcome fltpos.c linux O1 f_between complete inputs=42 return=42 5397b298e112
+outcome fltpos.c linux O1 f_cond_call complete inputs=42 return=42 5f464d0e41f0
 outcome fltpos.c linux O1 f_onepath complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O1 f_pos2 complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O1 f_pos2_some complete/not-run inputs=42 all-ok ce8f896109c4
@@ -1077,8 +1086,8 @@ outcome fltpos.c linux O1 loc1 complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O1 n_direct complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O1 n_ptr complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O1 n_ptr32 complete inputs=42 all-ok ce8f896109c4
-outcome fltpos.c linux O2 f_between complete inputs=42 return=42 173a7b1ddecd
-outcome fltpos.c linux O2 f_cond_call complete inputs=42 return=42 058c2ea06977
+outcome fltpos.c linux O2 f_between complete inputs=42 return=42 5397b298e112
+outcome fltpos.c linux O2 f_cond_call complete inputs=42 return=42 5f464d0e41f0
 outcome fltpos.c linux O2 f_onepath complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O2 f_pos2 complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O2 f_pos2_some complete/not-run inputs=42 all-ok ce8f896109c4
@@ -1257,6 +1266,48 @@ outcome ordered.c windows O2 fo_not_ge complete inputs=28 all-ok ce8f896109c4
 outcome ordered.c windows O2 fo_not_le_select complete inputs=38 all-ok ce8f896109c4
 outcome ordered.c windows O2 fo_not_lt_not_gt complete inputs=28 return=4 e05bafa59671
 outcome ordered.c windows O2 fo_not_lt_not_gt_d complete inputs=28 return=5 824cbf4274fb
+outcome pairs.c linux O0 l_pair complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O0 r_cond complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O0 r_dd complete inputs=28 all-ok ce8f896109c4
+outcome pairs.c linux O0 r_dl complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O0 r_fff complete/not-run inputs=28 all-ok ce8f896109c4
+outcome pairs.c linux O0 r_i128 complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O0 r_il complete/not-run inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O0 r_ld complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O0 r_ll complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O0 r_tail complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O0 r_u128 complete/not-run inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O0 use_pair complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O0 v_add complete/not-run inputs=28 all-ok ce8f896109c4
+outcome pairs.c linux O0 v_scale complete/not-run inputs=28 all-ok ce8f896109c4
+outcome pairs.c linux O1 l_pair complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O1 r_cond complete/not-run inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O1 r_dd complete inputs=28 all-ok ce8f896109c4
+outcome pairs.c linux O1 r_dl complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O1 r_fff complete inputs=28 all-ok ce8f896109c4
+outcome pairs.c linux O1 r_i128 complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O1 r_il complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O1 r_ld complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O1 r_ll complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O1 r_tail complete/not-run inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O1 r_u128 complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O1 use_pair complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O1 v_add complete inputs=28 all-ok ce8f896109c4
+outcome pairs.c linux O1 v_scale complete inputs=28 all-ok ce8f896109c4
+outcome pairs.c linux O2 l_pair complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O2 r_cond complete/not-run inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O2 r_dd complete inputs=28 all-ok ce8f896109c4
+outcome pairs.c linux O2 r_dl complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O2 r_fff complete inputs=28 all-ok ce8f896109c4
+outcome pairs.c linux O2 r_i128 complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O2 r_il complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O2 r_ld complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O2 r_ll complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O2 r_tail complete/not-run inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O2 r_u128 complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O2 use_pair complete inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O2 v_add complete inputs=28 all-ok ce8f896109c4
+outcome pairs.c linux O2 v_scale complete inputs=28 all-ok ce8f896109c4
 outcome ptparams.c linux O0 pp_cmp complete inputs=42 all-ok ce8f896109c4
 outcome ptparams.c linux O0 pp_div complete inputs=42 all-ok ce8f896109c4
 outcome ptparams.c linux O0 pp_mix complete inputs=34 all-ok ce8f896109c4

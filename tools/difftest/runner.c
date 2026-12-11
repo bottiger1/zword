@@ -51,8 +51,9 @@ int zr_abi;
 zr_u64 zr_call_return;
 int zr_result_unclaimed;
 int t1_unclaimed;
-uint64_t t1_last_rax;
-unsigned __int128 t1_last_xmm0;
+uint64_t t1_last_rax, t1_last_rdx;
+int t1_pair_known;
+unsigned __int128 t1_last_xmm0, t1_last_xmm1;
 
 static sigjmp_buf t1_jump;
 static volatile int t1_armed;
@@ -337,7 +338,9 @@ static int guarded(const t1_test *t, void *fn, const uint64_t *args, uint64_t *r
     return r;
 }
 
-static int same_result(char kind, uint64_t a, uint64_t b) {
+static int same_result(char kind, const uint64_t *r, const uint64_t *s) {
+    uint64_t a = r[0], b = s[0];
+    if (kind == 's') return a == b && r[1] == s[1];
     if (kind == 'f') {
         uint32_t x = (uint32_t)a, y = (uint32_t)b;
         /* NaN payloads are unspecified: any NaN is the same result. */
@@ -365,9 +368,9 @@ static void run_test(int index, int native_dump) {
     for (int i = 0; i < t->ninputs; i++) {
         const uint64_t *in = t->inputs + (size_t)i * (t->nargs + 2);
         uint64_t kind = in[t->nargs], seed = in[t->nargs + 1];
-        uint64_t nret = 0, dret = 0;
+        uint64_t nret[2] = {0, 0}, dret[2] = {0, 0};
         reset(kind, seed);
-        int r = guarded(t, (void *)t->native, in, &nret);
+        int r = guarded(t, (void *)t->native, in, nret);
         if (r) {
             native_fault++;
             if (native_dump) printf("N\t%s\t%d\tfault-%d\t-\n", t->name, i, r);
@@ -375,7 +378,7 @@ static void run_test(int index, int native_dump) {
             continue;
         }
         if (native_dump) {
-            printf("N\t%s\t%d\t%llx\t", t->name, i, (unsigned long long)nret);
+            printf("N\t%s\t%d\t%llx\t", t->name, i, (unsigned long long)nret[0]);
             changes(stdout);
             putchar('\n');
         }
@@ -384,7 +387,7 @@ static void run_test(int index, int native_dump) {
         reset(kind, seed);
         t1_unclaimed = 0;
         zr_result_unclaimed = 0;
-        r = guarded(t, t->text, in, &dret);
+        r = guarded(t, t->text, in, dret);
         if (r == 1000) {
             stop++;
             printf("D\t%s\t%d\tstop\t%s\n", t->name, i, t1_stop_reason);
@@ -397,7 +400,7 @@ static void run_test(int index, int native_dump) {
         }
         if (r) {
             crash++;
-            printf("D\t%s\t%d\tcrash\tsignal %d native=%llx\n", t->name, i, r, (unsigned long long)nret);
+            printf("D\t%s\t%d\tcrash\tsignal %d native=%llx\n", t->name, i, r, (unsigned long long)nret[0]);
             continue;
         }
         char where[160];
@@ -408,8 +411,13 @@ static void run_test(int index, int native_dump) {
         }
         if (claimed && t->ret != 'v' && !same_result(t->ret, nret, dret)) {
             mismatch++;
-            printf("D\t%s\t%d\treturn\tnative=%llx text=%llx\n", t->name, i, (unsigned long long)nret,
-                   (unsigned long long)dret);
+            if (t->ret == 's')
+                printf("D\t%s\t%d\treturn\tnative=%llx:%llx text=%llx:%llx\n", t->name, i,
+                       (unsigned long long)nret[0], (unsigned long long)nret[1], (unsigned long long)dret[0],
+                       (unsigned long long)dret[1]);
+            else
+                printf("D\t%s\t%d\treturn\tnative=%llx text=%llx\n", t->name, i, (unsigned long long)nret[0],
+                       (unsigned long long)dret[0]);
         } else if (memory_differs(where, sizeof where)) {
             mismatch++;
             printf("D\t%s\t%d\tmemory\t%s\n", t->name, i, where);

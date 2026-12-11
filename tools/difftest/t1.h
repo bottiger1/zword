@@ -23,9 +23,10 @@ typedef struct {
     const char *name;
     uint64_t native;
     void *text; /* the text's wrapper, or 0 when the text did not compile */
-    void (*invoke)(void *fn, const uint64_t *args, uint64_t *ret);
+    void (*invoke)(void *fn, const uint64_t *args, uint64_t *ret); /* ret: two words */
     int nargs;
-    char ret; /* v void, f float, d double, i integer or pointer (compared at its width) */
+    char ret; /* v void, f float, d double, i integer or pointer (compared at its width), s a
+                 System V structure in two registers (both eightbytes compared) */
     int ninputs;
     const uint64_t *inputs; /* per input: nargs argument words, fill kind, fill seed */
 } t1_test;
