@@ -10,7 +10,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::function_index::{FunctionIndex, NameKind, evidence};
 
-use super::features::{Features, Hash, Place, RefKind, Reference, flag, sequence_hash};
+use super::features::{
+    Features, Hash, Place, RefKind, Reference, TLS_UNKNOWN, flag, sequence_hash,
+};
 
 /// Lowest structural score a match needs.
 pub(crate) const MIN_SCORE: u32 = 450;
@@ -195,6 +197,10 @@ impl<'a> Resolver<'a> {
             {
                 data_names.push((name.address, name_hash(name.name), name.name));
             }
+        }
+        // Thread-local variables, where the decoder places them.
+        for (address, name) in &features.header.tls_names {
+            data_names.push((*address, name_hash(name), name.as_str()));
         }
         data_names.sort_unstable();
         data_names.dedup_by_key(|row| row.0);
@@ -664,6 +670,9 @@ impl KeyContext<'_, '_> {
     /// mapping does not place is keyed by what it holds alone, and
     /// unproven.
     fn place(&self, target: u64, width: Option<u8>, depth: u32, level: u32) -> (u8, u64) {
+        if target == TLS_UNKNOWN {
+            return (9 | UNPROVEN, 0);
+        }
         let (tag, key, initial) = match self.resolver.place(target, width, self.use_names) {
             PlaceKind::ReadOnly(place) => (7, 0, place),
             PlaceKind::Named(key, initial) => match initial {

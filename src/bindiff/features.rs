@@ -30,7 +30,7 @@ use crate::{
     store::object_directory,
 };
 
-pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v8");
+pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v9");
 const MAGIC: &[u8; 8] = b"ZWDFEA01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWDFPT01";
 const FILE_NAME: &str = "diff-features-v1.zwi";
@@ -538,10 +538,69 @@ pub(crate) struct FunctionDecoder<'a> {
     pub image: &'a Image,
     pub isa: Isa,
     pub layout: Layout,
-    /// Slots the loader binds to a symbol of this image (GOT entries of
-    /// exported data), with the address each holds.
-    bound: HashMap<u64, u64>,
+    /// Slots the loader fills (GOT entries of exported or hidden data,
+    /// thread-local variables), with the address each stands for.
+    slots: Slots,
     buffer: Vec<u8>,
+}
+
+/// Where thread-local variables are compared: at this address plus their
+/// offset into the image's template, a range no image maps.
+pub(crate) const TLS_SPACE: u64 = 0xfff0_0000_0000_0000;
+/// Bytes of one thread-local variable's template compared.
+const MAX_TLS_PLACE_BYTES: u64 = 1 << 20;
+/// A thread-local access the code computes in a way not followed here
+/// (the thread pointer itself, a local-dynamic module base kept for
+/// later): never proven to correspond.
+pub(crate) const TLS_UNKNOWN: u64 = TLS_SPACE - 0x1000;
+
+/// The slots the loader fills that the decoder resolves.
+#[derive(Default)]
+pub(crate) struct Slots {
+    /// A pointer slot and the address it holds once loaded.
+    bound: HashMap<u64, u64>,
+    tls: Option<TlsSlots>,
+}
+
+/// The thread-local storage of an image, as the decoder resolves it.
+struct TlsSlots {
+    /// GOT pairs of a module and an offset: the variable's address in
+    /// [`TLS_SPACE`], and whether the pair names the module only.
+    pairs: HashMap<u64, (u64, bool)>,
+    memory_size: u64,
+    /// The template's size rounded up to its alignment: a variable's
+    /// offset from the thread pointer in an executable is its offset
+    /// into the template less this.
+    block: u64,
+}
+
+impl Slots {
+    fn new(image: &Image) -> Self {
+        let mut bound = image.elf_defined_symbol_slots(MAX_RELATIVE_RELOCATIONS);
+        let tls = image.elf_tls(MAX_RELATIVE_RELOCATIONS).map(|tls| {
+            for (slot, offset) in &tls.slots {
+                bound.insert(*slot, TLS_SPACE + offset);
+            }
+            TlsSlots {
+                pairs: tls
+                    .pairs
+                    .iter()
+                    .map(|(slot, (offset, module))| (*slot, (TLS_SPACE + offset, *module)))
+                    .collect(),
+                memory_size: tls.memory_size,
+                block: tls.memory_size.next_multiple_of(tls.align),
+            }
+        });
+        Self { bound, tls }
+    }
+
+    /// The variable an access through the thread pointer at `offset`
+    /// (`fs:[-8]`, local-exec) reaches.
+    fn thread_pointer(&self, offset: i64) -> Option<u64> {
+        let tls = self.tls.as_ref()?;
+        let at = (tls.block as i64).checked_add(offset)?;
+        (offset < 0 && at >= 0 && (at as u64) < tls.memory_size).then(|| TLS_SPACE + at as u64)
+    }
 }
 
 impl<'a> FunctionDecoder<'a> {
@@ -550,7 +609,7 @@ impl<'a> FunctionDecoder<'a> {
             image,
             isa,
             layout: Layout::new(image),
-            bound: image.elf_defined_symbol_slots(MAX_RELATIVE_RELOCATIONS),
+            slots: Slots::new(image),
             buffer: Vec::new(),
         }
     }
@@ -614,7 +673,7 @@ impl<'a> FunctionDecoder<'a> {
         match self.isa {
             Isa::X86 { bits } => decode_x86(
                 &self.layout,
-                &self.bound,
+                &self.slots,
                 bits,
                 start,
                 &bytes,
@@ -627,6 +686,17 @@ impl<'a> FunctionDecoder<'a> {
         decoded.mark_branch_targets();
         decoded
     }
+}
+
+/// Where a dynamic thread-local access stands (see [`decode_x86`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dynamic {
+    None,
+    /// The instruction before took the address of a GOT pair: the
+    /// variable's address, or the module's block's for a module-only pair.
+    Pair(u64),
+    /// The instruction before called with it: `rax` holds that address.
+    Returned(u64),
 }
 
 /// True when a function of unknown extent ends after this instruction:
@@ -662,7 +732,7 @@ fn x86_absolute_memory(instruction: &Instruction) -> bool {
 
 fn decode_x86(
     layout: &Layout,
-    bound: &HashMap<u64, u64>,
+    slots: &Slots,
     bits: u32,
     start: u64,
     bytes: &[u8],
@@ -676,8 +746,12 @@ fn decode_x86(
     let mut after_stop = false;
     let mut invalid = 0_u32;
     let mut furthest = start;
+    // A local-dynamic sequence: `lea rdi, [module pair]`, the call that
+    // returns the module's block, then an access at an offset into it.
+    let mut dynamic = Dynamic::None;
     while decoder.can_decode() {
         decoder.decode_out(&mut instruction);
+        let after_call = std::mem::replace(&mut dynamic, Dynamic::None);
         decoded.bytes = decoder.ip() - start;
         if instruction.is_invalid() {
             decoded.flags |= flag::INVALID;
@@ -786,14 +860,29 @@ fn decode_x86(
                             strict.byte(1);
                             let direct = instruction.is_ip_rel_memory_operand()
                                 || x86_absolute_memory(&instruction);
-                            if is_transfer && direct {
+                            let pair = slots
+                                .tls
+                                .as_ref()
+                                .and_then(|tls| tls.pairs.get(&target))
+                                .filter(|_| direct && instruction.mnemonic() == Mnemonic::Lea);
+                            if let Some(&(variable, module)) = pair {
+                                // The pair the call takes: the variable it
+                                // returns. A module-only pair returns the
+                                // block, whose offsets follow in the code.
+                                if module {
+                                    decoded.reference(RefKind::Data, TLS_UNKNOWN);
+                                } else {
+                                    decoded.reference(RefKind::Data, variable);
+                                }
+                                dynamic = Dynamic::Pair(variable);
+                            } else if is_transfer && direct {
                                 slot = Some(target);
                             } else if direct
                                 && instruction.mnemonic() != Mnemonic::Lea
                                 && instruction.memory_index() == Register::None
                             {
                                 let width = instruction.memory_size().size();
-                                match bound.get(&target) {
+                                match slots.bound.get(&target) {
                                     // A pointer loaded from a slot the loader
                                     // binds: the code takes that address, as
                                     // `lea` of it would, and what lies there
@@ -814,6 +903,33 @@ fn decode_x86(
                         None => {
                             strict.byte(0);
                             strict.u64(displacement);
+                            let width = u8::try_from(instruction.memory_size().size()).unwrap_or(0);
+                            let plain = instruction.memory_index() == Register::None;
+                            if instruction.segment_prefix() == Register::FS
+                                && instruction.memory_base() == Register::None
+                                && plain
+                                && slots.tls.is_some()
+                            {
+                                // Through the thread pointer (local-exec):
+                                // the variable at that offset; the pointer
+                                // itself, taken to compute an address, is
+                                // not followed.
+                                match slots.thread_pointer(displacement as i64) {
+                                    Some(variable) => decoded.access(variable, width),
+                                    None if displacement == 0 => {
+                                        decoded.reference(RefKind::Data, TLS_UNKNOWN)
+                                    }
+                                    None => {}
+                                }
+                            } else if let Dynamic::Returned(base) = after_call
+                                && plain
+                                && matches!(instruction.memory_base(), Register::RAX)
+                                && let Some(tls) = &slots.tls
+                                && let Some(variable) = base.checked_add(displacement)
+                                && variable < TLS_SPACE + tls.memory_size
+                            {
+                                decoded.access(variable, width);
+                            }
                         }
                     }
                 }
@@ -829,6 +945,11 @@ fn decode_x86(
             OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
         )
         .then(|| instruction.near_branch_target());
+        if let Dynamic::Pair(base) = after_call
+            && flow_control == FlowControl::Call
+        {
+            dynamic = Dynamic::Returned(base);
+        }
         let flow = match flow_control {
             FlowControl::Next | FlowControl::XbeginXabortXend => Flow::Next,
             FlowControl::Call => {
@@ -1135,6 +1256,9 @@ pub(crate) struct FeaturesHeader {
     pub format: String,
     pub architecture: String,
     pub coverage: Coverage,
+    /// Thread-local variables by name, at their address in [`TLS_SPACE`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tls_names: Vec<(u64, String)>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1796,6 +1920,15 @@ pub(crate) fn build(
         format: image.info.format.clone(),
         architecture: image.info.architecture.clone(),
         coverage,
+        tls_names: image
+            .elf_tls(MAX_RELATIVE_RELOCATIONS)
+            .map(|tls| {
+                tls.names
+                    .into_iter()
+                    .map(|(offset, name)| (TLS_SPACE + offset, name))
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
     nav_file::write(
         &directory.join(FILE_NAME),
@@ -2071,7 +2204,17 @@ fn place_rows(
     };
     // Text in writable data is a place: it is keyed by where it lies and
     // what it starts with, never by its text alone.
+    // A thread-local variable: its offset into the image's template.
+    let tls = image.elf_tls(MAX_RELATIVE_RELOCATIONS);
+    let tls_offset = |target: u64| {
+        let tls = tls.as_ref()?;
+        let offset = target.checked_sub(TLS_SPACE)?;
+        (offset < tls.memory_size).then_some((offset, tls))
+    };
     let is_place = |target: u64| {
+        if tls_offset(target).is_some() {
+            return true;
+        }
         !(strings.get(&target).is_some_and(Option::is_some) && read_only.end_of(target).is_some())
             && !image.is_executable_address(target)
             && data_end(target).is_some()
@@ -2137,14 +2280,43 @@ fn place_rows(
     // with each pointer left out and recorded. A place only data points
     // to that holds a string is that string.
     let mut place = |target: u64, width: u8, pointed: bool, pointees: &mut Vec<u64>| {
-        let writable = read_only.end_of(target).is_none();
+        let thread_local = tls_offset(target);
+        let writable = thread_local.is_some() || read_only.end_of(target).is_none();
         let pointer_start = (pointers.len() / 8) as u32;
         let mut hash = Hash::new(b'P');
         let jump = (width == 0 && !writable && !pointed)
             .then(|| tables_found.get(&target))
             .flatten();
-        let text = pointed.then(|| string_at(image, target)).flatten();
-        if let Some(landing) = jump {
+        let text = (pointed && thread_local.is_none())
+            .then(|| string_at(image, target))
+            .flatten();
+        if let Some((offset, tls)) = thread_local {
+            // Each thread's copy starts as the template: its initial bytes
+            // (`.tdata`), then zeros (`.tbss`), up to the next place.
+            let next = starts
+                .get(starts.partition_point(|start| *start <= target))
+                .copied()
+                .unwrap_or(u64::MAX)
+                .min(TLS_SPACE + tls.memory_size)
+                .min(if width != 0 {
+                    target.saturating_add(u64::from(width))
+                } else {
+                    u64::MAX
+                });
+            let end = (next - TLS_SPACE).min(offset + MAX_TLS_PLACE_BYTES);
+            let initial = end.min(tls.file_size);
+            let mut bytes = if offset < initial {
+                mapped_bytes(image, tls.address + offset, tls.address + initial)
+            } else {
+                Vec::new()
+            };
+            bytes.resize((end - offset) as usize, 0);
+            hash.byte(b'T');
+            hash.u32(bytes.len() as u32);
+            for byte in bytes {
+                hash.byte(byte);
+            }
+        } else if let Some(landing) = jump {
             hash.byte(b'J');
             for ordinal in landing {
                 hash.u32(*ordinal);
@@ -2381,7 +2553,7 @@ mod tests {
         let mut decoded = Decoded::default();
         decode_x86(
             &layout(),
-            &HashMap::new(),
+            &Slots::default(),
             64,
             start,
             bytes,
@@ -2496,7 +2668,7 @@ mod tests {
         let mut decoded = Decoded::default();
         decode_x86(
             &layout(),
-            &HashMap::new(),
+            &Slots::default(),
             64,
             0x40_1000,
             &[0x31, 0xc0, 0xc3, 0x0f, 0x0b],
@@ -2563,6 +2735,7 @@ mod tests {
                 function_count: 1,
                 ..Coverage::default()
             },
+            tls_names: Vec::new(),
         };
         let mut row = vec![0_u8; FUNC_BYTES];
         row[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -2634,6 +2807,7 @@ mod tests {
             format: "elf".to_owned(),
             architecture: "x86_64".to_owned(),
             coverage: Coverage::default(),
+            tls_names: Vec::new(),
         };
         let file = directory.join(FILE_NAME);
         nav_file::write(

@@ -51,6 +51,26 @@ pub const MAX_MAPPED_BYTE_READ: usize = 4096;
 /// Largest static dispatch table read: 512 rows of 8 bytes.
 pub(crate) const MAX_STATIC_TABLE_BYTES: usize = 4096;
 
+/// The thread-local storage of an ELF image (see [`Image::elf_tls`]).
+/// Offsets are into the template the `PT_TLS` header describes.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ElfTls {
+    pub address: u64,
+    pub file_size: u64,
+    pub memory_size: u64,
+    pub align: u64,
+    /// GOT slots the loader fills with a variable's offset from the
+    /// thread pointer (`TPOFF64`, initial-exec): the variable's offset.
+    pub slots: std::collections::HashMap<u64, u64>,
+    /// GOT pairs of a module and an offset (`DTPMOD64` then `DTPOFF64`,
+    /// general- or local-dynamic), by the pair's address: the variable's
+    /// offset, and whether the pair names the module only (offset zero
+    /// with no symbol: local-dynamic, whose offsets are in the code).
+    pub pairs: std::collections::HashMap<u64, (u64, bool)>,
+    /// Thread-local symbols: offset and name.
+    pub names: Vec<(u64, String)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MappedBytes {
     pub address: u64,
@@ -3503,6 +3523,150 @@ impl Image {
     /// at most `limit`.
     pub(crate) fn elf_symbol_slots(&self, limit: usize) -> std::collections::HashMap<u64, String> {
         self.read_elf_symbol_slots(limit).unwrap_or_default()
+    }
+
+    /// The thread-local storage of an x86-64 ELF image: its template and
+    /// the GOT slots the loader fills with a thread-local variable's
+    /// offset or module, by offset into the template.
+    pub(crate) fn elf_tls(&self, limit: usize) -> Option<ElfTls> {
+        self.read_elf_tls(limit).ok().flatten()
+    }
+
+    fn read_elf_tls(&self, limit: usize) -> Result<Option<ElfTls>> {
+        if self.info.format != "elf" || self.info.architecture != "x86_64" {
+            return Ok(None);
+        }
+        let Some((mut tls, modules)) = self.read_elf_tls_relocations(limit)? else {
+            return Ok(None);
+        };
+        for (address, offset) in modules {
+            // The offset is the second word of the pair: relocated, or
+            // written by the linker for a variable of this module.
+            let (offset, module_only) = match offset {
+                Some(offset) => (offset, false),
+                None => {
+                    let word = self
+                        .read_mapped_bytes(address + 8, 8)
+                        .ok()
+                        .and_then(|read| <[u8; 8]>::try_from(read.bytes.as_slice()).ok())
+                        .map(u64::from_le_bytes);
+                    match word {
+                        Some(offset) if offset < tls.memory_size => (offset, offset == 0),
+                        _ => continue,
+                    }
+                }
+            };
+            tls.pairs.insert(address, (offset, module_only));
+        }
+        Ok(Some(tls))
+    }
+
+    /// The template, the initial-exec slots and the names of
+    /// [`Self::elf_tls`], and each module slot with the offset a
+    /// relocation gives its pair, if any.
+    #[allow(clippy::type_complexity)]
+    fn read_elf_tls_relocations(
+        &self,
+        limit: usize,
+    ) -> Result<Option<(ElfTls, Vec<(u64, Option<u64>)>)>> {
+        use object::{
+            Object, ObjectSymbol, ObjectSymbolTable, RelocationFlags, RelocationTarget,
+            read::elf::ProgramHeader,
+        };
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object::File::Elf64(image) = object::File::parse(&bounded)? else {
+            return Ok(None);
+        };
+        let endian = image.endian();
+        let Some(header) = image
+            .elf_program_headers()
+            .iter()
+            .find(|header| header.p_type(endian) == object::elf::PT_TLS)
+        else {
+            return Ok(None);
+        };
+        let header = *header;
+        let mut tls = ElfTls {
+            address: header.p_vaddr(endian),
+            file_size: header.p_filesz(endian),
+            memory_size: header.p_memsz(endian),
+            align: header.p_align(endian).max(1),
+            ..ElfTls::default()
+        };
+        if let Some(symbols) = image.symbol_table() {
+            for symbol in symbols.symbols() {
+                if symbol.kind() == object::SymbolKind::Tls
+                    && !symbol.is_undefined()
+                    && let Ok(name) = symbol.name()
+                    && !name.is_empty()
+                    && tls.names.len() < limit
+                {
+                    tls.names.push((symbol.address(), name.to_owned()));
+                }
+            }
+        }
+        let (Some(relocations), Some(symbols)) =
+            (image.dynamic_relocations(), image.dynamic_symbol_table())
+        else {
+            return Ok(Some((tls, Vec::new())));
+        };
+        // The offset a relocation names: its symbol's (a TLS symbol's value
+        // is its offset into the template) plus the addend.
+        let offset = |relocation: &object::Relocation| -> Option<u64> {
+            let base = match relocation.target() {
+                RelocationTarget::Symbol(index) => {
+                    let symbol = symbols.symbol_by_index(index).ok()?;
+                    if symbol.is_undefined() || symbol.kind() != object::SymbolKind::Tls {
+                        return None;
+                    }
+                    symbol.address()
+                }
+                RelocationTarget::Absolute => 0,
+                _ => return None,
+            };
+            let offset = base.wrapping_add_signed(relocation.addend());
+            (offset < tls.memory_size).then_some(offset)
+        };
+        let mut modules = Vec::new();
+        let mut offsets = std::collections::HashMap::new();
+        for (address, relocation) in relocations {
+            if tls.slots.len() + modules.len() >= limit {
+                break;
+            }
+            let RelocationFlags::Elf { r_type } = relocation.flags() else {
+                continue;
+            };
+            match r_type.0 {
+                // R_X86_64_TPOFF64
+                18 => {
+                    if let Some(offset) = offset(&relocation) {
+                        tls.slots.insert(address, offset);
+                    }
+                }
+                // R_X86_64_DTPMOD64
+                16 => {
+                    let named = matches!(relocation.target(), RelocationTarget::Symbol(index) if index.0 != 0);
+                    modules.push((address, named.then(|| offset(&relocation)).flatten()));
+                }
+                // R_X86_64_DTPOFF64
+                17 => {
+                    if let Some(offset) = offset(&relocation) {
+                        offsets.insert(address, offset);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let modules = modules
+            .into_iter()
+            .map(|(address, named)| (address, offsets.get(&(address + 8)).copied().or(named)))
+            .collect();
+        Ok(Some((tls, modules)))
     }
 
     /// Every pointer slot an x86-64 ELF image's dynamic relocations bind
