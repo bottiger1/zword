@@ -567,6 +567,8 @@ struct TlsSlots {
     /// GOT pairs of a module and an offset: the variable's address in
     /// [`TLS_SPACE`], and whether the pair names the module only.
     pairs: HashMap<u64, (u64, bool)>,
+    /// Variables with a known size, as offset and size, by offset.
+    extents: Vec<(u64, u64)>,
     memory_size: u64,
     /// The template's size rounded up to its alignment: a variable's
     /// offset from the thread pointer in an executable is its offset
@@ -587,6 +589,7 @@ impl Slots {
                     .iter()
                     .map(|(slot, (offset, module))| (*slot, (TLS_SPACE + offset, *module)))
                     .collect(),
+                extents: tls.extents,
                 memory_size: tls.memory_size,
                 block: tls.memory_size.next_multiple_of(tls.align),
             }
@@ -600,6 +603,16 @@ impl Slots {
         let tls = self.tls.as_ref()?;
         let at = (tls.block as i64).checked_add(offset)?;
         (offset < 0 && at >= 0 && (at as u64) < tls.memory_size).then(|| TLS_SPACE + at as u64)
+    }
+
+    /// The variable whose extent holds `variable` (an address in
+    /// [`TLS_SPACE`]): where an access with an index register starts.
+    fn containing(&self, variable: u64) -> Option<u64> {
+        let tls = self.tls.as_ref()?;
+        let at = variable.checked_sub(TLS_SPACE)?;
+        let index = tls.extents.partition_point(|&(start, _)| start <= at);
+        let (start, size) = *tls.extents.get(index.checked_sub(1)?)?;
+        (at - start < size).then_some(TLS_SPACE + start)
     }
 }
 
@@ -906,6 +919,23 @@ fn decode_x86(
                             let width = u8::try_from(instruction.memory_size().size()).unwrap_or(0);
                             let plain = instruction.memory_index() == Register::None;
                             if instruction.segment_prefix() == Register::FS
+                                && instruction.memory_base() == Register::None
+                                && !plain
+                                && slots.tls.is_some()
+                            {
+                                // An element through the thread pointer
+                                // and an index: the whole variable that
+                                // holds the offset, or, with no sizes to
+                                // say which, the template from there on,
+                                // as for a table and an index.
+                                match slots.thread_pointer(displacement as i64) {
+                                    Some(at) => decoded.reference(
+                                        RefKind::Data,
+                                        slots.containing(at).unwrap_or(at),
+                                    ),
+                                    None => decoded.reference(RefKind::Data, TLS_UNKNOWN),
+                                }
+                            } else if instruction.segment_prefix() == Register::FS
                                 && instruction.memory_base() == Register::None
                                 && plain
                                 && slots.tls.is_some()
