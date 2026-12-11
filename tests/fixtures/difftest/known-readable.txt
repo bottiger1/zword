@@ -31,27 +31,18 @@ finding argalias.c windows O2 s_call return
 finding argfwd.c linux O0 i_d return
 finding argfwd.c linux O0 i_d2 return
 finding argfwd.c linux O0 i_dn return
-finding argfwd.c linux O0 s_reuse return
 finding argfwd.c linux O1 i_dn return
-finding argfwd.c linux O1 s_reuse return
 finding argfwd.c linux O2 i_dn return
-finding argfwd.c linux O2 s_reuse return
-finding argfwd.c windows O0 c_only6 return
-finding argfwd.c windows O0 c_reuse return
 finding argfwd.c windows O0 c_w32 return
 finding argfwd.c windows O0 c_w32b return
 finding argfwd.c windows O0 i_d return_register
 finding argfwd.c windows O0 i_d2 return_register
 finding argfwd.c windows O0 i_dn return
 finding argfwd.c windows O0 p2_d_plain return
-finding argfwd.c windows O1 c_only6 return
-finding argfwd.c windows O1 c_reuse return
 finding argfwd.c windows O1 c_w32 return
 finding argfwd.c windows O1 c_w32b return
 finding argfwd.c windows O1 i_dn return
 finding argfwd.c windows O1 p2_d_plain return
-finding argfwd.c windows O2 c_only6 return
-finding argfwd.c windows O2 c_reuse return
 finding argfwd.c windows O2 c_w32 return
 finding argfwd.c windows O2 c_w32b return
 finding argfwd.c windows O2 i_dn return
@@ -200,23 +191,28 @@ finding repro.c windows O2 rp_eq_or_unordered return
 finding repro.c windows O2 rp_identity return_void
 finding stack.c linux O1 sc_below return_void
 finding stack.c linux O2 sc_below return_void
+limit argfwd.c linux O0 s_reuse stop_every_input
 limit argfwd.c linux O0 sf compile_error
 limit argfwd.c linux O0 sp2_d stop_every_input
 limit argfwd.c linux O0 sp2_i stop_every_input
 limit argfwd.c linux O0 sr compile_error
 limit argfwd.c linux O1 i_d compile_error
 limit argfwd.c linux O1 i_d2 compile_error
+limit argfwd.c linux O1 s_reuse stop_every_input
 limit argfwd.c linux O1 sf compile_error
 limit argfwd.c linux O1 sp2_d stop_every_input
 limit argfwd.c linux O1 sp2_i stop_every_input
 limit argfwd.c linux O1 sr compile_error
 limit argfwd.c linux O2 i_d compile_error
 limit argfwd.c linux O2 i_d2 compile_error
+limit argfwd.c linux O2 s_reuse stop_every_input
 limit argfwd.c linux O2 sf compile_error
 limit argfwd.c linux O2 sp2_d stop_every_input
 limit argfwd.c linux O2 sp2_i stop_every_input
 limit argfwd.c linux O2 sr compile_error
+limit argfwd.c windows O0 c_only6 stop_every_input
 limit argfwd.c windows O0 c_reload stop_every_input
+limit argfwd.c windows O0 c_reuse stop_every_input
 limit argfwd.c windows O0 fc compile_error
 limit argfwd.c windows O0 fch stop_every_input
 limit argfwd.c windows O0 fr compile_error
@@ -227,7 +223,9 @@ limit argfwd.c windows O0 fw compile_error
 limit argfwd.c windows O0 fw7 compile_error
 limit argfwd.c windows O0 p2_d stop_every_input
 limit argfwd.c windows O0 p2_i stop_every_input
+limit argfwd.c windows O1 c_only6 stop_every_input
 limit argfwd.c windows O1 c_reload stop_every_input
+limit argfwd.c windows O1 c_reuse stop_every_input
 limit argfwd.c windows O1 fc compile_error
 limit argfwd.c windows O1 fch stop_every_input
 limit argfwd.c windows O1 fr compile_error
@@ -240,7 +238,9 @@ limit argfwd.c windows O1 i_d compile_error
 limit argfwd.c windows O1 i_d2 compile_error
 limit argfwd.c windows O1 p2_d stop_every_input
 limit argfwd.c windows O1 p2_i stop_every_input
+limit argfwd.c windows O2 c_only6 stop_every_input
 limit argfwd.c windows O2 c_reload stop_every_input
+limit argfwd.c windows O2 c_reuse stop_every_input
 limit argfwd.c windows O2 fc compile_error
 limit argfwd.c windows O2 fch stop_every_input
 limit argfwd.c windows O2 fr compile_error
@@ -336,7 +336,7 @@ outcome argfwd.c linux O0 i_dn complete inputs=42 return=42 821f8f056aba
 outcome argfwd.c linux O0 kd complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c linux O0 kd2 complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c linux O0 kk8 complete inputs=42 emulator_stopped=2 62a869268ed8
-outcome argfwd.c linux O0 s_reuse partial/partial inputs=42 return=42 748148653991
+outcome argfwd.c linux O0 s_reuse complete inputs=42 stop=42 0c6243cd02c5
 outcome argfwd.c linux O0 s_sf complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c linux O0 s_sr partial/partial inputs=42 all-ok ce8f896109c4
 outcome argfwd.c linux O0 sf complete/not-run inputs=42 emulator_stopped=2 62a869268ed8
@@ -350,7 +350,7 @@ outcome argfwd.c linux O1 i_dn complete inputs=42 return=42 821f8f056aba
 outcome argfwd.c linux O1 kd complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c linux O1 kd2 complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c linux O1 kk8 complete inputs=42 emulator_stopped=2 62a869268ed8
-outcome argfwd.c linux O1 s_reuse partial/partial inputs=42 return=42 748148653991
+outcome argfwd.c linux O1 s_reuse complete inputs=42 stop=42 0c6243cd02c5
 outcome argfwd.c linux O1 s_sf complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c linux O1 s_sr partial/partial inputs=42 all-ok ce8f896109c4
 outcome argfwd.c linux O1 sf complete/not-run inputs=42 emulator_stopped=2 62a869268ed8
@@ -364,7 +364,7 @@ outcome argfwd.c linux O2 i_dn complete inputs=42 return=42 821f8f056aba
 outcome argfwd.c linux O2 kd complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c linux O2 kd2 complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c linux O2 kk8 complete inputs=42 emulator_stopped=2 62a869268ed8
-outcome argfwd.c linux O2 s_reuse partial/partial inputs=42 return=42 748148653991
+outcome argfwd.c linux O2 s_reuse complete inputs=42 stop=42 0c6243cd02c5
 outcome argfwd.c linux O2 s_sf complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c linux O2 s_sr partial/partial inputs=42 all-ok ce8f896109c4
 outcome argfwd.c linux O2 sf complete/not-run inputs=42 emulator_stopped=2 62a869268ed8
@@ -378,9 +378,9 @@ outcome argfwd.c windows O0 c_fr complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O0 c_fset complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O0 c_fv complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O0 c_local7 complete inputs=42 all-ok ce8f896109c4
-outcome argfwd.c windows O0 c_only6 partial/partial inputs=42 return=42 a7659e3bf113
+outcome argfwd.c windows O0 c_only6 complete inputs=42 stop=42 1d6ab909a27e
 outcome argfwd.c windows O0 c_reload complete inputs=42 stop=42 1d6ab909a27e
-outcome argfwd.c windows O0 c_reuse partial/partial inputs=42 return=42 921d025616c8
+outcome argfwd.c windows O0 c_reuse complete inputs=42 stop=42 1d6ab909a27e
 outcome argfwd.c windows O0 c_seven complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O0 c_w32 partial/partial inputs=42 return=42 c7ea3f855119
 outcome argfwd.c windows O0 c_w32b partial/partial inputs=42 return=42 7c4b38980b54
@@ -410,9 +410,9 @@ outcome argfwd.c windows O1 c_fr complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O1 c_fset complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O1 c_fv complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O1 c_local7 complete inputs=42 all-ok ce8f896109c4
-outcome argfwd.c windows O1 c_only6 partial/partial inputs=42 return=42 a7659e3bf113
+outcome argfwd.c windows O1 c_only6 complete inputs=42 stop=42 1d6ab909a27e
 outcome argfwd.c windows O1 c_reload complete inputs=42 stop=42 1d6ab909a27e
-outcome argfwd.c windows O1 c_reuse partial/partial inputs=42 return=42 921d025616c8
+outcome argfwd.c windows O1 c_reuse complete inputs=42 stop=42 1d6ab909a27e
 outcome argfwd.c windows O1 c_seven complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O1 c_w32 partial/partial inputs=42 return=42 c7ea3f855119
 outcome argfwd.c windows O1 c_w32b partial/partial inputs=42 return=42 7c4b38980b54
@@ -442,9 +442,9 @@ outcome argfwd.c windows O2 c_fr complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O2 c_fset complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O2 c_fv complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O2 c_local7 complete inputs=42 all-ok ce8f896109c4
-outcome argfwd.c windows O2 c_only6 partial/partial inputs=42 return=42 a7659e3bf113
+outcome argfwd.c windows O2 c_only6 complete inputs=42 stop=42 1d6ab909a27e
 outcome argfwd.c windows O2 c_reload complete inputs=42 stop=42 1d6ab909a27e
-outcome argfwd.c windows O2 c_reuse partial/partial inputs=42 return=42 921d025616c8
+outcome argfwd.c windows O2 c_reuse complete inputs=42 stop=42 1d6ab909a27e
 outcome argfwd.c windows O2 c_seven complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O2 c_w32 partial/partial inputs=42 return=42 c7ea3f855119
 outcome argfwd.c windows O2 c_w32b partial/partial inputs=42 return=42 7c4b38980b54

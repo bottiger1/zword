@@ -3493,6 +3493,7 @@ impl Printer<'_> {
         let unknown_arguments = self.explicit_call_arguments
             && (call.hide_arguments
                 || call.incomplete_arguments
+                || call.stale_stack
                 || matches!(call.arity, Source::Unknown | Source::AbiDefault)
                 || (call.arity == Source::Heuristic && integer_args == 0));
         for (index, arg) in args.iter().enumerate() {
@@ -6879,6 +6880,15 @@ impl Printer<'_> {
         {
             parts.push(
                 "a call shown with `(?)` may take arguments this function received; its parameters list only the registers its own code reads"
+                    .to_owned(),
+            );
+        }
+        // A call whose callee may hand its stack argument slots on to code
+        // not known, past slots an earlier call's stores left in place
+        // (`RecoveredCall::stale_stack`).
+        if self.explicit_call_arguments && self.calls.calls.iter().any(|call| call.stale_stack) {
+            parts.push(
+                "a call shown with `?` after its arguments may also pass on what this function stored in its stack argument slots for an earlier call"
                     .to_owned(),
             );
         }

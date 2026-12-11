@@ -899,6 +899,24 @@ impl CalleeSource for Tables {
     }
 }
 
+/// As `native_with`, under the profile with explicit call arguments.
+fn explicit_with(
+    ir: FunctionIr,
+    format: &str,
+    source: &dyn CalleeSource,
+) -> crate::decompile::pipeline::Output {
+    crate::decompile::pipeline::native(
+        ir,
+        Some(side(format, "x86_64")),
+        crate::decompile::profile::with_explicit_call_arguments(crate::decompile::profile::native()),
+        &crate::decompile::ssa_build::BuildOptions {
+            call_results: true,
+            ..Default::default()
+        },
+        source,
+    )
+}
+
 fn native_with(
     ir: FunctionIr,
     format: &str,
@@ -2353,6 +2371,24 @@ impl CalleeSource for HandsOn {
     }
 }
 
+/// As `HandsOn`, with a callee whose own code loads its first stack
+/// argument slot.
+struct HandsOnReading;
+
+impl CalleeSource for HandsOnReading {
+    fn argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
+        (address == 0x9000).then_some(0b1111)
+    }
+
+    fn stack_argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
+        (address == 0x9000).then_some(0b1)
+    }
+
+    fn hands_on_stack(&self, address: u64, _convention: CallConvention) -> bool {
+        address == 0x9000
+    }
+}
+
 #[test]
 fn a_callee_that_hands_its_stack_on_to_an_unknown_destination_takes_the_stored_slots() {
     // The slots the caller stored, and the register positions before
@@ -2406,7 +2442,23 @@ fn a_slot_stored_for_an_earlier_call_may_reach_a_destination_handed_the_stack() 
         program(effects)
     };
     let ir = |stores: bool| earlier(stores, ControlTarget::Direct { address: 0x8000 });
-    let output = native_with(ir(true), "pe", &HandsOn);
+    // Whether 0x9000's destination takes them is not known: the call is
+    // marked `?` and the text says why.
+    let output = explicit_with(ir(true), "pe", &HandsOn);
+    let printed = text(&output);
+    assert!(!dropped(&output), "{printed}");
+    assert!(printed.contains("sub_9000(1, 2, 3, 4, ?)"), "{printed}");
+    // Without explicit call arguments there is no mark: partial.
+    assert!(dropped(&native_with(ir(true), "pe", &HandsOn)));
+    assert!(
+        printed.contains(
+            "a call shown with `?` after its arguments may also pass on what this function stored in its stack argument slots for an earlier call"
+        ),
+        "{printed}"
+    );
+    // A callee whose own code reads the first slot takes the 5 left there
+    // as an argument the text does not show.
+    let output = explicit_with(ir(true), "pe", &HandsOnReading);
     assert!(dropped(&output), "{}", text(&output));
     // An earlier callee reached through a pointer owns the slots it was
     // given: no compiler relies on what it leaves there.
@@ -2416,12 +2468,16 @@ fn a_slot_stored_for_an_earlier_call_may_reach_a_destination_handed_the_stack() 
             value: load(based("rax", 0x28)),
         },
     );
-    let output = native_with(through, "pe", &HandsOn);
-    assert!(!dropped(&output), "{}", text(&output));
+    let output = explicit_with(through, "pe", &HandsOn);
+    let printed = text(&output);
+    assert!(!dropped(&output), "{printed}");
+    assert!(!printed.contains("earlier call"), "{printed}");
     // Nothing stored for the earlier call: no value of this function is
     // left in a slot.
-    let output = native_with(ir(false), "pe", &HandsOn);
-    assert!(!dropped(&output), "{}", text(&output));
+    let output = explicit_with(ir(false), "pe", &HandsOn);
+    let printed = text(&output);
+    assert!(!dropped(&output), "{printed}");
+    assert!(!printed.contains("earlier call"), "{printed}");
     // A callee whose stack reads are known takes none of them.
     let output = native_with(
         ir(true),
@@ -2510,26 +2566,30 @@ fn a_stack_argument_written_in_part_is_shown_only_where_the_callee_reads_that_pa
         "{printed}"
     );
     assert!(!dropped(&output), "{printed}");
-    // A callee that may read all of it, or one nothing is known of, may
-    // take the stale half too: the list stops before it, and the function
-    // is partial.
+    // A callee that may read all of it may take the stale half too: the
+    // list stops before it, and the function is partial.
+    let output = decompiled(&Widths {
+        stack: 0b11,
+        wide: Some(0b10),
+        narrow: 0,
+    });
+    let printed = text(&output);
+    assert!(!printed.contains(", 6)"), "{printed}");
+    assert!(dropped(&output), "{printed}");
+    // Of a callee nothing is known of, the convention says it reads no
+    // more of a 32-bit argument than its 32 bits.
     for source in [
-        &Widths {
-            stack: 0b11,
-            wide: Some(0b10),
-            narrow: 0,
-        } as &dyn CalleeSource,
         &Widths {
             stack: 0b11,
             wide: None,
             narrow: 0,
-        },
+        } as &dyn CalleeSource,
         &NoCallees,
     ] {
         let output = decompiled(source);
         let printed = text(&output);
-        assert!(!printed.contains(", 6)"), "{printed}");
-        assert!(dropped(&output), "{printed}");
+        assert!(printed.contains("/*low 32*/ 6)"), "{printed}");
+        assert!(!dropped(&output), "{printed}");
     }
 }
 

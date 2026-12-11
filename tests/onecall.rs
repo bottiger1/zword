@@ -6180,15 +6180,17 @@ fn win64_stack_arguments_the_callee_loads_are_not_marked() {
         keep_d.contains("sub_140001030(rcx + 1, /*?*/ rdx, /*?*/ r8, /*?*/ r9, /*low 32*/ 9)"),
         "{keep_d}"
     );
-    // A call through a pointer has no callee to ask: the slot it stores
-    // 32 bits of may be read whole, with the bytes above whatever the slot
-    // held. The list stops before it and the function is partial.
+    // A call through a pointer has no callee to ask: by the convention it
+    // reads no more of a 32-bit stack argument than the 32 bits written.
     let through = text("0x1400010e0");
     assert!(
-        through.starts_with("// partial: stack argument of a call is not rendered"),
+        !through.contains("stack argument of a call is not rendered"),
         "{through}"
     );
-    assert!(through.contains("(rcx, 1, 2, 3)"), "{through}");
+    assert!(
+        through.contains("(rcx, 1, 2, 3, /*?*/ /*low 32*/ 4)"),
+        "{through}"
+    );
 }
 
 #[test]
