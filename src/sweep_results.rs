@@ -880,7 +880,7 @@ pub(crate) fn claim_batch(
     first_index: usize,
     max_rows: usize,
     mut scan_statuses: impl FnMut() -> Result<Vec<Option<SweepResultStatus>>>,
-) -> Result<Vec<(usize, File)>> {
+) -> Result<Vec<(usize, RangeClaim)>> {
     let mut statuses = scan_statuses()?;
     claim_batch_with_hint(
         claims_dir,
@@ -897,7 +897,7 @@ pub(crate) fn claim_batch_with_hint(
     max_rows: usize,
     statuses: &mut Vec<Option<SweepResultStatus>>,
     mut scan_statuses: impl FnMut() -> Result<Vec<Option<SweepResultStatus>>>,
-) -> Result<Vec<(usize, File)>> {
+) -> Result<Vec<(usize, RangeClaim)>> {
     let mut claims = Vec::with_capacity(max_rows);
     let mut next = first_index;
     while claims.len() < max_rows {
@@ -910,7 +910,7 @@ pub(crate) fn claim_batch_with_hint(
             }
             let claim = open_checked_lock(&claims_dir.join(format!("{index}.lock")))?;
             match io_stats::timed(Op::Lock, || claim.try_lock()) {
-                Ok(()) => claims.push((index, claim)),
+                Ok(()) => claims.push((index, RangeClaim(claim))),
                 Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Error(error)) => return Err(error.into()),
             }
@@ -924,15 +924,24 @@ pub(crate) fn claim_batch_with_hint(
     Ok(claims)
 }
 
-/// A claim of a range of rows: the range's lock file, held until the claim
-/// is dropped. Dropping it unlocks the file before closing it: a child
-/// process started meanwhile by any thread holds a copy of the descriptor
-/// until it runs its program, and a lock only closed stays held as long.
+/// A claim of a row or a range of rows: the lock file, held until the
+/// claim is dropped. Dropping it unlocks the file before closing it: a
+/// child process started meanwhile by any thread holds a copy of the
+/// descriptor until it runs its program, and a lock only closed stays held
+/// as long, so the rows would stay claimed after the claim is gone.
 pub(crate) struct RangeClaim(File);
 
 impl Drop for RangeClaim {
     fn drop(&mut self) {
         let _ = self.0.unlock();
+    }
+}
+
+impl std::ops::Deref for RangeClaim {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
     }
 }
 
@@ -2067,6 +2076,30 @@ mod tests {
             claims.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
             [1, 2]
         );
+        Ok(())
+    }
+
+    /// Dropped row claims release their rows even while another copy of
+    /// the lock's descriptor is open (a child process another thread
+    /// started holds one until it runs its program).
+    #[test]
+    fn dropped_row_claims_release_rows_a_descriptor_copy_still_holds() -> Result<()> {
+        let staging = test_materialization()?;
+        let results = checked_directory(staging.directory(), "results", true)?;
+        let claims_dir = checked_directory(staging.directory(), "claims", true)?;
+        let claims = claim_batch(&claims_dir, 0, 2, || scan_batch_statuses(&results, 2, 0))?;
+        assert_eq!(claims.len(), 2);
+        let copies = claims
+            .iter()
+            .map(|(_, claim)| claim.try_clone())
+            .collect::<std::io::Result<Vec<File>>>()?;
+        drop(claims);
+        let again = claim_batch(&claims_dir, 0, 2, || scan_batch_statuses(&results, 2, 0))?;
+        assert_eq!(
+            again.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        drop(copies);
         Ok(())
     }
 
