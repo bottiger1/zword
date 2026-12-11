@@ -6,9 +6,11 @@
 //! followed by `L` (only labels and memory joins between, which do
 //! nothing) is that `break`; one whose innermost loop is a `while (true)`
 //! whose body starts with `L` (with the same nodes before it), not crossing
-//! a once block on the way, is that `continue`. The tree is rewritten, so
-//! the evaluator runs what is printed. A label no jump names afterwards
-//! is no longer printed, unless an indirect jump may reach it.
+//! a once block on the way, is that `continue`. A `goto L` directly
+//! followed by `L` in its own list (the same nodes between) jumps where
+//! control goes anyway, and goes. The tree is rewritten, so the evaluator
+//! runs what is printed. A label no jump names afterwards is no longer
+//! printed, unless an indirect jump may reach it.
 
 use std::collections::HashMap;
 
@@ -16,9 +18,10 @@ use super::emit::{MAX_NESTING, Node, Stmt};
 use super::hir::BlockId;
 
 /// Rewrite the jumps of the tree; the number of `goto`s replaced.
-pub(super) fn exits(nodes: &mut [Node], label_used: &mut [bool], kept: &[bool]) -> u32 {
+pub(super) fn exits(nodes: &mut Vec<Node>, label_used: &mut [bool], kept: &[bool]) -> u32 {
     let mut replaced: HashMap<BlockId, u32> = HashMap::new();
     rewrite(nodes, &[], None, &mut replaced, 0);
+    falls_through(nodes, &mut replaced, 0);
     if replaced.is_empty() {
         return 0;
     }
@@ -34,6 +37,46 @@ pub(super) fn exits(nodes: &mut [Node], label_used: &mut [bool], kept: &[bool]) 
         }
     }
     replaced.values().sum()
+}
+
+/// Take out each `goto` that the label it names directly follows.
+fn falls_through(nodes: &mut Vec<Node>, removed: &mut HashMap<BlockId, u32>, depth: usize) {
+    if depth > MAX_NESTING * 2 {
+        return;
+    }
+    let mut index = 0;
+    while index < nodes.len() {
+        if let Node::Goto { target, .. } = nodes[index]
+            && labels_from(nodes, index + 1).contains(&target)
+        {
+            nodes.remove(index);
+            *removed.entry(target).or_default() += 1;
+            continue;
+        }
+        match &mut nodes[index] {
+            Node::If { then_, else_, .. } => {
+                falls_through(then_, removed, depth + 1);
+                falls_through(else_, removed, depth + 1);
+            }
+            Node::While { prelude, body, .. } => {
+                falls_through(prelude, removed, depth + 1);
+                falls_through(body, removed, depth + 1);
+            }
+            Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
+                falls_through(body, removed, depth + 1)
+            }
+            Node::Switch { cases, default, .. } => {
+                for case in cases {
+                    falls_through(&mut case.body, removed, depth + 1);
+                }
+                if let Some(default) = default {
+                    falls_through(default, removed, depth + 1);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
 }
 
 /// The labels at `nodes[from..]` before anything that does something.
@@ -236,6 +279,24 @@ mod tests {
         let mut kept = [false; 10];
         kept[9] = true;
         assert_eq!(exits(&mut nodes, &mut label_used, &kept), 1);
+        assert!(label_used[9]);
+    }
+
+    #[test]
+    fn a_jump_to_the_label_after_it_goes() {
+        let mut nodes = vec![
+            test(vec![goto(9)]),
+            effect(3),
+            goto(9),
+            Node::Stmt(Stmt::MemJoin { phi: 5 }),
+            Node::Label(9),
+            effect(4),
+        ];
+        let mut label_used = vec![true; 10];
+        assert_eq!(exits(&mut nodes, &mut label_used, &[false; 10]), 1);
+        assert_eq!(nodes.len(), 5);
+        assert!(!nodes.iter().any(|node| *node == goto(9)));
+        // The jump from the `if` still names the label.
         assert!(label_used[9]);
     }
 }
