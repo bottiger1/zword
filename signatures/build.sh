@@ -55,8 +55,13 @@ set_of() { # <archive> <set name> <version> <output stem> <source label>
             # zig defines a COFF weak symbol NAME as .weak.NAME.default.
             $2 = gensub(/^\.weak\.(.*)\.default$/, "\\1", 1, $2)
             $7 = gensub(/(^|,)\.weak\.([^,]*)\.default/, "\\1\\2", "g", $7)
+            if (NF >= 10) $10 = gensub(/(^|:|;)\.weak\.([^:;]*)\.default/, "\\1\\2", "g", $10)
             # Names zig gives anonymous constants change from build to build.
-            gsub(/__anon_[0-9]+/, "__anon", $8) }
+            gsub(/__anon_[0-9]+/, "__anon", $8)
+            if (NF >= 10) gsub(/__anon_[0-9]+/, "__anon", $10) }
+        $1 == "d" {
+            $2 = gensub(/^\.weak\.(.*)\.default$/, "\\1", 1, $2)
+            gsub(/__anon_[0-9]+/, "__anon", $2) }
         { print }' "$work/$4.zls" | gzip -n -9 > "$here/$4.zls.gz"
 }
 

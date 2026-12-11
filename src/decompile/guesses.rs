@@ -34,6 +34,11 @@
 //!   `(int)x` would be sign-extended. Only `(unsigned)(int)x` given to a
 //!   64-bit parameter compiles to the same code.
 //!
+//! - library name: a callee the `// assumes:` header lists as resembling
+//!   one library function ([`RESEMBLES`]: its code matched that function's,
+//!   without the proof of an exact match the default text needs to name
+//!   it) prints as that name, `name/*~*/`. A callee that resembles one of
+//!   several functions keeps its address name.
 //! - stack frame: a function that lets a frame address go keeps its frame
 //!   bytes as memory in the default text; this view declares the frame as
 //!   one structure local whose members are the objects and slots guessed
@@ -50,6 +55,11 @@ use serde_json::{Value, json};
 
 /// The comment every guess carries.
 pub const MARKER: &str = "/*~*/";
+
+/// The `// assumes:` clause listing unnamed callees whose code resembles
+/// library code: `<words> RESEMBLES: sub_X ~ name (set S), sub_Y ~ one of
+/// a, b (set S)`.
+pub const RESEMBLES: &str = "whose code resembles library code without an exact match (not named)";
 
 /// What the answer's `readable` object says about the marks.
 pub const NOTE: &str = "--readable: each /*~*/ marks the likelier of the renderings the code \
@@ -82,10 +92,12 @@ pub enum Candidate {
     /// The function's frame as one structure local, its objects members
     /// (`stack_objects`).
     StackFrame,
+    /// A callee named by the one library function its code resembles.
+    LibraryName,
 }
 
 impl Candidate {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::LikelyVoid,
         Self::NoNanCompare,
         Self::ParameterClass,
@@ -96,6 +108,7 @@ impl Candidate {
         Self::IntArgument,
         Self::VirtualTarget,
         Self::StackFrame,
+        Self::LibraryName,
     ];
 
     /// The key of the answer's `readable.candidates`.
@@ -111,6 +124,7 @@ impl Candidate {
             Self::IntArgument => "int_argument",
             Self::VirtualTarget => "virtual_target",
             Self::StackFrame => "stack_frame",
+            Self::LibraryName => "library_name",
         }
     }
 
@@ -127,6 +141,7 @@ impl Candidate {
             Self::IntArgument => "int argument",
             Self::VirtualTarget => "virtual call target",
             Self::StackFrame => "stack frame",
+            Self::LibraryName => "library name",
         }
     }
 
@@ -245,6 +260,7 @@ pub fn apply_framed(
             }
         }
         guesses.add(Candidate::IntArgument, arguments);
+        guesses.add(Candidate::LibraryName, library_names(lines));
     }
     if let Some(line) = guesses.count_line() {
         let at = declaration(lines).unwrap_or(0);
@@ -295,6 +311,74 @@ pub fn apply_answer_framed(answer: &mut Value, lowest_stack_pointer: Option<i64>
         }
         answer["readable"] = readable;
     }
+}
+
+/// The callees the `// assumes:` header says resemble exactly one library
+/// function, as (address name, library name).
+fn resembling(lines: &[String]) -> Vec<(String, String)> {
+    let Some(header) = lines
+        .iter()
+        .find_map(|line| line.strip_prefix("// assumes: "))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for clause in header.split("; ") {
+        let Some(list) = clause
+            .split_once(RESEMBLES)
+            .and_then(|(_, list)| list.strip_prefix(": "))
+        else {
+            continue;
+        };
+        // `sub_X ~ name (set S)` entries; `one of` lists are skipped.
+        let mut rest = list;
+        while let Some((callee, after)) = rest.split_once(" ~ ") {
+            let Some((what, tail)) = after.split_once(" (set ") else {
+                break;
+            };
+            let Some(close) = tail.find(')') else {
+                break;
+            };
+            let callee = callee.trim_start_matches(", ");
+            if callee.starts_with("sub_")
+                && callee.bytes().all(ident_byte)
+                && !what.starts_with("one of ")
+                && !what.is_empty()
+                && what.bytes().all(ident_byte)
+                && !what.as_bytes()[0].is_ascii_digit()
+            {
+                out.push((callee.to_owned(), what.to_owned()));
+            }
+            rest = &tail[close + 1..];
+        }
+    }
+    out
+}
+
+/// Name the callees [`resembling`] lists, `name/*~*/`, in the code of
+/// every line but the header; a name the function already uses is left
+/// alone. Returns the number of callees named.
+fn library_names(lines: &mut [String]) -> usize {
+    let mut named = 0;
+    for (callee, name) in resembling(lines) {
+        let used = lines.iter().any(|line| {
+            !line.starts_with("//")
+                && !identifier_places(line, &name, &code_ranges(line)).is_empty()
+        });
+        if used {
+            continue;
+        }
+        let mut found = false;
+        for line in lines.iter_mut().filter(|line| !line.starts_with("//")) {
+            let places = identifier_places(line, &callee, &code_ranges(line));
+            for &at in places.iter().rev() {
+                line.replace_range(at..at + callee.len(), &format!("{name}{MARKER}"));
+                found = true;
+            }
+        }
+        named += usize::from(found);
+    }
+    named
 }
 
 /// The line of the function's declaration: the first line that starts a

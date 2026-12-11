@@ -3370,9 +3370,12 @@ mod callee_log {
         /// the import answers, which are then written even when empty.
         float_results: BTreeMap<u64, u8>,
         /// The functions and import slots `CalleeSource::returns_void`
-        /// answered yes for. Encoded last; the float answers are then
-        /// written even when empty. (Only addresses are asked.)
+        /// answered yes for. Encoded after the float answers, which are
+        /// then written even when empty. (Only addresses are asked.)
         void_results: BTreeSet<u64>,
+        /// `CalleeSource::library_resemblance` answers, by callee entry.
+        /// Encoded last; the void results are then written even when empty.
+        resemblances: BTreeMap<u64, String>,
     }
 
     impl Extension {
@@ -3393,6 +3396,7 @@ mod callee_log {
                 && self.import_no_results.is_empty()
                 && self.float_results.is_empty()
                 && self.void_results.is_empty()
+                && self.resemblances.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3415,7 +3419,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let voids = !self.void_results.is_empty();
+            let resembles = !self.resemblances.is_empty();
+            let voids = !self.void_results.is_empty() || resembles;
             let floats = !self.float_results.is_empty() || voids;
             let imports = !self.import_no_results.is_empty() || floats;
             let no_results = !self.no_results.is_empty() || imports;
@@ -3502,6 +3507,9 @@ mod callee_log {
                     push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
                     previous = address;
                 }
+            }
+            if resembles {
+                push_names(out, &self.resemblances, entry);
             }
         }
 
@@ -3687,8 +3695,9 @@ mod callee_log {
                 BTreeSet::new()
             } else {
                 let count = input.varint()?;
+                // Empty only when resemblances follow: one encoding.
                 ensure!(
-                    count != 0 && count <= input.0.len() as u64,
+                    (count != 0 || !input.0.is_empty()) && count <= input.0.len() as u64,
                     "callee answers have an invalid void result section"
                 );
                 let mut addresses = BTreeSet::new();
@@ -3702,6 +3711,16 @@ mod callee_log {
                     previous = address;
                 }
                 addresses
+            };
+            let resemblances = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, Reader::string)?;
+                ensure!(
+                    !answers.is_empty(),
+                    "callee answers have an empty resemblance section"
+                );
+                answers
             };
             let extension = Self {
                 defined_names,
@@ -3720,6 +3739,7 @@ mod callee_log {
                 import_no_results,
                 float_results,
                 void_results,
+                resemblances,
             };
             ensure!(
                 !extension.is_empty(),
@@ -4061,6 +4081,10 @@ mod callee_log {
             self.extension.name_evidence.get(&address).cloned()
         }
 
+        fn library_resemblance(&self, address: u64) -> Option<String> {
+            self.extension.resemblances.get(&address).cloned()
+        }
+
         fn data_slot_name(&self, slot: u64) -> Option<String> {
             self.extension.data_slot_names.get(&slot).cloned()
         }
@@ -4316,6 +4340,18 @@ mod callee_log {
                     .extension
                     .name_evidence
                     .insert(address, evidence.clone());
+            }
+            answer
+        }
+
+        fn library_resemblance(&self, address: u64) -> Option<String> {
+            let answer = self.inner.library_resemblance(address);
+            if let Some(text) = &answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .resemblances
+                    .insert(address, text.clone());
             }
             answer
         }
@@ -4859,6 +4895,34 @@ mod callee_log_tests {
             recording.into_log().encode(0)?,
             vec![4, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
+        Ok(())
+    }
+
+    /// Library resemblances replay from the log, after the void results
+    /// written empty.
+    #[test]
+    fn resemblance_answers_round_trip_after_empty_sections() -> Result<()> {
+        struct Resembling;
+        impl CalleeSource for Resembling {
+            fn library_resemblance(&self, address: u64) -> Option<String> {
+                (address == 0x6000).then(|| "lsx_alloc (set lib)".to_owned())
+            }
+        }
+        let recording = Recording::new(&Resembling);
+        assert!(recording.library_resemblance(0x6000).is_some());
+        assert!(recording.library_resemblance(0x1000).is_none());
+        let log = recording.into_log();
+        let bytes = log.encode(0x1000)?;
+        let replay = CalleeLog::decode(&bytes, 0x1000)?;
+        assert_eq!(replay, log);
+        assert_eq!(
+            replay.library_resemblance(0x6000).as_deref(),
+            Some("lsx_alloc (set lib)")
+        );
+        assert_eq!(replay.library_resemblance(0x1000), None);
+        let mut invalid = bytes;
+        invalid.push(0);
+        assert!(CalleeLog::decode(&invalid, 0x1000).is_err());
         Ok(())
     }
 

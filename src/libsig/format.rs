@@ -30,7 +30,27 @@
 //!   `str`ing whose first bytes are `target`. The referenced address is the
 //!   field's address plus the field's value plus `adjust` (decimal, signed);
 //!   on AArch64 the field value of a branch is its displacement in bytes;
-//! - `member`: the archive member (object file) the function came from.
+//! - `member`: the archive member (object file) the function came from;
+//! - `fields` (optional; sets written before it existed lack it): what
+//!   every relocated field of the code addresses, so that a match can be
+//!   checked field by field. `!` when some field could not be described
+//!   (the match is then never exact), `-` when the code has none, or `;`
+//!   separated `offset:adjust:content:target` items. The offset has a
+//!   prefix for a field that is not a 32-bit PC-relative displacement: `s`
+//!   a sign-extended 32-bit address, `u` a 32-bit address, `q` a 64-bit
+//!   address, `g` a PC-relative displacement of a GOT slot the linker may
+//!   have relaxed into one of the place itself. The addressed place is the
+//!   field's address (not for an address) plus the field's value plus
+//!   `adjust`: the
+//!   start of the symbol named `target` (`-` for an unnamed place), whose
+//!   first bytes are `content`: `-` (not recorded), `r<hex>` (read-only),
+//!   `w<hex>` (initialised writable data), each byte two hex digits or
+//!   `..` for a byte a relocation of the data sets, or `z<count>` (that
+//!   many zero-initialised bytes).
+//!
+//! A data record, `d<TAB>name<TAB>content`, gives the first bytes of data
+//! the library defines under an external name (content as in a field): a
+//! field of any set that names it without content is checked by them.
 
 use std::{collections::BTreeMap, fmt::Write as _};
 
@@ -57,6 +77,13 @@ pub const MAX_STRING_REF: usize = 64;
 pub const MAX_NAME_BYTES: usize = 4096;
 /// Mask items of one signature.
 pub const MAX_MASKS: usize = 1 << 16;
+/// Fields one signature describes at most; a function with more has none
+/// recorded (`!`).
+pub const MAX_FIELDS: usize = 4096;
+/// Bytes of an addressed place's content recorded.
+pub const MAX_CONTENT: usize = 64;
+/// Data records one set holds.
+pub const MAX_DATA: usize = 1 << 20;
 /// Header values (compiler strings, skip reasons) kept.
 pub const MAX_HEADER_ITEMS: usize = 256;
 
@@ -118,6 +145,63 @@ pub struct Reference {
     pub target: Vec<u8>,
 }
 
+/// What one relocated field addresses: the place's symbol, its first
+/// bytes, or both.
+/// How a relocated field gives its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldForm {
+    /// A 32-bit displacement from the field's address.
+    Pc32,
+    /// A sign-extended 32-bit address.
+    Abs32Signed,
+    /// A 32-bit address.
+    Abs32,
+    /// A 64-bit address.
+    Abs64,
+    /// A 32-bit displacement of a GOT slot holding the place's address, or
+    /// of the place itself where the linker relaxed the instruction.
+    Got,
+}
+
+impl FieldForm {
+    fn prefix(self) -> &'static str {
+        match self {
+            FieldForm::Pc32 => "",
+            FieldForm::Abs32Signed => "s",
+            FieldForm::Abs32 => "u",
+            FieldForm::Abs64 => "q",
+            FieldForm::Got => "g",
+        }
+    }
+
+    /// Bytes of the field.
+    pub fn width(self) -> usize {
+        if self == FieldForm::Abs64 { 8 } else { 4 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Field {
+    pub form: FieldForm,
+    pub offset: u32,
+    pub adjust: i64,
+    pub content: Option<Content>,
+    pub target: Option<String>,
+}
+
+/// The first bytes of an addressed place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Content {
+    /// Bytes of read-only (`writable: false`) or initialised writable data
+    /// or code; `None` for a byte a relocation of the data sets.
+    Bytes {
+        writable: bool,
+        bytes: Vec<Option<u8>>,
+    },
+    /// Zero-initialised bytes.
+    Zero(u32),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Signature {
     pub name: String,
@@ -128,6 +212,9 @@ pub struct Signature {
     pub masks: Vec<Mask>,
     pub refs: Vec<Reference>,
     pub member: String,
+    /// Every relocated field, when the set records them and each could be
+    /// described (`None`: not recorded, or some field could not be).
+    pub fields: Option<Vec<Field>>,
 }
 
 impl Signature {
@@ -237,6 +324,10 @@ pub struct SetHeader {
 pub struct SigSet {
     pub header: SetHeader,
     pub signatures: Vec<Signature>,
+    /// The first bytes of the data the library defines for other code
+    /// (external symbols outside code), by name: `d` records. A field
+    /// naming one, in this set or another, is checked by them.
+    pub data: Vec<(String, Content)>,
 }
 
 /// Escape bytes that are not printable ASCII or are separators: `%XX`.
@@ -320,6 +411,14 @@ pub fn write(set: &SigSet) -> String {
     for (reason, count) in header.skipped.iter().take(MAX_HEADER_ITEMS) {
         let _ = writeln!(out, "skipped\t{}\t{count}", escape(reason.as_bytes()));
     }
+    for (name, content) in set.data.iter().take(MAX_DATA) {
+        let _ = writeln!(
+            out,
+            "d\t{}\t{}",
+            escape(name.as_bytes()),
+            content_text(content)
+        );
+    }
     for signature in &set.signatures {
         let masks = if signature.masks.is_empty() {
             "-".to_owned()
@@ -359,9 +458,33 @@ pub fn write(set: &SigSet) -> String {
                 .collect::<Vec<_>>()
                 .join(";")
         };
+        let fields = match &signature.fields {
+            None => "!".to_owned(),
+            Some(fields) if fields.is_empty() => "-".to_owned(),
+            Some(fields) => fields
+                .iter()
+                .map(|field| {
+                    let content = field
+                        .content
+                        .as_ref()
+                        .map_or_else(|| "-".to_owned(), content_text);
+                    format!(
+                        "{}{}:{}:{content}:{}",
+                        field.form.prefix(),
+                        field.offset,
+                        field.adjust,
+                        field
+                            .target
+                            .as_deref()
+                            .map_or_else(|| "-".to_owned(), |name| escape(name.as_bytes()))
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(";"),
+        };
         let _ = writeln!(
             out,
-            "f\t{}\t{}\t{:016x}\t{}\t{masks}\t{aliases}\t{refs}\t{}",
+            "f\t{}\t{}\t{:016x}\t{}\t{masks}\t{aliases}\t{refs}\t{}\t{fields}",
             escape(signature.name.as_bytes()),
             signature.len,
             signature.hash,
@@ -370,6 +493,61 @@ pub fn write(set: &SigSet) -> String {
         );
     }
     out
+}
+
+/// A content as the set file spells it: `r<hex>`, `w<hex>` (`..` for a
+/// relocated byte) or `z<count>`.
+fn content_text(content: &Content) -> String {
+    match content {
+        Content::Zero(count) => format!("z{count}"),
+        Content::Bytes { writable, bytes } => {
+            let mut text = String::from(if *writable { "w" } else { "r" });
+            for byte in bytes {
+                match byte {
+                    Some(byte) => {
+                        let _ = write!(text, "{byte:02x}");
+                    }
+                    None => text.push_str(".."),
+                }
+            }
+            text
+        }
+    }
+}
+
+/// [`content_text`] read back; `-` is no content.
+fn parse_content(text: &str) -> Result<Option<Content>> {
+    Ok(match text.split_at_checked(1) {
+        Some(("-", "")) => None,
+        Some(("z", count)) => {
+            let count: u32 = count.parse().context("zero count")?;
+            ensure!(
+                (1..=MAX_CONTENT as u32).contains(&count),
+                "a zero count out of range"
+            );
+            Some(Content::Zero(count))
+        }
+        Some((class @ ("r" | "w"), digits)) => {
+            ensure!(
+                !digits.is_empty() && digits.len() % 2 == 0 && digits.len() / 2 <= MAX_CONTENT,
+                "malformed content"
+            );
+            let bytes = (0..digits.len())
+                .step_by(2)
+                .map(|at| match &digits[at..at + 2] {
+                    ".." => Ok(None),
+                    pair => u8::from_str_radix(pair, 16)
+                        .map(Some)
+                        .context("malformed content"),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Some(Content::Bytes {
+                writable: class == "w",
+                bytes,
+            })
+        }
+        _ => bail!("an unknown content"),
+    })
 }
 
 /// Parse a set. Every field is checked: a damaged or foreign file is an
@@ -462,6 +640,18 @@ pub fn parse(text: &str) -> Result<SigSet> {
                         "more than {MAX_SIGNATURES} functions"
                     );
                     set.signatures.push(parse_function(fields)?);
+                }
+                Some("d") => {
+                    ensure!(seen_header, "data before the set line");
+                    ensure!(
+                        set.data.len() < MAX_DATA,
+                        "more than {MAX_DATA} data records"
+                    );
+                    let name = unescape_name(fields.next().context("no data name")?)?;
+                    let content = parse_content(fields.next().context("no data content")?)?
+                        .context("data without content")?;
+                    ensure!(fields.next().is_none(), "a data record with extra fields");
+                    set.data.push((name, content));
                 }
                 Some(other) => bail!("unknown record {other:?}"),
                 None => {}
@@ -565,6 +755,15 @@ fn parse_function<'a>(mut fields: impl Iterator<Item = &'a str>) -> Result<Signa
         }
     }
     let member = String::from_utf8_lossy(&unescape(next("member")?, MAX_NAME_BYTES)?).into_owned();
+    let recorded = match fields.next() {
+        None | Some("!") => None,
+        Some("-") => Some(Vec::new()),
+        Some(text) => Some(parse_fields(text, len)?),
+    };
+    ensure!(
+        fields.next().is_none(),
+        "a function record with extra fields"
+    );
     let signature = Signature {
         name,
         aliases,
@@ -574,6 +773,7 @@ fn parse_function<'a>(mut fields: impl Iterator<Item = &'a str>) -> Result<Signa
         masks,
         refs,
         member,
+        fields: recorded,
     };
     let mask = signature.prefix_mask(signature.prefix.len());
     ensure!(
@@ -585,6 +785,49 @@ fn parse_function<'a>(mut fields: impl Iterator<Item = &'a str>) -> Result<Signa
         "the prefix has bits its mask clears"
     );
     Ok(signature)
+}
+
+fn parse_fields(text: &str, len: u32) -> Result<Vec<Field>> {
+    let mut fields = Vec::new();
+    for item in text.split(';') {
+        ensure!(fields.len() < MAX_FIELDS, "too many fields");
+        let mut parts = item.splitn(4, ':');
+        let offset_text = parts.next().context("field offset")?;
+        let (form, digits) = match offset_text.split_at_checked(1) {
+            Some(("s", rest)) => (FieldForm::Abs32Signed, rest),
+            Some(("u", rest)) => (FieldForm::Abs32, rest),
+            Some(("q", rest)) => (FieldForm::Abs64, rest),
+            Some(("g", rest)) => (FieldForm::Got, rest),
+            _ => (FieldForm::Pc32, offset_text),
+        };
+        let offset: u32 = digits.parse().context("field offset")?;
+        ensure!(
+            u64::from(offset) + form.width() as u64 <= u64::from(len),
+            "a field outside the function"
+        );
+        let adjust: i64 = parts
+            .next()
+            .context("field adjust")?
+            .parse()
+            .context("field adjust")?;
+        let content = parse_content(parts.next().context("field content")?)?;
+        let target = match parts.next().context("field target")? {
+            "-" => None,
+            name => Some(unescape_name(name)?),
+        };
+        ensure!(
+            content.is_some() || target.is_some(),
+            "a field with neither content nor target"
+        );
+        fields.push(Field {
+            form,
+            offset,
+            adjust,
+            content,
+            target,
+        });
+    }
+    Ok(fields)
 }
 
 #[cfg(test)]
@@ -623,7 +866,36 @@ mod tests {
                     target: b"hello;\tworld".to_vec(),
                 }],
                 member: "demo.o".into(),
+                fields: Some(vec![
+                    Field {
+                        form: FieldForm::Pc32,
+                        offset: 5,
+                        adjust: 4,
+                        content: Some(Content::Bytes {
+                            writable: false,
+                            bytes: vec![Some(b'h'), None, Some(0)],
+                        }),
+                        target: None,
+                    },
+                    Field {
+                        form: FieldForm::Got,
+                        offset: 5,
+                        adjust: -4,
+                        content: Some(Content::Zero(8)),
+                        target: Some("a:b;c".into()),
+                    },
+                ]),
             }],
+            data: vec![
+                ("flag".into(), Content::Zero(8)),
+                (
+                    "table".into(),
+                    Content::Bytes {
+                        writable: true,
+                        bytes: vec![None, Some(7)],
+                    },
+                ),
+            ],
         }
     }
 
@@ -635,6 +907,37 @@ mod tests {
         assert_eq!(read.header, set.header);
         assert_eq!(read.signatures, set.signatures);
         assert_eq!(read.signatures[0].solid_bytes(), 7);
+        assert_eq!(read.data, set.data);
+        // Data records need content and nothing after it.
+        for damaged in ["d\tx\t-", "d\tx", "d\tx\tz8\textra", "d\tx\tq1"] {
+            let changed = text.replacen("d\ttable\tw..07", damaged, 1);
+            assert!(parse(&changed).is_err(), "{damaged}");
+        }
+        // A record without the fields column (an older set) reads as one
+        // whose fields are not recorded, as does `!`.
+        let line = text.lines().find(|line| line.starts_with("f\t")).unwrap();
+        let (older, _) = line.rsplit_once('\t').unwrap();
+        for record in [older.to_owned(), format!("{older}\t!")] {
+            let changed = text.replace(line, &record);
+            assert_eq!(parse(&changed).unwrap().signatures[0].fields, None);
+        }
+        let empty = text.replace(line, &format!("{older}\t-"));
+        assert_eq!(
+            parse(&empty).unwrap().signatures[0].fields,
+            Some(Vec::new())
+        );
+        for damaged in [
+            "5:4:q12:-",
+            "5:4:-:-",
+            "99:4:-:x",
+            "5:4:r1:-",
+            "5:4:z0:-",
+            "q5:0:-:x",
+        ] {
+            let changed = text.replace(line, &format!("{older}\t{damaged}"));
+            assert!(parse(&changed).is_err(), "{damaged}");
+        }
+        assert!(parse(&text.replace(line, &format!("{line}\textra"))).is_err());
     }
 
     #[test]

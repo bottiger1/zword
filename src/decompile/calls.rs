@@ -243,6 +243,13 @@ pub trait CalleeSource {
         None
     }
 
+    /// What library code the start at `address` resembles without an exact
+    /// match naming it (`memcpy (set <name>)`, `one of a, b (set <name>)`):
+    /// evidence the text lists, never a name.
+    fn library_resemblance(&self, _address: u64) -> Option<String> {
+        None
+    }
+
     /// The function's own name, when a table that names functions (a
     /// symbol table, the export directory, Go's function table,
     /// Objective-C metadata) gives it one; not the name a stub or thunk
@@ -1913,6 +1920,10 @@ pub struct RecoveredCall {
     /// `CalleeSource::name_evidence`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inferred: Option<String>,
+    /// An unnamed direct callee's resemblance to library code
+    /// (`CalleeSource::library_resemblance`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resembles: Option<String>,
     /// Constant arguments that point at the start of a string in a
     /// read-only string section, by position: the string (observed bytes)
     /// and whether it is UTF-16. Printed as the literal, with the address
@@ -4518,6 +4529,9 @@ fn describe(
         selector,
         arg_classes,
         via,
+        resembles: address
+            .filter(|_| inferred.is_none() && kind == CalleeKind::Address)
+            .and_then(|address| callees.library_resemblance(address)),
         inferred,
         arg_strings,
         arg_symbols,

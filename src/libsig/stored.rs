@@ -36,7 +36,9 @@ use super::{
 use crate::store::{self, trust};
 
 pub const APPLIED_FORMAT: &str = "zword-libsig-applied";
-pub const APPLIED_VERSION: u32 = 1;
+/// Version 2 adds exact matches; a version 1 document, from before them,
+/// is read with its shown names as tentative ones.
+pub const APPLIED_VERSION: u32 = 2;
 /// Bytes of one applied document read at most.
 pub const MAX_APPLIED_BYTES: u64 = 512 << 20;
 /// Rows of one applied document.
@@ -95,6 +97,26 @@ pub struct AppliedDoc {
 }
 
 /// An applied document with its lookups.
+/// [`Applied::resemblance`] of one row.
+pub fn resemblance(row: &MatchRow) -> Option<(Vec<&str>, usize, &MatchRow)> {
+    if row.table_name.is_some() || row.shown {
+        return None;
+    }
+    if row.tentative {
+        let name = row.name.as_deref().filter(|name| !name.is_empty())?;
+        return Some((vec![name], 0, row));
+    }
+    (row.status == "ambiguous"
+        && row.solid_bytes >= super::matcher::MIN_NAMED_SOLID_BYTES
+        && !row.continues
+        && !row.candidates.is_empty())
+    .then(|| {
+        let names: Vec<&str> = row.candidates.iter().map(String::as_str).collect();
+        let more = row.candidate_count.saturating_sub(names.len());
+        (names, more, row)
+    })
+}
+
 #[derive(Debug)]
 pub struct Applied {
     pub doc: AppliedDoc,
@@ -141,6 +163,14 @@ impl Applied {
     /// The row of a start whose library name other answers show.
     pub fn shown(&self, address: u64) -> Option<&MatchRow> {
         self.at(address).filter(|row| row.shown)
+    }
+
+    /// What the row at `address` suggests its start is without naming
+    /// it in the default view: a tentative row's name, or the candidates
+    /// an ambiguous row long enough to name lists, with the number of
+    /// candidates not listed. Never for a start a table names.
+    pub fn resemblance(&self, address: u64) -> Option<(Vec<&str>, usize, &MatchRow)> {
+        resemblance(self.at(address)?)
     }
 
     /// Starts a shown library name (or alias) names.
@@ -538,14 +568,24 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Option<Arc<Applied>>> {
         return Ok(Some(known));
     }
     let bytes = read_opened_bounded(file, &path, MAX_APPLIED_BYTES)?;
-    let doc: AppliedDoc = serde_json::from_slice(unframed(&bytes)?)
+    let mut doc: AppliedDoc = serde_json::from_slice(unframed(&bytes)?)
         .with_context(|| format!("reading {}", path.display()))?;
     ensure!(
-        doc.format == APPLIED_FORMAT && doc.version == APPLIED_VERSION,
+        doc.format == APPLIED_FORMAT && (1..=APPLIED_VERSION).contains(&doc.version),
         "unknown applied format {} version {}",
         doc.format,
         doc.version
     );
+    if doc.version == 1 {
+        for row in &mut doc.matches {
+            row.tentative = row.shown;
+            row.shown = false;
+            row.exact = false;
+        }
+        doc.counts.tentative = doc.counts.shown;
+        doc.counts.shown = 0;
+        doc.counts.exact = 0;
+    }
     ensure!(
         doc.binary_id.eq_ignore_ascii_case(&binary_id) && doc.revision == current,
         "{} belongs to another binary or revision",

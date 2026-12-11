@@ -19,9 +19,9 @@ use object::{
 use sha2::{Digest, Sha256};
 
 use super::format::{
-    Arch, MAX_ALIASES, MAX_FUNCTION_BYTES, MAX_HEADER_ITEMS, MAX_REFS, MAX_SIGNATURES,
-    MAX_STRING_REF, Mask, PREFIX_BYTES, RefKind, Reference, SetHeader, SigSet, Signature,
-    apply_masks, masked_hash, normalize_masks,
+    Arch, Content, Field, FieldForm, MAX_ALIASES, MAX_CONTENT, MAX_FIELDS, MAX_FUNCTION_BYTES,
+    MAX_HEADER_ITEMS, MAX_REFS, MAX_SIGNATURES, MAX_STRING_REF, Mask, PREFIX_BYTES, RefKind,
+    Reference, SetHeader, SigSet, Signature, apply_masks, masked_hash, normalize_masks,
 };
 
 /// Bytes of one input file read at most.
@@ -63,7 +63,14 @@ struct Builder {
     signatures: Vec<Signature>,
     seen: HashSet<(String, u64, u32)>,
     compilers: Vec<String>,
+    /// The first bytes of the data each external symbol of the input names
+    /// (`None`: definitions disagree, or none can be read): the set's data
+    /// records.
+    data: HashMap<String, Option<Content>>,
 }
+
+/// External data symbols [`Builder::data`] keeps at most.
+const MAX_DATA_SYMBOLS: usize = 1 << 20;
 
 /// Build the sets of one input file (an archive or a single object). One
 /// set per architecture and object format found in it, usually one.
@@ -154,6 +161,13 @@ pub fn build_bytes(
                 skipped: counts.skipped.clone(),
             },
             signatures,
+            data: builder
+                .data
+                .into_iter()
+                .filter_map(|(name, content)| Some((name, content?)))
+                .collect::<BTreeMap<_, _>>()
+                .into_iter()
+                .collect(),
         });
     }
     Ok((sets, counts))
@@ -215,6 +229,7 @@ fn add_object(
         signatures: Vec::new(),
         seen: HashSet::new(),
         compilers: Vec::new(),
+        data: HashMap::new(),
     });
     if let Some(section) = file.section_by_name(".comment")
         && let Ok(bytes) = section.data()
@@ -313,6 +328,8 @@ fn add_object(
     groups.sort_by_key(|group| (group.section.0, group.address, group.size));
     // Relocations, read once per section that has functions.
     let mut relocations: HashMap<SectionIndex, Vec<(u64, object::Relocation)>> = HashMap::new();
+    let mut truncated: HashSet<SectionIndex> = HashSet::new();
+    let mut places = Places::new(&file, arch, format);
     for group in &groups {
         if relocations.contains_key(&group.section) {
             continue;
@@ -322,6 +339,7 @@ fn add_object(
             for (count, item) in section.relocations().enumerate() {
                 if count >= MAX_RELOCATIONS {
                     skip(counts, "relocation_limit");
+                    truncated.insert(group.section);
                     break;
                 }
                 list.push(item);
@@ -370,6 +388,7 @@ fn add_object(
         };
         let mut masks = Vec::new();
         let mut refs = Vec::new();
+        let mut fields = (!truncated.contains(&group.section)).then(Vec::new);
         for (offset, relocation) in relocs[first..]
             .iter()
             .take_while(|(offset, _)| *offset < group.address + group.size)
@@ -378,6 +397,12 @@ fn add_object(
             let Some(mask) = relocation_mask(arch, format, raw_type(relocation.flags())) else {
                 continue;
             };
+            if let Some(list) = &mut fields {
+                match field(&mut places, body, at, relocation, &bounds) {
+                    Some(item) if list.len() < MAX_FIELDS => list.push(item),
+                    _ => fields = None,
+                }
+            }
             let start = at as i64 + mask.0;
             let end = (start + mask.1.len() as i64).min(group.size as i64);
             let start_clamped = start.max(0);
@@ -440,7 +465,270 @@ fn add_object(
             masks,
             refs,
             member: member.to_owned(),
+            fields,
         });
+    }
+    // The data this object defines for other objects' fields: external
+    // symbols outside code.
+    for symbol in file.symbols().take(MAX_SYMBOLS) {
+        if !symbol.is_definition()
+            || symbol.is_local()
+            || matches!(symbol.kind(), SymbolKind::Text | SymbolKind::Section)
+        {
+            continue;
+        }
+        let (Some(section), Ok(name)) = (symbol.section_index(), symbol.name()) else {
+            continue;
+        };
+        if name.is_empty() || name.len() > 4096 {
+            continue;
+        }
+        let executable = file
+            .section_by_index(section)
+            .is_ok_and(|section| section.kind() == SectionKind::Text);
+        if executable {
+            continue;
+        }
+        let content = places.content(section, symbol.address(), symbol.size());
+        let full = builder.data.len() >= MAX_DATA_SYMBOLS;
+        match builder.data.get_mut(name) {
+            Some(known) => {
+                if *known != content {
+                    *known = None;
+                }
+            }
+            None if !full => {
+                builder.data.insert(name.to_owned(), content);
+            }
+            None => {}
+        }
+    }
+}
+
+/// The sections of one object file whose contents fields record, read
+/// once each: kind, bytes, symbol starts and the bytes relocations set.
+struct Places<'a, 'data> {
+    file: &'a object::File<'data>,
+    arch: Arch,
+    format: &'a str,
+    sections: HashMap<SectionIndex, Option<Place<'data>>>,
+    /// Section offsets where symbols start, by section, read once.
+    starts: Option<HashMap<SectionIndex, Vec<u64>>>,
+}
+
+struct Place<'data> {
+    kind: SectionKind,
+    size: u64,
+    data: &'data [u8],
+    /// Section offsets where symbols start, sorted.
+    starts: Vec<u64>,
+    /// Section byte ranges relocations set, sorted by start.
+    relocated: Vec<(u64, u64)>,
+}
+
+impl<'a, 'data> Places<'a, 'data> {
+    fn new(file: &'a object::File<'data>, arch: Arch, format: &'a str) -> Self {
+        Self {
+            file,
+            arch,
+            format,
+            sections: HashMap::new(),
+            starts: None,
+        }
+    }
+
+    fn place(&mut self, index: SectionIndex) -> Option<&Place<'data>> {
+        let (file, arch, format) = (self.file, self.arch, self.format);
+        let all = self.starts.get_or_insert_with(|| {
+            let mut all: HashMap<SectionIndex, Vec<u64>> = HashMap::new();
+            for symbol in file.symbols().take(MAX_SYMBOLS) {
+                if symbol.kind() != SymbolKind::Section
+                    && let Some(section) = symbol.section_index()
+                {
+                    all.entry(section).or_default().push(symbol.address());
+                }
+            }
+            for starts in all.values_mut() {
+                starts.sort_unstable();
+                starts.dedup();
+            }
+            all
+        });
+        self.sections
+            .entry(index)
+            .or_insert_with(|| {
+                let section = file.section_by_index(index).ok()?;
+                let data = section.data().ok()?;
+                let mut relocated = Vec::new();
+                for (count, (offset, relocation)) in section.relocations().enumerate() {
+                    // Bytes a relocation sets cannot all be known: a
+                    // section with too many is not described.
+                    if count >= MAX_RELOCATIONS {
+                        return None;
+                    }
+                    let (start, bits) = relocation_mask(arch, format, raw_type(relocation.flags()))
+                        .unwrap_or((0, Vec::new()));
+                    let from = (offset as i64).saturating_add(start).max(0) as u64;
+                    relocated.push((from, from.saturating_add(bits.len() as u64)));
+                }
+                relocated.sort_unstable();
+                Some(Place {
+                    kind: section.kind(),
+                    size: section.size(),
+                    data,
+                    starts: all.get(&index).cloned().unwrap_or_default(),
+                    relocated,
+                })
+            })
+            .as_ref()
+    }
+
+    /// The first bytes of the place at `offset` of section `index`: up to
+    /// `size` bytes when the symbol there has one, else up to the next
+    /// symbol, never past the section's end or [`MAX_CONTENT`].
+    fn content(&mut self, index: SectionIndex, offset: u64, size: u64) -> Option<Content> {
+        let place = self.place(index)?;
+        let writable = match place.kind {
+            SectionKind::Text
+            | SectionKind::ReadOnlyData
+            | SectionKind::ReadOnlyDataWithRel
+            | SectionKind::ReadOnlyString => false,
+            SectionKind::Data => true,
+            SectionKind::UninitializedData => {
+                let end = Self::end(place, offset, size);
+                let count = u32::try_from(end.checked_sub(offset)?).ok()?;
+                return (count > 0).then_some(Content::Zero(count));
+            }
+            _ => return None,
+        };
+        let end = Self::end(place, offset, size);
+        let range = usize::try_from(offset).ok()?..usize::try_from(end).ok()?;
+        let bytes = place.data.get(range)?;
+        let first = place.relocated.partition_point(|(_, stop)| *stop <= offset);
+        let bytes: Vec<Option<u8>> = bytes
+            .iter()
+            .enumerate()
+            .map(|(index, byte)| {
+                let at = offset + index as u64;
+                let set = place.relocated[first..]
+                    .iter()
+                    .take_while(|(start, _)| *start <= at)
+                    .any(|(start, stop)| (*start..*stop).contains(&at));
+                (!set).then_some(*byte)
+            })
+            .collect();
+        bytes
+            .iter()
+            .any(Option::is_some)
+            .then_some(Content::Bytes { writable, bytes })
+    }
+
+    fn end(place: &Place<'_>, offset: u64, size: u64) -> u64 {
+        let next = if size > 0 {
+            offset.saturating_add(size)
+        } else {
+            place
+                .starts
+                .iter()
+                .copied()
+                .find(|start| *start > offset)
+                .unwrap_or(place.size)
+        };
+        next.min(place.size)
+            .min(offset.saturating_add(MAX_CONTENT as u64))
+    }
+}
+
+/// What the relocated field at `at` of `body` addresses, for an exact
+/// match to check: a named symbol (and its first bytes when this object
+/// defines it), or the first bytes of an unnamed place. `None` when the
+/// field cannot be described: a relocation other than a PC-relative one
+/// (a GOT or TLS form, an absolute address), or an unnamed place whose
+/// bytes are not recorded.
+fn field(
+    places: &mut Places<'_, '_>,
+    body: &[u8],
+    at: u64,
+    relocation: &object::Relocation,
+    bounds: &[(u32, u32)],
+) -> Option<Field> {
+    if places.arch != Arch::X86_64 {
+        return None;
+    }
+    let RelocationTarget::Symbol(index) = relocation.target() else {
+        return None;
+    };
+    let symbol = places.file.symbol_by_index(index).ok()?;
+    let at_usize = usize::try_from(at).ok()?;
+    let offset = u32::try_from(at).ok()?;
+    // The form, the addend as an ELF addend (S + A, less P for a
+    // displacement) and, for a displacement, the bytes from the field to
+    // the end of its instruction.
+    let implicit = |width: usize| -> Option<i64> {
+        let field = body.get(at_usize..at_usize.checked_add(width)?)?;
+        Some(match width {
+            8 => i64::from_le_bytes(field.try_into().ok()?),
+            _ => i64::from(i32::from_le_bytes(field.try_into().ok()?)),
+        })
+    };
+    let (form, addend, tail) = match (places.format, raw_type(relocation.flags())) {
+        ("elf", Some(2 | 4)) => (FieldForm::Pc32, relocation.addend(), tail_of(bounds, at)),
+        ("elf", Some(11)) => (FieldForm::Abs32Signed, relocation.addend(), Some(0)),
+        ("elf", Some(10)) => (FieldForm::Abs32, relocation.addend(), Some(0)),
+        ("elf", Some(1)) => (FieldForm::Abs64, relocation.addend(), Some(0)),
+        ("elf", Some(9 | 41 | 42)) => (FieldForm::Got, relocation.addend(), None),
+        ("coff", Some(typ @ 4..=9)) => {
+            let extra = i64::from(typ) - 4;
+            (FieldForm::Pc32, implicit(4)? - 4 - extra, Some(4 + extra))
+        }
+        ("coff", Some(1)) => (FieldForm::Abs64, implicit(8)?, Some(0)),
+        ("coff", Some(2)) => (FieldForm::Abs32, implicit(4)?, Some(0)),
+        _ => return None,
+    };
+    let name = symbol
+        .name()
+        .ok()
+        .filter(|name| !name.is_empty() && !name.starts_with(".L") && name.len() <= 4096)
+        .filter(|_| symbol.kind() != SymbolKind::Section);
+    match name {
+        Some(name) => {
+            let opcode = at_usize.checked_sub(1).and_then(|at| body.get(at)).copied();
+            let call = matches!(opcode, Some(0xe8 | 0xe9));
+            // A call names its target: the callee is checked by its own
+            // match. Other places are also checked by their bytes.
+            let content = match symbol.section_index() {
+                Some(section) if !call => places.content(section, symbol.address(), symbol.size()),
+                _ => None,
+            };
+            Some(Field {
+                form,
+                offset,
+                adjust: addend.checked_neg()?,
+                content,
+                target: Some(name.to_owned()),
+            })
+        }
+        None => {
+            // The place is the field's target: S + A + the bytes to the
+            // instruction's end.
+            let tail = tail?;
+            let section = symbol.section_index()?;
+            let place = u64::try_from(
+                i64::try_from(symbol.address())
+                    .ok()?
+                    .checked_add(addend)?
+                    .checked_add(tail)?,
+            )
+            .ok()?;
+            let content = places.content(section, place, 0)?;
+            Some(Field {
+                form,
+                offset,
+                adjust: if form == FieldForm::Pc32 { tail } else { 0 },
+                content: Some(content),
+                target: None,
+            })
+        }
     }
 }
 

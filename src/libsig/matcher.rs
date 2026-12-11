@@ -54,6 +54,11 @@ pub trait Memory {
     fn code(&self, address: u64, len: usize) -> Option<Vec<u8>>;
     /// Up to `max` mapped bytes at `address`, or `None`.
     fn bytes(&self, address: u64, max: usize) -> Option<Vec<u8>>;
+    /// The import a table of the image binds to the pointer slot at
+    /// `address`.
+    fn import_slot(&self, _address: u64) -> Option<String> {
+        None
+    }
 }
 
 struct Group {
@@ -69,6 +74,8 @@ pub struct Index {
     groups: Vec<Group>,
     /// Name (and alias) to a canonical name: names of one function are equal.
     canonical: HashMap<String, String>,
+    /// The sets' data records by name (`None`: two sets disagree).
+    data: HashMap<String, Option<super::format::Content>>,
     pub signatures: usize,
     pub too_short: usize,
 }
@@ -84,6 +91,7 @@ impl Index {
             entries: Vec::new(),
             groups: Vec::new(),
             canonical: HashMap::new(),
+            data: HashMap::new(),
             signatures: 0,
             too_short: 0,
         };
@@ -93,6 +101,18 @@ impl Index {
                 continue;
             }
             let set_index = index.sets.len() as u16;
+            for (name, content) in &loaded.set.data {
+                match index.data.get_mut(name) {
+                    Some(known) => {
+                        if known.as_ref() != Some(content) {
+                            *known = None;
+                        }
+                    }
+                    None => {
+                        index.data.insert(name.clone(), Some(content.clone()));
+                    }
+                }
+            }
             for (number, signature) in loaded.set.signatures.iter().enumerate() {
                 index.signatures += 1;
                 let canonical = normalize(&signature.name).to_owned();
@@ -251,6 +271,22 @@ pub struct MatchRow {
     pub table_name: Option<String>,
     /// Whether other answers show this name.
     pub shown: bool,
+    /// Every relocated field of the matched code was checked and holds
+    /// what the library code addresses: callees whose code is the expected
+    /// function's, confirmed the same way (or that the image's tables or
+    /// import slots name so), places with the expected bytes; and every other signature whose code matched
+    /// here has a field the binary contradicts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact: bool,
+    /// The name the matched code suggests without the proof an exact match
+    /// has: shown only as evidence, and named in the readable view.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tentative: bool,
+    /// Every signature of the matched name has a field the binary
+    /// contradicts (code that addresses another table, say): the name is
+    /// not even suggested.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refuted: bool,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -293,6 +329,10 @@ pub struct Counts {
     pub rejected_by_reference: usize,
     pub already_named: usize,
     pub shown: usize,
+    #[serde(default)]
+    pub exact: usize,
+    #[serde(default)]
+    pub tentative: usize,
 }
 
 enum Check {
@@ -331,11 +371,14 @@ fn x86_boundary(after: Option<&[u8]>) -> bool {
 
 /// Match every candidate start. `table_names` gives the names the image's
 /// own tables give an address.
+/// `own_names` are the names of `table_names` that the image's tables
+/// state (not inferred): only they confirm a field of an exact match.
 pub fn run(
     index: &Index,
     memory: &dyn Memory,
     candidates: &[u64],
     table_names: &HashMap<u64, Vec<String>>,
+    own_names: &HashMap<u64, Vec<String>>,
     mut keep_going: impl FnMut() -> bool,
 ) -> (Vec<MatchRow>, Counts, bool) {
     let mut counts = Counts::default();
@@ -423,6 +466,7 @@ pub fn run(
         }
         rows = decided.into_iter().map(|(row, _)| row).collect();
     }
+    mark_exact(index, memory, &found, &mut rows, own_names);
     for row in &rows {
         match (row.status.as_str(), row.confidence.as_str()) {
             ("matched", "high") => counts.matched_high += 1,
@@ -440,8 +484,314 @@ pub fn run(
         if row.shown {
             counts.shown += 1;
         }
+        if row.exact {
+            counts.exact += 1;
+        }
     }
     (rows, counts, finished)
+}
+
+/// Rounds of [`mark_exact`] at most; each drops at least one start.
+const MAX_EXACT_ROUNDS: usize = 64;
+
+/// Mark the matched rows whose every field holds (see [`MatchRow::exact`]).
+///
+/// Exactness is decided per hit (a signature's code at a start): every hit
+/// that does not run on past its end is assumed to hold, and a hit with a
+/// field that does not hold under the hits left is dropped, until none is.
+/// A call field holds when the callee's start keeps a hit of the expected
+/// function: its code is that function's code, itself confirmed, whether
+/// or not other library functions share that code. Dropping a hit only
+/// takes confirmations away (a hit never contradicts), so what stays holds
+/// under what stays. Rounds past [`MAX_EXACT_ROUNDS`] leave nothing exact.
+fn mark_exact(
+    index: &Index,
+    memory: &dyn Memory,
+    found: &[(u64, Vec<Hit>)],
+    rows: &mut [MatchRow],
+    own_names: &HashMap<u64, Vec<String>>,
+) {
+    let mut holding: HashMap<u64, Vec<u32>> = found
+        .iter()
+        .map(|(address, hits)| {
+            let kept = hits
+                .iter()
+                .filter(|hit| !hit.continues)
+                .map(|hit| hit.entry)
+                .collect();
+            (*address, kept)
+        })
+        .collect();
+    let mut rounds = 0;
+    loop {
+        let mut dropped: Vec<(u64, u32)> = Vec::new();
+        for (address, hits) in found {
+            for hit in hits {
+                if holding[address].contains(&hit.entry)
+                    && verdict(index, memory, *address, hit, &holding, own_names) != Verdict::Holds
+                {
+                    dropped.push((*address, hit.entry));
+                }
+            }
+        }
+        if dropped.is_empty() {
+            break;
+        }
+        rounds += 1;
+        if rounds >= MAX_EXACT_ROUNDS {
+            holding.clear();
+            break;
+        }
+        for (address, entry) in dropped {
+            if let Some(list) = holding.get_mut(&address) {
+                list.retain(|kept| *kept != entry);
+            }
+        }
+    }
+    for (number, (address, hits)) in found.iter().enumerate() {
+        let row = &rows[number];
+        if row.status != "matched" {
+            continue;
+        }
+        let Some(name) = row.name.as_deref() else {
+            continue;
+        };
+        let kept = holding.get(address).map_or(&[][..], Vec::as_slice);
+        let mut holds = false;
+        let mut others_contradicted = true;
+        let mut own_contradicted = true;
+        for hit in hits {
+            let (_, signature) = index.signature(hit.entry);
+            let same = std::iter::once(&signature.name)
+                .chain(&signature.aliases)
+                .any(|own| index.same_name(own, name));
+            let contradicted = || {
+                verdict(index, memory, *address, hit, &holding, own_names) == Verdict::Contradicted
+            };
+            if same {
+                holds |= kept.contains(&hit.entry);
+                own_contradicted &= contradicted();
+            } else {
+                others_contradicted &= contradicted();
+            }
+        }
+        let exact = row.confidence != "low" && holds && others_contradicted;
+        rows[number].exact = exact;
+        rows[number].refuted = !exact && own_contradicted;
+    }
+}
+
+#[derive(PartialEq)]
+enum Verdict {
+    Holds,
+    Contradicted,
+    Unknown,
+}
+
+/// [`fields_verdict`] of one hit at `address`.
+fn verdict(
+    index: &Index,
+    memory: &dyn Memory,
+    address: u64,
+    hit: &Hit,
+    holding: &HashMap<u64, Vec<u32>>,
+    own_names: &HashMap<u64, Vec<String>>,
+) -> Verdict {
+    let (loaded, signature) = index.signature(hit.entry);
+    let arch = loaded.set.header.arch.unwrap_or(Arch::X86_64);
+    fields_verdict(
+        index, memory, arch, address, hit, signature, holding, own_names,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fields_verdict(
+    index: &Index,
+    memory: &dyn Memory,
+    arch: Arch,
+    address: u64,
+    hit: &Hit,
+    signature: &Signature,
+    holding: &HashMap<u64, Vec<u32>>,
+    own_names: &HashMap<u64, Vec<String>>,
+) -> Verdict {
+    let Some(fields) = &signature.fields else {
+        return Verdict::Unknown;
+    };
+    if arch != Arch::X86_64 || !fields_cover_masks(signature, fields) {
+        return Verdict::Unknown;
+    }
+    let mut verdict = Verdict::Holds;
+    for field in fields {
+        let check = |target| field_check(index, memory, target, field, holding, own_names);
+        let found = match field_target(address, &hit.bytes, field) {
+            None => Verdict::Unknown,
+            Some(Place::At(target)) => check(target),
+            // A GOT slot: the place is the address the slot holds, or the
+            // symbol the image binds the slot to. What a slot holds in the
+            // file may be left to the loader, so a slot that does not
+            // confirm contradicts nothing.
+            Some(Place::Slot(slot)) => {
+                let bound = || {
+                    memory.import_slot(slot).is_some_and(|name| {
+                        field.target.as_deref().is_some_and(|expected| {
+                            index.same_name(&name, expected) || import_name(expected) == name
+                        })
+                    })
+                };
+                if bound() {
+                    Verdict::Holds
+                } else {
+                    memory
+                        .bytes(slot, 8)
+                        .and_then(|bytes| {
+                            Some(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?))
+                        })
+                        .map(check)
+                        .filter(|verdict| *verdict == Verdict::Holds)
+                        .unwrap_or(Verdict::Unknown)
+                }
+            }
+        };
+        match found {
+            Verdict::Holds => {}
+            Verdict::Contradicted => return Verdict::Contradicted,
+            Verdict::Unknown => verdict = Verdict::Unknown,
+        }
+    }
+    verdict
+}
+
+/// Whether every byte the signature masks belongs to a recorded field (or
+/// to the up to four bytes before one, which a relaxed GOT access may
+/// rewrite): fields that miss a masked byte do not describe the function.
+fn fields_cover_masks(signature: &Signature, fields: &[super::format::Field]) -> bool {
+    signature.masks.iter().all(|mask| {
+        mask.bits.iter().enumerate().all(|(index, bits)| {
+            let at = u64::from(mask.offset) + index as u64;
+            *bits == 0xff
+                || fields.iter().any(|field| {
+                    let start = u64::from(field.offset);
+                    at + 4 >= start && at < start + field.form.width() as u64
+                })
+        })
+    })
+}
+
+enum Place {
+    At(u64),
+    Slot(u64),
+}
+
+/// The place a field designates in the matched bytes at `address`.
+fn field_target(address: u64, bytes: &[u8], field: &super::format::Field) -> Option<Place> {
+    use super::format::FieldForm;
+    let at = field.offset as usize;
+    let word = bytes.get(at..at.checked_add(field.form.width())?)?;
+    let here = (address as i64).wrapping_add(at as i64);
+    let value = match field.form {
+        FieldForm::Abs64 => i64::from_le_bytes(word.try_into().ok()?),
+        FieldForm::Abs32 => i64::from(u32::from_le_bytes(word.try_into().ok()?)),
+        _ => i64::from(i32::from_le_bytes(word.try_into().ok()?)),
+    };
+    let place = |base: i64| base.wrapping_add(value).wrapping_add(field.adjust) as u64;
+    Some(match field.form {
+        FieldForm::Pc32 => Place::At(place(here)),
+        FieldForm::Abs32Signed | FieldForm::Abs32 | FieldForm::Abs64 => Place::At(place(0)),
+        FieldForm::Got => {
+            // The opcode two bytes before the field: `lea` (a relaxed
+            // `mov`) and `addr32 call` (a relaxed `call *`) address the
+            // place itself, `mov` and `call *`/`jmp *` read it from the
+            // slot. Other relaxed forms move the field.
+            let opcode = bytes.get(at.checked_sub(2)?..at)?;
+            match opcode {
+                [0x8d, _] | [0x67, 0xe8] => Place::At(place(here)),
+                [0x8b, _] | [0xff, 0x15 | 0x25] => Place::Slot(place(here)),
+                _ => return None,
+            }
+        }
+    })
+}
+
+/// An import's name without the `__imp_` prefix its pointer slot's symbol
+/// has in object files.
+fn import_name(name: &str) -> &str {
+    name.strip_prefix("__imp_").unwrap_or(name)
+}
+
+/// Whether a field's place is what the signature expects. A name the
+/// image's tables or an import slot give confirms or contradicts; a hit
+/// that holds at the place only confirms.
+fn field_check(
+    index: &Index,
+    memory: &dyn Memory,
+    target: u64,
+    field: &super::format::Field,
+    holding: &HashMap<u64, Vec<u32>>,
+    own_names: &HashMap<u64, Vec<String>>,
+) -> Verdict {
+    // A named place without recorded bytes: those a set's data record
+    // gives under that name.
+    let content = field.content.as_ref().or_else(|| {
+        index
+            .data
+            .get(field.target.as_deref()?)
+            .and_then(Option::as_ref)
+    });
+    if let Some(expected) = field.target.as_deref() {
+        let mut have: Vec<&str> = own_names
+            .get(&target)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        let slot = memory.import_slot(target);
+        if let Some(slot) = &slot {
+            have.push(slot);
+        }
+        let named = |name: &str| {
+            index.same_name(name, expected)
+                || (slot.as_deref() == Some(name) && import_name(expected) == name)
+        };
+        let confirmed = holding.get(&target).is_some_and(|entries| {
+            entries.iter().any(|&entry| {
+                let (_, signature) = index.signature(entry);
+                std::iter::once(&signature.name)
+                    .chain(&signature.aliases)
+                    .any(|name| index.same_name(name, expected))
+            })
+        });
+        if confirmed || have.iter().any(|name| named(name)) {
+            return Verdict::Holds;
+        }
+        if !have.is_empty() && content.is_none() {
+            return Verdict::Contradicted;
+        }
+    }
+    match content {
+        Some(content) => content_verdict(memory, target, content),
+        None => Verdict::Unknown,
+    }
+}
+
+fn content_verdict(memory: &dyn Memory, target: u64, content: &super::format::Content) -> Verdict {
+    use super::format::Content;
+    let (len, expected): (usize, Box<dyn Fn(usize) -> Option<u8>>) = match content {
+        Content::Zero(count) => (*count as usize, Box::new(|_| Some(0))),
+        Content::Bytes { bytes, .. } => (bytes.len(), Box::new(move |at| bytes[at])),
+    };
+    let Some(read) = memory.bytes(target, len) else {
+        return Verdict::Unknown;
+    };
+    // Bytes a relocation of the data sets (a pointer) say nothing alone.
+    if read.len() < len || (0..len).all(|at| expected(at).is_none()) {
+        return Verdict::Unknown;
+    }
+    if (0..len).all(|at| expected(at).is_none_or(|byte| read[at] == byte)) {
+        Verdict::Holds
+    } else {
+        Verdict::Contradicted
+    }
 }
 
 /// The address a reference designates in the matched bytes at `address`.
@@ -649,6 +999,9 @@ fn decide(
         table_name: table_name.clone(),
         continues: scored.continues,
         shown: false,
+        exact: false,
+        tentative: false,
+        refuted: false,
     };
     if kept.is_empty() {
         // Every hit was contradicted: report the rejection, name nothing.
@@ -773,6 +1126,7 @@ mod tests {
             masks,
             refs,
             member: "t.o".into(),
+            fields: None,
         }
     }
 
@@ -780,6 +1134,7 @@ mod tests {
         Arc::new(LoadedSet {
             id: "0".repeat(64),
             set: SigSet {
+                data: Vec::new(),
                 header: SetHeader {
                     name: "libt".into(),
                     version: "1".into(),
@@ -837,6 +1192,7 @@ mod tests {
             &memory,
             &[0x1000, 0x1028, 0x1050, 0x2000],
             &HashMap::new(),
+            &HashMap::new(),
             || true,
         );
         assert!(finished);
@@ -851,7 +1207,14 @@ mod tests {
         assert!(!rows[1].shown);
         // When code that is no start follows the matched bytes, the function
         // is longer than the signature: low confidence, not shown.
-        let (rows, _, _) = run(&index, &memory, &[0x1000], &HashMap::new(), || true);
+        let (rows, _, _) = run(
+            &index,
+            &memory,
+            &[0x1000],
+            &HashMap::new(),
+            &HashMap::new(),
+            || true,
+        );
         assert!(rows[0].continues && rows[0].confidence == "low" && !rows[0].shown);
         assert!(x86_boundary(Some(&[0x66, 0x2e, 0x0f, 0x1f, 0x84])));
         assert!(x86_boundary(Some(&[0xf3, 0x0f, 0x1e, 0xfa])));
@@ -864,7 +1227,14 @@ mod tests {
             base: 0x1000,
             data: changed,
         };
-        let (rows, _, _) = run(&index, &memory, &[0x1000], &HashMap::new(), || true);
+        let (rows, _, _) = run(
+            &index,
+            &memory,
+            &[0x1000],
+            &HashMap::new(),
+            &HashMap::new(),
+            || true,
+        );
         assert!(rows.is_empty());
     }
 
@@ -894,21 +1264,172 @@ mod tests {
         let memory = Bytes { base: 0x1000, data };
         let mut names = HashMap::new();
         names.insert(0x3000u64, vec!["close".to_owned()]);
-        let (rows, _, _) = run(&index, &memory, &[0x1000], &names, || true);
+        let (rows, _, _) = run(&index, &memory, &[0x1000], &names, &names, || true);
         assert_eq!(rows[0].status, "matched");
         assert_eq!(rows[0].name.as_deref(), Some("wrap_close"));
         assert_eq!(rows[0].references.confirmed, 1);
         assert_eq!(rows[0].rejected, vec!["wrap_open"]);
         // Without names the two stay a set.
-        let (rows, _, _) = run(&index, &memory, &[0x1000], &HashMap::new(), || true);
+        let (rows, _, _) = run(
+            &index,
+            &memory,
+            &[0x1000],
+            &HashMap::new(),
+            &HashMap::new(),
+            || true,
+        );
         assert_eq!(rows[0].status, "ambiguous");
         assert_eq!(rows[0].candidate_count, 2);
         // A table name no candidate expects rejects them all.
         names.insert(0x3000u64, vec!["read".to_owned()]);
-        let (rows, counts, _) = run(&index, &memory, &[0x1000], &names, || true);
+        let (rows, counts, _) = run(&index, &memory, &[0x1000], &names, &names, || true);
         assert_eq!(rows[0].status, "rejected");
         assert!(!rows[0].shown);
         assert_eq!((counts.ambiguous, counts.rejected_by_reference), (0, 1));
+    }
+
+    /// A function whose every field holds is exact: `inner` addresses a
+    /// table with the recorded bytes, `outer` calls `inner`. The code of
+    /// `inner` addressing another table is refuted, and a caller of a
+    /// start that is not exact is not exact either.
+    #[test]
+    fn exact_matches_check_every_field_and_callees_recursively() {
+        use crate::libsig::format::{Content, Field, FieldForm};
+        let table: Vec<u8> = (1..=16).collect();
+        let inner_body = body(1);
+        let outer_body = body(2);
+        let masks = vec![Mask {
+            offset: 20,
+            bits: vec![0; 4],
+        }];
+        let call_masks = vec![Mask {
+            offset: 10,
+            bits: vec![0; 4],
+        }];
+        let mut inner = signature("inner", &inner_body, masks.clone(), Vec::new());
+        inner.fields = Some(vec![Field {
+            form: FieldForm::Abs32Signed,
+            offset: 20,
+            adjust: 0,
+            content: Some(Content::Bytes {
+                writable: false,
+                bytes: table.iter().copied().map(Some).collect(),
+            }),
+            target: Some("inner_table".into()),
+        }]);
+        let mut outer = signature("outer", &outer_body, call_masks.clone(), Vec::new());
+        outer.fields = Some(vec![Field {
+            form: FieldForm::Pc32,
+            offset: 10,
+            adjust: 4,
+            content: None,
+            target: Some("inner".into()),
+        }]);
+        let index = Index::new(vec![set(vec![inner, outer])], Arch::X86_64);
+        // 0x1000 inner, 0x1028 outer (calls 0x1000), 0x1050 inner's code
+        // with another table, 0x1078 outer's code calling 0x1050; tables
+        // at 0x1100 and 0x1110.
+        let mut data = vec![0u8; 0x120];
+        let mut put = |at: usize, bytes: &[u8]| data[at..at + bytes.len()].copy_from_slice(bytes);
+        let mut copy = inner_body.clone();
+        copy[20..24].copy_from_slice(&0x1100u32.to_le_bytes());
+        put(0, &copy);
+        copy[20..24].copy_from_slice(&0x1110u32.to_le_bytes());
+        put(0x50, &copy);
+        let call = |from: u64, to: u64| ((to as i64) - (from as i64 + 10) - 4) as i32;
+        let mut caller = outer_body.clone();
+        caller[10..14].copy_from_slice(&call(0x1028, 0x1000).to_le_bytes());
+        put(0x28, &caller);
+        caller[10..14].copy_from_slice(&call(0x1078, 0x1050).to_le_bytes());
+        put(0x78, &caller);
+        put(0x100, &table);
+        put(0x110, &[9; 16]);
+        let memory = Bytes { base: 0x1000, data };
+        let (rows, counts, _) = run(
+            &index,
+            &memory,
+            &[0x1000, 0x1028, 0x1050, 0x1078],
+            &HashMap::new(),
+            &HashMap::new(),
+            || true,
+        );
+        let at = |address: u64| rows.iter().find(|row| row.address == address).unwrap();
+        assert!(at(0x1000).exact, "{:?}", at(0x1000));
+        assert!(at(0x1028).exact, "{:?}", at(0x1028));
+        assert!(!at(0x1050).exact && at(0x1050).refuted, "{:?}", at(0x1050));
+        assert!(!at(0x1078).exact && !at(0x1078).refuted, "{:?}", at(0x1078));
+        assert_eq!(counts.exact, 2);
+        // A set without fields proves nothing.
+        let mut plain = index.sets[0].set.clone();
+        for signature in &mut plain.signatures {
+            signature.fields = None;
+        }
+        let plain = Index::new(
+            vec![Arc::new(LoadedSet {
+                id: "1".repeat(64),
+                set: plain,
+            })],
+            Arch::X86_64,
+        );
+        let (rows, _, _) = run(
+            &plain,
+            &memory,
+            &[0x1000, 0x1028],
+            &HashMap::new(),
+            &HashMap::new(),
+            || true,
+        );
+        assert!(rows.iter().all(|row| !row.exact && !row.refuted));
+        // The table's bytes recorded by another set's data record, not by
+        // the field: the same verdicts.
+        let mut referencing = index.sets[0].set.clone();
+        for field in referencing
+            .signatures
+            .iter_mut()
+            .flat_map(|s| s.fields.iter_mut().flatten())
+        {
+            if field.target.as_deref() == Some("inner_table") {
+                field.content = None;
+            }
+        }
+        let defining = SigSet {
+            data: vec![(
+                "inner_table".into(),
+                Content::Bytes {
+                    writable: false,
+                    bytes: table.iter().copied().map(Some).collect(),
+                },
+            )],
+            ..index.sets[0].set.clone()
+        };
+        let defining = SigSet {
+            signatures: Vec::new(),
+            ..defining
+        };
+        let split = Index::new(
+            [referencing, defining]
+                .into_iter()
+                .enumerate()
+                .map(|(number, set)| {
+                    Arc::new(LoadedSet {
+                        id: number.to_string().repeat(64),
+                        set,
+                    })
+                })
+                .collect(),
+            Arch::X86_64,
+        );
+        let (rows, counts, _) = run(
+            &split,
+            &memory,
+            &[0x1000, 0x1028, 0x1050, 0x1078],
+            &HashMap::new(),
+            &HashMap::new(),
+            || true,
+        );
+        let at = |address: u64| rows.iter().find(|row| row.address == address).unwrap();
+        assert!(at(0x1000).exact && at(0x1050).refuted, "{rows:?}");
+        assert_eq!(counts.exact, 2);
     }
 
     #[test]
@@ -944,7 +1465,14 @@ mod tests {
             base: 0x1000,
             data: bytes,
         };
-        let (rows, _, _) = run(&index, &memory, &[0x1000, 0x1028], &HashMap::new(), || true);
+        let (rows, _, _) = run(
+            &index,
+            &memory,
+            &[0x1000, 0x1028],
+            &HashMap::new(),
+            &HashMap::new(),
+            || true,
+        );
         assert_eq!(rows[1].name.as_deref(), Some("use_a"));
         assert_eq!(rows[0].status, "matched", "{:?}", rows[0]);
         assert_eq!(rows[0].name.as_deref(), Some("throw_a"));
@@ -973,7 +1501,14 @@ mod tests {
             base: 0x1000,
             data: bytes,
         };
-        let (rows, _, _) = run(&index, &memory, &[0x1000, 0x1028], &HashMap::new(), || true);
+        let (rows, _, _) = run(
+            &index,
+            &memory,
+            &[0x1000, 0x1028],
+            &HashMap::new(),
+            &HashMap::new(),
+            || true,
+        );
         assert_eq!(rows[0].name.as_deref(), Some("twin_b"), "{:?}", rows[0]);
         assert_eq!(rows[0].references.confirmed, 1);
     }

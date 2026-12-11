@@ -13,9 +13,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use zword::libsig::format::{
-    Arch, Mask, SetHeader, SigSet, Signature, apply_masks, masked_hash, write,
-};
+use zword::libsig::format::{Arch, SetHeader, SigSet, Signature, apply_masks, masked_hash, write};
 
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
@@ -39,12 +37,11 @@ fn lib_mix() -> Vec<u8> {
 
 fn set() -> SigSet {
     let body = lib_mix();
-    // The immediate of the mov is "relocated": masked.
-    let masks = vec![Mask {
-        offset: 2,
-        bits: vec![0; 4],
-    }];
+    // Nothing in it is relocated: no masks, and no fields to confirm, so
+    // a match is exact.
+    let masks = Vec::new();
     SigSet {
+        data: Vec::new(),
         header: SetHeader {
             name: "libdemo".into(),
             version: "1.0".into(),
@@ -64,6 +61,7 @@ fn set() -> SigSet {
             masks,
             refs: Vec::new(),
             member: "mix.o".into(),
+            fields: Some(Vec::new()),
         }],
     }
 }
@@ -373,9 +371,21 @@ fn shipped_sets_name_a_static_musl_program_once_applied() {
         .iter()
         .filter_map(|row| row["name"].as_str())
         .collect();
-    for name in ["strlen", "memcpy", "malloc", "free"] {
+    for name in ["strlen", "memcpy", "malloc"] {
         assert!(names.contains(&name), "{name} missing: {names:?}");
     }
+    // free reads a thread-local variable: that field cannot be confirmed,
+    // so its match is only evidence.
+    assert!(!names.contains(&"free"), "{names:?}");
+    let all = zword(&store, &["libsig-matches", &id, "--all"]);
+    assert!(
+        all["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["name"] == "free" && row["tentative"] == true),
+        "{all}"
+    );
     assert!(
         matches["sets"]
             .as_array()
@@ -646,4 +656,180 @@ fn a_sweep_planned_under_other_signatures_does_not_run() {
         &store,
         &["sweep-run", &id, &current, "--all", "--workers", "1"],
     );
+}
+
+/// The rows `libsig-matches` lists for `id`, by name (candidates for an
+/// ambiguous row).
+fn rows_named<'a>(rows: &'a [Value], name: &str) -> Vec<&'a Value> {
+    rows.iter()
+        .filter(|row| {
+            row["name"] == name
+                || row["candidates"]
+                    .as_array()
+                    .is_some_and(|list| list.iter().any(|item| item == name))
+        })
+        .collect()
+}
+
+/// `tests/fixtures/libsig_exact`: a set built from the static library,
+/// applied to the stripped program that links it. Only exact matches name
+/// a start; the others are evidence, named only in the readable view.
+fn exact_and_inexact_matches(name: &str, program: &str, library: &str, imports: bool) {
+    let set = library.trim_end_matches(".a");
+    let scratch = fixtures::Scratch::new(name);
+    let store = scratch.0.join("store");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/libsig_exact");
+    let binary = fixture.join(program);
+    let binary = binary.to_str().unwrap();
+    zword(
+        &store,
+        &["libsig-build", fixture.join(library).to_str().unwrap()],
+    );
+    let imported = zword(&store, &["import", binary]);
+    let id = imported["binary_id"].as_str().unwrap().to_owned();
+    let applied = zword(
+        &store,
+        &["libsig-apply", &id, "--no-builtin", "--no-build-system"],
+    );
+    let listed = zword(
+        &store,
+        &["libsig-matches", &id, "--all", "--min-confidence", "low"],
+    );
+    let rows = listed["rows"].as_array().unwrap();
+    let flag = |row: &Value, key: &str| row[key] == true;
+
+    // The table's bytes confirm lsx_lookup; the same code reading another
+    // table is refuted, and named nowhere.
+    let lookup = rows_named(rows, "lsx_lookup");
+    assert_eq!(lookup.len(), 2, "{listed}");
+    assert_eq!(
+        lookup.iter().filter(|row| flag(row, "exact")).count(),
+        1,
+        "{listed}"
+    );
+    let refuted = lookup
+        .iter()
+        .find(|row| flag(row, "refuted"))
+        .unwrap_or_else(|| panic!("no refuted copy: {listed}"));
+    assert!(!flag(refuted, "shown") && !flag(refuted, "tentative"));
+    let refuted = refuted["address"].as_str().unwrap().to_owned();
+    // lsx_outer calls only lsx_lookup: exact because that callee is.
+    let outer = rows_named(rows, "lsx_outer");
+    assert!(
+        outer.len() == 1 && flag(outer[0], "exact") && flag(outer[0], "shown"),
+        "{listed}"
+    );
+    // lsx_alloc calls malloc and abort: imports confirm them by name; in a
+    // stripped static program nothing does, and its wrapper is no more
+    // exact than it is.
+    for wrapper in ["lsx_alloc", "lsx_alloc_array"] {
+        let found = rows_named(rows, wrapper);
+        assert!(
+            found.len() == 1
+                && flag(found[0], "exact") == imports
+                && flag(found[0], "shown") == imports
+                && flag(found[0], "tentative") != imports,
+            "{wrapper}: {listed}"
+        );
+    }
+    // Identical twins are ambiguous; too small a function names nothing.
+    let twins = rows_named(rows, "lsx_twin_a");
+    assert!(
+        twins.len() == 2
+            && twins
+                .iter()
+                .all(|row| row["status"] == "ambiguous" && !flag(row, "exact")),
+        "{listed}"
+    );
+    for row in rows_named(rows, "lsx_zero") {
+        assert!(!flag(row, "shown") && !flag(row, "tentative"), "{listed}");
+    }
+    assert_eq!(
+        applied["counts"]["shown"],
+        if imports { 4 } else { 2 },
+        "{applied}"
+    );
+
+    // use_all calls each of them.
+    let callers = zword(
+        &store,
+        &["callers", &id, outer[0]["address"].as_str().unwrap()],
+    );
+    let use_all = callers["callers"][0]["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let alloc = rows_named(rows, "lsx_alloc")[0]["address"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("0x")
+        .to_owned();
+    let default = zword(&store, &["decompile", &id, &use_all, "--quiet"]);
+    let text = default["pseudocode"].as_str().unwrap();
+    assert!(
+        text.contains("lsx_outer(") && text.contains("lsx_lookup("),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("~ one of lsx_twin_a, lsx_twin_b (set {set})")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("sub_{}(", refuted.trim_start_matches("0x")))
+            && !text.contains("~ lsx_lookup"),
+        "{text}"
+    );
+    assert!(!text.contains("/*~*/"), "{text}");
+    let readable = zword(&store, &["decompile", &id, &use_all, "--readable"]);
+    let readable = readable["pseudocode"].as_str().unwrap();
+    if imports {
+        assert!(
+            text.contains("lsx_alloc(") && text.contains("lsx_alloc_array("),
+            "{text}"
+        );
+        assert!(!readable.contains("lsx_alloc/*~*/"), "{readable}");
+    } else {
+        assert!(
+            text.contains(&format!("sub_{alloc}("))
+                && text.contains(&format!("sub_{alloc} ~ lsx_alloc (set {set})"))
+                && !text.contains("lsx_alloc("),
+            "{text}"
+        );
+        assert!(
+            readable.contains("lsx_alloc/*~*/(")
+                && readable.contains("lsx_alloc_array/*~*/(")
+                && readable.contains("library name 2"),
+            "{readable}"
+        );
+        // The function's own answer says what it resembles.
+        let own = zword(&store, &["decompile", &id, &format!("0x{alloc}")]);
+        let resembles = &own["library_signatures"]["resembles"];
+        assert!(
+            resembles["name"] == "lsx_alloc" && resembles["exact"] == false,
+            "{own}"
+        );
+        assert!(own["library_signatures"].get("function").is_none(), "{own}");
+    }
+    // The twins keep their address names in every view.
+    assert!(!readable.contains("lsx_twin_a/*~*/"), "{readable}");
+    // A sweep prints the same evidence as a one-call answer.
+    let rows = exported_rows(&store, &id, &scratch.0.join("exact.tsv"));
+    let (_, swept) = rows
+        .iter()
+        .find(|(address, _)| *address == use_all)
+        .unwrap_or_else(|| panic!("no row for {use_all}"));
+    assert!(
+        swept.contains(&format!("~ one of lsx_twin_a, lsx_twin_b (set {set})")),
+        "{swept}"
+    );
+}
+
+#[test]
+fn only_exact_library_matches_name_starts_in_a_stripped_elf() {
+    exact_and_inexact_matches("libsig-exact-elf", "prog.elf", "liblsx.a", false);
+}
+
+#[test]
+fn only_exact_library_matches_name_starts_in_a_stripped_pe() {
+    exact_and_inexact_matches("libsig-exact-pe", "prog.exe", "liblsx-win.a", true);
 }

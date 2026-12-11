@@ -625,6 +625,11 @@ fn finish_inner(
             && let Some(found) = libsig::present::row_match(library, address)
         {
             out["function"] = Value::Object(found);
+        } else if let Some(address) = subject
+            && !has_table_name(&shaped)
+            && let Some(found) = libsig::present::row_resemblance(library, address)
+        {
+            out["resembles"] = Value::Object(found);
         }
         if summary.library_substitutions > 0 {
             out["substitution_count"] = json!(summary.library_substitutions);

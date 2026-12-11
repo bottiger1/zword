@@ -91,9 +91,8 @@ pub fn source_digest() -> &'static str {
 pub const SIGNATURE_EVIDENCE: &str = "library_signature:";
 
 /// The rows of a binary's applied library signatures that name call
-/// targets in decompiled output: shown matches (full-body matches that are
-/// unique among the sets' names or that the binary's references single
-/// out, not low confidence) of a start no table of the image names.
+/// targets in decompiled output: shown matches (exact matches, not low
+/// confidence) of a start no table of the image names.
 fn feeding_rows(
     applied: &crate::libsig::stored::Applied,
 ) -> impl Iterator<Item = (u64, &str, &str)> {
@@ -105,6 +104,26 @@ fn feeding_rows(
             && row.table_name.is_none()
             && !name.is_empty())
         .then_some((row.address, name, row.set.as_str()))
+    })
+}
+
+/// Library names a binary's applied signatures suggest for starts no
+/// table names, without an exact match: a tentative row's name, or the
+/// candidates of an ambiguous row, each with the evidence text the
+/// default view prints.
+fn evidence_rows(
+    applied: &crate::libsig::stored::Applied,
+) -> impl Iterator<Item = (u64, String)> + '_ {
+    applied.doc.matches.iter().filter_map(|row| {
+        let (names, more, row) = crate::libsig::stored::resemblance(row)?;
+        let mut text = match names.as_slice() {
+            [name] if row.tentative => c_identifier(name),
+            _ => format!("one of {}", names.join(", ")),
+        };
+        if more > 0 {
+            text.push_str(&format!(" and {more} more"));
+        }
+        Some((row.address, format!("{text} (set {})", row.set)))
     })
 }
 
@@ -180,7 +199,9 @@ fn applied_digest(applied: &crate::libsig::stored::Applied) -> Option<String> {
     let mut rows: Vec<(u64, &str)> = feeding_rows(applied)
         .map(|(address, name, _)| (address, name))
         .collect();
-    (!rows.is_empty()).then(|| {
+    let mut evidence: Vec<(u64, String)> = evidence_rows(applied).collect();
+    evidence.sort_unstable();
+    (!rows.is_empty() || !evidence.is_empty()).then(|| {
         rows.sort_unstable();
         let mut sets: Vec<&str> = applied.doc.sets.iter().map(|set| set.id.as_str()).collect();
         sets.sort_unstable();
@@ -196,6 +217,14 @@ fn applied_digest(applied: &crate::libsig::stored::Applied) -> Option<String> {
             hasher.update(address.to_le_bytes());
             hasher.update(name.as_bytes());
             hasher.update([0]);
+        }
+        if !evidence.is_empty() {
+            hasher.update(b"evidence/v1\0");
+            for (address, text) in &evidence {
+                hasher.update(address.to_le_bytes());
+                hasher.update(text.as_bytes());
+                hasher.update([0]);
+            }
         }
         format!("sha256:{:x}", hasher.finalize())
     })
@@ -456,6 +485,9 @@ pub struct CalleeNames {
     /// The [`library_signature_digest`] of the applied signatures these
     /// names were read from (`None`: none name a start).
     signatures: Option<String>,
+    /// What tentative and ambiguous library matches suggest a start is,
+    /// as evidence (`CalleeSource::library_resemblance`).
+    resemblances: HashMap<u64, String>,
 }
 
 /// Rows of the image's runtime function tables read for
@@ -1123,6 +1155,12 @@ impl CalleeNames {
             );
             self.signature_sets.insert(address, set.into());
         }
+        for (address, text) in evidence_rows(&applied) {
+            if self.functions.contains_key(&address) {
+                continue;
+            }
+            self.resemblances.insert(address, text);
+        }
     }
 
     /// Build the names of an image. `tables` is the store root and the
@@ -1580,6 +1618,13 @@ impl CalleeSource for CalleeNames {
         }
         let contract = self.objc_arc_registers.get(&address).copied()?;
         (ObjcArcRegister::from_symbol(&entry.raw) == Some(contract)).then_some(contract)
+    }
+
+    fn library_resemblance(&self, address: u64) -> Option<String> {
+        if self.functions.contains_key(&address) {
+            return None;
+        }
+        self.resemblances.get(&address).cloned()
     }
 
     fn name_evidence(&self, address: u64) -> Option<String> {
@@ -4054,6 +4099,7 @@ impl Builder {
             address_book: super::names::AddressBook::default(),
             signature_sets: HashMap::new(),
             signatures: None,
+            resemblances: HashMap::new(),
         }
     }
 }

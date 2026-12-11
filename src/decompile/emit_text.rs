@@ -6987,6 +6987,29 @@ impl Printer<'_> {
                 recognised.join(", ")
             ));
         }
+        // Unnamed callees whose code resembles library code: the readable
+        // view names those a tentative match names (`guesses`).
+        let mut resembling: Vec<String> = Vec::new();
+        for call in &self.calls.calls {
+            if let (Some(resembles), Some(target)) = (&call.resembles, call.target) {
+                let entry = format!("sub_{target:x} ~ {resembles}");
+                if !resembling.contains(&entry) {
+                    resembling.push(entry);
+                }
+            }
+        }
+        if !resembling.is_empty() {
+            parts.push(format!(
+                "{} {}: {}",
+                if resembling.len() == 1 {
+                    "callee"
+                } else {
+                    "callees"
+                },
+                super::guesses::RESEMBLES,
+                resembling.join(", ")
+            ));
+        }
         let plural = |count: usize| if count == 1 { "" } else { "s" };
         let register_of = |call: &RecoveredCall| {
             call.convention

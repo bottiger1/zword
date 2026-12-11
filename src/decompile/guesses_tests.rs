@@ -245,3 +245,35 @@ fn conversions_to_int_given_to_calls_read_as_int_arguments() {
     );
     assert_eq!(guesses.count(Candidate::IntArgument), 5);
 }
+
+#[test]
+fn callees_resembling_one_library_function_are_named_as_guesses() {
+    let (text, guesses) = readable(
+        "// assumes: a call shown with `(?)` may take arguments; callees whose code resembles \
+         library code without an exact match (not named): sub_10 ~ lsx_alloc (set lib), \
+         sub_20 ~ one of twin_a, twin_b (set lib), sub_30 ~ used (set lib)\n\
+         uint64_t f(void) {\n\
+         \x20   uint64_t used = sub_10(4) + sub_100(1);\n\
+         \x20   puts(\"sub_10\");\n\
+         \x20   return sub_20(used) + sub_30(2) + (uint64_t)&sub_10;\n\
+         }",
+    );
+    assert_eq!(guesses.count(Candidate::LibraryName), 1);
+    assert_eq!(
+        text.lines().skip(1).collect::<Vec<_>>(),
+        [
+            "// guesses: 1 marked /*~*/ (library name 1)",
+            "uint64_t f(void) {",
+            "    uint64_t used = lsx_alloc/*~*/(4) + sub_100(1);",
+            "    puts(\"sub_10\");",
+            "    return sub_20(used) + sub_30(2) + (uint64_t)&lsx_alloc/*~*/;",
+            "}",
+        ]
+    );
+    // A page of a longer function makes no guesses.
+    let mut page = lines(
+        "// assumes: callee whose code resembles library code without an exact match (not \
+         named): sub_10 ~ lsx_alloc (set lib)\nvoid f(void) {\n    sub_10();\n}",
+    );
+    assert_eq!(apply(&mut page, false, &Guesses::default()).total(), 0);
+}

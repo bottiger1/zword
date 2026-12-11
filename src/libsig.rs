@@ -62,10 +62,14 @@ fn effective_time_limit_ms(requested: Option<u64>) -> (u64, bool) {
 }
 
 const NOTE: &str = "A library_signature name is inferred: the bytes at the start equal a library \
-                    function's code outside its relocated fields. Tables of the image always win, \
-                    and so do annotations. ambiguous rows list every name whose code is identical; \
-                    low confidence rows are too short to name anything alone. Neither is shown in \
-                    other answers.";
+                    function's code outside its relocated fields. Only an exact match is shown in \
+                    other answers: every call and data reference the function makes was \
+                    confirmed (callees recursively, data by its bytes). A tentative match (code \
+                    equal, references unconfirmed) is evidence: other answers list it, and the \
+                    readable view names it marked /*~*/. A refuted match has a reference that \
+                    points elsewhere. Tables of the image always win, and so do annotations. \
+                    ambiguous rows list every name whose code is identical; low confidence rows \
+                    are too short to name anything alone.";
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -74,9 +78,13 @@ fn now_ms() -> u64 {
 }
 
 /// The image's bytes for the matcher.
-struct ImageMemory<'a>(&'a Image);
+struct ImageMemory<'a>(&'a Image, crate::decompile::callees::CalleeNames);
 
 impl Memory for ImageMemory<'_> {
+    fn import_slot(&self, address: u64) -> Option<String> {
+        self.1.slot(address).map(str::to_owned)
+    }
+
     fn code(&self, address: u64, len: usize) -> Option<Vec<u8>> {
         let len = len.min(matcher::MAX_READ);
         let mut out = Vec::with_capacity(len.min(1 << 16));
@@ -97,11 +105,31 @@ impl Memory for ImageMemory<'_> {
         (!out.is_empty()).then_some(out)
     }
 
+    /// The bytes the file gives, then the zero fill of the segment past
+    /// its file-backed part (a `.bss`), which the loader clears.
     fn bytes(&self, address: u64, max: usize) -> Option<Vec<u8>> {
-        self.0
-            .read_mapped_prefix(address, max.min(4096))
+        let max = max.min(4096);
+        let mut out = self
+            .0
+            .read_mapped_prefix(address, max)
             .ok()
             .map(|read| read.bytes)
+            .unwrap_or_default();
+        let at = address.checked_add(out.len() as u64)?;
+        let zeroed = self.0.info.segments.iter().find_map(|segment| {
+            let backed = segment
+                .address
+                .saturating_add(segment.file_size.min(segment.memory_size));
+            let end = segment.address.checked_add(segment.memory_size)?;
+            (segment.readable && at >= backed && at < end).then_some(end - at)
+        });
+        if let Some(zeroed) = zeroed {
+            let more = usize::try_from(zeroed)
+                .unwrap_or(usize::MAX)
+                .min(max - out.len());
+            out.resize(out.len() + more, 0);
+        }
+        (!out.is_empty()).then_some(out)
     }
 }
 
@@ -402,22 +430,31 @@ pub fn apply(session: &Session<'_>, options: &ApplyOptions) -> Result<Value> {
     let matcher_index = Index::new(chosen, arch);
     let (time_limit_ms, time_limit_clamped) = effective_time_limit_ms(options.time_limit_ms);
     let deadline = started + Duration::from_millis(time_limit_ms);
-    let memory = ImageMemory(&image);
+    let memory = ImageMemory(
+        &image,
+        crate::decompile::callees::CalleeNames::build(&image, None),
+    );
     let (mut rows, counts, finished) =
-        matcher::run(&matcher_index, &memory, &candidates, &names, || {
+        matcher::run(&matcher_index, &memory, &candidates, &names, &table, || {
             Instant::now() < deadline
         });
     // `names` was used to check references; the stored rows say which
     // starts the image's own tables name.
+    // An exact match names its start in every answer; another match that
+    // is not low confidence is only evidence (named in the readable view).
     for row in &mut rows {
         row.table_name = table
             .get(&row.address)
             .and_then(|list| list.first().cloned());
-        row.shown = row.status == "matched" && row.confidence != "low" && row.table_name.is_none();
+        let named = row.status == "matched" && row.confidence != "low" && row.table_name.is_none();
+        row.shown = named && row.exact;
+        row.tentative = named && !row.exact && !row.refuted;
     }
     let mut counts = counts;
     counts.already_named = rows.iter().filter(|row| row.table_name.is_some()).count();
     counts.shown = rows.iter().filter(|row| row.shown).count();
+    counts.exact = rows.iter().filter(|row| row.exact).count();
+    counts.tentative = rows.iter().filter(|row| row.tentative).count();
     let doc = AppliedDoc {
         format: stored::APPLIED_FORMAT.into(),
         version: stored::APPLIED_VERSION,
@@ -466,6 +503,7 @@ pub fn apply(session: &Session<'_>, options: &ApplyOptions) -> Result<Value> {
         },
         "shown": shown,
         "shown_total": counts.shown,
+        "tentative_total": counts.tentative,
         "inferred": ["shown", "counts"],
         "time_ms": started.elapsed().as_millis() as u64,
         "next": "signature_matches lists every row (matched, ambiguous, low confidence) with paging; find_function, decompile, callers, callees and xrefs now show the shown names as library_match.",
