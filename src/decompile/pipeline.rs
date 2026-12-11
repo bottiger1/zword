@@ -3862,7 +3862,7 @@ pub(crate) fn native(
                 // A function the C runtime alone calls as `void (*)(void)`
                 // returns nothing: what its exits leave is no result.
                 let registered_void = answer.as_ref().is_some_and(|answer| {
-                    super::return_type::registered_void(&function, callees, answer)
+                    super::return_type::registered_void(&function, &ir, callees, answer)
                 });
                 if registered_void {
                     super::return_type::forget_result(&mut function);
