@@ -913,14 +913,19 @@ fn content_verdict(memory: &dyn Memory, target: u64, content: &super::format::Co
     let Some(read) = memory.bytes(target, len) else {
         return Verdict::Unknown;
     };
-    // Bytes a relocation of the data sets (a pointer) say nothing alone.
-    if read.len() < len || (0..len).all(|at| expected(at).is_none()) {
+    if read.len() < len {
         return Verdict::Unknown;
     }
-    if (0..len).all(|at| expected(at).is_none_or(|byte| read[at] == byte)) {
-        Verdict::Holds
+    if (0..len).any(|at| expected(at).is_some_and(|byte| read[at] != byte)) {
+        return Verdict::Contradicted;
+    }
+    // Bytes a relocation of the data sets (a pointer) are not compared:
+    // data holding one (a vtable, a table of functions) is the expected
+    // data only if its pointers are, which the set does not record.
+    if (0..len).any(|at| expected(at).is_none()) {
+        Verdict::Unknown
     } else {
-        Verdict::Contradicted
+        Verdict::Holds
     }
 }
 
