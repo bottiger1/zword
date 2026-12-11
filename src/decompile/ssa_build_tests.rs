@@ -2424,10 +2424,9 @@ mod compare_exchange {
         }
     }
 
-    /// The element CMPXCHG loads is read by the comparison and by the
-    /// value stored back; the text reads it once, as the instruction does,
-    /// not once per reader (`condense_loads` refuses the read half of one
-    /// instruction that also stores to the same address).
+    /// The element a locked CMPXCHG loads is read by the comparison and
+    /// by the value stored back; the text names it once, as the operand of
+    /// the one compare-exchange it prints, not once per reader.
     #[test]
     fn a_memory_compare_exchange_reads_its_element_once() {
         for bits in [8, 16, 32, 64] {
@@ -2441,9 +2440,13 @@ mod compare_exchange {
                 .map(|line| line.matches(&element).count())
                 .sum::<usize>();
             assert_eq!(
-                reads, 2,
-                "{bits}: one load and one store:
+                reads, 1,
+                "{bits}: one compare-exchange:
 {shown}"
+            );
+            assert!(
+                shown.contains("_InterlockedCompareExchange"),
+                "{bits}: {shown}"
             );
         }
     }

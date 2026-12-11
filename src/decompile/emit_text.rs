@@ -649,6 +649,12 @@ struct Printer<'a> {
     record: bool,
     /// Statements that print nothing, waiting for the next line.
     hidden: Vec<Piece>,
+    /// Assignments of values an atomic operation computes from its old
+    /// value, held back until the operation has printed
+    /// (`atomic_operation`).
+    after_atomic: Vec<(usize, Stmt)>,
+    /// The stores of the atomic operations printed so far.
+    atomics_printed: Vec<ValueId>,
     /// What each pushed line runs, when recording.
     runs: Vec<Vec<Piece>>,
     /// Hidden stores and memory joins attached to no line.
@@ -4693,6 +4699,67 @@ impl Printer<'_> {
         }
     }
 
+    /// Whether `value` is computed from the old value of an atomic
+    /// operation whose store has not printed: its assignment follows the
+    /// operation's.
+    fn waits_for_atomic(&self, value: ValueId) -> bool {
+        self.function.atomics.iter().any(|form| {
+            form.old.is_some_and(|old| old != value)
+                && form.chain.contains(&value)
+                && !self.atomics_printed.contains(&form.store)
+        })
+    }
+
+    /// An x86 atomic read-modify-write (`x86_atomic`) at its store: the
+    /// builtin of the image's compiler on the destination's address, with
+    /// the old value assigned to its variable where the text reads it.
+    fn atomic_operation(&mut self, line: &mut Line, form: &super::x86_atomic::Form) {
+        use super::x86_atomic::Rmw;
+        let function = self.function;
+        let store = function.value(form.store);
+        let Op::Store { addr, v, .. } = store.op else {
+            return;
+        };
+        let bits = self.bits(v);
+        let old = form.old.and_then(|old| Some((old, self.tree.var(old)?)));
+        if let Some((old, var)) = old {
+            let value = function.value(old);
+            self.var_write(line, var, value.origin, value.basis);
+            line.text.push_str(" = ");
+        }
+        let msvc = self.summary.convention == Some(crate::ir::CallConvention::MicrosoftX64);
+        let name = form.rmw.builtin(old.is_some(), msvc, bits);
+        self.token(line, &name, TokenKind::Intrinsic, store.origin, store.basis);
+        line.text.push('(');
+        if form.rmw == Rmw::Fence {
+            if !msvc {
+                line.text.push_str("__ATOMIC_SEQ_CST");
+            }
+            line.text.push(')');
+            return;
+        }
+        line.text.push('&');
+        self.dereference(line, form.store, bits, addr);
+        let operands = if msvc {
+            [form.operand, form.expected]
+        } else {
+            [form.expected, form.operand]
+        };
+        for operand in operands.into_iter().flatten() {
+            line.text.push_str(", ");
+            if msvc && form.rmw == Rmw::Sub {
+                line.text.push('-');
+                self.integer_operand(line, operand, UNARY);
+            } else {
+                self.integer_operand(line, operand, TERNARY + 1);
+            }
+        }
+        if !msvc && form.rmw != Rmw::CompareExchange {
+            line.text.push_str(", __ATOMIC_SEQ_CST");
+        }
+        line.text.push(')');
+    }
+
     fn effect(&mut self, indent: usize, id: ValueId, binds: &[ValueId]) {
         let function = self.function;
         let value = function.value(id);
@@ -4704,6 +4771,12 @@ impl Printer<'_> {
             .collect();
         let mut after: Vec<(ValueId, VarIx)> = Vec::new();
         match &value.op {
+            Op::Store { .. } if function.atomic(id).is_some() => {
+                if let Some(form) = function.atomic(id) {
+                    self.atomic_operation(&mut line, form);
+                }
+                self.atomics_printed.push(id);
+            }
             Op::Store { addr, v, .. } => {
                 let bits = self.bits(*v);
                 let big_endian = bits > 8
@@ -5014,6 +5087,11 @@ impl Printer<'_> {
         }
         self.notes(&mut line, condense::NoteHost::Effect(id));
         self.push(line);
+        if self.atomics_printed.last() == Some(&id) {
+            for (indent, statement) in std::mem::take(&mut self.after_atomic) {
+                self.statement(indent, &statement);
+            }
+        }
         for (bind, var) in after {
             let source = function.value(bind);
             let Op::CallResult {
@@ -5152,6 +5230,22 @@ impl Printer<'_> {
     fn statement_text(&mut self, indent: usize, statement: &Stmt) {
         match statement {
             Stmt::MemJoin { .. } | Stmt::HiddenSave { .. } => self.hide(statement),
+            // The old value of an atomic operation is assigned where the
+            // operation prints, at its store.
+            Stmt::Assign { value, .. }
+                if self
+                    .function
+                    .atomics
+                    .iter()
+                    .any(|form| form.old == Some(*value)) =>
+            {
+                self.hide(statement)
+            }
+            // A value computed from the old value of an atomic operation
+            // whose store has not printed yet.
+            Stmt::Assign { value, .. } if self.waits_for_atomic(*value) => {
+                self.after_atomic.push((indent, statement.clone()));
+            }
             Stmt::Assign { .. } | Stmt::Copy { .. } => {
                 let mut line = Line::new(indent);
                 self.assignment(&mut line, statement);
@@ -8463,6 +8557,8 @@ fn emit_with(
             },
             record,
             hidden: Vec::new(),
+            after_atomic: Vec::new(),
+            atomics_printed: Vec::new(),
             runs: Vec::new(),
             orphans: 0,
             orphan_joins: 0,

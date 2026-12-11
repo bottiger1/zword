@@ -36,7 +36,7 @@
 //! otherwise; the guard's out-of-range arm becomes its `default`. Every
 //! other edge is a `goto`. No block is emitted twice.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ir::{Aarch64PacOp, BinaryOp, CallConvention, Effect};
 use crate::ssa::Variable;
@@ -340,6 +340,39 @@ impl Tree {
             .copied()
             .filter(|&var| var != NONE)
     }
+}
+
+/// The old values of x86 atomic operations (`x86_atomic`) that something
+/// besides the operation reads, itself or through a value the operation
+/// computes from it (the new value, the flags of its result): each is
+/// assigned the builtin's result, and those readers read the variable, so
+/// the text never loads the destination again after the operation.
+fn kept_atomic_olds(function: &Function, uses: &[u32]) -> HashSet<ValueId> {
+    let mut kept = HashSet::new();
+    for form in &function.atomics {
+        let Some(old) = form.old else {
+            continue;
+        };
+        let mut computed: HashSet<ValueId> = form.chain.iter().copied().collect();
+        computed.insert(old);
+        computed.remove(&form.store);
+        let mut inner = 0u32;
+        for &id in computed.iter().chain(std::iter::once(&form.store)) {
+            function.value(id).op.for_each_operand(|operand| {
+                if computed.contains(&operand) {
+                    inner += 1;
+                }
+            });
+        }
+        let all: u32 = computed
+            .iter()
+            .map(|&id| uses.get(id as usize).copied().unwrap_or(0))
+            .sum();
+        if all > inner {
+            kept.insert(old);
+        }
+    }
+    kept
 }
 
 pub(super) struct RenderedMipsDivision {
@@ -1866,6 +1899,7 @@ fn plan(
     }
 
     let mask_sources = move_mask_sources(function);
+    let atomic_olds = kept_atomic_olds(function, &uses);
     let mut kind = vec![Kind::Skip; count];
     let mut var_of = vec![NONE; count];
     let mut vars: Vec<VarInfo> = Vec::new();
@@ -1900,6 +1934,7 @@ fn plan(
                 Op::CallResult { .. } | Op::Result { .. } => Kind::Bound,
                 _ if is_trivial(function, id) => Kind::Trivial,
                 _ if mask_sources[slot] => Kind::Var,
+                _ if atomic_olds.contains(&id) => Kind::Var,
                 _ if uses[slot] == 1 && use_block[slot] == positions.block[slot] => Kind::Fold,
                 _ => Kind::Var,
             };
