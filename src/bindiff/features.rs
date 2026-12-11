@@ -26,7 +26,7 @@ use crate::{
     store::object_directory,
 };
 
-pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v6");
+pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v7");
 const MAGIC: &[u8; 8] = b"ZWDFEA01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWDFPT01";
 const FILE_NAME: &str = "diff-features-v1.zwi";
@@ -54,6 +54,9 @@ const REF_BYTES: usize = 16;
 const STRING_BYTES: usize = 16;
 const PLACE_BYTES: usize = 32;
 const PIECE_BYTES: usize = 24;
+const VTABLE_BYTES: usize = 32;
+/// Slots of one virtual table read.
+const MAX_VTABLE_SLOTS: usize = 4096;
 /// Pieces of code outside every function decoded (see [`Piece`]).
 const MAX_PIECES: usize = 1_000_000;
 /// Entries of a jump table read (eight bytes each fit one mapped read).
@@ -1068,6 +1071,23 @@ pub(crate) struct Features {
     /// Code the functions go to outside every function, by address.
     pub pieces: Vec<Piece>,
     pub piece_references: Vec<Reference>,
+    /// Itanium virtual tables the functions refer to.
+    pub vtables: Vec<VTable>,
+    pub vtable_slots: Vec<u64>,
+}
+
+/// An Itanium virtual table: the address an object's pointer holds (past
+/// the offset to the top and the type information), the class it belongs
+/// to by the content of the name its type information points to, and
+/// its slots.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VTable {
+    pub address: u64,
+    /// Hash of the mangled class name.
+    pub class: u64,
+    pub offset_to_top: i64,
+    pub slot_start: u32,
+    pub slot_count: u32,
 }
 
 /// Code a function calls or jumps to that lies outside every function's
@@ -1076,7 +1096,8 @@ pub(crate) struct Features {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Piece {
     pub address: u64,
-    /// Hash of its loose tokens, which do not depend on placement.
+    /// Hash of its strict tokens (operands included), which do not depend
+    /// on placement.
     pub code: u64,
     pub reference_start: u32,
     pub reference_count: u32,
@@ -1146,6 +1167,12 @@ impl Features {
             .map(|at| &self.pieces[at])
     }
 
+    /// The code each slot of a virtual table points to; zero for a slot
+    /// the file leaves for the loader to fill.
+    pub fn slots_of(&self, vtable: &VTable) -> &[u64] {
+        &self.vtable_slots[vtable.slot_start as usize..][..vtable.slot_count as usize]
+    }
+
     pub fn references_of_piece(&self, piece: &Piece) -> &[Reference] {
         &self.piece_references[piece.reference_start as usize..][..piece.reference_count as usize]
     }
@@ -1197,7 +1224,9 @@ fn open(loaded: nav_file::Loaded, binary_id: &str, function_index_id: &str) -> R
             && loaded.section(7).len() % PLACE_BYTES == 0
             && loaded.section(8).len() % 8 == 0
             && loaded.section(9).len() % PIECE_BYTES == 0
-            && loaded.section(10).len() % REF_BYTES == 0,
+            && loaded.section(10).len() % REF_BYTES == 0
+            && loaded.section(11).len() % VTABLE_BYTES == 0
+            && loaded.section(12).len() % 8 == 0,
         "diff feature tables do not match their header"
     );
     let strict = u32s(loaded.section(2));
@@ -1228,6 +1257,30 @@ fn open(loaded: nav_file::Loaded, binary_id: &str, function_index_id: &str) -> R
             reference_count: u32_at(row, 20),
         })
         .collect();
+    let vtable_slots: Vec<u64> = loaded
+        .section(12)
+        .chunks_exact(8)
+        .map(|chunk| u64_at(chunk, 0))
+        .collect();
+    let vtables: Vec<VTable> = loaded
+        .section(11)
+        .chunks_exact(VTABLE_BYTES)
+        .map(|row| VTable {
+            address: u64_at(row, 0),
+            class: u64_at(row, 8),
+            offset_to_top: u64_at(row, 16) as i64,
+            slot_start: u32_at(row, 24),
+            slot_count: u32_at(row, 28),
+        })
+        .collect();
+    ensure!(
+        vtables.iter().all(|vtable| {
+            (vtable.slot_start as usize)
+                .checked_add(vtable.slot_count as usize)
+                .is_some_and(|end| end <= vtable_slots.len())
+        }),
+        "diff feature virtual table is out of range"
+    );
     ensure!(
         pieces
             .windows(2)
@@ -1340,6 +1393,8 @@ fn open(loaded: nav_file::Loaded, binary_id: &str, function_index_id: &str) -> R
         pointers,
         pieces,
         piece_references,
+        vtables,
+        vtable_slots,
     })
 }
 
@@ -1609,7 +1664,7 @@ pub(crate) fn build(
     let (pieces, piece_references) = piece_rows(image, &mut decoder, &tables, &mut targets);
     let strings = string_rows(&targets, false);
     coverage.strings = strings.len() / STRING_BYTES;
-    let (places, pointers) = place_rows(
+    let (places, pointers, vtables, vtable_slots) = place_rows(
         image,
         index,
         &mut decoder,
@@ -1640,6 +1695,8 @@ pub(crate) fn build(
             &pointers,
             &pieces,
             &piece_references,
+            &vtables,
+            &vtable_slots,
         ],
     )?;
     let _ = std::fs::remove_file(directory.join(PARTIAL_NAME));
@@ -1786,7 +1843,7 @@ fn piece_rows(
             .copied()
             .unwrap_or(u64::MAX);
         let decoded = decoder.decode_piece(start, next_function.min(next_piece));
-        let code = sequence_hash(decoded.instructions.iter().map(|row| row.loose));
+        let code = sequence_hash(decoded.instructions.iter().map(|row| row.strict));
         let mut references = Vec::with_capacity(decoded.references.len() * REF_BYTES);
         for reference in &decoded.references {
             references.extend_from_slice(&reference.target.to_le_bytes());
@@ -1835,7 +1892,7 @@ fn place_rows(
     tables: &Tables,
     piece_references: &[u8],
     strings: &HashMap<u64, Option<u64>>,
-) -> (Vec<u8>, Vec<u8>) {
+) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
     let read_only = ReadOnly::new(image);
     let sections = image.section_ranges();
     // The end of the section holding `address`; with no section headers,
@@ -2043,7 +2100,84 @@ fn place_rows(
     }
     rows.sort_unstable_by_key(|row| (row.0, row.1));
     let places = rows.into_iter().flat_map(|row| row.2).collect();
-    (places, pointers)
+    let (vtables, slots) = vtable_rows(image, &targets, &pointer_at);
+    (places, pointers, vtables, slots)
+}
+
+/// Itanium virtual tables among the data the functions refer to: the word
+/// before the address holds a pointer to type information whose second
+/// word points to the class name, and the word before that the offset to
+/// the top. Slots run while they point to code or are left for the loader
+/// to fill.
+fn vtable_rows(
+    image: &Image,
+    targets: &[(u64, u8)],
+    pointer_at: &dyn Fn(u64, &[u8]) -> Option<u64>,
+) -> (Vec<u8>, Vec<u8>) {
+    let word = |address: u64| -> Option<(u64, Option<u64>)> {
+        let bytes = mapped_bytes(image, address, address.checked_add(8)?);
+        let bytes: [u8; 8] = bytes.try_into().ok()?;
+        Some((u64::from_le_bytes(bytes), pointer_at(address, &bytes)))
+    };
+    // A table's address, or its start when the code adds the 16 bytes
+    // itself.
+    let mut addresses: Vec<u64> = targets
+        .iter()
+        .flat_map(|(target, _)| [*target, target.saturating_add(16)])
+        .filter(|target| target % 8 == 0)
+        .collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    let (mut vtables, mut slots) = (Vec::new(), Vec::new());
+    for address in addresses {
+        let Some((top, None)) = address.checked_sub(16).and_then(word) else {
+            continue;
+        };
+        let offset_to_top = top as i64;
+        if !(-(1 << 24)..=0).contains(&offset_to_top) {
+            continue;
+        }
+        let Some((_, Some(type_info))) = word(address - 8) else {
+            continue;
+        };
+        let Some((_, Some(name_at))) = type_info.checked_add(8).and_then(word) else {
+            continue;
+        };
+        let Some(name) = string_at(image, name_at) else {
+            continue;
+        };
+        if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_graphic()) {
+            continue;
+        }
+        let slot_start = (slots.len() / 8) as u32;
+        let (mut count, mut filled) = (0_u32, 0_u32);
+        for at in 0..MAX_VTABLE_SLOTS as u64 {
+            let Some((value, pointer)) = word(address + at * 8) else {
+                break;
+            };
+            let slot = match pointer {
+                Some(target) if image.is_executable_address(target) => target,
+                None if value == 0 => 0,
+                _ => break,
+            };
+            slots.extend_from_slice(&slot.to_le_bytes());
+            count += 1;
+            if slot != 0 {
+                filled = count;
+            }
+        }
+        // Unfilled words at the end are the next table's offset to the top.
+        slots.truncate((slot_start + filled) as usize * 8);
+        if filled == 0 {
+            continue;
+        }
+        vtables.extend_from_slice(&address.to_le_bytes());
+        vtables.extend_from_slice(&string_hash(&name).to_le_bytes());
+        vtables.extend_from_slice(&(offset_to_top as u64).to_le_bytes());
+        vtables.extend_from_slice(&slot_start.to_le_bytes());
+        vtables.extend_from_slice(&filled.to_le_bytes());
+    }
+    (vtables, slots)
 }
 
 /// The file-backed bytes from `start` to `end`, read in mapped pages; they

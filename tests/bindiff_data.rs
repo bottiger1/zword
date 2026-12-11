@@ -24,9 +24,10 @@ use common::Scratch;
 use object::{Object, ObjectSymbol};
 use serde_json::Value;
 
-const EDITS: [&str; 21] = [
+const EDITS: [&str; 23] = [
     "glob", "order", "store", "elem", "member", "table", "pointers", "cases", "winit", "wtbl",
     "wswap", "big", "bigl", "wstr", "wstrr", "ptabw", "maj", "ucall", "utab", "cold", "coldb",
+    "coldi", "vslot",
 ];
 
 /// The functions an edit changes.
@@ -37,6 +38,8 @@ fn changed_by(edit: &str) -> Vec<String> {
             .to_vec(),
         "maj" => ["t_maj", "r_a", "r_b", "r_c"].map(str::to_owned).to_vec(),
         "cold" => ["t_cold", "t_cold.cold"].map(str::to_owned).to_vec(),
+        "coldi" => vec!["t_coldb".to_owned()],
+        "vslot" => vec!["b_two".to_owned()],
         _ => vec![format!("t_{edit}")],
     }
 }
@@ -305,6 +308,9 @@ fn a_function_whose_cold_part_changes_is_changed() {
             ("coldb", "t_coldb", "", "cold_part"),
             ("cold", "t_cold", "_s", "instructions"),
             ("coldb", "t_coldb", "_s", "cold_part"),
+            // Only an immediate of the bare block changes.
+            ("coldi", "t_coldb", "", "cold_part"),
+            ("coldi", "t_coldb", "_s", "cold_part"),
         ] {
             let old = fixture(&format!("places_{optimisation}_base{stripped}.elf"));
             let new = fixture(&format!("places_{optimisation}_{edit}{stripped}.elf"));
@@ -319,6 +325,50 @@ fn a_function_whose_cold_part_changes_is_changed() {
                     kinds.iter().any(|listed| listed == kind),
                     "{optimisation}{stripped} {extra:?}: {function}: {kinds:?}"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_same_slot_of_one_class_pairs_functions_of_the_same_code() {
+    let scratch = Scratch::new("bindiff-data-vtable");
+    let store = scratch.0.join("store");
+    for optimisation in ["O0", "O2"] {
+        let old = fixture(&format!("places_{optimisation}_base.elf"));
+        let names = symbols(&old);
+        // Without names a_one and b_one (and a_two and b_two) have the
+        // same code and nothing calls them: only the virtual tables of
+        // their classes tell them apart.
+        for (edit, changed_slot) in [("base", None), ("vslot", Some("b_two"))] {
+            let new = fixture(&format!("places_{optimisation}_{edit}.elf"));
+            let answer = |view: &str| {
+                zword(
+                    &store,
+                    &[
+                        "diff",
+                        &old,
+                        &new,
+                        "--view",
+                        view,
+                        "--limit",
+                        "256",
+                        "--no-names",
+                    ],
+                )
+            };
+            let identical = answer("identical");
+            let changed = answer("changed");
+            for function in ["a_one", "a_two", "b_one", "b_two"] {
+                let (row, class) = if Some(function) == changed_slot {
+                    (row_of(&changed, &names, function), "changed")
+                } else {
+                    (row_of(&identical, &names, function), "identical")
+                };
+                let row = row.unwrap_or_else(|| {
+                    panic!("{optimisation} {edit}: {function} is not {class}: {changed}")
+                });
+                assert_eq!(row["basis"], "vtable_slot", "{optimisation} {edit}: {row}");
             }
         }
     }

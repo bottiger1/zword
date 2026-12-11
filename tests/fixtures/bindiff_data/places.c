@@ -249,7 +249,11 @@ __asm__(".text\n"
 #else
         "  lea (%rdi,%rdi,4), %eax\n"
 #endif
+#ifdef EDIT_coldi
+        "  add $6, %eax\n"
+#else
         "  add $5, %eax\n"
+#endif
         "  jmp .Lcoldb_back\n"
         ".globl t_coldb\n"
         ".type t_coldb, @function\n"
@@ -260,6 +264,38 @@ __asm__(".text\n"
         ".Lcoldb_back:\n"
         "  ret\n"
         ".size t_coldb, .-t_coldb\n");
+
+/* Two classes laid out as an Itanium C++ compiler lays them out: a
+   virtual table (offset to the top, type information naming the class,
+   then the slots) that a constructor stores in the object. The slot
+   functions of one class have the same code as the other's. */
+struct type_info_v {
+    const void *vptr;
+    const char *name;
+};
+struct object_v {
+    const void *const *vptr;
+};
+KEEP int a_one(struct object_v *o) { return o != 0; }
+KEEP int a_two(struct object_v *o) { return (o != 0) * 2; }
+KEEP int b_one(struct object_v *o) { return o != 0; }
+KEEP int b_two(struct object_v *o) {
+#ifdef EDIT_vslot
+    return (o != 0) * 3;
+#else
+    return (o != 0) * 2;
+#endif
+}
+static const struct type_info_v ti_apple = {0, "6Apples"};
+static const struct type_info_v ti_banana = {0, "7Bananas"};
+static const struct {
+    long top;
+    const struct type_info_v *type;
+    const void *slots[2];
+} vt_apple = {0, &ti_apple, {(const void *)a_one, (const void *)a_two}},
+  vt_banana = {0, &ti_banana, {(const void *)b_one, (const void *)b_two}};
+KEEP void make_apple(struct object_v *o) { o->vptr = vt_apple.slots; }
+KEEP void make_banana(struct object_v *o) { o->vptr = vt_banana.slots; }
 
 /* Other readers of the same globals, so a pairing can place them. */
 KEEP int u_sum(void) { return va + vb + vc + arr[0] + tri.x; }

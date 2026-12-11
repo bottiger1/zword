@@ -30,12 +30,15 @@ pub(crate) mod basis {
     pub const IMPORT_THUNK: u8 = 1;
     pub const EXACT_CODE: u8 = 2;
     pub const STRUCTURE: u8 = 3;
+    /// The same slot of the virtual tables of one class.
+    pub const VTABLE_SLOT: u8 = 4;
 
     pub fn name(basis: u8) -> &'static str {
         match basis {
             NAME => "name",
             IMPORT_THUNK => "import_thunk",
             EXACT_CODE => "exact_code",
+            VTABLE_SLOT => "vtable_slot",
             _ => "structure",
         }
     }
@@ -1193,6 +1196,98 @@ impl Matching<'_, '_> {
     }
 }
 
+/// Virtual tables of one class (by the content of the class name its
+/// type information gives, and the offset to the top) in both builds: the
+/// functions in the same slot are the same virtual function. A slot whose
+/// two functions are both unpaired pairs them, unless another table
+/// proposes otherwise for either. A table with another slot count, or
+/// whose paired slots disagree with the pairing, proposes nothing; an
+/// existing pair is never overridden. Returns the pairs accepted.
+fn pair_vtable_slots(matching: &mut Matching<'_, '_>) -> usize {
+    let (old, new) = (matching.old, matching.new);
+    let classes = |side: &Side<'_>| {
+        let mut map: BTreeMap<(u64, i64), Vec<usize>> = BTreeMap::new();
+        for (at, vtable) in side.features.vtables.iter().enumerate() {
+            map.entry((vtable.class, vtable.offset_to_top))
+                .or_default()
+                .push(at);
+        }
+        map
+    };
+    let function_at = |side: &Side<'_>, address: u64| {
+        let function = side.resolver.index.at_entry(address)?;
+        side.resolver
+            .thunk(function.ordinal)
+            .is_none()
+            .then_some(function.ordinal as u32)
+    };
+    let old_classes = classes(old);
+    let new_classes = classes(new);
+    let mut proposed: BTreeMap<u32, Option<u32>> = BTreeMap::new();
+    let mut proposed_new: BTreeMap<u32, Option<u32>> = BTreeMap::new();
+    for (key, olds) in &old_classes {
+        let Some(news) = new_classes.get(key) else {
+            continue;
+        };
+        let ([o], [n]) = (olds.as_slice(), news.as_slice()) else {
+            continue;
+        };
+        let left = old.features.slots_of(&old.features.vtables[*o]);
+        let right = new.features.slots_of(&new.features.vtables[*n]);
+        if left.len() != right.len() {
+            continue;
+        }
+        let slots: Vec<(Option<u32>, Option<u32>)> = left
+            .iter()
+            .zip(right)
+            .map(|(l, r)| (function_at(old, *l), function_at(new, *r)))
+            .collect();
+        let disagrees = slots.iter().any(|slot| match *slot {
+            (Some(l), Some(r)) => {
+                let l_pair =
+                    matching.old_pair[l as usize].map(|at| matching.pairs[at as usize].new);
+                let r_pair =
+                    matching.new_pair[r as usize].map(|at| matching.pairs[at as usize].old);
+                l_pair.is_some_and(|pair| pair != r) || r_pair.is_some_and(|pair| pair != l)
+            }
+            (Some(_), None) | (None, Some(_)) => true,
+            (None, None) => false,
+        });
+        if disagrees {
+            continue;
+        }
+        for (l, r) in slots.into_iter().filter_map(|slot| match slot {
+            (Some(l), Some(r)) => Some((l, r)),
+            _ => None,
+        }) {
+            if matching.old_pair[l as usize].is_some() || matching.new_pair[r as usize].is_some() {
+                continue;
+            }
+            for (map, from, to) in [(&mut proposed, l, r), (&mut proposed_new, r, l)] {
+                map.entry(from)
+                    .and_modify(|slot| {
+                        if *slot != Some(to) {
+                            *slot = None;
+                        }
+                    })
+                    .or_insert(Some(to));
+            }
+        }
+    }
+    let mut accepted = 0;
+    for (l, r) in proposed {
+        let Some(r) = r else { continue };
+        if proposed_new.get(&r) == Some(&Some(l))
+            && matching.old_pair[l as usize].is_none()
+            && matching.new_pair[r as usize].is_none()
+        {
+            matching.accept(l, r, basis::VTABLE_SLOT, 900, 0);
+            accepted += 1;
+        }
+    }
+    accepted
+}
+
 fn stage_key(side: &Side<'_>, stage: u8, ordinal: usize) -> Option<u64> {
     match stage {
         basis::NAME => side.observed[ordinal].map(name_hash),
@@ -1397,7 +1492,10 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             matching.old_pair[*o as usize].is_none() && matching.new_pair[*n as usize].is_none()
         });
         if candidates.is_empty() {
-            break;
+            if pair_vtable_slots(&mut matching) == 0 {
+                break;
+            }
+            continue;
         }
         // Best and runner-up of each side.
         matching.refresh_neighbours();
@@ -1443,7 +1541,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
                 accepted += 1;
             }
         }
-        if accepted == 0 {
+        if accepted == 0 && pair_vtable_slots(&mut matching) == 0 {
             break;
         }
     }
