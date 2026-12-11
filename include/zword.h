@@ -930,4 +930,40 @@ static inline uint64_t zw_arm64e_blend(uint64_t slot, uint16_t discriminator) {
     return (slot & 0x0000ffffffffffffULL) | ((uint64_t)discriminator << 48);
 }
 
+/* ------------------------------------------- Microsoft atomic intrinsics */
+/* The Microsoft x64 intrinsics a PE text prints for x86 locked
+ * instructions (_InterlockedExchangeAdd, _InterlockedAnd, _InterlockedOr,
+ * _InterlockedXor, _InterlockedExchange, _InterlockedCompareExchange of 8,
+ * 16, 32 and 64 bits, and __faststorefence), for a compiler that does not
+ * provide them: each is the sequentially consistent GNU builtin and
+ * returns the old value. `long` is 32 bits there. */
+#if !defined(_MSC_VER) && !defined(_WIN32)
+#define ZW_INTERLOCKED(width, type)                                                        \
+    static inline type _InterlockedExchangeAdd##width(volatile type *p, type v) {          \
+        return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST);                                 \
+    }                                                                                      \
+    static inline type _InterlockedAnd##width(volatile type *p, type v) {                  \
+        return __atomic_fetch_and(p, v, __ATOMIC_SEQ_CST);                                 \
+    }                                                                                      \
+    static inline type _InterlockedOr##width(volatile type *p, type v) {                   \
+        return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST);                                  \
+    }                                                                                      \
+    static inline type _InterlockedXor##width(volatile type *p, type v) {                  \
+        return __atomic_fetch_xor(p, v, __ATOMIC_SEQ_CST);                                 \
+    }                                                                                      \
+    static inline type _InterlockedExchange##width(volatile type *p, type v) {             \
+        return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST);                                \
+    }                                                                                      \
+    static inline type _InterlockedCompareExchange##width(volatile type *p, type exchange, \
+                                                          type comparand) {                \
+        return __sync_val_compare_and_swap(p, comparand, exchange);                        \
+    }
+ZW_INTERLOCKED(8, char)
+ZW_INTERLOCKED(16, short)
+ZW_INTERLOCKED(, int)
+ZW_INTERLOCKED(64, long long)
+#undef ZW_INTERLOCKED
+static inline void __faststorefence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+#endif
+
 #endif

@@ -526,10 +526,15 @@ def zword_is_effect(name):
         not any(f[0].match(name) for f in ZW_FAMILIES)
 
 
+# The atomic operations zword prints for x86 locked instructions: the GNU C
+# builtins, and the Microsoft intrinsics include/zword.h defines.
+ZW_ATOMIC = re.compile(r"(__atomic_\w+|__sync_\w+|_Interlocked\w+|__faststorefence)$")
+
+
 def zword_is_intrinsic(name):
     """zword spells every operation without a C operator as `__name`; an
     import or symbol that happens to start with two underscores is a call."""
-    return name.startswith("__") and (
+    return bool(ZW_ATOMIC.match(name)) or name.startswith("__") and (
         name in ZW_STOPS or name == "__u128" or name.startswith(("__float_", "__result_"))
         or zword_is_effect(name)
         or bool(ZW_VALUE_OPS.match(name)) or any(f[0].match(name) for f in ZW_FAMILIES))
@@ -916,6 +921,8 @@ def zword_unit(lines, abi, resolve, exits, jumps_via_rax=lambda name: False, kee
                 prelude.append(f"#define {ident}(...) (zr_stop(\"{ident[2:]}\"), 0)")
             elif zword_is_effect(ident) or ident.startswith(("__x86_", "__a64_", "__arm_")):
                 pass  # rewritten to zw_effect, or a condition family
+            elif ZW_ATOMIC.match(ident):
+                pass  # the compiler's builtin, or zword.h's
             else:
                 prelude.append(f"#define {ident}(...) (zr_stop(\"intrinsic {ident[2:]}\"), (zw_u128)0)")
         elif re.match(r"(unknown|undefined)_\w+$", ident):

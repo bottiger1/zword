@@ -4522,6 +4522,7 @@ pub(crate) fn native(
                     && !callees.clears_call_used()
                     && super::return_uses::hardening_zeroes(&ir).is_empty()
                     && !super::return_uses::lone_rax_zeroes(&ir).is_empty();
+                super::x86_atomic::mark(&mut function);
                 match emit_text::emit_typed(
                     &ir,
                     &function,

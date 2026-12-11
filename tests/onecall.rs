@@ -8822,6 +8822,99 @@ fn mask_bounded_dispatches_print_as_switches() {
     }
 }
 
+/// `tests/fixtures/difftest/atomics.c`: each x86 locked read-modify-write
+/// and memory exchange prints as the builtin of the image's compiler on
+/// the destination's address (GNU C on ELF, the Microsoft intrinsics on
+/// PE), its old value assigned where the text reads it, and what the text
+/// computes from the old value after the operation.
+#[test]
+fn locked_instructions_print_as_atomic_builtins() {
+    for (file, pe) in [("atomics.O2.elf", false), ("atomics.O2.dll", true)] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/difftest")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-atomics-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        let text = |name: &str| {
+            let row = rows
+                .iter()
+                .find(|row| row.2.contains(&format!(" {name}(")))
+                .unwrap_or_else(|| panic!("{file}: no {name}"));
+            assert_eq!(row.1, "complete", "{file} {name}: {}", row.2);
+            row.2.clone()
+        };
+        for (name, gnu, microsoft) in [
+            (
+                "at_add",
+                "= __atomic_fetch_add(&",
+                "= _InterlockedExchangeAdd(&",
+            ),
+            (
+                "at_inc",
+                "    __atomic_fetch_add(&",
+                "    _InterlockedExchangeAdd(&",
+            ),
+            (
+                "at_sub64",
+                "= __atomic_fetch_add(&",
+                "= _InterlockedExchangeAdd64(&",
+            ),
+            ("at_or", "    __atomic_fetch_or(&", "    _InterlockedOr(&"),
+            (
+                "at_and16",
+                "    __atomic_fetch_and(&",
+                "    _InterlockedAnd16(&",
+            ),
+            (
+                "at_xchg",
+                "= __atomic_exchange_n(&",
+                "= _InterlockedExchange64(&",
+            ),
+            (
+                "at_store",
+                "    __atomic_store_n(&",
+                "    _InterlockedExchange8(&",
+            ),
+            (
+                "at_cas",
+                "= __sync_val_compare_and_swap(&",
+                "= _InterlockedCompareExchange(&",
+            ),
+            (
+                "at_cas_loop",
+                "= __sync_val_compare_and_swap(&",
+                "= _InterlockedCompareExchange(&",
+            ),
+            (
+                "at_fence",
+                "    __atomic_thread_fence(__ATOMIC_SEQ_CST);",
+                "    __faststorefence();",
+            ),
+        ] {
+            let text = text(name);
+            let expected = if pe { microsoft } else { gnu };
+            assert!(text.contains(expected), "{file} {name}: {text}");
+        }
+        // The comparison of the old value with the expected one follows
+        // the operation that gives the old value.
+        let cas = text("at_cas");
+        let operation = cas
+            .find(if pe {
+                "_InterlockedCompareExchange("
+            } else {
+                "__sync_val_compare_and_swap("
+            })
+            .unwrap();
+        assert!(
+            cas.find(" == ").is_some_and(|compare| compare > operation),
+            "{file}: {cas}"
+        );
+    }
+}
+
 /// `tests/fixtures/stack_probe` (see its README): a frame of a page or
 /// more allocated through the Microsoft x64 stack probe is a fixed frame,
 /// the probe and the stack-cookie check are named from their code, and the
