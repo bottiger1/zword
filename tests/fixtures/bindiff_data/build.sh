@@ -81,3 +81,12 @@ done; done
 for c in gcc clang; do for o in O0 O2; do for e in base decor; do D=""; [ $e = decor ] && D="-DEDIT_decor"
   $c -$o -fPIC -shared -nostdlib -Wl,--build-id=none $D -o decor_${c}_${o}_$e.so decor.c
 done; done; done
+# names_a.cpp, names_b.cpp: a shared object with overloads, a file-local
+# helper in two units and a called function, as built (names_*.so) and
+# stripped (names_*_s.so), with its symbol list (names_*.nm).
+for e in base new; do D=""; [ $e = new ] && D="-DEDIT_new"
+  zig c++ -target x86_64-linux-gnu -O1 -fno-inline -fPIC -shared -nostdlib -nostdlib++ -fno-exceptions -g0 \
+    -Wl,--build-id=none $D -o names_$e.so names_a.cpp names_b.cpp
+  llvm-strip -o names_${e}_s.so names_$e.so 2>/dev/null || strip -o names_${e}_s.so names_$e.so
+  nm names_$e.so | grep -E " [TtWw] " > names_$e.nm
+done

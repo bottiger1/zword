@@ -470,6 +470,17 @@ struct PairRequest<'a, 's> {
     isa: Isa,
 }
 
+/// Where `--function` points in one build.
+enum Located {
+    Found(u32),
+    /// Several functions carry the name: (address, name) of each.
+    Ambiguous(Vec<(u64, String)>),
+    Missing,
+}
+
+/// Candidates listed for an ambiguous `--function`.
+const MAX_LOCATE_CANDIDATES: usize = 32;
+
 struct Context<'a> {
     diff: &'a Diff,
     old_index: &'a FunctionIndex,
@@ -670,36 +681,79 @@ impl Context<'_> {
     /// The ordinal a function argument names in one build: by address, by a
     /// name of the image, else by an annotated name of that build (typed,
     /// or imported from another tool), when exactly one address has it.
-    fn locate(
-        &self,
-        session: &Session<'_>,
-        index: &FunctionIndex,
-        subject: &Subject,
-    ) -> Option<u32> {
+    fn locate(&self, session: &Session<'_>, index: &FunctionIndex, subject: &Subject) -> Located {
         let containing = |address: u64| match index.containing(address) {
             crate::function_index::Containing::Inside(function) => Some(function.ordinal as u32),
             _ => None,
         };
-        match subject {
-            Subject::Address(address) => containing(*address),
-            Subject::Name(text) => {
-                let found = index.search(&NameQuery {
-                    text: text.clone(),
-                    contains: false,
-                    ignore_case: false,
-                });
+        let text = match subject {
+            Subject::Address(address) => {
+                return containing(*address).map_or(Located::Missing, Located::Found);
+            }
+            Subject::Name(text) => text,
+        };
+        // The image's own names: several functions of one name (overloads
+        // printed alike, local symbols of several files) are an ambiguity.
+        // As decompile resolves a name: a function's own name before the
+        // thunk or import slot of the same name.
+        let names: Vec<(u32, String, bool)> = index
+            .search(&NameQuery {
+                text: text.clone(),
+                contains: false,
+                ignore_case: false,
+            })
+            .into_iter()
+            .filter_map(|ordinal| {
+                let name = index.name(ordinal);
+                Some((
+                    name.function? as u32,
+                    name.name.to_owned(),
+                    name.kind == crate::function_index::NameKind::Function,
+                ))
+            })
+            .collect();
+        let own = names.iter().any(|(_, _, own)| *own);
+        let mut functions: Vec<(u32, String)> = names
+            .into_iter()
+            .filter(|(_, _, is_own)| *is_own || !own)
+            .map(|(ordinal, name, _)| (ordinal, name))
+            .collect();
+        functions.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+        functions.dedup_by_key(|(ordinal, _)| *ordinal);
+        let candidates = |found: Vec<(u32, String)>| {
+            Located::Ambiguous(
                 found
                     .into_iter()
-                    .find_map(|ordinal| index.name(ordinal).function)
-                    .map(|ordinal| ordinal as u32)
-                    .or_else(|| {
-                        let set = crate::annotations::load(session.root, session.binary_id).ok()?;
-                        match set.addresses_named(text).as_slice() {
-                            [(address, _)] => containing(*address),
-                            _ => None,
-                        }
-                    })
-            }
+                    .map(|(ordinal, name)| (index.function(ordinal as usize).address, name))
+                    .collect(),
+            )
+        };
+        match functions.len() {
+            1 => return Located::Found(functions[0].0),
+            0 => {}
+            _ => return candidates(functions),
+        }
+        // Annotated names: the stored name, one told apart by address, or
+        // a stored name as pseudocode prints it.
+        let Ok(set) = crate::annotations::load(session.root, session.binary_id) else {
+            return Located::Missing;
+        };
+        let mut found = set.addresses_named(text);
+        if found.is_empty() {
+            found = set.function_names_shown_as(text, |stored| {
+                crate::decompile::callees::display_name(stored, &index.header.format)
+            });
+        }
+        let mut functions: Vec<(u32, String)> = found
+            .into_iter()
+            .filter_map(|(address, name)| Some((containing(address)?, name)))
+            .collect();
+        functions.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+        functions.dedup_by_key(|(ordinal, _)| *ordinal);
+        match functions.len() {
+            0 => Located::Missing,
+            1 => Located::Found(functions[0].0),
+            _ => candidates(functions),
         }
     }
 
@@ -715,14 +769,33 @@ impl Context<'_> {
             Which::Old => request.old,
             Which::New => request.new,
         };
-        let Some(ordinal) = self.locate(session, index, subject) else {
-            return Ok(json!({
-                "status": "not_found",
-                "message": format!(
-                    "No function of the {} build has that name or contains that address. Use find_function on that build, or pass side.",
-                    if which == Which::Old { "old" } else { "new" }
-                ),
-            }));
+        let ordinal = match self.locate(session, index, subject) {
+            Located::Found(ordinal) => ordinal,
+            Located::Missing => {
+                return Ok(json!({
+                    "status": "not_found",
+                    "message": format!(
+                        "No function of the {} build has that name or contains that address. Use find_function on that build, or pass side.",
+                        if which == Which::Old { "old" } else { "new" }
+                    ),
+                }));
+            }
+            Located::Ambiguous(found) => {
+                return Ok(json!({
+                    "status": "ambiguous",
+                    "side": if which == Which::Old { "old" } else { "new" },
+                    "candidates": found
+                        .iter()
+                        .take(MAX_LOCATE_CANDIDATES)
+                        .map(|(address, name)| json!({"address": hex(*address), "name": name}))
+                        .collect::<Vec<_>>(),
+                    "total": found.len(),
+                    "message": format!(
+                        "Several functions of the {} build have that name. Repeat the call with the address of the one you mean.",
+                        if which == Which::Old { "old" } else { "new" }
+                    ),
+                }));
+            }
         };
         let pairs = detail::PairMap::new(diff);
         let found = match which {
@@ -761,17 +834,21 @@ impl Context<'_> {
             (Ok(old), Ok(new)) => (old, new),
             (Err(reply), _) | (_, Err(reply)) => return Ok(reply),
         };
+        let old_annotated = crate::annotations::load(request.old.root, request.old.binary_id).ok();
+        let new_annotated = crate::annotations::load(request.new.root, request.new.binary_id).ok();
         let old_side = detail::PairSide {
             index: self.old_index,
             features: request.old_features,
             image: &old_image,
             ordinal: pair.old,
+            annotated: old_annotated.as_deref(),
         };
         let new_side = detail::PairSide {
             index: self.new_index,
             features: request.new_features,
             image: &new_image,
             ordinal: pair.new,
+            annotated: new_annotated.as_deref(),
         };
         let (code, differing) = detail::code(diff, &pairs, &old_side, &new_side, request.isa);
         // With each line's tokens, so a number is read as an address

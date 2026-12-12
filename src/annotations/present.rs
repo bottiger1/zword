@@ -1237,7 +1237,24 @@ pub fn by_name(
             [(_, full)] => set.named(full),
             _ => None,
         });
-    let several = set.addresses_named(name);
+    // A name as pseudocode prints it (an imported mangled name shown
+    // demangled, `helper` for `_ZL6helperi`).
+    let shown = if named.is_none() && set.addresses_named(name).is_empty() {
+        set.function_names_shown_as(name, |stored| {
+            crate::decompile::callees::display_name(stored, "elf")
+        })
+    } else {
+        Vec::new()
+    };
+    let named = named.or_else(|| match shown.as_slice() {
+        [(_, stored)] => set.named(stored),
+        _ => None,
+    });
+    let several = if shown.len() > 1 {
+        shown
+    } else {
+        set.addresses_named(name)
+    };
     if named.is_none() && several.len() > 1 {
         return Ok(json!({
             "status": "ambiguous",
@@ -1253,7 +1270,7 @@ pub fn by_name(
                 }))
                 .collect::<Vec<_>>(),
             "total": several.len(),
-            "message": "Several addresses carry this annotated name, told apart by address (an import of local symbols). Repeat the call with the address or the full name of the one you mean.",
+            "message": "Several addresses carry this annotated name: told apart by address (an import of local symbols), or stored names that print alike. Repeat the call with the address or the full stored name of the one you mean.",
         }));
     }
     let Some((address, function)) = named else {

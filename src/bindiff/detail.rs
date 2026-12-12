@@ -34,6 +34,8 @@ pub(crate) struct PairSide<'a> {
     pub features: &'a Features,
     pub image: &'a Image,
     pub ordinal: u32,
+    /// The build's annotations (names imported from a symbol list).
+    pub annotated: Option<&'a crate::annotations::AnnotationSet>,
 }
 
 /// Map ordinals of either build to pair indexes.
@@ -66,24 +68,45 @@ impl PairMap {
 
 /// The name a matched pair shows in normalised text: the old build's
 /// observed name, else the new build's, else `fn_<pair>`.
-fn pair_label(diff: &Diff, old: &FunctionIndex, new: &FunctionIndex, pair: u32) -> String {
-    let row = &diff.pairs[pair as usize];
-    observed_name(old, row.old as usize)
-        .or_else(|| observed_name(new, row.new as usize))
-        .map_or_else(|| format!("fn_{pair}"), str::to_owned)
-}
-
 struct Labeller<'a> {
     diff: &'a Diff,
     pairs: &'a PairMap,
     old_index: &'a FunctionIndex,
     new_index: &'a FunctionIndex,
+    old_annotated: Option<&'a crate::annotations::AnnotationSet>,
+    new_annotated: Option<&'a crate::annotations::AnnotationSet>,
 }
 
 impl Labeller<'_> {
+    /// A pair's label: the name either build's tables give, else the
+    /// annotated name both builds give (a name imported into stripped
+    /// builds), as pseudocode prints it, else `fn_<pair>`.
+    fn label(&self, pair: u32) -> String {
+        let row = &self.diff.pairs[pair as usize];
+        if let Some(name) = observed_name(self.old_index, row.old as usize)
+            .or_else(|| observed_name(self.new_index, row.new as usize))
+        {
+            return name.to_owned();
+        }
+        let annotated = |set: Option<&crate::annotations::AnnotationSet>,
+                         index: &FunctionIndex,
+                         ordinal: u32| {
+            let address = index.function(ordinal as usize).address;
+            set?.function_name(address)
+                .map(|name| crate::decompile::callees::display_name(name, &index.header.format))
+        };
+        match (
+            annotated(self.old_annotated, self.old_index, row.old),
+            annotated(self.new_annotated, self.new_index, row.new),
+        ) {
+            (Some(old), Some(new)) if old == new => old,
+            _ => format!("fn_{pair}"),
+        }
+    }
+
     fn function(&self, is_new: bool, ordinal: u32, index: &FunctionIndex) -> String {
         match self.pairs.of(is_new, ordinal) {
-            Some(pair) => pair_label(self.diff, self.old_index, self.new_index, pair),
+            Some(pair) => self.label(pair),
             None => {
                 let address = index.function(ordinal as usize).address;
                 format!(
@@ -446,6 +469,8 @@ pub(crate) fn code(
         pairs,
         old_index: old.index,
         new_index: new.index,
+        old_annotated: old.annotated,
+        new_annotated: new.annotated,
     };
     let [old_calls, old_strings, old_constants] =
         references(&old_decoded, old, &old_resolver, &labeller, false);
@@ -675,12 +700,7 @@ impl<'a> Normaliser<'a> {
             format!("L{}", self.next_label)
         } else if let Some(entry) = self.side.index.at_entry(value) {
             match self.labeller.pairs.of(self.is_new, entry.ordinal as u32) {
-                Some(pair) => pair_label(
-                    self.labeller.diff,
-                    self.labeller.old_index,
-                    self.labeller.new_index,
-                    pair,
-                ),
+                Some(pair) => self.labeller.label(pair),
                 None => "fn_unmatched".to_owned(),
             }
         } else if inside && value >= 0x1000 {
@@ -1010,6 +1030,8 @@ pub(crate) fn pseudocode(
         pairs,
         old_index: old.index,
         new_index: new.index,
+        old_annotated: old.annotated,
+        new_annotated: new.annotated,
     };
     let mut cut = false;
     let mut normalise = |text: &[SourceText],

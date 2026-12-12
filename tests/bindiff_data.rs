@@ -1055,3 +1055,64 @@ fn an_imported_mangled_name_is_found_and_printed_demangled() {
     assert!(pseudocode.contains("parser::take_glob("), "{pseudocode}");
     assert!(!pseudocode.contains("_ZN6parser"), "{pseudocode}");
 }
+
+#[test]
+fn a_name_several_functions_carry_is_ambiguous_in_a_pair_lookup() {
+    let scratch = Scratch::new("bindiff-data-names");
+    let store = scratch.0.join("store");
+    let pair = |old: &str, new: &str, function: &str| {
+        zword(
+            &store,
+            &["diff", old, new, "--view", "pair", "--function", function],
+        )
+    };
+    // Two overloads print as ov: neither is picked; the mangled name of
+    // one finds it.
+    let (base, new) = (fixture("names_base.so"), fixture("names_new.so"));
+    let ov = pair(&base, &new, "ov");
+    assert_eq!(ov["status"], "ambiguous", "{ov}");
+    assert_eq!(ov["total"], 2, "{ov}");
+    let one = pair(&base, &new, "_Z2ovd");
+    assert_eq!(one["pair"]["class"], "changed", "{one}");
+    // Stripped builds with their symbol lists imported: the file-local
+    // helper of two units is ambiguous by its stored and its printed name;
+    // calc, which only the list names, is found by either.
+    let (base, new) = (fixture("names_base_s.so"), fixture("names_new_s.so"));
+    for (build, list) in [(&base, "names_base.nm"), (&new, "names_new.nm")] {
+        let imported = zword(&store, &["interop-import", build, &fixture(list)]);
+        assert_eq!(imported["status"], "applied", "{imported}");
+    }
+    for name in ["_ZL6helperi", "helper"] {
+        let helper = pair(&base, &new, name);
+        assert_eq!(helper["status"], "ambiguous", "{name}: {helper}");
+        assert_eq!(helper["total"], 2, "{name}: {helper}");
+    }
+    let calc = symbols(&fixture("names_base.so"))
+        .into_iter()
+        .find_map(|(address, name)| (name == "_Z4calci").then_some(address))
+        .unwrap();
+    for name in ["_Z4calci", "calc"] {
+        let found = pair(&base, &new, name);
+        assert_eq!(
+            found["pair"]["old"]["address"],
+            format!("{calc:#x}"),
+            "{name}: {found}"
+        );
+    }
+    let text = zword(&store, &["decompile", &base, "calc"]);
+    assert_eq!(text["address"], format!("{calc:#x}"), "{text}");
+    // A callee both builds name alike by import reads as that name in the
+    // pair's pseudocode, not as its pair number.
+    let caller = pair(&base, &new, "use_calc");
+    let lines: Vec<&str> = caller["pseudocode_diff"]["hunk_lines"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{caller}"))
+        .iter()
+        .filter_map(|line| line["text"].as_str())
+        .collect();
+    assert!(
+        lines.iter().any(|line| line.contains("calc("))
+            && !lines.iter().any(|line| line.contains("fn_")),
+        "{lines:?}"
+    );
+}
