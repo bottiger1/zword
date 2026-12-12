@@ -8238,6 +8238,37 @@ fn a_loaded_type_whose_code_is_folded_with_a_namesake_is_tied_to_neither() {
     );
 }
 
+/// `tests/fixtures/class_speculate` (see its README): code a compiler
+/// inlined from one override behind a test of a vtable slot adds fields
+/// only to a class whose own or base's function that override is.
+#[test]
+fn code_inlined_behind_a_vtable_slot_test_lays_out_only_its_own_class() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_speculate");
+    let bytes = fs::read(dir.join("speculate.so")).unwrap();
+    let cold = Cold::new("onecall-class-speculate", &bytes);
+    sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+    let block = |name: &str| {
+        let start = header
+            .find(&format!("struct {name} {{\n"))
+            .unwrap_or_else(|| panic!("{name}: {header}"));
+        header[start..start + header[start..].find("\n};").unwrap()].to_owned()
+    };
+    // Derived's override, inlined into Base::run, is not Base's.
+    let base = block("Class_Base");
+    assert!(base.contains("uint64_t field_8;"), "{base}");
+    assert!(!base.contains("field_10"), "{base}");
+    // Derived's own get reads it.
+    assert!(
+        block("Class_Derived").contains("uint64_t field_10;"),
+        "{header}"
+    );
+    // Own's own get, inlined into Own::run, is Own's.
+    let own = block("Class_Own");
+    assert!(own.contains("uint64_t field_8;"), "{own}");
+    assert!(own.contains("uint64_t field_10;"), "{own}");
+}
+
 /// `tests/fixtures/class_fields` (see its README): one structure per
 /// class, from the fields all of its methods (and its bases' and derived
 /// classes') use through `this`, on ELF and on PE.

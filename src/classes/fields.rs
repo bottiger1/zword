@@ -19,7 +19,11 @@
 //! objects of other classes. A body placed in the class only as the shared
 //! base of the classes whose tables hold it (none of the class's own tables
 //! does, as with folded bodies) is a method of each class whose own table
-//! holds it, at that table's offset, and not of the shared base.
+//! holds it, at that table's offset, and not of the shared base. Code a
+//! compiler inlined from one function behind a test of a vtable slot of
+//! `this` (speculative devirtualization) runs only on objects whose table
+//! holds that function: its accesses count only where the function is the
+//! class's or a base's.
 //!
 //! The layout: at each offset the narrowest access width, naturally
 //! aligned, not overlapping a field already placed; the class's vtable
@@ -933,15 +937,29 @@ fn this_register(model: &ClassModel) -> Option<&'static str> {
 }
 
 /// The accesses through `this` in the stored text of the function at
-/// `entry`.
-fn function_accesses(lines: &[SourceLine], entry: u64, register: &str) -> Option<Vec<Access>> {
+/// `entry`. Those in code that runs only where a vtable slot of `this`
+/// holds one function ([`speculated_lines`]) are kept only where `keep`
+/// holds for that function.
+fn function_accesses(
+    lines: &[SourceLine],
+    entry: u64,
+    register: &str,
+    keep: &dyn Fn(u64) -> bool,
+) -> Option<Vec<Access>> {
     let header = header(lines, entry, register)?;
     let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
     let found = body_occurrences(lines, &texts, &header, register)?;
+    let guarded = speculated_lines(&texts[header.line + 1..header.end], register);
     Some(
         found
             .into_iter()
-            .flatten()
+            .enumerate()
+            .filter(|(line, _)| {
+                guarded
+                    .get(line)
+                    .is_none_or(|targets| targets.iter().all(|&target| keep(target)))
+            })
+            .flat_map(|(_, found)| found)
             .filter_map(|occurrence| match occurrence.shown {
                 Use::Access {
                     access,
@@ -951,6 +969,151 @@ fn function_accesses(lines: &[SourceLine], entry: u64, register: &str) -> Option
             })
             .collect(),
     )
+}
+
+/// The lines of a function body (by index in `body`) that run only where
+/// a vtable slot of the object `register` points to holds one function,
+/// with that function's address: the code a compiler inlines from one
+/// override behind a test of the slot (speculative devirtualization), as
+/// in `v = *(uint64_t*)(*(uint64_t*)rdi + 0x40); if (v != 0x1234) {
+/// call } else { inlined }`. That code may be another class's: it runs
+/// only on objects whose table holds the function.
+///
+/// Read from the text's shape: an `if` that compares a slot of the
+/// object's table (loaded inline or into a variable, the table itself
+/// inline or into a variable) with a constant address, and the block
+/// that runs when they are equal: the `if` block of `==`, the `else`
+/// block of `!=`, or the rest of the enclosing block after a `!=` whose
+/// block or statement returns.
+fn speculated_lines(body: &[&str], register: &str) -> HashMap<usize, Vec<u64>> {
+    // The object's table pointer as the text reads it: through a cast,
+    // its local structure's first field, or its own pointer type.
+    let table_reads = [
+        format!("*(uint64_t*){register}"),
+        format!("{register}->field_0"),
+        format!("*{register}"),
+        format!("{register}[0]"),
+    ];
+    let is_table = |text: &str| table_reads.iter().any(|read| read == text);
+    let mut tables: HashSet<&str> = HashSet::new();
+    let mut slots: HashSet<&str> = HashSet::new();
+    let mut guarded: HashMap<usize, Vec<u64>> = HashMap::new();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    // `*(uint64_t*)(T + 0x..)` with T the table of the object.
+    let is_slot = |expression: &str, tables: &HashSet<&str>| {
+        let Some(inner) = expression
+            .strip_prefix("*(uint64_t*)(")
+            .and_then(|rest| rest.strip_suffix(')'))
+        else {
+            return false;
+        };
+        let Some((base, offset)) = inner.rsplit_once(" + 0x") else {
+            return false;
+        };
+        !offset.is_empty()
+            && offset.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && (is_table(base) || tables.contains(base))
+    };
+    for (at, line) in body.iter().enumerate() {
+        let text = line.trim();
+        if let Some((target, rest)) = text.strip_suffix(';').and_then(|statement| {
+            let (left, right) = statement.split_once(" = ")?;
+            let name = left.rsplit(' ').next()?.trim_start_matches('*');
+            (name.starts_with('v') && name[1..].bytes().all(|byte| byte.is_ascii_digit()))
+                .then_some((name, right))
+        }) {
+            tables.remove(target);
+            slots.remove(target);
+            if is_table(rest) {
+                tables.insert(target);
+            } else if is_slot(rest, &tables) {
+                slots.insert(target);
+            }
+            continue;
+        }
+        let Some(condition) = text
+            .strip_prefix("if (")
+            .or_else(|| text.strip_prefix("} else if ("))
+        else {
+            continue;
+        };
+        let Some(close) = closing_paren(condition) else {
+            continue;
+        };
+        let (test, after) = (&condition[..close], condition[close + 1..].trim());
+        let Some((value, equal, address)) = [(" == 0x", true), (" != 0x", false)]
+            .into_iter()
+            .find_map(|(operator, equal)| {
+                let (value, address) = test.split_once(operator)?;
+                let address = u64::from_str_radix(address, 16).ok()?;
+                Some((value, equal, address))
+            })
+        else {
+            continue;
+        };
+        if !slots.contains(value) && !is_slot(value, &tables) {
+            continue;
+        }
+        let level = indent(line);
+        // The end of the block that starts after `from` at this level.
+        let block_end = |from: usize| {
+            (from..body.len()).find(|&next| {
+                indent(body[next]) == level && body[next].trim_start().starts_with('}')
+            })
+        };
+        // The rest of the enclosing block after `from`.
+        let rest_of_block = |from: usize| {
+            let end = (from..body.len())
+                .find(|&next| indent(body[next]) < level)
+                .unwrap_or(body.len());
+            from..end
+        };
+        let lines = if after == "{" {
+            let Some(end) = block_end(at + 1) else {
+                continue;
+            };
+            if equal {
+                at + 1..end
+            } else if body[end].trim() == "} else {" {
+                match block_end(end + 1) {
+                    Some(last) => end + 1..last,
+                    None => continue,
+                }
+            } else if body[end].trim() == "}"
+                && end > at + 1
+                && body[end - 1].trim_start().starts_with("return")
+                && indent(body[end - 1]) == level + 4
+            {
+                rest_of_block(end + 1)
+            } else {
+                continue;
+            }
+        } else if equal {
+            at..at + 1
+        } else if after.starts_with("return") {
+            rest_of_block(at + 1)
+        } else {
+            continue;
+        };
+        for line in lines {
+            guarded.entry(line).or_default().push(address);
+        }
+    }
+    guarded
+}
+
+/// The index of the `)` that closes the `(` before `text`.
+fn closing_paren(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (at, byte) in text.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth == 0 => return Some(at),
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The unsigned integer of `bytes`.
@@ -1263,6 +1426,8 @@ struct Family {
     by_name: OnceLock<HashMap<String, Vec<usize>>>,
     /// The classes a symbol names each function a member of.
     named: OnceLock<HashMap<u64, Vec<usize>>>,
+    /// The class each placed method is placed in ([`Family::placed_class`]).
+    placed: OnceLock<HashMap<u64, usize>>,
     /// What the loaded types of one annotation revision say of each class
     /// ([`class_loaded`]), and each class's layout without the bases they
     /// lay out ([`shown_layout`]): every row of a class asks again.
@@ -1391,6 +1556,7 @@ fn family(
         own: Mutex::default(),
         by_name: OnceLock::new(),
         named: OnceLock::new(),
+        placed: OnceLock::new(),
         loaded: Mutex::default(),
         shown: Mutex::default(),
         layouts: Mutex::default(),
@@ -1486,6 +1652,22 @@ impl Family {
             .unwrap_or_else(|| vec![class])
     }
 
+    /// The class the method at `entry` is placed in, if any.
+    fn placed_class(&self, entry: u64) -> Option<usize> {
+        self.placed
+            .get_or_init(|| {
+                let mut placed = HashMap::new();
+                for (&class, methods) in &self.methods {
+                    for &(address, _) in methods {
+                        placed.insert(address, class);
+                    }
+                }
+                placed
+            })
+            .get(&entry)
+            .copied()
+    }
+
     /// Whether the code at `entry` serves classes of which none is a base
     /// of all the others: a body the linker folded from methods of two
     /// classes (their tables, or the symbols naming it, say so), which
@@ -1571,7 +1753,14 @@ impl Family {
             let Some(lines) = stored_lines(session, entry) else {
                 continue;
             };
-            let Some(found) = function_accesses(&lines, entry, self.register) else {
+            // Code inlined behind a test of a vtable slot counts only
+            // where the function tested for is this class's or a base's.
+            let keep = |target: u64| {
+                self.placed_class(target).is_some_and(|owner| {
+                    owner == class || self.bases(class).0.iter().any(|&(base, _)| base == owner)
+                })
+            };
+            let Some(found) = function_accesses(&lines, entry, self.register, &keep) else {
                 continue;
             };
             if !found.is_empty() {
@@ -3345,7 +3534,8 @@ fn guessed_this(
         return virtual_calls::symbol_scope_class(model, index, entry)
             .map(|class| (class, Candidate::MemberSymbol));
     };
-    let accesses = function_accesses(lines, entry, register)?;
+    // Code inlined behind a test of a vtable slot may be another class's.
+    let accesses = function_accesses(lines, entry, register, &|_| false)?;
     // The class with the most fitting accesses, and the most any other
     // candidate has.
     let mut best: Option<(usize, usize)> = None;
@@ -4352,5 +4542,55 @@ mod tests {
             definition(&layout, &BTreeMap::new(), &BTreeSet::new(), false)[1..],
             ["struct Class_Dog;"]
         );
+    }
+
+    #[test]
+    fn code_behind_a_test_of_a_vtable_slot_is_found() {
+        let lines = |text: &str| -> Vec<String> { text.lines().map(str::to_owned).collect() };
+        let found = |text: &str| {
+            let body = lines(text);
+            let body: Vec<&str> = body.iter().map(String::as_str).collect();
+            let mut guarded: Vec<(usize, Vec<u64>)> =
+                speculated_lines(&body, "rdi").into_iter().collect();
+            guarded.sort();
+            guarded
+        };
+        // `!=` with an `else` block: the else block.
+        let text = "    v1 = *(uint64_t*)(*(uint64_t*)rdi + 0x9c0);
+    if (v1 != 0x5000) {
+        v2 = (*v1)(rdi);
+    } else {
+        v3 = rdi[0x392];
+        v4 = v3 + 1;
+    }
+    v5 = rdi[2];";
+        assert_eq!(found(text), vec![(4, vec![0x5000]), (5, vec![0x5000])]);
+        // `==` returning on one line, the table read through a variable.
+        let text = "    uint64_t v6 = rdi->field_0;
+    uint64_t v1 = *(uint64_t*)(v6 + 0x10);
+    if (v1 == 0x12a0) return rdi->field_10;
+    return rdi->field_8;";
+        assert_eq!(found(text), vec![(2, vec![0x12a0])]);
+        // `!=` whose block returns: the rest of the enclosing block.
+        let text = "    if (rsi != 0) {
+        if (*(uint64_t*)(*(uint64_t*)rdi + 0x40) != 0x7000) {
+            v1 = rdi[1];
+            return v1;
+        }
+        v2 = rdi[9];
+    }
+    v3 = rdi[3];";
+        assert_eq!(found(text), vec![(5, vec![0x7000])]);
+        // Not a slot of this object's table, a slot read reassigned, or a
+        // test that is not equality with one address: nothing.
+        let text = "    v1 = *(uint64_t*)(*(uint64_t*)rsi + 0x40);
+    if (v1 == 0x7000) return rdi[4];
+    v2 = *(uint64_t*)(*(uint64_t*)rdi + 0x40);
+    v2 = rdi[5];
+    if (v2 == 0x7000) return rdi[6];
+    v3 = *(uint64_t*)(*(uint64_t*)rdi + 0x48);
+    if (v3 != 0x7000 && rdi[7] != 0) return 0;
+    if (v3 == rdi[8]) return 1;";
+        assert_eq!(found(text), vec![]);
     }
 }
