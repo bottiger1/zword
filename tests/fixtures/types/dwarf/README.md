@@ -2,7 +2,8 @@
 
 Inputs for the tests in `src/types/dwarf.rs`. Built on Ubuntu 24.04 (WSL) with
 GCC 13.3.0, clang 18.1.3, ld.lld 18, GNU objcopy 2.42 and llvm-objcopy 18, in a
-directory holding `a.c`, `b.c`, `common.h`, `p.cpp` and `ranges.c` (all here).
+directory holding `a.c`, `b.c`, `common.h`, `long.cpp`, `p.cpp`, `ranges.c` and
+`scope.cpp` (all here).
 `--only-keep-debug` files keep the section headers and the debug sections; code
 sections are `SHT_NOBITS`. None of the debug sections is compressed.
 
@@ -40,6 +41,8 @@ use `clang-18` and `clang++-18` and add these target arguments.
 | `cpp_clang_dwarf5_types.debug` | `clang++ "$map" -gdwarf-5 -fdebug-types-section -O0 -o pc5t.elf p.cpp && objcopy --only-keep-debug pc5t.elf cpp_clang_dwarf5_types.debug` |
 | `ranges_gcc_dwarf4_O2.debug` | `gcc "$map" -gdwarf-4 -O2 -o r4.elf ranges.c && objcopy --only-keep-debug r4.elf ranges_gcc_dwarf4_O2.debug` |
 | `ranges_gcc_dwarf5_O2.debug` | `gcc "$map" -gdwarf-5 -O2 -o r5.elf ranges.c && objcopy --only-keep-debug r5.elf ranges_gcc_dwarf5_O2.debug` |
+| `long_gcc_O2.so` | `g++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o long_gcc_O2.so long.cpp` |
+| `scope_gcc_O2.so` | `g++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o scope_gcc_O2.so scope.cpp` |
 
 What each covers:
 
@@ -64,6 +67,14 @@ What each covers:
 - `ranges.c` at `-O2`: GCC splits `work` into hot and cold parts, so it has
   `DW_AT_ranges` (`.debug_ranges` for DWARF 4, `.debug_rnglists` for DWARF 5)
   whose first range, the entry, is above the cold part.
+- `long.cpp`: four instances of one template whose names agree on their first
+  256 bytes. Two names differ after 333 bytes and two after more than 2048
+  bytes, past the 496 bytes the reader keeps whole.
+- `scope.cpp`: two `Leaf` types (8 and 40 bytes) under a scope prefix of
+  more than 2,048 bytes, and `R<b…, int>` and `R<b…, double>` over a
+  131,072-byte identifier: names that agree on more than the reader reads
+  or keeps. Built twice in different directories, the `.so` is the same
+  (sha256 62ea1ff7…).
 
 The facts the tests assert (sizes, offsets, bit positions, frame offsets,
 registers, low/high pc) were read from `llvm-dwarfdump --debug-info` (and

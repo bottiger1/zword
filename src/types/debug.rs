@@ -852,6 +852,7 @@ pub fn load_debug_info_with_display(
         "variables": info.functions.iter().map(|f| f.params.len() + f.locals.len()).sum::<usize>(),
         "units": info.units,
         "units_failed": info.units_failed,
+        "names_cut": info.names_cut,
     });
     // A types-only import of a file already imported in full leaves its
     // names, signatures and globals in the store: the record still says

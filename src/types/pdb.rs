@@ -15,7 +15,7 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 use crate::types::model::{
     DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Location,
-    MAX_MEMBERS, MAX_NAME_BYTES, MAX_TYPE_DEPTH, Signature, Ty, TypeDef, Variable,
+    MAX_MEMBERS, MAX_TYPE_DEPTH, Signature, Ty, TypeDef, Variable, debug_name,
 };
 
 /// Where the PE puts its sections: PDB symbols give section:offset;
@@ -346,26 +346,14 @@ fn u32_at(b: &[u8], off: usize) -> Option<u32> {
     Cur::at(b, off).u32()
 }
 
-/// A name from the input: lossy UTF-8, at most `MAX_NAME_BYTES`.
+/// A name from the input ([`debug_name`]): lossy UTF-8, a long one cut
+/// and marked by the hash of all of it.
 fn name_of(raw: &[u8], cut: &mut usize) -> String {
-    let lim = raw.get(..raw.len().min(MAX_NAME_BYTES)).unwrap_or(&[]);
-    let mut s = String::from_utf8_lossy(lim).into_owned();
-    if raw.len() > MAX_NAME_BYTES || s.len() > MAX_NAME_BYTES {
+    let (name, was_cut) = debug_name(raw);
+    if was_cut {
         *cut += 1;
-        truncate_to(&mut s, MAX_NAME_BYTES);
     }
-    s
-}
-
-fn truncate_to(s: &mut String, max: usize) {
-    if s.len() <= max {
-        return;
-    }
-    let mut n = max;
-    while n > 0 && !s.is_char_boundary(n) {
-        n -= 1;
-    }
-    s.truncate(n);
+    name
 }
 
 // ---------------------------------------------------------------------------
@@ -2532,12 +2520,8 @@ fn read_bounded(
             "{n} procedures use a function id that the IPI stream does not resolve"
         ));
     }
-    if ctx.conv.names_cut > 0 {
-        let n = ctx.conv.names_cut;
-        ctx.info.problem(format!(
-            "{n} names longer than {MAX_NAME_BYTES} bytes were cut"
-        ));
-    }
+    ctx.info.names_cut = ctx.conv.names_cut;
+    ctx.info.names_cut_problem();
     if ctx.conv.total_cut {
         ctx.info.truncated = true;
         ctx.info.problem(format!(
@@ -2640,7 +2624,6 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
         } else {
             let suffix = format!("#{}", entries.len() + 1);
             let mut b = base_name.clone();
-            truncate_to(&mut b, MAX_NAME_BYTES.saturating_sub(suffix.len()));
             b.push_str(&suffix);
             renamed += 1;
             if examples.len() < 8 {
@@ -2807,7 +2790,6 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
         } else {
             let suffix = format!("#{}", entries.len() + 1);
             let mut b = name.clone();
-            truncate_to(&mut b, MAX_NAME_BYTES.saturating_sub(suffix.len()));
             b.push_str(&suffix);
             renamed += 1;
             if examples.len() < 8 {
@@ -3686,6 +3668,44 @@ mod tests {
         assert_eq!(info.identity.pdb_age, Some(3));
         assert_eq!(info.identity.pdb_guid, Some([7; 16]));
         assert!(info.problems.iter().any(|p| p.contains("DBI")));
+    }
+
+    #[test]
+    fn crafted_long_names_that_agree_past_what_is_kept_stay_apart() {
+        // Two structs whose names differ only in their last byte, past
+        // what is kept, and one short name.
+        let stem = "Deep".repeat(750);
+        let (a, b) = (format!("{stem}A"), format!("{stem}B"));
+        let fl = member(0x74, 0, "x");
+        let info = crafted(&[
+            rec(LF_FIELDLIST, &fl),
+            structure(&a, 0x1000, 8),
+            structure(&b, 0x1000, 16),
+            structure("Short", 0x1000, 4),
+        ]);
+        let mut long: Vec<(&str, Option<u64>)> = info
+            .types
+            .iter()
+            .filter(|t| t.name.starts_with("Deep"))
+            .map(|t| (t.name.as_str(), t.size))
+            .collect();
+        long.sort_by_key(|&(_, size)| size);
+        assert_eq!(long.len(), 2, "{long:?}");
+        for (name, _) in &long {
+            assert!(name.len() <= crate::types::model::MAX_DEBUG_NAME_BYTES && name.contains('…'));
+            assert!(!name.contains('#'), "{name}");
+        }
+        assert_ne!(long[0].0, long[1].0);
+        assert_eq!((long[0].1, long[1].1), (Some(8), Some(16)));
+        assert_eq!(ty(&info, DefKind::Struct, "Short").size, Some(4));
+        assert_eq!(info.names_cut, 2);
+        assert!(info.problems[0].contains("2 names longer than 496 bytes were cut"));
+        assert!(
+            !info
+                .problems
+                .iter()
+                .any(|p| p.contains("defined differently"))
+        );
     }
 
     #[test]
