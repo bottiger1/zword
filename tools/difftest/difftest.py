@@ -1581,6 +1581,7 @@ def run_image(job):
                     es["ok"] += 1
     res["outcomes"] = {p.name: {"status": info.get(k, {}).get("status") or "no_text", "ran": k in units,
                                 "partial": bool(info.get(k, {}).get("partial")),
+                                "assumes_extension": EXTENDED_ARGUMENTS in (info.get(k, {}).get("text") or ""),
                                 "inputs": len(vectors[p.name]),
                                 "lines": sorted(outcomes.get(p.name, []))} for k, p in enumerate(tests)}
     # Under -ffast-math clang deletes a body whose result it may assume is
@@ -1846,8 +1847,9 @@ def cmd_fast(a):
     `--readable` view and the list is known-readable.txt. With --raw the
     System V images of the fixtures that ask for it (`/* t1-raw */`) run
     with narrow arguments not extended (`RAW_SYSV`), against known-raw.txt,
-    and no finding is allowed but those the extended pass lists too: a text
-    that rests on the extension must say so."""
+    and a text without the extension clause must have the outcome and the
+    findings the extended pass lists (known.txt): a text that rests on the
+    extension must say so."""
     known_path = KNOWN_RAW if a.raw else KNOWN_READABLE if a.readable else KNOWN
     if a.readable:
         os.environ["T1_READABLE"] = "1"
@@ -1884,6 +1886,27 @@ def cmd_fast(a):
             got.add("limit " + fast_key({**l, **where}))
         for fn, o in r.get("outcomes", {}).items():
             got.add(outcome_line(r, fn, o))
+    if a.raw:
+        # A finding the extended pass has too (known.txt) is not the
+        # extension's; any other is a text resting on it without saying so.
+        # So is a text without the clause whose outcome on any input differs
+        # from the extended pass's.
+        extended = set()
+        if os.path.exists(KNOWN):
+            extended = {l.strip() for l in open(KNOWN) if l.startswith(("finding ", "outcome "))}
+        unstated = sorted(line for line in got if line.startswith("finding ") and line not in extended)
+        for r in results:
+            for fn, o in r.get("outcomes", {}).items():
+                line = outcome_line(r, fn, o)
+                # Where the native code faults on the unextended input it
+                # relies on the extension itself: nothing to compare.
+                if (not o.get("assumes_extension") and line not in extended
+                        and not any(" native_fault " in l for l in o["lines"])):
+                    unstated.append(line)
+        for line in unstated:
+            print(f"differs from the extended pass without the extension clause: {line}")
+        if unstated and not a.update:
+            return 1
     if a.update:
         with open(known_path, "w") as fh:
             fh.write("# What the harness sees on the fixture images (difftest.py fast --update"
@@ -1894,17 +1917,6 @@ def cmd_fast(a):
                 fh.write(line + "\n")
         print(f"{len(got)} entries written to {known_path}")
         return 0
-    if a.raw:
-        # A finding the extended pass has too (known.txt) is not the
-        # extension's; any other is a text resting on it without saying so.
-        extended = set()
-        if os.path.exists(KNOWN):
-            extended = {l.strip() for l in open(KNOWN) if l.startswith("finding ")}
-        unstated = sorted(line for line in got if line.startswith("finding ") and line not in extended)
-        for line in unstated:
-            print(f"finding without the extension clause: {line}")
-        if unstated:
-            return 1
     known = set()
     if os.path.exists(known_path):
         known = {l.strip() for l in open(known_path) if l.strip() and not l.startswith("#")}

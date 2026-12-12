@@ -3706,6 +3706,99 @@ impl Image {
             .unwrap_or_default()
     }
 
+    /// The definition of the image's own that the call at `address`
+    /// reaches through the dynamic linker, for an x86-64 ELF image: the
+    /// address is a GOT slot, or a PLT stub that jumps through one
+    /// (`jmp [rip+slot]`, after an `endbr64` and a `bnd` prefix where the
+    /// stub has them), and the slot's `JUMP_SLOT` or `GLOB_DAT` relocation
+    /// names a global or weak symbol of default or protected visibility
+    /// the image defines. A local symbol never binds a slot; an undefined
+    /// one binds another module's definition.
+    pub(crate) fn elf_bound_definition(
+        &self,
+        slots: &std::collections::HashMap<u64, u64>,
+        address: u64,
+    ) -> Option<u64> {
+        if let Some(&definition) = slots.get(&address) {
+            return Some(definition);
+        }
+        let code = self.read_code(address, 16).ok()?;
+        let mut at = 0;
+        if code.starts_with(&[0xf3, 0x0f, 0x1e, 0xfa]) {
+            at += 4;
+        }
+        if code.get(at) == Some(&0xf2) {
+            at += 1;
+        }
+        let [0xff, 0x25, displacement @ ..] = code.get(at..at + 6)? else {
+            return None;
+        };
+        let displacement = i32::from_le_bytes(displacement.try_into().ok()?);
+        let slot = address
+            .checked_add(at as u64 + 6)?
+            .checked_add_signed(i64::from(displacement))?;
+        slots.get(&slot).copied()
+    }
+
+    /// The GOT slots [`elf_bound_definition`](Self::elf_bound_definition)
+    /// follows, with the definition each binds; at most `limit`.
+    pub(crate) fn elf_bound_slots(&self, limit: usize) -> std::collections::HashMap<u64, u64> {
+        self.read_elf_bound_slots(limit).unwrap_or_default()
+    }
+
+    fn read_elf_bound_slots(&self, limit: usize) -> Result<std::collections::HashMap<u64, u64>> {
+        use object::{Object, ObjectSymbol, ObjectSymbolTable, RelocationFlags, RelocationTarget};
+        let mut slots = std::collections::HashMap::new();
+        if self.info.format != "elf" || self.info.architecture != "x86_64" {
+            return Ok(slots);
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object::File::Elf64(image) = object::File::parse(&bounded)? else {
+            return Ok(slots);
+        };
+        let (Some(relocations), Some(symbols)) =
+            (image.dynamic_relocations(), image.dynamic_symbol_table())
+        else {
+            return Ok(slots);
+        };
+        for (address, relocation) in relocations {
+            if slots.len() >= limit {
+                break;
+            }
+            // R_X86_64_GLOB_DAT, R_X86_64_JUMP_SLOT.
+            let RelocationFlags::Elf { r_type } = relocation.flags() else {
+                continue;
+            };
+            if !matches!(r_type.0, 6 | 7) {
+                continue;
+            }
+            let RelocationTarget::Symbol(index) = relocation.target() else {
+                continue;
+            };
+            let Ok(symbol) = symbols.symbol_by_index(index) else {
+                continue;
+            };
+            let raw = symbol.elf_symbol();
+            let binding = raw.st_bind();
+            let visibility = raw.st_visibility();
+            // STB_GLOBAL, STB_WEAK; STV_DEFAULT, STV_PROTECTED.
+            if symbol.is_undefined()
+                || symbol.address() == 0
+                || !matches!(binding.0, 1 | 2)
+                || !matches!(visibility.0, 0 | 3)
+            {
+                continue;
+            }
+            slots.insert(address, symbol.address());
+        }
+        Ok(slots)
+    }
+
     fn read_elf_defined_symbol_slots(
         &self,
         limit: usize,
