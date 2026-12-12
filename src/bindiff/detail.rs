@@ -12,7 +12,7 @@ use super::{
     features::{Decoded, Features, FunctionDecoder, Hash, Isa, Layout, mapped_bytes, string_at},
     matcher::{
         DataMap, DeepKeys, Identity, KeyContext, Resolver, Target, UNPROVEN, combined_tokens, dice,
-        name_hash, observed_name, reference_keys,
+        name_hash, observed_name, reference_keys, thunk_import,
     },
     result::Diff,
 };
@@ -67,7 +67,7 @@ impl PairMap {
 }
 
 /// The name a matched pair shows in normalised text and call lists: a
-/// readable name no other pair shows, else that name with `/fn_<pair>`,
+/// readable name no other pair prints alike, else that name with `/fn_<pair>`,
 /// else `fn_<pair>`. Two pairs never share a label, so two different
 /// callees never read alike.
 struct Labeller<'a> {
@@ -80,6 +80,8 @@ struct Labeller<'a> {
     /// How many pairs each readable name is the name of, counted on first
     /// use.
     shown: std::cell::OnceCell<HashMap<String, usize>>,
+    /// The imports of either build by how pseudocode prints them.
+    imports: std::cell::OnceCell<HashMap<String, HashSet<String>>>,
 }
 
 impl<'a> Labeller<'a> {
@@ -92,25 +94,80 @@ impl<'a> Labeller<'a> {
             old_annotated: old.annotated,
             new_annotated: new.annotated,
             shown: std::cell::OnceCell::new(),
+            imports: std::cell::OnceCell::new(),
         }
+    }
+
+    fn printed(&self, name: &str) -> String {
+        crate::decompile::callees::display_name(name, &self.old_index.header.format)
+    }
+
+    /// The imports of either build by how pseudocode prints them.
+    fn imports(&self) -> &HashMap<String, HashSet<String>> {
+        self.imports.get_or_init(|| {
+            let mut imports: HashMap<String, HashSet<String>> = HashMap::new();
+            for index in [self.old_index, self.new_index] {
+                for ordinal in 0..index.name_count() {
+                    let name = index.name(ordinal);
+                    let import = match name.kind {
+                        crate::function_index::NameKind::Import
+                        | crate::function_index::NameKind::ImportThunk => name.name,
+                        _ => continue,
+                    };
+                    if !import.is_empty() {
+                        imports
+                            .entry(self.printed(import))
+                            .or_default()
+                            .insert(import.to_owned());
+                    }
+                }
+                for ordinal in 0..index.len() {
+                    if let Some(import) = thunk_import(index, ordinal) {
+                        imports
+                            .entry(self.printed(import))
+                            .or_default()
+                            .insert(import.to_owned());
+                    }
+                }
+            }
+            imports
+        })
+    }
+
+    /// Whether an import prints like another import, or like a pair.
+    fn import_shared(&self, import: &str) -> bool {
+        let printed = self.printed(import);
+        self.imports()
+            .get(&printed)
+            .is_some_and(|names| names.len() > 1)
+            || self.shown().contains_key(&printed)
+    }
+
+    fn shown(&self) -> &HashMap<String, usize> {
+        self.shown.get_or_init(|| {
+            let mut shown: HashMap<String, usize> = HashMap::new();
+            for other in 0..self.diff.pairs.len() as u32 {
+                if let Some(name) = self.readable(other) {
+                    *shown.entry(self.printed(&name)).or_default() += 1;
+                }
+            }
+            shown
+        })
     }
 
     fn label(&self, pair: u32) -> String {
         let Some(name) = self.readable(pair) else {
             return format!("fn_{pair}");
         };
-        let shown = self.shown.get_or_init(|| {
-            let mut shown: HashMap<String, usize> = HashMap::new();
-            for other in 0..self.diff.pairs.len() as u32 {
-                if let Some(name) = self.readable(other) {
-                    *shown.entry(name).or_default() += 1;
-                }
-            }
-            shown
-        });
-        // A name another pair shows too, or one that reads as a label of
-        // its own, keeps the pair it names.
-        if shown.get(&name) == Some(&1) && !name.starts_with("fn_") {
+        // Counted as pseudocode prints it: two symbols that demangle alike
+        // (overloads) print alike. A name another pair or an import prints
+        // too, or one that reads as a label of its own, keeps the pair it
+        // names.
+        let printed = self.printed(&name);
+        if self.shown().get(&printed) == Some(&1)
+            && !self.imports().contains_key(&printed)
+            && !printed.starts_with("fn_")
+        {
             name
         } else {
             format!("{name}/fn_{pair}")
@@ -809,7 +866,6 @@ impl<'a> Normaliser<'a> {
                 .iter()
                 .find(|(start, len, _)| *start == at && *len > 0)
                 && let Some(entry) = self.side.index.at_entry(address)
-                && let Some(pair) = self.labeller.pairs.of(self.is_new, entry.ordinal as u32)
                 && let Some(name) = line.get(at..at + len)
                 // A function printed as its address (`sub_<hex>`) takes its
                 // label below.
@@ -817,14 +873,31 @@ impl<'a> Normaliser<'a> {
                     .strip_prefix("sub_")
                     .is_some_and(|digits| u64::from_str_radix(digits, 16).is_ok())
             {
-                out.push_str(name);
-                if let Some(readable) = self.labeller.readable(pair)
-                    && self.labeller.label(pair) != readable
-                {
-                    out.push_str(&format!("/fn_{pair}"));
+                // An import thunk is the import it jumps through, as in the
+                // call lists: one printed like another reads with its symbol.
+                if let Some(import) = thunk_import(self.side.index, entry.ordinal) {
+                    out.push_str(name);
+                    if self.labeller.import_shared(import) {
+                        // Another import printed alike has another symbol.
+                        if self.labeller.printed(import) == import {
+                            out.push_str("/import");
+                        } else {
+                            out.push_str(&format!("/{import}"));
+                        }
+                    }
+                    at += len;
+                    continue;
                 }
-                at += len;
-                continue;
+                if let Some(pair) = self.labeller.pairs.of(self.is_new, entry.ordinal as u32) {
+                    out.push_str(name);
+                    if let Some(readable) = self.labeller.readable(pair)
+                        && self.labeller.label(pair) != readable
+                    {
+                        out.push_str(&format!("/fn_{pair}"));
+                    }
+                    at += len;
+                    continue;
+                }
             }
             if bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_' {
                 while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {

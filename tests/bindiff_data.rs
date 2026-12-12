@@ -1136,12 +1136,13 @@ fn a_callee_that_changes_to_another_function_printed_alike_shows_as_a_changed_ca
             .collect()
     };
     // `both` calls one unit's file-local helper in the base build and the
-    // other unit's in the new one; f calls ov(int), then ov(long). Each
-    // callee pairs with its own copy, so the call changes pair: the call
-    // lists and the text show it, whether the names come from the tables
-    // or only from an imported symbol list.
-    let check = |base: &str, new: &str, imported: bool| {
-        for function in ["both", "f"] {
+    // other unit's in the new one; f calls ov(int), then ov(long); h calls
+    // ovu(int), then ovu(unsigned), whose symbols differ but print alike.
+    // Each callee pairs with its own copy, so the call changes pair: the
+    // call lists and the text show it, whether the names come from the
+    // tables or only from an imported symbol list.
+    let check = |base: &str, new: &str| {
+        for function in ["both", "f", "h"] {
             let reply = pair(base, new, function);
             assert_eq!(reply["status"], "partial", "{function}: {reply}");
             let (removed, added) = (calls(&reply, "removed"), calls(&reply, "added"));
@@ -1159,22 +1160,23 @@ fn a_callee_that_changes_to_another_function_printed_alike_shows_as_a_changed_ca
                 .filter(|line| line["kind"] != " ")
                 .filter_map(|line| line["text"].as_str())
                 .collect();
-            let printed = if function == "both" { "helper" } else { "ov" };
-            if function == "both" || imported {
-                assert!(
-                    lines
-                        .iter()
-                        .any(|line| line.contains(&format!("{printed}/fn_"))),
-                    "{function}: {lines:?}"
-                );
-            }
+            // ovu is called through its import: it reads with its symbol.
+            let printed = match function {
+                "both" => "helper/fn_",
+                "f" => "ov/fn_",
+                _ => "ovu/_Z3ovu",
+            };
+            assert!(
+                lines.iter().any(|line| line.contains(printed)),
+                "{function}: {lines:?}"
+            );
         }
     };
-    check(&fixture("moves_base.so"), &fixture("moves_new.so"), false);
+    check(&fixture("moves_base.so"), &fixture("moves_new.so"));
     let (base, new) = (fixture("moves_base_s.so"), fixture("moves_new_s.so"));
     for (build, list) in [(&base, "moves_base.nm"), (&new, "moves_new.nm")] {
         let imported = zword(&store, &["interop-import", build, &fixture(list)]);
         assert_eq!(imported["status"], "applied", "{imported}");
     }
-    check(&base, &new, true);
+    check(&base, &new);
 }

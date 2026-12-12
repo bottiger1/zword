@@ -262,16 +262,7 @@ impl<'a> Resolver<'a> {
     /// The import an import thunk jumps through. An ELF PLT stub is named
     /// `<import>@plt` after the slot its relocation binds.
     pub fn thunk(&self, ordinal: usize) -> Option<&'a str> {
-        let function = self.index.function(ordinal);
-        let name = self.index.function_name(&function)?;
-        match name.kind {
-            NameKind::ImportThunk => Some(name.name),
-            NameKind::Function if function.has_evidence(evidence::IMPORT_THUNK) => name
-                .name
-                .strip_suffix("@plt")
-                .filter(|import| !import.is_empty()),
-            _ => None,
-        }
+        thunk_import(self.index, ordinal)
     }
 
     /// The import, function, or string a reference names.
@@ -865,6 +856,20 @@ pub(crate) fn reference_keys(
 
 /// The name a function shows when it comes from a symbol or export table:
 /// not inferred from bytes and not a kernelcache guess.
+/// The import a function jumps through, when it is an import thunk.
+pub(crate) fn thunk_import(index: &FunctionIndex, ordinal: usize) -> Option<&str> {
+    let function = index.function(ordinal);
+    let name = index.function_name(&function)?;
+    match name.kind {
+        NameKind::ImportThunk => Some(name.name),
+        NameKind::Function if function.has_evidence(evidence::IMPORT_THUNK) => name
+            .name
+            .strip_suffix("@plt")
+            .filter(|import| !import.is_empty()),
+        _ => None,
+    }
+}
+
 pub(crate) fn observed_name<'a>(index: &'a FunctionIndex, ordinal: usize) -> Option<&'a str> {
     let function = index.function(ordinal);
     let name = index.function_name(&function)?;
