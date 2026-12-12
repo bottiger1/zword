@@ -3277,6 +3277,9 @@ enum NameToken {
 ///   qualifies the pointer and stays.
 /// - A `#N` suffix (a name a debug file defines twice, the second kept as
 ///   `#2`) is dropped, so both spellings meet and neither is chosen.
+/// - An anonymous namespace is `(anonymous namespace)` however a tool
+///   spells it (MSVC's RTTI `` `anonymous namespace' ``, a PDB's
+///   `` `anonymous-namespace' ``).
 ///
 /// Default template arguments are not supplied or removed: a name that
 /// spells one matches only a name that spells it too.
@@ -3287,8 +3290,19 @@ pub(crate) fn canonical_name(name: &str) -> String {
 /// Whether `name` is in an anonymous namespace: another unit may define
 /// another class of it.
 fn internal_linkage(name: &str) -> bool {
-    name.contains("(anonymous namespace)") || name.contains("`anonymous namespace'")
+    ANONYMOUS_NAMESPACES
+        .iter()
+        .any(|spelling| name.contains(spelling))
 }
+
+/// The spellings of an anonymous namespace: the Itanium demangler's, the
+/// MSVC demangler's (RTTI) and a PDB's. [`canonical_name`] writes the
+/// first.
+const ANONYMOUS_NAMESPACES: [&str; 3] = [
+    "(anonymous namespace)",
+    "`anonymous namespace'",
+    "`anonymous-namespace'",
+];
 
 /// Whether `name` has a number (a template argument literal) in it.
 fn has_literal(name: &str) -> bool {
@@ -3329,6 +3343,13 @@ fn name_tokens(name: &str, suffixes: bool) -> Vec<NameToken> {
         Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => head,
         _ => name,
     };
+    let mut spelled = name.to_owned();
+    for other in &ANONYMOUS_NAMESPACES[1..] {
+        if spelled.contains(other) {
+            spelled = spelled.replace(other, ANONYMOUS_NAMESPACES[0]);
+        }
+    }
+    let name = spelled.as_str();
     let bytes = name.as_bytes();
     let word_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
     let mut tokens: Vec<NameToken> = Vec::new();
@@ -4433,6 +4454,12 @@ mod tests {
             ("V<char const*>", "V<const char *>"),
             ("V<W<int> const&>", "V<const W<int>&>"),
             ("S#2", "S"),
+            ("`anonymous namespace'::An", "`anonymous-namespace'::An"),
+            ("`anonymous-namespace'::An", "(anonymous namespace)::An"),
+            (
+                "ns::`anonymous namespace'::T<int>",
+                "ns::`anonymous-namespace'::T<int>",
+            ),
         ];
         for (a, b) in same {
             assert_eq!(canonical_name(a), canonical_name(b), "{a} / {b}");
@@ -4448,10 +4475,17 @@ mod tests {
             ("V<(E)1>", "V<1>"),
             ("ns::V", "V"),
             ("V<1.5f>", "V<1.5>"),
+            ("`anonymous namespace'::An", "An"),
+            ("`anonymous-namespace'::An", "ns::`anonymous-namespace'::An"),
+            ("`anonymous-namespace'::An", "`anonymous-namespace'::Bn"),
         ];
         for (a, b) in different {
             assert_ne!(canonical_name(a), canonical_name(b), "{a} / {b}");
         }
+        for spelling in ANONYMOUS_NAMESPACES {
+            assert!(internal_linkage(&format!("{spelling}::An")), "{spelling}");
+        }
+        assert!(!internal_linkage("ns::An"));
         assert_eq!(
             canonical_name("A<B<unsigned int, 64u> const *, 1ul>"),
             "A<const B<unsigned int,64>*,1>"
