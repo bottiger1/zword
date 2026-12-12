@@ -6961,11 +6961,21 @@ impl Printer<'_> {
         // A call of a function with no known prototype, under System V, as
         // the first call: XMM0 still holds what this function received, and
         // nothing says whether the call takes it.
-        if self.calls.calls.iter().any(|call| call.float_unshown) {
-            parts.push(
-                "a call of a function with no known prototype may also take floating-point arguments this function received"
-                    .to_owned(),
-            );
+        // The same past the integer arguments it shows: an integer
+        // argument register still holds what this function received. One
+        // line says both.
+        let float = self.calls.calls.iter().any(|call| call.float_unshown);
+        let integer = self.calls.calls.iter().any(|call| call.integer_unshown);
+        let kind = match (float, integer) {
+            (true, true) => Some(""),
+            (true, false) => Some("floating-point "),
+            (false, true) => Some("integer "),
+            (false, false) => None,
+        };
+        if let Some(kind) = kind {
+            parts.push(format!(
+                "a call of a function with no known prototype may also take {kind}arguments this function received"
+            ));
         }
         // What the inferred-types layer's frame names rest on. Only while
         // the body prints such a name (`settle_assumptions`).

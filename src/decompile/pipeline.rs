@@ -2098,6 +2098,7 @@ fn unknown_float_passthroughs(
     };
     let mut flagged = Vec::new();
     let mut unshown = Vec::new();
+    let mut integers_unshown = Vec::new();
     for (block, position, site, call) in &sites {
         let Some(convention) = call.convention else {
             continue;
@@ -2148,6 +2149,46 @@ fn unknown_float_passthroughs(
                     (reads >> super::callee_reads::FLOAT_READS_SHIFT) & (1 << index) != 0
                 })
         };
+        // The integer argument register right after those shown (System
+        // V: the next integer register; Microsoft x64: the next position)
+        // still holding what the function received, on a call no other
+        // call comes before: the callee may read it as an argument this
+        // function hands on (`RecoveredCall::integer_unshown`). A later
+        // register alone says nothing the next one does not. A tail call
+        // that may hand on more already shows `?`.
+        let positions: &[&str] = match convention {
+            CallConvention::SysvAmd64 => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
+            CallConvention::MicrosoftX64 => &["rcx", "rdx", "r8", "r9"],
+            _ => &[],
+        };
+        let shown_integers = match convention {
+            // A position passes its integer or its XMM register.
+            CallConvention::MicrosoftX64 => call.args.len(),
+            _ => call
+                .args
+                .iter()
+                .filter(|arg| {
+                    arg.float.is_none()
+                        && matches!(arg.place, calls::ArgPlace::Register(var)
+                            if positions.contains(&function.var_name(var).as_str()))
+                })
+                .count(),
+        };
+        if position.is_some()
+            && !call.incomplete_arguments
+            && positions
+                .get(shown_integers)
+                .is_some_and(|root| match var_of(root) {
+                    // The function never names the register.
+                    None => true,
+                    Some(var) => at_call(var).is_some_and(
+                        |value| matches!(function.value(value).op, Op::LiveIn(held) if held == var),
+                    ),
+                })
+            && first()
+        {
+            integers_unshown.push(call.instruction);
+        }
         let integers = ["rcx", "rdx", "r8", "r9"];
         // The XMM argument registers that hold the function's entry value
         // at the call on every path (`xmm_results::entry_held_before`).
@@ -2267,6 +2308,7 @@ fn unknown_float_passthroughs(
     not_rendered(function, IssueKind::UnknownFloatArgument, flagged);
     for call in &mut table.calls {
         call.float_unshown = unshown.contains(&call.instruction);
+        call.integer_unshown = integers_unshown.contains(&call.instruction);
     }
 }
 

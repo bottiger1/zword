@@ -1196,6 +1196,7 @@ impl CalleeNames {
             guard_dispatch_slots: BTreeSet::new(),
             defined_stubs: BTreeSet::new(),
             elf_slots: Vec::new(),
+            ifunc_names: std::collections::HashSet::new(),
         };
         builder.go(image);
         match image.info.format.as_str() {
@@ -2916,6 +2917,10 @@ struct Builder {
     /// ELF import slots and the symbol their relocation binds, the image's
     /// own symbols included (see `Builder::elf_stubs`).
     elf_slots: Vec<(u64, String)>,
+    /// ELF indirect-function (STT_GNU_IFUNC) symbols: the address names
+    /// the resolver, not the function a slot of the name binds to, so
+    /// such a slot or PLT entry has no body in the image to read.
+    ifunc_names: std::collections::HashSet<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -3769,6 +3774,9 @@ impl Builder {
                     if !function || address == 0 {
                         continue;
                     }
+                    if !macho && row.kind == "gnu_ifunc" {
+                        self.ifunc_names.insert(row.name.clone());
+                    }
                     let source = if row.binding == "local" {
                         NameSource::LocalSymbol
                     } else {
@@ -4036,7 +4044,7 @@ impl Builder {
             if let Some((name, imported)) = named.get(&slot) {
                 self.candidates
                     .push((entry, NameSource::ImportStub, name.clone(), None));
-                if !imported {
+                if !imported && !self.ifunc_names.contains(name) {
                     self.defined_stubs.insert(entry);
                 }
             }
@@ -4069,11 +4077,12 @@ impl Builder {
     /// The function each ELF import slot and each PLT entry of a defined
     /// symbol reaches (`CalleeNames::bound_functions`): the start of the one
     /// defined function symbol of the bound name; none when no symbol or
-    /// several starts carry it.
+    /// several starts carry it, or the name is an indirect function's (its
+    /// symbol gives the resolver).
     fn bound_functions(&self) -> HashMap<u64, u64> {
         let mut starts: HashMap<&str, Option<u64>> = HashMap::new();
         for (address, source, raw, _) in &self.candidates {
-            if *source == NameSource::Symbol {
+            if *source == NameSource::Symbol && !self.ifunc_names.contains(raw) {
                 let start = starts.entry(raw.as_str()).or_insert(Some(*address));
                 if *start != Some(*address) {
                     *start = None;

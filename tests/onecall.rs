@@ -9309,6 +9309,33 @@ fn mask_bounded_dispatches_print_as_switches() {
     }
 }
 
+/// `tests/fixtures/passthrough` (see its README): a call of a function
+/// with no known prototype, past whose shown arguments an integer argument
+/// register still holds what the caller received, says the call may take
+/// it: the text cannot show whether the callee reads it.
+#[test]
+fn a_call_that_may_take_a_received_integer_argument_says_so() {
+    let bytes =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/passthrough/ifn.so"))
+            .unwrap();
+    let cold = Cold::new("onecall-passthrough-ifn", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    for name in ["p_ifn", "p_ifn_cmp"] {
+        let row = rows
+            .iter()
+            .find(|row| row.2.contains(&format!(" {name}(")))
+            .unwrap_or_else(|| panic!("no {name}"));
+        // XMM0 is untouched too: one line says both.
+        assert!(
+            row.2.contains(
+                "a call of a function with no known prototype may also take arguments this function received"
+            ),
+            "{name}: {}",
+            row.2
+        );
+    }
+}
+
 /// `tests/fixtures/stack_probe` (see its README): a frame of a page or
 /// more allocated through the Microsoft x64 stack probe is a fixed frame,
 /// the probe and the stack-cookie check are named from their code, and the
