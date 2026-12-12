@@ -8238,6 +8238,58 @@ fn a_loaded_type_whose_code_is_folded_with_a_namesake_is_tied_to_neither() {
     );
 }
 
+/// `tests/fixtures/class_anon` (see its README), `anon_pqr.dll`: three
+/// classes of one anonymous-namespace name, two described by the PDB. The
+/// PDB's addresses of each type's member functions tie it to its own
+/// class; the third class, which the PDB does not describe, keeps its
+/// inferred structure.
+#[test]
+fn a_pdb_type_of_an_anonymous_class_is_tied_by_its_member_addresses() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_anon");
+    let bytes = fs::read(dir.join("anon_pqr.dll")).unwrap();
+    let cold = Cold::new("onecall-class-anon-pdb", &bytes);
+    let store = cold.store("store");
+    let pdb = dir.join("anon_pqr.pdb");
+    ok(&store, &["import", cold.path.as_str()]);
+    let loaded = ok(
+        &store,
+        &["types-load", &cold.binary_id, pdb.to_str().unwrap()],
+    );
+    assert_ne!(loaded["status"], "failed", "{loaded}");
+    sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+    let layout = |name: &str| {
+        format!(
+            "// `anonymous namespace'::Cell: the loaded type {name} gives its layout \
+             (debug_info); no structure is inferred"
+        )
+    };
+    assert_eq!(
+        header
+            .matches(&layout("`anonymous-namespace'::Cell"))
+            .count(),
+        1,
+        "{header}"
+    );
+    assert_eq!(
+        header
+            .matches(&layout("`anonymous-namespace'::Cell#2"))
+            .count(),
+        1,
+        "{header}"
+    );
+    let untied = "// `anonymous namespace'::Cell: 3 classes of the image have its name, and the \
+                  addresses of the member functions of the loaded type";
+    assert_eq!(header.matches(untied).count(), 1, "{header}");
+    // The class of `short s` keeps its inferred fields.
+    assert!(
+        header
+            .split("\n};")
+            .any(|block| block.contains("uint16_t field_8;") && block.contains("field_10;")),
+        "{header}"
+    );
+}
+
 /// `tests/fixtures/class_speculate` (see its README): code a compiler
 /// inlined from one override behind a test of a vtable slot adds fields
 /// only to a class whose own or base's function that override is.
