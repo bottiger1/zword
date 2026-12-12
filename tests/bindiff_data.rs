@@ -1116,3 +1116,65 @@ fn a_name_several_functions_carry_is_ambiguous_in_a_pair_lookup() {
         "{lines:?}"
     );
 }
+
+#[test]
+fn a_callee_that_changes_to_another_function_printed_alike_shows_as_a_changed_call() {
+    let scratch = Scratch::new("bindiff-data-moves");
+    let store = scratch.0.join("store");
+    let pair = |old: &str, new: &str, function: &str| {
+        zword(
+            &store,
+            &["diff", old, new, "--view", "pair", "--function", function],
+        )
+    };
+    let calls = |reply: &Value, side: &str| -> Vec<String> {
+        reply["code"]["calls"][side]["items"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{reply}"))
+            .iter()
+            .map(|item| item.as_str().unwrap().to_owned())
+            .collect()
+    };
+    // `both` calls one unit's file-local helper in the base build and the
+    // other unit's in the new one; f calls ov(int), then ov(long). Each
+    // callee pairs with its own copy, so the call changes pair: the call
+    // lists and the text show it, whether the names come from the tables
+    // or only from an imported symbol list.
+    let check = |base: &str, new: &str, imported: bool| {
+        for function in ["both", "f"] {
+            let reply = pair(base, new, function);
+            assert_eq!(reply["status"], "partial", "{function}: {reply}");
+            let (removed, added) = (calls(&reply, "removed"), calls(&reply, "added"));
+            assert_eq!(removed.len(), 1, "{function}: {reply}");
+            assert_eq!(added.len(), 1, "{function}: {reply}");
+            assert_ne!(removed, added, "{function}: {reply}");
+            assert_eq!(
+                reply["pseudocode_diff"]["equal"], false,
+                "{function}: {reply}"
+            );
+            let lines: Vec<&str> = reply["pseudocode_diff"]["hunk_lines"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{reply}"))
+                .iter()
+                .filter(|line| line["kind"] != " ")
+                .filter_map(|line| line["text"].as_str())
+                .collect();
+            let printed = if function == "both" { "helper" } else { "ov" };
+            if function == "both" || imported {
+                assert!(
+                    lines
+                        .iter()
+                        .any(|line| line.contains(&format!("{printed}/fn_"))),
+                    "{function}: {lines:?}"
+                );
+            }
+        }
+    };
+    check(&fixture("moves_base.so"), &fixture("moves_new.so"), false);
+    let (base, new) = (fixture("moves_base_s.so"), fixture("moves_new_s.so"));
+    for (build, list) in [(&base, "moves_base.nm"), (&new, "moves_new.nm")] {
+        let imported = zword(&store, &["interop-import", build, &fixture(list)]);
+        assert_eq!(imported["status"], "applied", "{imported}");
+    }
+    check(&base, &new, true);
+}

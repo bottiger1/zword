@@ -402,6 +402,30 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
     Ok(reply)
 }
 
+/// A token of a function printed by name (`[start, len, kind, origin,
+/// basis, flags, entity kind, entity]`, kind `function`, the entity an
+/// address): its start, length and the function's address.
+fn function_token(token: &Value) -> Option<(usize, usize, u64)> {
+    const FUNCTION: u64 = 4;
+    const FLAG_ENTITY: u64 = 2;
+    const ADDRESS_ENTITY: u64 = 2;
+    if token.get(2)?.as_u64()? != FUNCTION
+        || token.get(5)?.as_u64()? & FLAG_ENTITY == 0
+        || token.get(6)?.as_u64()? != ADDRESS_ENTITY
+    {
+        return None;
+    }
+    let address = match token.get(7)? {
+        Value::String(text) => u64::from_str_radix(text.strip_prefix("0x")?, 16).ok()?,
+        value => value.as_u64()?,
+    };
+    Some((
+        token.get(0)?.as_u64()? as usize,
+        token.get(1)?.as_u64()? as usize,
+        address,
+    ))
+}
+
 /// The lines of a decompile reply with evidence, each token with the
 /// addresses of the instructions it was printed from; `None` when the
 /// reply has no lines.
@@ -456,6 +480,12 @@ fn source_text(
                         let origin = token.get(3)?.as_u64()?;
                         Some((start, len, instructions(origin)))
                     })
+                    .collect(),
+                functions: line["tokens"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(function_token)
                     .collect(),
             })
             .collect(),

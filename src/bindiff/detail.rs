@@ -66,8 +66,10 @@ impl PairMap {
     }
 }
 
-/// The name a matched pair shows in normalised text: the old build's
-/// observed name, else the new build's, else `fn_<pair>`.
+/// The name a matched pair shows in normalised text and call lists: a
+/// readable name no other pair shows, else that name with `/fn_<pair>`,
+/// else `fn_<pair>`. Two pairs never share a label, so two different
+/// callees never read alike.
 struct Labeller<'a> {
     diff: &'a Diff,
     pairs: &'a PairMap,
@@ -75,18 +77,55 @@ struct Labeller<'a> {
     new_index: &'a FunctionIndex,
     old_annotated: Option<&'a crate::annotations::AnnotationSet>,
     new_annotated: Option<&'a crate::annotations::AnnotationSet>,
+    /// How many pairs each readable name is the name of, counted on first
+    /// use.
+    shown: std::cell::OnceCell<HashMap<String, usize>>,
 }
 
-impl Labeller<'_> {
-    /// A pair's label: the name either build's tables give, else the
-    /// annotated name both builds give (a name imported into stripped
-    /// builds), as pseudocode prints it, else `fn_<pair>`.
+impl<'a> Labeller<'a> {
+    fn new(diff: &'a Diff, pairs: &'a PairMap, old: &PairSide<'a>, new: &PairSide<'a>) -> Self {
+        Self {
+            diff,
+            pairs,
+            old_index: old.index,
+            new_index: new.index,
+            old_annotated: old.annotated,
+            new_annotated: new.annotated,
+            shown: std::cell::OnceCell::new(),
+        }
+    }
+
     fn label(&self, pair: u32) -> String {
+        let Some(name) = self.readable(pair) else {
+            return format!("fn_{pair}");
+        };
+        let shown = self.shown.get_or_init(|| {
+            let mut shown: HashMap<String, usize> = HashMap::new();
+            for other in 0..self.diff.pairs.len() as u32 {
+                if let Some(name) = self.readable(other) {
+                    *shown.entry(name).or_default() += 1;
+                }
+            }
+            shown
+        });
+        // A name another pair shows too, or one that reads as a label of
+        // its own, keeps the pair it names.
+        if shown.get(&name) == Some(&1) && !name.starts_with("fn_") {
+            name
+        } else {
+            format!("{name}/fn_{pair}")
+        }
+    }
+
+    /// A pair's readable name: the name either build's tables give, else
+    /// the annotated name both builds give (a name imported into stripped
+    /// builds), as pseudocode prints it.
+    fn readable(&self, pair: u32) -> Option<String> {
         let row = &self.diff.pairs[pair as usize];
         if let Some(name) = observed_name(self.old_index, row.old as usize)
             .or_else(|| observed_name(self.new_index, row.new as usize))
         {
-            return name.to_owned();
+            return Some(name.to_owned());
         }
         let annotated = |set: Option<&crate::annotations::AnnotationSet>,
                          index: &FunctionIndex,
@@ -99,8 +138,8 @@ impl Labeller<'_> {
             annotated(self.old_annotated, self.old_index, row.old),
             annotated(self.new_annotated, self.new_index, row.new),
         ) {
-            (Some(old), Some(new)) if old == new => old,
-            _ => format!("fn_{pair}"),
+            (Some(old), Some(new)) if old == new => Some(old),
+            _ => None,
         }
     }
 
@@ -363,23 +402,34 @@ fn blocks(old: &Decoded, old_tokens: &[u32], new: &Decoded, new_tokens: &[u32]) 
     })
 }
 
-/// Calls, strings and constants of one body, as display labels.
+/// Calls of one body, each as what it calls (a pair, an import, an
+/// unmatched function or an address) and its display label; strings and
+/// constants as display labels.
 fn references(
     decoded: &Decoded,
     side: &PairSide<'_>,
     resolver: &Resolver<'_>,
     labeller: &Labeller<'_>,
     is_new: bool,
-) -> [Vec<String>; 3] {
+) -> (Vec<(String, String)>, [Vec<String>; 2]) {
     let (mut calls, mut strings) = (Vec::new(), Vec::new());
     for reference in &decoded.references {
         let target = resolver.target(reference.kind, reference.target);
         if reference.kind.is_transfer() {
-            calls.push(match target {
+            let label = match target {
                 Target::Function(ordinal) => labeller.function(is_new, ordinal, side.index),
                 Target::Import(name) => name.to_owned(),
                 _ => format!("{} (no function or import)", hex(reference.target)),
-            });
+            };
+            let key = match target {
+                Target::Function(ordinal) => match labeller.pairs.of(is_new, ordinal) {
+                    Some(pair) => format!("pair {pair}"),
+                    None => format!("unmatched {is_new} {ordinal}"),
+                },
+                Target::Import(name) => format!("import {name}"),
+                _ => format!("address {is_new} {}", reference.target),
+            };
+            calls.push((key, label));
         } else if let Target::String(_) = target
             && let Some(text) = string_at(side.image, reference.target)
         {
@@ -387,7 +437,25 @@ fn references(
         }
     }
     let constants = decoded.constants.iter().map(|value| hex(*value)).collect();
-    [calls, strings, constants]
+    (calls, [strings, constants])
+}
+
+/// The labels of calls of `left` whose callee `right` does not call as
+/// often.
+fn calls_minus(left: &[(String, String)], right: &[(String, String)]) -> Vec<String> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for (key, _) in right {
+        *counts.entry(key).or_default() += 1;
+    }
+    let mut out = Vec::new();
+    for (key, label) in left {
+        match counts.get_mut(key.as_str()) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => out.push(label.clone()),
+        }
+    }
+    out.sort();
+    out
 }
 
 /// Items of `left` missing from `right`, with multiplicity.
@@ -464,17 +532,10 @@ pub(crate) fn code(
         &map,
         &slot_only,
     );
-    let labeller = Labeller {
-        diff,
-        pairs,
-        old_index: old.index,
-        new_index: new.index,
-        old_annotated: old.annotated,
-        new_annotated: new.annotated,
-    };
-    let [old_calls, old_strings, old_constants] =
+    let labeller = Labeller::new(diff, pairs, old, new);
+    let (old_calls, [old_strings, old_constants]) =
         references(&old_decoded, old, &old_resolver, &labeller, false);
-    let [new_calls, new_strings, new_constants] =
+    let (new_calls, [new_strings, new_constants]) =
         references(&new_decoded, new, &new_resolver, &labeller, true);
     let differing = [
         differing_places(&old_decoded, &old_keys, &new_keys),
@@ -483,8 +544,8 @@ pub(crate) fn code(
     let value = json!({
         "blocks": blocks(&old_decoded, &old_tokens, &new_decoded, &new_tokens),
         "calls": {
-            "added": listed(minus(&new_calls, &old_calls)),
-            "removed": listed(minus(&old_calls, &new_calls)),
+            "added": listed(calls_minus(&new_calls, &old_calls)),
+            "removed": listed(calls_minus(&old_calls, &new_calls)),
         },
         "strings": {
             "added": listed(minus(&new_strings, &old_strings)),
@@ -512,6 +573,9 @@ pub(crate) fn code(
 pub(crate) struct SourceText {
     pub text: String,
     pub tokens: Vec<(usize, usize, Option<Vec<u64>>)>,
+    /// The functions the decompiler printed by name: start, length and
+    /// entry address.
+    pub functions: Vec<(usize, usize, u64)>,
 }
 
 /// What the operands of a function's instructions use as addresses.
@@ -738,6 +802,30 @@ impl<'a> Normaliser<'a> {
         let mut at = 0;
         while at < bytes.len() {
             let start = at;
+            // A function printed by a name another pair shows too keeps the
+            // pair it names, as its label does.
+            if let Some(&(_, len, address)) = source
+                .functions
+                .iter()
+                .find(|(start, len, _)| *start == at && *len > 0)
+                && let Some(entry) = self.side.index.at_entry(address)
+                && let Some(pair) = self.labeller.pairs.of(self.is_new, entry.ordinal as u32)
+                && let Some(name) = line.get(at..at + len)
+                // A function printed as its address (`sub_<hex>`) takes its
+                // label below.
+                && !name
+                    .strip_prefix("sub_")
+                    .is_some_and(|digits| u64::from_str_radix(digits, 16).is_ok())
+            {
+                out.push_str(name);
+                if let Some(readable) = self.labeller.readable(pair)
+                    && self.labeller.label(pair) != readable
+                {
+                    out.push_str(&format!("/fn_{pair}"));
+                }
+                at += len;
+                continue;
+            }
             if bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_' {
                 while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
                     at += 1;
@@ -1025,14 +1113,7 @@ pub(crate) fn pseudocode(
         differing: new_differing,
         ..OperandAddresses::new(new, isa, &decode(new, isa))
     };
-    let labeller = Labeller {
-        diff,
-        pairs,
-        old_index: old.index,
-        new_index: new.index,
-        old_annotated: old.annotated,
-        new_annotated: new.annotated,
-    };
+    let labeller = Labeller::new(diff, pairs, old, new);
     let mut cut = false;
     let mut normalise = |text: &[SourceText],
                          side: &PairSide<'_>,

@@ -90,3 +90,11 @@ for e in base new; do D=""; [ $e = new ] && D="-DEDIT_new"
   llvm-strip -o names_${e}_s.so names_$e.so 2>/dev/null || strip -o names_${e}_s.so names_$e.so
   nm names_$e.so | grep -E " [TtWw] " > names_$e.nm
 done
+# moves_a.cpp, moves_b.cpp: callers whose callee changes to another
+# function printed alike, built and stripped as names_*, with symbol lists.
+for e in base new; do D=""; [ $e = new ] && D="-DEDIT_new"
+  zig c++ -target x86_64-linux-gnu -O1 -fno-inline -fPIC -shared -nostdlib -nostdlib++ -fno-exceptions -g0 \
+    -Wl,--build-id=none $D -o moves_$e.so moves_a.cpp moves_b.cpp
+  llvm-strip -o moves_${e}_s.so moves_$e.so 2>/dev/null || strip -o moves_${e}_s.so moves_$e.so
+  nm moves_$e.so | grep -E " [TtWw] " > moves_$e.nm
+done
