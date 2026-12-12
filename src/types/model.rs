@@ -20,46 +20,67 @@ pub const MAX_DEBUG_NAME_BYTES: usize = crate::annotations::MAX_KEY_BYTES - 16;
 /// The end of a cut name: `…` and 16 hex digits.
 const CUT_MARK_BYTES: usize = '…'.len_utf8() + 16;
 
-/// A name read from debug information: the lossy UTF-8 of `raw`, or, when
-/// that passes [`MAX_DEBUG_NAME_BYTES`], its start, `…` and 16 hex digits
-/// of the SHA-256 of all of `raw` ([`cut_debug_name`]); whether it was
-/// cut. Only the start is decoded; all of it is hashed.
-pub fn debug_name(raw: &[u8]) -> (String, bool) {
-    let start = &raw[..raw.len().min(MAX_DEBUG_NAME_BYTES * 4)];
-    let mut name = String::from_utf8_lossy(start).into_owned();
-    if start.len() == raw.len() && name.len() <= MAX_DEBUG_NAME_BYTES {
-        return (name, false);
-    }
-    cut_with_hash(&mut name, raw);
-    (name, true)
+/// A name read from debug information or an import file: the lossy UTF-8
+/// of `raw`, or, when that passes [`MAX_DEBUG_NAME_BYTES`], its start, `…`
+/// and 16 hex digits of the SHA-256 of all of `raw`, so two long names stay
+/// two names. Only the start is decoded; all of it is hashed. The second
+/// value, for a cut name, is its hash: the same for every cut of one name.
+pub fn debug_name(raw: &[u8]) -> (String, Option<u64>) {
+    let mut name = DebugName::default();
+    name.push(raw);
+    name.finish()
 }
 
 /// Cuts `name` to [`MAX_DEBUG_NAME_BYTES`] as [`debug_name`] does, the
 /// hash taken over all of `name` (a name joined from parts, each whole or
-/// already cut with the hash of all of itself); whether it was cut.
-pub fn cut_debug_name(name: &mut String) -> bool {
+/// already cut with the hash of all of itself); its hash if it was cut.
+pub fn cut_debug_name(name: &mut String) -> Option<u64> {
     if name.len() <= MAX_DEBUG_NAME_BYTES {
-        return false;
+        return None;
     }
-    let whole = std::mem::take(name).into_bytes();
-    *name = String::from_utf8_lossy(&whole).into_owned();
-    cut_with_hash(name, &whole);
-    true
+    let (cut, hash) = debug_name(name.as_bytes());
+    *name = cut;
+    hash
 }
 
-/// `name` cut on a character boundary to leave room for `…` and the first
-/// 8 bytes of the SHA-256 of `whole`, in hex.
-fn cut_with_hash(name: &mut String, whole: &[u8]) {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(whole);
-    let mut keep = MAX_DEBUG_NAME_BYTES - CUT_MARK_BYTES;
-    while keep > 0 && !name.is_char_boundary(keep) {
-        keep -= 1;
+/// [`debug_name`] of bytes read a piece at a time: the start is kept, all
+/// of them are hashed.
+#[derive(Default)]
+pub struct DebugName {
+    start: Vec<u8>,
+    len: usize,
+    hasher: sha2::Sha256,
+}
+
+impl DebugName {
+    pub fn push(&mut self, bytes: &[u8]) {
+        use sha2::Digest;
+        let room = (MAX_DEBUG_NAME_BYTES * 4).saturating_sub(self.start.len());
+        self.start
+            .extend_from_slice(&bytes[..bytes.len().min(room)]);
+        self.len = self.len.saturating_add(bytes.len());
+        self.hasher.update(bytes);
     }
-    name.truncate(keep.min(name.len()));
-    name.push('…');
-    for byte in &digest[..8] {
-        name.push_str(&format!("{byte:02x}"));
+
+    pub fn finish(self) -> (String, Option<u64>) {
+        use sha2::Digest;
+        let mut name = String::from_utf8_lossy(&self.start).into_owned();
+        if self.start.len() == self.len && name.len() <= MAX_DEBUG_NAME_BYTES {
+            return (name, None);
+        }
+        let digest = self.hasher.finalize();
+        let mut keep = MAX_DEBUG_NAME_BYTES - CUT_MARK_BYTES;
+        while keep > 0 && !name.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        name.truncate(keep.min(name.len()));
+        name.push('…');
+        for byte in &digest[..8] {
+            name.push_str(&format!("{byte:02x}"));
+        }
+        let mut hash = [0u8; 8];
+        hash.copy_from_slice(&digest[..8]);
+        (name, Some(u64::from_be_bytes(hash)))
     }
 }
 /// Problems kept per result; later ones are only counted.
@@ -404,8 +425,8 @@ pub struct DebugInfo {
     /// not be read.
     pub units: usize,
     pub units_failed: usize,
-    /// Names longer than [`MAX_DEBUG_NAME_BYTES`] that were cut
-    /// ([`debug_name`]).
+    /// Distinct names longer than [`MAX_DEBUG_NAME_BYTES`] that were cut
+    /// ([`debug_name`]), however often each was read.
     pub names_cut: usize,
     /// Why the result is partial, at most [`MAX_PROBLEMS`]; `problem_count`
     /// counts all.
@@ -480,26 +501,33 @@ mod tests {
     fn a_cut_name_ends_in_the_hash_of_all_of_it() {
         // Within the limit: whole, not cut.
         let short = "a".repeat(MAX_DEBUG_NAME_BYTES);
-        assert_eq!(debug_name(short.as_bytes()), (short.clone(), false));
+        assert_eq!(debug_name(short.as_bytes()), (short.clone(), None));
         let mut joined = short.clone();
-        assert!(!cut_debug_name(&mut joined));
+        assert!(cut_debug_name(&mut joined).is_none());
         assert_eq!(joined, short);
         // Two names that differ only past what is decoded stay apart, and
         // one name is cut the same way twice.
         let one = format!("{}x", "b".repeat(200_000));
         let two = format!("{}y", "b".repeat(200_000));
         let (a, cut) = debug_name(one.as_bytes());
-        assert!(cut && a.len() <= MAX_DEBUG_NAME_BYTES && a.contains('…'));
+        assert!(cut.is_some() && a.len() <= MAX_DEBUG_NAME_BYTES && a.contains('…'));
         assert_ne!(a, debug_name(two.as_bytes()).0);
         assert_eq!(a, debug_name(one.as_bytes()).0);
         // A joined name is hashed over all of it too.
         let (mut p, mut q) = (one.clone(), two.clone());
-        assert!(cut_debug_name(&mut p) && cut_debug_name(&mut q));
+        assert_eq!(cut_debug_name(&mut p), cut);
+        assert!(cut_debug_name(&mut q).is_some_and(|other| Some(other) != cut));
         assert_ne!(p, q);
         assert_eq!(p, a);
         // Cut on a character boundary.
         let wide = "é".repeat(MAX_DEBUG_NAME_BYTES);
         let (w, _) = debug_name(wide.as_bytes());
         assert!(w.len() <= MAX_DEBUG_NAME_BYTES && w.starts_with("éé"));
+        // Read a piece at a time: the same name.
+        let mut pieces = DebugName::default();
+        for chunk in one.as_bytes().chunks(777) {
+            pieces.push(chunk);
+        }
+        assert_eq!(pieces.finish(), (a, cut));
     }
 }

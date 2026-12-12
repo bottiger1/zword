@@ -95,9 +95,10 @@ fn records_debug_file(set: &AnnotationSet, value: &Value) -> bool {
             .any(|(key, _)| key.len() == 64)
 }
 
-/// Bytes of a stored type or member name. Writers keep names to
-/// `MAX_NAME_BYTES` (256) and qualified DWARF prefixes to four times that;
-/// this leaves room for both.
+/// Bytes of a stored type or member name: 4,096. Readers keep type names
+/// to `MAX_DEBUG_NAME_BYTES` (496, the annotation key limit less room for
+/// a `#N` suffix); a stored name past this bound is rejected when read
+/// back.
 const MAX_STORED_NAME_BYTES: usize = 4096;
 
 // STO-M2: stored names are substituted into pseudocode shown to an agent,

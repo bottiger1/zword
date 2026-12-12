@@ -12,6 +12,8 @@ use std::io::Read;
 use anyhow::Result;
 use serde_json::{Value, json};
 
+use crate::types::model::debug_name;
+
 use super::{
     model::{Address, Item, Parsed, Place, StatedSection, parse_hex},
     xml::{Event, Reader, attribute},
@@ -103,7 +105,7 @@ pub fn read(input: impl Read, limit: u64, parsed: &mut Parsed) -> Result<()> {
                                 && parsed.sections.len() < 4096
                             {
                                 parsed.sections.push(StatedSection {
-                                    name: name.chars().take(256).collect(),
+                                    name: debug_name(name.as_bytes()).0,
                                     address: start,
                                     size: length,
                                 });
@@ -240,7 +242,7 @@ pub fn read(input: impl Read, limit: u64, parsed: &mut Parsed) -> Result<()> {
                                 _ => attr("NAME").unwrap_or("").to_owned(),
                             };
                             let found = Structure {
-                                name: full,
+                                name: debug_name(full.as_bytes()).0,
                                 kind: if name == "UNION" { "union" } else { "struct" },
                                 size: number(attr("SIZE")),
                                 members: Vec::new(),
@@ -270,9 +272,10 @@ pub fn read(input: impl Read, limit: u64, parsed: &mut Parsed) -> Result<()> {
                             parsed.count("typedefs");
                             if let (Some(name), Some(target)) = (attr("NAME"), attr("DATATYPE"))
                                 && !name.is_empty()
-                                && name.len() <= 256
-                                && target.len() <= 256
                             {
+                                let name = debug_name(name.as_bytes()).0;
+                                let target = debug_name(target.as_bytes()).0;
+                                let (name, target) = (name.as_str(), target.as_str());
                                 let room =
                                     parsed.typedefs.len() < super::promote::MAX_FILE_TYPEDEFS;
                                 if let Some(known) = parsed.typedefs.get_mut(name) {
@@ -543,6 +546,55 @@ mod tests {
         }));
         assert!(parsed.items.iter().any(|item| matches!(item,
             Item::Struct { name, value } if name == "/my/point" && value["members"].as_array().unwrap().len() == 2)));
+    }
+
+    #[test]
+    fn long_type_names_that_agree_on_their_start_stay_apart() {
+        // Two structures and two typedefs whose names agree on their first
+        // 600 bytes, and a short typedef.
+        let stem = "t".repeat(600);
+        let document = format!(
+            "<PROGRAM NAME=\"t\" IMAGE_BASE=\"100000\"><DATATYPES>\
+             <STRUCTURE NAME=\"{stem}1\" NAMESPACE=\"/\" SIZE=\"0x4\" />\
+             <STRUCTURE NAME=\"{stem}2\" NAMESPACE=\"/\" SIZE=\"0x8\" />\
+             <TYPE_DEF NAME=\"{stem}a\" DATATYPE=\"int\" />\
+             <TYPE_DEF NAME=\"{stem}b\" DATATYPE=\"{stem}2\" />\
+             <TYPE_DEF NAME=\"short\" DATATYPE=\"int\" />\
+             </DATATYPES></PROGRAM>"
+        );
+        let mut parsed = Parsed::default();
+        read(document.as_bytes(), u64::MAX, &mut parsed).unwrap();
+        let structs: Vec<&String> = parsed
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Struct { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(structs.len(), 2, "{structs:?}");
+        assert_ne!(structs[0], structs[1]);
+        let long: Vec<(&String, &Option<String>)> = parsed
+            .typedefs
+            .iter()
+            .filter(|(name, _)| name.starts_with('t'))
+            .collect();
+        assert_eq!(long.len(), 2, "{long:?}");
+        for name in structs
+            .iter()
+            .copied()
+            .chain(long.iter().map(|(name, _)| *name))
+        {
+            assert!(name.len() <= 496 && name.contains('…'), "{name}");
+        }
+        // The typedef's target is cut as the structure's name is.
+        let target = format!("{stem}2");
+        let cut = crate::types::model::debug_name(target.as_bytes()).0;
+        assert!(
+            long.iter()
+                .any(|(_, to)| to.as_deref() == Some(cut.as_str()))
+        );
+        assert_eq!(parsed.typedefs.get("short"), Some(&Some("int".to_owned())));
     }
 
     #[test]

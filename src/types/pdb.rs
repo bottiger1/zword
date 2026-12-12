@@ -348,10 +348,10 @@ fn u32_at(b: &[u8], off: usize) -> Option<u32> {
 
 /// A name from the input ([`debug_name`]): lossy UTF-8, a long one cut
 /// and marked by the hash of all of it.
-fn name_of(raw: &[u8], cut: &mut usize) -> String {
-    let (name, was_cut) = debug_name(raw);
-    if was_cut {
-        *cut += 1;
+fn name_of(raw: &[u8], cut: &mut HashSet<u64>) -> String {
+    let (name, hash) = debug_name(raw);
+    if let Some(hash) = hash {
+        cut.insert(hash);
     }
     name
 }
@@ -597,7 +597,7 @@ struct ModuleInfo {
 fn parse_modules(
     dbi: &[u8],
     range: std::ops::Range<usize>,
-    cut: &mut usize,
+    cut: &mut HashSet<u64>,
 ) -> Result<Vec<ModuleInfo>, String> {
     let sub = dbi.get(range).ok_or("DBI module substream out of range")?;
     let mut out = Vec::with_capacity(sub.len() / 64);
@@ -945,7 +945,7 @@ struct Conv<'a> {
     fwd_def: FxMap<u32, u32>,
     budget: usize,
     stack: Vec<u32>,
-    names_cut: usize,
+    names_cut: HashSet<u64>,
     /// Type nodes left for the whole PDB (`MAX_TOTAL_TYPE_NODES`).
     total_left: usize,
     total_cut: bool,
@@ -2323,7 +2323,7 @@ fn read_bounded(
             fwd_def: FxMap::default(),
             budget: TYPE_BUDGET,
             stack: Vec::new(),
-            names_cut: 0,
+            names_cut: HashSet::new(),
             total_left: max_type_nodes,
             total_cut: false,
             field_bytes_left: Cell::new(field_bytes_budget),
@@ -2520,7 +2520,7 @@ fn read_bounded(
             "{n} procedures use a function id that the IPI stream does not resolve"
         ));
     }
-    ctx.info.names_cut = ctx.conv.names_cut;
+    ctx.info.names_cut = ctx.conv.names_cut.len();
     ctx.info.names_cut_problem();
     if ctx.conv.total_cut {
         ctx.info.truncated = true;
@@ -3673,7 +3673,7 @@ mod tests {
     #[test]
     fn crafted_long_names_that_agree_past_what_is_kept_stay_apart() {
         // Two structs whose names differ only in their last byte, past
-        // what is kept, and one short name.
+        // what is kept, one short name, and the first again.
         let stem = "Deep".repeat(750);
         let (a, b) = (format!("{stem}A"), format!("{stem}B"));
         let fl = member(0x74, 0, "x");
@@ -3682,6 +3682,8 @@ mod tests {
             structure(&a, 0x1000, 8),
             structure(&b, 0x1000, 16),
             structure("Short", 0x1000, 4),
+            // `a` again: one name, counted once.
+            structure(&a, 0x1000, 8),
         ]);
         let mut long: Vec<(&str, Option<u64>)> = info
             .types

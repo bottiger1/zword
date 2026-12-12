@@ -13,6 +13,7 @@ use anyhow::Result;
 use serde_json::json;
 
 use super::model::{Address, Item, Lines, Parsed, header_fact, parse_hex};
+use crate::types::model::debug_name;
 
 #[derive(PartialEq)]
 enum Section {
@@ -86,7 +87,7 @@ pub fn read(input: impl Read, limit: u64, parsed: &mut Parsed) -> Result<()> {
                     parsed
                         .segments
                         .entry(segment)
-                        .or_insert_with(|| name.chars().take(256).collect());
+                        .or_insert_with(|| debug_name(name.as_bytes()).0);
                 }
             }
             Section::Symbols => {

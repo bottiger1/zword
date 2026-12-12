@@ -29,6 +29,7 @@ use anyhow::{Result, bail};
 use serde_json::json;
 
 use super::model::{Address, Item, MAX_LINE_BYTES, Parsed, Place, header_fact};
+use crate::types::model::DebugName;
 
 const MAX_DEPTH: usize = 32;
 /// Tokens of one statement.
@@ -149,19 +150,16 @@ impl<R: Read> Lexer<R> {
                 b'"' | b'\'' => return self.string(byte).map(|text| Some(Token::Str(text))),
                 b'0'..=b'9' => return self.number(byte).map(|number| Some(Token::Number(number))),
                 _ if byte.is_ascii_alphabetic() || byte == b'_' => {
-                    let mut name = vec![byte];
+                    let mut name = DebugName::default();
+                    name.push(&[byte]);
                     while let Some(next) = self.peek()? {
                         if !(next.is_ascii_alphanumeric() || next == b'_') {
                             break;
                         }
                         self.peeked = None;
-                        if name.len() < 256 {
-                            name.push(next);
-                        }
+                        name.push(&[next]);
                     }
-                    return Ok(Some(Token::Ident(
-                        String::from_utf8_lossy(&name).into_owned(),
-                    )));
+                    return Ok(Some(Token::Ident(name.finish().0)));
                 }
                 _ => return Ok(Some(Token::Punct(byte))),
             }
@@ -708,6 +706,33 @@ static Functions_0(void)
         assert_eq!(parsed.skipped.get("removed"), 1);
         assert_eq!(parsed.ignored.get("op_hex"), Some(&1));
         assert_eq!(parsed.ignored.get("set_func_flags"), Some(&1));
+    }
+
+    #[test]
+    fn variables_whose_long_names_agree_on_their_start_stay_apart() {
+        // Two names that agree on their first 600 bytes, and a short one.
+        let stem = "v".repeat(600);
+        let script = format!(
+            "static main(void)\n{{\n\tauto {stem}a, {stem}b, s;\n\
+             \t{stem}a = 0X1000;\n\t{stem}b = 0X2000;\n\ts = 0X3000;\n\
+             \tset_name\t({stem}a,\t\"first\");\n\
+             \tset_name\t({stem}b,\t\"second\");\n\
+             \tset_name\t(s,\t\"third\");\n}}\n"
+        );
+        let mut parsed = Parsed::default();
+        read(script.as_bytes(), u64::MAX, &mut parsed).unwrap();
+        for (address, name) in [(0x1000, "first"), (0x2000, "second"), (0x3000, "third")] {
+            assert!(
+                parsed.items.contains(&Item::Name {
+                    address: Address::Absolute(address),
+                    name: name.into(),
+                    function: None,
+                    source: None
+                }),
+                "{name} at {address:#x}: {:?}",
+                parsed.items
+            );
+        }
     }
 
     #[test]

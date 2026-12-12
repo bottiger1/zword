@@ -215,7 +215,8 @@ fn names_that_agree_past_what_is_kept_still_stay_apart() {
             .contains("longer than 496 bytes were cut"),
         "{problems}"
     );
-    assert!(file["counts"]["names_cut"].as_u64().unwrap() >= 7, "{file}");
+    // Seven distinct names, each counted once however often it is read.
+    assert_eq!(file["counts"]["names_cut"], 7, "{file}");
     let id = loaded["binary_id"].as_str().unwrap().to_owned();
     let listed = run(&store, &["types", &id]);
     let structs: Vec<(String, u64)> = listed["rows"]

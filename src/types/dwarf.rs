@@ -19,7 +19,7 @@ use crate::types::model::{
     MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, Signature, Ty, TypeDef, Variable,
     cut_debug_name, debug_name,
 };
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 /// DWARF sections of one ELF (or separate debug file), already decompressed
@@ -644,8 +644,8 @@ struct Reader<'a> {
     by_sect: [Vec<usize>; 2],
     tables: Vec<AbbrevTable>,
     sigs: HashMap<u64, DieRef>,
-    /// Names [`debug_name`] or [`cut_debug_name`] cut.
-    names_cut: Cell<usize>,
+    /// The hashes of the names [`debug_name`] or [`cut_debug_name`] cut.
+    names_cut: RefCell<HashSet<u64>>,
 }
 
 impl<'a> Reader<'a> {
@@ -964,8 +964,8 @@ impl<'a> Reader<'a> {
         let a = find(attrs, at_name)?;
         self.string(u, a.val).map(|bytes| {
             let (name, cut) = debug_name(bytes);
-            if cut {
-                self.names_cut.set(self.names_cut.get() + 1);
+            if let Some(hash) = cut {
+                self.names_cut.borrow_mut().insert(hash);
             }
             name
         })
@@ -1553,7 +1553,7 @@ pub fn read(
         by_sect: [Vec::new(), Vec::new()],
         tables: Vec::new(),
         sigs: HashMap::new(),
-        names_cut: Cell::new(0),
+        names_cut: RefCell::new(HashSet::new()),
     };
     let mut cx = Ctx {
         rd,
@@ -1626,7 +1626,7 @@ pub fn read(
         cx.unit(ui);
     }
     cx.leave_out_ambiguous();
-    cx.out.names_cut = cx.rd.names_cut.get();
+    cx.out.names_cut = cx.rd.names_cut.borrow().len();
     cx.out.names_cut_problem();
     cx.out
 }
@@ -1981,8 +1981,8 @@ impl<'a, 'l> Ctx<'a, 'l> {
         let mut s = String::with_capacity(self.prefix.len() + own.len());
         s.push_str(&self.prefix);
         s.push_str(own);
-        if cut_debug_name(&mut s) {
-            self.rd.names_cut.set(self.rd.names_cut.get() + 1);
+        if let Some(hash) = cut_debug_name(&mut s) {
+            self.rd.names_cut.borrow_mut().insert(hash);
         }
         s
     }
