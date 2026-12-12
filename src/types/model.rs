@@ -12,6 +12,56 @@ pub const MAX_TYPE_DEPTH: usize = 32;
 pub const MAX_MEMBERS: usize = 4096;
 /// Bytes of one identifier.
 pub const MAX_NAME_BYTES: usize = 256;
+/// Bytes of a type, function or global name a debug-information reader
+/// keeps ([`debug_name`]): C++ template instances often pass
+/// [`MAX_NAME_BYTES`]. A type's name is its annotation key, with room for
+/// a `#N` suffix.
+pub const MAX_DEBUG_NAME_BYTES: usize = crate::annotations::MAX_KEY_BYTES - 16;
+/// The end of a cut name: `…` and 16 hex digits.
+const CUT_MARK_BYTES: usize = '…'.len_utf8() + 16;
+
+/// A name read from debug information: the lossy UTF-8 of `raw`, or, when
+/// that passes [`MAX_DEBUG_NAME_BYTES`], its start, `…` and 16 hex digits
+/// of the SHA-256 of all of `raw` ([`cut_debug_name`]); whether it was
+/// cut. Only the start is decoded; all of it is hashed.
+pub fn debug_name(raw: &[u8]) -> (String, bool) {
+    let start = &raw[..raw.len().min(MAX_DEBUG_NAME_BYTES * 4)];
+    let mut name = String::from_utf8_lossy(start).into_owned();
+    if start.len() == raw.len() && name.len() <= MAX_DEBUG_NAME_BYTES {
+        return (name, false);
+    }
+    cut_with_hash(&mut name, raw);
+    (name, true)
+}
+
+/// Cuts `name` to [`MAX_DEBUG_NAME_BYTES`] as [`debug_name`] does, the
+/// hash taken over all of `name` (a name joined from parts, each whole or
+/// already cut with the hash of all of itself); whether it was cut.
+pub fn cut_debug_name(name: &mut String) -> bool {
+    if name.len() <= MAX_DEBUG_NAME_BYTES {
+        return false;
+    }
+    let whole = std::mem::take(name).into_bytes();
+    *name = String::from_utf8_lossy(&whole).into_owned();
+    cut_with_hash(name, &whole);
+    true
+}
+
+/// `name` cut on a character boundary to leave room for `…` and the first
+/// 8 bytes of the SHA-256 of `whole`, in hex.
+fn cut_with_hash(name: &mut String, whole: &[u8]) {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(whole);
+    let mut keep = MAX_DEBUG_NAME_BYTES - CUT_MARK_BYTES;
+    while keep > 0 && !name.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    name.truncate(keep.min(name.len()));
+    name.push('…');
+    for byte in &digest[..8] {
+        name.push_str(&format!("{byte:02x}"));
+    }
+}
 /// Problems kept per result; later ones are only counted.
 pub const MAX_PROBLEMS: usize = 256;
 
@@ -339,6 +389,9 @@ pub struct DebugInfo {
     /// not be read.
     pub units: usize,
     pub units_failed: usize,
+    /// Names longer than [`MAX_DEBUG_NAME_BYTES`] that were cut
+    /// ([`debug_name`]).
+    pub names_cut: usize,
     /// Why the result is partial, at most [`MAX_PROBLEMS`]; `problem_count`
     /// counts all.
     pub problems: Vec<String>,
@@ -353,6 +406,25 @@ impl DebugInfo {
         if self.problems.len() < MAX_PROBLEMS {
             self.problems.push(text.into());
         }
+    }
+
+    /// The line saying how many names were cut ([`DebugInfo::names_cut`]),
+    /// first: later problems may pass the bound.
+    pub fn names_cut_problem(&mut self) {
+        if self.names_cut == 0 {
+            return;
+        }
+        let n = self.names_cut;
+        let names = if n == 1 { "name" } else { "names" };
+        self.problem_count += 1;
+        self.problems.insert(
+            0,
+            format!(
+                "{n} {names} longer than {MAX_DEBUG_NAME_BYTES} bytes were cut; each ends in … \
+                 and a hash of the whole name"
+            ),
+        );
+        self.problems.truncate(MAX_PROBLEMS);
     }
 
     /// Anything not read completely.
@@ -382,5 +454,37 @@ impl Default for DebugLimits {
             max_records: 50_000_000,
             max_section_bytes: 1 << 30,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_name_ends_in_the_hash_of_all_of_it() {
+        // Within the limit: whole, not cut.
+        let short = "a".repeat(MAX_DEBUG_NAME_BYTES);
+        assert_eq!(debug_name(short.as_bytes()), (short.clone(), false));
+        let mut joined = short.clone();
+        assert!(!cut_debug_name(&mut joined));
+        assert_eq!(joined, short);
+        // Two names that differ only past what is decoded stay apart, and
+        // one name is cut the same way twice.
+        let one = format!("{}x", "b".repeat(200_000));
+        let two = format!("{}y", "b".repeat(200_000));
+        let (a, cut) = debug_name(one.as_bytes());
+        assert!(cut && a.len() <= MAX_DEBUG_NAME_BYTES && a.contains('…'));
+        assert_ne!(a, debug_name(two.as_bytes()).0);
+        assert_eq!(a, debug_name(one.as_bytes()).0);
+        // A joined name is hashed over all of it too.
+        let (mut p, mut q) = (one.clone(), two.clone());
+        assert!(cut_debug_name(&mut p) && cut_debug_name(&mut q));
+        assert_ne!(p, q);
+        assert_eq!(p, a);
+        // Cut on a character boundary.
+        let wide = "é".repeat(MAX_DEBUG_NAME_BYTES);
+        let (w, _) = debug_name(wide.as_bytes());
+        assert!(w.len() <= MAX_DEBUG_NAME_BYTES && w.starts_with("éé"));
     }
 }

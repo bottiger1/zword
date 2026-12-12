@@ -16,8 +16,9 @@
 
 use crate::types::model::{
     DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Location, MAX_MEMBERS,
-    MAX_NAME_BYTES, MAX_TYPE_DEPTH, Signature, Ty, TypeDef, Variable,
+    MAX_TYPE_DEPTH, Signature, Ty, TypeDef, Variable, cut_debug_name, debug_name,
 };
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 /// DWARF sections of one ELF (or separate debug file), already decompressed
@@ -105,6 +106,8 @@ pub fn register_name(arch: Arch, number: u16) -> Option<&'static str> {
 // Constants
 
 const MAX_NESTING: usize = 256;
+/// Bytes of the scope prefix kept whole ([`Ctx::push_prefix`]).
+const MAX_PREFIX_BYTES: usize = 4 * crate::types::model::MAX_DEBUG_NAME_BYTES;
 const MAX_ABBREV_ATTRS: usize = 256;
 const MAX_ABBREVS_PER_TABLE: usize = 1 << 20;
 const MAX_RANGES: usize = 4096;
@@ -390,28 +393,6 @@ fn cstr_at(sec: Option<&[u8]>, off: u64) -> Option<&[u8]> {
     rest.get(..n)
 }
 
-/// Lossy UTF-8, cut at [`MAX_NAME_BYTES`] on a character boundary.
-fn name_string(bytes: &[u8]) -> String {
-    let b = if bytes.len() > MAX_NAME_BYTES * 4 {
-        &bytes[..MAX_NAME_BYTES * 4]
-    } else {
-        bytes
-    };
-    let mut s = String::from_utf8_lossy(b).into_owned();
-    cut_name(&mut s);
-    s
-}
-
-fn cut_name(s: &mut String) {
-    if s.len() > MAX_NAME_BYTES {
-        let mut n = MAX_NAME_BYTES;
-        while n > 0 && !s.is_char_boundary(n) {
-            n -= 1;
-        }
-        s.truncate(n);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Units and abbreviations
 
@@ -662,6 +643,8 @@ struct Reader<'a> {
     by_sect: [Vec<usize>; 2],
     tables: Vec<AbbrevTable>,
     sigs: HashMap<u64, DieRef>,
+    /// Names [`debug_name`] or [`cut_debug_name`] cut.
+    names_cut: Cell<usize>,
 }
 
 impl<'a> Reader<'a> {
@@ -978,7 +961,13 @@ impl<'a> Reader<'a> {
 
     fn name(&self, u: &Unit, attrs: &[Attr<'a>], at_name: u16) -> Option<String> {
         let a = find(attrs, at_name)?;
-        self.string(u, a.val).map(name_string)
+        self.string(u, a.val).map(|bytes| {
+            let (name, cut) = debug_name(bytes);
+            if cut {
+                self.names_cut.set(self.names_cut.get() + 1);
+            }
+            name
+        })
     }
 
     fn addr_index(&self, u: &Unit, i: u64) -> Option<u64> {
@@ -1374,6 +1363,9 @@ struct RawGlobal {
 #[derive(Clone, Copy)]
 struct Frame {
     restore: usize,
+    /// The prefix was replaced by its cut form ([`Ctx::push_prefix`]): the
+    /// one before is on `Ctx::saved_prefixes`.
+    saved: bool,
     func: Option<usize>,
     direct: bool,
     def: Option<usize>,
@@ -1461,6 +1453,8 @@ struct Ctx<'a, 'l> {
     visiting: Vec<DieRef>,
     cuts: usize,
     prefix: String,
+    /// Prefixes replaced by their cut form, innermost last.
+    saved_prefixes: Vec<String>,
     // per unit raw items
     funcs: Vec<RawFunc>,
     defs: Vec<RawDef>,
@@ -1551,6 +1545,7 @@ pub fn read(
         by_sect: [Vec::new(), Vec::new()],
         tables: Vec::new(),
         sigs: HashMap::new(),
+        names_cut: Cell::new(0),
     };
     let mut cx = Ctx {
         rd,
@@ -1567,6 +1562,7 @@ pub fn read(
         visiting: Vec::new(),
         cuts: 0,
         prefix: String::new(),
+        saved_prefixes: Vec::new(),
         funcs: Vec::new(),
         defs: Vec::new(),
         globals: Vec::new(),
@@ -1620,6 +1616,8 @@ pub fn read(
         cx.unit(ui);
     }
     cx.leave_out_ambiguous();
+    cx.out.names_cut = cx.rd.names_cut.get();
+    cx.out.names_cut_problem();
     cx.out
 }
 
@@ -1864,6 +1862,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
             .saturating_add(1 << 16);
         self.unit_ty_cut = false;
         self.prefix.clear();
+        self.saved_prefixes.clear();
         self.out.units += 1;
         if let Err(e) = self.walk(&u) {
             self.out.units_failed += 1;
@@ -1878,6 +1877,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
         let mut attrs: Vec<Attr<'a>> = Vec::new();
         let root_frame = Frame {
             restore: 0,
+            saved: false,
             func: None,
             direct: false,
             def: None,
@@ -1923,7 +1923,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
             pos = next;
             let Some((tg, children)) = h else {
                 if let Some(f) = stack.pop() {
-                    self.prefix.truncate(f.restore);
+                    self.leave(&f);
                     if stack.is_empty() {
                         // The root's children are done.
                         return Ok(());
@@ -1956,7 +1956,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 }
                 stack.push(frame);
             } else {
-                self.prefix.truncate(frame.restore);
+                self.leave(&frame);
                 if stack.is_empty() {
                     return Ok(());
                 }
@@ -1969,7 +1969,9 @@ impl<'a, 'l> Ctx<'a, 'l> {
         let mut s = String::with_capacity(self.prefix.len() + own.len());
         s.push_str(&self.prefix);
         s.push_str(own);
-        cut_name(&mut s);
+        if cut_debug_name(&mut s) {
+            self.rd.names_cut.set(self.rd.names_cut.get() + 1);
+        }
         s
     }
 
@@ -1988,15 +1990,33 @@ impl<'a, 'l> Ctx<'a, 'l> {
         }
     }
 
-    fn push_prefix(&mut self, part: &str) {
+    /// Adds a scope to the prefix for `frame`'s children. A prefix longer
+    /// than [`MAX_PREFIX_BYTES`] is replaced by its cut form, which ends in
+    /// the hash of all of it, so two long scopes stay two scopes;
+    /// [`Ctx::qualified`] cuts the name it makes with the hash of all of
+    /// that.
+    fn push_prefix(&mut self, frame: &mut Frame, part: &str) {
+        let before = self.prefix.len();
         self.prefix.push_str(part);
+        if self.prefix.len() > MAX_PREFIX_BYTES {
+            let mut cut = self.prefix.clone();
+            cut_debug_name(&mut cut);
+            self.prefix.truncate(before);
+            self.saved_prefixes
+                .push(std::mem::replace(&mut self.prefix, cut));
+            frame.saved = true;
+        }
         self.prefix.push_str("::");
-        if self.prefix.len() > MAX_NAME_BYTES * 4 {
-            let mut n = MAX_NAME_BYTES * 4;
-            while n > 0 && !self.prefix.is_char_boundary(n) {
-                n -= 1;
+    }
+
+    /// Restores the prefix `frame` was entered with.
+    fn leave(&mut self, frame: &Frame) {
+        if frame.saved {
+            if let Some(before) = self.saved_prefixes.pop() {
+                self.prefix = before;
             }
-            self.prefix.truncate(n);
+        } else {
+            self.prefix.truncate(frame.restore);
         }
     }
 
@@ -2005,6 +2025,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
         let restore = self.prefix.len();
         let mut frame = Frame {
             restore,
+            saved: false,
             func: None,
             direct: false,
             def: None,
@@ -2019,7 +2040,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     .rd
                     .name(u, attrs, at::NAME)
                     .unwrap_or_else(|| "(anonymous namespace)".into());
-                self.push_prefix(&n);
+                self.push_prefix(&mut frame, &n);
                 frame.top = true;
             }
             tag::STRUCTURE_TYPE
@@ -2042,7 +2063,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     if let Some(n) = &own {
                         let q = self.qualified(n);
                         self.note_scope(d, u, &q);
-                        self.push_prefix(n);
+                        self.push_prefix(&mut frame, n);
                     }
                     return frame;
                 }
@@ -2100,9 +2121,9 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     .as_deref()
                     .and_then(|q| q.strip_prefix(self.prefix.as_str()).map(str::to_string));
                 if let Some(r) = rest.filter(|r| !r.is_empty()) {
-                    self.push_prefix(&r);
+                    self.push_prefix(&mut frame, &r);
                 } else if let Some(n) = &own {
-                    self.push_prefix(n);
+                    self.push_prefix(&mut frame, n);
                 }
             }
             tag::MEMBER | tag::INHERITANCE => {

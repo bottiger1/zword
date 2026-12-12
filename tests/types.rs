@@ -134,6 +134,122 @@ fn dwarf_of_the_binary_is_loaded_and_applied() {
     assert_eq!(again["pseudocode"].as_str().unwrap(), plain_text);
 }
 
+/// `long_gcc_O2.so` (`tests/fixtures/types/dwarf`, from `long.cpp`): four
+/// instances of one template whose names agree on their first 256 bytes are
+/// four types, not two and two numbered copies. A name past the reader's
+/// limit keeps its start and ends in a hash of the whole name.
+#[test]
+fn template_instances_whose_long_names_agree_on_a_prefix_stay_apart() {
+    let mid = format!("Mid{}", "_abcdefghij".repeat(30));
+    let huge = format!("Huge{}", "_klmnopqrst".repeat(200));
+    let keys = |store: &Path, so: &str| {
+        let loaded = run(store, &["types-load", so]);
+        // Partial: the cut names are a problem line.
+        assert_eq!(loaded["status"], "partial", "{loaded}");
+        let problems = loaded["debug_file"]["problems"].to_string();
+        assert!(!problems.contains("defined differently"), "{problems}");
+        assert!(
+            problems.contains("longer than 496 bytes were cut"),
+            "{problems}"
+        );
+        let id = loaded["binary_id"].as_str().unwrap().to_owned();
+        let listed = run(store, &["types", &id, "--query", "pair<"]);
+        let mut keys: Vec<String> = listed["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["key"].as_str().unwrap().to_owned())
+            .collect();
+        keys.sort();
+        (id, keys)
+    };
+    let scratch = fixtures::Scratch::new("types-long-names");
+    let so = fixture("dwarf/long_gcc_O2.so", &scratch.0.join("in"));
+    let so = so.to_str().unwrap();
+    let store = scratch.0.join("store");
+    let (id, listed) = keys(&store, so);
+    assert_eq!(listed.len(), 4, "{listed:?}");
+    assert!(listed.iter().all(|key| !key.contains('#')), "{listed:?}");
+    // Past 256 bytes and within the limit: whole.
+    assert_eq!(listed[2], format!("Pair<{mid}, 1>"));
+    assert_eq!(listed[3], format!("Pair<{mid}, 2>"));
+    let whole = run(&store, &["types", &id, "--name", &mid]);
+    assert_eq!(whole["rows"].as_array().unwrap().len(), 1, "{whole}");
+    let two = run(&store, &["types", &id, "--address", "1110"]);
+    assert!(
+        two["rows"][0]["decl"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("struct Pair<{mid}, 2> *")),
+        "{two}"
+    );
+    // Past the limit: cut, apart, and cut the same way by a second load.
+    let start = format!("Pair<{}", &huge[..400]);
+    for key in &listed[..2] {
+        assert!(key.len() <= 496 && key.starts_with(&start), "{key}");
+        assert!(key.contains('…'), "{key}");
+    }
+    assert_ne!(listed[0], listed[1]);
+    let (_, again) = keys(&scratch.0.join("store2"), so);
+    assert_eq!(again, listed);
+}
+
+/// Names that agree on more than the reader keeps: two types under a scope
+/// prefix of more than 2,048 bytes, and two instances of a template over a
+/// 131,072-byte identifier. Each name ends in a hash of all of it, so the
+/// four stay four types; the answer counts the names it cut, first.
+#[test]
+fn names_that_agree_past_what_is_kept_still_stay_apart() {
+    let scratch = fixtures::Scratch::new("types-deep-names");
+    let so = fixture("dwarf/scope_gcc_O2.so", &scratch.0.join("in"));
+    let store = scratch.0.join("store");
+    let loaded = run(&store, &["types-load", so.to_str().unwrap()]);
+    assert_eq!(loaded["status"], "partial", "{loaded}");
+    let file = &loaded["debug_file"];
+    let problems = file["problems"].to_string();
+    assert!(!problems.contains("defined differently"), "{problems}");
+    assert!(
+        file["problems"][0]
+            .as_str()
+            .unwrap()
+            .contains("longer than 496 bytes were cut"),
+        "{problems}"
+    );
+    assert!(file["counts"]["names_cut"].as_u64().unwrap() >= 7, "{file}");
+    let id = loaded["binary_id"].as_str().unwrap().to_owned();
+    let listed = run(&store, &["types", &id]);
+    let structs: Vec<(String, u64)> = listed["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["kind"] == "struct")
+        .map(|row| {
+            (
+                row["key"].as_str().unwrap().to_owned(),
+                row["size"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(structs.len(), 7, "{structs:?}");
+    for (key, _) in &structs {
+        assert!(key.len() <= 496 && key.contains('…'), "{key}");
+        assert!(!key.contains('#'), "{key}");
+    }
+    let decl = |address: &str| -> String {
+        let row = run(&store, &["types", &id, "--address", address]);
+        row["rows"][0]["decl"].as_str().unwrap().to_owned()
+    };
+    // `leaf2` takes the 40-byte `Leaf`, not the 8-byte one.
+    let big = &structs.iter().find(|(_, size)| *size == 40).unwrap().0;
+    let small = &structs.iter().find(|(_, size)| *size == 8).unwrap().0;
+    assert!(decl("1110").contains(big.as_str()), "{}", decl("1110"));
+    assert!(decl("1100").contains(small.as_str()), "{}", decl("1100"));
+    // `R<b…, int>` and `R<b…, double>`: two types.
+    let (int, double) = (decl("1120"), decl("1130"));
+    assert!(int.contains("struct R<") && double.contains("struct R<"));
+    assert_ne!(int, double);
+}
+
 #[test]
 fn types_only_import_takes_the_types_of_another_build_and_no_addresses() {
     let scratch = fixtures::Scratch::new("types-only");
