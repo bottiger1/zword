@@ -2,6 +2,7 @@
  * or two functions of each corpus family. The images beside this file are
  * built from it by `difftest.py fixtures`; known.txt lists what the harness
  * finds on them. */
+/* t1-raw */
 #include "t1corpus.h"
 
 T1 int32_t fx_eq_f(float a, float b) { return a == b; }

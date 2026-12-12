@@ -38,6 +38,11 @@ Commands:
       against known-readable.txt (tests/differential.rs)
   difftest.py fixtures                              rebuild the fixture images
 
+A fixture marked `/* t1-gcc */` is also built by GCC (levels gO0-gO2), one
+marked `/* t1-plt */` also as an ELF shared object at the fixed base, whose
+calls to its own exported functions go through the PLT (sO0-sO2), and one
+marked `/* t1-raw */` runs in `fast --raw` (T1_SYSV_RAW=1).
+
 Output of run and long: DIR/summary.json (counts), DIR/findings.jsonl (one
 record per function and category: unit, target, opt, function, category,
 detail with both results, the first differing input, the text, whether the
@@ -434,9 +439,16 @@ def gcc_opt(opt):
     return opt.startswith("g")
 
 
+def shared_opt(opt):
+    """An `sO1`-style level: the unit linked as an ELF shared object at the
+    fixed base, so its calls to its own exported functions go through the
+    PLT."""
+    return opt.startswith("s")
+
+
 def cflags(target, opt, types=False):
     level, fastmath = (opt[:-2], True) if opt.endswith("fm") else (opt, False)
-    level = level[1:] if gcc_opt(level) else level
+    level = level[1:] if gcc_opt(level) or shared_opt(level) else level
     # No debug information but for a typed unit: the text is from the
     # machine code alone, and the images name no build paths.
     debug = ["-g", f"-fdebug-prefix-map={REPO}=.", f"-fdebug-prefix-map={zig_lib()}=zig"] if types else ["-g0"]
@@ -463,6 +475,10 @@ def build_image(unit, target, opt, out):
         cmd = [zig(), "cc", "-target", "x86_64-windows-gnu", *cflags(target, opt, types), *inc, "-shared", "-nostdlib",
                "-Wl,--entry=t1_entry", "-Wl,--export-all-symbols", "-o", path, unit, "-x", "c", rt,
                "-ffreestanding", "-fno-builtin"]
+    if shared_opt(opt):
+        if target != "linux":
+            return None, "shared-object images are ELF only"
+        return build_shared(unit, opt, out, types, rt, inc)
     if gcc_opt(opt):
         if target != "linux":
             return None, "GCC images are ELF only"
@@ -495,6 +511,30 @@ def build_image(unit, target, opt, out):
     if r.returncode:
         return None, r.stderr[-2000:]
     return path, None
+
+
+def build_shared(unit, opt, out, types, rt, inc):
+    """An ELF shared object at ELF_BASE (`sO1`): lld itself places it there,
+    as `zig cc -shared` leaves a shared object at 0."""
+    path = out + ".elf"
+    objs = [out + ".unit.o", out + ".rt.o"]
+    steps = [
+        [zig(), "cc", "-target", "x86_64-linux-gnu", *cflags("linux", opt, types), *inc, "-c", "-o", objs[0], unit],
+        [zig(), "cc", "-target", "x86_64-linux-gnu", "-O1", "-g0", "-fPIC", "-fno-sanitize=all",
+         "-fno-stack-protector", "-ffreestanding", "-fno-builtin", "-c", "-o", objs[1], rt],
+        [zig(), "ld.lld", "-shared", f"--image-base={ELF_BASE:#x}", "--no-gc-sections", "-z", "now", "-o", path,
+         *objs],
+    ]
+    err = None
+    for cmd in steps:
+        r = run(cmd, TOOL_TIMEOUT)
+        if r.returncode:
+            err = r.stderr[-2000:]
+            break
+    for obj in objs:
+        if os.path.exists(obj):
+            os.remove(obj)
+    return (None, err) if err else (path, None)
 
 
 def elf_symbols(data):
@@ -1772,6 +1812,9 @@ KNOWN_RAW = os.path.join(FIXTURES, "known-raw.txt")
 FAST_OPTS = ("O0", "O1", "O2")
 # GCC builds, for fixtures that ask for them (`/* t1-gcc */`).
 GCC_OPTS = ("gO0", "gO1", "gO2")
+# Shared objects whose calls go through the PLT, for fixtures that ask for
+# them (`/* t1-plt */`).
+PLT_OPTS = ("sO0", "sO1", "sO2")
 
 
 def fast_key(rec):
@@ -1803,8 +1846,8 @@ def cmd_fast(a):
     `--readable` view and the list is known-readable.txt. With --raw the
     System V images of the fixtures that ask for it (`/* t1-raw */`) run
     with narrow arguments not extended (`RAW_SYSV`), against known-raw.txt,
-    and no finding is allowed: a text that rests on the extension must
-    say so."""
+    and no finding is allowed but those the extended pass lists too: a text
+    that rests on the extension must say so."""
     known_path = KNOWN_RAW if a.raw else KNOWN_READABLE if a.readable else KNOWN
     if a.readable:
         os.environ["T1_READABLE"] = "1"
@@ -1823,7 +1866,7 @@ def cmd_fast(a):
     try:
         jobs = [(u, t, o, work, a.zword, a.inputs, 1, a.emulate) for u in units
                 for t in (("linux",) if a.raw else ("linux", "windows"))
-                for o in FAST_OPTS + GCC_OPTS if job_image(u, t, o)]
+                for o in FAST_OPTS + GCC_OPTS + PLT_OPTS if job_image(u, t, o)]
         if not jobs:
             print("no fixture images; run `difftest.py fixtures`")
             return 1
@@ -1851,11 +1894,17 @@ def cmd_fast(a):
                 fh.write(line + "\n")
         print(f"{len(got)} entries written to {known_path}")
         return 0
-    if a.raw and any(line.startswith("finding ") for line in got):
-        for line in sorted(got):
-            if line.startswith("finding "):
-                print(f"finding without the extension clause: {line}")
-        return 1
+    if a.raw:
+        # A finding the extended pass has too (known.txt) is not the
+        # extension's; any other is a text resting on it without saying so.
+        extended = set()
+        if os.path.exists(KNOWN):
+            extended = {l.strip() for l in open(KNOWN) if l.startswith("finding ")}
+        unstated = sorted(line for line in got if line.startswith("finding ") and line not in extended)
+        for line in unstated:
+            print(f"finding without the extension clause: {line}")
+        if unstated:
+            return 1
     known = set()
     if os.path.exists(known_path):
         known = {l.strip() for l in open(known_path) if l.strip() and not l.startswith("#")}
@@ -1890,8 +1939,9 @@ def cmd_fixtures(a):
     for u in sorted(glob.glob(os.path.join(FIXTURES, "*.c"))):
         pairs = pair_structs(open(u).read())
         gcc = "/* t1-gcc */" in open(u).read()
+        plt = "/* t1-plt */" in open(u).read()
         for t in ("linux",) if pairs else ("linux", "windows"):
-            for o in FAST_OPTS + (GCC_OPTS if gcc and t == "linux" else ()):
+            for o in FAST_OPTS + (GCC_OPTS if gcc and t == "linux" else ()) + (PLT_OPTS if plt and t == "linux" else ()):
                 base = os.path.splitext(u)[0] + f".{o}"
                 path, err = build_image(u, t, o, base)
                 if not path:

@@ -1567,7 +1567,20 @@ impl Context<'_> {
                             was: original.to_owned(),
                         });
                     }
-                    self.bool_arguments(text, start + original.len(), address, &mut arguments);
+                    // The function's own header names it too: not a call.
+                    let header = address == self.entry
+                        && !text[..start].contains(['(', '='])
+                        && text.trim_end().ends_with('{');
+                    let signature = flow::Stated::signature(self, address)
+                        .or_else(|| self.import_signature(original));
+                    if !header && let Some(signature) = signature {
+                        self.bool_arguments(
+                            text,
+                            start + original.len(),
+                            &signature,
+                            &mut arguments,
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -1584,29 +1597,67 @@ impl Context<'_> {
         }
     }
 
+    /// The prototype of a callee with no signature at its own address (a
+    /// PLT stub, a GOT or IAT slot) that the image defines under the name
+    /// the call shows, where one saved signature has that name.
+    fn import_signature(&self, name: &str) -> Option<Signature> {
+        let name = name.strip_prefix("__imp_").unwrap_or(name);
+        let entries = self.set.memo("types.signature_entries_by_name", || {
+            let mut entries: HashMap<String, Vec<u64>> = HashMap::new();
+            for (key, entry) in self.set.kind(store::SIGNATURE) {
+                let Some(address) = annotations::parse_address_key(key) else {
+                    continue;
+                };
+                for field in ["name", "linkage_name"] {
+                    if let Some(name) = entry.value[field].as_str() {
+                        let found = entries.entry(name.to_owned()).or_default();
+                        if !found.contains(&address) {
+                            found.push(address);
+                        }
+                    }
+                }
+            }
+            entries
+        });
+        match entries.get(name)?.as_slice() {
+            [entry] => flow::Stated::signature(self, *entry),
+            _ => None,
+        }
+    }
+
     /// The insertions that pass a call's argument to a `bool` parameter of
     /// the callee's prototype as the byte the callee reads (x86-64: the low
     /// byte of the register), `f((uint8_t)rcx)`: C converts the argument
     /// with `!= 0`, which differs wherever the bytes above are not zero.
-    /// `after` is the end of the callee's name in `text`.
-    fn bool_arguments(&self, text: &str, after: usize, address: u64, out: &mut Vec<LineEdit>) {
+    /// `after` is the end of the callee's name in `text`. An argument is
+    /// matched to its parameter by position, also where the text's
+    /// inferred argument list is longer or shorter than the prototype, as
+    /// long as every parameter up to it travels in an integer register or
+    /// slot.
+    fn bool_arguments(
+        &self,
+        text: &str,
+        after: usize,
+        signature: &Signature,
+        out: &mut Vec<LineEdit>,
+    ) {
         if !matches!(self.abi.name, "sysv-x86_64" | "win64") {
             return;
         }
-        let Some(signature) = flow::Stated::signature(self, address) else {
-            return;
-        };
+        let mut integer = true;
         let bools: Vec<bool> = signature
             .params
             .iter()
             .map(|(_, ty)| {
-                matches!(
-                    self.strip(ty),
-                    Ty::Base {
-                        encoding: Encoding::Bool,
-                        ..
-                    }
-                )
+                integer &= integer_class(ty, &self.abi, &self.resolvers, 0);
+                integer
+                    && matches!(
+                        self.strip(ty),
+                        Ty::Base {
+                            encoding: Encoding::Bool,
+                            ..
+                        }
+                    )
             })
             .collect();
         if !bools.contains(&true) || !text[after..].starts_with('(') {
@@ -1636,7 +1687,7 @@ impl Context<'_> {
                 _ => {}
             }
         }
-        if close.is_none() || spans.len() != bools.len() {
+        if close.is_none() {
             return;
         }
         for ((from, to), _) in spans.into_iter().zip(bools).filter(|(_, b)| *b) {
@@ -4259,6 +4310,9 @@ mod tests {
                 ("0x2000", "long wide(_Bool b)"),
                 ("0x2100", "long callee(_Bool b, long k)"),
                 ("0x2200", "long hand(_Bool b)"),
+                ("0x2300", "long q_b(_Bool b)"),
+                ("0x2400", "long by_name(_Bool b)"),
+                ("0x2500", "long two(_Bool a, _Bool b)"),
             ],
             &[
                 (
@@ -4281,6 +4335,28 @@ mod tests {
                         "    return callee((uint8_t)rcx, 2) + callee((uint8_t)(rcx ^ 1), 3);",
                         "}",
                     ],
+                ),
+                // Through a stub or slot: the prototype of the function the
+                // image defines under the name the call shows.
+                (
+                    0x2400,
+                    &[
+                        "uint64_t sub_2400(uint64_t rcx) {",
+                        "    return q_b(rcx) + 7;",
+                        "}",
+                    ],
+                    &["    return q_b((uint8_t)rcx) + 7;", "}"],
+                ),
+                // An inferred argument list longer than the prototype: by
+                // position; the header, which keeps its own list, is no call.
+                (
+                    0x2500,
+                    &[
+                        "uint64_t sub_2500(uint64_t rcx, uint64_t rdx, uint64_t r8) {",
+                        "    return sub_2100(rcx & 1, 2, r8) + 1;",
+                        "}",
+                    ],
+                    &["    return callee((uint8_t)(a & 1), 2, r8) + 1;", "}"],
                 ),
             ],
         );

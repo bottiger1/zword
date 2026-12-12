@@ -2,6 +2,7 @@
    or double parameter is its XMM register, read as its value or as its
    bits as the code reads it, and its unoptimized spill slot keeps its own
    name; a bool parameter is the low byte of its register. */
+/* t1-raw */
 #include "t1corpus.h"
 
 /* t1-types */
