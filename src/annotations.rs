@@ -485,6 +485,26 @@ impl AnnotationSet {
         found
     }
 
+    /// The annotated function names `show` prints as `text` though they
+    /// are written otherwise (an imported mangled name, a name told apart
+    /// by address): address and stored name, by address.
+    pub fn function_names_shown_as(
+        &self,
+        text: &str,
+        show: impl Fn(&str) -> String,
+    ) -> Vec<(u64, String)> {
+        let mut found: Vec<(u64, String)> = self
+            .derived()
+            .by_name
+            .iter()
+            .filter(|(name, (_, function))| *function && name.as_str() != text)
+            .filter(|(name, _)| show(name) == text)
+            .map(|(name, &(address, _))| (address, name.clone()))
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
     /// A comment of `kind` ([`FUNCTION_COMMENT`] or [`ADDRESS_COMMENT`]).
     pub fn comment(&self, kind: &str, address: u64) -> Option<&str> {
         // Most sets hold no comment of a kind: skip the key allocation.
