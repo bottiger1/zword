@@ -3,6 +3,7 @@
    compare, shift or division the code does unsigned, a value it zero- or
    sign-extends), and the unoptimized code's spill slots keep their own
    names. */
+/* t1-raw */
 #include "t1corpus.h"
 
 /* t1-types */

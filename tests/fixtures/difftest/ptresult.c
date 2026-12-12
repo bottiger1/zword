@@ -5,6 +5,7 @@
    past the registers, Microsoft x64 mixed positions, compare and select,
    bools as numbers; the g_ functions are the same with integer results.
    Also built by GCC. */
+/* t1-raw */
 /* t1-gcc */
 #include "t1corpus.h"
 

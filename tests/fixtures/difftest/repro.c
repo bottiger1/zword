@@ -1,4 +1,5 @@
 /* Fixture: the reduced reproducers of tools/difftest/corpus/repro.c. */
+/* t1-raw */
 #include "t1corpus.h"
 
 typedef float t1_v2f __attribute__((vector_size(8), aligned(4)));
