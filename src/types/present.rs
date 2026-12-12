@@ -264,6 +264,9 @@ struct Context<'a> {
     variable_names: bool,
     /// Member lookups given up at the layout step budget on this page.
     member_lookups_cut: usize,
+    /// The image's own definitions the page's calls through a PLT stub or
+    /// GOT slot reach, by the address the call names.
+    bound_callees: HashMap<u64, u64>,
     /// The bytes of each field the struct-types layer's definitions name
     /// (`field_10`); `None` when two structures give one name two widths.
     struct_fields: HashMap<String, Option<(u64, bool)>>,
@@ -518,6 +521,7 @@ pub(crate) fn apply(
             .next()
             .is_some(),
         member_lookups_cut: 0,
+        bound_callees: HashMap::new(),
         struct_fields: struct_fields(
             definitions
                 .iter()
@@ -639,6 +643,22 @@ pub(crate) fn apply(
             ty: fact.ty.clone(),
             source: PROPAGATED.to_owned(),
         });
+    }
+    if let Some(neighbours) = neighbours {
+        for line in lines {
+            for token in &line.tokens {
+                if let (
+                    TokenKind::Function | TokenKind::Import,
+                    Some(EntityRef::Address { address }),
+                ) = (token.kind, token.entity)
+                    && !context.bound_callees.contains_key(&address)
+                    && flow::Stated::signature(&context, address).is_none()
+                    && let Some(definition) = neighbours.bound(address)
+                {
+                    context.bound_callees.insert(address, definition);
+                }
+            }
+        }
     }
     let mut edits = Vec::with_capacity(lines.len());
     let mut header_done = false;
@@ -1571,8 +1591,10 @@ impl Context<'_> {
                     let header = address == self.entry
                         && !text[..start].contains(['(', '='])
                         && text.trim_end().ends_with('{');
-                    let signature = flow::Stated::signature(self, address)
-                        .or_else(|| self.import_signature(original));
+                    let signature = flow::Stated::signature(self, address).or_else(|| {
+                        let definition = self.bound_callees.get(&address)?;
+                        flow::Stated::signature(self, *definition)
+                    });
                     if !header && let Some(signature) = signature {
                         self.bool_arguments(
                             text,
@@ -1597,43 +1619,16 @@ impl Context<'_> {
         }
     }
 
-    /// The prototype of a callee with no signature at its own address (a
-    /// PLT stub, a GOT or IAT slot) that the image defines under the name
-    /// the call shows, where one saved signature has that name.
-    fn import_signature(&self, name: &str) -> Option<Signature> {
-        let name = name.strip_prefix("__imp_").unwrap_or(name);
-        let entries = self.set.memo("types.signature_entries_by_name", || {
-            let mut entries: HashMap<String, Vec<u64>> = HashMap::new();
-            for (key, entry) in self.set.kind(store::SIGNATURE) {
-                let Some(address) = annotations::parse_address_key(key) else {
-                    continue;
-                };
-                for field in ["name", "linkage_name"] {
-                    if let Some(name) = entry.value[field].as_str() {
-                        let found = entries.entry(name.to_owned()).or_default();
-                        if !found.contains(&address) {
-                            found.push(address);
-                        }
-                    }
-                }
-            }
-            entries
-        });
-        match entries.get(name)?.as_slice() {
-            [entry] => flow::Stated::signature(self, *entry),
-            _ => None,
-        }
-    }
-
     /// The insertions that pass a call's argument to a `bool` parameter of
     /// the callee's prototype as the byte the callee reads (x86-64: the low
     /// byte of the register), `f((uint8_t)rcx)`: C converts the argument
     /// with `!= 0`, which differs wherever the bytes above are not zero.
     /// `after` is the end of the callee's name in `text`. An argument is
-    /// matched to its parameter by position, also where the text's
-    /// inferred argument list is longer or shorter than the prototype, as
-    /// long as every parameter up to it travels in an integer register or
-    /// slot.
+    /// matched to its parameter by the convention's places, also where the
+    /// text's inferred argument list is longer or shorter than the
+    /// prototype: Microsoft x64 by position (a float takes its position's
+    /// slot); System V by counting the integer parameters, whose arguments
+    /// the text lists before the floating-point ones.
     fn bool_arguments(
         &self,
         text: &str,
@@ -1644,23 +1639,40 @@ impl Context<'_> {
         if !matches!(self.abi.name, "sysv-x86_64" | "win64") {
             return;
         }
-        let mut integer = true;
-        let bools: Vec<bool> = signature
-            .params
-            .iter()
-            .map(|(_, ty)| {
-                integer &= integer_class(ty, &self.abi, &self.resolvers, 0);
-                integer
-                    && matches!(
-                        self.strip(ty),
-                        Ty::Base {
-                            encoding: Encoding::Bool,
-                            ..
-                        }
-                    )
-            })
-            .collect();
-        if !bools.contains(&true) || !text[after..].starts_with('(') {
+        let positional = self.abi.name == "win64";
+        // The argument (by its index in the text) of each bool parameter.
+        let mut bools = Vec::new();
+        let mut integers = 0usize;
+        for (index, (_, ty)) in signature.params.iter().enumerate() {
+            let stripped = self.strip(ty);
+            let boolean = matches!(
+                stripped,
+                Ty::Base {
+                    encoding: Encoding::Bool,
+                    ..
+                }
+            );
+            if positional {
+                if boolean {
+                    bools.push(index);
+                }
+            } else if integer_class(ty, &self.abi, &self.resolvers, 0) {
+                if boolean {
+                    bools.push(integers);
+                }
+                integers += 1;
+            } else if !matches!(
+                stripped,
+                Ty::Base {
+                    encoding: Encoding::Float,
+                    ..
+                }
+            ) {
+                // An aggregate's places are its classification's.
+                break;
+            }
+        }
+        if bools.is_empty() || !text[after..].starts_with('(') {
             return;
         }
         // The arguments at the call's top level.
@@ -1690,7 +1702,29 @@ impl Context<'_> {
         if close.is_none() {
             return;
         }
-        for ((from, to), _) in spans.into_iter().zip(bools).filter(|(_, b)| *b) {
+        // System V: the integer arguments come first; one after a
+        // floating-point argument is no integer parameter's.
+        let floats = |(from, to): &(usize, usize)| {
+            let argument = text[*from..*to].trim_start();
+            ["/*xmm", "/*float*/", "/*double*/", "xmm"]
+                .iter()
+                .any(|form| argument.starts_with(form))
+        };
+        let integer_arguments = if positional {
+            spans.len()
+        } else {
+            spans.iter().position(floats).unwrap_or(spans.len())
+        };
+        for index in bools {
+            if index >= integer_arguments {
+                continue;
+            }
+            let Some(&(from, to)) = spans.get(index) else {
+                continue;
+            };
+            if floats(&(from, to)) {
+                continue;
+            }
             let argument = text[from..to].trim();
             if argument.is_empty()
                 || ["(uint8_t)", "(int8_t)", "(bool)", "(_Bool)"]
@@ -4184,6 +4218,32 @@ mod tests {
 
     /// The texts of `cases` under the signatures `prototypes` of `abi`.
     fn typed_texts(abi: Abi, prototypes: &[(&str, &str)], cases: &[(u64, &[&str], &[&str])]) {
+        typed_texts_in(abi, prototypes, cases, None);
+    }
+
+    /// An image whose PLT stubs or GOT slots bind the definitions given.
+    struct Bound(HashMap<u64, u64>);
+
+    impl flow::World for Bound {
+        fn text(&self, _entry: u64) -> Option<flow::Text> {
+            None
+        }
+
+        fn callers(&self, _entry: u64) -> Option<Vec<(u64, u64)>> {
+            None
+        }
+
+        fn bound(&self, address: u64) -> Option<u64> {
+            self.0.get(&address).copied()
+        }
+    }
+
+    fn typed_texts_in(
+        abi: Abi,
+        prototypes: &[(&str, &str)],
+        cases: &[(u64, &[&str], &[&str])],
+        world: Option<&dyn flow::World>,
+    ) {
         let mut set = set();
         if abi.name != Abi::SYSV_X86_64.name {
             set.insert_for_tests(
@@ -4218,7 +4278,7 @@ mod tests {
                 &lines,
                 &[],
                 &lines,
-                None,
+                world,
                 None,
             )
             .unwrap();
@@ -4336,17 +4396,6 @@ mod tests {
                         "}",
                     ],
                 ),
-                // Through a stub or slot: the prototype of the function the
-                // image defines under the name the call shows.
-                (
-                    0x2400,
-                    &[
-                        "uint64_t sub_2400(uint64_t rcx) {",
-                        "    return q_b(rcx) + 7;",
-                        "}",
-                    ],
-                    &["    return q_b((uint8_t)rcx) + 7;", "}"],
-                ),
                 // An inferred argument list longer than the prototype: by
                 // position; the header, which keeps its own list, is no call.
                 (
@@ -4359,6 +4408,65 @@ mod tests {
                     &["    return callee((uint8_t)(a & 1), 2, r8) + 1;", "}"],
                 ),
             ],
+        );
+    }
+
+    /// A bool argument through a PLT stub or GOT slot takes the prototype
+    /// of the image's own definition the slot binds, and only that: a
+    /// function of the same name the slot does not bind (a local one, or
+    /// one of another module) gives none. Arguments meet their parameters
+    /// by the convention's places, past a float.
+    #[test]
+    fn bool_arguments_follow_the_bound_callee_and_the_convention() {
+        let prototypes: &[(&str, &str)] = &[
+            ("0x2300", "long q_b(_Bool b)"),
+            ("0x2400", "long via(_Bool b)"),
+            ("0x2600", "long q_fb(float f, _Bool b)"),
+            ("0x2700", "long fb(_Bool b, float f)"),
+        ];
+        let via: &[&str] = &[
+            "uint64_t sub_2400(uint64_t rcx) {",
+            "    return q_b(rcx) + 7;",
+            "}",
+        ];
+        let bound = Bound(HashMap::from([(0xf000, 0x2300)]));
+        typed_texts_in(
+            Abi::WIN64,
+            prototypes,
+            &[(0x2400, via, &["    return q_b((uint8_t)rcx) + 7;", "}"])],
+            Some(&bound),
+        );
+        typed_texts_in(
+            Abi::WIN64,
+            prototypes,
+            &[(0x2400, via, &["    return q_b(rcx) + 7;", "}"])],
+            Some(&Bound(HashMap::new())),
+        );
+        typed_texts(
+            Abi::WIN64,
+            prototypes,
+            &[(
+                0x2700,
+                &[
+                    "uint64_t sub_2700(uint64_t rcx) {",
+                    "    return sub_2600(/*xmm0*/ xmm1, rcx) + 1;",
+                    "}",
+                ],
+                &["    return q_fb(/*xmm0*/ f, (uint8_t)b) + 1;", "}"],
+            )],
+        );
+        typed_texts(
+            Abi::SYSV_X86_64,
+            prototypes,
+            &[(
+                0x2700,
+                &[
+                    "uint64_t sub_2700(uint64_t rdi) {",
+                    "    return sub_2600(rdi, /*xmm0*/ xmm0) + 1;",
+                    "}",
+                ],
+                &["    return q_fb((uint8_t)b, /*xmm0*/ f) + 1;", "}"],
+            )],
         );
     }
 

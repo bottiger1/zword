@@ -1143,6 +1143,12 @@ pub(crate) trait World {
     /// The direct calls (and jumps) to `entry` as `(site, caller entry)`,
     /// when they are the only way the image enters it.
     fn callers(&self, entry: u64) -> Option<Vec<(u64, u64)>>;
+    /// The image's own definition a call to `address` reaches through the
+    /// dynamic linker (an ELF PLT stub or GOT slot bound to a global
+    /// symbol the image defines).
+    fn bound(&self, _address: u64) -> Option<u64> {
+        None
+    }
 }
 
 /// What a solved function was solved with.
@@ -1407,6 +1413,9 @@ impl Facts for Function<'_, '_> {
 /// The image and the store of a session, for [`Propagator`]: functions'
 /// current texts, and their callers when the image enters them only
 /// through direct calls and jumps.
+/// The most GOT slots read for the definitions they bind.
+const MAX_BOUND_SLOTS: usize = 1 << 20;
+
 pub(crate) struct Stored<'s> {
     session: &'s crate::onecall::Session<'s>,
     index: Arc<crate::function_index::FunctionIndex>,
@@ -1430,6 +1439,32 @@ impl<'s> Stored<'s> {
 }
 
 impl World for Stored<'_> {
+    fn bound(&self, address: u64) -> Option<u64> {
+        type Slots = std::sync::Mutex<Vec<(String, Arc<HashMap<u64, u64>>)>>;
+        static SLOTS: std::sync::OnceLock<Slots> = std::sync::OnceLock::new();
+        let Ok(Ok((_, image))) = self.session.image() else {
+            return None;
+        };
+        let slots = {
+            let mut cached = SLOTS
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match cached.iter().find(|(id, _)| id == self.session.binary_id) {
+                Some((_, slots)) => slots.clone(),
+                None => {
+                    let slots = Arc::new(image.elf_bound_slots(MAX_BOUND_SLOTS));
+                    if cached.len() >= 4 {
+                        cached.remove(0);
+                    }
+                    cached.push((self.session.binary_id.to_owned(), slots.clone()));
+                    slots
+                }
+            }
+        };
+        image.elf_bound_definition(&slots, address)
+    }
+
     fn text(&self, entry: u64) -> Option<Text> {
         // A text never changes under its artifact ID, so its evidence is
         // read once per process for every answer that reaches it.
