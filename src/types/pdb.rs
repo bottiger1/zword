@@ -15,7 +15,8 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 use crate::types::model::{
     DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Location,
-    MAX_MEMBERS, MAX_TYPE_DEPTH, Signature, Ty, TypeDef, Variable, debug_name,
+    MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, Signature, Ty, TypeDef, Variable,
+    debug_name,
 };
 
 /// Where the PE puts its sections: PDB symbols give section:offset;
@@ -71,6 +72,9 @@ const MODULE_BYTES_BASE: u64 = 16 << 20;
 const MAX_FIELD_LISTS: usize = 4096;
 /// Symbol scope nesting (S_BLOCK32 inside S_BLOCK32 ...).
 const MAX_SCOPE_DEPTH: usize = 1024;
+/// Member function procedures whose class is recorded
+/// ([`attach_member_addresses`]).
+const MAX_MEMBER_PROCS: usize = 1 << 20;
 
 /// A fast multiply-rotate hasher for maps keyed by type record indices
 /// (a dense range the file cannot choose freely) and for structural
@@ -1539,6 +1543,9 @@ struct Ctx<'a> {
     bad_addresses: usize,
     items_cut: bool,
     unresolved_ids: usize,
+    /// Member functions' code: the class type index their procedure type
+    /// names and the address ([`attach_member_addresses`]).
+    member_procs: Vec<(u32, u64)>,
 }
 
 impl<'a> Ctx<'a> {
@@ -1592,8 +1599,10 @@ impl<'a> Ctx<'a> {
         name_of(raw, &mut self.conv.names_cut)
     }
 
-    fn proc_signature(&mut self, kind: u16, typ: u32) -> (Signature, bool) {
-        let tpi_idx = if matches!(kind, S_GPROC32_ID | S_LPROC32_ID | S_LPROC32_DPC_ID) {
+    /// The TPI index of a procedure record's type (through the IPI for an
+    /// `_ID` record).
+    fn proc_type_index(&self, kind: u16, typ: u32) -> Option<u32> {
+        if matches!(kind, S_GPROC32_ID | S_LPROC32_ID | S_LPROC32_DPC_ID) {
             let id = self.ipi.as_ref().and_then(|t| t.get(typ));
             match id {
                 Some((LF_FUNC_ID | LF_MFUNC_ID, body)) => u32_at(body, 4),
@@ -1601,7 +1610,26 @@ impl<'a> Ctx<'a> {
             }
         } else {
             Some(typ)
-        };
+        }
+    }
+
+    /// Records the code of a member function: the class its procedure type
+    /// (`LF_MFUNCTION`) names.
+    fn note_member_proc(&mut self, kind: u16, typ: u32, low: u64) {
+        if self.member_procs.len() >= MAX_MEMBER_PROCS {
+            return;
+        }
+        if let Some(t) = self.proc_type_index(kind, typ)
+            && t >= 0x1000
+            && let Some((LF_MFUNCTION, body)) = self.conv.rec(t)
+            && let Some(class) = u32_at(body, 4)
+        {
+            self.member_procs.push((class, low));
+        }
+    }
+
+    fn proc_signature(&mut self, kind: u16, typ: u32) -> (Signature, bool) {
+        let tpi_idx = self.proc_type_index(kind, typ);
         let Some(t) = tpi_idx else {
             self.unresolved_ids += 1;
             return (
@@ -1953,6 +1981,7 @@ impl<'a> Ctx<'a> {
                         continue;
                     };
                     let (signature, sig_known) = self.proc_signature(kind, typ);
+                    self.note_member_proc(kind, typ, low);
                     let external = matches!(kind, S_GPROC32 | S_GPROC32_ID);
                     cur = Some(ProcBuild {
                         func: Function {
@@ -2341,6 +2370,7 @@ fn read_bounded(
         bad_addresses: 0,
         items_cut: false,
         unresolved_ids: 0,
+        member_procs: Vec::new(),
     };
 
     // Scan the symbol records once.
@@ -2452,6 +2482,8 @@ fn read_bounded(
         }
     }
 
+    attach_member_addresses(&mut ctx);
+
     // Globals from the symbol record stream.
     for (raw, t, off, seg) in data_syms {
         let Some(address) = ctx.address(seg, off) else {
@@ -2550,6 +2582,41 @@ fn read_bounded(
 
 /// Struct, union and enum definitions from the TPI, then typedefs from
 /// `S_UDT` records.
+/// Gives each type definition the addresses of its member functions' code
+/// (`TypeDef::member_addresses`), as the DWARF reader does: the class a
+/// procedure's type names, by the name its definition was given. Two
+/// classes merged into one definition (equal content, one name) share the
+/// list.
+fn attach_member_addresses(ctx: &mut Ctx<'_>) {
+    let procs = std::mem::take(&mut ctx.member_procs);
+    if procs.is_empty() {
+        return;
+    }
+    let by_name: HashMap<(DefKind, &str), usize> = ctx
+        .info
+        .types
+        .iter()
+        .enumerate()
+        .filter(|(_, td)| !td.declaration_only)
+        .map(|(index, td)| ((td.kind, td.name.as_str()), index))
+        .collect();
+    let mut found: Vec<(usize, u64)> = Vec::new();
+    for (class, low) in procs {
+        let class = ctx.conv.fwd_def.get(&class).copied().unwrap_or(class);
+        if let Some((kind, name)) = ctx.conv.names.get(&class)
+            && let Some(&index) = by_name.get(&(*kind, name.as_str()))
+        {
+            found.push((index, low));
+        }
+    }
+    for (index, low) in found {
+        let list = &mut ctx.info.types[index].member_addresses;
+        if list.len() < MAX_MEMBER_ADDRESSES && !list.contains(&low) {
+            list.push(low);
+        }
+    }
+}
+
 fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
     let Some(range) = ctx.conv.tpi.as_ref().map(|t| t.indices()) else {
         return;
