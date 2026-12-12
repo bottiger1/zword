@@ -3702,7 +3702,16 @@ impl Image {
         &self,
         limit: usize,
     ) -> std::collections::HashMap<u64, u64> {
-        self.read_elf_defined_symbol_slots(limit)
+        self.read_elf_defined_symbol_slots(limit, false)
+            .unwrap_or_default()
+    }
+
+    /// [`Image::elf_defined_symbol_slots`] inside `.got` and `.got.plt`
+    /// only: the slots the loader fills once and code reads as the address
+    /// they stand for. A bound pointer elsewhere (a writable function
+    /// pointer in `.data`) may be changed at run time.
+    pub(crate) fn elf_got_slots(&self, limit: usize) -> std::collections::HashMap<u64, u64> {
+        self.read_elf_defined_symbol_slots(limit, true)
             .unwrap_or_default()
     }
 
@@ -3806,6 +3815,7 @@ impl Image {
     fn read_elf_defined_symbol_slots(
         &self,
         limit: usize,
+        got_only: bool,
     ) -> Result<std::collections::HashMap<u64, u64>> {
         use object::{
             Object, ObjectSection, ObjectSymbol, ObjectSymbolTable, RelocationFlags,
@@ -3855,6 +3865,13 @@ impl Image {
                 continue;
             }
             if !matches!(r_type.0, 1 | 6) {
+                continue;
+            }
+            if got_only
+                && !got
+                    .iter()
+                    .any(|(start, end)| (*start..*end).contains(&address))
+            {
                 continue;
             }
             let RelocationTarget::Symbol(index) = relocation.target() else {

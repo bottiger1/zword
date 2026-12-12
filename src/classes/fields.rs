@@ -1712,12 +1712,13 @@ impl Family {
 
     /// The class the method at `entry` is placed in, if any.
     /// The function a GOT slot holds: the address a dynamic relocation
-    /// binds it to, in the image itself. `None` where none does or the
-    /// image cannot be read.
+    /// binds it to, in the image itself. `None` where none does, where the
+    /// slot is not in `.got` or `.got.plt` (a pointer variable the program
+    /// may change), or where the image cannot be read.
     fn got_function(&self, session: &Session<'_>, slot: u64) -> Option<u64> {
         self.got
             .get_or_init(|| match session.image() {
-                Ok(Ok((_, image))) => image.elf_defined_symbol_slots(MAX_GOT_SLOTS),
+                Ok(Ok((_, image))) => image.elf_got_slots(MAX_GOT_SLOTS),
                 _ => HashMap::new(),
             })
             .get(&slot)

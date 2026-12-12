@@ -8314,6 +8314,24 @@ fn code_behind_a_got_or_typed_or_nested_slot_test_lays_out_only_its_own_class() 
     }
 }
 
+/// `tests/fixtures/class_speculate` (see its README), `hook.so`: a slot
+/// compared with a writable pointer outside the GOT is no test of the
+/// object's class, so the code under it keeps its accesses.
+#[test]
+fn a_slot_compared_with_a_pointer_variable_is_no_vtable_slot_test() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_speculate");
+    let bytes = fs::read(dir.join("hook.so")).unwrap();
+    let cold = Cold::new("onecall-class-hook", &bytes);
+    sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+    let start = header
+        .find("struct Class_Hooked {\n")
+        .unwrap_or_else(|| panic!("{header}"));
+    let block = &header[start..start + header[start..].find("\n};").unwrap()];
+    assert!(block.contains("uint64_t field_8;"), "{block}");
+    assert!(block.contains("uint64_t field_20;"), "{block}");
+}
+
 /// `tests/fixtures/class_fields` (see its README): one structure per
 /// class, from the fields all of its methods (and its bases' and derived
 /// classes') use through `this`, on ELF and on PE.

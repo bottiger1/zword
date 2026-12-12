@@ -19,3 +19,9 @@ clang++-18 -std=c++17 -O2 -fPIC -fvisibility=hidden -fno-exceptions -fcf-protect
     -shared -Wl,-soname,guard_clang.so -o "$out/guard_clang.debug" "$here/guard.cpp"
 objcopy --strip-all --wildcard --keep-symbol='_ZTV*' "$out/guard_clang.debug" "$out/guard_clang.so"
 rm -f "$out/guard_got.debug" "$out/guard_clang.debug"
+# hook.cpp with g++ and default visibility into hook.so, stripped but for its
+# _ZTV vtable symbols: the slot is compared with a writable pointer in .data.
+g++ -std=c++17 -O2 -fPIC -fno-exceptions -fcf-protection=none -g \
+    -shared -Wl,-soname,hook.so -o "$out/hook.debug" "$here/hook.cpp"
+objcopy --strip-all --wildcard --keep-symbol='_ZTV*' "$out/hook.debug" "$out/hook.so"
+rm -f "$out/hook.debug"

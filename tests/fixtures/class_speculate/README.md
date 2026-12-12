@@ -36,3 +36,13 @@ and with clang 18 and hidden visibility into `guard_clang.so` (SHA-256
   0x18 under both): no members of `Outer`, whose only field is `x` at 0x8.
   clang reads the table as a typed pointer and its slots as fields
   (`v1->field_10`), and returns early from the first test (`!=`).
+
+## hook.so
+
+`build.sh` also builds `hook.cpp` with g++ 13.3 and default visibility
+into `hook.so`, stripped but for its `_ZTV` vtable symbols (SHA-256
+`678279be63e0b4da31210ef44f1baddd3f25190eebdc753261dfaa5e41ad34c6`).
+`Hooked::run` compares the slot of `get` with a hidden writable pointer
+(`hook`, in `.data`), which a relocation binds to `Hooker::get` but the
+program may change: no GOT slot, so no test of the object's class. Under
+it, `Hooked::run` reads 0x20 (`Hooked::w[2]`), a member of `Hooked`.
