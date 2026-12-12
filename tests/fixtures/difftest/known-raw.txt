@@ -25,6 +25,46 @@ limit boolargs.c linux sO2 b_pass assumed_extension
 limit boolargs.c linux sO2 b_two assumed_extension
 limit boolargs.c linux sO2 q_b assumed_extension
 limit boolargs.c linux sO2 q_b2 assumed_extension
+limit boolpos.c linux O1 f_and2 assumed_extension
+limit boolpos.c linux O1 f_bfb assumed_extension
+limit boolpos.c linux O1 f_dib assumed_extension
+limit boolpos.c linux O1 f_fb assumed_extension
+limit boolpos.c linux O1 f_fb2 assumed_extension
+limit boolpos.c linux O1 f_pass assumed_extension
+limit boolpos.c linux O1 q_b assumed_extension
+limit boolpos.c linux O1 q_bfb assumed_extension
+limit boolpos.c linux O1 q_dib assumed_extension
+limit boolpos.c linux O1 q_fb assumed_extension
+limit boolpos.c linux O2 f_and2 assumed_extension
+limit boolpos.c linux O2 f_bfb assumed_extension
+limit boolpos.c linux O2 f_dib assumed_extension
+limit boolpos.c linux O2 f_fb assumed_extension
+limit boolpos.c linux O2 f_fb2 assumed_extension
+limit boolpos.c linux O2 f_pass assumed_extension
+limit boolpos.c linux O2 q_b assumed_extension
+limit boolpos.c linux O2 q_bfb assumed_extension
+limit boolpos.c linux O2 q_dib assumed_extension
+limit boolpos.c linux O2 q_fb assumed_extension
+limit boolpos.c linux sO1 f_and2 assumed_extension
+limit boolpos.c linux sO1 f_bfb assumed_extension
+limit boolpos.c linux sO1 f_dib assumed_extension
+limit boolpos.c linux sO1 f_fb assumed_extension
+limit boolpos.c linux sO1 f_fb2 assumed_extension
+limit boolpos.c linux sO1 f_pass assumed_extension
+limit boolpos.c linux sO1 q_b assumed_extension
+limit boolpos.c linux sO1 q_bfb assumed_extension
+limit boolpos.c linux sO1 q_dib assumed_extension
+limit boolpos.c linux sO1 q_fb assumed_extension
+limit boolpos.c linux sO2 f_and2 assumed_extension
+limit boolpos.c linux sO2 f_bfb assumed_extension
+limit boolpos.c linux sO2 f_dib assumed_extension
+limit boolpos.c linux sO2 f_fb assumed_extension
+limit boolpos.c linux sO2 f_fb2 assumed_extension
+limit boolpos.c linux sO2 f_pass assumed_extension
+limit boolpos.c linux sO2 q_b assumed_extension
+limit boolpos.c linux sO2 q_bfb assumed_extension
+limit boolpos.c linux sO2 q_dib assumed_extension
+limit boolpos.c linux sO2 q_fb assumed_extension
 limit fast.c linux O1 fx_load_index_sext native_fault
 limit fast.c linux O2 fx_load_index_sext native_fault
 limit fltpos.c linux O1 f_onepath compile_error
@@ -352,6 +392,105 @@ outcome boolargs.c linux sO2 q_b complete inputs=16 return=9 eacef27a42c0
 outcome boolargs.c linux sO2 q_b2 complete inputs=16 return=15 007203333a4d
 outcome boolargs.c linux sO2 q_b5 complete inputs=42 all-ok ce8f896109c4
 outcome boolargs.c linux sO2 q_b7 complete inputs=42 emulator_stopped=2 62a869268ed8
+outcome boolpos.c linux O0 f_and2 complete inputs=16 all-ok ce8f896109c4
+outcome boolpos.c linux O0 f_bfb partial/partial inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux O0 f_cmp partial/partial inputs=42 all-ok ce8f896109c4
+outcome boolpos.c linux O0 f_dib partial/partial inputs=42 all-ok ce8f896109c4
+outcome boolpos.c linux O0 f_fb partial/partial inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux O0 f_fb2 partial/partial inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux O0 f_pass complete inputs=16 all-ok ce8f896109c4
+outcome boolpos.c linux O0 q_b complete inputs=16 all-ok ce8f896109c4
+outcome boolpos.c linux O0 q_bfb complete inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux O0 q_dib complete inputs=42 all-ok ce8f896109c4
+outcome boolpos.c linux O0 q_fb complete inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux O1 f_and2 complete inputs=16 return=16 f0283649563b
+outcome boolpos.c linux O1 f_bfb partial/partial inputs=28 return=28 c052c7cb019b
+outcome boolpos.c linux O1 f_cmp partial/partial inputs=42 all-ok ce8f896109c4
+outcome boolpos.c linux O1 f_dib partial/partial inputs=42 return=19 74defe7ffc51
+outcome boolpos.c linux O1 f_fb partial/partial inputs=28 return=15 9d7d6d79953f
+outcome boolpos.c linux O1 f_fb2 partial/partial inputs=28 return=13 796bc928ad82
+outcome boolpos.c linux O1 f_pass complete inputs=16 return=8 2494d6326b7d
+outcome boolpos.c linux O1 q_b complete inputs=16 return=9 eacef27a42c0
+outcome boolpos.c linux O1 q_bfb complete inputs=28 return=28 31249cc62572
+outcome boolpos.c linux O1 q_dib complete inputs=42 return=20 6b1e331fb630
+outcome boolpos.c linux O1 q_fb complete inputs=28 return=13 9e7853393d9f
+outcome boolpos.c linux O2 f_and2 complete inputs=16 return=16 f0283649563b
+outcome boolpos.c linux O2 f_bfb partial/partial inputs=28 return=28 c052c7cb019b
+outcome boolpos.c linux O2 f_cmp partial/partial inputs=42 all-ok ce8f896109c4
+outcome boolpos.c linux O2 f_dib partial/partial inputs=42 return=19 74defe7ffc51
+outcome boolpos.c linux O2 f_fb partial/partial inputs=28 return=15 9d7d6d79953f
+outcome boolpos.c linux O2 f_fb2 partial/partial inputs=28 return=13 796bc928ad82
+outcome boolpos.c linux O2 f_pass complete inputs=16 return=8 2494d6326b7d
+outcome boolpos.c linux O2 q_b complete inputs=16 return=9 eacef27a42c0
+outcome boolpos.c linux O2 q_bfb complete inputs=28 return=28 31249cc62572
+outcome boolpos.c linux O2 q_dib complete inputs=42 return=20 6b1e331fb630
+outcome boolpos.c linux O2 q_fb complete inputs=28 return=13 9e7853393d9f
+outcome boolpos.c linux gO0 f_and2 complete inputs=16 all-ok ce8f896109c4
+outcome boolpos.c linux gO0 f_bfb complete inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux gO0 f_cmp complete inputs=42 all-ok ce8f896109c4
+outcome boolpos.c linux gO0 f_dib complete inputs=42 all-ok ce8f896109c4
+outcome boolpos.c linux gO0 f_fb complete inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux gO0 f_fb2 complete inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux gO0 f_pass complete inputs=16 all-ok ce8f896109c4
+outcome boolpos.c linux gO0 q_b complete inputs=16 all-ok ce8f896109c4
+outcome boolpos.c linux gO0 q_bfb complete inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux gO0 q_dib complete inputs=42 all-ok ce8f896109c4
+outcome boolpos.c linux gO0 q_fb complete inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux gO1 f_and2 complete inputs=16 all-ok ce8f896109c4
+outcome boolpos.c linux gO1 f_bfb partial/partial inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux gO1 f_cmp partial/partial inputs=42 all-ok ce8f896109c4
+outcome boolpos.c linux gO1 f_dib partial/partial inputs=42 all-ok ce8f896109c4
+outcome boolpos.c linux gO1 f_fb partial/partial inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux gO1 f_fb2 partial/partial inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux gO1 f_pass complete inputs=16 all-ok ce8f896109c4
+outcome boolpos.c linux gO1 q_b complete inputs=16 all-ok ce8f896109c4
+outcome boolpos.c linux gO1 q_bfb complete inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux gO1 q_dib complete inputs=42 all-ok ce8f896109c4
+outcome boolpos.c linux gO1 q_fb complete inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux gO2 f_and2 complete inputs=16 all-ok ce8f896109c4
+outcome boolpos.c linux gO2 f_bfb partial/partial inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux gO2 f_cmp partial/partial inputs=42 all-ok ce8f896109c4
+outcome boolpos.c linux gO2 f_dib partial/partial inputs=42 all-ok ce8f896109c4
+outcome boolpos.c linux gO2 f_fb partial/partial inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux gO2 f_fb2 partial/partial inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux gO2 f_pass complete inputs=16 all-ok ce8f896109c4
+outcome boolpos.c linux gO2 q_b complete inputs=16 all-ok ce8f896109c4
+outcome boolpos.c linux gO2 q_bfb complete inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux gO2 q_dib complete inputs=42 all-ok ce8f896109c4
+outcome boolpos.c linux gO2 q_fb complete inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux sO0 f_and2 complete inputs=16 all-ok ce8f896109c4
+outcome boolpos.c linux sO0 f_bfb complete inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux sO0 f_cmp complete inputs=42 all-ok ce8f896109c4
+outcome boolpos.c linux sO0 f_dib complete inputs=42 all-ok ce8f896109c4
+outcome boolpos.c linux sO0 f_fb complete inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux sO0 f_fb2 complete inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux sO0 f_pass complete inputs=16 all-ok ce8f896109c4
+outcome boolpos.c linux sO0 q_b complete inputs=16 all-ok ce8f896109c4
+outcome boolpos.c linux sO0 q_bfb complete inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux sO0 q_dib complete inputs=42 all-ok ce8f896109c4
+outcome boolpos.c linux sO0 q_fb complete inputs=28 all-ok ce8f896109c4
+outcome boolpos.c linux sO1 f_and2 complete inputs=16 return=16 f0283649563b
+outcome boolpos.c linux sO1 f_bfb complete inputs=28 return=28 c052c7cb019b
+outcome boolpos.c linux sO1 f_cmp complete inputs=42 all-ok ce8f896109c4
+outcome boolpos.c linux sO1 f_dib complete inputs=42 return=19 74defe7ffc51
+outcome boolpos.c linux sO1 f_fb complete inputs=28 return=15 9d7d6d79953f
+outcome boolpos.c linux sO1 f_fb2 complete inputs=28 return=13 796bc928ad82
+outcome boolpos.c linux sO1 f_pass complete inputs=16 return=8 2494d6326b7d
+outcome boolpos.c linux sO1 q_b complete inputs=16 return=9 eacef27a42c0
+outcome boolpos.c linux sO1 q_bfb complete inputs=28 return=28 31249cc62572
+outcome boolpos.c linux sO1 q_dib complete inputs=42 return=20 6b1e331fb630
+outcome boolpos.c linux sO1 q_fb complete inputs=28 return=13 9e7853393d9f
+outcome boolpos.c linux sO2 f_and2 complete inputs=16 return=16 f0283649563b
+outcome boolpos.c linux sO2 f_bfb complete inputs=28 return=28 c052c7cb019b
+outcome boolpos.c linux sO2 f_cmp complete inputs=42 all-ok ce8f896109c4
+outcome boolpos.c linux sO2 f_dib complete inputs=42 return=19 74defe7ffc51
+outcome boolpos.c linux sO2 f_fb complete inputs=28 return=15 9d7d6d79953f
+outcome boolpos.c linux sO2 f_fb2 complete inputs=28 return=13 796bc928ad82
+outcome boolpos.c linux sO2 f_pass complete inputs=16 return=8 2494d6326b7d
+outcome boolpos.c linux sO2 q_b complete inputs=16 return=9 eacef27a42c0
+outcome boolpos.c linux sO2 q_bfb complete inputs=28 return=28 31249cc62572
+outcome boolpos.c linux sO2 q_dib complete inputs=42 return=20 6b1e331fb630
+outcome boolpos.c linux sO2 q_fb complete inputs=28 return=13 9e7853393d9f
 outcome fast.c linux O0 fx_add8 complete inputs=30 all-ok ce8f896109c4
 outcome fast.c linux O0 fx_bits_write complete inputs=38 all-ok ce8f896109c4
 outcome fast.c linux O0 fx_bool_xor complete inputs=16 all-ok ce8f896109c4
