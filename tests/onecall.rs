@@ -8269,6 +8269,51 @@ fn code_inlined_behind_a_vtable_slot_test_lays_out_only_its_own_class() {
     assert!(own.contains("uint64_t field_10;"), "{own}");
 }
 
+/// `tests/fixtures/class_speculate` (see its README): the same guards with
+/// the tested address read from the GOT, the table read as a typed
+/// pointer, and one guard inside another.
+#[test]
+fn code_behind_a_got_or_typed_or_nested_slot_test_lays_out_only_its_own_class() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_speculate");
+    for file in ["guard_got.so", "guard_clang.so"] {
+        let bytes = fs::read(dir.join(file)).unwrap();
+        let cold = Cold::new("onecall-class-guard", &bytes);
+        sweep_export_with(&cold, "store", "rows.tsv", &[]);
+        let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+        let fields = |name: &str| -> Vec<String> {
+            let start = header
+                .find(&format!("struct {name} {{\n"))
+                .unwrap_or_else(|| panic!("{file} {name}: {header}"));
+            header[start..start + header[start..].find("\n};").unwrap()]
+                .lines()
+                .filter(|line| line.contains("field_"))
+                .map(|line| line.trim().to_owned())
+                .collect()
+        };
+        // Derived's and Inner's overrides, inlined into Base::run and
+        // Outer::run, are not Base's or Outer's: each keeps only its own
+        // field at 0x8.
+        assert_eq!(fields("Class_Base"), ["uint64_t field_8;"], "{file}");
+        assert_eq!(fields("Class_Outer"), ["uint64_t field_8;"], "{file}");
+        // The classes whose overrides they are read them, and Own's own
+        // get, inlined into Own::run, is Own's.
+        assert_eq!(
+            fields("Class_Inner"),
+            [
+                "uint64_t field_8;",
+                "uint64_t field_10;",
+                "uint64_t field_18;"
+            ],
+            "{file}"
+        );
+        assert_eq!(
+            fields("Class_Own"),
+            ["uint64_t field_8;", "uint64_t field_10;"],
+            "{file}"
+        );
+    }
+}
+
 /// `tests/fixtures/class_fields` (see its README): one structure per
 /// class, from the fields all of its methods (and its bases' and derived
 /// classes') use through `this`, on ELF and on PE.

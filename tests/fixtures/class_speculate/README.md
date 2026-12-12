@@ -18,3 +18,21 @@ are equal, runs an inlined copy of it.
   0x8.
 - `Own::run` (0x11a0) inlines `Own::get` (0x1160), which reads `Own::o` at
   0x10, a member of `Own`.
+
+## guard_got.so and guard_clang.so
+
+`build.sh` also builds `guard.cpp` twice, each stripped but for its `_ZTV`
+vtable symbols: with g++ 13.3 and default visibility into `guard_got.so`
+(SHA-256 `534a01ecb2be857d32b2e6c460e867d2bc2fbea7888f224d155a5d133a1ae9f3`),
+and with clang 18 and hidden visibility into `guard_clang.so` (SHA-256
+`d4771aef3d674b544d4cd273f838d01bcacc53a0b872ad1b13b46fbebd5bb16f`).
+
+- `Base::run` and `Own::run` are as in `speculate.cpp`. In `guard_got.so`
+  g++ reads the address of `Derived::get` from the GOT, so the text
+  compares the slot with a global (`g_…`); the address of `Own::get` is a
+  local alias (`sub_…`).
+- `Outer::run` tests two slots of its table for two overrides of `Inner`,
+  one test inside the other, and reads `Inner::y` (0x10 under the first,
+  0x18 under both): no members of `Outer`, whose only field is `x` at 0x8.
+  clang reads the table as a typed pointer and its slots as fields
+  (`v1->field_10`), and returns early from the first test (`!=`).
