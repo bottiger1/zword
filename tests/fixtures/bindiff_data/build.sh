@@ -98,3 +98,11 @@ for e in base new; do D=""; [ $e = new ] && D="-DEDIT_new"
   llvm-strip -o moves_${e}_s.so moves_$e.so 2>/dev/null || strip -o moves_${e}_s.so moves_$e.so
   nm moves_$e.so | grep -E " [TtWw] " > moves_$e.nm
 done
+# filters_1.c, filters_2.c: builds A, S, C and S2 for diffs filtered by other
+# diffs and by names (gcc, gold folding identical bodies).
+for v in 0 1 2 3; do n=$(echo A S C S2 | cut -d' ' -f$((v+1)))
+  gcc -O2 -fno-inline -ffunction-sections -fcf-protection=none -DVER=$v -c filters_1.c -o /tmp/filters_1_$n.o
+  gcc -O2 -fno-inline -ffunction-sections -fcf-protection=none -DVER=$v -c filters_2.c -o /tmp/filters_2_$n.o
+  gcc -fuse-ld=gold -Wl,--icf=all -Wl,--build-id=none /tmp/filters_1_$n.o /tmp/filters_2_$n.o -o filters_$n.elf
+  rm -f /tmp/filters_1_$n.o /tmp/filters_2_$n.o
+done

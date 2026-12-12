@@ -95,7 +95,7 @@ impl View {
 }
 
 /// Which build an address or a function name refers to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum Which {
     #[default]
     Old,
@@ -468,6 +468,16 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         ),
     ] {
         let Some(id) = id else { continue };
+        if !(id.len() == 64
+            && id
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+        {
+            return Ok(json!({
+                "status": "error",
+                "message": format!("{label}: a diff_id is 64 lowercase hexadecimal digits, as diff replies give it"),
+            }));
+        }
         let Some(other) = result::load(old.root, id)? else {
             return Ok(json!({
                 "status": "not_found",
@@ -493,6 +503,9 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         request,
         limit,
         against,
+        shared: Default::default(),
+        names_left_out: Default::default(),
+        names_kept: Default::default(),
     };
     let mut reply = match request.view {
         View::Pair => {
@@ -650,6 +663,13 @@ struct Context<'a> {
     request: &'a Request,
     limit: usize,
     against: Against,
+    /// Names several functions of the old, then the new build carry, as
+    /// rows print them.
+    shared: [std::cell::OnceCell<HashSet<String>>; 2],
+    /// Functions a listed name left out, and functions a listed name did
+    /// not leave out because several functions of their build carry it.
+    names_left_out: std::cell::RefCell<std::collections::BTreeSet<(Which, u32)>>,
+    names_kept: std::cell::RefCell<std::collections::BTreeSet<(Which, u32)>>,
 }
 
 fn clip(text: &str) -> String {
@@ -771,20 +791,141 @@ impl Context<'_> {
         }
         if !self.against.names.is_empty() {
             for (side, ordinal) in functions {
-                let index = match side {
-                    Which::Old => self.old_index,
-                    Which::New => self.new_index,
-                };
+                let index = self.index_of(*side);
                 let function = index.function(*ordinal as usize);
-                if index.function_name(&function).is_some_and(|name| {
-                    self.against.names.contains(name.name)
-                        || self.against.names.contains(&clip(name.name))
-                }) {
-                    return false;
+                let Some(name) = index.function_name(&function) else {
+                    continue;
+                };
+                let printed = clip(name.name);
+                if !self.against.names.contains(name.name) && !self.against.names.contains(&printed)
+                {
+                    continue;
                 }
+                // A name several functions of the build carry does not
+                // say which of them was recorded: none is left out.
+                if self.shared(*side).contains(&printed) {
+                    self.names_kept.borrow_mut().insert((*side, *ordinal));
+                    continue;
+                }
+                self.names_left_out.borrow_mut().insert((*side, *ordinal));
+                return false;
             }
         }
         true
+    }
+
+    fn index_of(&self, side: Which) -> &FunctionIndex {
+        match side {
+            Which::Old => self.old_index,
+            Which::New => self.new_index,
+        }
+    }
+
+    /// The names (as rows print them) several functions of one build carry.
+    fn shared(&self, side: Which) -> &HashSet<String> {
+        let at = usize::from(side == Which::New);
+        self.shared[at].get_or_init(|| {
+            let index = self.index_of(side);
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut shared = HashSet::new();
+            for ordinal in 0..index.len() {
+                let function = index.function(ordinal);
+                if let Some(name) = index.function_name(&function) {
+                    let printed = clip(name.name);
+                    if !seen.insert(printed.clone()) {
+                        shared.insert(printed);
+                    }
+                }
+            }
+            shared
+        })
+    }
+
+    /// An unmatched group is kept when, for each filter, one of its
+    /// functions on the build the filter joins through is kept (a filter
+    /// that joins through neither of its builds keeps it), and not every
+    /// function of it is left out by name.
+    fn kept_group(&self, olds: &[u32], news: &[u32]) -> bool {
+        let functions: Vec<(Which, u32)> = olds
+            .iter()
+            .map(|ordinal| (Which::Old, *ordinal))
+            .chain(news.iter().map(|ordinal| (Which::New, *ordinal)))
+            .collect();
+        for (filter, keep_differing) in [(&self.against.also, true), (&self.against.except, false)]
+        {
+            let Some(filter) = filter else { continue };
+            let differing: Vec<bool> = functions
+                .iter()
+                .filter_map(|(side, ordinal)| filter.contains(*side, *ordinal))
+                .collect();
+            if !differing.is_empty() && !differing.iter().any(|differs| *differs == keep_differing)
+            {
+                return false;
+            }
+        }
+        if self.against.names.is_empty() {
+            return true;
+        }
+        let names_only = Against {
+            names: self.against.names.clone(),
+            ..Against::default()
+        };
+        let context = Context {
+            against: names_only,
+            shared: Default::default(),
+            names_left_out: Default::default(),
+            names_kept: Default::default(),
+            ..*self
+        };
+        let kept = functions
+            .iter()
+            .any(|function| context.kept_against(&[*function]));
+        self.names_left_out
+            .borrow_mut()
+            .extend(context.names_left_out.take());
+        self.names_kept
+            .borrow_mut()
+            .extend(context.names_kept.take());
+        kept
+    }
+
+    fn filtered(&self) -> bool {
+        self.against.also.is_some()
+            || self.against.except.is_some()
+            || !self.against.names.is_empty()
+    }
+
+    /// The filters a reply applied, and what the name filter did.
+    fn filters_json(&self, total_before: Option<usize>) -> Value {
+        let mut filters = json!({});
+        if let Some(id) = &self.request.also_changed_in {
+            filters["also_changed_in"] = json!(id);
+        }
+        if let Some(id) = &self.request.except_changed_in {
+            filters["except_changed_in"] = json!(id);
+        }
+        if let Some(total) = total_before {
+            filters["total_before_filters"] = json!(total);
+        }
+        if !self.against.names.is_empty() {
+            filters["except_names"] = json!(self.against.names.len());
+            let kept = self.names_kept.borrow();
+            filters["names_left_out"] = json!(self.names_left_out.borrow().len());
+            filters["names_not_left_out"] = json!(kept.len());
+            filters["names_not_left_out_examples"] = kept
+                .iter()
+                .take(SUMMARY_ROWS)
+                .map(|(side, ordinal)| {
+                    let mut row = function_ref(self.index_of(*side), *ordinal, false);
+                    row["side"] = json!(if *side == Which::Old { "old" } else { "new" });
+                    row
+                })
+                .collect();
+            filters["note"] = json!(
+                "A listed name that several functions of a build carry leaves none of them out: it does not say which one was recorded. names_not_left_out counts them; give their addresses to tell them apart."
+            );
+        }
+        filters
     }
 
     fn page(&self, rows: Vec<Value>) -> Value {
@@ -798,15 +939,58 @@ impl Context<'_> {
             "next_offset": (end < total).then_some(end),
         });
         if self.request.names {
-            // Every row's names, both sides, for except_names later.
-            let mut names: Vec<&str> = rows
+            // Every row's names, both sides, for except_names later; a name
+            // several functions of its build carry is listed apart, since
+            // it would leave out functions that were not recorded.
+            let side_of_name = if self.request.view == View::Removed {
+                Which::Old
+            } else {
+                Which::New
+            };
+            let mut named: Vec<(&str, Which, &Value)> = Vec::new();
+            for row in &rows {
+                for (field, side) in [("old", Which::Old), ("new", Which::New)] {
+                    match &row[field] {
+                        Value::Array(functions) => named.extend(
+                            functions
+                                .iter()
+                                .filter_map(|f| Some((f["name"].as_str()?, side, &f["address"]))),
+                        ),
+                        function => named.extend(
+                            function["name"]
+                                .as_str()
+                                .map(|name| (name, side, &function["address"])),
+                        ),
+                    }
+                }
+                if let Some(name) = row["name"].as_str() {
+                    named.push((name, side_of_name, &row["address"]));
+                }
+            }
+            let shared: Vec<(&str, Which, &Value)> = named
                 .iter()
-                .flat_map(|row| [&row["old"]["name"], &row["new"]["name"], &row["name"]])
-                .filter_map(Value::as_str)
+                .filter(|(name, side, _)| self.shared(*side).contains(*name))
+                .copied()
+                .collect();
+            let shared_names: HashSet<&str> = shared.iter().map(|(name, _, _)| *name).collect();
+            let mut names: Vec<&str> = named
+                .iter()
+                .map(|(name, _, _)| *name)
+                .filter(|name| !shared_names.contains(name))
                 .collect();
             names.sort_unstable();
             names.dedup();
             page["names"] = json!(names);
+            page["shared_names"] = shared
+                .iter()
+                .map(|(name, side, address)| {
+                    json!({
+                        "name": name,
+                        "side": if *side == Which::Old { "old" } else { "new" },
+                        "address": address,
+                    })
+                })
+                .collect();
         }
         page
     }
@@ -901,8 +1085,9 @@ impl Context<'_> {
                 diff.groups
                     .iter()
                     .filter(|(olds, news)| {
-                        olds.iter().any(|o| self.name_matches(self.old_index, *o))
-                            || news.iter().any(|n| self.name_matches(self.new_index, *n))
+                        (olds.iter().any(|o| self.name_matches(self.old_index, *o))
+                            || news.iter().any(|n| self.name_matches(self.new_index, *n)))
+                            && self.kept_group(olds, news)
                     })
                     .map(|(olds, news)| {
                         json!({
@@ -919,7 +1104,68 @@ impl Context<'_> {
         if self.request.view != View::Summary {
             reply["counts"] = json!(diff.header.counts);
         }
+        if self.filtered() {
+            let total = (self.request.view != View::Summary).then(|| self.total_before_filters());
+            reply["filters"] = self.filters_json(total);
+        }
         reply
+    }
+
+    /// Rows of the view with the range and name_contains filters only.
+    fn total_before_filters(&self) -> usize {
+        let unfiltered = Context {
+            against: Against::default(),
+            shared: Default::default(),
+            names_left_out: Default::default(),
+            names_kept: Default::default(),
+            ..*self
+        };
+        let diff = self.diff;
+        match self.request.view {
+            View::Changed => diff
+                .changed
+                .iter()
+                .filter(|at| unfiltered.keep_pair(&diff.pairs[**at as usize]))
+                .count(),
+            View::SameCode => diff
+                .pairs
+                .iter()
+                .filter(|pair| pair.same_code && unfiltered.keep_pair(pair))
+                .count(),
+            View::Identical => diff
+                .pairs
+                .iter()
+                .filter(|pair| pair.identical && unfiltered.keep_pair(pair))
+                .count(),
+            View::Added => diff
+                .added
+                .iter()
+                .filter(|ordinal| {
+                    unfiltered.in_range(self.new_index, **ordinal)
+                        && unfiltered.name_matches(self.new_index, **ordinal)
+                })
+                .count(),
+            View::Removed => diff
+                .removed
+                .iter()
+                .filter(|ordinal| {
+                    unfiltered.in_range(self.old_index, **ordinal)
+                        && unfiltered.name_matches(self.old_index, **ordinal)
+                })
+                .count(),
+            View::Unmatched => diff
+                .groups
+                .iter()
+                .filter(|(olds, news)| {
+                    olds.iter()
+                        .any(|o| unfiltered.name_matches(self.old_index, *o))
+                        || news
+                            .iter()
+                            .any(|n| unfiltered.name_matches(self.new_index, *n))
+                })
+                .count(),
+            View::Summary | View::Pair => 0,
+        }
     }
 
     /// The ordinal a function argument names in one build: by address, by a

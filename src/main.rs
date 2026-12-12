@@ -4911,11 +4911,14 @@ struct DiffArgs {
     #[arg(long)]
     except_changed_in: Option<String>,
     /// Leave out rows whose name on either side is a line of this file
-    /// (as --names-out writes).
+    /// (as --names-out writes; lines starting with # are notes). A name
+    /// several functions of a build carry leaves none of them out; the
+    /// reply's filters count them.
     #[arg(long)]
     except_names: Option<PathBuf>,
     /// Write the names of every row of the view (all pages, both sides),
-    /// one per line, to this new file.
+    /// one per line, to this new file. A name several functions of its
+    /// build carry is written as a # note, not as a name.
     #[arg(long)]
     names_out: Option<PathBuf>,
     #[command(flatten)]
@@ -4962,7 +4965,8 @@ impl DiffArgs {
                     .map_err(|error| anyhow::anyhow!("reading {}: {error}", path.display()))?
                     .lines()
                     .map(str::trim)
-                    .filter(|line| !line.is_empty())
+                    // Lines --names-out writes as notes start with `#`.
+                    .filter(|line| !line.is_empty() && !line.starts_with('#'))
                     .map(str::to_owned)
                     .collect(),
                 None => Vec::new(),
@@ -5020,6 +5024,16 @@ impl DiffArgs {
                 .collect();
             let mut text = names.join("\n");
             text.push('\n');
+            // Names several functions of a build carry are not recorded:
+            // they would leave out functions nobody recorded.
+            for shared in result["shared_names"].as_array().into_iter().flatten() {
+                text.push_str(&format!(
+                    "# not recorded, several functions of the {} build carry it: {} at {}\n",
+                    shared["side"].as_str().unwrap_or_default(),
+                    shared["name"].as_str().unwrap_or_default(),
+                    shared["address"].as_str().unwrap_or_default(),
+                ));
+            }
             std::fs::write(path, text)
                 .map_err(|error| anyhow::anyhow!("writing {}: {error}", path.display()))?;
             result["names"] = serde_json::json!({

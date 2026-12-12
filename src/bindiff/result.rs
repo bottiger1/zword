@@ -101,6 +101,10 @@ fn profiled_diff_id(profile: &str, old: &SideHeader, new: &SideHeader, use_names
 }
 
 fn path(root: &Path, id: &str, create: bool) -> Result<PathBuf> {
+    anyhow::ensure!(
+        id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "a diff_id is 64 hexadecimal digits"
+    );
     Ok(store_directory(root, &["diffs", &id[..2]], create)?.join(format!("{id}.zwd")))
 }
 

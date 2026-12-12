@@ -1254,3 +1254,144 @@ fn another_diff_that_shares_a_build_keeps_or_leaves_out_rows() {
     );
     assert_eq!(refused["status"], "unsupported", "{refused}");
 }
+
+#[test]
+fn a_name_several_functions_carry_is_neither_recorded_nor_used_to_leave_rows_out() {
+    let scratch = Scratch::new("bindiff-data-filter-names");
+    let store = scratch.0.join("store");
+    let build = |name: &str| fixture(&format!("filters_{name}.elf"));
+    let (a, s, c, s2) = (build("A"), build("S"), build("C"), build("S2"));
+    let rows = |reply: &Value| -> Vec<(String, String)> {
+        reply["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{reply}"))
+            .iter()
+            .map(|row| {
+                (
+                    row["old"]["name"].as_str().unwrap_or_default().to_owned(),
+                    row["old"]["address"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            })
+            .collect()
+    };
+    let sc = zword(&store, &["diff", &s, &c]);
+    let sc_id = sc["diff_id"].as_str().unwrap().to_owned();
+    // Two static functions named helper are in every build: S->C's
+    // changed helper is not recorded as a name, only noted.
+    let list = scratch.0.join("sc.names");
+    let recorded = zword(
+        &store,
+        &[
+            "diff",
+            &s,
+            &c,
+            "--view",
+            "changed",
+            "--names-out",
+            list.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        recorded["names"]["path"],
+        list.to_str().unwrap(),
+        "{recorded}"
+    );
+    let text = std::fs::read_to_string(&list).unwrap();
+    let names: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
+    assert!(
+        names.contains(&"f_sc") && !names.contains(&"helper"),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with('#') && line.contains("helper")),
+        "{text}"
+    );
+    // A->S filtered by those names leaves out what the filter by S->C
+    // leaves out; the other unit's helper, which changes only A->S, stays.
+    let by_diff = zword(
+        &store,
+        &[
+            "diff",
+            &a,
+            &s,
+            "--view",
+            "changed",
+            "--except-changed-in",
+            &sc_id,
+        ],
+    );
+    let by_names = zword(
+        &store,
+        &[
+            "diff",
+            &a,
+            &s,
+            "--view",
+            "changed",
+            "--except-names",
+            list.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(rows(&by_names), rows(&by_diff), "{by_names}");
+    assert!(
+        rows(&by_names).iter().any(|(name, _)| name == "helper"),
+        "{by_names}"
+    );
+    assert_eq!(
+        by_names["filters"]["total_before_filters"],
+        zword(&store, &["diff", &a, &s, "--view", "changed"])["total"],
+        "{by_names}"
+    );
+    // A name written by hand that several functions carry leaves none of
+    // them out, and the reply counts them.
+    let helper = scratch.0.join("helper.names");
+    std::fs::write(&helper, "helper\n").unwrap();
+    let kept = zword(
+        &store,
+        &[
+            "diff",
+            &a,
+            &s,
+            "--view",
+            "changed",
+            "--except-names",
+            helper.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        rows(&kept).iter().any(|(name, _)| name == "helper"),
+        "{kept}"
+    );
+    assert_eq!(kept["filters"]["names_left_out"], 0, "{kept}");
+    assert!(
+        kept["filters"]["names_not_left_out"].as_u64().unwrap() >= 1,
+        "{kept}"
+    );
+    // The unmatched view applies the filters: S->C without names has one
+    // group of S's f_sc, f_gone and f_new against C's f_sc and f_new; none
+    // of them differs in S->S2, and all of them are listed by name.
+    let groups = |extra: &[&str]| {
+        let mut args = vec!["diff", &s, &c, "--no-names", "--view", "unmatched"];
+        args.extend_from_slice(extra);
+        zword(&store, &args)
+    };
+    assert_eq!(groups(&[])["total"], 1, "{}", groups(&[]));
+    let ss2 = zword(&store, &["diff", &s, &s2, "--no-names"]);
+    let ss2_id = ss2["diff_id"].as_str().unwrap().to_owned();
+    let also = groups(&["--also-changed-in", &ss2_id]);
+    assert_eq!(also["total"], 0, "{also}");
+    assert_eq!(also["filters"]["total_before_filters"], 1, "{also}");
+    let group_names = scratch.0.join("group.names");
+    std::fs::write(&group_names, "f_sc\nf_gone\nf_new\n").unwrap();
+    let named = groups(&["--except-names", group_names.to_str().unwrap()]);
+    assert_eq!(named["total"], 0, "{named}");
+    // A diff_id that is not 64 hexadecimal digits is refused.
+    for id in ["a", "é", &"0".repeat(63)] {
+        let refused = zword(&store, &["diff", &a, &s, "--also-changed-in", id]);
+        assert_eq!(refused["status"], "error", "{id}: {refused}");
+    }
+}

@@ -68,11 +68,15 @@ pub(crate) struct DiffRequest {
     /// shipped build). The two diffs must share a build.
     pub except_changed_in: Option<String>,
     /// Leave out rows whose name on either side is one of these (names a
-    /// reply with names true listed, recorded from an earlier diff).
+    /// reply with names true listed, recorded from an earlier diff). A name
+    /// several functions of a build carry leaves none of them out; the
+    /// reply's filters count them.
     #[serde(default)]
     pub except_names: Vec<String>,
     /// Add names: the names of every row of the view (all pages, both
-    /// sides), to record and pass as except_names later. Defaults to false.
+    /// sides), to record and pass as except_names later; names several
+    /// functions of their build carry are in shared_names instead.
+    /// Defaults to false.
     #[serde(default)]
     pub names: bool,
     /// Reply shape: brief (default) or full. full adds function sizes and
