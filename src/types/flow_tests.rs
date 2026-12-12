@@ -13,7 +13,8 @@ use crate::decompile::{
 use crate::types::model::{DefKind, Signature, Ty};
 
 /// A stored line with tokens for its words: `sub_<hex>` is a function,
-/// `g_<hex>` a global,
+/// `q_<name>` an import shown by its name (slot 0xf000), `g_<hex>` a
+/// global,
 /// argument registers are parameters, `vN` and `local_N` locals, words
 /// after `->` fields, known type and keyword words those kinds.
 /// `site`: the call instruction the line cites.
@@ -68,6 +69,11 @@ pub(crate) fn stored(text: &str, site: Option<u64>) -> SourceLine {
                 Some(EntityRef::Address {
                     address: u64::from_str_radix(hex, 16).unwrap(),
                 }),
+            )
+        } else if word.starts_with("q_") {
+            (
+                TokenKind::Import,
+                Some(EntityRef::Address { address: 0xf000 }),
             )
         } else if word.starts_with("g_") {
             // As the printer writes them: the name holds the address.

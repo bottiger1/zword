@@ -1,6 +1,7 @@
 /* Fixture: floats handed on through a pointer in each position, under
  * integers set on some paths, shift counts and calls kept over; and the
  * narrow stack arguments compilers write. */
+/* t1-raw */
 #include "t1corpus.h"
 
 T1_NOINLINE T1 double kd(double a, int64_t b) {

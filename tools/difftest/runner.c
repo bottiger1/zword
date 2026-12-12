@@ -9,8 +9,9 @@
  *
  *     runner IMAGE [--native] [--only N]
  *
- * The image (an x86-64 ELF executable or PE DLL linked at a fixed base) is
- * mapped at its own addresses, so the absolute addresses the text prints are
+ * The image (an x86-64 ELF executable, ELF shared object or PE DLL linked at
+ * a fixed base) is mapped at its own addresses, a shared object's dynamic
+ * relocations bound to its own definitions, so the absolute addresses the text prints are
  * the image's. Pointer arguments point into four buffers at a fixed address,
  * refilled before every run; the image's writable memory is restored before
  * every run. A run's observable result is its return value at the
@@ -294,9 +295,47 @@ static void add_writable(uint64_t start, uint64_t size) {
     nwritable++;
 }
 
+/* A shared object linked at a fixed base binds its calls through the PLT
+ * and its GOT to its own definitions: apply its dynamic relocations as an
+ * eager loader would (the load bias is 0). */
+static void relocate_elf(const Elf64_Phdr *ph, int phnum) {
+    const Elf64_Dyn *dyn = NULL;
+    for (int i = 0; i < phnum; i++)
+        if (ph[i].p_type == PT_DYNAMIC) dyn = (const Elf64_Dyn *)ph[i].p_vaddr;
+    if (!dyn) return;
+    uint64_t rela = 0, relasz = 0, jmprel = 0, pltrelsz = 0, symtab = 0;
+    for (; dyn->d_tag != DT_NULL; dyn++) {
+        switch (dyn->d_tag) {
+        case DT_RELA: rela = dyn->d_un.d_ptr; break;
+        case DT_RELASZ: relasz = dyn->d_un.d_val; break;
+        case DT_JMPREL: jmprel = dyn->d_un.d_ptr; break;
+        case DT_PLTRELSZ: pltrelsz = dyn->d_un.d_val; break;
+        case DT_SYMTAB: symtab = dyn->d_un.d_ptr; break;
+        }
+    }
+    const uint64_t tables[2][2] = {{rela, relasz}, {jmprel, pltrelsz}};
+    for (int t = 0; t < 2; t++) {
+        const Elf64_Rela *r = (const Elf64_Rela *)tables[t][0];
+        for (uint64_t k = 0; r && k < tables[t][1] / sizeof *r; k++) {
+            uint64_t *at = (uint64_t *)r[k].r_offset;
+            uint32_t type = ELF64_R_TYPE(r[k].r_info);
+            const Elf64_Sym *sym = (const Elf64_Sym *)symtab + ELF64_R_SYM(r[k].r_info);
+            if (type == R_X86_64_NONE) continue;
+            if (type == R_X86_64_RELATIVE) {
+                *at = r[k].r_addend;
+                continue;
+            }
+            if (type != R_X86_64_64 && type != R_X86_64_GLOB_DAT && type != R_X86_64_JUMP_SLOT)
+                fail("unsupported dynamic relocation");
+            if (!symtab || sym->st_shndx == SHN_UNDEF) fail("undefined symbol in a shared image");
+            *at = sym->st_value + r[k].r_addend;
+        }
+    }
+}
+
 static void load_elf(const unsigned char *f, size_t n) {
     const Elf64_Ehdr *eh = (const Elf64_Ehdr *)f;
-    if (eh->e_type != ET_EXEC) fail("the ELF image must be a fixed-address executable");
+    if (eh->e_type != ET_EXEC && eh->e_type != ET_DYN) fail("the ELF image must be an executable or shared object");
     const Elf64_Phdr *ph = (const Elf64_Phdr *)(f + eh->e_phoff);
     for (int i = 0; i < eh->e_phnum; i++) {
         if (ph[i].p_type != PT_LOAD) continue;
@@ -309,8 +348,10 @@ static void load_elf(const unsigned char *f, size_t n) {
         }
         if (ph[i].p_offset + ph[i].p_filesz > n) fail("truncated ELF segment");
         memcpy((void *)ph[i].p_vaddr, f + ph[i].p_offset, ph[i].p_filesz);
-        if (ph[i].p_flags & PF_W) add_writable(ph[i].p_vaddr, ph[i].p_memsz);
     }
+    if (eh->e_type == ET_DYN) relocate_elf(ph, eh->e_phnum);
+    for (int i = 0; i < eh->e_phnum; i++)
+        if (ph[i].p_type == PT_LOAD && (ph[i].p_flags & PF_W)) add_writable(ph[i].p_vaddr, ph[i].p_memsz);
     for (int i = 0; i < eh->e_phnum; i++) {
         if (ph[i].p_type != PT_LOAD || (ph[i].p_flags & PF_W)) continue;
         uint64_t lo = ph[i].p_vaddr & ~0xfffULL, hi = (ph[i].p_vaddr + ph[i].p_memsz + 0xfff) & ~0xfffULL;

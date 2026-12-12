@@ -3,6 +3,7 @@
  * (tools/difftest/difftest.py fast --readable). Each reads back bytes a
  * pointer may have written, so a text that spells one byte as two
  * objects computes another value. */
+/* t1-raw */
 #include "t1corpus.h"
 
 /* 1. A 16-byte store that initialises a structure straddles the address
