@@ -1840,6 +1840,47 @@ def outcome_line(r, fn, o):
                      f"inputs={o['inputs']}", tally, digest])
 
 
+def raw_unstated(extended, raw):
+    """What the unextended pass changes in a text without the extension
+    clause: a finding the extended pass does not have, or an input whose
+    outcome (text and emulator) differs from the extended pass's. An input
+    the native code faults on unextended is no comparison: the code itself
+    rests on the extension there."""
+    def key(r):
+        return (os.path.basename(r["unit"]), r["target"], r["opt"])
+
+    def by_input(lines):
+        inputs = {}
+        for line in lines:
+            parts = line.split(" ")
+            inputs.setdefault(parts[1] if parts[0] == "emulator" else parts[0], []).append(line)
+        return inputs
+
+    base = {key(r): r for r in extended}
+    out = []
+    for r in raw:
+        b = base.get(key(r))
+        if b is None:
+            out.append(f"{' '.join(key(r))}: no extended run")
+            continue
+        where = {k: r[k] for k in ("unit", "target", "opt")}
+        before = {fast_key({**f, **where}) for f in b["findings"]}
+        out += ["finding " + fast_key({**f, **where}) for f in r["findings"]
+                if fast_key({**f, **where}) not in before]
+        for fn, o in r.get("outcomes", {}).items():
+            if o.get("assumes_extension"):
+                continue
+            now = by_input(o["lines"])
+            then = by_input(b.get("outcomes", {}).get(fn, {}).get("lines", []))
+            for inp in sorted(set(now) | set(then)):
+                if any(" native_fault " in line for line in now.get(inp, [])):
+                    continue
+                if sorted(now.get(inp, [])) != sorted(then.get(inp, [])):
+                    out.append(f"{' '.join(key(r))} {fn} input {inp}: {now.get(inp)} vs {then.get(inp)}")
+                    break
+    return sorted(out)
+
+
 def cmd_fast(a):
     """The checked-in fixture images: every finding, every harness limit and
     every function's outcome line must be one known.txt lists, and every
@@ -1847,9 +1888,10 @@ def cmd_fast(a):
     `--readable` view and the list is known-readable.txt. With --raw the
     System V images of the fixtures that ask for it (`/* t1-raw */`) run
     with narrow arguments not extended (`RAW_SYSV`), against known-raw.txt,
-    and a text without the extension clause must have the outcome and the
-    findings the extended pass lists (known.txt): a text that rests on the
-    extension must say so."""
+    and a text without the extension clause must have the findings and, on
+    every input the native code does not fault on, the outcome of the same
+    images run extended: a text that rests on the extension must say so."""
+    global RUNNER_TIMEOUT, RAW_SYSV
     known_path = KNOWN_RAW if a.raw else KNOWN_READABLE if a.readable else KNOWN
     if a.readable:
         os.environ["T1_READABLE"] = "1"
@@ -1863,15 +1905,24 @@ def cmd_fast(a):
     # zword registers every store it opens under its state directory: keep
     # that inside the temporary directory too.
     os.environ["ZWORD_STATE_DIR"] = os.path.join(work, "state")
-    global RUNNER_TIMEOUT
     RUNNER_TIMEOUT = 120
+    extended_results = []
     try:
-        jobs = [(u, t, o, work, a.zword, a.inputs, 1, a.emulate) for u in units
-                for t in (("linux",) if a.raw else ("linux", "windows"))
-                for o in FAST_OPTS + GCC_OPTS + PLT_OPTS if job_image(u, t, o)]
+        def fixture_jobs(where):
+            return [(u, t, o, where, a.zword, a.inputs, 1, a.emulate) for u in units
+                    for t in (("linux",) if a.raw else ("linux", "windows"))
+                    for o in FAST_OPTS + GCC_OPTS + PLT_OPTS if job_image(u, t, o)]
+        jobs = fixture_jobs(work)
         if not jobs:
             print("no fixture images; run `difftest.py fixtures`")
             return 1
+        if a.raw:
+            # The same images with the arguments extended, to compare with.
+            RAW_SYSV = False
+            try:
+                extended_results = run_jobs(fixture_jobs(os.path.join(work, "extended")), a.jobs, quiet=True)
+            finally:
+                RAW_SYSV = True
         results = run_jobs(jobs, a.jobs, quiet=True)
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -1887,22 +1938,7 @@ def cmd_fast(a):
         for fn, o in r.get("outcomes", {}).items():
             got.add(outcome_line(r, fn, o))
     if a.raw:
-        # A finding the extended pass has too (known.txt) is not the
-        # extension's; any other is a text resting on it without saying so.
-        # So is a text without the clause whose outcome on any input differs
-        # from the extended pass's.
-        extended = set()
-        if os.path.exists(KNOWN):
-            extended = {l.strip() for l in open(KNOWN) if l.startswith(("finding ", "outcome "))}
-        unstated = sorted(line for line in got if line.startswith("finding ") and line not in extended)
-        for r in results:
-            for fn, o in r.get("outcomes", {}).items():
-                line = outcome_line(r, fn, o)
-                # Where the native code faults on the unextended input it
-                # relies on the extension itself: nothing to compare.
-                if (not o.get("assumes_extension") and line not in extended
-                        and not any(" native_fault " in l for l in o["lines"])):
-                    unstated.append(line)
+        unstated = raw_unstated(extended_results, results)
         for line in unstated:
             print(f"differs from the extended pass without the extension clause: {line}")
         if unstated and not a.update:
