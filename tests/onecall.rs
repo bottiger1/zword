@@ -8290,6 +8290,38 @@ fn a_pdb_type_of_an_anonymous_class_is_tied_by_its_member_addresses() {
     );
 }
 
+/// `tests/fixtures/class_anon` (see its README), `anon_fold.dll`: two
+/// anonymous-namespace Cells whose `take` the linker folded into one body,
+/// and two Nodes, one's non-virtual `peek` folded with the other's virtual
+/// `pick`. Each folded address is given by both loaded types of the name,
+/// so neither type ties to any class, though only one class's table holds
+/// it.
+#[test]
+fn a_pdb_type_of_an_anonymous_class_whose_code_another_type_shares_is_not_tied() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_anon");
+    let bytes = fs::read(dir.join("anon_fold.dll")).unwrap();
+    let cold = Cold::new("onecall-class-anon-pdb-fold", &bytes);
+    let store = cold.store("store");
+    let pdb = dir.join("anon_fold.pdb");
+    ok(&store, &["import", cold.path.as_str()]);
+    let loaded = ok(
+        &store,
+        &["types-load", &cold.binary_id, pdb.to_str().unwrap()],
+    );
+    assert_ne!(loaded["status"], "failed", "{loaded}");
+    sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+    for name in ["Cell", "Node"] {
+        let tied = format!("// `anonymous namespace'::{name}: the loaded type");
+        assert!(!header.contains(&tied), "{name}: {header}");
+        let shared = format!(
+            "// `anonymous namespace'::{name}: 2 classes of the image have its name, and the \
+             code of a member function of the loaded type"
+        );
+        assert_eq!(header.matches(&shared).count(), 2, "{name}: {header}");
+    }
+}
+
 /// `tests/fixtures/class_speculate` (see its README): code a compiler
 /// inlined from one override behind a test of a vtable slot adds fields
 /// only to a class whose own or base's function that override is.

@@ -2760,9 +2760,11 @@ fn chosen_type(
     // that another unit may define again: only a loaded type whose member
     // functions' code is this class's and no namesake's is chosen.
     //
-    // One of its addresses that is also a namesake's, or a body the
-    // linker folded from two classes' methods, ties it to no class: the
-    // other definition's code may be the one at that address.
+    // One of its addresses that is also a namesake's, that another loaded
+    // type of the name also gives (the linker folded the two types'
+    // methods into one body), or a body the linker folded from two
+    // classes' methods, ties it to no class: the other definition's code
+    // may be the one at that address.
     let namesakes = family.namesakes(class);
     if namesakes.len() > 1 || internal_linkage(class_name) {
         let mine = family.class_addresses(class);
@@ -2771,15 +2773,26 @@ fn chosen_type(
             .filter(|&&other| other != class)
             .flat_map(|&other| family.class_addresses(other))
             .collect();
+        // How many loaded types of the name give each address.
+        let mut given: HashMap<u64, usize> = HashMap::new();
+        for known in &found {
+            let mut seen: HashSet<u64> = HashSet::new();
+            for &address in &known.addresses {
+                if seen.insert(address) {
+                    *given.entry(address).or_default() += 1;
+                }
+            }
+        }
         let mut shared = false;
         let tied: Vec<KnownLayout> = found
             .iter()
             .filter(|known| {
                 let ours = known.addresses.iter().any(|address| mine.contains(address));
-                let theirs = known
-                    .addresses
-                    .iter()
-                    .any(|&address| others.contains(&address) || family.folded(address));
+                let theirs = known.addresses.iter().any(|&address| {
+                    others.contains(&address)
+                        || given.get(&address).is_some_and(|&count| count > 1)
+                        || family.folded(address)
+                });
                 shared |= ours && theirs;
                 ours && !theirs
             })
