@@ -3712,8 +3712,9 @@ impl Image {
     /// (`jmp [rip+slot]`, after an `endbr64` and a `bnd` prefix where the
     /// stub has them), and the slot's `JUMP_SLOT` or `GLOB_DAT` relocation
     /// names a global or weak symbol of default or protected visibility
-    /// the image defines. A local symbol never binds a slot; an undefined
-    /// one binds another module's definition.
+    /// the image defines, other than an indirect function (`STT_GNU_IFUNC`,
+    /// whose value is its resolver). A local symbol never binds a slot; an
+    /// undefined one binds another module's definition.
     pub(crate) fn elf_bound_definition(
         &self,
         slots: &std::collections::HashMap<u64, u64>,
@@ -3786,11 +3787,14 @@ impl Image {
             let raw = symbol.elf_symbol();
             let binding = raw.st_bind();
             let visibility = raw.st_visibility();
-            // STB_GLOBAL, STB_WEAK; STV_DEFAULT, STV_PROTECTED.
+            // STB_GLOBAL, STB_WEAK; STV_DEFAULT, STV_PROTECTED. An
+            // STT_GNU_IFUNC symbol's value is its resolver, not the
+            // function the slot receives.
             if symbol.is_undefined()
                 || symbol.address() == 0
                 || !matches!(binding.0, 1 | 2)
                 || !matches!(visibility.0, 0 | 3)
+                || raw.st_type().0 == 10
             {
                 continue;
             }
