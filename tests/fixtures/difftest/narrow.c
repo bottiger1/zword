@@ -5,6 +5,7 @@
    arguments not extended. */
 /* t1-gcc */
 /* t1-raw */
+/* t1-plt */
 #include "t1corpus.h"
 
 /* t1-types */
