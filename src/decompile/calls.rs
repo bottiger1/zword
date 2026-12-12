@@ -1961,6 +1961,12 @@ pub struct RecoveredCall {
     /// (`pipeline::unknown_float_passthroughs`): the text says so.
     #[serde(skip)]
     pub(crate) float_unshown: bool,
+    /// A call of a function with no known prototype where the integer
+    /// argument register right after those shown still holds what the
+    /// function received, with nothing to say whether the callee reads it
+    /// (`pipeline::unknown_float_passthroughs`): the text says so.
+    #[serde(skip)]
+    pub(crate) integer_unshown: bool,
     /// A stack argument slot the caller wrote less than the whole of (a
     /// 32-bit store into a 64-bit slot) whose callee may read more than
     /// was written: the bytes above the store are whatever the slot held
@@ -5373,6 +5379,7 @@ fn describe(
         variadic: prototype.map(|prototype| prototype.variadic),
         prototyped: prototype.is_some(),
         float_unshown: false,
+        integer_unshown: false,
         narrow_stack,
         stale_stack,
         low_stack,
