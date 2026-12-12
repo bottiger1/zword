@@ -44,3 +44,24 @@ the addresses of their member functions. The PE build is not reproducible
 (`anon_pqr.dll`) and
 `bc4e83ecbdff6838f95efb6000af23f207491325f6853d752fa2b51a00b80eb9`
 (`anon_pqr.pdb`).
+
+## anon_fold.dll and anon_fold.pdb
+
+`build_fold.sh` builds `anon_fold.dll` (x86-64 PE) and its PDB the same
+way, with every unit compiled with `/Zi`, from four units that each define
+their own anonymous-namespace class:
+- `anon_s.cpp` and `anon_t.cpp` each define a `Cell` with different
+  members, whose non-virtual `take` returns the word at 0x10 in both. The
+  linker folds the two `take` bodies into one, which no table holds.
+- `anon_u.cpp` and `anon_v.cpp` each define a `Node`. The non-virtual
+  `peek` of the first and the virtual `pick` of the second both return the
+  word at 0x18, and the linker folds them: the body is in one `Node`'s
+  table but not in the other's.
+
+In both pairs, the PDB gives the folded address for both types of the
+name, so neither type can tie to either class. The PE build is not
+reproducible. SHA-256
+`795fc4c44cd8f1fd7d14baedd666c77c49fe7605be8b5ffbbbd33b421fce61f8`
+(`anon_fold.dll`) and
+`a488e13456cbf7764272d726a3db874b51ddbb972890c026176009c5366d8edd`
+(`anon_fold.pdb`).
