@@ -3046,9 +3046,21 @@ fn float_passthroughs(output: &crate::decompile::pipeline::Output) -> Vec<Option
         .collect()
 }
 
+/// Whether the text says a call may take floating-point arguments the
+/// function received: alone, or in the one line that also says it of
+/// integer arguments.
+fn says_float_unshown(printed: &str) -> bool {
+    printed.contains(
+        "a call of a function with no known prototype may also take floating-point arguments this function received",
+    ) || printed.contains(BOTH_UNSHOWN)
+}
+
+/// The assumes clause for a function whose calls may take both kinds.
+const BOTH_UNSHOWN: &str =
+    "a call of a function with no known prototype may also take arguments this function received";
+
 #[test]
 fn a_call_of_an_unknown_import_may_take_the_received_xmm0_under_system_v() {
-    const CLAUSE: &str = "a call of a function with no known prototype may also take floating-point arguments this function received";
     let decompiled = |effects: Vec<Effect>| native_with(program(effects), "elf", &Unbound(false));
     let reading = |effects: Vec<Effect>| native_with(program(effects), "elf", &Unbound(true));
     // f(a, x) { g(a + 1, x); }: XMM0 still holds what f received, and the
@@ -3061,7 +3073,9 @@ fn a_call_of_an_unknown_import_may_take_the_received_xmm0_under_system_v() {
     ]);
     let printed = text(&output);
     assert!(float_passthroughs(&output).is_empty(), "{printed}");
-    assert!(printed.contains(CLAUSE), "{printed}");
+    assert!(says_float_unshown(&printed), "{printed}");
+    // RSI still holds what f received as well: one line says both.
+    assert!(printed.contains(BOTH_UNSHOWN), "{printed}");
     // f reads XMM0 itself as a number, so it received a float there,
     // which the call may take as well: partial.
     let output = reading(vec![
@@ -3086,7 +3100,7 @@ fn a_call_of_an_unknown_import_may_take_the_received_xmm0_under_system_v() {
     ]);
     let printed = text(&output);
     assert!(float_passthroughs(&output).is_empty(), "{printed}");
-    assert!(!printed.contains(CLAUSE), "{printed}");
+    assert!(!says_float_unshown(&printed), "{printed}");
     // After an earlier call XMM0 no longer holds what the function
     // received: only the first call may take it.
     let output = reading(vec![
@@ -3115,7 +3129,7 @@ fn a_call_of_an_unknown_import_may_take_the_received_xmm0_under_system_v() {
     );
     let printed = text(&output);
     assert!(float_passthroughs(&output).is_empty(), "{printed}");
-    assert!(!printed.contains(CLAUSE), "{printed}");
+    assert!(!says_float_unshown(&printed), "{printed}");
 }
 
 #[test]
@@ -3169,7 +3183,6 @@ impl CalleeSource for UnboundFloats {
 
 #[test]
 fn a_received_float_may_reach_an_unknown_callee_past_xmm0_and_through_a_pointer() {
-    const CLAUSE: &str = "a call of a function with no known prototype may also take floating-point arguments this function received";
     let through_rsi = || Effect::AbiCall {
         target: ControlTarget::Indirect { value: read("rsi") },
         convention: CallConvention::SysvAmd64,
@@ -3207,7 +3220,7 @@ fn a_received_float_may_reach_an_unknown_callee_past_xmm0_and_through_a_pointer(
     );
     let printed = text(&output);
     assert!(float_passthroughs(&output).is_empty(), "{printed}");
-    assert!(printed.contains(CLAUSE), "{printed}");
+    assert!(says_float_unshown(&printed), "{printed}");
     let output = native_with(
         program(vec![
             store(based("rsp", -0x10), read("xmm0")),
@@ -3234,7 +3247,7 @@ fn a_received_float_may_reach_an_unknown_callee_past_xmm0_and_through_a_pointer(
         "elf",
         &NoCallees,
     );
-    assert!(!text(&output).contains(CLAUSE), "{}", text(&output));
+    assert!(!says_float_unshown(&text(&output)), "{}", text(&output));
 }
 
 #[test]
@@ -3552,7 +3565,6 @@ fn a_shift_count_on_one_path_and_the_entry_value_on_the_other_say_nothing_of_xmm
 
 #[test]
 fn a_win64_call_through_a_pointer_may_take_a_received_float() {
-    const CLAUSE: &str = "a call of a function with no known prototype may also take floating-point arguments this function received";
     let through_rax = || Effect::AbiCall {
         target: ControlTarget::Indirect { value: read("rax") },
         convention: CallConvention::MicrosoftX64,
@@ -3593,7 +3605,7 @@ fn a_win64_call_through_a_pointer_may_take_a_received_float() {
     let output = second(0);
     let printed = text(&output);
     assert!(float_passthroughs(&output).is_empty(), "{printed}");
-    assert!(printed.contains(CLAUSE), "{printed}");
+    assert!(says_float_unshown(&printed), "{printed}");
     let output = second(0b10);
     assert_eq!(
         float_passthroughs(&output),
@@ -3645,7 +3657,7 @@ fn a_jump_to_an_unknown_destination_may_take_what_the_function_received() {
     // and R9 still hold what f received.
     let printed = jump(vec![write("rdx", add(read("rdx"), constant(1)))]);
     assert!(printed.contains("(rcx, rdx + 1, ?)"), "{printed}");
-    assert!(printed.contains(CLAUSE), "{printed}");
+    assert!(says_float_unshown(&printed), "{printed}");
     // Every register position set: the stack arguments f received go on
     // with them.
     let printed = jump(vec![
