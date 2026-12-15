@@ -1648,19 +1648,62 @@ fn load_from_disk(directory: &Path, binary_id: &str) -> Result<AnnotationSet> {
     Ok(set)
 }
 
-type Cache = Mutex<HashMap<(PathBuf, String), Arc<AnnotationSet>>>;
+/// What tells a set's directory from one made later at the same path (a
+/// store deleted and made again): its file system node where there is one,
+/// and when it was created, else last changed. Taken before the files are
+/// read, so a directory replaced meanwhile can only cost a reload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirectoryIdentity {
+    #[cfg(unix)]
+    node: (u64, u64),
+    time: Option<std::time::SystemTime>,
+}
+
+impl DirectoryIdentity {
+    fn of(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            #[cfg(unix)]
+            node: (metadata.dev(), metadata.ino()),
+            time: metadata.created().or_else(|_| metadata.modified()).ok(),
+        }
+    }
+}
+
+/// Where a binary's set is, unchecked: for the cache's two lookups only.
+fn set_path(root: &Path, binary_id: &str) -> PathBuf {
+    let mut path = root.to_owned();
+    for name in ["objects", &binary_id[..2], binary_id, "annotations", "v1"] {
+        path.push(name);
+    }
+    path
+}
+
+/// The identity of a set's directory, when it is a directory.
+fn set_identity(path: &Path) -> Option<DirectoryIdentity> {
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|metadata| metadata.is_dir() && !store::is_redirect(metadata))
+        .map(|metadata| DirectoryIdentity::of(&metadata))
+}
+
+type Cache = Mutex<HashMap<(PathBuf, String), (DirectoryIdentity, Arc<AnnotationSet>)>>;
 
 fn cache() -> &'static Cache {
     static CACHE: OnceLock<Cache> = OnceLock::new();
     CACHE.get_or_init(Cache::default)
 }
 
-fn cached(root: &Path, binary_id: &str) -> Option<Arc<AnnotationSet>> {
+/// The set this process holds for a binary, when it was read from the
+/// directory `identity` names.
+fn cached(root: &Path, binary_id: &str, identity: DirectoryIdentity) -> Option<Arc<AnnotationSet>> {
     cache()
         .lock()
         .ok()?
         .get(&(root.to_owned(), binary_id.to_owned()))
-        .cloned()
+        .filter(|(held, _)| *held == identity)
+        .map(|(_, set)| set.clone())
 }
 
 #[cfg(windows)]
@@ -1678,20 +1721,21 @@ fn admit_cached_set(root: &Path, directory: &Path, revision: u64) -> Result<()> 
     Ok(())
 }
 
-fn remember(root: &Path, binary_id: &str, set: &Arc<AnnotationSet>) {
+fn remember(root: &Path, binary_id: &str, identity: DirectoryIdentity, set: &Arc<AnnotationSet>) {
     if let Ok(mut map) = cache().lock() {
         let key = (root.to_owned(), binary_id.to_owned());
-        // Never put an older state over a newer one a racing thread stored.
+        // Never put an older state of the same directory over a newer one
+        // a racing thread stored.
         if map
             .get(&key)
-            .is_some_and(|known| known.revision >= set.revision)
+            .is_some_and(|(held, known)| *held == identity && known.revision >= set.revision)
         {
             return;
         }
         if map.len() >= MAX_CACHED_SETS && !map.contains_key(&key) {
             map.clear();
         }
-        map.insert(key, set.clone());
+        map.insert(key, (identity, set.clone()));
     }
 }
 
@@ -1704,26 +1748,22 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Arc<AnnotationSet>> {
     // directory and the next revision is not published: two lookups. Any
     // other state (and every read of a file) goes through the checked
     // directory walk below.
-    if let Some(known) = cached(root, &binary_id) {
-        store::validate_binary_id(&binary_id)?;
-        let mut path = root.to_owned();
-        for name in ["objects", &binary_id[..2], &binary_id, "annotations", "v1"] {
-            path.push(name);
-        }
-        if fs::symlink_metadata(&path)
-            .is_ok_and(|metadata| metadata.is_dir() && !store::is_redirect(&metadata))
-            && fs::symlink_metadata(log_path(&path, known.revision + 1))
-                .is_err_and(|error| error.kind() == ErrorKind::NotFound)
-        {
-            #[cfg(windows)]
-            admit_cached_set(root, &path, known.revision)?;
-            return Ok(known);
-        }
+    store::validate_binary_id(&binary_id)?;
+    let path = set_path(root, &binary_id);
+    if let Some(identity) = set_identity(&path)
+        && let Some(known) = cached(root, &binary_id, identity)
+        && fs::symlink_metadata(log_path(&path, known.revision + 1))
+            .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+    {
+        #[cfg(windows)]
+        admit_cached_set(root, &path, known.revision)?;
+        return Ok(known);
     }
     let Some(directory) = set_directory(root, &binary_id, false)? else {
         return Ok(empty());
     };
-    let set = match cached(root, &binary_id) {
+    let identity = DirectoryIdentity::of(&fs::symlink_metadata(&directory)?);
+    let set = match cached(root, &binary_id, identity) {
         Some(known) => {
             #[cfg(windows)]
             admit_cached_set(root, &directory, known.revision)?;
@@ -1740,7 +1780,7 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Arc<AnnotationSet>> {
         None => load_from_disk(&directory, &binary_id)?,
     };
     let set = Arc::new(set);
-    remember(root, &binary_id, &set);
+    remember(root, &binary_id, identity, &set);
     Ok(set)
 }
 
@@ -2168,6 +2208,8 @@ pub fn apply_at(
     );
     let mut directory = None;
     for _ in 0..MAX_PUBLISH_ATTEMPTS {
+        // The directory `current` comes from, taken before it is read.
+        let read_from = set_identity(&set_path(root, &binary_id));
         let current = load(root, &binary_id)?;
         if let Some(expected) = options.expected_revision
             && expected != current.revision
@@ -2213,6 +2255,7 @@ pub fn apply_at(
                 set_directory(root, &binary_id, true)?.context("creating the annotation set")?,
             ),
         };
+        let written_to = DirectoryIdentity::of(&fs::symlink_metadata(directory)?);
         // Framed in place: a large revision is not copied.
         let mut body = body;
         let digest = format!("{:x}", Sha256::digest(&body));
@@ -2224,7 +2267,11 @@ pub fn apply_at(
             continue;
         }
         let next = Arc::new(staged.next);
-        remember(root, &binary_id, &next);
+        // Held only when the revision went to the directory `current` was
+        // read from (or to a new one, over no annotations).
+        if read_from.map_or(current.revision == 0, |read_from| read_from == written_to) {
+            remember(root, &binary_id, written_to, &next);
+        }
         if revision % SNAPSHOT_INTERVAL == 0 {
             write_snapshot(directory, &binary_id, &next);
         }

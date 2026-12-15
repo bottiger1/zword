@@ -607,3 +607,51 @@ fn keys_and_structure_values_an_export_prints_are_plain_when_written() {
     assert!(validate_value("interop.struct", &json!({"kind": "x\ny"})).is_ok());
     assert_eq!(fresh(root, &binary_id).len(), 4);
 }
+
+#[test]
+fn a_store_deleted_and_made_again_at_its_path_is_read_afresh() {
+    let (scratch, binary_id) = store("annot-recreated");
+    let root = &scratch.0;
+    let name = |set: &AnnotationSet| set.function_name(0x400100).map(str::to_owned);
+    let write = |edit: Edit| {
+        applied_revision(apply_at(root, &binary_id, &[edit], &options("agent-1"), 1_000).unwrap())
+    };
+    let set_name = |value: &str| Edit::set(FUNCTION_NAME, address_key(0x400100), value);
+    // Everything in the store removed and the binary imported again: every
+    // directory under the root is made anew.
+    let remake = || {
+        for entry in fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                fs::remove_dir_all(&path).unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+        }
+        assert_eq!(import_fixture(root, &fixtures::elf64()), binary_id);
+    };
+    assert_eq!(write(set_name("first_store")), 1);
+    assert_eq!(
+        name(&load(root, &binary_id).unwrap()).as_deref(),
+        Some("first_store")
+    );
+    // The same path, a new store at the same revision: its own name.
+    remake();
+    assert_eq!(write(set_name("second_store")), 1);
+    let set = load(root, &binary_id).unwrap();
+    assert_eq!(name(&set).as_deref(), Some("second_store"));
+    // A new store past the revision held, whose revisions name no
+    // function: its own entries only, not the old set's with the new
+    // revisions replayed over it.
+    remake();
+    assert_eq!(write(Edit::set(NOTE, "first", "one")), 1);
+    assert_eq!(write(Edit::set(NOTE, "second", "two")), 2);
+    let set = load(root, &binary_id).unwrap();
+    assert_eq!((set.revision(), set.len()), (2, 2));
+    assert_eq!(name(&set), None);
+    assert_eq!(set.len(), fresh(root, &binary_id).len());
+    // A new store with no annotations at all.
+    remake();
+    let set = load(root, &binary_id).unwrap();
+    assert_eq!((set.revision(), set.len()), (0, 0));
+}
