@@ -15,8 +15,6 @@ use super::{
 };
 use crate::image::Image;
 
-/// Shifts listed, most pairs first.
-pub(crate) const MAX_SHIFTS: usize = 64;
 /// Pairs named per shift.
 const MAX_EXAMPLES: usize = 5;
 /// Bytes of one function decoded for its operands.
@@ -89,19 +87,25 @@ fn is_stack(register: Register) -> bool {
     )
 }
 
-fn is_immediate(kind: OpKind) -> bool {
-    matches!(
-        kind,
-        OpKind::Immediate8
-            | OpKind::Immediate8_2nd
-            | OpKind::Immediate16
-            | OpKind::Immediate32
-            | OpKind::Immediate64
-            | OpKind::Immediate8to16
-            | OpKind::Immediate8to32
-            | OpKind::Immediate8to64
-            | OpKind::Immediate32to64
-    )
+/// The bits of the operand an immediate is used at, `None` for an
+/// operand that is not an immediate.
+fn immediate_bits(kind: OpKind) -> Option<u32> {
+    match kind {
+        OpKind::Immediate8 | OpKind::Immediate8_2nd => Some(8),
+        OpKind::Immediate16 | OpKind::Immediate8to16 => Some(16),
+        OpKind::Immediate32 | OpKind::Immediate8to32 => Some(32),
+        OpKind::Immediate64 | OpKind::Immediate8to64 | OpKind::Immediate32to64 => Some(64),
+        _ => None,
+    }
+}
+
+/// An immediate as a signed value of its operand's width, so one change
+/// reads the same whichever encoding gives it (`mov eax, -8` and
+/// `add eax, -8` both read -8).
+fn signed_immediate(instruction: &Instruction, operand: u32, bits: u32) -> i64 {
+    let value = instruction.immediate(operand);
+    let unused = 64 - bits;
+    ((value << unused) as i64) >> unused
 }
 
 /// The operands that differ between two instructions of the same shape,
@@ -142,8 +146,11 @@ fn moved(old: &Instruction, new: &Instruction) -> Vec<(Kind, i64, i64)> {
                 };
                 out.push((kind, from, to.wrapping_sub(from)));
             }
-        } else if is_immediate(left) {
-            let (from, to) = (old.immediate(operand) as i64, new.immediate(operand) as i64);
+        } else if let Some(bits) = immediate_bits(left) {
+            let (from, to) = (
+                signed_immediate(old, operand, bits),
+                signed_immediate(new, operand, bits),
+            );
             if from != to {
                 out.push((Kind::Immediate, from, to.wrapping_sub(from)));
             }
@@ -151,6 +158,9 @@ fn moved(old: &Instruction, new: &Instruction) -> Vec<(Kind, i64, i64)> {
     }
     out
 }
+
+/// One row per shift, with the pair indexes it names as examples.
+pub(crate) type Rows = Vec<(Value, Vec<u32>)>;
 
 /// The shifts among `pairs` (changed pairs, by index), most pairs first:
 /// each names the kind, the amount, how many pairs and instructions it
@@ -161,7 +171,7 @@ pub(crate) fn shifts(
     pairs: &[(u32, &Pair)],
     old: (&Image, &Features),
     new: (&Image, &Features),
-) -> Option<(Vec<(Value, Vec<u32>)>, usize)> {
+) -> Option<(Rows, usize)> {
     let Isa::X86 { bits } = isa else {
         return None;
     };
@@ -211,7 +221,6 @@ pub(crate) fn shifts(
     };
     let rows = rows
         .into_iter()
-        .take(MAX_SHIFTS)
         .map(|((kind, delta), moved)| {
             let examples: Vec<u32> = moved.pairs.iter().take(MAX_EXAMPLES).copied().collect();
             (

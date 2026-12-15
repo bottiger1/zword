@@ -782,7 +782,7 @@ impl Context<'_> {
             reply["filters"]["changed_pairs_before_filters"] = json!(self.total_before_filters());
         }
         reply["note"] = json!(
-            "Each row is one change of an operand among changed pairs whose instructions are the same in kind and order (changes operands): a displacement from a register (member_offset), the slot of a call or jump through memory (call_slot), a stack displacement (stack_offset) or an immediate, moved by delta. pairs counts the pairs with at least one such change; a pair can be in several rows. A member_offset or call_slot row with many pairs is usually one change to a structure or class; old_from and old_to bound the old values that moved. Pairs whose instruction counts differ are not read."
+            "Each row is one change of an operand among changed pairs whose instructions are the same in kind and order (changes operands): a displacement from a register (member_offset, which includes an addend lea computes), the slot of a call or jump through memory (call_slot), a stack displacement (stack_offset) or an immediate (read as a signed value of its operand's width), moved by delta. Every row is listed, most pairs first, paged by offset and limit. pairs counts the pairs with at least one such change; a pair can be in several rows. A member_offset or call_slot row with many pairs is usually one change to a structure or class; old_from and old_to bound the old values that moved. Pairs whose instruction counts differ are not read."
         );
         Ok(reply)
     }

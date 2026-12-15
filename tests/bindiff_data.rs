@@ -1397,6 +1397,64 @@ fn a_name_several_functions_carry_is_neither_recorded_nor_used_to_leave_rows_out
 }
 
 #[test]
+fn every_shift_is_listed_and_paged_and_immediates_read_at_their_width() {
+    let scratch = Scratch::new("bindiff-data-shifts-many");
+    let store = scratch.0.join("store");
+    let (base, new) = (
+        fixture("shifts_many_base.so"),
+        fixture("shifts_many_new.so"),
+    );
+    // 70 constants changed by 1..70, a member and a table slot moved by 8,
+    // an lea addend moved by 0x10, and a 32-bit -8 changed to 8: 73 rows.
+    let mut rows = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page = zword(
+            &store,
+            &[
+                "diff",
+                &base,
+                &new,
+                "--view",
+                "shifts",
+                "--limit",
+                "50",
+                "--offset",
+                &offset.to_string(),
+            ],
+        );
+        assert_eq!(page["total"], 73, "{page}");
+        rows.extend(
+            page["rows"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{page}"))
+                .clone(),
+        );
+        match page["next_offset"].as_u64() {
+            Some(next) => offset = next as usize,
+            None => break,
+        }
+    }
+    assert_eq!(rows.len(), 73);
+    let row = |kind: &str, delta: &str| -> &Value {
+        rows.iter()
+            .find(|row| row["kind"] == kind && row["delta"] == delta)
+            .unwrap_or_else(|| panic!("no {kind} {delta} in {rows:?}"))
+    };
+    assert_eq!(row("member_offset", "0x8")["pairs"], 12);
+    assert_eq!(row("call_slot", "0x8")["pairs"], 6);
+    assert_eq!(row("member_offset", "0x10")["pairs"], 1);
+    for delta in 1..=70 {
+        row("immediate", &format!("{delta:#x}"));
+    }
+    // `mov eax, -8` to `mov eax, 8` is a change of 16, the same row as the
+    // constant that grew by 16.
+    let sixteen = row("immediate", "0x10");
+    assert_eq!(sixteen["pairs"], 2, "{sixteen}");
+    assert_eq!(sixteen["old_from"], "-0x8", "{sixteen}");
+}
+
+#[test]
 fn one_member_added_to_a_structure_is_one_shift_over_every_reader() {
     let scratch = Scratch::new("bindiff-data-shifts");
     let store = scratch.0.join("store");

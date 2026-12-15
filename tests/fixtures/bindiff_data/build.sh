@@ -111,3 +111,8 @@ for e in base field; do
   zig cc -target x86_64-linux-none -O2 -fno-inline -fPIE -pie -nostdlib -ffreestanding -g0 -fno-sanitize=all \
     -Wl,--build-id=none -DEDIT_$e -o shifts_O2_$e.elf shifts.c
 done
+# shifts_many.c: more distinct shifts than one page, and 32-bit constants
+# that cross zero (gcc).
+for e in base new; do D=""; [ $e = new ] && D="-DEDIT_new"
+  gcc -O2 -fPIC -shared -fcf-protection=none -Wl,--build-id=none $D -o shifts_many_$e.so shifts_many.c
+done
