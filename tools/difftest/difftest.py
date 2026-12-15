@@ -928,6 +928,33 @@ def sysv_float_icalls(body):
     return "".join(out)
 
 
+def ms_float_icalls(body):
+    """Microsoft x64: the words of `zr_icall`s marked floating-point
+    (`T1FM_float 360.0f`) are the register's bits, not the value converted
+    to an integer."""
+    out, at = [], 0
+    for m in re.finditer(r"\bzr_icall\(", body):
+        if m.start() < at:
+            continue
+        close = zt.matching(body, m.end() - 1)
+        parts = zt.split_args(body[m.end():close])
+        if len(parts) != 3:
+            continue
+        array = parts[2].strip()
+        brace = array.find("{")
+        if not array.startswith("(zr_u64[])") or brace < 0:
+            continue
+        words = [w.strip() for w in zt.split_args(array[brace + 1:zt.matching(array, brace)])]
+        if not any(MARK.match(w) for w in words):
+            continue
+        words = [f"(zr_u64)T1_BITS({MARK.sub('', w)})" if MARK.match(w) else w for w in words]
+        out.append(body[at:m.start()])
+        out.append(f"zr_icall({parts[0].strip()}, {parts[1].strip()}, (zr_u64[]){{{', '.join(words)}}})")
+        at = close + 1
+    out.append(body[at:])
+    return "".join(out)
+
+
 def translate(text, proto, target, index, protos, syms, renames=None, types=None):
     """zword's text of one function as a C unit defining t1w_<index>; also
     the notes on harness rules it needed. `types` are the declarations of a
@@ -1067,6 +1094,8 @@ def translate(text, proto, target, index, protos, syms, renames=None, types=None
         # System V passes the arguments the text marks floating-point in
         # XMM registers, in order after the integer ones.
         body = sysv_float_icalls(zt.rewrite_indirect(body))
+    else:
+        body = ms_float_icalls(zt.rewrite_indirect(body))
     body = re.sub(r"\bT1FM_\w+\s+", "", body)
     body = zt.rewrite_indirect(body)
     # Image names used as values: functions and data are their addresses.
