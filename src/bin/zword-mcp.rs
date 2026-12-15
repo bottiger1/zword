@@ -5110,12 +5110,13 @@ impl Zword {
                     "{tool}|{id}|{}|{}|{}",
                     memo.as_deref().unwrap_or(""),
                     cache_tag(&retry(id)),
-                    // A new annotation revision is a new answer.
-                    zword::annotations::revision(&state.store, id).unwrap_or(u64::MAX)
+                    // A new annotation revision is a new answer, and so is
+                    // a store made again at the same path.
+                    zword::annotations::generation(&state.store, id)
                 ) + &format!(
                     "|{}",
                     // So is a new revision of applied library signatures.
-                    zword::libsig::stored::revision(&state.store, id).unwrap_or(u64::MAX)
+                    zword::libsig::stored::generation(&state.store, id)
                 ),
             ),
             _ => None,

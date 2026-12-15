@@ -33,7 +33,7 @@ use super::{
     format::{self, MAX_SET_BYTES, SigSet},
     matcher::{Counts, LoadedSet, MatchRow},
 };
-use crate::store::{self, trust};
+use crate::store::{self, DirectoryIdentity, trust};
 
 pub const APPLIED_FORMAT: &str = "zword-libsig-applied";
 /// Version 2 adds exact matches; a version 1 document, from before them,
@@ -122,6 +122,9 @@ pub struct Applied {
     pub doc: AppliedDoc,
     by_address: HashMap<u64, usize>,
     by_name: HashMap<String, Vec<u64>>,
+    /// The directory it was read from: a store made again at the same
+    /// path has the same revisions but another directory.
+    identity: Option<DirectoryIdentity>,
 }
 
 impl Applied {
@@ -143,11 +146,17 @@ impl Applied {
             doc,
             by_address,
             by_name,
+            identity: None,
         }
     }
 
     pub fn revision(&self) -> u64 {
         self.doc.revision
+    }
+
+    /// The identity of the directory it was read from.
+    pub(crate) fn identity(&self) -> Option<DirectoryIdentity> {
+        self.identity
     }
 
     pub fn is_empty(&self) -> bool {
@@ -546,12 +555,31 @@ pub fn revision(root: &Path, binary_id: &str) -> Result<u64> {
     Ok(revisions(&directory)?.last().copied().unwrap_or(0))
 }
 
+/// What a cache of answers that read a binary's applied matches is keyed
+/// by: their revision and the identity of their directory, which a store
+/// made again at the same path does not share at the same revision.
+pub fn generation(root: &Path, binary_id: &str) -> String {
+    match applied_directory(root, binary_id, false) {
+        Ok(None) => "0".to_owned(),
+        Ok(Some(directory)) => {
+            let identity = DirectoryIdentity::at(&directory);
+            match revisions(&directory) {
+                Ok(all) => format!("{}@{identity:?}", all.last().copied().unwrap_or(0)),
+                Err(_) => "unreadable".to_owned(),
+            }
+        }
+        Err(_) => "unreadable".to_owned(),
+    }
+}
+
 /// The binary's current applied matches, `None` when it has none.
 pub fn load(root: &Path, binary_id: &str) -> Result<Option<Arc<Applied>>> {
     let binary_id = binary_id.to_ascii_lowercase();
     let Some(directory) = applied_directory(root, &binary_id, false)? else {
         return Ok(None);
     };
+    // Taken before anything in it is read.
+    let identity = DirectoryIdentity::of(&fs::symlink_metadata(&directory)?);
     let Some(&current) = revisions(&directory)?.last() else {
         return Ok(None);
     };
@@ -564,6 +592,7 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Option<Arc<Applied>>> {
         .ok()
         .and_then(|map| map.get(&key).cloned())
         && known.revision() == current
+        && known.identity == Some(identity)
     {
         return Ok(Some(known));
     }
@@ -592,7 +621,10 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Option<Arc<Applied>>> {
         path.display()
     );
     ensure!(doc.matches.len() <= MAX_ROWS, "too many rows");
-    let applied = Arc::new(Applied::new(doc));
+    let applied = Arc::new(Applied {
+        identity: Some(identity),
+        ..Applied::new(doc)
+    });
     if let Ok(mut map) = applied_cache().lock() {
         if map.len() >= 64 && !map.contains_key(&key) {
             map.clear();
@@ -644,6 +676,74 @@ mod tests {
         damaged[2] ^= 1;
         assert!(unframed(&damaged).is_err());
         assert!(unframed(&bytes[..10]).is_err());
+    }
+
+    #[test]
+    fn a_store_made_again_at_its_path_is_read_afresh() -> Result<()> {
+        use crate::strings::{fixtures, import_fixture};
+        let scratch = fixtures::Scratch::new("libsig-remade");
+        let root = &scratch.0;
+        let binary_id = import_fixture(root, &fixtures::elf64());
+        let doc = |name: &str| -> Result<AppliedDoc> {
+            let row: MatchRow = serde_json::from_value(serde_json::json!({
+                "address": "0x1000", "status": "matched", "name": name,
+                "confidence": "high", "score": 100, "solid_bytes": 64, "length": 64,
+                "references": {"recorded": 0, "confirmed": 0, "unknown": 0},
+                "set": "libc", "version": "1", "set_id": "set", "shown": true,
+            }))?;
+            Ok(AppliedDoc {
+                format: APPLIED_FORMAT.to_owned(),
+                version: APPLIED_VERSION,
+                binary_id: binary_id.clone(),
+                revision: 0,
+                time_ms: 0,
+                sets: Vec::new(),
+                function_index: name.to_owned(),
+                complete: true,
+                counts: Counts::default(),
+                matches: vec![row],
+            })
+        };
+        // Everything in the store removed and the binary imported again.
+        let remake = || -> Result<()> {
+            for entry in fs::read_dir(root)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    fs::remove_dir_all(&path)?;
+                } else {
+                    fs::remove_file(&path)?;
+                }
+            }
+            ensure!(import_fixture(root, &fixtures::elf64()) == binary_id);
+            Ok(())
+        };
+        let index = |root: &Path| -> Result<String> {
+            Ok(load(root, &binary_id)?
+                .context("applied")?
+                .doc
+                .function_index
+                .clone())
+        };
+        let signatures =
+            |root: &Path| crate::decompile::callees::library_signature_digest(root, &binary_id);
+        assert_eq!(save(root, &binary_id, doc("first_store")?)?, 1);
+        assert_eq!(index(root)?, "first_store");
+        let first = signatures(root);
+        assert!(first.is_some());
+        let first_generation = generation(root, &binary_id);
+        // The same path, a new store at the same revision: its own matches.
+        remake()?;
+        assert_eq!(save(root, &binary_id, doc("second_store")?)?, 1);
+        assert_eq!(index(root)?, "second_store");
+        let second = signatures(root);
+        assert!(second.is_some());
+        assert_ne!(second, first);
+        assert_ne!(generation(root, &binary_id), first_generation);
+        // A new store with none.
+        remake()?;
+        assert!(load(root, &binary_id)?.is_none());
+        assert_eq!(signatures(root), None);
+        Ok(())
     }
 
     #[cfg(windows)]

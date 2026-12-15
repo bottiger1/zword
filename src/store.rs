@@ -1306,6 +1306,39 @@ pub(crate) fn snapshot_matches(
     Ok(matches)
 }
 
+/// What tells a directory from one made later at the same path (a store
+/// deleted and made again): its file system node where there is one, and
+/// when it was created, else last changed. A cache of what was read from a
+/// directory takes it before reading, so a directory replaced meanwhile
+/// can only cost a reload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct DirectoryIdentity {
+    #[cfg(unix)]
+    node: (u64, u64),
+    time: Option<SystemTime>,
+}
+
+impl DirectoryIdentity {
+    pub(crate) fn of(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            #[cfg(unix)]
+            node: (metadata.dev(), metadata.ino()),
+            time: metadata.created().or_else(|_| metadata.modified()).ok(),
+        }
+    }
+
+    /// The identity of the directory at `path`, when it is a directory and
+    /// not a redirect.
+    pub(crate) fn at(path: &Path) -> Option<Self> {
+        fs::symlink_metadata(path)
+            .ok()
+            .filter(|metadata| metadata.is_dir() && !is_redirect(metadata))
+            .map(|metadata| Self::of(&metadata))
+    }
+}
+
 pub(crate) fn is_redirect(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {

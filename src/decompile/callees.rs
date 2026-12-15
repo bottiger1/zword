@@ -139,12 +139,25 @@ pub fn library_signature_digest(root: &Path, binary_id: &str) -> Option<String> 
     let applied = crate::libsig::stored::load(root, binary_id)
         .ok()
         .flatten()?;
-    type Digests = Mutex<HashMap<(PathBuf, String, u64), Option<String>>>;
+    // Keyed by the directory the matches were read from too: a store made
+    // again at the same path has the same revisions.
+    type Digests = Mutex<
+        HashMap<
+            (
+                PathBuf,
+                String,
+                u64,
+                Option<crate::store::DirectoryIdentity>,
+            ),
+            Option<String>,
+        >,
+    >;
     static DIGESTS: OnceLock<Digests> = OnceLock::new();
     let key = (
         root.to_path_buf(),
         binary_id.to_ascii_lowercase(),
         applied.revision(),
+        applied.identity(),
     );
     let digests = DIGESTS.get_or_init(Default::default);
     if let Some(known) = digests
@@ -4425,11 +4438,13 @@ pub fn for_binary(root: &Path, binary_id: &str, image: Option<&Image>) -> Arc<Ca
     // Keyed by store and binary: one process (the MCP server, a test run)
     // may hold several stores.
     // The revision of the binary's applied library signatures is part of
-    // the key: applying or clearing them names other starts.
+    // the key: applying or clearing them names other starts. So is their
+    // directory: a store made again at the same path has the same
+    // revisions.
     let key = format!(
         "{}\0{binary_id}\0{}",
         root.display(),
-        crate::libsig::stored::revision(root, binary_id).unwrap_or(0)
+        crate::libsig::stored::generation(root, binary_id)
     );
     let slot: Slot = {
         let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());

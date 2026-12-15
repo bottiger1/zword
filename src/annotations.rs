@@ -48,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::store;
+use crate::store::{self, DirectoryIdentity};
 
 #[cfg(windows)]
 use crate::windows_path_trust::windows_profile;
@@ -1648,29 +1648,6 @@ fn load_from_disk(directory: &Path, binary_id: &str) -> Result<AnnotationSet> {
     Ok(set)
 }
 
-/// What tells a set's directory from one made later at the same path (a
-/// store deleted and made again): its file system node where there is one,
-/// and when it was created, else last changed. Taken before the files are
-/// read, so a directory replaced meanwhile can only cost a reload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DirectoryIdentity {
-    #[cfg(unix)]
-    node: (u64, u64),
-    time: Option<std::time::SystemTime>,
-}
-
-impl DirectoryIdentity {
-    fn of(metadata: &fs::Metadata) -> Self {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Self {
-            #[cfg(unix)]
-            node: (metadata.dev(), metadata.ino()),
-            time: metadata.created().or_else(|_| metadata.modified()).ok(),
-        }
-    }
-}
-
 /// Where a binary's set is, unchecked: for the cache's two lookups only.
 fn set_path(root: &Path, binary_id: &str) -> PathBuf {
     let mut path = root.to_owned();
@@ -1682,10 +1659,7 @@ fn set_path(root: &Path, binary_id: &str) -> PathBuf {
 
 /// The identity of a set's directory, when it is a directory.
 fn set_identity(path: &Path) -> Option<DirectoryIdentity> {
-    fs::symlink_metadata(path)
-        .ok()
-        .filter(|metadata| metadata.is_dir() && !store::is_redirect(metadata))
-        .map(|metadata| DirectoryIdentity::of(&metadata))
+    DirectoryIdentity::at(path)
 }
 
 type Cache = Mutex<HashMap<(PathBuf, String), (DirectoryIdentity, Arc<AnnotationSet>)>>;
@@ -1792,6 +1766,21 @@ fn empty() -> Arc<AnnotationSet> {
 /// The change counter of a binary's annotations: 0 when it has none.
 pub fn revision(root: &Path, binary_id: &str) -> Result<u64> {
     Ok(load(root, binary_id)?.revision())
+}
+
+/// What a cache of answers that read a binary's annotations is keyed by:
+/// their revision and the identity of their directory, which a store made
+/// again at the same path does not share at the same revision.
+pub fn generation(root: &Path, binary_id: &str) -> String {
+    let binary_id = binary_id.to_ascii_lowercase();
+    if store::validate_binary_id(&binary_id).is_err() {
+        return "none".to_owned();
+    }
+    let identity = set_identity(&set_path(root, &binary_id));
+    match revision(root, &binary_id) {
+        Ok(revision) => format!("{revision}@{identity:?}"),
+        Err(_) => "unreadable".to_owned(),
+    }
 }
 
 /// Whether a key is plain text: letters, digits and printable ASCII other
