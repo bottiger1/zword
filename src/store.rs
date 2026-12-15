@@ -263,34 +263,36 @@ impl ImportRootAnchor {
                     );
                     return Ok(resolved);
                 }
-                Err(error) => match {
+                Err(error) => {
                     after_failed_open();
-                    fs::symlink_metadata(store_root)
-                } {
-                    // Another request (a preview staging its copy) created
-                    // the store between the open and this check: open it
-                    // again.
-                    Ok(_) if retry == 0 => continue,
-                    Err(missing) if missing.kind() == ErrorKind::NotFound => {
-                        ensure!(retry == 0, "snapshot store disappeared during import retry");
-                        let resolved = self.resolve(requested, false, true, None)?;
-                        after_missing_resolution();
-                        match fs::symlink_metadata(store_root) {
-                            Err(error) if error.kind() == ErrorKind::NotFound => {
-                                return Ok(resolved);
-                            }
-                            Ok(_) => {
-                                drop(resolved);
-                                continue;
-                            }
-                            Err(error) => {
-                                return Err(error)
-                                    .context("rechecking the store root after import resolution");
+                    let present = fs::symlink_metadata(store_root);
+                    match present {
+                        // Another request (a preview staging its copy) created
+                        // the store between the open and this check: open it
+                        // again.
+                        Ok(_) if retry == 0 => continue,
+                        Err(missing) if missing.kind() == ErrorKind::NotFound => {
+                            ensure!(retry == 0, "snapshot store disappeared during import retry");
+                            let resolved = self.resolve(requested, false, true, None)?;
+                            after_missing_resolution();
+                            match fs::symlink_metadata(store_root) {
+                                Err(error) if error.kind() == ErrorKind::NotFound => {
+                                    return Ok(resolved);
+                                }
+                                Ok(_) => {
+                                    drop(resolved);
+                                    continue;
+                                }
+                                Err(error) => {
+                                    return Err(error).context(
+                                        "rechecking the store root after import resolution",
+                                    );
+                                }
                             }
                         }
+                        _ => return Err(error.context("opening the store root to exclude it")),
                     }
-                    _ => return Err(error.context("opening the store root to exclude it")),
-                },
+                }
             }
         }
         #[cfg(not(target_os = "macos"))]
