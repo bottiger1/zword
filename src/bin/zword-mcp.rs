@@ -1385,7 +1385,9 @@ struct State {
     jvm_sweep_runner: Mutex<Option<(SweepKey, Arc<jvm_sweep::Runner>)>>,
     dex_sweep_runner: Mutex<Option<(SweepKey, Arc<dex_sweep::Runner>)>>,
     dex_sweep_jobs: Mutex<HashMap<SweepKey, Arc<DexSweepJob>>>,
-    semantic_cache: Mutex<HashMap<String, decomp_store::SavedDecompilation>>,
+    /// Decompilations of pinned graphs, by graph pin and the generation of
+    /// what names their calls ([`names_generation`]).
+    semantic_cache: Mutex<HashMap<(String, String), decomp_store::SavedDecompilation>>,
     sweep_runners: Mutex<HashMap<SweepKey, Arc<sweep::SweepRunner>>>,
     /// Size of the sweep worker pool: the most threads one sweep job uses.
     sweep_limit: usize,
@@ -2213,12 +2215,13 @@ impl State {
         address: u64,
         graph_artifact_id: &str,
     ) -> Result<Option<decomp_store::SavedDecompilation>> {
+        let generation = names_generation(&self.store, binary_id);
         let cache = self
             .semantic_cache
             .lock()
             .map_err(|_| anyhow::anyhow!("semantic cache lock poisoned"))?;
         Ok(cache
-            .get(graph_artifact_id)
+            .get(&(graph_artifact_id.to_owned(), generation))
             .filter(|saved| saved.binary_id == binary_id && saved.address == address)
             .cloned())
     }
@@ -9354,6 +9357,10 @@ impl Zword {
             },
             None,
             move |state, _| {
+                // Read before the names are: a text rendered with names
+                // applied meanwhile is filed under the older generation,
+                // which no later request asks for.
+                let generation = names_generation(&state.store, &id);
                 if let Some(saved) = state.semantic_cache_hit(&id, address, &graph_id)? {
                     return semantic_summary(&saved, true);
                 }
@@ -9369,7 +9376,7 @@ impl Zword {
                         if cache.len() >= MAX_SEMANTIC_CACHE_ENTRIES {
                             cache.clear();
                         }
-                        cache.insert(graph_id, saved);
+                        cache.insert((graph_id, generation), saved);
                     }
                     return Ok(result);
                 }
@@ -9392,7 +9399,7 @@ impl Zword {
                     if cache.len() >= MAX_SEMANTIC_CACHE_ENTRIES {
                         cache.clear();
                     }
-                    cache.insert(graph_id, saved);
+                    cache.insert((graph_id, generation), saved);
                 }
                 Ok(result)
             },
@@ -15062,6 +15069,18 @@ fn saved_summary(saved: store::SavedFunction, cached: bool) -> Result<Value> {
     }))
 }
 
+/// What a decompilation's call names are read from, as the answer caches
+/// key it: the revisions of the binary's annotations and applied library
+/// signatures, with the identity of their directories (a store made again
+/// at the same path does not share them).
+fn names_generation(store: &Path, binary_id: &str) -> String {
+    format!(
+        "{}|{}",
+        zword::annotations::generation(store, binary_id),
+        zword::libsig::stored::generation(store, binary_id)
+    )
+}
+
 fn semantic_summary(saved: &decomp_store::SavedDecompilation, cached: bool) -> Result<Value> {
     let mut result = serde_json::to_value(saved)?;
     encode_addresses(&mut result);
@@ -18348,6 +18367,74 @@ mod tests {
             .context("expected pinned page object")?
             .remove("line_token_layout");
         assert_eq!(structured(tool_page(false, wide).await), with_tokens);
+        Ok(())
+    }
+
+    /// A pinned graph's decompilation kept in memory is served again only
+    /// while the names its calls were read from stay the same: library
+    /// signatures applied since are a new text, rendered with them.
+    #[tokio::test]
+    async fn a_pinned_decompilation_is_not_served_from_memory_after_signatures_change() -> Result<()>
+    {
+        use zword::libsig::{
+            matcher::{Counts, MatchRow},
+            stored::{APPLIED_FORMAT, APPLIED_VERSION, AppliedDoc},
+        };
+        let (root, binary_id) = tiny_snapshot("pinned-signatures")?;
+        let service = test_service_with_store(root.clone());
+        let graph = structured(
+            service
+                .analyze_function(Parameters(AnalyzeRequest {
+                    binary_id: binary_id.clone(),
+                    address: "0x1000".to_owned(),
+                    max_instructions: None,
+                    max_blocks: None,
+                }))
+                .await,
+        );
+        let graph_id = graph["artifact_id"]
+            .as_str()
+            .context("graph ID")?
+            .to_owned();
+        let decompile = || {
+            service.decompile_function(Parameters(DecompileRequest {
+                binary_id: binary_id.clone(),
+                address: "0x1000".to_owned(),
+                graph_artifact_id: graph_id.clone(),
+            }))
+        };
+        let first = structured(decompile().await);
+        assert_eq!(first["cached"], false, "{first}");
+        let again = structured(decompile().await);
+        assert_eq!(again["cached"], true, "{again}");
+        let row: MatchRow = serde_json::from_value(json!({
+            "address": "0x1000", "status": "matched", "name": "memcpy",
+            "confidence": "high", "score": 100, "solid_bytes": 64, "length": 64,
+            "references": {"recorded": 0, "confirmed": 0, "unknown": 0},
+            "set": "libc", "version": "1", "set_id": "set", "shown": true,
+        }))?;
+        zword::libsig::stored::save(
+            &root,
+            &binary_id,
+            AppliedDoc {
+                format: APPLIED_FORMAT.to_owned(),
+                version: APPLIED_VERSION,
+                binary_id: binary_id.clone(),
+                revision: 0,
+                time_ms: 0,
+                sets: Vec::new(),
+                function_index: "index".to_owned(),
+                complete: true,
+                counts: Counts::default(),
+                matches: vec![row],
+            },
+        )?;
+        let after = structured(decompile().await);
+        assert_eq!(
+            after["cached"], false,
+            "a text from before the signatures was served: {after}"
+        );
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 
