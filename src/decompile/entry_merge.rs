@@ -30,6 +30,10 @@ use crate::ssa::Variable;
 /// leaves alone).
 pub(crate) const MEANINGLESS: [&str; 3] = ["rax", "r10", "r11"];
 
+/// Values followed back to tell whether the field a mask is combined with
+/// is computed from the masked entry value.
+const MAX_DERIVED: usize = 256;
+
 /// The registers the convention passes nothing in and does not preserve,
 /// whose entry value a partial write may keep bits of.
 fn meaningless(convention: Option<CallConvention>) -> &'static [&'static str] {
@@ -102,11 +106,31 @@ pub fn run(function: &mut Function, convention: Option<CallConvention>) -> bool 
             .iter()
             .any(|&field| mask & all == all & !((1u128 << field) - 1))
     };
+    // Whether `value` is computed from `entry` (or may be: past
+    // MAX_DERIVED values followed, it counts as computed from it).
+    let derived = |value: ValueId, entry: ValueId| {
+        let mut seen = std::collections::HashSet::new();
+        let mut work = vec![value];
+        while let Some(id) = work.pop() {
+            if id == entry || seen.len() > MAX_DERIVED {
+                return true;
+            }
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(value) = function.values.get(id as usize) {
+                value.op.for_each_operand(|operand| work.push(operand));
+            }
+        }
+        false
+    };
     // Whether `reader` keeps bits of `entry` around a partial write: an
     // `Insert` of another value into it, or a mask that clears a low field
-    // of it whose result every reader combines (`|`) with another value,
-    // the field the code writes. A mask read alone (`rax & 0xff`) is a
-    // read of the entry value.
+    // of it whose result every reader combines (`|`) with a value not
+    // computed from the entry value, the field the code writes, where
+    // neither the mask nor the combination is returned or passed on. A
+    // mask read alone (`rax & 0xff`), or two masks of it combined, read
+    // the entry value.
     let merges = |reader: ValueId, entry: ValueId| match function.values[reader as usize].op {
         Op::Insert { into, v, .. } => into == entry && v != entry,
         Op::Bin(BinaryOp::And, a, b) => {
@@ -122,11 +146,17 @@ pub fn run(function: &mut Function, convention: Option<CallConvention>) -> bool 
                 && !passed[reader as usize]
                 && !readers[reader as usize].is_empty()
                 && readers[reader as usize].iter().all(|&combined| {
-                    matches!(
-                        function.values[combined as usize].op,
-                        Op::Bin(BinaryOp::Or, x, y)
-                            if (x == reader) != (y == reader) && x != entry && y != entry
-                    )
+                    let Op::Bin(BinaryOp::Or, x, y) = function.values[combined as usize].op else {
+                        return false;
+                    };
+                    let field = match (x == reader, y == reader) {
+                        (true, false) => y,
+                        (false, true) => x,
+                        _ => return false,
+                    };
+                    !ended[combined as usize]
+                        && !passed[combined as usize]
+                        && !derived(field, entry)
                 })
         }
         _ => false,
