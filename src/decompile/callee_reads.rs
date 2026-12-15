@@ -446,8 +446,9 @@ pub fn body_reads(
     if !variadic {
         let (saves, handed) = register_saves(function, convention, &stored, &bit_of);
         result.stack_handed = handed;
+        let spills = variadic_home_spills(function, convention, &stored);
         for &(store, value) in &stored {
-            if !save_area.contains(&store) && !saves.contains(&store) {
+            if !save_area.contains(&store) && !saves.contains(&store) && !spills.contains(&store) {
                 mark(value, &mut used, &mut work);
             }
         }
@@ -1038,6 +1039,93 @@ fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32, [u
         }
     }
     ((loaded & !stored) | fresh, stored, wide)
+}
+
+/// The stores among `stored` that spill the variable arguments of a
+/// Microsoft x64 variadic function into the home space for `va_start`:
+/// the address of a home slot escapes (into a call, a store, an exit),
+/// that slot and every one above it receive their own register's entry
+/// value, and nothing loads any of those slots at a fixed offset, so
+/// every later access goes through the pointer. The registers are then
+/// what a caller passes or not; the spills are no evidence that the
+/// function reads them. A slot loaded directly (`&param` of a fixed
+/// parameter, a spill reloaded) keeps every spill a read.
+fn variadic_home_spills(
+    function: &Function,
+    convention: CallConvention,
+    stored: &[(ValueId, ValueId)],
+) -> Vec<ValueId> {
+    const HOME: i64 = 8;
+    const SLOT: i64 = 8;
+    if convention != CallConvention::MicrosoftX64 || stored.is_empty() {
+        return Vec::new();
+    }
+    let registers = argument_registers(convention);
+    let var_root = |var: usize| match function.vars.get(var).map(|var| &var.variable) {
+        Some(Variable::Register { root }) => Some(root.as_str()),
+        _ => None,
+    };
+    let Some(sp) = stack_pointer(convention)
+        .and_then(|root| (0..function.vars.len()).find(|&var| var_root(var) == Some(root)))
+    else {
+        return Vec::new();
+    };
+    let offsets = entry_offsets(function, sp);
+    let offset_of = |id: ValueId| offsets.get(id as usize).copied().flatten();
+    let home_end = HOME + SLOT * registers.len() as i64;
+    let in_home = |offset: i64| (HOME..home_end).contains(&offset);
+    // The lowest home address that escapes: an operand of anything but a
+    // load's or store's address, or an offset computed from it.
+    let mut escaped: Option<i64> = None;
+    let mut escape = |id: ValueId| {
+        if let Some(offset) = offset_of(id).filter(|offset| in_home(*offset)) {
+            escaped = Some(escaped.map_or(offset, |known| known.min(offset)));
+        }
+    };
+    for (id, value) in function.values.iter().enumerate() {
+        match &value.op {
+            Op::Load { .. } => {}
+            Op::Store { v, .. } => escape(*v),
+            Op::Bin(..) | Op::Phi { .. } if offset_of(id as ValueId).is_some() => {}
+            op => op.for_each_operand(&mut escape),
+        }
+    }
+    for block in &function.blocks {
+        block.term.for_each_operand(&mut escape);
+    }
+    let Some(first) = escaped.filter(|offset| (offset - HOME) % SLOT == 0) else {
+        return Vec::new();
+    };
+    // Every slot from the escaped one up holds its own register's spill.
+    let mut spills = Vec::new();
+    let mut offset = first;
+    while offset < home_end {
+        let index = ((offset - HOME) / SLOT) as usize;
+        let spill = stored.iter().find(|&&(store, value)| {
+            matches!(
+                function.values.get(store as usize).map(|v| &v.op),
+                Some(Op::Store { addr, .. }) if offset_of(*addr) == Some(offset)
+            ) && function.value(value).bits == 64
+                && matches!(
+                    function.values.get(value as usize).map(|v| &v.op),
+                    Some(Op::LiveIn(var)) if var_root(usize::from(*var)) == Some(registers[index])
+                )
+        });
+        let Some(&(store, _)) = spill else {
+            return Vec::new();
+        };
+        spills.push(store);
+        offset += SLOT;
+    }
+    // Nothing reads the area at a fixed offset.
+    let direct = function.values.iter().any(|value| {
+        matches!(&value.op, Op::Load { addr, .. }
+        if offset_of(*addr).is_some_and(|offset| {
+            let bytes = i64::from(value.bits.div_ceil(8)).max(1);
+            offset < home_end && first < offset + bytes
+        }))
+    });
+    if direct { Vec::new() } else { spills }
 }
 
 /// The stores among `stored` that save an argument register's entry value

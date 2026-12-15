@@ -10551,6 +10551,56 @@ fn a_register_handed_on_to_a_known_function_is_its_argument() {
     assert!(says_may_take(&up), "{up}");
 }
 
+/// `tests/fixtures/msvariadic` (see its README): a Microsoft x64 variadic
+/// function spills the registers past its fixed parameters to the home
+/// space for `va_start`; the spills are no reads, so a caller passes only
+/// the arguments it sets, not the registers it received.
+#[test]
+fn a_microsoft_variadic_callee_takes_only_the_arguments_its_caller_sets() {
+    let bytes =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/msvariadic/va.dll"))
+            .unwrap();
+    let cold = Cold::new("onecall-msvariadic", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    let text = |name: &str| {
+        let row = rows
+            .iter()
+            .find(|row| {
+                row.2.lines().any(|line| {
+                    !line.starts_with(' ')
+                        && line.contains(&format!(" {name}("))
+                        && line.ends_with('{')
+                })
+            })
+            .unwrap_or_else(|| panic!("no {name}"));
+        assert_eq!(row.1, "complete", "{name}: {}", row.2);
+        row.2.clone()
+    };
+    for (name, header, call) in [
+        ("c_one", "c_one(uint64_t rcx) {", "v_sum(1, rcx)"),
+        (
+            "c_two",
+            "c_two(uint64_t rcx, uint64_t rdx) {",
+            "v_sum(2, rcx, rdx)",
+        ),
+        (
+            "c_buf",
+            "c_buf(uint64_t rcx, uint64_t rdx) {",
+            "v_buf(rcx, 1, rdx)",
+        ),
+        (
+            "c_fixed",
+            "c_fixed(uint64_t rcx) {",
+            "fixed_addr(rcx, 2, 3, 4)",
+        ),
+    ] {
+        let text = text(name);
+        assert!(text.contains(header), "{text}");
+        assert!(text.contains(call), "{text}");
+        assert!(!text.contains('?'), "{text}");
+    }
+}
+
 /// `tests/fixtures/handon` review probes (see its README): a push whose
 /// slot's address goes to a callee is no save, so the pushed register is
 /// read; a callee's reads with a gap, or that skip RDI, still give the

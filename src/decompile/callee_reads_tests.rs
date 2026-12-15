@@ -238,6 +238,46 @@ fn the_low_bits_a_body_wrote_are_no_read_of_the_register() {
 }
 
 #[test]
+fn a_microsoft_variadic_prologue_spilling_its_variable_arguments_is_not_a_read_of_them() {
+    // printf(fmt, ...) as MSVC compiles it: RDX, R8 and R9 spilled to
+    // their home slots, va_start's pointer (entry RSP + 0x10) stored to a
+    // local, the format in RCX read. The variable arguments are not.
+    let spills = |rest: Vec<Effect>, va: i64| {
+        let mut effects = vec![
+            store(based("rsp", 0x10), read("rdx")),
+            store(based("rsp", 0x18), read("r8")),
+            store(based("rsp", 0x20), read("r9")),
+            store(based("rsp", -8), add(read("rsp"), constant(va as u64))),
+            write("rax", load(based("rcx", 0))),
+        ];
+        effects.extend(rest);
+        effects.push(ret());
+        program(effects)
+    };
+    assert_eq!(
+        reads(&spills(vec![], 0x10), CallConvention::MicrosoftX64).direct,
+        0b1
+    );
+    // vprintf-style f(buf, fmt, ...): va_start at R8's slot; RDX's spill
+    // below it stays a read.
+    assert_eq!(
+        reads(&spills(vec![], 0x18), CallConvention::MicrosoftX64).direct,
+        0b11
+    );
+    // A slot also loaded at its fixed offset is a parameter after all.
+    let direct = spills(vec![write("rdx", load(based("rsp", 0x20)))], 0x10);
+    assert_eq!(reads(&direct, CallConvention::MicrosoftX64).direct, 0b1111);
+    // No address escapes: the spills are reads.
+    let ir = program(vec![
+        store(based("rsp", 0x10), read("rdx")),
+        store(based("rsp", 0x18), read("r8")),
+        store(based("rsp", 0x20), read("r9")),
+        ret(),
+    ]);
+    assert_eq!(reads(&ir, CallConvention::MicrosoftX64).direct, 0b1110);
+}
+
+#[test]
 fn a_register_saved_only_to_be_restored_is_not_read() {
     // push rdx; ... mov rdx, [slot]; ret: RDX is preserved, not read.
     let ir = program(vec![
