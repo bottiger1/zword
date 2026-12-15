@@ -23,9 +23,12 @@
 //! zero, and simplification folds the merges it was part of. One of which
 //! some bit is demanded stays as it is. Every value takes part, including
 //! values nothing reads any more, so the demand is an over-approximation.
+//! Where a return does not list XMM0, the register may still hold the
+//! result there: every value as wide as XMM0 is observed whole.
 
-use super::hir::{Class, Function, Op, ValueId};
+use super::hir::{Class, Function, Op, RetLoc, Terminator, ValueId, VarId};
 use crate::ir::BinaryOp;
+use crate::ssa::Variable;
 
 /// Rounds of demand propagation over the function at most; joins around
 /// loops settle in a few.
@@ -60,7 +63,7 @@ pub fn run(function: &mut Function) -> bool {
         return false;
     }
     // Not settled within the bound: change nothing.
-    let Some(demand) = demands(function, &[]) else {
+    let Some(demand) = demands(function, &unlisted_results(function)) else {
         return false;
     };
     let mut replaced = false;
@@ -75,6 +78,38 @@ pub fn run(function: &mut Function) -> bool {
         }
     }
     replaced
+}
+
+/// The values a return may leave the result in without listing it: a
+/// return or tail call that does not list XMM0 may still leave the result
+/// there (the header's "RAX, or XMM0 ..."), and which value XMM0 holds at
+/// it is not recorded, so every value as wide as XMM0 is one. Empty where
+/// every exit lists XMM0 or there is none.
+pub(crate) fn unlisted_results(function: &Function) -> Vec<ValueId> {
+    let Some(xmm0) = function
+        .vars
+        .iter()
+        .position(|var| matches!(&var.variable, Variable::Register { root } if root == "xmm0"))
+        .map(|position| position as VarId)
+    else {
+        return Vec::new();
+    };
+    let unlisted = function.blocks.iter().any(|block| match &block.term {
+        Terminator::Return { values, .. } | Terminator::TailCall { values, .. } => {
+            !values.iter().any(|&(loc, _)| loc == RetLoc::Vector(xmm0))
+        }
+        _ => false,
+    });
+    if !unlisted {
+        return Vec::new();
+    }
+    let bits = function.vars[usize::from(xmm0)].bits;
+    (0..function.values.len() as ValueId)
+        .filter(|&id| {
+            let value = &function.values[id as usize];
+            value.class == Class::Int && value.bits == bits
+        })
+        .collect()
 }
 
 /// The bits of every value its readers demand, by value, starting from

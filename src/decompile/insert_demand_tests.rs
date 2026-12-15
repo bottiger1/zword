@@ -159,3 +159,54 @@ fn a_merge_passed_to_a_call_keeps_the_callers_bits() {
     let shown = text(&output);
     assert!(shown.contains(MERGE), "{shown}");
 }
+
+/// RBX saved; on two paths a setcc into BL and a double written over the
+/// low half of XMM0 (`movsd xmm0, [m]`); then BL stored, the double moved
+/// to RAX and RBX restored before the return. The return lists RAX only,
+/// yet XMM0 may be the result there.
+fn double_over_xmm0() -> FunctionIr {
+    let double = |address: u64| Effect::Write {
+        destination: location("xmm0", 0, 64),
+        value: load(absolute(address)),
+        zero_extend_upper: false,
+    };
+    function(vec![
+        block(
+            0,
+            &[3, 0x20],
+            vec![
+                store(absolute(SAVE), read("rbx")),
+                compare(read("rcx"), constant(5)),
+                branch(0x20, Some("e")),
+            ],
+        ),
+        block(
+            3,
+            &[0x30],
+            vec![set_low_byte("rbx", 0), double(0x6000), branch(0x30, None)],
+        ),
+        block(
+            0x20,
+            &[0x30],
+            vec![set_low_byte("rbx", 1), double(0x6008), branch(0x30, None)],
+        ),
+        block(0x30, &[], {
+            let mut end = low_byte_stored();
+            end.push(write("rax", read_bits("xmm0", 64)));
+            restored(end)
+        }),
+    ])
+}
+
+#[test]
+fn a_merge_over_xmm0_a_return_may_leave_as_its_result_keeps_the_callers_bits() {
+    let ir = double_over_xmm0();
+    let output = run(&ir, Some(side("pe", "x86_64")));
+    let shown = text(&output);
+    eprintln!("{shown}");
+    // XMM0's upper half at the return is still the caller's.
+    assert!(shown.contains("xmm0"), "{shown}");
+    // BL's merge is read as its byte all the same.
+    assert!(!shown.contains(MERGE), "{shown}");
+    assert_eq!(check_traces("double over xmm0", &ir, &output), 6);
+}

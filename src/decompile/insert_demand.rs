@@ -19,6 +19,8 @@
 //! comparisons, addresses and every operation the demand does not know
 //! demand their values whole, and so do the registers a landing pad starts
 //! with (`CallSite::preserved`): a merge any of them reads whole stays.
+//! Where a return does not list XMM0, the register may still hold the
+//! result there, so every value as wide as XMM0 is observed whole too.
 
 use super::condense_demand;
 use super::hir::{Class, Function, Op, Terminator, ValueId};
@@ -72,6 +74,8 @@ pub fn run(function: &mut Function) -> bool {
             whole.extend(site.preserved.iter().map(|arg| arg.value));
         }
     }
+    // XMM0 at a return that does not list it.
+    whole.extend(condense_demand::unlisted_results(function));
     let candidates: Vec<ValueId> = (0..count as ValueId)
         .filter(|&id| {
             let value = &function.values[id as usize];
