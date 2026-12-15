@@ -512,6 +512,31 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// Whether two values are equal wherever both are computed: one value,
+    /// equal constants of one width, or the same bits of one value. Value
+    /// numbering merges the last only while it keeps a few candidates for a
+    /// computation (`MAX_CANDIDATES`); `xor r32, r32` on many paths reads
+    /// the register as more pairs than that. Unlike `same`, the two need
+    /// not be computed where the other is, so a rule may not put one in
+    /// place of the other: it may only fold what it computes from both.
+    pub fn equal(&mut self, a: ValueId, b: ValueId) -> bool {
+        if self.same(a, b) {
+            return true;
+        }
+        let (a, b) = (self.find(a), self.find(b));
+        let (left, right) = (
+            &self.function.values[a as usize],
+            &self.function.values[b as usize],
+        );
+        match (&left.op, &right.op) {
+            (Op::Extract { lo: from, v: x }, Op::Extract { lo: to, v: y }) => {
+                let (from, to, x, y, bits) = (*from, *to, *x, *y, left.bits == right.bits);
+                bits && from == to && self.find(x) == self.find(y)
+            }
+            _ => false,
+        }
+    }
+
     pub fn variable(&self, variable: &Variable) -> Option<VarId> {
         self.function
             .vars

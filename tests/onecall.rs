@@ -10257,6 +10257,32 @@ fn every_register_a_text_reads_as_it_was_entered_with_is_declared() {
 }
 
 #[test]
+fn a_register_zeroed_by_xor_on_many_paths_is_zero_on_each() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/zero_idiom");
+    let cold = Cold::new(
+        "onecall-zero-idiom",
+        &fs::read(dir.join("zero.dll")).unwrap(),
+    );
+    let rows = sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let fill = rows
+        .iter()
+        .map(|(_, _, text, _)| text.as_str())
+        .find(|text| text.contains(" fill("))
+        .unwrap_or_else(|| panic!("{rows:?}"));
+    // Six paths, none before another, each zero R10D with
+    // `xor r10d, r10d`: every one stores 0.
+    for field in [
+        "field_4", "field_8", "field_c", "field_10", "field_14", "field_18",
+    ] {
+        assert!(fill.contains(&format!("rdx->{field} = 0;")), "{fill}");
+    }
+    assert!(!fill.contains("r10"), "{fill}");
+    // AL ^ AH reads two parts of one register, which are not equal.
+    assert!(fill.contains("r9 >> 8"), "{fill}");
+    assert!(!fill.contains("rdx->field_40 = 0;"), "{fill}");
+}
+
+#[test]
 fn the_stack_pointer_a_text_shows_is_declared_as_the_one_it_was_entered_with() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/undeclared");
     let stack = "rsp is the stack pointer this code is entered with";

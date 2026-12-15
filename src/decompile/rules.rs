@@ -589,8 +589,14 @@ fn same_operands(cx: &mut Cx<'_>, v: ValueId, wanted: BinaryOp) -> Option<ValueI
     (op == wanted && cx.same(a, b)).then_some(a)
 }
 
+/// Whether `v` is an `op` of two equal values (`Cx::equal`).
+fn equal_operands(cx: &mut Cx<'_>, v: ValueId, wanted: BinaryOp) -> Option<()> {
+    let (op, a, b) = cx.bin(v)?;
+    (op == wanted && cx.equal(a, b)).then_some(())
+}
+
 fn sub_self(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
-    same_operands(cx, v, BinaryOp::Subtract)?;
+    equal_operands(cx, v, BinaryOp::Subtract)?;
     Some(Action::Rewrite(Op::constant(0)))
 }
 
@@ -624,7 +630,7 @@ fn add_add_constant(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
 }
 
 fn xor_self(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
-    same_operands(cx, v, BinaryOp::Xor)?;
+    equal_operands(cx, v, BinaryOp::Xor)?;
     Some(Action::Rewrite(Op::constant(0)))
 }
 
