@@ -1840,6 +1840,8 @@ impl Machine {
                     staged.controls.push(Control::Trap)
                 }
                 X86SystemOp::Breakpoint | X86SystemOp::Halt => {}
+                // A fence changes nothing one thread sees.
+                X86SystemOp::MemoryFence | X86SystemOp::LoadFence | X86SystemOp::StoreFence => {}
                 // The bounded opaque effect the lifter pairs with SYSCALL
                 // lists every location the system call may change.
                 X86SystemOp::Syscall => {}

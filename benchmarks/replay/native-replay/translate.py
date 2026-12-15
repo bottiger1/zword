@@ -529,12 +529,14 @@ def zword_is_effect(name):
 # The atomic operations zword prints for x86 locked instructions: the GNU C
 # builtins, and the Microsoft intrinsics include/zword.h defines.
 ZW_ATOMIC = re.compile(r"(__atomic_\w+|__sync_\w+|_Interlocked\w+|__faststorefence)$")
+# The SSE fence intrinsics an x86 text prints for MFENCE, LFENCE and SFENCE.
+ZW_FENCE = re.compile(r"_mm_([lms]fence)$")
 
 
 def zword_is_intrinsic(name):
     """zword spells every operation without a C operator as `__name`; an
     import or symbol that happens to start with two underscores is a call."""
-    return bool(ZW_ATOMIC.match(name)) or name.startswith("__") and (
+    return bool(ZW_ATOMIC.match(name) or ZW_FENCE.match(name)) or name.startswith("__") and (
         name in ZW_STOPS or name == "__u128" or name.startswith(("__float_", "__result_"))
         or zword_is_effect(name)
         or bool(ZW_VALUE_OPS.match(name)) or any(f[0].match(name) for f in ZW_FAMILIES))
@@ -923,6 +925,9 @@ def zword_unit(lines, abi, resolve, exits, jumps_via_rax=lambda name: False, kee
                 pass  # rewritten to zw_effect, or a condition family
             elif ZW_ATOMIC.match(ident):
                 pass  # the compiler's builtin, or zword.h's
+            elif ZW_FENCE.match(ident):
+                # The compiler's builtin under the intrinsic.
+                prelude.append(f"#define {ident}() __builtin_ia32_{ZW_FENCE.match(ident).group(1)}()")
             else:
                 prelude.append(f"#define {ident}(...) (zr_stop(\"intrinsic {ident[2:]}\"), (zw_u128)0)")
         elif re.match(r"(unknown|undefined)_\w+$", ident):

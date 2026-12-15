@@ -94,6 +94,11 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
         Hlt => return system(X86SystemOp::Halt),
         Cpuid => return system(X86SystemOp::Cpuid),
         Rdtsc => return system(X86SystemOp::Rdtsc),
+        // The fences are operations of their own: the text shows the
+        // ordering they enforce.
+        Mfence => return system(X86SystemOp::MemoryFence),
+        Lfence => return system(X86SystemOp::LoadFence),
+        Sfence => return system(X86SystemOp::StoreFence),
         _ => {}
     }
     if instruction.flow_control() != FlowControl::Next {
@@ -264,9 +269,10 @@ fn lift_core(instruction: &Instruction) -> Option<Vec<Effect>> {
             right: Value::Constant { value: 0, bits: 8 },
             bits: 8,
         }]),
-        // These hints and fences change no register, flag or memory state.
-        Pause | Lfence | Sfence | Mfence | Prefetch | Prefetchnta | Prefetcht0 | Prefetcht1
-        | Prefetcht2 | Prefetchw => Some(vec![Effect::Nop]),
+        // These hints change no register, flag or memory state.
+        Pause | Prefetch | Prefetchnta | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchw => {
+            Some(vec![Effect::Nop])
+        }
         Bts | Btr | Btc if instruction.has_lock_prefix() => {
             x86_integer_bits::lift_with_any_prefix(instruction).map(|(_, effects)| effects)
         }
@@ -1807,6 +1813,9 @@ mod tests {
             (&[0x0f, 0xa2], X86SystemOp::Cpuid),
             (&[0x0f, 0x31], X86SystemOp::Rdtsc),
             (&[0xf4], X86SystemOp::Halt),
+            (&[0x0f, 0xae, 0xf0], X86SystemOp::MemoryFence),
+            (&[0x0f, 0xae, 0xe8], X86SystemOp::LoadFence),
+            (&[0x0f, 0xae, 0xf8], X86SystemOp::StoreFence),
         ] {
             assert_eq!(exact(bytes), [Effect::X86System { op }]);
             assert_eq!(lift_at(bytes, PRE_CORE).status, LiftStatus::Opaque);

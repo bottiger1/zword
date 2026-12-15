@@ -1447,7 +1447,10 @@ fn x86_core_access(
             X86SystemOp::Breakpoint
             | X86SystemOp::UndefinedOpcode
             | X86SystemOp::Halt
-            | X86SystemOp::FastFail => {}
+            | X86SystemOp::FastFail
+            | X86SystemOp::MemoryFence
+            | X86SystemOp::LoadFence
+            | X86SystemOp::StoreFence => {}
         },
         _ => {}
     }

@@ -9704,6 +9704,82 @@ fn locked_instructions_print_as_atomic_builtins() {
     }
 }
 
+/// `tests/fixtures/difftest/fences.c`: an MFENCE, LFENCE or SFENCE prints
+/// as the builtin of the image's compiler (the sequentially consistent
+/// thread fence for MFENCE on ELF, the SSE intrinsics otherwise), between
+/// the memory accesses it orders.
+#[test]
+fn explicit_fences_print_as_builtins() {
+    for (file, pe) in [
+        ("fences.O2.elf", false),
+        ("fences.gO2.elf", false),
+        ("fences.O2.dll", true),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/difftest")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-fences-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        let text = |name: &str| {
+            let row = rows
+                .iter()
+                .find(|row| row.2.contains(&format!(" {name}(")))
+                .unwrap_or_else(|| panic!("{file}: no {name}"));
+            assert_eq!(row.1, "complete", "{file} {name}: {}", row.2);
+            row.2.clone()
+        };
+        let mfence = if pe {
+            "    _mm_mfence();"
+        } else {
+            "    __atomic_thread_fence(__ATOMIC_SEQ_CST);"
+        };
+        // Each fence lies after the access before it in the source and
+        // before the one after it.
+        for (name, fence, before, after) in [
+            ("f_mfence", mfence, "field_0 = ", "field_8"),
+            ("f_lfence", "    _mm_lfence();", "field_0", "field_8"),
+            (
+                "f_sfence",
+                "    _mm_sfence();",
+                "field_0 = ",
+                "field_10 = 1",
+            ),
+        ] {
+            let text = text(name);
+            let at = text
+                .find(fence)
+                .unwrap_or_else(|| panic!("{file} {name}: {text}"));
+            assert_eq!(text.matches(fence).count(), 1, "{file} {name}: {text}");
+            assert!(
+                text.find(before).is_some_and(|access| access < at),
+                "{file} {name}: {text}"
+            );
+            assert!(
+                text.rfind(after).is_some_and(|access| access > at),
+                "{file} {name}: {text}"
+            );
+        }
+        // The thread fence prints as the builtin of the instruction the
+        // compiler chose (GCC's locked OR of the stack leaves the function
+        // partial, as it did before fences printed); a fence in a loop is
+        // kept.
+        let seq_cst = &rows
+            .iter()
+            .find(|row| row.2.contains(" f_seq_cst("))
+            .unwrap_or_else(|| panic!("{file}: no f_seq_cst"))
+            .2;
+        assert!(
+            seq_cst.contains(mfence) || pe && seq_cst.contains("    __faststorefence();"),
+            "{file}: {seq_cst}"
+        );
+        let poll = text("f_poll");
+        assert!(poll.contains("_mm_lfence();"), "{file}: {poll}");
+    }
+}
+
 /// `tests/fixtures/difftest/atomicuse.c`: where an atomic operation's
 /// new value or the flags of its result feed later code, the operation's
 /// result (the old value) is assigned and those readers compute from it:

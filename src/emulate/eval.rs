@@ -1183,18 +1183,26 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 repeat,
             } => self.string(*op, *element_bits, *repeat)?,
             Effect::X86System { op } => {
-                return Err(match op {
+                let stop = match op {
                     X86SystemOp::Syscall
                     | X86SystemOp::LinuxSystemCall
-                    | X86SystemOp::WindowsSystemCall => Stop::SystemCall(format!("{op:?}")),
+                    | X86SystemOp::WindowsSystemCall => Some(Stop::SystemCall(format!("{op:?}"))),
                     X86SystemOp::Breakpoint
                     | X86SystemOp::UndefinedOpcode
                     | X86SystemOp::Halt
-                    | X86SystemOp::FastFail => Stop::Trap(format!("{op:?}")),
-                    X86SystemOp::Cpuid | X86SystemOp::Rdtsc => Stop::Unmodeled(format!(
+                    | X86SystemOp::FastFail => Some(Stop::Trap(format!("{op:?}"))),
+                    X86SystemOp::Cpuid | X86SystemOp::Rdtsc => Some(Stop::Unmodeled(format!(
                         "{op:?}: the processor's identity and clock do not exist in the emulator"
-                    )),
-                });
+                    ))),
+                    // A fence orders memory accesses: one thread sees no
+                    // change.
+                    X86SystemOp::MemoryFence | X86SystemOp::LoadFence | X86SystemOp::StoreFence => {
+                        None
+                    }
+                };
+                if let Some(stop) = stop {
+                    return Err(stop);
+                }
             }
             Effect::X86Float {
                 op,

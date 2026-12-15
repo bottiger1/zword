@@ -2269,6 +2269,9 @@ impl<S: Sink> Lower<'_, S> {
                     | X86SystemOp::LinuxSystemCall
                     | X86SystemOp::Breakpoint
                     | X86SystemOp::Halt
+                    | X86SystemOp::MemoryFence
+                    | X86SystemOp::LoadFence
+                    | X86SystemOp::StoreFence
             } | Effect::Aarch64System { .. }
         );
         let name = self.sink.intrinsic(|| IntrinsicDef::Effect {
@@ -3318,6 +3321,12 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                     segment: segment.to_owned(),
                 }));
                 writes.extend([Variable::Flags, Variable::Memory]);
+            }
+            // A fence changes no memory, but memory accesses stay on their
+            // side of it: it reads and writes memory as itself.
+            X86SystemOp::MemoryFence | X86SystemOp::LoadFence | X86SystemOp::StoreFence => {
+                reads.insert(Variable::Memory);
+                writes.push(Variable::Memory);
             }
             X86SystemOp::Breakpoint
             | X86SystemOp::UndefinedOpcode

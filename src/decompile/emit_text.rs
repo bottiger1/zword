@@ -3741,6 +3741,30 @@ impl Printer<'_> {
                 printer.cast(line, *bind, domain.type_name());
             }
         };
+        // A fence as the builtin the image's compiler compiles to it: for
+        // MFENCE the sequentially consistent thread fence of GCC and clang
+        // (which a locked `or` of the stack also prints as) or MSVC's
+        // `_mm_mfence`; LFENCE and SFENCE come only from their SSE
+        // intrinsics.
+        if let Effect::X86System { op } = effect.as_ref() {
+            let msvc = self.summary.convention == Some(crate::ir::CallConvention::MicrosoftX64);
+            let fence = match op {
+                crate::ir::X86SystemOp::MemoryFence if !msvc => {
+                    Some(("__atomic_thread_fence", "__ATOMIC_SEQ_CST"))
+                }
+                crate::ir::X86SystemOp::MemoryFence => Some(("_mm_mfence", "")),
+                crate::ir::X86SystemOp::LoadFence => Some(("_mm_lfence", "")),
+                crate::ir::X86SystemOp::StoreFence => Some(("_mm_sfence", "")),
+                _ => None,
+            };
+            if let Some((fence, order)) = fence {
+                self.token(line, fence, TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                line.text.push_str(order);
+                line.text.push(')');
+                return;
+            }
+        }
         if results.is_empty() && self.inline_memory(line, id, effect, reads, args) {
             return;
         }

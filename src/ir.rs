@@ -2800,6 +2800,16 @@ pub enum X86SystemOp {
     /// documented convention, an assumption about the kernel (on FreeBSD
     /// RDX may also hold a second result).
     LinuxSystemCall,
+    /// MFENCE: every load and store before it is globally visible before
+    /// any load or store after it. It changes no register, flag or memory;
+    /// memory accesses stay on their side of it.
+    MemoryFence,
+    /// LFENCE: every instruction before it completes before any after it
+    /// starts. It changes no register, flag or memory.
+    LoadFence,
+    /// SFENCE: every store before it is globally visible before any store
+    /// after it. It changes no register, flag or memory.
+    StoreFence,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

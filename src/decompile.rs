@@ -1406,6 +1406,9 @@ fn render_instructions(
                         )
                     }
                     X86SystemOp::Rdtsc => expression.x86_outputs(2, "x86_rdtsc()".to_owned()),
+                    X86SystemOp::MemoryFence => "_mm_mfence();".to_owned(),
+                    X86SystemOp::LoadFence => "_mm_lfence();".to_owned(),
+                    X86SystemOp::StoreFence => "_mm_sfence();".to_owned(),
                     // IR schema 33 only, which the legacy renderer never reads.
                     X86SystemOp::FastFail
                     | X86SystemOp::WindowsSystemCall
