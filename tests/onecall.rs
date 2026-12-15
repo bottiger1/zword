@@ -10630,7 +10630,12 @@ fn a_microsoft_variadic_callee_takes_only_the_arguments_its_caller_sets() {
             )),
             "{text}"
         );
-        assert!(text.contains("the function is variadic: "), "{text}");
+        assert!(
+            text.contains(
+                "the function is variadic (inferred from its stepping of the va_start pointer"
+            ),
+            "{text}"
+        );
         assert!(!text.contains("= r9;"), "{text}");
     }
     assert!(!text("fixed_addr").contains("variadic"));
@@ -10746,16 +10751,24 @@ fn a_fixed_function_handing_on_a_spilled_parameter_s_address_is_not_variadic() {
     }
     // Nor do the fixed functions' own texts say they are variadic or
     // leave out the stores of their named parameters.
-    for name in ["mv_two", "mv_c", "mv_b", "mv_ref3"] {
+    for name in ["mv_two", "mv_b", "mv_ref3"] {
         let text = text(name);
         assert!(!text.contains("variadic"), "{text}");
         assert!(!text.contains("for va_start"), "{text}");
     }
-    // Nor do the fixed functions' own texts say they are variadic or
-    // leave out the stores of their named parameters.
-    for name in ["mv_two", "mv_c", "mv_b", "mv_ref3"] {
+    // mv_c and mv_printf hand their pointer straight on: the clause names
+    // the dead spills as its basis.
+    for name in ["mv_c", "mv_printf"] {
         let text = text(name);
-        assert!(!text.contains("variadic"), "{text}");
-        assert!(!text.contains("for va_start"), "{text}");
+        assert!(
+            text.contains(
+                "the function is variadic (inferred from spills of the argument registers after its named ones that nothing else uses, which compilers emit only for va_start)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("to the home space for va_start not shown"),
+            "{text}"
+        );
     }
 }

@@ -7405,10 +7405,15 @@ impl Printer<'_> {
             ));
         }
         if !self.tree.variadic.registers.is_empty() {
-            parts.push(
-                "the function is variadic: the arguments after its named ones arrive in the remaining argument registers and on the stack, and it reads them through its va_list"
-                    .to_owned(),
-            );
+            // The basis of the inference, then what it means.
+            let basis = if self.tree.variadic.stepped {
+                "inferred from its stepping of the va_start pointer through the home slots as va_arg does"
+            } else {
+                "inferred from spills of the argument registers after its named ones that nothing else uses, which compilers emit only for va_start"
+            };
+            parts.push(format!(
+                "the function is variadic ({basis}): the arguments after its named ones arrive in the remaining argument registers and on the stack, and it reads them through its va_list"
+            ));
             parts.push(format!(
                 "spills of {} to the home space for va_start not shown",
                 self.tree.variadic.registers.join(", ")
