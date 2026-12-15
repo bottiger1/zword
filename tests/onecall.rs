@@ -11013,3 +11013,36 @@ fn call_float_results_pass_on_as_arguments_and_returns() {
     let (_, minc) = text("fm_minc");
     assert!(minc.contains("/*float*/ uint32_t fm_minc("), "{minc}");
 }
+
+/// `tests/fixtures/difftest/fltret.c` on System V: a call's float result
+/// that the function adjusts on some paths and hands on unchanged on
+/// others is the function's float result on every path; a call's float
+/// result left in XMM0 unread is no result.
+#[test]
+fn a_call_float_result_handed_on_is_returned_where_the_code_shows_a_float() {
+    let file = "fltret.O2.elf";
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/difftest")
+            .join(file),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-fltret", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    let text = |name: &str| {
+        let row = rows
+            .iter()
+            .find(|row| row.2.contains(&format!(" {name}(")))
+            .unwrap_or_else(|| panic!("{file}: no {name}"));
+        (row.1.clone(), row.2.clone())
+    };
+    let (status, wrap) = text("fr_wrap");
+    assert_eq!(status, "complete", "{wrap}");
+    assert!(wrap.contains("/*float*/ uint32_t fr_wrap("), "{wrap}");
+    assert!(wrap.contains("+ 360.0f"), "{wrap}");
+    assert!(wrap.contains("+ -360.0f"), "{wrap}");
+    let (status, left) = text("fr_left");
+    assert_eq!(status, "complete", "{left}");
+    assert!(!left.contains("/*float*/"), "{left}");
+    assert!(left.contains("return rdi + rdi * 2 + 5;"), "{left}");
+}

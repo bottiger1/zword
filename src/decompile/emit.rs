@@ -1084,6 +1084,7 @@ pub(crate) enum FloatResult {
 /// returned a floating-point value, so RAX after it is no result.
 pub(crate) fn sysv_float_result(function: &Function, var: VarId, value: ValueId) -> FloatResult {
     let (mut computed, mut parameter, mut other, mut used) = (false, false, false, false);
+    let mut handed = false;
     let mut seen: Vec<ValueId> = Vec::new();
     let mut work = vec![(value, 0u8)];
     let read = |id: ValueId| super::calls::read_by_an_instruction(function, id);
@@ -1112,6 +1113,16 @@ pub(crate) fn sysv_float_result(function: &Function, var: VarId, value: ValueId)
                 loc: RetLoc::Live(result),
                 ..
             } if *result == var && !function.sysv_float_returns => {}
+            // What a call left in XMM0, handed on: a result where the
+            // function's own code shows it returns a floating-point value
+            // (another path computes one); otherwise only what the call
+            // left. Reading it is no such evidence: a function converts a
+            // call's double to the integer it returns, or stores it and
+            // returns nothing.
+            Op::CallResult {
+                loc: RetLoc::Live(result),
+                ..
+            } if *result == var && function.sysv_float_returns => handed = true,
             Op::CallResult { .. } | Op::Unknown { .. } => other = true,
             op => {
                 computed = true;
@@ -1124,6 +1135,7 @@ pub(crate) fn sysv_float_result(function: &Function, var: VarId, value: ValueId)
             }
         }
     }
+    other |= handed && !computed;
     match (computed, parameter, other, used) {
         (false, false, _, _) => FloatResult::None,
         (true, false, false, false) if !function.sysv_float_shared => FloatResult::Certain,
