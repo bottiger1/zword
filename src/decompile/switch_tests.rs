@@ -27,7 +27,7 @@ fn and(left: Value, right: Value) -> Value {
 }
 
 /// `jmp [TABLE + index * 8]`.
-fn dispatch(index: &str) -> Effect {
+pub(crate) fn dispatch(index: &str) -> Effect {
     Effect::Branch {
         target: ControlTarget::Indirect {
             value: Value::Read {

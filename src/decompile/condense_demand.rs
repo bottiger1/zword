@@ -26,7 +26,7 @@
 //! Where a return does not list XMM0, the register may still hold the
 //! result there: every value as wide as XMM0 is observed whole.
 
-use super::hir::{Class, Function, Op, RetLoc, Terminator, ValueId, VarId};
+use super::hir::{BlockId, Class, Function, Op, RetLoc, Terminator, ValueId, VarId};
 use crate::ir::BinaryOp;
 use crate::ssa::Variable;
 
@@ -63,7 +63,7 @@ pub fn run(function: &mut Function) -> bool {
         return false;
     }
     // Not settled within the bound: change nothing.
-    let Some(demand) = demands(function, &unlisted_results(function)) else {
+    let Some(demand) = demands(function, &unlisted_results(function), &[]) else {
         return false;
     };
     let mut replaced = false;
@@ -115,8 +115,15 @@ pub(crate) fn unlisted_results(function: &Function) -> Vec<ValueId> {
 /// The bits of every value its readers demand, by value, starting from
 /// nothing demanded and only growing; `None` where the demand has not
 /// settled within [`MAX_ROUNDS`]. Exits, and the values of `whole`,
-/// observe their values whole.
-pub(crate) fn demands(function: &Function, whole: &[ValueId]) -> Option<Vec<u128>> {
+/// observe their values whole, except the state an indirect jump of a
+/// block of `switched` lists (`Terminator::IndirectJump::values`): such a
+/// jump is a switch whose cases are all its destinations, so control
+/// never leaves the function there and only its target is read.
+pub(crate) fn demands(
+    function: &Function,
+    whole: &[ValueId],
+    switched: &[BlockId],
+) -> Option<Vec<u128>> {
     let count = function.values.len();
     // Every value, placed or not, takes part: a value nothing reads only
     // adds demand, never removes any.
@@ -140,7 +147,15 @@ pub(crate) fn demands(function: &Function, whole: &[ValueId]) -> Option<Vec<u128
         }
     }
     // Exits observe their values whole.
-    for block in &function.blocks {
+    for (index, block) in function.blocks.iter().enumerate() {
+        if let Terminator::IndirectJump { target, .. } = &block.term
+            && switched.contains(&(index as BlockId))
+        {
+            if (*target as usize) < count {
+                add(&mut demand, *target, u128::MAX);
+            }
+            continue;
+        }
         block.term.for_each_operand(|operand| {
             if (operand as usize) < count {
                 add(&mut demand, operand, u128::MAX);

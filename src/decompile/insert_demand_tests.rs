@@ -56,10 +56,10 @@ fn diamond(end: Vec<Effect>) -> FunctionIr {
     ])
 }
 
-/// `mov byte [0x5000], bl`.
+/// `mov byte [0x6100], bl`.
 fn low_byte_stored() -> Vec<Effect> {
     vec![Effect::Write {
-        destination: memory(absolute(0x5000), 8),
+        destination: memory(absolute(0x6100), 8),
         value: read_bits("rbx", 8),
         zero_extend_upper: false,
     }]
@@ -72,7 +72,7 @@ fn a_setcc_into_a_callee_saved_byte_read_only_as_that_byte_reads_nothing_of_the_
     let shown = text(&output);
     eprintln!("{shown}");
     assert!(!shown.contains(MERGE), "{shown}");
-    assert!(shown.contains("*(uint8_t*)0x5000 = "), "{shown}");
+    assert!(shown.contains("*(uint8_t*)0x6100 = "), "{shown}");
     assert_eq!(check_traces("setcc diamond", &ir, &output), 6);
 }
 
@@ -157,6 +157,84 @@ fn a_merge_passed_to_a_call_keeps_the_callers_bits() {
     ]);
     let output = run(&ir, Some(side("pe", "x86_64")));
     let shown = text(&output);
+    assert!(shown.contains(MERGE), "{shown}");
+}
+
+/// RBX saved; BL set to 0 or 1 on two paths; then `rcx &= 3; if (rcx > 3)
+/// return;` and a dispatch through the table at `switch::tests`' TABLE,
+/// whose destinations each store BL and return.
+fn dispatched() -> FunctionIr {
+    use crate::decompile::switch::tests::dispatch;
+    let and = Value::Binary {
+        op: BinaryOp::And,
+        left: Box::new(read("rcx")),
+        right: Box::new(constant(3)),
+        bits: 64,
+    };
+    function(vec![
+        block(
+            0,
+            &[3, 0x60],
+            vec![
+                store(absolute(SAVE), read("rbx")),
+                compare(read("rdx"), constant(5)),
+                branch(0x60, Some("e")),
+            ],
+        ),
+        block(3, &[0x70], vec![set_low_byte("rbx", 0), branch(0x70, None)]),
+        block(
+            0x60,
+            &[0x70],
+            vec![set_low_byte("rbx", 1), branch(0x70, None)],
+        ),
+        block(
+            0x70,
+            &[0x73, 0x100],
+            vec![
+                write("rcx", and),
+                compare(read("rcx"), constant(3)),
+                branch(0x100, Some("a")),
+            ],
+        ),
+        block(0x73, &[0x10, 0x20, 0x30], vec![dispatch("rcx")]),
+        block(0x10, &[], restored(low_byte_stored())),
+        block(0x20, &[], restored(low_byte_stored())),
+        block(0x30, &[], restored(low_byte_stored())),
+        block(0x100, &[], restored(Vec::new())),
+    ])
+}
+
+#[test]
+fn a_merge_only_a_proven_switch_carries_on_is_read_as_its_byte() {
+    use crate::decompile::switch::tests::{evidence, pe_side};
+    let ir = dispatched();
+    // Four entries for the four values the guard lets through.
+    let output = run(
+        &ir,
+        Some(pe_side(0x73, evidence(&[0x10, 0x20, 0x10, 0x30]))),
+    );
+    let shown = text(&output);
+    assert!(shown.contains("switch ("), "{shown}");
+    assert!(!shown.contains(MERGE), "{shown}");
+}
+
+#[test]
+fn a_merge_an_unproven_dispatch_carries_on_keeps_the_callers_bits() {
+    use crate::decompile::switch::tests::{evidence, pe_side};
+    let ir = dispatched();
+    // Three entries, but the guard lets four values through: control may
+    // leave through the jump with RBX whole.
+    let output = run(&ir, Some(pe_side(0x73, evidence(&[0x10, 0x20, 0x10]))));
+    let shown = text(&output);
+    assert!(!shown.contains("switch ("), "{shown}");
+    assert!(shown.contains(MERGE), "{shown}");
+    // A table whose bytes disagree with its destinations is no switch
+    // either.
+    let mut table = evidence(&[0x10, 0x20, 0x10, 0x30]);
+    table.entries[3].bytes = "1000000000000000".to_owned();
+    let output = run(&ir, Some(pe_side(0x73, table)));
+    let shown = text(&output);
+    assert!(!shown.contains("switch ("), "{shown}");
     assert!(shown.contains(MERGE), "{shown}");
 }
 

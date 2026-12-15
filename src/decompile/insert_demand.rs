@@ -19,12 +19,19 @@
 //! comparisons, addresses and every operation the demand does not know
 //! demand their values whole, and so do the registers a landing pad starts
 //! with (`CallSite::preserved`): a merge any of them reads whole stays.
+//! The state an indirect jump lists for a continuation outside the
+//! function is read whole too, unless the jump is a table dispatch that
+//! `switch::recover` shows to be a switch (a selector a guard bounds, read
+//! directly, every value of which decodes to one of the jump's
+//! destinations): control does not leave the function there.
 //! Where a return does not list XMM0, the register may still hold the
 //! result there, so every value as wide as XMM0 is observed whole too.
 
 use super::condense_demand;
-use super::hir::{Class, Function, Op, Terminator, ValueId};
+use super::hir::{BlockId, Class, Function, Op, Terminator, ValueId};
 use super::simplify;
+use crate::ir::CallConvention;
+use crate::jump_table::JumpTableEvidence;
 
 fn mask(bits: u16) -> u128 {
     if bits >= 128 {
@@ -59,7 +66,11 @@ fn carries_entry(function: &Function, id: ValueId) -> bool {
 /// Write as its field zero-extended every partial write over a value that
 /// carries entry bits where no bit outside the field is demanded. Whether
 /// any changed.
-pub fn run(function: &mut Function) -> bool {
+pub fn run(
+    function: &mut Function,
+    jump_tables: &[(u64, JumpTableEvidence)],
+    convention: Option<CallConvention>,
+) -> bool {
     let count = function.values.len();
     // What a landing pad starts with is observed whole, though no
     // operand names it.
@@ -93,7 +104,13 @@ pub fn run(function: &mut Function) -> bool {
     if candidates.is_empty() {
         return false;
     }
-    let Some(demand) = condense_demand::demands(function, &whole) else {
+    // A table dispatch shown to be a switch on a guard-bounded selector
+    // read directly (never reloaded), every value of which decodes to one
+    // of its destinations: its state goes nowhere but those blocks.
+    let switched: Vec<BlockId> = super::switch::recover(function, jump_tables, false, convention)
+        .into_keys()
+        .collect();
+    let Some(demand) = condense_demand::demands(function, &whole, &switched) else {
         return false;
     };
     let mut changed = false;
@@ -117,10 +134,12 @@ pub fn run(function: &mut Function) -> bool {
 /// joins and entry values it leaves unread fold away.
 pub fn run_and_simplify(
     function: &mut Function,
+    jump_tables: &[(u64, JumpTableEvidence)],
+    convention: Option<CallConvention>,
     options: &simplify::Options,
     mut stats: simplify::Stats,
 ) -> simplify::Stats {
-    if stats.limit.is_some() || !run(function) {
+    if stats.limit.is_some() || !run(function, jump_tables, convention) {
         return stats;
     }
     let again = simplify::run(
