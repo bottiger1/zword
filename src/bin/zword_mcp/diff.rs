@@ -73,9 +73,10 @@ pub(crate) struct DiffRequest {
     /// Leave out rows whose name on either side is one of these (names a
     /// reply with names true listed, recorded from an earlier diff). A name
     /// several functions of a build carry leaves none of them out; the
-    /// reply's filters count them.
+    /// reply's filters count them. An empty list leaves nothing out, and
+    /// the reply's filters say so.
     #[serde(default)]
-    pub except_names: Vec<String>,
+    pub except_names: Option<Vec<String>>,
     /// Add names: the names of every row of the view (all pages, both
     /// sides), to record and pass as except_names later; names several
     /// functions of their build carry are in shared_names instead.
@@ -139,6 +140,7 @@ impl DiffRequest {
             also_changed_in: self.also_changed_in.clone(),
             except_changed_in: self.except_changed_in.clone(),
             except_names: self.except_names.clone(),
+            except_names_notes: 0,
             names: self.names,
         })
     }

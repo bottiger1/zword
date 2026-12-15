@@ -4915,7 +4915,8 @@ struct DiffArgs {
     /// Leave out rows whose name on either side is a line of this file
     /// (as --names-out writes; lines starting with # are notes). A name
     /// several functions of a build carry leaves none of them out; the
-    /// reply's filters count them.
+    /// reply's filters count them. A file with no names (empty, or notes
+    /// only) leaves nothing out, and the reply's filters say so.
     #[arg(long)]
     except_names: Option<PathBuf>,
     /// Write the names of every row of the view (all pages, both sides),
@@ -4945,6 +4946,26 @@ impl DiffArgs {
                 })
                 .transpose()
         };
+        // Lines --names-out writes as notes start with `#`.
+        let (except_names, except_names_notes) = match &self.except_names {
+            Some(path) => {
+                let text = std::fs::read_to_string(path)
+                    .map_err(|error| anyhow::anyhow!("reading {}: {error}", path.display()))?;
+                let lines: Vec<&str> = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect();
+                let notes = lines.iter().filter(|line| line.starts_with('#')).count();
+                let names = lines
+                    .into_iter()
+                    .filter(|line| !line.starts_with('#'))
+                    .map(str::to_owned)
+                    .collect();
+                (Some(names), notes)
+            }
+            None => (None, 0),
+        };
         let request = zword::bindiff::Request {
             view: self.view.parse()?,
             function: self
@@ -4962,17 +4983,8 @@ impl DiffArgs {
             detail: self.detail.detail()?,
             also_changed_in: self.also_changed_in.clone(),
             except_changed_in: self.except_changed_in.clone(),
-            except_names: match &self.except_names {
-                Some(path) => std::fs::read_to_string(path)
-                    .map_err(|error| anyhow::anyhow!("reading {}: {error}", path.display()))?
-                    .lines()
-                    .map(str::trim)
-                    // Lines --names-out writes as notes start with `#`.
-                    .filter(|line| !line.is_empty() && !line.starts_with('#'))
-                    .map(str::to_owned)
-                    .collect(),
-                None => Vec::new(),
-            },
+            except_names,
+            except_names_notes,
             names: self.names_out.is_some(),
         };
         if let Some(path) = &self.names_out {

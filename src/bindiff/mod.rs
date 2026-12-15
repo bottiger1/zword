@@ -148,8 +148,12 @@ pub struct Request {
     /// shipped build. The two diffs must share a build.
     pub except_changed_in: Option<String>,
     /// Leave out rows whose name on either side is one of these, for
-    /// example names recorded from an earlier diff with `names`.
-    pub except_names: Vec<String>,
+    /// example names recorded from an earlier diff with `names`. `None`
+    /// is no name filter; a list, even an empty one, is a filter the
+    /// reply states.
+    pub except_names: Option<Vec<String>>,
+    /// Lines of the names file that are notes (`#`), which name nothing.
+    pub except_names_notes: usize,
     /// Add `names`: the names of every row of the view (all pages), to
     /// record them.
     pub names: bool,
@@ -170,7 +174,8 @@ impl Default for Request {
             detail: onecall::Detail::Brief,
             also_changed_in: None,
             except_changed_in: None,
-            except_names: Vec::new(),
+            except_names: None,
+            except_names_notes: 0,
             names: false,
         }
     }
@@ -378,10 +383,11 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         "limit must be 1..={MAX_LIMIT}"
     );
     ensure!(
-        request.except_names.len() <= MAX_EXCEPT_NAMES
+        request.except_names.as_ref().map_or(0, Vec::len) <= MAX_EXCEPT_NAMES
             && request
                 .except_names
                 .iter()
+                .flatten()
                 .all(|name| !name.is_empty() && name.len() <= 4096),
         "except_names holds at most {MAX_EXCEPT_NAMES} names of 1 to 4096 bytes"
     );
@@ -456,7 +462,7 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         }
     };
     let mut against = Against {
-        names: request.except_names.iter().cloned().collect(),
+        names: request.except_names.iter().flatten().cloned().collect(),
         ..Against::default()
     };
     for (id, slot, label) in [
@@ -968,7 +974,7 @@ impl Context<'_> {
     fn filtered(&self) -> bool {
         self.against.also.is_some()
             || self.against.except.is_some()
-            || !self.against.names.is_empty()
+            || self.request.except_names.is_some()
     }
 
     /// The filters a reply applied, and what the name filter did.
@@ -983,8 +989,15 @@ impl Context<'_> {
         if let Some(total) = total_before {
             filters["total_before_filters"] = json!(total);
         }
-        if !self.against.names.is_empty() {
+        if self.request.except_names.is_some() && self.against.names.is_empty() {
+            filters["except_names"] = json!(0);
+            filters["except_names_notes"] = json!(self.request.except_names_notes);
+            filters["note"] = json!(
+                "The names list holds no names, so no row is left out by name. Lines starting with # (except_names_notes) are notes and name nothing: a name several functions of a build carry is written as a note, not as a name."
+            );
+        } else if self.request.except_names.is_some() {
             filters["except_names"] = json!(self.against.names.len());
+            filters["except_names_notes"] = json!(self.request.except_names_notes);
             let kept = self.names_kept.borrow();
             filters["names_left_out"] = json!(self.names_left_out.borrow().len());
             filters["names_not_left_out"] = json!(kept.len());
@@ -1090,7 +1103,7 @@ impl Context<'_> {
                 });
                 if self.request.also_changed_in.is_some()
                     || self.request.except_changed_in.is_some()
-                    || !self.request.except_names.is_empty()
+                    || self.request.except_names.is_some()
                 {
                     let pairs = |keep: &dyn Fn(&Pair) -> bool| {
                         diff.pairs

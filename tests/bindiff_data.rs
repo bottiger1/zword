@@ -1256,6 +1256,46 @@ fn another_diff_that_shares_a_build_keeps_or_leaves_out_rows() {
 }
 
 #[test]
+fn a_names_file_with_no_names_leaves_nothing_out_and_says_so() {
+    let scratch = Scratch::new("bindiff-data-filter-no-names");
+    let store = scratch.0.join("store");
+    let (a, s) = (fixture("filters_A.elf"), fixture("filters_S.elf"));
+    let changed = |extra: &[&str]| {
+        let mut args = vec!["diff", &a, &s, "--view", "changed"];
+        args.extend_from_slice(extra);
+        zword(&store, &args)
+    };
+    let unfiltered = changed(&[]);
+    let total = unfiltered["total"].as_u64().unwrap();
+    assert!(total > 0, "{unfiltered}");
+    assert!(unfiltered["filters"].is_null(), "{unfiltered}");
+    // Notes only, as --names-out writes for names several functions carry.
+    let notes = scratch.0.join("notes.names");
+    std::fs::write(
+        &notes,
+        "# not recorded, several functions of the old build carry it: helper at 0x1000\n\
+         # not recorded, several functions of the new build carry it: helper at 0x1010\n",
+    )
+    .unwrap();
+    let empty = scratch.0.join("empty.names");
+    std::fs::write(&empty, "\n").unwrap();
+    for (path, note_lines) in [(&notes, 2), (&empty, 0)] {
+        let reply = changed(&["--except-names", path.to_str().unwrap()]);
+        assert_eq!(reply["total"], total, "{reply}");
+        let filters = &reply["filters"];
+        assert_eq!(filters["except_names"], 0, "{reply}");
+        assert_eq!(filters["except_names_notes"], note_lines, "{reply}");
+        assert_eq!(filters["total_before_filters"], total, "{reply}");
+        assert!(
+            filters["note"]
+                .as_str()
+                .is_some_and(|note| note.contains("no row is left out by name")),
+            "{reply}"
+        );
+    }
+}
+
+#[test]
 fn a_name_several_functions_carry_is_neither_recorded_nor_used_to_leave_rows_out() {
     let scratch = Scratch::new("bindiff-data-filter-names");
     let store = scratch.0.join("store");
