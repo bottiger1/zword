@@ -10149,3 +10149,34 @@ fn rtti_proves_vtable_pointer_fields() {
         assert!(!header.contains("(proven"), "{header}");
     }
 }
+
+/// `tests/fixtures/partial_write/part.dll` (see its README): `i_dec16`
+/// writes AX and reads only AX again, so the caller's RAX reaches nothing
+/// it computes. Before, the merge `(rax & 0xffffffffffff0000) | v1` was
+/// printed and the text read a register the function never received. A
+/// register whose bits are read, `x_16`'s second argument, stays.
+#[test]
+fn a_register_only_partly_written_and_read_in_that_part_is_not_read_whole() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/partial_write/part.dll");
+    let cold = Cold::new("onecall-partial-write", &fs::read(path).unwrap());
+    let text = |function: &str| {
+        let answer = cold.cold("decompile", &[function, "--no-pdb"]);
+        settled(&answer);
+        answer["pseudocode"].as_str().unwrap().to_owned()
+    };
+    let dec = text("i_dec16");
+    assert!(!dec.contains("rax"), "{dec}");
+    assert!(
+        dec.contains("_InterlockedExchangeAdd16(&*rcx, 0xffff)"),
+        "{dec}"
+    );
+    let exchange = text("x_16");
+    assert!(
+        exchange.contains("uint64_t x_16(uint16_t *rcx, uint16_t rdx) {"),
+        "{exchange}"
+    );
+    assert!(
+        exchange.contains("_InterlockedExchange16(&rcx[2], rdx)"),
+        "{exchange}"
+    );
+}

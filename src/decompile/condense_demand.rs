@@ -8,13 +8,19 @@
 //! unknown reaches anything the function computes, stores, compares,
 //! returns or passes on.
 //!
+//! A register's value at entry is read the same way: clang writes `mov ax,
+//! 0xffff` and then reads only AX, so the merged value names the caller's
+//! RAX, `(rax & ~0xffff) | 0xffff`, although no bit of it reaches anything
+//! the function observes, and the text would read a register it never
+//! received.
+//!
 //! This pass computes, for every value, the bits its readers demand,
 //! backwards from everything that observes a value whole (a store, a call,
 //! a comparison, an exit, an effect intrinsic) through the operations that
 //! read only some bits of an operand (a partial insert, an extract, a
-//! mask, a low-bit arithmetic result, a join). An unknown of which no bit
-//! is demanded reaches nothing observable: it is replaced by zero, and
-//! simplification folds the merges it was part of. An unknown of which
+//! mask, a low-bit arithmetic result, a join). An unknown or entry value of
+//! which no bit is demanded reaches nothing observable: it is replaced by
+//! zero, and simplification folds the merges it was part of. One of which
 //! some bit is demanded stays as it is. Every value takes part, including
 //! values nothing reads any more, so the demand is an over-approximation.
 
@@ -43,8 +49,8 @@ fn low_fill(demand: u128) -> u128 {
     }
 }
 
-/// Replace every unknown of which no bit is demanded by zero. Returns
-/// whether anything changed.
+/// Replace every unknown and entry value of which no bit is demanded by
+/// zero. Returns whether anything changed.
 pub fn run(function: &mut Function) -> bool {
     let count = function.values.len();
     // Every value, placed or not, takes part: a value nothing reads only
@@ -53,7 +59,7 @@ pub fn run(function: &mut Function) -> bool {
     if !function
         .values
         .iter()
-        .any(|value| matches!(value.op, Op::Unknown { .. }))
+        .any(|value| matches!(value.op, Op::Unknown { .. } | Op::LiveIn(_)))
     {
         return false;
     }
@@ -174,7 +180,7 @@ pub fn run(function: &mut Function) -> bool {
             let mut replaced = false;
             for &id in &all {
                 let value = &mut function.values[id as usize];
-                if matches!(value.op, Op::Unknown { .. })
+                if matches!(value.op, Op::Unknown { .. } | Op::LiveIn(_))
                     && value.class == Class::Int
                     && demand[id as usize] == 0
                     && value.uses > 0
