@@ -1117,7 +1117,7 @@ fn a_call_outside_every_guarded_range_records_nothing() {
     let cleanup = graph.exception_cleanup.as_mut().unwrap();
     let scope = cleanup.evidence.pe_scope_table.as_mut().unwrap();
     for catch in &mut scope.fh4.as_mut().unwrap().catch_continuations {
-        catch.protected_ranges = vec![ENTRY..ENTRY + 4];
+        catch.protected_ranges = std::iter::once(ENTRY..ENTRY + 4).collect();
     }
     assert!(protected_calls(&graph).is_empty());
     // A function the handler data names no continuation of.
