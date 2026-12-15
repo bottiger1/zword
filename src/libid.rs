@@ -279,6 +279,13 @@ fn bodies(image: &Image, starts: &BTreeMap<u64, Option<u64>>, mut visit: impl Fn
 const STACK_PROBE_START: [u8; 13] = [
     0x48, 0x83, 0xec, 0x10, 0x4c, 0x89, 0x14, 0x24, 0x4c, 0x89, 0x5c, 0x24, 0x08,
 ];
+/// The first four instructions of the MinGW and compiler-rt x64 stack
+/// probe, `___chkstk_ms` (`push rcx; push rax; cmp rax, 1000h; lea rcx,
+/// [rsp+18h]`): where the search for one looks at all. The body is then
+/// decoded and checked whole ([`is_mingw_x64_stack_probe`]).
+const MINGW_PROBE_START: [u8; 13] = [
+    0x51, 0x50, 0x48, 0x3d, 0x00, 0x10, 0x00, 0x00, 0x48, 0x8d, 0x4c, 0x24, 0x18,
+];
 /// The first instruction of the Microsoft x64 stack-cookie check, `cmp
 /// rcx, [rip+disp32]`: where the search for a check looks at all. The body
 /// is then decoded and checked whole ([`is_msvc_x64_cookie_check`]).
@@ -298,6 +305,10 @@ pub enum MsvcX64Helper {
     StackProbe,
     /// `__security_check_cookie` ([`is_msvc_x64_cookie_check`]).
     CookieCheck,
+    /// `___chkstk_ms`, the stack probe of MinGW's libgcc and of
+    /// compiler-rt ([`is_mingw_x64_stack_probe`]), which keeps every
+    /// register as `__chkstk` does.
+    MingwStackProbe,
 }
 
 impl MsvcX64Helper {
@@ -305,6 +316,7 @@ impl MsvcX64Helper {
         match self {
             Self::StackProbe => "__chkstk",
             Self::CookieCheck => "__security_check_cookie",
+            Self::MingwStackProbe => "___chkstk_ms",
         }
     }
 
@@ -313,7 +325,15 @@ impl MsvcX64Helper {
         match self {
             Self::StackProbe => "msvc_x64_stack_probe",
             Self::CookieCheck => "msvc_x64_cookie_check",
+            Self::MingwStackProbe => "mingw_x64_stack_probe",
         }
+    }
+
+    /// Whether this helper is a stack probe: it hands back every register
+    /// and the stack pointer as they were, having touched the pages down
+    /// to the caller's stack pointer less RAX.
+    pub const fn is_stack_probe(self) -> bool {
+        matches!(self, Self::StackProbe | Self::MingwStackProbe)
     }
 }
 
@@ -475,6 +495,112 @@ pub fn is_msvc_x64_stack_probe(address: u64, bytes: &[u8]) -> bool {
         && is(18, Mnemonic::Ret, 0)
 }
 
+/// Whether the code at the start of `bytes` is the stack probe of MinGW's
+/// libgcc (`cygwin.S`) or of compiler-rt (`chkstk.S`, which zig links as
+/// well), `___chkstk_ms`, instruction for instruction:
+///
+/// ```text
+///       push  rcx
+///       push  rax
+///       cmp   rax, 1000h
+///       lea   rcx, [rsp+18h]      ; the caller's stack pointer
+///       jb    last
+/// next: sub   rcx, 1000h
+///       or    qword ptr [rcx], 0  ; touch the page
+///       sub   rax, 1000h
+///       cmp   rax, 1000h
+///       ja    next
+/// last: sub   rcx, rax
+///       or    qword ptr [rcx], 0
+///       pop   rax
+///       pop   rcx
+///       ret
+/// ```
+///
+/// compiler-rt touches each page by `test [rcx], rcx` in place of both
+/// `or`s; the two touches must be of one kind. Every instruction, operand
+/// and branch target is compared. What the accepted body does is read off
+/// the listing: it writes RAX, RCX and the flags, and gives RAX and RCX
+/// back from the two slots it pushed them to; every other register is
+/// untouched; the stack pointer is lowered by 16 and raised by 16; the
+/// stores are its two pushes and, in the `or` form, the same value back
+/// into each page it touches, all of it below the caller's stack pointer.
+pub fn is_mingw_x64_stack_probe(address: u64, bytes: &[u8]) -> bool {
+    use iced_x86::{MemorySize, Mnemonic};
+    if !bytes.starts_with(&MINGW_PROBE_START) {
+        return false;
+    }
+    let Some(body) = decode_exact::<15>(address, bytes) else {
+        return false;
+    };
+    let is = |at: usize, mnemonic: Mnemonic, operands: u32| {
+        body[at].mnemonic() == mnemonic
+            && body[at].op_count() == operands
+            && !body[at].has_lock_prefix()
+            && !body[at].has_rep_prefix()
+            && !body[at].has_repne_prefix()
+            && body[at].segment_prefix() == Register::None
+    };
+    let register = |at: usize, operand: u32, register: Register| {
+        body[at].op_kind(operand) == OpKind::Register && body[at].op_register(operand) == register
+    };
+    let immediate = |at: usize, value: u64| {
+        matches!(
+            body[at].op_kind(1),
+            OpKind::Immediate8to64 | OpKind::Immediate32to64 | OpKind::Immediate32
+        ) && body[at].immediate(1) == value
+    };
+    let branch = |at: usize, to: usize| {
+        body[at].op_kind(0) == OpKind::NearBranch64
+            && body[at].near_branch_target() == body[to].ip()
+    };
+    // `qword ptr [rcx]`, no index, no displacement.
+    let page = |at: usize| {
+        body[at].op_kind(0) == OpKind::Memory
+            && body[at].memory_base() == Register::RCX
+            && body[at].memory_index() == Register::None
+            && body[at].memory_displacement64() == 0
+            && body[at].memory_size() == MemorySize::UInt64
+    };
+    let or = |at: usize| is(at, Mnemonic::Or, 2) && page(at) && immediate(at, 0);
+    let test = |at: usize| is(at, Mnemonic::Test, 2) && page(at) && register(at, 1, Register::RCX);
+    is(0, Mnemonic::Push, 1)
+        && register(0, 0, Register::RCX)
+        && is(1, Mnemonic::Push, 1)
+        && register(1, 0, Register::RAX)
+        && is(2, Mnemonic::Cmp, 2)
+        && register(2, 0, Register::RAX)
+        && immediate(2, 0x1000)
+        && is(3, Mnemonic::Lea, 2)
+        && register(3, 0, Register::RCX)
+        && body[3].op_kind(1) == OpKind::Memory
+        && body[3].memory_base() == Register::RSP
+        && body[3].memory_index() == Register::None
+        && body[3].memory_displacement64() == 0x18
+        && is(4, Mnemonic::Jb, 1)
+        && branch(4, 10)
+        && is(5, Mnemonic::Sub, 2)
+        && register(5, 0, Register::RCX)
+        && immediate(5, 0x1000)
+        && ((or(6) && or(11)) || (test(6) && test(11)))
+        && is(7, Mnemonic::Sub, 2)
+        && register(7, 0, Register::RAX)
+        && immediate(7, 0x1000)
+        && is(8, Mnemonic::Cmp, 2)
+        && register(8, 0, Register::RAX)
+        && immediate(8, 0x1000)
+        && is(9, Mnemonic::Ja, 1)
+        && branch(9, 5)
+        && is(10, Mnemonic::Sub, 2)
+        && register(10, 0, Register::RCX)
+        && register(10, 1, Register::RAX)
+        && is(12, Mnemonic::Pop, 1)
+        && register(12, 0, Register::RAX)
+        && is(13, Mnemonic::Pop, 1)
+        && register(13, 0, Register::RCX)
+        && is(14, Mnemonic::Ret, 0)
+}
+
 /// Whether the code at the start of `bytes` is the stack-cookie check of
 /// the Microsoft x64 C runtime, `__security_check_cookie`, instruction for
 /// instruction as `amdsecgs.asm` gives it:
@@ -560,6 +686,8 @@ pub fn msvc_x64_helper_at(
 ) -> Option<MsvcX64Helper> {
     if is_msvc_x64_stack_probe(address, bytes) {
         Some(MsvcX64Helper::StackProbe)
+    } else if is_mingw_x64_stack_probe(address, bytes) {
+        Some(MsvcX64Helper::MingwStackProbe)
     } else if is_msvc_x64_cookie_check(address, bytes, cookie) {
         Some(MsvcX64Helper::CookieCheck)
     } else {
@@ -574,7 +702,7 @@ pub fn is_msvc_x64_helper(image: &Image, address: u64, helper: MsvcX64Helper) ->
         return false;
     }
     let cookie = match helper {
-        MsvcX64Helper::StackProbe => None,
+        MsvcX64Helper::StackProbe | MsvcX64Helper::MingwStackProbe => None,
         MsvcX64Helper::CookieCheck => image.pe_security_cookie(),
     };
     image
@@ -618,18 +746,24 @@ pub fn msvc_x64_helpers(image: &Image) -> Vec<(u64, MsvcX64Helper)> {
             };
             let mut at = 0;
             while at < cut {
-                let Some(skip) = bytes[at..cut].iter().position(|&byte| byte == 0x48) else {
+                let Some(skip) = bytes[at..cut]
+                    .iter()
+                    .position(|&byte| byte == 0x48 || byte == 0x51)
+                else {
                     break;
                 };
                 at += skip;
                 let rest = &bytes[at..];
-                if rest.starts_with(&STACK_PROBE_START) || rest.starts_with(&COOKIE_CHECK_START) {
+                if rest.starts_with(&STACK_PROBE_START)
+                    || rest.starts_with(&MINGW_PROBE_START)
+                    || rest.starts_with(&COOKIE_CHECK_START)
+                {
                     let address = base + at as u64;
                     let body = &rest[..rest.len().min(MAX_HELPER_BYTES)];
                     match msvc_x64_helper_at(address, body, cookie) {
-                        Some(MsvcX64Helper::StackProbe) if probes < MAX_HELPERS => {
+                        Some(helper) if helper.is_stack_probe() && probes < MAX_HELPERS => {
                             probes += 1;
-                            found.push((address, MsvcX64Helper::StackProbe));
+                            found.push((address, helper));
                         }
                         Some(MsvcX64Helper::CookieCheck) if checks < MAX_HELPERS => {
                             checks += 1;

@@ -224,6 +224,59 @@ fn the_msvc_x64_stack_probe_is_recognised_by_its_whole_body() {
     );
 }
 
+/// compiler-rt's `___chkstk_ms` (tests/fixtures/mingw_probe).
+const MINGW_PROBE: &str = concat!(
+    "51",             // push rcx
+    "50",             // push rax
+    "483d00100000",   // cmp rax, 0x1000
+    "488d4c2418",     // lea rcx, [rsp+0x18]
+    "7218",           // jb last
+    "4881e900100000", // next: sub rcx, 0x1000
+    "488509",         // test [rcx], rcx
+    "482d00100000",   // sub rax, 0x1000
+    "483d00100000",   // cmp rax, 0x1000
+    "77e8",           // ja next
+    "4829c1",         // last: sub rcx, rax
+    "488509",         // test [rcx], rcx
+    "58",             // pop rax
+    "59",             // pop rcx
+    "c3",             // ret
+);
+
+#[test]
+fn the_mingw_x64_stack_probe_is_recognised_by_its_whole_body() {
+    let at = 0x1_8000_10d8;
+    assert!(is_mingw_x64_stack_probe(at, &hex(MINGW_PROBE)));
+    assert_eq!(
+        msvc_x64_helper_at(at, &hex(MINGW_PROBE), None),
+        Some(MsvcX64Helper::MingwStackProbe)
+    );
+    // libgcc's form touches each page by `or qword ptr [rcx], 0`.
+    let libgcc = MINGW_PROBE
+        .replace("488509", "48830900")
+        .replace("7218", "7219")
+        .replace("77e8", "77e7");
+    assert!(is_mingw_x64_stack_probe(at, &hex(&libgcc)));
+    // One touch of each kind: another routine.
+    let mixed = MINGW_PROBE
+        .replacen("488509", "48830900", 1)
+        .replace("7218", "7219")
+        .replace("77e8", "77e7");
+    assert!(!is_mingw_x64_stack_probe(at, &hex(&mixed)));
+    // RAX popped into RCX: the size comes back in place of the register.
+    let swapped = MINGW_PROBE.replace("5859c3", "5958c3");
+    assert!(!is_mingw_x64_stack_probe(at, &hex(&swapped)));
+    // The loop goes back to the wrong place, or no return.
+    let looped = MINGW_PROBE.replace("77e8", "77ef");
+    assert!(!is_mingw_x64_stack_probe(at, &hex(&looped)));
+    assert!(!is_mingw_x64_stack_probe(
+        at,
+        &hex(&MINGW_PROBE[..MINGW_PROBE.len() - 2])
+    ));
+    // The MSVC probe is not the MinGW one.
+    assert!(!is_mingw_x64_stack_probe(at, &hex(STACK_PROBE)));
+}
+
 /// The Microsoft x64 stack-cookie check.
 const COOKIE_CHECK: &str = concat!(
     "483b0dc92e0000", // cmp rcx, [rip+cookie]

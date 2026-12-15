@@ -10032,6 +10032,30 @@ fn a_call_that_is_no_stack_probe_leaves_the_frame_bottom_unknown() {
     assert!(row.2.contains("sc_below(v1 + 2"), "{}", row.2);
 }
 
+/// `tests/fixtures/mingw_probe`: the MinGW and compiler-rt stack probe,
+/// `___chkstk_ms`, recognised by its body, hands back every register, so
+/// `sub rsp, rax` after it lowers the stack by the frame size the
+/// variadic `say` put in RAX: a fixed frame, not one less the call's
+/// result.
+#[test]
+fn the_mingw_stack_probe_makes_a_fixed_frame() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mingw_probe/probe.dll"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-mingw-probe", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    let say = rows
+        .iter()
+        .find(|row| row.2.contains(" say("))
+        .expect("say");
+    assert!(say.2.contains("___chkstk_ms("), "{}", say.2);
+    assert!(!say.2.contains("- ___chkstk_ms("), "{}", say.2);
+    assert!(!say.2.contains("sub_1800010d8("), "{}", say.2);
+    // The buffer handed on is at a fixed place in the frame.
+    assert!(say.2.contains("vformat(rsp - 0x2018, 0x2000"), "{}", say.2);
+}
+
 /// A guarded dispatch that stores a register in its dispatch block (the
 /// zero-extended index with a 64- or 32-bit store, or the table base)
 /// still reads as a switch: a store writes no register.

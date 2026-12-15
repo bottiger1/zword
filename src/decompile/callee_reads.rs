@@ -1156,7 +1156,11 @@ pub(crate) fn signature_of_output(
 pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<BodyReads> {
     let profile = super::profile::profile(super::profile::NATIVE_HIR_PROFILE)?;
     let graph = crate::analysis::analyze_function(image, entry, LIMITS).ok()?;
-    let ir = lift_function_for_schema(&graph, profile.ir_schema);
+    let mut ir = lift_function_for_schema(&graph, profile.ir_schema);
+    // A stack probe hands back every register (the pipeline's contract):
+    // `sub rsp, rax` after it lowers the stack by the size the function
+    // put in RAX, and the frame keeps its offsets.
+    crate::callee_effects::keep_across_calls(&mut ir, &crate::analysis::stack_probes(&graph));
     let tail_jumps = super::pipeline::GraphSideInfo::from_graph(&graph).tail_jumps;
     // A call through a pointer at a fixed address (an import slot) leaves
     // the graph partial, but the path goes on after it, and the result

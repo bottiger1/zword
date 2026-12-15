@@ -2054,18 +2054,21 @@ fn annotate_callee_preserves(
             || (root.starts_with('x')
                 && aarch64_callee_register(root).is_some_and(|register| arm & (1 << register) != 0))
     };
-    // The Microsoft x64 stack probe hands back every register and the
-    // stack pointer as they were (`libid::is_msvc_x64_stack_probe`): RAX,
+    // The Microsoft x64 stack probe and MinGW's hand back every register
+    // and the stack pointer as they were (`libid::is_msvc_x64_stack_probe`,
+    // `libid::is_mingw_x64_stack_probe`): RAX,
     // the size `sub rsp, rax` subtracts after the call, and every other
     // volatile register this function names.
     let mut probes = BTreeMap::new();
     if convention == CallConvention::MicrosoftX64 {
         for &target in &targets {
-            if crate::libid::is_msvc_x64_helper(
-                image,
-                target,
+            if [
                 crate::libid::MsvcX64Helper::StackProbe,
-            ) {
+                crate::libid::MsvcX64Helper::MingwStackProbe,
+            ]
+            .into_iter()
+            .any(|probe| crate::libid::is_msvc_x64_helper(image, target, probe))
+            {
                 let registers: Vec<String> = ["rax", "rcx", "rdx", "r8", "r9", "r10", "r11"]
                     .into_iter()
                     .filter(|root| *root == "rax" || named(root))
