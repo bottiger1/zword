@@ -1140,7 +1140,12 @@ impl Context<'_> {
         let registers = store::argument_registers(&self.abi);
         let positional = self.abi.name.starts_with("win64") && !self.abi.name.contains("arm");
         let x86 = matches!(self.abi.name, "sysv-x86_64" | "win64");
-        let mut next = 0;
+        // A result returned through a hidden pointer takes an argument
+        // register before the parameters at and after its position.
+        let Ok(hidden) = self.hidden_return(signature) else {
+            return Vec::new();
+        };
+        let mut next = usize::from(!positional && hidden.is_some());
         let mut next_float = 0;
         // The next stack slot of a System V argument; None once a slot's
         // size is not known.
@@ -1148,7 +1153,9 @@ impl Context<'_> {
         let mut out = Vec::new();
         for (index, (_, ty)) in signature.params.iter().enumerate() {
             let integer = integer_class(ty, &self.abi, &self.resolvers, 0);
-            let slot = if positional { index } else { next };
+            // The argument position: Microsoft x64 counts every parameter.
+            let position = index + usize::from(hidden.is_some_and(|at| index >= at));
+            let slot = if positional { position } else { next };
             let stripped = self.strip(ty);
             let float_scalar = matches!(
                 stripped,
@@ -1178,7 +1185,7 @@ impl Context<'_> {
                 }
                 if positional {
                     return scalar
-                        .then(|| index.checked_sub(4).and_then(|k| WIN64_STACK.get(k)))
+                        .then(|| position.checked_sub(4).and_then(|k| WIN64_STACK.get(k)))
                         .flatten()
                         .copied();
                 }
@@ -1193,7 +1200,7 @@ impl Context<'_> {
             if !integer {
                 if x86 && float_scalar {
                     let register = if positional {
-                        XMM[..4].get(index).copied()
+                        XMM[..4].get(position).copied()
                     } else {
                         next_float += 1;
                         XMM.get(next_float - 1).copied()
@@ -1235,6 +1242,62 @@ impl Context<'_> {
             out.push((register, index));
         }
         out
+    }
+
+    /// The argument position of the hidden pointer a caller passes for a
+    /// result returned in memory, None for a result returned in registers
+    /// (or none), Err where the signature does not say which. Microsoft
+    /// x64 returns a class from a member function (one whose first
+    /// parameter is `this`) always in memory, its pointer after `this`; a
+    /// free function's one of other than 1, 2, 4 or 8 bytes, its pointer
+    /// first, while one of those sizes is returned in RAX or not by rules
+    /// (user-declared constructors, private members, bases) a signature
+    /// does not state. System V returns one of more than 16 bytes in
+    /// memory, its pointer first (before `this`).
+    fn hidden_return(&self, signature: &Signature) -> Result<Option<usize>, ()> {
+        let Some(ret) = &signature.ret else {
+            return Ok(None);
+        };
+        let stripped = self.strip(ret);
+        let record = match &stripped {
+            Ty::Named {
+                kind: DefKind::Struct | DefKind::Union,
+                name,
+            } => name,
+            Ty::Unknown { .. } | Ty::Array { .. } | Ty::Function(_) => {
+                return if matches!(self.abi.name, "win64" | "sysv-x86_64") {
+                    Err(())
+                } else {
+                    Ok(None)
+                };
+            }
+            _ => return Ok(None),
+        };
+        let member = signature
+            .params
+            .first()
+            .is_some_and(|(name, _)| name == "this");
+        match self.abi.name {
+            "win64" => {
+                // The vector types are returned in XMM0.
+                if record.starts_with("__m") {
+                    return Err(());
+                }
+                if member {
+                    return Ok(Some(1));
+                }
+                match self.size_of(&stripped) {
+                    Some(1 | 2 | 4 | 8) | None => Err(()),
+                    Some(_) => Ok(Some(0)),
+                }
+            }
+            "sysv-x86_64" => match self.size_of(&stripped) {
+                Some(size) if size > 16 => Ok(Some(0)),
+                Some(_) => Ok(None),
+                None => Err(()),
+            },
+            _ => Ok(None),
+        }
     }
 
     fn load_variables(&mut self) {
@@ -1405,6 +1468,11 @@ impl Context<'_> {
             return None;
         }
         if params != sig.params.len() && !(params == 0 && sig.params.is_empty()) {
+            return None;
+        }
+        // The stored header lists a hidden result pointer as one of its
+        // parameters: the counts agreeing would pair the wrong ones.
+        if self.hidden_return(sig) != Ok(None) {
             return None;
         }
         let original = line
@@ -2920,6 +2988,10 @@ impl flow::Stated for Context<'_> {
     fn param(&self, signature: &Signature, index: usize, count: usize) -> Option<Ty> {
         let fixed = signature.params.len();
         if count != fixed && !(signature.variadic && count >= fixed) {
+            return None;
+        }
+        // A call passes a hidden result pointer among its arguments.
+        if self.hidden_return(signature) != Ok(None) {
             return None;
         }
         // Arguments print in the order of their registers: only a

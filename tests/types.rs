@@ -637,3 +637,95 @@ fn applied_types_travel_to_other_functions() {
         }
     }
 }
+
+/// `tests/fixtures/msvc_members` (see its README): an MSVC DLL and its PDB.
+/// A member function's `this` is RCX and its declared parameters follow
+/// it; a static member has no `this`; a result returned through a hidden
+/// pointer takes the register after `this` (a member) or the first (a free
+/// function), and where the signature does not say whether the result is
+/// returned in memory no parameter is named; operator functions print as
+/// C++ writes them.
+#[test]
+fn a_pdb_member_signature_names_this_and_then_the_declared_parameters() {
+    let scratch = fixtures::Scratch::new("types-pdb-members");
+    let store = scratch.0.join("store");
+    let dll = fixture("../msvc_members/members.dll", &scratch.0.join("in"));
+    let pdb = fixture("../msvc_members/members.pdb", &scratch.0.join("in"));
+    let loaded = run(
+        &store,
+        &["types-load", dll.to_str().unwrap(), pdb.to_str().unwrap()],
+    );
+    assert_eq!(loaded["status"], "applied", "{loaded}");
+    let id = loaded["binary_id"].as_str().unwrap().to_owned();
+    let text = |name: &str| -> String {
+        let shown = run(&store, &["decompile", &id, name]);
+        let text = shown["pseudocode"].as_str().unwrap_or_default().to_owned();
+        eprintln!("==== {name}\n{text}");
+        text
+    };
+    let all: Vec<(&str, String)> = [
+        "Grid::add_cell",
+        "Grid::clamp_count",
+        "Grid::corner",
+        "Grid::sum",
+        "Grid::grow",
+        "make_wide",
+        "make_pair",
+        // The copy assignment the export defines.
+        "0x180001000",
+    ]
+    .into_iter()
+    .map(|name| (name, text(name)))
+    .collect();
+    let of = |name: &str| &all.iter().find(|(n, _)| *n == name).unwrap().1;
+    let mut wrong = Vec::new();
+    let mut want = |name: &str, holds: bool, what: &str| {
+        if !holds {
+            wrong.push(format!("{name}: {what}\n{}", of(name)));
+        }
+    };
+    let has = |name: &str, line: &str| of(name).contains(line);
+    for (name, line) in [
+        // `this` in RCX, `value` in RDX, `weight` in XMM2; the PDB's
+        // prototype and the class's fields through `this`.
+        (
+            "Grid::add_cell",
+            "int __cdecl Grid::add_cell(struct Grid *this, long long value, float weight) {",
+        ),
+        ("Grid::add_cell", "(weight * this->scale)"),
+        ("Grid::add_cell", "this->count = v2 + 1;"),
+        // A static member: no `this`.
+        (
+            "Grid::clamp_count",
+            "int __cdecl Grid::clamp_count(int n, int top) {",
+        ),
+        // The result's buffer in RDX after `this`: `k` is R8, and the
+        // stored header stays.
+        ("Grid::corner", "uint32_t k) {"),
+        ("Grid::corner", "*(float*)rdx = v1 * this->scale;"),
+        // A variadic member: `this` in RCX, `n` in RDX.
+        (
+            "Grid::sum",
+            "int __cdecl Grid::sum(struct Grid *this, int n, ...) {",
+        ),
+        // A free function's buffer in RCX: `seed` is RDX.
+        ("make_wide", "rcx->field_0 = seed;"),
+        // Returned in RAX or in memory by rules the PDB does not state:
+        // the registers keep their names.
+        ("make_pair", "make_pair(uint32_t rcx, uint32_t rdx) {"),
+        // Operator functions as C++ writes them.
+        ("Grid::grow", "operator new[]("),
+        ("Grid::grow", "operator delete[](this->cells)"),
+        ("0x180001000", "Grid::operator=("),
+    ] {
+        want(name, has(name, line), line);
+    }
+    for (name, line) in [
+        ("Grid::corner", "Point Grid::corner"),
+        ("Grid::grow", "\\u{"),
+        ("0x180001000", "\\u{"),
+    ] {
+        want(name, !has(name, line), &format!("no {line}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}

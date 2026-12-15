@@ -42,18 +42,62 @@ pub fn is_plain(name: &str) -> bool {
     depth == 0
 }
 
+/// The operators a C++ operator function names (`operator new[]`,
+/// `operator==`, `operator()`), as MSVC and the Itanium demangler spell
+/// them.
+const OPERATORS: &[&str] = &[
+    "new", "delete", "new[]", "delete[]", "co_await", "+", "-", "*", "/", "%", "^", "&", "|", "~",
+    "!", "=", "<", ">", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<", ">>", "<<=", ">>=",
+    "==", "!=", "<=", ">=", "<=>", "&&", "||", "++", "--", ",", "->*", "->", "()", "[]",
+];
+
+/// Whether `name` is a C++ operator function's name, which prints as
+/// itself: a plain scope (or none), then `operator` and one operator of
+/// [`OPERATORS`] (`ns::Pool::operator new[]`), or a conversion function,
+/// `operator` and a type of plain words and `*` or `&` marks separated by
+/// single spaces (`operator bool`, `operator char const *`).
+pub fn is_operator(name: &str) -> bool {
+    let (scope, last) = match name.rfind("::operator") {
+        Some(at) => (&name[..at], &name[at + 2..]),
+        None => ("", name),
+    };
+    if !scope.is_empty() && !is_plain(scope) {
+        return false;
+    }
+    let Some(rest) = last.strip_prefix("operator") else {
+        return false;
+    };
+    if OPERATORS.contains(&rest.strip_prefix(' ').unwrap_or(rest)) {
+        return true;
+    }
+    let Some(ty) = rest.strip_prefix(' ') else {
+        return false;
+    };
+    let mut words = ty.split(' ');
+    words.next().is_some_and(|first| {
+        is_plain(first) && !first.contains("::operator") && first != "operator"
+    }) && words.all(|word| {
+        !word.is_empty()
+            && (word.bytes().all(|byte| matches!(byte, b'*' | b'&'))
+                || (is_plain(word) && word != "operator"))
+    })
+}
+
 /// Whether a character prints as itself inside an escaped name.
 fn kept(c: char) -> bool {
     c.is_ascii_alphanumeric() || "_$@.:".contains(c)
 }
 
 /// The text of `name` to print as code: the name itself when
-/// [`is_plain`], else the name with every character other than ASCII
-/// letters, digits and `_ $ @ . :` written as `\u{HEX}` (a leading digit
-/// too). The result is never empty, holds printable ASCII only, and has no
-/// space, quote, comment mark or operator outside a template list.
+/// [`is_plain`] or a C++ operator function's name ([`is_operator`]),
+/// else the name with every character other than ASCII letters, digits
+/// and `_ $ @ . :` written as `\u{HEX}` (a leading digit too). The result
+/// is never empty, holds printable ASCII only, and has no space, quote,
+/// comment mark or operator outside a template list, except the operator
+/// (and the spaces) of an operator function's name, which C++ reads as
+/// that one name.
 pub fn display(name: &str) -> Cow<'_, str> {
-    if is_plain(name) {
+    if is_plain(name) || is_operator(name) {
         return Cow::Borrowed(name);
     }
     if name.is_empty() {
@@ -158,6 +202,34 @@ mod tests {
         ] {
             assert_eq!(display(name), name, "{name}");
             assert_eq!(render(name).original, None);
+        }
+        // C++ operator functions, as they are written.
+        for name in [
+            "operator new",
+            "operator new[]",
+            "operator delete[]",
+            "ns::Pool::operator==",
+            "Grid::operator()",
+            "Grid::operator[]",
+            "Stream::operator<<",
+            "Ptr<int>::operator->",
+            "Flag::operator bool",
+            "Text::operator char const *",
+            "Holder<char *>::operator Holder<int> &",
+        ] {
+            assert!(is_operator(name), "{name}");
+            assert_eq!(display(name), name, "{name}");
+        }
+        // Anything else around `operator` is escaped as before.
+        for (name, shown) in [
+            ("operator new;", "operator\\u{20}new\\u{3b}"),
+            ("operator+ x", "operator\\u{2b}\\u{20}x"),
+            ("operator  bool", "operator\\u{20}\\u{20}bool"),
+            ("operator/*", "operator\\u{2f}\\u{2a}"),
+            ("a+b::operator==", "a\\u{2b}b::operator\\u{3d}\\u{3d}"),
+            ("operator", "operator"),
+        ] {
+            assert_eq!(display(name), shown, "{name}");
         }
         // An MSVC name starts with ?, which is the conditional operator.
         assert_eq!(display("?bar@@YAXXZ"), "\\u{3f}bar@@YAXXZ");

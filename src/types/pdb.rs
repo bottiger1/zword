@@ -1099,13 +1099,17 @@ impl<'a> Conv<'a> {
         }
     }
 
-    /// A procedure's signature (`this` not included for member functions).
+    /// A procedure's signature. A member function that has a `this`
+    /// (`LF_MFUNCTION` with a `this` type; a static member has none) takes
+    /// it as its first parameter, named `this`, as DWARF lists it: the
+    /// declared parameters follow it in the argument registers.
     fn signature(&mut self, leaf: u16, body: &'a [u8], depth: usize) -> Option<Signature> {
         let mut c = Cur::new(body);
         let rv = c.u32()?;
+        let mut this = 0;
         if leaf == LF_MFUNCTION {
             let _class = c.u32()?;
-            let _this = c.u32()?;
+            this = c.u32()?;
         }
         let cc = c.u8()?;
         let _attr = c.u8()?;
@@ -1121,6 +1125,10 @@ impl<'a> Conv<'a> {
             variadic: false,
             calling_convention: calling_convention(cc),
         };
+        if this != 0 {
+            let ty = self.ty(this, depth + 1);
+            sig.params.push(("this".to_owned(), ty));
+        }
         if arglist == 0 {
             return Some(sig);
         }
@@ -1820,18 +1828,21 @@ impl<'a> Ctx<'a> {
                     locals.push(v.var);
                 }
             }
-            if params.len() == n + 1
-                && let Some(i) = params.iter().position(|p| p.name == "this")
-            {
-                locals.insert(0, params.remove(i));
+            // The signature's `this` comes first, whatever the order of
+            // the records; one the records do not list names nothing.
+            let this = sig_known && func.signature.params.first().is_some_and(|p| p.0 == "this");
+            if this && let Some(i) = params.iter().position(|p| p.name == "this") {
+                let record = params.remove(i);
+                params.insert(0, record);
             }
+            let skip = usize::from(this && params.first().is_none_or(|p| p.name != "this"));
             if !sig_known {
                 func.signature.params = params
                     .iter()
                     .map(|p| (p.name.clone(), p.ty.clone()))
                     .collect();
-            } else if params.len() == n {
-                for (s, p) in func.signature.params.iter_mut().zip(&params) {
+            } else if params.len() + skip == n {
+                for (s, p) in func.signature.params.iter_mut().skip(skip).zip(&params) {
                     s.0 = p.name.clone();
                 }
             } else {
@@ -2987,7 +2998,11 @@ impl Fingerprinter {
             LF_PROCEDURE | LF_MFUNCTION => {
                 let rv = c.u32().unwrap_or(0);
                 if leaf == LF_MFUNCTION {
-                    c.skip(8);
+                    let _class = c.u32();
+                    let this = c.u32().unwrap_or(0);
+                    if this != 0 {
+                        self.ty(conv, this, depth + 1).hash(&mut h);
+                    }
                 }
                 let cc = c.u8();
                 let _ = c.u8();
@@ -3403,11 +3418,28 @@ mod tests {
         ];
         assert_eq!(length.signature.params, want);
 
-        // Member function: `this` is not a parameter of the signature.
+        // Member function: `this` is the first parameter, before the
+        // declared ones, as the argument registers carry it.
         let twice = func(&info, "Derived::twice");
-        assert_eq!(twice.signature.params, [("k".to_string(), int())]);
-        assert_eq!(twice.params.len(), 1);
-        assert_eq!(twice.locals[0].name, "this");
+        assert_eq!(twice.signature.params.len(), 2, "{:?}", twice.signature);
+        assert_eq!(twice.signature.params[0].0, "this");
+        // A pointer to the class, `const` itself for clang's `this`.
+        let this = match &twice.signature.params[0].1 {
+            Ty::Qualified { ty, .. } => ty.as_ref(),
+            ty => ty,
+        };
+        assert!(
+            matches!(this, Ty::Pointer { reference: false, to, .. }
+                if matches!(to.as_ref(), Ty::Named { name, .. } if name == "Derived")
+                    || matches!(to.as_ref(), Ty::Qualified { ty, .. }
+                        if matches!(ty.as_ref(), Ty::Named { name, .. } if name == "Derived"))),
+            "{:?}",
+            twice.signature.params[0]
+        );
+        assert_eq!(twice.signature.params[1], ("k".to_string(), int()));
+        assert_eq!(twice.params.len(), 2);
+        assert_eq!(twice.params[0].name, "this");
+        assert!(twice.locals.iter().all(|local| local.name != "this"));
         assert_eq!(
             twice.linkage_name.as_deref(),
             Some("?twice@Derived@@QEBAHH@Z")
