@@ -1057,3 +1057,111 @@ fn an_argument_every_entering_pad_sets_is_set_in_the_shared_code() {
     assert!(shared.contains("sub_140002000(rdi)"), "{text}");
     assert!(!shared.contains("/*?*/"), "{text}");
 }
+
+/// The calls of a hir function with the preserved registers their build
+/// recorded, by address.
+fn observed_calls(function: &crate::decompile::hir::Function) -> Vec<(u64, usize)> {
+    let mut calls: Vec<(u64, usize)> = function
+        .values
+        .iter()
+        .filter_map(|value| match &value.op {
+            crate::decompile::hir::Op::Call(site) => {
+                let &first = function.origins.members(value.origin).first()?;
+                let address = function.insns.get(first as usize)?.address;
+                Some((address, site.preserved.len()))
+            }
+            _ => None,
+        })
+        .collect();
+    calls.sort_unstable();
+    calls
+}
+
+#[test]
+fn a_call_a_catch_guards_records_the_registers_its_continuation_resumes_with() {
+    // FH4: the call at ENTRY + 4 lies in the catch record's try region.
+    let graph = function(&MOV_EAX_1);
+    assert_eq!(protected_calls(&graph), [ENTRY + 4]);
+    let output = pipeline::run(&graph, &pipeline::Context::current());
+    let body = output.ssa.hir().expect("a native profile keeps its HIR");
+    let observed = observed_calls(body);
+    assert!(
+        observed
+            .iter()
+            .any(|&(address, preserved)| address == ENTRY + 4 && preserved > 0),
+        "{observed:?}"
+    );
+    // A C scope or FH3 catch row guards it the same way.
+    let mut rows = function(&MOV_EAX_1);
+    let cleanup = rows.exception_cleanup.as_mut().unwrap();
+    let scope = cleanup.evidence.pe_scope_table.as_mut().unwrap();
+    scope.kind = "fh3_catch".to_owned();
+    scope.fh4 = None;
+    cleanup.evidence.call_sites = vec![ExceptionCallSite {
+        protected_start: ENTRY + 4,
+        protected_end: ENTRY + 0xa,
+        landing_pad: Some(CONTINUATION),
+        action: None,
+        file_offset: 0x4008,
+        bytes: "04100000091000000100000011100000".to_owned(),
+        clauses: Vec::new(),
+        table: None,
+    }];
+    assert_eq!(protected_calls(&rows), [ENTRY + 4]);
+}
+
+#[test]
+fn a_call_outside_every_guarded_range_records_nothing() {
+    // The try region ends before the call.
+    let mut graph = function(&MOV_EAX_1);
+    let cleanup = graph.exception_cleanup.as_mut().unwrap();
+    let scope = cleanup.evidence.pe_scope_table.as_mut().unwrap();
+    for catch in &mut scope.fh4.as_mut().unwrap().catch_continuations {
+        catch.protected_ranges = vec![ENTRY..ENTRY + 4];
+    }
+    assert!(protected_calls(&graph).is_empty());
+    // A function the handler data names no continuation of.
+    let mut plain = function(&MOV_EAX_1);
+    plain
+        .warnings
+        .retain(|warning| warning != CONTINUATION_ENTRY_WARNING);
+    assert!(protected_calls(&plain).is_empty());
+}
+
+/// `tests/fixtures/msvc_catch/catch.dll` (see its README), built by MSVC:
+/// `guarded_flag` (0x180001000) and `guarded_step` (0x180001040) call
+/// through a pointer inside a try region whose catch continues in the
+/// function; `plain_step` (0x180001060) has no try region.
+#[test]
+fn an_msvc_call_a_try_guards_records_the_registers_its_catch_continuation_resumes_with() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/msvc_catch/catch.dll");
+    let image = crate::image::Image::open(&path).expect("open image");
+    let limits = Limits {
+        max_instructions: 4096,
+        max_blocks: 1024,
+    };
+    for (entry, call) in [
+        (0x1_8000_1000u64, 0x1_8000_101cu64),
+        (0x1_8000_1040, 0x1_8000_1049),
+    ] {
+        let graph = crate::analysis::analyze_function(&image, entry, limits).expect("analysis");
+        assert!(
+            has_continuations(&graph),
+            "0x{entry:x}: {:?}",
+            graph.warnings
+        );
+        assert_eq!(protected_calls(&graph), [call], "0x{entry:x}");
+        let output = pipeline::run(&graph, &pipeline::Context::current());
+        let body = output.ssa.hir().expect("a native profile keeps its HIR");
+        let observed = observed_calls(body);
+        assert!(
+            observed
+                .iter()
+                .any(|&(address, preserved)| address == call && preserved > 0),
+            "0x{entry:x}: {observed:?}"
+        );
+    }
+    let plain = crate::analysis::analyze_function(&image, 0x1_8000_1060, limits).expect("analysis");
+    assert!(protected_calls(&plain).is_empty());
+}

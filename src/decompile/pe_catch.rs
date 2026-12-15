@@ -24,6 +24,13 @@
 //! changed and the routine claims nothing about what the try region or the
 //! handler left behind.
 //!
+//! The body's calls a catch guards (`protected_calls`) record the
+//! registers the convention preserves as they are at the call
+//! (`CallSite::preserved`), as an ELF function's calls a landing pad covers
+//! do: the runtime resumes the continuation with those registers as they
+//! were when the call threw, so code that rewrites what a value carries in
+//! them counts them as read whole there.
+//!
 //! What is observed and what is inferred is said in the comment lines in
 //! front of each routine. Observed: the handler record (address, file
 //! offset, bytes), the funclet address, the guarded instruction ranges and
@@ -461,6 +468,20 @@ pub(crate) fn elf_sections(graph: &FunctionGraph) -> Vec<Section> {
     sections
 }
 
+/// The protected ranges of the call-site rows `row` selects.
+fn row_ranges(
+    cleanup: &ExceptionCleanup,
+    row: impl Fn(&crate::analysis::ExceptionCallSite) -> bool,
+) -> Vec<(u64, u64)> {
+    cleanup
+        .evidence
+        .call_sites
+        .iter()
+        .filter(|candidate| row(candidate))
+        .map(|row| (row.protected_start, row.protected_end))
+        .collect()
+}
+
 /// The call instructions of `blocks` that lie in a protected range of a
 /// call-site row `row` selects, ascending.
 fn calls_in<'b>(
@@ -468,13 +489,12 @@ fn calls_in<'b>(
     cleanup: &ExceptionCleanup,
     row: impl Fn(&crate::analysis::ExceptionCallSite) -> bool,
 ) -> Vec<u64> {
-    let ranges: Vec<(u64, u64)> = cleanup
-        .evidence
-        .call_sites
-        .iter()
-        .filter(|candidate| row(candidate))
-        .map(|row| (row.protected_start, row.protected_end))
-        .collect();
+    calls_in_ranges(blocks, &row_ranges(cleanup, row))
+}
+
+/// The call instructions of `blocks` that lie in one of `ranges`,
+/// ascending.
+fn calls_in_ranges<'b>(blocks: impl Iterator<Item = &'b Block>, ranges: &[(u64, u64)]) -> Vec<u64> {
     let mut calls: Vec<u64> = blocks
         .flat_map(|block| &block.instructions)
         .filter(|instruction| {
@@ -490,17 +510,40 @@ fn calls_in<'b>(
     calls
 }
 
-/// The calls of an x86-64 ELF function's own body whose exceptions go to
-/// a landing pad, ascending: where its build records the preserved
-/// registers (`ssa_build::BuildOptions::observe_preserved`). Empty for any
-/// other graph.
+/// The calls of a function's own body whose exceptions the function
+/// itself handles, ascending: where its build records the registers the
+/// convention preserves (`ssa_build::BuildOptions::observe_preserved`), as
+/// what the handling code may read of them. For an x86-64 ELF function
+/// those a landing pad covers. For a PE32+ x86-64 function with
+/// continuations (`has_continuations`), those in a guarded range of a
+/// catch the handler data names (FH4 catch records, FH3 catch and C scope
+/// rows): the runtime resumes the continuation with the preserved
+/// registers as they were at the call that threw. Empty for any other
+/// graph.
 pub(crate) fn protected_calls(graph: &FunctionGraph) -> Vec<u64> {
-    match elf_cleanup(graph) {
-        Some(cleanup) => calls_in(graph.blocks.iter(), cleanup, |row| {
+    if let Some(cleanup) = elf_cleanup(graph) {
+        return calls_in(graph.blocks.iter(), cleanup, |row| {
             row.landing_pad.is_some()
-        }),
-        None => Vec::new(),
+        });
     }
+    if !has_continuations(graph) {
+        return Vec::new();
+    }
+    let Some(cleanup) = cleanup(graph) else {
+        return Vec::new();
+    };
+    let mut ranges = row_ranges(cleanup, |row| row.landing_pad.is_some());
+    ranges.extend(
+        cleanup
+            .evidence
+            .pe_scope_table
+            .iter()
+            .flat_map(|scope| &scope.fh4)
+            .flat_map(|fh4| &fh4.catch_continuations)
+            .flat_map(|catch| &catch.protected_ranges)
+            .map(|range| (range.start, range.end)),
+    );
+    calls_in_ranges(graph.blocks.iter(), &ranges)
 }
 
 /// The other routines a routine's warnings say it continues in: start
