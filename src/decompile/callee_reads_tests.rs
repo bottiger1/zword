@@ -276,11 +276,12 @@ fn a_register_saved_only_to_be_restored_is_not_read() {
         ret(),
     ]);
     assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct, 0b110);
-    // A buffer below the saves is another object: its address reaching a
-    // save is no C (libgcc's unwinder pushes RDX and RAX and hands out
-    // its context's address).
+    // A buffer below the saves that the function writes values into is
+    // another object: its address reaching a save is no C (libgcc's
+    // unwinder pushes RDX and RAX and fills its context below them).
     let ir = program(vec![
         store(based("rsp", -8), read("rdx")),
+        store(based("rsp", -0x10), add(read("rcx"), constant(1))),
         store(based("rsp", -0x40), constant(0)),
         write("rdi", add(read("rsp"), constant((-0x40i64) as u64))),
         call(CallConvention::SysvAmd64, None),
@@ -300,12 +301,42 @@ fn a_register_saved_only_to_be_restored_is_not_read() {
             right: constant(0x100),
             bits: 64,
         },
-        write("rdi", add(read("rsp"), constant((-0x110i64) as u64))),
         call(CallConvention::SysvAmd64, None),
         write("rdx", load(based("rsp", -8))),
         ret(),
     ]);
     assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct & 0b100, 0);
+    // An address above the save (the frame's CFA, entry RSP + 8) reaches
+    // it: push rsi; lea rdi, [rsp + 16]; call g, which reads [rdi - 16].
+    let ir = program(vec![
+        store(based("rsp", -8), read("rsi")),
+        write("rdi", add(read("rsp"), constant(8))),
+        call(CallConvention::SysvAmd64, None),
+        write("rsi", load(based("rsp", -8))),
+        ret(),
+    ]);
+    assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct & 0b10, 0b10);
+    // A pad (`sub rsp, 8`, never written) or a pushed immediate between
+    // two pushes leaves the block whole: push rdx; pad or push 0; push
+    // rsi; mov rdi, rsp reads RDX too.
+    for pad in [None, Some(constant(0))] {
+        let mut effects = vec![store(based("rsp", -8), read("rdx"))];
+        if let Some(value) = pad {
+            effects.push(store(based("rsp", -16), value));
+        }
+        effects.extend([
+            store(based("rsp", -24), read("rsi")),
+            write("rdi", add(read("rsp"), constant((-24i64) as u64))),
+            call(CallConvention::SysvAmd64, None),
+            write("rsi", load(based("rsp", -24))),
+            write("rdx", load(based("rsp", -8))),
+            ret(),
+        ]);
+        assert_eq!(
+            reads(&program(effects), CallConvention::SysvAmd64).direct & 0b110,
+            0b110
+        );
+    }
     // A spill never reloaded is a read (an unused parameter at -O0).
     let ir = program(vec![store(based("rsp", -8), read("rdx")), ret()]);
     assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct, 0b100);

@@ -135,3 +135,92 @@ c_e5:
  add rax, 1
  ret
 .size c_e5, .-c_e5
+
+# Review round 3 probes (e6.S): e6 hands out the CFA above a pushed RSI;
+# e7 and e8 put a pad or a pushed immediate between two pushes; e9
+# overwrites a save; e10 stores RSP; e11 passes it by lea.
+.macro FN name
+.globl \name
+.type \name, @function
+\name:
+.endm
+.macro CALLER name callee
+FN \name
+ add rdi, 1
+ call \callee
+ add rax, 1
+ ret
+.endm
+# g_up(p): reads p[-2] (a slot below the pointer, as code given a CFA reads a save through CFI).
+FN g_up
+ mov rax, [rdi-16]
+ ret
+# g_three6(p): reads p[0], p[1], p[2].
+FN g_three6
+ mov rax, [rdi]
+ add rax, [rdi+8]
+ add rax, [rdi+16]
+ ret
+# e6: push rsi; hand out the CFA (entry rsp + 8); g_up reads the pushed RSI through it.
+FN e6
+ push rsi
+ lea rdi, [rsp+16]
+ call g_up
+ pop rsi
+ ret
+CALLER c_e6 e6
+# e7: push rdx; sub rsp, 8 (a pad); push rsi; rdi = rsp; g_three6 reads rsi, the pad and rdx.
+FN e7
+ push rdx
+ sub rsp, 8
+ push rsi
+ mov rdi, rsp
+ call g_three6
+ pop rsi
+ add rsp, 8
+ pop rdx
+ ret
+CALLER c_e7 e7
+# e8: push rdx; push 0; push rsi; rdi = rsp; g_three6 reads rsi, 0 and rdx.
+FN e8
+ push rdx
+ push 0
+ push rsi
+ mov rdi, rsp
+ call g_three6
+ pop rsi
+ add rsp, 8
+ pop rdx
+ ret
+CALLER c_e8 e8
+# e9: push rdx; push rsi; the RSI slot overwritten with 5; rdi = rsp; g_three6 reads 5, rdx and the return address.
+FN e9
+ push rdx
+ push rsi
+ mov qword ptr [rsp], 5
+ mov rdi, rsp
+ call g_three6
+ pop rsi
+ pop rdx
+ ret
+CALLER c_e9 e9
+# e10: push rsi; the stack pointer stored to memory at [rdi] (escape by store); g_ind reads it back.
+FN g_ind
+ mov rax, [rdi]
+ mov rax, [rax]
+ ret
+FN e10
+ push rsi
+ mov [rdi], rsp
+ call g_ind
+ pop rsi
+ ret
+CALLER c_e10 e10
+# e11: push rsi; lea rdi, [rsp+0] passed (lea form).
+FN e11
+ push rsi
+ lea rdi, [rsp]
+ call g_three6
+ pop rsi
+ ret
+CALLER c_e11 e11

@@ -1130,6 +1130,27 @@ fn register_saves(
             _ => None,
         })
         .collect();
+    // The bytes each store writes, with whether it is a push of a
+    // register's entry value or a constant (which leave a block of saves
+    // unbroken).
+    let writes: Vec<(i64, i64, bool)> = function
+        .values
+        .iter()
+        .filter_map(|value| {
+            let Op::Store { addr, v, .. } = value.op else {
+                return None;
+            };
+            let stored = function.values.get(v as usize)?;
+            let start = offset_of(addr)?;
+            let plain = matches!(stored.op, Op::Const(_))
+                || (stored.bits == 64 && matches!(stored.op, Op::LiveIn(_)));
+            Some((
+                start,
+                start + i64::from(stored.bits.div_ceil(8)).max(1),
+                plain,
+            ))
+        })
+        .collect();
     // Uses of each value, and those that are a register's value at an exit
     // (only ever as the same register).
     let mut uses = vec![0u32; function.values.len()];
@@ -1177,22 +1198,31 @@ fn register_saves(
                 return false;
             };
             // A slot that a frame address the function lets go of may
-            // reach is read through it: one pointing into the slot (`push
-            // rsi; mov rdi, rsp; call g`), or one below it with only
-            // register saves between: the base of a block of pushes
-            // (`push rdx; push rsi; mov rdi, rsp`) or a slot just below
-            // them (`push rdx; sub rsp, 8; mov rdi, rsp`). A pointer to a
-            // larger object further down (a buffer below the saves)
-            // reaching a save is no C, so it is not counted: libgcc's
-            // unwinder hands out such pointers with RDX and RAX pushed.
-            // Not the stack pointer as itself.
+            // reach is read through it. An address at or above the slot
+            // reaches it (a pointer into it, or the frame's CFA, from
+            // which code locates saves as the unwinder does through its
+            // CFI). One below it reaches it across slots that hold saves
+            // or that nothing writes but pushes and constant stores (a
+            // pad, a pushed immediate): the base of a block of pushes
+            // (`push rdx; push rsi; mov rdi, rsp`) or a slot just below.
+            // A buffer the function writes other values into ends the
+            // block. Not the stack pointer as itself.
             if escaped.iter().any(|&offset| {
-                (slot..slot + 8).contains(&offset)
-                    || (offset < slot
-                        && (slot - offset) % 8 == 0
-                        && (offset + 8..slot)
-                            .step_by(8)
-                            .all(|below| pushed.contains(&below)))
+                if offset >= slot {
+                    return true;
+                }
+                let mut between = slot - 8;
+                while between > offset {
+                    if !pushed.contains(&between)
+                        && !writes.iter().all(|&(start, end, plain)| {
+                            plain || end <= between || start >= between + 8
+                        })
+                    {
+                        return false;
+                    }
+                    between -= 8;
+                }
+                true
             }) {
                 return false;
             }

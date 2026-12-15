@@ -28,3 +28,9 @@ save; `k_13` reads RDI and RDX, `k_2` only RSI. `gap.c` (as `gap.so`, gcc
 Round 2: `e4` pushes RDX and RSI and passes the lower slot's address, so
 the callee reads both; its callers take RSI and RDX. `e5` passes a
 scratch slot below the pushed RDX: RSI is a marked gap, RDX is read.
+
+Round 3: `e6` pushes RSI and hands out the CFA (entry RSP + 8); the callee
+reads the save below it. `e7` and `e8` put a pad (`sub rsp, 8`) or a
+pushed immediate between two pushes; `e9` overwrites a save; `e10` stores
+RSP to memory; `e11` passes it by `lea`. Each caller takes every register
+the callee reads through the pointer.
