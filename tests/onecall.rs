@@ -10751,4 +10751,11 @@ fn a_fixed_function_handing_on_a_spilled_parameter_s_address_is_not_variadic() {
         assert!(!text.contains("variadic"), "{text}");
         assert!(!text.contains("for va_start"), "{text}");
     }
+    // Nor do the fixed functions' own texts say they are variadic or
+    // leave out the stores of their named parameters.
+    for name in ["mv_two", "mv_c", "mv_b", "mv_ref3"] {
+        let text = text(name);
+        assert!(!text.contains("variadic"), "{text}");
+        assert!(!text.contains("for va_start"), "{text}");
+    }
 }
