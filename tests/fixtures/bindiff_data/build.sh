@@ -116,3 +116,14 @@ done
 for e in base new; do D=""; [ $e = new ] && D="-DEDIT_new"
   gcc -O2 -fPIC -shared -fcf-protection=none -Wl,--build-id=none $D -o shifts_many_$e.so shifts_many.c
 done
+# A function of 12,000 stores, more than the decompiler prints; the new
+# build changes only the last 100. The source is written here and the
+# images are kept compressed.
+for e in base new; do N=0; [ $e = new ] && N=1
+  awk -v new=$N 'BEGIN { print "void f_tail(volatile long *g, long x) {";
+    for (i = 0; i < 12000; i++) printf "    g[%d] = x * %d + %d;\n", i % 4000, i * 29 + 9 + (new && i >= 11900 ? 7 : 0), i;
+    print "}" }' > /tmp/cut_$e.c
+  gcc -O2 -fPIC -shared -fcf-protection=none -Wl,--build-id=none /tmp/cut_$e.c -o cut_$e.so
+  gzip -9 -n -f cut_$e.so
+  rm -f /tmp/cut_$e.c
+done

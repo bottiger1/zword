@@ -1552,3 +1552,51 @@ fn one_member_added_to_a_structure_is_one_shift_over_every_reader() {
         "{filtered}"
     );
 }
+
+#[test]
+fn texts_the_decompiler_cut_are_never_equal_and_say_which_side_was_cut() {
+    use std::io::Read;
+    let scratch = Scratch::new("bindiff-data-cut-texts");
+    let store = scratch.0.join("store");
+    // 12,000 stores, more than the decompiler prints; the new build
+    // changes only the last 100, past the end of both texts.
+    let image = |name: &str| {
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(
+            std::fs::File::open(fixture(&format!("{name}.so.gz"))).unwrap(),
+        )
+        .read_to_end(&mut bytes)
+        .unwrap();
+        let path = scratch.0.join(format!("{name}.so"));
+        std::fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let (base, new) = (image("cut_base"), image("cut_new"));
+    let reply = zword(
+        &store,
+        &[
+            "diff",
+            &base,
+            &new,
+            "--view",
+            "pair",
+            "--function",
+            "f_tail",
+            "--budget-ms",
+            "60000",
+        ],
+    );
+    let lines = &reply["pseudocode_diff"];
+    assert_eq!(lines["status"], "partial", "{lines}");
+    assert_ne!(lines["equal"], true, "{lines}");
+    for side in ["old", "new"] {
+        assert_eq!(
+            lines["texts_cut"][side], "pseudocode output limit reached",
+            "{lines}"
+        );
+    }
+    assert!(lines["cut_note"].is_string(), "{lines}");
+    // Both texts were cut, at the same place: no line is reported changed.
+    assert_eq!(lines["lines_added"], 0, "{lines}");
+    assert_eq!(lines["lines_removed"], 0, "{lines}");
+}

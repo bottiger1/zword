@@ -594,6 +594,26 @@ fn function_token(token: &Value) -> Option<(usize, usize, u64)> {
 /// The lines of a decompile reply with evidence, each token with the
 /// addresses of the instructions it was printed from; `None` when the
 /// reply has no lines.
+/// Why a decompile reply's text ends before its function does: the
+/// decompiler's output limit, or the byte bound of the reply.
+fn text_cut(reply: &Value) -> Option<&'static str> {
+    let marked = reply["lines"].as_array().is_some_and(|lines| {
+        lines.iter().any(|line| {
+            line["text"].as_str().is_some_and(|text| {
+                text.starts_with("// partial: pseudocode output limit reached")
+                    || text.trim() == "/* output limit reached */"
+            })
+        })
+    });
+    if reply["decompilation"]["coverage"]["output_limited"] == true || marked {
+        Some("pseudocode output limit reached")
+    } else if reply["complete_text"] != true {
+        Some("decompile byte bound reached")
+    } else {
+        None
+    }
+}
+
 fn source_text(
     session: &Session<'_>,
     index: &FunctionIndex,
@@ -1494,10 +1514,17 @@ impl Context<'_> {
                     self.request.offset,
                     self.limit,
                 );
-                if old_text["complete_text"] != true || new_text["complete_text"] != true {
+                let (old_cut, new_cut) = (text_cut(&old_text), text_cut(&new_text));
+                if old_cut.is_some() || new_cut.is_some() {
+                    // Lines past a cut are not compared: equal is not known.
                     lines["status"] = json!("partial");
-                    lines["note"] =
-                        json!("At least one pseudocode text was cut at the decompile byte bound.");
+                    if lines["equal"] == true {
+                        lines["equal"] = Value::Null;
+                    }
+                    lines["texts_cut"] = json!({ "old": old_cut, "new": new_cut });
+                    lines["cut_note"] = json!(
+                        "The text of the side texts_cut names ends before the function does, so no line past the cut is compared: a difference there is not shown, and equal is null instead of true."
+                    );
                 }
                 lines
             }

@@ -1351,11 +1351,19 @@ pub(crate) fn pseudocode(
                          addresses: &OperandAddresses|
      -> Vec<String> {
         let mut normaliser = Normaliser::new(&labeller, side, is_new, addresses);
+        // Header comments are left out, but for `// partial:`, which says
+        // why a text is incomplete (its address dropped: it moves).
         let lines: Vec<String> = text
             .iter()
-            .filter(|line| !line.text.starts_with("// "))
+            .filter(|line| !line.text.starts_with("// ") || line.text.starts_with("// partial:"))
             .take(MAX_DIFF_LINES + 1)
-            .map(|line| normaliser.line(line))
+            .map(|line| {
+                if line.text.starts_with("// partial:") {
+                    without_address(&line.text)
+                } else {
+                    normaliser.line(line)
+                }
+            })
             .collect();
         if lines.len() > MAX_DIFF_LINES {
             cut = true;
@@ -1371,6 +1379,17 @@ pub(crate) fn pseudocode(
     });
     diff_reply(&mut reply, &old_lines, &new_lines, cut, offset, limit);
     reply
+}
+
+/// A `// partial:` line without the ` (at 0x...)` of its reason.
+fn without_address(line: &str) -> String {
+    if let Some(start) = line.find(" (at 0x")
+        && let Some(length) = line[start..].find(')')
+    {
+        format!("{}{}", &line[..start], &line[start + length + 1..])
+    } else {
+        line.to_owned()
+    }
 }
 
 /// The line diff of two normalised texts into `reply`: the shortest when
