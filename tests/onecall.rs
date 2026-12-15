@@ -10180,3 +10180,78 @@ fn a_register_only_partly_written_and_read_in_that_part_is_not_read_whole() {
         "{exchange}"
     );
 }
+
+/// `tests/fixtures/undeclared` (see its README): every register a text
+/// reads as it was entered with is declared. A part of another function (a
+/// PE chained-unwind piece, an ELF cold part) says, as a landing pad's
+/// routine does, that the registers it reads before writing hold what the
+/// code before it left. A routine that reads a register no parameter
+/// carries says so in its `// assumes:` line. One that reads only its
+/// parameters, and a landing pad's routine, which its note describes, get
+/// no such clause.
+#[test]
+fn every_register_a_text_reads_as_it_was_entered_with_is_declared() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/undeclared");
+    let declared = "// inferred: registers it reads before writing hold what the code before \
+                    it left, shown by their names; frame slots are read through the registers \
+                    that address the frame\n";
+    let clause = "read as the caller left";
+    let text_of = |rows: &[ExportRow], start: &str| {
+        rows.iter()
+            .map(|(_, _, text, _)| text.as_str())
+            .find(|text| text.starts_with(start) || text.contains(&format!("\n{start}")))
+            .unwrap_or_else(|| panic!("{start}: {rows:?}"))
+            .to_owned()
+    };
+
+    let cold = Cold::new(
+        "onecall-undeclared-frag",
+        &fs::read(dir.join("frag.dll")).unwrap(),
+    );
+    let rows = sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let piece = text_of(&rows, "// part of parent: chained unwind record");
+    assert!(
+        piece.starts_with(&format!(
+            "// part of parent: chained unwind record (observed); its text shows this code \
+             too\n{declared}"
+        )),
+        "{piece}"
+    );
+    assert!(piece.contains("*(uint32_t*)(rbx + 8) = 7;"), "{piece}");
+    assert!(!piece.contains(clause), "{piece}");
+    let capture = text_of(&rows, "void capture(");
+    assert!(
+        capture.contains(
+            "\n// assumes: rbx, rbp read as the caller left them; no parameter carries them\n\
+             void capture("
+        ),
+        "{capture}"
+    );
+    let plain = text_of(&rows, "/*?*/ uint64_t plain(");
+    assert!(!plain.contains(clause), "{plain}");
+    let parent = text_of(&rows, "/*?*/ uint64_t parent(");
+    assert!(!parent.contains(clause), "{parent}");
+
+    let cold = Cold::new(
+        "onecall-undeclared-cold",
+        &fs::read(dir.join("cold.so")).unwrap(),
+    );
+    let rows = sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let part = text_of(&rows, "// part of run_steps: cold part");
+    assert!(
+        part.starts_with(&format!(
+            "// part of run_steps: cold part entered from its landing pads (observed); its \
+             text shows this code too\n{declared}"
+        )),
+        "{part}"
+    );
+    assert!(
+        part.contains("*(uint32_t*)rbp = *(uint32_t*)rbp - 1;"),
+        "{part}"
+    );
+    assert!(!part.contains(clause), "{part}");
+    let owner = text_of(&rows, "/*?*/ uint64_t run_steps(");
+    let pad = &owner[owner.find("// landing pad ").expect(&owner)..];
+    assert!(pad.contains("_Unwind_Resume(rax)"), "{owner}");
+    assert!(!owner.contains(clause), "{owner}");
+}

@@ -1062,8 +1062,15 @@ fn a_part_keeps_its_own_text_and_status_under_a_line_naming_the_owner() {
         lines[0].text,
         "// part of parse_name: chained unwind record (observed); its text shows this code too"
     );
+    // As a landing pad's routine's does, a line says what the registers it
+    // reads before writing hold.
     assert_eq!(
-        lines[1..]
+        lines[1].text,
+        "// inferred: registers it reads before writing hold what the code before it left, \
+         shown by their names; frame slots are read through the registers that address the frame"
+    );
+    assert_eq!(
+        lines[2..]
             .iter()
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
@@ -1087,8 +1094,13 @@ fn a_part_keeps_its_own_text_and_status_under_a_line_naming_the_owner() {
         lines[0].text,
         "// part of parse_name: chained unwind record (observed); not reached by its graph"
     );
+    assert!(
+        lines[1]
+            .text
+            .starts_with("// inferred: registers it reads before writing")
+    );
     assert_eq!(
-        lines[1..]
+        lines[2..]
             .iter()
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()

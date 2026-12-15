@@ -675,6 +675,9 @@ struct Printer<'a> {
     /// each part the frame names it is about (`FrameAssumption`), settled
     /// once the body shows which of them it printed.
     assumes: Option<(usize, Vec<AssumedPart>)>,
+    /// Where the `// assumes:` line is, or goes when only
+    /// `settle_assumptions` gives it a clause.
+    assumes_at: usize,
     /// A folded call was not printed by its reader.
     fold_failed: bool,
     /// The node list being printed is a `while`'s prelude: a call folded
@@ -7362,6 +7365,7 @@ impl Printer<'_> {
                 self.tree.homes.registers.join(", ")
             ));
         }
+        self.assumes_at = self.lines.len();
         if !parts.is_empty() {
             let mut line = Line::new(0);
             let text = format!("// assumes: {}", parts.join("; "));
@@ -7735,7 +7739,30 @@ impl Printer<'_> {
     /// did not print (a slot named but read nowhere, a frame address whose
     /// object stayed memory), and the line when nothing is left of it.
     fn settle_assumptions(&mut self) {
+        // A register the body names for a value it was entered with that no
+        // parameter carries and no note before the text describes: said,
+        // never left for the reader to guess.
+        let mut undeclared = self.undeclared_registers();
+        // The default MXCSR the header assumes is the value MXCSR is read as.
+        if self.assumes.as_ref().is_some_and(|(_, parts)| {
+            parts
+                .iter()
+                .any(|(part, _)| part.starts_with("default MXCSR"))
+        }) {
+            undeclared.retain(|name| name != "mxcsr");
+        }
+        let read = (!undeclared.is_empty()).then(|| {
+            format!(
+                "{} read as the caller left {}; no parameter carries {}",
+                undeclared.join(", "),
+                if undeclared.len() == 1 { "it" } else { "them" },
+                if undeclared.len() == 1 { "it" } else { "them" },
+            )
+        });
         let Some((at, parts)) = self.assumes.take() else {
+            if let Some(read) = read {
+                self.insert_assumes(format!("// assumes: {read}"));
+            }
             return;
         };
         // The frame names the body's lines print (a statement built only
@@ -7765,12 +7792,15 @@ impl Printer<'_> {
                     }
             })
         };
-        let kept: Vec<&str> = parts
+        let mut kept: Vec<&str> = parts
             .iter()
             .filter(|(_, frame)| frame.is_none_or(used))
             .map(|(part, _)| part.as_str())
             .collect();
-        if kept.len() == parts.len() || at >= self.lines.len() {
+        if let Some(read) = &read {
+            kept.push(read);
+        }
+        if (kept.len() == parts.len() && read.is_none()) || at >= self.lines.len() {
             return;
         }
         let old = self.lines[at].text.len();
@@ -7802,6 +7832,73 @@ impl Printer<'_> {
         }
         self.bytes = self.bytes.saturating_sub(old) + text.len();
         line.text = text;
+    }
+
+    /// The registers the body's lines name for a value the routine was
+    /// entered with that is no parameter (`Op::LiveIn` printed by the
+    /// register's name), in the order they are first named; none when a
+    /// note before the text says what they hold.
+    fn undeclared_registers(&self) -> Vec<String> {
+        if self.function.entry_registers_declared {
+            return Vec::new();
+        }
+        let roots: std::collections::HashSet<&str> = self
+            .function
+            .vars
+            .iter()
+            .filter_map(|var| match &var.variable {
+                Variable::Register { root } => Some(root.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut named: Vec<String> = Vec::new();
+        for line in self.lines.get(self.header_end..).unwrap_or_default() {
+            for token in &line.tokens {
+                if token.kind != TokenKind::Global {
+                    continue;
+                }
+                let start = token.start as usize;
+                let Some(text) = line.text.get(start..start + usize::from(token.len)) else {
+                    continue;
+                };
+                if roots.contains(text) && !named.iter().any(|name| name == text) {
+                    named.push(text.to_owned());
+                }
+            }
+        }
+        named
+    }
+
+    /// Insert an `// assumes:` line where the header puts it.
+    fn insert_assumes(&mut self, text: String) {
+        let at = self.assumes_at.min(self.lines.len());
+        let mut line = Line::new(0);
+        self.token_with(
+            &mut line,
+            &text,
+            TokenKind::Punct,
+            EMPTY_ORIGIN,
+            Basis::Assumed,
+            None,
+            None,
+        );
+        self.bytes += line.text.len() + 1 + line.tokens.len() * 16;
+        self.lines.insert(
+            at,
+            SourceLine {
+                text: line.text,
+                source: None,
+                call_sites: Vec::new(),
+                stack_accesses: Vec::new(),
+                tokens: line.tokens,
+            },
+        );
+        if self.record && at <= self.runs.len() {
+            self.runs.insert(at, Vec::new());
+        }
+        if self.header_end >= at {
+            self.header_end += 1;
+        }
     }
 
     /// The declarations after the header: the variables that are assigned
@@ -8602,6 +8699,7 @@ fn emit_with(
             test_follows: false,
             top_declared: vec![false; tree.vars.len()],
             header_end: 0,
+            assumes_at: 0,
             assumes: None,
             types: rendered.as_ref(),
             readable_text: profile.has_readable_text(),

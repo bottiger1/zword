@@ -783,7 +783,11 @@ pub fn run_owned_with(
 /// its own text, entered with nothing known, under a line that says whose
 /// part it is and whether the owner's text shows the same code (the
 /// owner's graph reaches the part). Its status is that of its own text:
-/// the line does not stand for the owner's, whose status may differ.
+/// the line does not stand for the owner's, whose status may differ. A
+/// second line says, as a landing pad's routine's does, that the registers
+/// it reads before writing hold what the code before it left: the text
+/// names them, and no parameter carries them
+/// (`Function::entry_registers_declared`).
 fn with_part_owner(mut output: Output, callees: &dyn CalleeSource) -> Output {
     if output.profile.is_legacy() {
         return output;
@@ -808,16 +812,22 @@ fn with_part_owner(mut output: Output, callees: &dyn CalleeSource) -> Output {
     } else {
         "not reached by its graph"
     };
-    decompilation.lines.insert(
-        0,
-        super::SourceLine {
-            text: format!("// part of {owner}: {what}; {reach}"),
-            source: None,
-            call_sites: Vec::new(),
-            stack_accesses: Vec::new(),
-            tokens: Vec::new(),
-        },
-    );
+    let declared = super::pad_entry::note(None);
+    for (at, text) in [format!("// part of {owner}: {what}; {reach}"), declared]
+        .into_iter()
+        .enumerate()
+    {
+        decompilation.lines.insert(
+            at,
+            super::SourceLine {
+                text,
+                source: None,
+                call_sites: Vec::new(),
+                stack_accesses: Vec::new(),
+                tokens: Vec::new(),
+            },
+        );
+    }
     output
 }
 
@@ -4233,6 +4243,11 @@ pub(crate) fn native(
                 .as_ref()
                 .is_some_and(|side| side.landing_pad || side.pad_entry.is_some())
                 || callees.part_owner(function.entry).is_some();
+            // The note before a part's or an ELF landing pad's text says
+            // what the registers it reads before writing hold
+            // (`with_part_owner`, `pad_entry::note`).
+            function.entry_registers_declared = side.as_ref().is_some_and(|side| side.landing_pad)
+                || (!profile.is_legacy() && callees.part_owner(function.entry).is_some());
             let moved = if in_frame {
                 BTreeMap::new()
             } else {

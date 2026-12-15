@@ -60,6 +60,7 @@ impl Sketch {
                 result_pair: None,
                 pair_declined: None,
                 zero_return_assumed: false,
+                entry_registers_declared: false,
                 split_reads: Vec::new(),
                 read_only: Default::default(),
                 atomics: Vec::new(),

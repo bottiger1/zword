@@ -1191,6 +1191,12 @@ pub struct Function {
     /// stored.
     #[serde(skip)]
     pub zero_return_assumed: bool,
+    /// A line before the text says what the registers this routine reads
+    /// before writing hold (a part of another function, an ELF landing
+    /// pad's routine), so the text names them without an `// assumes:`
+    /// clause. Not stored.
+    #[serde(skip)]
+    pub entry_registers_declared: bool,
     /// A two-register result proven by the code or the callers whose text
     /// cannot show both registers (`emit::pair_shown`): the result may
     /// still be the pair, so no one-register type is proven.
