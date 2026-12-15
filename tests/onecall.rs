@@ -10231,6 +10231,24 @@ fn every_register_a_text_reads_as_it_was_entered_with_is_declared() {
     assert!(!plain.contains(clause), "{plain}");
     let parent = text_of(&rows, "/*?*/ uint64_t parent(");
     assert!(!parent.contains(clause), "{parent}");
+    // The flags are read as the caller left them too.
+    let named = |name: &str| {
+        rows.iter()
+            .map(|(_, _, text, _)| text.as_str())
+            .find(|text| text.contains(&format!(" {name}(")))
+            .unwrap_or_else(|| panic!("{name}: {rows:?}"))
+            .to_owned()
+    };
+    let flagged = named("flagged");
+    assert!(
+        flagged.contains(
+            "// assumes: flags read as the caller left them; no parameter carries them\n"
+        ),
+        "{flagged}"
+    );
+    assert!(flagged.contains("(flags)"), "{flagged}");
+    let compared = named("compared");
+    assert!(!compared.contains(clause), "{compared}");
 
     let cold = Cold::new(
         "onecall-undeclared-cold",

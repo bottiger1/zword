@@ -1,8 +1,9 @@
 # A function whose second piece has unwind data chained to the first's
 # (UNW_FLAG_CHAININFO, written by hand: the assembler's .seh directives do
 # not make chained records), a routine that stores registers no parameter
-# carries, one that reads only its parameter, and one that stores an
-# address of its caller's frame.
+# carries, one that reads only its parameter, one that stores an address
+# of its caller's frame, one that branches on the carry flag it was entered
+# with and one that sets the flags it branches on.
     .intel_syntax noprefix
     .text
 
@@ -44,6 +45,27 @@ frame:                         # stores the address just above its return addres
     ret
 frame_end:
 
+    .globl flagged
+flagged:                       # branches on the caller's carry flag
+    jb flagged_set
+    mov eax, 1
+    ret
+flagged_set:
+    xor eax, eax
+    ret
+flagged_end:
+
+    .globl compared
+compared:                      # sets the flags it branches on
+    cmp ecx, 3
+    jb compared_low
+    mov eax, 1
+    ret
+compared_low:
+    xor eax, eax
+    ret
+compared_end:
+
     .section .xdata,"dr"
     .p2align 2
 parent_unwind:                 # version 1, prolog 5 bytes, 2 codes
@@ -76,6 +98,12 @@ leaf_unwind:                   # version 1, no prolog
     .long frame@IMGREL
     .long frame_end@IMGREL
     .long leaf_unwind@IMGREL
+    .long flagged@IMGREL
+    .long flagged_end@IMGREL
+    .long leaf_unwind@IMGREL
+    .long compared@IMGREL
+    .long compared_end@IMGREL
+    .long leaf_unwind@IMGREL
 
     .section .drectve
-    .ascii " -export:parent -export:capture -export:plain -export:frame"
+    .ascii " -export:parent -export:capture -export:plain -export:frame -export:flagged -export:compared"

@@ -132,6 +132,11 @@ pub struct GraphSideInfo {
     /// reach: it lists no register parameters (`pad_entry`). Not stored.
     #[serde(skip)]
     pub(crate) landing_pad: bool,
+    /// The routine is an exception continuation's (`pe_catch::sections`,
+    /// `pe_catch::elf_sections`): the notes before its text say what the
+    /// registers it reads before writing hold. Not stored.
+    #[serde(skip)]
+    pub(crate) continuation: bool,
     /// What a landing pad's routine starts with, in its function's terms
     /// (`pad_entry::apply`). Not stored.
     #[serde(skip)]
@@ -363,6 +368,7 @@ impl GraphSideInfo {
             float_sites: Default::default(),
             protected_calls: Vec::new(),
             landing_pad: false,
+            continuation: false,
             pad_entry: None,
             handler_by_data: handler_by_data(&graph.warnings),
         }
@@ -1048,6 +1054,7 @@ fn with_exception_continuations(
             });
         if let Some(side) = side.as_mut() {
             side.landing_pad = landing_pad;
+            side.continuation = true;
             side.pad_entry = entry.clone();
         }
         let again = entry
@@ -4243,10 +4250,12 @@ pub(crate) fn native(
                 .as_ref()
                 .is_some_and(|side| side.landing_pad || side.pad_entry.is_some())
                 || callees.part_owner(function.entry).is_some();
-            // The note before a part's or an ELF landing pad's text says
-            // what the registers it reads before writing hold
-            // (`with_part_owner`, `pad_entry::note`).
-            function.entry_registers_declared = side.as_ref().is_some_and(|side| side.landing_pad)
+            // The note before a part's or an exception continuation's text
+            // says what the registers it reads before writing hold
+            // (`with_part_owner`, `pad_entry::note`, `pe_catch::notes`).
+            function.entry_registers_declared = side
+                .as_ref()
+                .is_some_and(|side| side.landing_pad || side.continuation)
                 || (!profile.is_legacy() && callees.part_owner(function.entry).is_some());
             let moved = if in_frame {
                 BTreeMap::new()

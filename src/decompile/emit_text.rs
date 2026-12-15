@@ -7766,11 +7766,16 @@ impl Printer<'_> {
         undeclared.retain(|name| !STACK_POINTERS.contains(&name.as_str()));
         let mut clauses: Vec<String> = Vec::new();
         if !undeclared.is_empty() {
+            // `flags` and `nzcv` name several flags.
+            let them =
+                if undeclared.len() > 1 || ["flags", "nzcv"].contains(&undeclared[0].as_str()) {
+                    "them"
+                } else {
+                    "it"
+                };
             clauses.push(format!(
-                "{} read as the caller left {}; no parameter carries {}",
+                "{} read as the caller left {them}; no parameter carries {them}",
                 undeclared.join(", "),
-                if undeclared.len() == 1 { "it" } else { "them" },
-                if undeclared.len() == 1 { "it" } else { "them" },
             ));
         }
         for name in &stack {
@@ -7868,6 +7873,10 @@ impl Printer<'_> {
             .iter()
             .filter_map(|var| match &var.variable {
                 Variable::Register { root } => Some(root.as_str()),
+                // The flags print by these names (`Function::var_name`).
+                Variable::Flags => Some("flags"),
+                Variable::Nzcv => Some("nzcv"),
+                Variable::DirectionFlag => Some("df"),
                 _ => None,
             })
             .collect();

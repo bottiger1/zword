@@ -248,6 +248,41 @@ fn a_register_the_continuation_reads_first_is_named() {
         ),
         "{text}"
     );
+    // The note before the routine says what RBX holds: no clause says it
+    // again.
+    assert!(
+        text.contains("a register it reads before writing is what the unwinder or the handler left, shown by its name"),
+        "{text}"
+    );
+    assert!(!text.contains("read as the caller left"), "{text}");
+}
+
+/// `lea rax, [rax+rax+1]`
+const LEA_RAX_RAX: [u8; 5] = [0x48, 0x8d, 0x44, 0x00, 0x01];
+
+#[test]
+fn the_exception_code_a_c_scope_continuation_reads_is_declared_by_its_note_alone() {
+    let mut graph = function(&LEA_RAX_RAX);
+    let cleanup = graph.exception_cleanup.as_mut().unwrap();
+    let scope = cleanup.evidence.pe_scope_table.as_mut().unwrap();
+    scope.kind = "c_scope".to_owned();
+    scope.fh4 = None;
+    cleanup.evidence.status = AnalysisStatus::Complete;
+    cleanup.evidence.call_sites = vec![ExceptionCallSite {
+        protected_start: ENTRY + 4,
+        protected_end: ENTRY + 0xa,
+        landing_pad: Some(CONTINUATION),
+        action: None,
+        file_offset: 0x4008,
+        bytes: "04100000091000000100000011100000".to_owned(),
+        clauses: Vec::new(),
+        table: None,
+    }];
+    let text = run(&graph).text();
+    assert!(text.contains("rax then holds the exception code"), "{text}");
+    let routine = &text[text.find("exception_continuation_140001011(").expect(&text)..];
+    assert!(routine.contains("rax = rax + rax + 1"), "{text}");
+    assert!(!text.contains("read as the caller left"), "{text}");
 }
 
 #[test]
