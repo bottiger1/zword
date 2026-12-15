@@ -645,6 +645,108 @@ fn applied_types_travel_to_other_functions() {
 /// function), and where the signature does not say whether the result is
 /// returned in memory no parameter is named; operator functions print as
 /// C++ writes them.
+/// `dwarf/ret_gcc_O2.so` (see the README): an 8-byte class the debug
+/// information gives a member function (a destructor) may be returned in
+/// memory under the Itanium C++ ABI, its address taking RDI, so the
+/// parameters are not named by position; a trivial one is in RAX and they
+/// are.
+#[test]
+fn a_small_class_result_with_member_functions_names_no_system_v_parameter() {
+    let scratch = fixtures::Scratch::new("types-sysv-small-class");
+    let so = fixture("dwarf/ret_gcc_O2.so", &scratch.0.join("in"));
+    let store = scratch.0.join("store");
+    let loaded = run(&store, &["types-load", so.to_str().unwrap()]);
+    let id = loaded["binary_id"].as_str().unwrap().to_owned();
+    let text = |name: &str| -> String {
+        let shown = run(&store, &["decompile", &id, name]);
+        let text = shown["pseudocode"].as_str().unwrap_or_default().to_owned();
+        eprintln!("==== {name}\n{text}");
+        text
+    };
+    let held = text("make_held");
+    let member = text("Keeper::held");
+    let plain = text("make_plain");
+    let plain_member = text("Keeper::plain");
+    // RDI is the result's address, not `a` or `this`: the registers keep
+    // their names.
+    assert!(
+        held.contains("make_held(uint64_t rdi, uint32_t rsi, uint32_t rdx) {"),
+        "{held}"
+    );
+    assert!(held.contains("seen_first = (int32_t)rsi;"), "{held}");
+    assert!(
+        member.contains("Keeper::held(uint64_t rdi, uint64_t *rsi, uint32_t rdx, uint32_t rcx) {"),
+        "{member}"
+    );
+    assert!(!member.contains("this"), "{member}");
+    assert!(
+        plain.contains("struct Plain make_plain(int a, int b) {"),
+        "{plain}"
+    );
+    assert!(plain.contains("seen_second = (int32_t)b;"), "{plain}");
+    assert!(
+        plain_member.contains("Keeper::plain(struct Keeper *const this, int k, int m) {"),
+        "{plain_member}"
+    );
+    assert!(
+        plain_member.contains("seen_first = (int32_t)k;"),
+        "{plain_member}"
+    );
+}
+
+/// `tests/fixtures/msvc_adjust` (see its README): an override whose
+/// `this` points at a base subobject is not read through the class, and
+/// a __vectorcall homogeneous aggregate comes back in XMM registers, not
+/// through a hidden pointer that would shift the parameters.
+#[test]
+fn a_pdb_adjusted_this_and_a_vectorcall_aggregate_result_name_the_right_registers() {
+    let scratch = fixtures::Scratch::new("types-pdb-adjust");
+    let store = scratch.0.join("store");
+    let dll = fixture("../msvc_adjust/adjust.dll", &scratch.0.join("in"));
+    let pdb = fixture("../msvc_adjust/adjust.pdb", &scratch.0.join("in"));
+    let loaded = run(
+        &store,
+        &["types-load", dll.to_str().unwrap(), pdb.to_str().unwrap()],
+    );
+    assert_eq!(loaded["status"], "applied", "{loaded}");
+    let id = loaded["binary_id"].as_str().unwrap().to_owned();
+    let all: Vec<(&str, String)> = ["Both::right_value", "Mixer::spread", "splat", "triple"]
+        .into_iter()
+        .map(|name| {
+            let shown = run(&store, &["decompile", &id, name]);
+            let text = shown["pseudocode"].as_str().unwrap_or_default().to_owned();
+            eprintln!("==== {name}\n{text}");
+            (name, text)
+        })
+        .collect();
+    let of = |name: &str| &all.iter().find(|(n, _)| *n == name).unwrap().1;
+    let mut wrong = Vec::new();
+    for (name, line) in [
+        ("Both::right_value", "(void *this, int k) {"),
+        ("Mixer::spread", "seen_a = a;"),
+        ("Mixer::spread", "seen_b = b;"),
+        ("Mixer::spread", "= (uint32_t)c;"),
+        ("splat", "seen_a = a;"),
+        ("splat", "seen_b = b;"),
+        ("triple", "seen_a = a;"),
+        ("triple", "seen_b = b;"),
+    ] {
+        if !of(name).contains(line) {
+            wrong.push(format!("{name}: {line}\n{}", of(name)));
+        }
+    }
+    // No field of `Both` through the adjusted pointer.
+    for (name, line) in [
+        ("Both::right_value", "this->"),
+        ("Both::right_value", "struct Both *this"),
+    ] {
+        if of(name).contains(line) {
+            wrong.push(format!("{name}: no {line}\n{}", of(name)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
 #[test]
 fn a_pdb_member_signature_names_this_and_then_the_declared_parameters() {
     let scratch = fixtures::Scratch::new("types-pdb-members");

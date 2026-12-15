@@ -1252,8 +1252,12 @@ impl Context<'_> {
     /// free function's one of other than 1, 2, 4 or 8 bytes, its pointer
     /// first, while one of those sizes is returned in RAX or not by rules
     /// (user-declared constructors, private members, bases) a signature
-    /// does not state. System V returns one of more than 16 bytes in
-    /// memory, its pointer first (before `this`).
+    /// does not state; under __vectorcall a homogeneous float or vector
+    /// aggregate of up to four elements is returned in XMM0 to XMM3, and
+    /// which other classes are is not decided. System V returns one of
+    /// more than 16 bytes in memory, its pointer first (before `this`),
+    /// and a smaller C++ class in memory when it is not trivially copyable
+    /// or destructible, which a class with member functions may not be.
     fn hidden_return(&self, signature: &Signature) -> Result<Option<usize>, ()> {
         let Some(ret) = &signature.ret else {
             return Ok(None);
@@ -1283,6 +1287,21 @@ impl Context<'_> {
                 if record.starts_with("__m") {
                     return Err(());
                 }
+                // __vectorcall returns a homogeneous aggregate of up to
+                // four floats, doubles or vectors (an HFA or HVA) in XMM0
+                // to XMM3. Which other classes it returns in memory is not
+                // decided here.
+                if signature.calling_convention.as_deref() == Some("vectorcall") {
+                    return match self.homogeneous(&stripped, 0) {
+                        Some((element, _, count))
+                            if (1..=4).contains(&count)
+                                && self.size_of(&stripped) == Some(element * count) =>
+                        {
+                            Ok(None)
+                        }
+                        _ => Err(()),
+                    };
+                }
                 if member {
                     return Ok(Some(1));
                 }
@@ -1293,10 +1312,77 @@ impl Context<'_> {
             }
             "sysv-x86_64" => match self.size_of(&stripped) {
                 Some(size) if size > 16 => Ok(Some(0)),
+                // The Itanium C++ ABI returns a class with a non-trivial
+                // copy constructor or destructor in memory whatever its
+                // size. A class the debug information gives member
+                // functions may have one; one with none is taken to be
+                // as C passes it.
+                Some(_)
+                    if [DefKind::Struct, DefKind::Union].into_iter().any(|kind| {
+                        self.resolvers.lookup(kind, record).is_some_and(|def| {
+                            def.member_linkage.is_some() || !def.member_addresses.is_empty()
+                        })
+                    }) =>
+                {
+                    Err(())
+                }
                 Some(_) => Ok(None),
                 None => Err(()),
             },
             _ => Ok(None),
+        }
+    }
+
+    /// The element of a homogeneous float or vector aggregate: its size,
+    /// whether it is a vector, and how many the aggregate holds. None for
+    /// any other type, a union, a class with a base, or a bitfield.
+    fn homogeneous(&self, ty: &Ty, depth: usize) -> Option<(u64, bool, u64)> {
+        if depth > 8 {
+            return None;
+        }
+        match self.strip(ty) {
+            Ty::Base {
+                encoding: Encoding::Float,
+                size: size @ (4 | 8),
+                ..
+            } => Some((u64::from(size), false, 1)),
+            Ty::Array {
+                of,
+                count: Some(count),
+            } => {
+                let (size, vector, inner) = self.homogeneous(&of, depth + 1)?;
+                Some((size, vector, inner.checked_mul(count)?))
+            }
+            named @ Ty::Named {
+                kind: DefKind::Struct | DefKind::Union,
+                ..
+            } if matches!(&named, Ty::Named { name, .. } if name.starts_with("__m")) => {
+                let size = self.size_of(&named)?;
+                matches!(size, 16 | 32).then_some((size, true, 1))
+            }
+            Ty::Named {
+                kind: DefKind::Struct,
+                name,
+            } => {
+                let def = self.resolvers.lookup(DefKind::Struct, &name)?;
+                let mut out: Option<(u64, bool, u64)> = None;
+                for field in &def.fields {
+                    if field.bits.is_some()
+                        || field.name.is_empty()
+                        || field.name.starts_with("__base")
+                    {
+                        return None;
+                    }
+                    let (size, vector, count) = self.homogeneous(&field.ty, depth + 1)?;
+                    out = match out {
+                        None => Some((size, vector, count)),
+                        Some((s, v, c)) if (s, v) == (size, vector) => Some((s, v, c + count)),
+                        Some(_) => return None,
+                    };
+                }
+                out
+            }
+            _ => None,
         }
     }
 

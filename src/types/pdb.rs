@@ -812,6 +812,17 @@ fn simple_size(idx: u32) -> Option<u64> {
     }
 }
 
+/// The type of a `this` the callee receives adjusted (pointing at a base
+/// subobject): a pointer to `void`, so that no field of the class is read
+/// through it.
+fn adjusted_this(size: u32) -> Ty {
+    Ty::Pointer {
+        to: Box::new(Ty::Void),
+        size,
+        reference: false,
+    }
+}
+
 fn calling_convention(cc: u8) -> Option<String> {
     let s = match cc {
         0x00 | 0x01 => "cdecl",
@@ -1115,6 +1126,14 @@ impl<'a> Conv<'a> {
         let _attr = c.u8()?;
         let _n = c.u16()?;
         let arglist = c.u32()?;
+        // The offset the caller adds to an object's address for `this`:
+        // nonzero for an override reached through a base other than the
+        // first, whose `this` points at that base's subobject.
+        let adjust = if leaf == LF_MFUNCTION {
+            c.u32().unwrap_or(0)
+        } else {
+            0
+        };
         let ret = match self.ty(rv, depth + 1) {
             Ty::Void => None,
             t => Some(t),
@@ -1126,7 +1145,13 @@ impl<'a> Conv<'a> {
             calling_convention: calling_convention(cc),
         };
         if this != 0 {
-            let ty = self.ty(this, depth + 1);
+            // An adjusted `this` is not a pointer to the start of the class
+            // the record names: it is typed as no class at all.
+            let ty = match self.ty(this, depth + 1) {
+                Ty::Pointer { size, .. } if adjust != 0 => adjusted_this(size),
+                _ if adjust != 0 => adjusted_this(8),
+                ty => ty,
+            };
             sig.params.push(("this".to_owned(), ty));
         }
         if arglist == 0 {
@@ -1876,6 +1901,17 @@ impl<'a> Ctx<'a> {
             if matches {
                 for (s, p) in func.signature.params.iter_mut().zip(&params) {
                     s.0 = p.name.clone();
+                }
+            }
+        }
+        // The records type an adjusted `this` as the class too.
+        if let Some((name, ty)) = func.signature.params.first()
+            && name == "this"
+            && matches!(ty, Ty::Pointer { to, .. } if **to == Ty::Void)
+        {
+            for var in params.iter_mut().chain(locals.iter_mut()) {
+                if var.name == "this" {
+                    var.ty = ty.clone();
                 }
             }
         }
@@ -3008,6 +3044,9 @@ impl Fingerprinter {
                 let _ = c.u8();
                 let _ = c.u16();
                 let args = c.u32().unwrap_or(0);
+                if leaf == LF_MFUNCTION {
+                    c.u32().unwrap_or(0).hash(&mut h);
+                }
                 cc.hash(&mut h);
                 self.ty(conv, rv, depth + 1).hash(&mut h);
                 if let Some((LF_ARGLIST, a)) = conv.rec(args) {
