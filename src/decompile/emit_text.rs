@@ -241,6 +241,12 @@ const MAX_HANDED_OVER: usize = 16;
 /// printed over several lines, and the search for a run stays linear.
 const MAX_CHAINED_STORES: usize = 8;
 
+/// The `// assumes:` clause of a function whose indexed stores into stack
+/// objects below the saves could reach the return address only by leaving
+/// their object (`emit::Tree::bounded_stores`).
+pub(crate) const BOUNDED_STORES: &str =
+    "indexed stores into stack objects below the saves stay within them";
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EmitStats {
     pub tree: TreeStats,
@@ -7614,6 +7620,9 @@ impl Printer<'_> {
                 "saves of {} not shown, assuming each call reaches only the objects it is handed",
                 self.tree.hidden_saves.join(", ")
             ));
+        }
+        if self.tree.bounded_stores > 0 {
+            parts.push(BOUNDED_STORES.to_owned());
         }
         if !self.tree.homes.registers.is_empty() {
             parts.push(format!(

@@ -36,4 +36,7 @@ built by `build.sh` from `saves.c`:
   the frame address; shown.
 - `ret_kept`, `fp_store`, `fp_kept_store`: stores that may write the
   return address leave the function partial; `buf_store`, a store into a
-  local array by a bounded index, and `fp_handed` do not.
+  local array by a bounded index, and `fp_handed` do not, nor does
+  `buf_index`, a store into a local array by an index of unknown range,
+  which the header assumes stays within the array, nor `buf_kept`, the
+  same through the array's address kept in a volatile local.

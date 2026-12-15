@@ -124,6 +124,20 @@ fn the_assumes_header_keeps_only_unusual_clauses() {
     );
 }
 
+/// The assumption that indexed stores stay within their stack objects
+/// bears on whether the text is complete: the quiet view keeps it.
+#[test]
+fn the_bounded_stores_clause_stays_in_the_quiet_view() {
+    let header = format!(
+        "// assumes: sysv_amd64 at 1 call with inferred arguments; {}",
+        super::emit_text::BOUNDED_STORES
+    );
+    assert_eq!(
+        shown(&stored(&header, &[])),
+        Some(format!("// assumes: {}", super::emit_text::BOUNDED_STORES))
+    );
+}
+
 #[test]
 fn the_direction_flag_clear_at_entry_is_a_standard_clause() {
     let header = "// assumes: microsoft_x64 at 1 call with inferred arguments; \

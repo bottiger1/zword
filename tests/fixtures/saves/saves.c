@@ -128,3 +128,20 @@ N void buf_store(int i, long x) {
     buf[i & 63] = (char)x;
     fill(buf, i);
 }
+/* A store into a local array by an index of unknown range: valid source
+   keeps it within the array. */
+N void buf_index(int i, long x) {
+    long buf[8];
+    fill((char *)buf, i);
+    buf[i] = x;
+    fill((char *)buf, i);
+}
+/* The same through the array's address kept in a volatile local and read
+   back. */
+N void buf_kept(int i, long x) {
+    long buf[8];
+    long *volatile v = buf;
+    fill((char *)buf, i);
+    v[i] = x;
+    fill((char *)buf, i);
+}

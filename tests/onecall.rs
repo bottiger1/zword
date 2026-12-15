@@ -1358,11 +1358,14 @@ fn a_callee_s_whole_code_decides_what_its_result_registers_hold() {
         &["    sub_1500(rdi);\n    sub_1510(?, /*xmm0*/ xmm0);\n"],
         &[],
     );
-    // An imported __chkstk keeps the parameter in XMM0.
+    // An imported __chkstk keeps the parameter in XMM0. The frame it
+    // probes is lowered by its result, a size the text does not know, so
+    // the store into it is through no stack object found below the saves
+    // and may write the return address: the function is partial.
     expect(
         &probe,
         "0x140001010",
-        "complete",
+        "partial",
         &["    sub_140001000(/*xmm0*/ xmm0, v1, rax=0);\n"],
         &["v2 = __result_xmm0();\n    uint64_t v3"],
     );
@@ -1477,11 +1480,13 @@ fn a_return_hands_on_what_its_callee_returns() {
     ] {
         expect(&returns, function, "complete", &[line]);
     }
-    // __chkstk through its import slot keeps the parameter in XMM0.
+    // __chkstk through its import slot keeps the parameter in XMM0. The
+    // store into the frame it lowers by its result leaves the function
+    // partial, as above.
     expect(
         &probe,
         "0x140001040",
-        "complete",
+        "partial",
         &["    sub_140001000(/*xmm0*/ xmm0, v1, rax=0);\n"],
     );
 }
@@ -3627,12 +3632,17 @@ fn saves_beside_a_frame_pointer_or_an_alloca_are_not_shown() {
 /// `tests/fixtures/saves`: a store through a frame address that may write
 /// the return address, one slot above RBP's saved copy, leaves the
 /// function partial: through the frame address kept in a volatile local
-/// (`v[1] = x`, `v[0] = x`) or by an index of unknown range (`fp[i] = x`).
-/// A store into a local array by an index bounded to it does not, and
-/// neither does a callee handed the frame address, which is assumed to
-/// stay within the object it is handed.
+/// (`v[1] = x`, `v[0] = x`) or by an index of unknown range from the frame
+/// pointer (`fp[i] = x`). A store into a local array by an index bounded
+/// to it does not, and neither does a callee handed the frame address,
+/// which is assumed to stay within the object it is handed. A store into
+/// a local array below the saves by an index of unknown range
+/// (`buf[i] = x`), also through its address kept in a volatile local, is
+/// taken to stay within the array, as in valid source, and the text
+/// states it.
 #[test]
 fn a_store_that_may_write_the_return_address_leaves_the_function_partial() {
+    const CLAUSE: &str = "indexed stores into stack objects below the saves stay within them";
     for file in ["saves_gcc.so", "saves_clang.so", "saves_gcc_o0.so"] {
         let bytes = fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3650,10 +3660,17 @@ fn a_store_that_may_write_the_return_address_leaves_the_function_partial() {
         for name in ["ret_kept", "fp_store", "fp_kept_store"] {
             let row = row(name);
             assert_eq!(row.1, "partial", "{file} {name}: {}", row.2);
+            assert!(!row.2.contains(CLAUSE), "{file} {name}: {}", row.2);
         }
-        for name in ["buf_store", "fp_handed"] {
+        for name in ["buf_store", "fp_handed", "buf_index", "buf_kept"] {
             let row = row(name);
             assert_eq!(row.1, "complete", "{file} {name}: {}", row.2);
+            assert_eq!(
+                row.2.contains(CLAUSE),
+                matches!(name, "buf_index" | "buf_kept"),
+                "{file} {name}: {}",
+                row.2
+            );
         }
     }
 }

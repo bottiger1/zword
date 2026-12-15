@@ -4697,6 +4697,7 @@ pub(crate) fn native(
                             &table,
                             &result.stats,
                             result.tree.hidden_saves.len()
+                                + result.tree.bounded_stores as usize
                                 + result.tree.homes.registers.len()
                                 + result.tree.variadic.registers.len(),
                         );
