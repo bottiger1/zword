@@ -18,7 +18,7 @@
 
 use crate::ir::{
     BinaryOp, Effect, EffectiveAddress, FlagRule, Location, Value as IrValue, X86BitUpdate,
-    X86FloatOp, X87Op,
+    X86Flag, X86FloatOp, X87Op,
 };
 use crate::ssa::Variable;
 
@@ -199,8 +199,11 @@ pub const X86_MOVE_MASK: RuleId = 117;
 /// of the high half (`x86_wide_multiply_flags`).
 pub const X86_WIDE_MULTIPLY_FLAGS: RuleId = 118;
 
+/// The direction flag after CLD or STD as 0 or 1 (`direction_update`).
+pub const DIRECTION_UPDATE: RuleId = 119;
+
 /// One past the largest rule identifier.
-pub const RULE_ID_LIMIT: usize = 119;
+pub const RULE_ID_LIMIT: usize = 120;
 
 macro_rules! rule {
     ($id:ident, $kind:ident, $apply:ident) => {
@@ -298,6 +301,7 @@ pub static RULES: &[Rule] = &[
         condition
     ),
     rule!(BIT_TEST_UPDATE, Result, bit_test_update),
+    rule!(DIRECTION_UPDATE, Result, direction_update),
     rule!(X86_FLOAT_VALUE, Result, x86_float_value, condition),
     rule!(X86_PACKED_VALUE, Result, x86_packed_value, condition),
     rule!(X86_FUSED_VALUE, Result, x86_fused_value, condition),
@@ -1734,6 +1738,32 @@ fn bit_test_update(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     };
     let constant = cx.make_const(constant, 64)?;
     Some(Action::Rewrite(Op::Bin(op, before, constant)))
+}
+
+/// The direction flag CLD leaves is 0 and the one STD leaves is 1, whatever
+/// it was before.
+fn direction_update(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let Op::Result { of, index } = cx.op(v) else {
+        return None;
+    };
+    let (effect, _, writes, _) = effect_of(cx, of)?;
+    let Effect::X86FlagUpdate {
+        flag: X86Flag::Direction,
+        update,
+    } = effect
+    else {
+        return None;
+    };
+    let var = *writes.get(usize::from(index))?;
+    if !cx.is_variable(var, &Variable::DirectionFlag) {
+        return None;
+    }
+    let value = match update {
+        X86BitUpdate::Reset => 0,
+        X86BitUpdate::Set => 1,
+        X86BitUpdate::Complement => return None,
+    };
+    Some(Action::Rewrite(Op::constant(value)))
 }
 
 /// A result of an x86 SSE scalar floating-point operation as values: the

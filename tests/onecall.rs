@@ -10301,6 +10301,39 @@ fn a_register_zeroed_by_xor_on_many_paths_is_zero_on_each() {
 }
 
 #[test]
+fn the_direction_flag_a_function_is_entered_with_is_clear_as_the_convention_requires() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/undeclared");
+    let clear = "df is clear at entry, as the convention requires";
+    let cold = Cold::new(
+        "onecall-undeclared-direction",
+        &fs::read(dir.join("frag.dll")).unwrap(),
+    );
+    let rows = sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let text_of = |name: &str| {
+        rows.iter()
+            .map(|(_, _, text, _)| text.as_str())
+            .find(|text| text.contains(&format!(" {name}(")))
+            .unwrap_or_else(|| panic!("{name}: {rows:?}"))
+            .to_owned()
+    };
+    // `rep stosb` with nothing setting the direction flag runs in the
+    // direction the convention enters the function with: forward.
+    let entered = text_of("zero_fill");
+    assert!(
+        entered.contains(&format!("// assumes: {clear}")),
+        "{entered}"
+    );
+    assert!(entered.contains("memset(rcx, 0, rdx);"), "{entered}");
+    assert!(!entered.contains("df="), "{entered}");
+    assert!(!entered.contains("read as the caller left"), "{entered}");
+    // After `cld` the flag is clear whatever it was: nothing is assumed.
+    let cleared = text_of("zero_fill_cld");
+    assert!(cleared.contains("memset(rcx, 0, rdx);"), "{cleared}");
+    assert!(!cleared.contains(clear), "{cleared}");
+    assert!(!cleared.contains("df"), "{cleared}");
+}
+
+#[test]
 fn the_stack_pointer_a_text_shows_is_declared_as_the_one_it_was_entered_with() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/undeclared");
     let stack = "rsp is the stack pointer this code is entered with";

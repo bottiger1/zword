@@ -125,6 +125,13 @@ fn the_assumes_header_keeps_only_unusual_clauses() {
 }
 
 #[test]
+fn the_direction_flag_clear_at_entry_is_a_standard_clause() {
+    let header = "// assumes: microsoft_x64 at 1 call with inferred arguments; \
+                  df is clear at entry, as the convention requires";
+    assert_eq!(shown(&stored(header, &[])), None);
+}
+
+#[test]
 fn the_stack_pointer_a_text_reads_stays_declared_in_the_quiet_view() {
     // The clause is there only when the text shows the stack pointer, and
     // the quiet view names no standard set it could stand in: it is kept

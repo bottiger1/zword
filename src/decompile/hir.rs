@@ -1197,6 +1197,11 @@ pub struct Function {
     /// clause. Not stored.
     #[serde(skip)]
     pub entry_registers_declared: bool,
+    /// The text reads the direction flag the function is entered with as
+    /// clear, as every x86 convention requires (`entry_direction::run`).
+    /// Not stored.
+    #[serde(skip)]
+    pub direction_assumed: bool,
     /// A two-register result proven by the code or the callers whose text
     /// cannot show both registers (`emit::pair_shown`): the result may
     /// still be the pair, so no one-register type is proven.

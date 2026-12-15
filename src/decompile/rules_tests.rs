@@ -61,6 +61,7 @@ impl Sketch {
                 pair_declined: None,
                 zero_return_assumed: false,
                 entry_registers_declared: false,
+                direction_assumed: false,
                 split_reads: Vec::new(),
                 read_only: Default::default(),
                 atomics: Vec::new(),
@@ -1901,7 +1902,9 @@ fn every_rule_keeps_the_value_on_all_8_bit_inputs() {
         // evaluator in `compare_exchange_and_bit_test_flags_become_comparisons`
         // and `scalar_float_operations_and_compares_keep_the_ir_values`,
         // and against hand-computed SDM values in
-        // `bit_test_conditions_follow_the_sdm`.
+        // `bit_test_conditions_follow_the_sdm`; the direction CLD and STD
+        // leave, through the text of `rep stosb` after CLD in
+        // `the_direction_flag_a_function_is_entered_with_is_clear_as_the_convention_requires`.
         if matches!(
             rule.id,
             PHI_TRIVIAL
@@ -1918,6 +1921,7 @@ fn every_rule_keeps_the_value_on_all_8_bit_inputs() {
                 | X86_DIVIDE_VALUE
                 | X86_WIDE_MULTIPLY_VALUE
                 | X86_WIDE_MULTIPLY_FLAGS
+                | DIRECTION_UPDATE
         ) {
             continue;
         }
@@ -2020,7 +2024,9 @@ fn every_rule_keeps_the_value_on_100_000_random_inputs_per_width() {
         // evaluator in `compare_exchange_and_bit_test_flags_become_comparisons`
         // and `scalar_float_operations_and_compares_keep_the_ir_values`,
         // and against hand-computed SDM values in
-        // `bit_test_conditions_follow_the_sdm`.
+        // `bit_test_conditions_follow_the_sdm`; the direction CLD and STD
+        // leave, through the text of `rep stosb` after CLD in
+        // `the_direction_flag_a_function_is_entered_with_is_clear_as_the_convention_requires`.
         if matches!(
             rule.id,
             PHI_TRIVIAL
@@ -2037,6 +2043,7 @@ fn every_rule_keeps_the_value_on_100_000_random_inputs_per_width() {
                 | X86_DIVIDE_VALUE
                 | X86_WIDE_MULTIPLY_VALUE
                 | X86_WIDE_MULTIPLY_FLAGS
+                | DIRECTION_UPDATE
         ) {
             continue;
         }

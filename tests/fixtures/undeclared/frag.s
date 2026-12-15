@@ -3,7 +3,9 @@
 # not make chained records), a routine that stores registers no parameter
 # carries, one that reads only its parameter, one that stores an address
 # of its caller's frame, one that branches on the carry flag it was entered
-# with and one that sets the flags it branches on.
+# with, one that sets the flags it branches on, one that fills bytes with
+# `rep stosb` in the direction it was entered with and one that clears the
+# direction flag first.
     .intel_syntax noprefix
     .text
 
@@ -66,6 +68,27 @@ compared_low:
     ret
 compared_end:
 
+    .globl zero_fill
+zero_fill:                     # zero_fill(void *at, size_t bytes)
+    push rdi
+    mov rdi, rcx
+    mov rcx, rdx
+    xor eax, eax
+    rep stosb
+    pop rdi
+    ret
+
+    .globl zero_fill_cld
+zero_fill_cld:                 # the same after `cld`
+    push rdi
+    cld
+    mov rdi, rcx
+    mov rcx, rdx
+    xor eax, eax
+    rep stosb
+    pop rdi
+    ret
+
     .section .xdata,"dr"
     .p2align 2
 parent_unwind:                 # version 1, prolog 5 bytes, 2 codes
@@ -106,4 +129,4 @@ leaf_unwind:                   # version 1, no prolog
     .long leaf_unwind@IMGREL
 
     .section .drectve
-    .ascii " -export:parent -export:capture -export:plain -export:frame -export:flagged -export:compared"
+    .ascii " -export:parent -export:capture -export:plain -export:frame -export:flagged -export:compared -export:zero_fill -export:zero_fill_cld"

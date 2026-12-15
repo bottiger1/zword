@@ -1203,7 +1203,13 @@ pub fn check(ir: &FunctionIr, output: &Output, seeds: std::ops::Range<u64>) -> T
     };
     let mut compared = 0;
     for seed in seeds {
-        let expected = match eval::run_ir_with_image(ir, seed, 16, &emitted.tree.image) {
+        let expected = match eval::run_ir_assuming(
+            ir,
+            seed,
+            16,
+            &emitted.tree.image,
+            &eval::assumed_entry(function),
+        ) {
             Ok(trace) => trace,
             Err(eval::Unmodeled(_)) => continue,
         };

@@ -132,6 +132,10 @@ struct Line {
 /// about frame names.
 type AssumedPart = (String, Option<FrameAssumption>);
 
+/// The clause of the `// assumes:` line that says the direction flag is
+/// read as clear at entry (`Function::direction_assumed`).
+pub(crate) const DIRECTION_CLEAR: &str = "df is clear at entry, as the convention requires";
+
 /// The names of the stack pointer, which a text reads for addresses in the
 /// frame of the function it shows (`settle_assumptions`).
 const STACK_POINTERS: [&str; 3] = ["rsp", "esp", "sp"];
@@ -7073,6 +7077,11 @@ impl Printer<'_> {
                 "a call shown with `?` after its arguments may also pass on what this function stored in its stack argument slots for an earlier call"
                     .to_owned(),
             );
+        }
+        // The direction flag the function is entered with, read as clear
+        // (`Function::direction_assumed`).
+        if self.function.direction_assumed {
+            parts.push(DIRECTION_CLEAR.to_owned());
         }
         // RAX cleared to 0 for the return after a call that may leave a
         // double, in code that shows no clearing of call-used registers

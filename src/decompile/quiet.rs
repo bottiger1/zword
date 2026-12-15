@@ -108,6 +108,7 @@ fn standard_clause(clause: &str) -> bool {
         || clause.ends_with(" overwritten before any read not shown")
         || clause.starts_with("the stack cookie is intact: ")
         || clause.starts_with("the stack canary at fs:0x28 is intact")
+        || clause == super::emit_text::DIRECTION_CLEAR
 }
 
 /// The comments of a line the quiet view leaves out, found in the text

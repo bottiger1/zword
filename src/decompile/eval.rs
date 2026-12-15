@@ -3872,12 +3872,45 @@ pub fn run_ir_with_image(
     max_terminators: usize,
     image: &[(u64, u8)],
 ) -> Result<IrTrace, Unmodeled> {
+    run_ir_assuming(ir, seed, max_terminators, image, &[])
+}
+
+/// What a text's `// assumes:` line says the function is entered with, by
+/// the name of the register or flag: the entry state a run of the IR must
+/// start from to be compared with that text, and nothing else. A function
+/// whose line assumes nothing of its entry state gives nothing.
+pub fn assumed_entry(function: &crate::decompile::hir::Function) -> Vec<String> {
+    let mut names = Vec::new();
+    // `df is clear at entry, as the convention requires`.
+    if function.direction_assumed {
+        names.push("df".to_owned());
+    }
+    names
+}
+
+/// As `run_ir_with_image`, entered with the names of `zero` as 0 (the
+/// direction flag `df` clear): the entry state the text's assumes line
+/// states ([`assumed_entry`]). Every other register keeps its seeded value.
+pub fn run_ir_assuming(
+    ir: &FunctionIr,
+    seed: u64,
+    max_terminators: usize,
+    image: &[(u64, u8)],
+    zero: &[String],
+) -> Result<IrTrace, Unmodeled> {
     let blocks: HashMap<u64, &IrBlock> =
         ir.blocks.iter().map(|block| (block.start, block)).collect();
     if blocks.len() != ir.blocks.len() {
         return unmodeled("duplicate block");
     }
     let mut machine = Machine::new(seed).with_image(image);
+    for name in zero {
+        if name == "df" {
+            machine.direction = Some(0);
+        } else {
+            machine.registers.insert(name.clone(), Some(0));
+        }
+    }
     let mut events = Vec::new();
     let mut terminators = 0;
     let Some(mut block) = blocks.get(&ir.entry).copied() else {

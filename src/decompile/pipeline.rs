@@ -4327,7 +4327,13 @@ pub(crate) fn native(
                 super::string_results::resolve(&mut function);
                 let stats = simplify::run(&mut function, &options);
                 let stats = super::pac::run_and_simplify(&mut function, &ir, &options, stats);
-                super::condense_canary::run_and_simplify(&mut function, &options, stats)
+                let stats =
+                    super::condense_canary::run_and_simplify(&mut function, &options, stats);
+                if profile.is_legacy() {
+                    stats
+                } else {
+                    super::entry_direction::run_and_simplify(&mut function, &options, stats)
+                }
             });
             let mut fallback = None;
             let mut emitted = None;

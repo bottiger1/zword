@@ -4059,6 +4059,7 @@ impl<'a> Builder<'a> {
                 pair_declined: None,
                 zero_return_assumed: false,
                 entry_registers_declared: false,
+                direction_assumed: false,
                 split_reads: Vec::new(),
                 read_only: Default::default(),
                 atomics: Vec::new(),
