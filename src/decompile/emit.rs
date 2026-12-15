@@ -2035,9 +2035,12 @@ fn hide_saves(
             // (`fp = __builtin_frame_address(0); fp[0] = x;`) is no save:
             // the restore reads what the overwrite left. A restore the
             // memory states do not settle (an effect on memory the function
-            // does not model) is taken to read the save, as before.
+            // does not model) is taken to read the save, as before. A part
+            // or a routine runs in its function's frame, whose registers
+            // its IR does not hold as entry values: its saves stay hidden.
             let overwritten = !back_chain
                 && !link
+                && !function.entry_registers_declared
                 && function.values.iter().enumerate().any(|(load, value)| {
                     let Op::Load { addr: from, .. } = value.op else {
                         return false;
