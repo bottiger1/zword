@@ -3657,7 +3657,7 @@ fn a_jump_to_an_unknown_destination_may_take_what_the_function_received() {
     // and R9 still hold what f received.
     let printed = jump(vec![write("rdx", add(read("rdx"), constant(1)))]);
     assert!(printed.contains("(rcx, rdx + 1, ?)"), "{printed}");
-    assert!(says_float_unshown(&printed), "{printed}");
+    assert!(printed.contains(CLAUSE), "{printed}");
     // Every register position set: the stack arguments f received go on
     // with them.
     let printed = jump(vec![
