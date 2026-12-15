@@ -1437,6 +1437,38 @@ fn a_name_several_functions_carry_is_neither_recorded_nor_used_to_leave_rows_out
 }
 
 #[test]
+fn a_shift_is_found_whichever_encoding_its_operand_has_and_the_rest_is_counted() {
+    let scratch = Scratch::new("bindiff-data-shifts-encoding");
+    let store = scratch.0.join("store");
+    let (base, new) = (fixture("shifts_enc_base.so"), fixture("shifts_enc_new.so"));
+    let reply = zword(&store, &["diff", &base, &new, "--view", "shifts"]);
+    let rows = reply["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"));
+    let row = |kind: &str, delta: &str| -> &Value {
+        rows.iter()
+            .find(|row| row["kind"] == kind && row["delta"] == delta)
+            .unwrap_or_else(|| panic!("no {kind} {delta} in {reply}"))
+    };
+    // `cmp rdi, 100` (a one-byte immediate) to `cmp rdi, 200` (four).
+    let bound = row("immediate", "0x64");
+    assert_eq!(bound["pairs"], 4, "{bound}");
+    assert_eq!(bound["old_from"], "0x64", "{bound}");
+    // `[rdi+0x78]` (a one-byte displacement) to `[rdi+0x88]` (four).
+    assert_eq!(row("member_offset", "0x10")["pairs"], 2, "{reply}");
+    // 0x7fffffff to 0x80000000 is one more at 32 bits.
+    assert_eq!(row("immediate", "0x1")["old_from"], "0x7fffffff", "{reply}");
+    assert_eq!(reply["total"], 3, "{reply}");
+    // `a - b` to `b - a` changes only registers: read, in no row, counted.
+    assert_eq!(reply["operand_pairs_read"], 8, "{reply}");
+    assert_eq!(reply["operand_pairs_unexplained"], 1, "{reply}");
+    assert_eq!(
+        reply["unexplained_examples"][0]["old"]["name"], "r_sub",
+        "{reply}"
+    );
+}
+
+#[test]
 fn every_shift_is_listed_and_paged_and_immediates_read_at_their_width() {
     let scratch = Scratch::new("bindiff-data-shifts-many");
     let store = scratch.0.join("store");

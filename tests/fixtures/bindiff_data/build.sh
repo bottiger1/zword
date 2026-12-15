@@ -127,3 +127,7 @@ for e in base new; do N=0; [ $e = new ] && N=1
   gzip -9 -n -f cut_$e.so
   rm -f /tmp/cut_$e.c
 done
+# shifts_enc.c: shifts whose operands change encoding between builds (gcc).
+for e in base new; do D=""; [ $e = new ] && D="-DEDIT_new"
+  gcc -O2 -fPIC -shared -fcf-protection=none -Wl,--build-id=none $D -o shifts_enc_$e.so shifts_enc.c
+done

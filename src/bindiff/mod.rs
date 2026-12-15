@@ -771,30 +771,38 @@ impl Context<'_> {
             .iter()
             .filter(|(_, pair)| pair.changes & change::OPERANDS != 0)
             .count();
-        let Some((rows, read)) = shifts::shifts(
+        let Some(shifts::Found {
+            rows,
+            read,
+            unexplained,
+        }) = shifts::shifts(
             request.isa,
             &pairs,
             (&old_image, request.old_features),
             (&new_image, request.new_features),
-        ) else {
+        )
+        else {
             return Ok(unsupported(
                 "view shifts reads x86 and x86-64 instructions; this instruction set is not read"
                     .to_owned(),
             ));
         };
+        let examples = |pairs: &[u32]| -> Value {
+            pairs
+                .iter()
+                .map(|at| {
+                    let pair = &diff.pairs[*at as usize];
+                    json!({
+                        "old": function_ref(self.old_index, pair.old, false),
+                        "new": function_ref(self.new_index, pair.new, false),
+                    })
+                })
+                .collect()
+        };
         let rows: Vec<Value> = rows
             .into_iter()
-            .map(|(mut row, examples)| {
-                row["examples"] = examples
-                    .iter()
-                    .map(|at| {
-                        let pair = &diff.pairs[*at as usize];
-                        json!({
-                            "old": function_ref(self.old_index, pair.old, false),
-                            "new": function_ref(self.new_index, pair.new, false),
-                        })
-                    })
-                    .collect();
+            .map(|(mut row, pairs)| {
+                row["examples"] = examples(&pairs);
                 row
             })
             .collect();
@@ -803,12 +811,16 @@ impl Context<'_> {
         reply["changed_pairs"] = json!(pairs.len());
         reply["operand_pairs"] = json!(operands);
         reply["operand_pairs_read"] = json!(read);
+        reply["operand_pairs_unexplained"] = json!(unexplained.len());
+        if !unexplained.is_empty() {
+            reply["unexplained_examples"] = examples(&unexplained[..unexplained.len().min(5)]);
+        }
         if self.filtered() {
             reply["filters"] = self.filters_json(None);
             reply["filters"]["changed_pairs_before_filters"] = json!(self.total_before_filters());
         }
         reply["note"] = json!(
-            "Each row is one change of an operand among changed pairs whose instructions are the same in kind and order (changes operands): a displacement from a register (member_offset, which includes an addend lea computes), the slot of a call or jump through memory (call_slot), a stack displacement (stack_offset) or an immediate (read as a signed value of its operand's width), moved by delta. Every row is listed, most pairs first, paged by offset and limit. pairs counts the pairs with at least one such change; a pair can be in several rows. A member_offset or call_slot row with many pairs is usually one change to a structure or class; old_from and old_to bound the old values that moved. Pairs whose instruction counts differ are not read."
+            "Each row is one change of an operand among changed pairs whose instructions are the same in kind and order (changes operands): a displacement from a register (member_offset, which includes an addend lea computes), the slot of a call or jump through memory (call_slot), a stack displacement (stack_offset) or an immediate (read as a signed value of its operand's width, whichever encoding gives it), moved by delta (an immediate's at that width). Every row is listed, most pairs first, paged by offset and limit. pairs counts the pairs with at least one such change; a pair can be in several rows. A member_offset or call_slot row with many pairs is usually one change to a structure or class; old_from and old_to bound the old values that moved. Pairs whose instruction counts differ are not read. operand_pairs_unexplained counts the pairs read that are in no row (unexplained_examples names some): what differs in them is a register, a branch target, an address relative to the instruction or the kind of an operand."
         );
         Ok(reply)
     }

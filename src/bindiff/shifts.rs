@@ -103,9 +103,13 @@ fn immediate_bits(kind: OpKind) -> Option<u32> {
 /// reads the same whichever encoding gives it (`mov eax, -8` and
 /// `add eax, -8` both read -8).
 fn signed_immediate(instruction: &Instruction, operand: u32, bits: u32) -> i64 {
-    let value = instruction.immediate(operand);
+    at_width(instruction.immediate(operand) as i64, bits)
+}
+
+/// `value` taken at `bits`, as a signed number.
+fn at_width(value: i64, bits: u32) -> i64 {
     let unused = 64 - bits;
-    ((value << unused) as i64) >> unused
+    (value << unused) >> unused
 }
 
 /// The operands that differ between two instructions of the same shape,
@@ -117,6 +121,22 @@ fn moved(old: &Instruction, new: &Instruction) -> Vec<(Kind, i64, i64)> {
     let mut out = Vec::new();
     for operand in 0..old.op_count() {
         let (left, right) = (old.op_kind(operand), new.op_kind(operand));
+        // Two immediates used at one width compare by value, whichever
+        // encoding each has (`cmp rdi, 100` takes a byte, `cmp rdi, 200`
+        // four); the change is taken at that width too.
+        if let (Some(bits), Some(other)) = (immediate_bits(left), immediate_bits(right)) {
+            if bits != other {
+                return Vec::new();
+            }
+            let (from, to) = (
+                signed_immediate(old, operand, bits),
+                signed_immediate(new, operand, bits),
+            );
+            if from != to {
+                out.push((Kind::Immediate, from, at_width(to.wrapping_sub(from), bits)));
+            }
+            continue;
+        }
         if left != right {
             return Vec::new();
         }
@@ -146,14 +166,6 @@ fn moved(old: &Instruction, new: &Instruction) -> Vec<(Kind, i64, i64)> {
                 };
                 out.push((kind, from, to.wrapping_sub(from)));
             }
-        } else if let Some(bits) = immediate_bits(left) {
-            let (from, to) = (
-                signed_immediate(old, operand, bits),
-                signed_immediate(new, operand, bits),
-            );
-            if from != to {
-                out.push((Kind::Immediate, from, to.wrapping_sub(from)));
-            }
         }
     }
     out
@@ -161,6 +173,16 @@ fn moved(old: &Instruction, new: &Instruction) -> Vec<(Kind, i64, i64)> {
 
 /// One row per shift, with the pair indexes it names as examples.
 pub(crate) type Rows = Vec<(Value, Vec<u32>)>;
+
+/// What [`shifts`] found.
+pub(crate) struct Found {
+    pub rows: Rows,
+    /// Pairs whose instructions were compared.
+    pub read: usize,
+    /// Pairs read whose operand changes are in no row (registers,
+    /// branch targets, addresses relative to the instruction), by index.
+    pub unexplained: Vec<u32>,
+}
 
 /// The shifts among `pairs` (changed pairs, by index), most pairs first:
 /// each names the kind, the amount, how many pairs and instructions it
@@ -171,12 +193,13 @@ pub(crate) fn shifts(
     pairs: &[(u32, &Pair)],
     old: (&Image, &Features),
     new: (&Image, &Features),
-) -> Option<(Rows, usize)> {
+) -> Option<Found> {
     let Isa::X86 { bits } = isa else {
         return None;
     };
     let mut table: BTreeMap<(Kind, i64), Moved> = BTreeMap::new();
     let mut read = 0;
+    let mut unexplained = Vec::new();
     for (at, pair) in pairs {
         if pair.changes & change::OPERANDS == 0 {
             continue;
@@ -202,6 +225,9 @@ pub(crate) fn shifts(
                     entry.pairs.insert(*at);
                 }
             }
+        }
+        if seen.is_empty() {
+            unexplained.push(*at);
         }
     }
     let mut rows: Vec<((Kind, i64), Moved)> = table.into_iter().collect();
@@ -236,5 +262,9 @@ pub(crate) fn shifts(
             )
         })
         .collect();
-    Some((rows, read))
+    Some(Found {
+        rows,
+        read,
+        unexplained,
+    })
 }
