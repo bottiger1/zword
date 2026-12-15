@@ -114,3 +114,17 @@ N void fp_handed(int i, long x) {
     fill(buf, i);
     set0(__builtin_frame_address(0), x + buf[i & 63]);
 }
+/* Stores that may write the return address, one slot above RBP's saved
+   copy: through the frame address kept in a volatile local (v[1]), and
+   by the index of fp_store above. A store into a local array by an index
+   bounded to it reaches neither. */
+N void ret_kept(long x) {
+    void **volatile v = __builtin_frame_address(0);
+    v[1] = (void *)x;
+}
+N void buf_store(int i, long x) {
+    char buf[64];
+    fill(buf, i);
+    buf[i & 63] = (char)x;
+    fill(buf, i);
+}

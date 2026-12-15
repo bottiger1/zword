@@ -8760,6 +8760,7 @@ fn emit_with(
         profile.has_readable_structure(),
         profile.has_readable_declarations(),
     )?;
+    let return_slot_stores = tree.return_slot_stores;
     let void_return = types
         .filter(|_| profile.has_readable_declarations())
         .and_then(|types| {
@@ -9391,6 +9392,16 @@ fn emit_with(
                 stats.unexpressed_handovers,
                 if stats.unexpressed_handovers == 1 { "" } else { "s" },
                 if stats.unexpressed_handovers == 1 { "has" } else { "have" },
+            ),
+        );
+    }
+    if return_slot_stores > 0 {
+        result.unknown(
+            None,
+            format!(
+                "{} store{} through a frame address may write the return address",
+                return_slot_stores,
+                if return_slot_stores == 1 { "" } else { "s" },
             ),
         );
     }

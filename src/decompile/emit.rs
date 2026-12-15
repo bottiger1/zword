@@ -323,6 +323,9 @@ pub struct Tree {
     /// Preserved registers whose saves to the frame are not printed, in
     /// the order of their saves.
     pub hidden_saves: Vec<String>,
+    /// Printed stores through a frame address that may write the return
+    /// address (`hide_saves`), which leave the function partial.
+    pub return_slot_stores: u32,
     /// Microsoft x64 parameter spills to their home slots, which are not
     /// printed, and the loads of those slots, printed as the parameter.
     pub homes: super::home_space::Homes,
@@ -2020,6 +2023,7 @@ struct Plan {
     /// Results of each effect statement, in definition order.
     binds: HashMap<ValueId, Vec<ValueId>>,
     hidden_saves: Vec<String>,
+    return_slot_stores: u32,
     homes: super::home_space::Homes,
     variadic: super::home_space::VariadicSpills,
 }
@@ -2076,16 +2080,16 @@ fn hide_saves(
     convention: Option<CallConvention>,
     marked: &[bool],
     kind: &mut [Kind],
-) -> Vec<String> {
+) -> (Vec<String>, u32) {
     let Some(convention) = convention else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     let Some(sp) = stack_pointer(convention).and_then(|root| {
         function.vars.iter().position(
             |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
         )
     }) else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     let sp = sp as VarId;
     let frame = Frame::new(function, sp);
@@ -2139,15 +2143,15 @@ fn hide_saves(
     // Where frame addresses are stored: what a load may read one back
     // from, and whether one may be a call's stack argument.
     let memory = FrameMemory::of(function, calls, sp, &frame);
-    let reaches: Vec<Option<(i128, i128)>> = function
+    let accesses: Vec<(bool, Option<(i128, i128)>)> = function
         .values
         .iter()
         .enumerate()
         .filter(|&(slot, _)| marked[slot])
         .filter_map(|(_, value)| {
-            let (addr, bits) = match value.op {
-                Op::Load { addr, .. } => (addr, value.bits),
-                Op::Store { addr, v, .. } => (addr, function.value(v).bits),
+            let (addr, bits, store) = match value.op {
+                Op::Load { addr, .. } => (addr, value.bits, false),
+                Op::Store { addr, v, .. } => (addr, function.value(v).bits, true),
                 _ => return None,
             };
             variable_stack_reach(
@@ -2158,8 +2162,27 @@ fn hide_saves(
                 &memory,
                 i128::from(bits.div_ceil(8)),
             )
+            .map(|reach| (store, reach))
         })
         .collect();
+    let reaches: Vec<Option<(i128, i128)>> = accesses.iter().map(|&(_, reach)| reach).collect();
+    // On x86-64 the return address is the 8 bytes at the entry stack
+    // pointer. A printed store through a frame address that may reach
+    // them (`v = __builtin_frame_address(0); v[1] = x;`, `fp[i] = x`)
+    // may change where the function returns to, which the text does not
+    // show: the function is partial, as for a store proved to write
+    // there (`xmm_results::moved_returns`).
+    let return_slot_stores = if matches!(
+        convention,
+        CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+    ) {
+        accesses
+            .iter()
+            .filter(|&&(store, reach)| store && reach.is_none_or(|(low, high)| low < 8 && 0 < high))
+            .count() as u32
+    } else {
+        0
+    };
     let mut hidden = Vec::new();
     // The addresses of hidden saves into a realigned frame, which name a
     // value of their own.
@@ -2373,7 +2396,7 @@ fn hide_saves(
             kind[address as usize] = Kind::Skip;
         }
     }
-    hidden
+    (hidden, return_slot_stores)
 }
 
 /// The entry offsets `[low, high)` a load or store of `bytes` at `addr`
@@ -3112,7 +3135,8 @@ fn plan(
         aliasing.is_some(),
         budget,
     )?;
-    let hidden_saves = hide_saves(function, calls, convention, &marked, &mut kind);
+    let (hidden_saves, return_slot_stores) =
+        hide_saves(function, calls, convention, &marked, &mut kind);
     // Under the readable-declarations layer: Microsoft x64 parameter
     // spills to their home slots are left out and the slots read as the
     // parameters (`home_space`).
@@ -3164,6 +3188,7 @@ fn plan(
         vars,
         binds,
         hidden_saves,
+        return_slot_stores,
         homes,
         variadic,
     })
@@ -7057,6 +7082,7 @@ fn build_layout(
         vars: builder.plan.vars,
         label_used,
         hidden_saves: builder.plan.hidden_saves,
+        return_slot_stores: builder.plan.return_slot_stores,
         for_loops,
         homes: builder.plan.homes,
         variadic: builder.plan.variadic,

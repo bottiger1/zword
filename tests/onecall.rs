@@ -3624,6 +3624,40 @@ fn saves_beside_a_frame_pointer_or_an_alloca_are_not_shown() {
     }
 }
 
+/// `tests/fixtures/saves`: a store through a frame address that may write
+/// the return address, one slot above RBP's saved copy, leaves the
+/// function partial: through the frame address kept in a volatile local
+/// (`v[1] = x`, `v[0] = x`) or by an index of unknown range (`fp[i] = x`).
+/// A store into a local array by an index bounded to it does not, and
+/// neither does a callee handed the frame address, which is assumed to
+/// stay within the object it is handed.
+#[test]
+fn a_store_that_may_write_the_return_address_leaves_the_function_partial() {
+    for file in ["saves_gcc.so", "saves_clang.so", "saves_gcc_o0.so"] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/saves")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-return-slot-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        let row = |name: &str| {
+            rows.iter()
+                .find(|row| row.2.contains(&format!(" {name}(")))
+                .unwrap_or_else(|| panic!("{file}: no {name}"))
+        };
+        for name in ["ret_kept", "fp_store", "fp_kept_store"] {
+            let row = row(name);
+            assert_eq!(row.1, "partial", "{file} {name}: {}", row.2);
+        }
+        for name in ["buf_store", "fp_handed"] {
+            let row = row(name);
+            assert_eq!(row.1, "complete", "{file} {name}: {}", row.2);
+        }
+    }
+}
+
 #[test]
 fn the_readable_view_marks_its_guesses_and_leaves_the_default_text_alone() {
     for (file, [differ, precise, release, counted]) in [

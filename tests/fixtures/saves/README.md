@@ -19,3 +19,21 @@ is reproducible.
 - `over_jump`, `over_jump_some`: a store over the saved RBP (on every path,
   or on one) before a jump back to the entry; the push there saves the
   changed value again, and RBP is left changed.
+
+`saves_gcc.so` (gcc -O2, frame pointers kept), `saves_clang.so` (clang
+-O2) and `saves_gcc_o0.so` (gcc -O0, every pointer kept in the frame) are
+built by `build.sh` from `saves.c`:
+
+- `fp_buf`, `realigned`, `keep_two`: saves beside a frame pointer indexing
+  a local array within its bounds, into a realigned frame, and a slot
+  pushed only to align the stack; hidden.
+- `frame_out`, `vla`, `fp_index`, `fp_below`, `fp_lowered`, `fp_bytes`,
+  `fp_walk`, `fp_raised`, `fp_kept`: the frame address handed to a call,
+  RSP lowered by a variable size, and variable reads that may reach the
+  saved RBP; shown.
+- `fp_store`, `fp_kept_store`, `fp_handed`: stores that may overwrite the
+  saved RBP, by an index, through a volatile local, and by a callee handed
+  the frame address; shown.
+- `ret_kept`, `fp_store`, `fp_kept_store`: stores that may write the
+  return address leave the function partial; `buf_store`, a store into a
+  local array by a bounded index, and `fp_handed` do not.
