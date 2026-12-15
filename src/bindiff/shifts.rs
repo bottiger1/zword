@@ -115,8 +115,9 @@ fn at_width(value: i64, bits: u32) -> i64 {
 /// The operands that differ between two instructions of the same shape,
 /// as (kind, old value, new minus old), and whether they also differ in
 /// what no shift describes: the mnemonic, an operand's kind or width, a
-/// register, or a memory operand's base, index, scale or size. Branch
-/// targets and addresses relative to the instruction or absolute are not
+/// register, or a memory operand's base, index, scale, size or segment
+/// override, RIP-relative and base-less operands included. Branch targets
+/// and the displacements of RIP-relative and base-less operands are not
 /// compared: they move with the code and its data.
 fn moved(old: &Instruction, new: &Instruction) -> (Vec<(Kind, i64, i64)>, bool) {
     if old.mnemonic() != new.mnemonic() || old.op_count() != new.op_count() {
@@ -148,15 +149,18 @@ fn moved(old: &Instruction, new: &Instruction) -> (Vec<(Kind, i64, i64)>, bool) 
         if left == OpKind::Register {
             other |= old.op_register(operand) != new.op_register(operand);
         } else if left == OpKind::Memory {
-            if old.is_ip_rel_memory_operand() || old.memory_base() == Register::None {
-                continue;
-            }
             if old.memory_base() != new.memory_base()
                 || old.memory_index() != new.memory_index()
                 || old.memory_index_scale() != new.memory_index_scale()
                 || old.memory_size() != new.memory_size()
+                || old.segment_prefix() != new.segment_prefix()
             {
                 other = true;
+                continue;
+            }
+            // The displacement of a RIP-relative or base-less operand is a
+            // data address, which no row here describes.
+            if old.is_ip_rel_memory_operand() || old.memory_base() == Register::None {
                 continue;
             }
             let (from, to) = (

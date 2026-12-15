@@ -1466,6 +1466,32 @@ fn a_pair_in_a_row_that_changes_a_register_too_is_counted_as_partly_explained() 
 }
 
 #[test]
+fn a_memory_operand_changed_beside_a_row_is_counted_whatever_its_base() {
+    let scratch = Scratch::new("bindiff-data-shifts-memory");
+    let store = scratch.0.join("store");
+    let (base, new) = (fixture("shifts_mem_base.so"), fixture("shifts_mem_new.so"));
+    let reply = zword(&store, &["diff", &base, &new, "--view", "shifts"]);
+    // Each function's constant grows by one; each also changes a memory
+    // operand: the size of a RIP-relative one, the index of one with no
+    // base, the segment of one, the size of one with a base.
+    assert_eq!(reply["operand_pairs_read"], 4, "{reply}");
+    assert_eq!(reply["operand_pairs_unexplained"], 0, "{reply}");
+    assert_eq!(reply["operand_pairs_partly_explained"], 4, "{reply}");
+    let mut named: Vec<&str> = reply["partly_explained_examples"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"))
+        .iter()
+        .filter_map(|example| example["old"]["name"].as_str())
+        .collect();
+    named.sort_unstable();
+    assert_eq!(
+        named,
+        ["h_abs_index", "h_ripsize", "h_seg", "h_size"],
+        "{reply}"
+    );
+}
+
+#[test]
 fn a_shift_is_found_whichever_encoding_its_operand_has_and_the_rest_is_counted() {
     let scratch = Scratch::new("bindiff-data-shifts-encoding");
     let store = scratch.0.join("store");

@@ -135,3 +135,8 @@ done
 for e in base new; do D=""; [ $e = new ] && D="-DEDIT_new"
   gcc -O2 -fPIC -shared -fcf-protection=none -Wl,--build-id=none $D -o shifts_mix_$e.so shifts_mix.c
 done
+# shifts_mem.c: pairs in a row that change a RIP-relative, absolute or
+# segment-prefixed memory operand too (gcc, Intel-syntax asm).
+for e in base new; do D=""; [ $e = new ] && D="-DEDIT_new"
+  gcc -O2 -fPIC -shared -masm=intel -fcf-protection=none -Wl,--build-id=none $D -o shifts_mem_$e.so shifts_mem.c
+done
