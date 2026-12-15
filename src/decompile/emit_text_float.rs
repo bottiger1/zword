@@ -509,13 +509,9 @@ impl Printer<'_> {
                             line.text.push('(');
                         }
                         self.token(line, "-", TokenKind::Operator, value.origin, value.basis);
-                        // `- -x` must not read as a decrement.
-                        let inner = if self.leads_with_minus(operand, bits) {
-                            PRIMARY
-                        } else {
-                            UNARY
-                        };
-                        self.low_lane(line, operand, bits, inner);
+                        self.negated_operand(line, |printer, line| {
+                            printer.low_lane(line, operand, bits, UNARY)
+                        });
                         if parens {
                             line.text.push(')');
                         }
@@ -752,34 +748,14 @@ impl Printer<'_> {
         any
     }
 
-    /// Whether the low lane of `id` may print with a leading `-`: a
-    /// negation idiom, a constant or a negation.
-    fn leads_with_minus(&self, id: ValueId, bits: u16) -> bool {
-        let function = self.function;
-        if self.tree.var(id).is_some() {
-            return false;
-        }
-        if let Some((crate::decompile::calls::SignOp::Negate, ..)) =
-            crate::decompile::calls::sign_idiom(function, id)
-        {
-            return true;
-        }
-        // `-x` of FCHS, and a literal a load of a constant prints as.
-        if let Some((X86FloatOp::X87ChangeSign | X86FloatOp::X87Extend, ..)) =
-            x86_float_op(function, id)
-        {
-            return true;
-        }
-        match function.value(id).op {
-            Op::Insert { lo: 0, v, .. } | Op::Ext { signed: false, v } if self.bits(v) == bits => {
-                self.tree.var(v).is_none()
-                    && matches!(
-                        function.value(v).op,
-                        Op::Const(_) | Op::Neg(_) | Op::Load { .. }
-                    )
-            }
-            Op::Const(_) | Op::Neg(_) => true,
-            _ => false,
+    /// The operand of a unary minus, printed by `print` as a prefix
+    /// operator's operand; in parentheses where its own text starts with a
+    /// minus, so that `- -x` does not read as a decrement.
+    fn negated_operand(&mut self, line: &mut Line, print: impl FnOnce(&mut Self, &mut Line)) {
+        let (start, tokens, pieces) = (line.text.len(), line.tokens.len(), line.pieces.len());
+        print(self, line);
+        if line.text[start..].starts_with('-') {
+            parenthesize(line, start, tokens, pieces);
         }
     }
 
@@ -1063,13 +1039,9 @@ impl Printer<'_> {
                     }
                     if negate {
                         self.token(line, "-", TokenKind::Operator, value.origin, value.basis);
-                        // `- -x` must not read as a decrement.
-                        let inner = if self.leads_with_minus(operand, bits) {
-                            PRIMARY
-                        } else {
-                            UNARY
-                        };
-                        self.lane_operand(line, operand, bits, inner);
+                        self.negated_operand(line, |printer, line| {
+                            printer.lane_operand(line, operand, bits, UNARY)
+                        });
                     } else {
                         self.lane_operand(line, operand, bits, TERNARY + 1);
                     }
@@ -1130,12 +1102,9 @@ impl Printer<'_> {
                     line.text.push('(');
                 }
                 self.token(line, "-", TokenKind::Operator, value.origin, value.basis);
-                let inner = if self.leads_with_minus(a, bits) {
-                    PRIMARY
-                } else {
-                    UNARY
-                };
-                self.lane_operand(line, a, bits, inner);
+                self.negated_operand(line, |printer, line| {
+                    printer.lane_operand(line, a, bits, UNARY)
+                });
                 if parens {
                     line.text.push(')');
                 }

@@ -75,6 +75,162 @@ const ADD: u8 = 10;
 const MULTIPLY: u8 = 11;
 const UNARY: u8 = 12;
 const PRIMARY: u8 = 13;
+/// The precedence of an assignment in [`text_precedence`]: below
+/// everything an operand may be.
+const ASSIGNMENT: u8 = 1;
+
+/// The precedence the printed expression `text` binds with: that of its
+/// loosest operator outside brackets, comments and literals (the printer
+/// writes every binary operator with a space on each side), or `UNARY` for
+/// a prefix operator or cast, or `PRIMARY`.
+fn text_precedence(text: &str) -> u8 {
+    const OPERATORS: [(&str, u8); 23] = [
+        (" <<= ", ASSIGNMENT),
+        (" >>= ", ASSIGNMENT),
+        (" += ", ASSIGNMENT),
+        (" -= ", ASSIGNMENT),
+        (" |= ", ASSIGNMENT),
+        (" &= ", ASSIGNMENT),
+        (" = ", ASSIGNMENT),
+        (" ? ", TERNARY),
+        (" || ", LOGICAL),
+        (" && ", LOGICAL),
+        (" | ", OR),
+        (" ^ ", XOR),
+        (" & ", AND),
+        (" == ", EQUAL),
+        (" != ", EQUAL),
+        (" <= ", RELATION),
+        (" >= ", RELATION),
+        (" << ", SHIFT),
+        (" >> ", SHIFT),
+        (" < ", RELATION),
+        (" > ", RELATION),
+        (" + ", ADD),
+        (" - ", ADD),
+    ];
+    const PRODUCTS: [&str; 3] = [" * ", " / ", " % "];
+    let bytes = text.as_bytes();
+    let mut loosest = PRIMARY;
+    let mut depth = 0_i32;
+    let mut first: Option<usize> = None;
+    let mut index = 0;
+    while index < bytes.len() {
+        let Some(rest) = text.get(index..) else {
+            index += 1;
+            continue;
+        };
+        if rest.starts_with("/*") {
+            index += rest.find("*/").map_or(rest.len(), |end| end + 2);
+            continue;
+        }
+        let byte = bytes[index];
+        if first.is_none() && byte != b' ' {
+            first = Some(index);
+        }
+        match byte {
+            b'"' | b'\'' => {
+                // A literal: up to its closing quote, past escapes.
+                index += 1;
+                while index < bytes.len() && bytes[index] != byte {
+                    index += if bytes[index] == b'\\' { 2 } else { 1 };
+                }
+                index += 1;
+                continue;
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b' ' if depth == 0 => {
+                if let Some(&(_, precedence)) = OPERATORS
+                    .iter()
+                    .find(|(operator, _)| rest.starts_with(operator))
+                {
+                    loosest = loosest.min(precedence);
+                } else if PRODUCTS.iter().any(|operator| rest.starts_with(operator)) {
+                    loosest = loosest.min(MULTIPLY);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if loosest < PRIMARY {
+        return loosest;
+    }
+    let Some(first) = first else {
+        return PRIMARY;
+    };
+    match bytes[first] {
+        b'-' | b'+' | b'!' | b'~' | b'*' | b'&' => UNARY,
+        // A cast: a bracketed type followed by its operand.
+        b'(' => {
+            let mut depth = 0_i32;
+            for (offset, &byte) in bytes[first..].iter().enumerate() {
+                match byte {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            let inside = &text[first + 1..first + offset];
+                            let after = text[first + offset + 1..].trim_start();
+                            // A type: names and stars only (`uint64_t *`).
+                            let cast = !inside.is_empty()
+                                && inside.bytes().all(|byte| {
+                                    byte.is_ascii_alphanumeric()
+                                        || matches!(byte, b'_' | b' ' | b'*')
+                                })
+                                && inside
+                                    .bytes()
+                                    .next()
+                                    .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_');
+                            return if cast && !after.is_empty() {
+                                UNARY
+                            } else {
+                                PRIMARY
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            PRIMARY
+        }
+        _ => PRIMARY,
+    }
+}
+
+/// Put `line`'s text from byte `start` in parentheses, moving the tokens
+/// and recorded pieces from `tokens` and `pieces` on that start with it.
+fn parenthesize(line: &mut Line, start: usize, tokens: usize, pieces: usize) {
+    line.text.insert(start, '(');
+    line.text.push(')');
+    let start = start as u32;
+    for token in &mut line.tokens[tokens..] {
+        if token.start >= start {
+            token.start += 1;
+        }
+    }
+    for piece in &mut line.pieces[pieces..] {
+        match piece {
+            Piece::Atom {
+                start: from, end, ..
+            }
+            | Piece::Sel {
+                start: from, end, ..
+            } => {
+                if *from >= start {
+                    *from += 1;
+                }
+                if *end >= start {
+                    *end += 1;
+                }
+            }
+            Piece::ForInit { end, .. } if *end >= start => *end += 1,
+            _ => {}
+        }
+    }
+}
+
 /// Longest intrinsic name printed.
 const MAX_LABEL_BYTES: usize = 72;
 /// Registers listed after a `__continue_in_body` or `__continue_in`
@@ -2524,8 +2680,16 @@ impl Printer<'_> {
     /// `min`.
     fn operation(&mut self, line: &mut Line, id: ValueId, min: u8) {
         let integer = std::mem::replace(&mut self.integer128, false);
+        let (start, tokens, pieces) = (line.text.len(), line.tokens.len(), line.pieces.len());
         self.operation_in(line, id, min);
         self.integer128 = integer;
+        // Whatever form printed it, the operation binds as tightly as its
+        // reader needs: a form that composed operators of its own without
+        // asking for `min` (`(x >> 7) & 1` read as the left operand of
+        // `<< 1`) is put in parentheses here.
+        if min > TOP && text_precedence(&line.text[start..]) < min {
+            parenthesize(line, start, tokens, pieces);
+        }
     }
 
     fn operation_in(&mut self, line: &mut Line, id: ValueId, min: u8) {
@@ -9282,6 +9446,57 @@ mod tests {
     use crate::decompile::emit::tests::{run_profile, side, text};
     use crate::decompile::profile;
     use crate::decompile::ssa_build::tests::{instruction, read_bits, straight_line};
+
+    #[test]
+    fn a_printed_expression_binds_as_its_loosest_operator_outside_brackets() {
+        // The left operand of `<< 1` that a movemask's bit was: `&` binds
+        // looser than `<<`, so it needs parentheses there.
+        let bit = "(uint32_t)((uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(v, 15)) >> 7) & 1";
+        assert_eq!(text_precedence(bit), AND);
+        assert!(text_precedence(bit) < SHIFT);
+        assert_eq!(text_precedence("a | b << 1"), OR);
+        assert_eq!(text_precedence("x == 3 ? a : b"), TERNARY);
+        assert_eq!(text_precedence("a && b"), LOGICAL);
+        assert_eq!(text_precedence("a * b"), MULTIPLY);
+        assert_eq!(text_precedence("rsp - 0x18"), ADD);
+        // Brackets, comments and literals hide their operators.
+        assert_eq!(text_precedence("(a & 1)"), PRIMARY);
+        assert_eq!(text_precedence("f(a | b, c)"), PRIMARY);
+        assert_eq!(text_precedence("p[i + 1]"), PRIMARY);
+        assert_eq!(text_precedence("v7 /* 0x10 + bytes */"), PRIMARY);
+        assert_eq!(text_precedence("\"a | b\""), PRIMARY);
+        assert_eq!(text_precedence("'|'"), PRIMARY);
+        // Prefix operators and casts.
+        assert_eq!(text_precedence("-v1"), UNARY);
+        assert_eq!(text_precedence("*(uint64_t*)p"), UNARY);
+        assert_eq!(text_precedence("(uint32_t)(x >> 3)"), UNARY);
+        assert_eq!(text_precedence("(uint64_t *)v2"), UNARY);
+        // A bracketed expression read on, or a call through one.
+        assert_eq!(text_precedence("(*v5)(v5, 1)"), PRIMARY);
+        assert_eq!(text_precedence("(a + b)"), PRIMARY);
+        assert_eq!(text_precedence("/*?*/ v4"), PRIMARY);
+    }
+
+    #[test]
+    fn parentheses_put_around_text_move_its_tokens() {
+        let mut line = Line::new(0);
+        line.text.push_str("x = ");
+        let start = line.text.len();
+        line.text.push_str("a & 1");
+        line.tokens.push(Token {
+            start: start as u32 + 4,
+            len: 1,
+            kind: TokenKind::Literal,
+            origin: Default::default(),
+            basis: Basis::Derived,
+            origin_truncated: false,
+            entity: None,
+            assumption: None,
+        });
+        parenthesize(&mut line, start, 0, 0);
+        assert_eq!(line.text, "x = (a & 1)");
+        assert_eq!(line.tokens[0].start as usize, line.text.find('1').unwrap());
+    }
 
     #[test]
     fn a_rendered_constant_loses_only_its_integer_cast() {
