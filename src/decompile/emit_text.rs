@@ -132,6 +132,10 @@ struct Line {
 /// about frame names.
 type AssumedPart = (String, Option<FrameAssumption>);
 
+/// The names of the stack pointer, which a text reads for addresses in the
+/// frame of the function it shows (`settle_assumptions`).
+const STACK_POINTERS: [&str; 3] = ["rsp", "esp", "sp"];
+
 /// What a frame part of the `// assumes:` line rests on being printed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameAssumption {
@@ -7751,14 +7755,30 @@ impl Printer<'_> {
         }) {
             undeclared.retain(|name| name != "mxcsr");
         }
-        let read = (!undeclared.is_empty()).then(|| {
-            format!(
+        // The stack pointer is no value a caller passes: the text names
+        // addresses in this function's frame by it (`rsp - 0x48`), and it
+        // is declared as what it is.
+        let stack: Vec<String> = undeclared
+            .iter()
+            .filter(|name| STACK_POINTERS.contains(&name.as_str()))
+            .cloned()
+            .collect();
+        undeclared.retain(|name| !STACK_POINTERS.contains(&name.as_str()));
+        let mut clauses: Vec<String> = Vec::new();
+        if !undeclared.is_empty() {
+            clauses.push(format!(
                 "{} read as the caller left {}; no parameter carries {}",
                 undeclared.join(", "),
                 if undeclared.len() == 1 { "it" } else { "them" },
                 if undeclared.len() == 1 { "it" } else { "them" },
-            )
-        });
+            ));
+        }
+        for name in &stack {
+            clauses.push(format!(
+                "{name} is the stack pointer this code is entered with"
+            ));
+        }
+        let read = (!clauses.is_empty()).then(|| clauses.join("; "));
         let Some((at, parts)) = self.assumes.take() else {
             if let Some(read) = read {
                 self.insert_assumes(format!("// assumes: {read}"));

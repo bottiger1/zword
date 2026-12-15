@@ -10255,3 +10255,32 @@ fn every_register_a_text_reads_as_it_was_entered_with_is_declared() {
     assert!(pad.contains("_Unwind_Resume(rax)"), "{owner}");
     assert!(!owner.contains(clause), "{owner}");
 }
+
+#[test]
+fn the_stack_pointer_a_text_shows_is_declared_as_the_one_it_was_entered_with() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/undeclared");
+    let stack = "rsp is the stack pointer this code is entered with";
+    let cold = Cold::new(
+        "onecall-undeclared-stack",
+        &fs::read(dir.join("frag.dll")).unwrap(),
+    );
+    let rows = sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let text_of = |start: &str| {
+        rows.iter()
+            .map(|(_, _, text, _)| text.as_str())
+            .find(|text| text.contains(start))
+            .unwrap_or_else(|| panic!("{start}: {rows:?}"))
+            .to_owned()
+    };
+    // `frame` stores an address in its caller's frame, which the text
+    // names by the stack pointer it was entered with.
+    let frame = text_of(" frame(");
+    assert!(frame.contains("rsp + 8"), "{frame}");
+    assert!(frame.contains(&format!("// assumes: {stack}\n")), "{frame}");
+    assert!(!frame.contains("read as the caller left"), "{frame}");
+    // A text that does not show the stack pointer says nothing of it.
+    for name in [" plain(", " capture(", " parent("] {
+        let text = text_of(name);
+        assert!(!text.contains(stack), "{text}");
+    }
+}

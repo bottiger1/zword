@@ -664,11 +664,12 @@ fn an_unproved_pac_lr_void_return_does_not_disappear_into_the_closing_brace() {
         *modifier2 = Some(Box::new(constant(0x1000)));
         let output = run(&ir, Some(side("elf", "aarch64")));
         let shown = text(&output);
-        // The signing reads the stack pointer and the link register as the
-        // caller left them, which no parameter carries.
+        // The signing reads the link register as the caller left it, which
+        // no parameter carries, and the stack pointer it was entered with.
         assert!(
             shown.starts_with(
-                "// assumes: sp, x30 read as the caller left them; no parameter carries them\nvoid "
+                "// assumes: x30 read as the caller left it; no parameter carries it; sp is the \
+                 stack pointer this code is entered with\nvoid "
             ),
             "{shown}"
         );

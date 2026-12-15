@@ -1,7 +1,8 @@
 # A function whose second piece has unwind data chained to the first's
 # (UNW_FLAG_CHAININFO, written by hand: the assembler's .seh directives do
 # not make chained records), a routine that stores registers no parameter
-# carries, and one that reads only its parameter.
+# carries, one that reads only its parameter, and one that stores an
+# address of its caller's frame.
     .intel_syntax noprefix
     .text
 
@@ -36,6 +37,13 @@ plain:                         # reads only its parameter
     ret
 plain_end:
 
+    .globl frame
+frame:                         # stores the address just above its return address
+    lea rax, [rsp+8]
+    mov qword ptr [rcx], rax
+    ret
+frame_end:
+
     .section .xdata,"dr"
     .p2align 2
 parent_unwind:                 # version 1, prolog 5 bytes, 2 codes
@@ -65,6 +73,9 @@ leaf_unwind:                   # version 1, no prolog
     .long plain@IMGREL
     .long plain_end@IMGREL
     .long leaf_unwind@IMGREL
+    .long frame@IMGREL
+    .long frame_end@IMGREL
+    .long leaf_unwind@IMGREL
 
     .section .drectve
-    .ascii " -export:parent -export:capture -export:plain"
+    .ascii " -export:parent -export:capture -export:plain -export:frame"

@@ -125,6 +125,22 @@ fn the_assumes_header_keeps_only_unusual_clauses() {
 }
 
 #[test]
+fn the_stack_pointer_a_text_reads_stays_declared_in_the_quiet_view() {
+    // The clause is there only when the text shows the stack pointer, and
+    // the quiet view names no standard set it could stand in: it is kept
+    // where the standard clauses beside it are left out.
+    let header = "// assumes: microsoft_x64 at 1 call with inferred arguments; \
+                  rsp is the stack pointer this code is entered with; \
+                  saves of rbx not shown";
+    assert_eq!(
+        shown(&stored(header, &[])).as_deref(),
+        Some("// assumes: rsp is the stack pointer this code is entered with")
+    );
+    let only = "// assumes: rsp is the stack pointer this code is entered with";
+    assert_eq!(shown(&stored(only, &[])).as_deref(), Some(only));
+}
+
+#[test]
 fn a_partial_line_names_the_first_reason_and_counts_the_rest() {
     let unknowns = [
         Unknown {
