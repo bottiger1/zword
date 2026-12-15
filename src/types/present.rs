@@ -294,6 +294,10 @@ struct Context<'a> {
     /// Whether the prototype returns a `bool` in AL under an x86-64
     /// convention.
     bool_result: bool,
+    /// The bytes of the integer, `bool` or enum the prototype returns in
+    /// RAX under an x86-64 convention, once the header shows it: a
+    /// `return` converts its value to that width.
+    integer_result: Option<u64>,
     /// Whether a narrow System V integer parameter is shown by its name
     /// where the code reads it up to 32 bits ([`EXTENDED_ARGUMENTS`]).
     extension_assumed: std::cell::Cell<bool>,
@@ -536,6 +540,7 @@ pub(crate) fn apply(
         stored_params: HashMap::new(),
         float_result: None,
         bool_result: false,
+        integer_result: None,
         extension_assumed: std::cell::Cell::new(false),
         integer_vars: integer_vars(lines.iter().map(|line| line.text.as_str())),
         return_bytes: return_bytes(
@@ -673,6 +678,7 @@ pub(crate) fn apply(
             header_line = Some(edits.len());
             context.float_result = context.float_result(sig);
             context.bool_result = context.bool_result(sig);
+            context.integer_result = context.integer_result(sig);
             line_edits.push(edit);
         } else {
             context.line(line, &mut line_edits);
@@ -1842,6 +1848,27 @@ impl Context<'_> {
             })
     }
 
+    /// The bytes of the integer, `bool` or enum `sig` returns in RAX under
+    /// an x86-64 convention.
+    fn integer_result(&self, sig: &Signature) -> Option<u64> {
+        if !matches!(self.abi.name, "sysv-x86_64" | "win64") {
+            return None;
+        }
+        let ty = self.strip(sig.ret.as_ref()?);
+        match ty {
+            Ty::Base {
+                encoding: Encoding::Float | Encoding::Other,
+                ..
+            } => None,
+            Ty::Base { .. }
+            | Ty::Named {
+                kind: DefKind::Enum,
+                ..
+            } => self.size_of(&ty).filter(|&size| size <= 8),
+            _ => None,
+        }
+    }
+
     /// The edits that make `return` in a function whose prototype returns
     /// a `bool` return the byte the code leaves in AL, where the stored
     /// text returns all of RAX: `return (uint8_t)(v1 & ~0xff | v2);`, not
@@ -2170,7 +2197,15 @@ impl Context<'_> {
                 cast_size(spelled).is_some_and(|read| read > bytes)
                     && !self.within(text, start, end, bytes)
             };
-            if defined > size && !beyond(defined) && beyond(size) {
+            // Bytes above the parameter's that the line cuts off again
+            // before they reach anything (`(uint8_t)(c ^ 1)`, `c & 0x3f`, a
+            // `return` of a `uint8_t` prototype) do not matter: whatever
+            // the caller left there, the line computes the same.
+            if defined > size
+                && !beyond(defined)
+                && beyond(size)
+                && !self.narrowed(text, start, end, size)
+            {
                 self.extension_assumed.set(true);
             }
             // The register handed on whole to a call: the callee (of a
@@ -2462,6 +2497,107 @@ impl Context<'_> {
             && !rest.match_indices('(').any(|(open, _)| {
                 rest[..open].ends_with(|last: char| last.is_ascii_alphanumeric() || last == '_')
             })
+    }
+
+    /// Whether only the low `bytes` bytes of the value at `start..end` of
+    /// `text` reach what the line computes. Out from the value, each
+    /// pair of parentheses around it holds only operators whose result's
+    /// low bits depend on their operands' low bits alone
+    /// ([`low_bits_only`]), until one of:
+    /// - an integer conversion to at most `bytes` bytes of that group
+    ///   (`(uint8_t)(c ^ 1)`);
+    /// - a mask, `&` a constant below `1 << (8 * bytes)`, of the whole
+    ///   group or statement (`(c & 0x3f)`);
+    /// - the statement [`truncated`](Self::truncated) to `bytes`, or a
+    ///   `return` that the prototype converts to at most `bytes` bytes.
+    ///
+    /// A call, a subscript, a dereference or a pointer conversion around
+    /// the value on the way out uses it whole: not narrowed.
+    fn narrowed(&self, text: &str, mut start: usize, mut end: usize, bytes: u64) -> bool {
+        if text.contains('"') || bytes >= 8 {
+            return false;
+        }
+        let limit = 1u64 << (8 * bytes);
+        let line = text.as_bytes();
+        for _ in 0..64 {
+            // The innermost parentheses around `start..end`.
+            let mut depth = 0usize;
+            let mut open = None;
+            for at in (0..start).rev() {
+                match line[at] {
+                    b')' => depth += 1,
+                    b'(' if depth == 0 => {
+                        open = Some(at);
+                        break;
+                    }
+                    b'(' => depth -= 1,
+                    _ => {}
+                }
+            }
+            let Some(open) = open else {
+                return self.truncated(text, start, end, bytes)
+                    || statement(text).is_some_and(|(returned, expression)| {
+                        low_bits_only(&expression)
+                            && (masked(&expression, limit)
+                                || (returned
+                                    && self.integer_result.is_some_and(|width| width <= bytes)))
+                    });
+            };
+            depth = 0;
+            let mut close = None;
+            for (at, &byte) in line.iter().enumerate().skip(end) {
+                match byte {
+                    b'(' => depth += 1,
+                    b')' if depth == 0 => {
+                        close = Some(at);
+                        break;
+                    }
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+            }
+            let Some(close) = close else {
+                return false;
+            };
+            let Some(group) = without_comments(&text[open + 1..close]) else {
+                return false;
+            };
+            if !low_bits_only(&group) {
+                return false;
+            }
+            if masked(&group, limit) {
+                return true;
+            }
+            let before = text[..open].trim_end();
+            if let Some(cast) = before.strip_suffix(')') {
+                // A conversion of the group, or a call through a pointer.
+                let Some(cast_open) = cast.rfind('(') else {
+                    return false;
+                };
+                let spelling = cast[cast_open + 1..].trim();
+                if spelling.contains('*') || !spelling.contains("int") {
+                    return false;
+                }
+                let Some(width) = cast_size(spelling) else {
+                    return false;
+                };
+                if width <= bytes {
+                    return true;
+                }
+                start = cast_open;
+            } else {
+                // A call's argument list, a subscript, or a dereference or
+                // address of the group.
+                if before.ends_with(|last: char| {
+                    last.is_ascii_alphanumeric() || matches!(last, '_' | ']' | '*' | '&')
+                }) {
+                    return false;
+                }
+                start = open;
+            }
+            end = close + 1;
+        }
+        false
     }
 
     /// `local_<hex>`, `&local_<hex>` or `g_<hex>`: a frame slot or a global
@@ -2981,6 +3117,94 @@ fn access_spelling(text: &str, start: usize) -> Option<&str> {
     let rest = text.get(start..)?.strip_prefix("*(")?;
     let name = &rest[..rest.find("*)")?];
     cast_size(name).map(|_| name)
+}
+
+/// `part` without the printer's notes (`/* 0x4010 */`); `None` for a note
+/// that does not end.
+fn without_comments(part: &str) -> Option<String> {
+    let mut out = String::with_capacity(part.len());
+    let mut rest = part;
+    while let Some(open) = rest.find("/*") {
+        out.push_str(&rest[..open]);
+        let close = rest[open..].find("*/")?;
+        rest = &rest[open + close + 2..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Whether `expression` uses only integer conversions and operators whose
+/// result's low bits depend on their operands' low bits alone: `+ - * & |
+/// ^ ~` and a shift left by a constant. No comparison, logical operator,
+/// division, right shift, condition, call, subscript, member, string or
+/// floating-point value.
+fn low_bits_only(expression: &str) -> bool {
+    let shifts_by_constants = expression.match_indices("<<").all(|(at, _)| {
+        expression[at + 2..]
+            .trim_start()
+            .starts_with(|first: char| first.is_ascii_digit())
+    });
+    let operators = expression.replace("<<", "");
+    shifts_by_constants
+        && !operators.contains(['<', '>', '/', '%', '?', '!', '=', ',', '[', '.', '"', ';'])
+        && !expression.contains("&&")
+        && !expression.contains("||")
+        && !expression.contains("float")
+        && !expression.contains("double")
+        && !expression.match_indices('(').any(|(open, _)| {
+            expression[..open].ends_with(|last: char| last.is_ascii_alphanumeric() || last == '_')
+        })
+}
+
+/// Whether `expression` is, at its top level, a chain of `&` one of whose
+/// operands is a constant below `limit`: its value is below `limit`.
+fn masked(expression: &str, limit: u64) -> bool {
+    let bytes = expression.as_bytes();
+    let mut depth = 0usize;
+    let mut cuts = vec![0];
+    for (at, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b'|' | b'^' if depth == 0 => return false,
+            b'&' if depth == 0 => {
+                // A binary `&` follows an operand; a unary one takes an
+                // address.
+                let operand = expression[..at].trim_end().ends_with(|last: char| {
+                    last.is_ascii_alphanumeric() || last == '_' || last == ')'
+                });
+                if operand {
+                    cuts.push(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    if cuts.len() < 2 {
+        return false;
+    }
+    cuts.push(expression.len());
+    cuts.windows(2).any(|pair| {
+        let operand = expression[pair[0]..pair[1]].trim_start_matches('&').trim();
+        let value = match operand.strip_prefix("0x") {
+            Some(hex) => u64::from_str_radix(hex, 16).ok(),
+            None => operand.parse::<u64>().ok(),
+        };
+        value.is_some_and(|value| value < limit)
+    })
+}
+
+/// The expression of `text` when it is a statement `return expression;`
+/// (with `true`) or `place = expression;` (with `false`), without the
+/// printer's notes.
+fn statement(text: &str) -> Option<(bool, String)> {
+    let text = without_comments(text)?;
+    let body = text.trim().strip_suffix(';')?;
+    if let Some(value) = body.strip_prefix("return ") {
+        return Some((true, value.trim().to_owned()));
+    }
+    let (_, value) = body.split_once(" = ")?;
+    Some((false, value.trim().to_owned()))
 }
 
 fn cast_size(name: &str) -> Option<u64> {
@@ -4409,6 +4633,141 @@ mod tests {
                 ),
             ],
         );
+    }
+
+    /// System V callers extend a narrow argument to 32 bits; a line that
+    /// reads those 32 bits but cuts what lies above the parameter off
+    /// again before it reaches anything (a conversion to the parameter's
+    /// width, a small mask, a `return` the prototype narrows) computes the
+    /// same whatever the caller left there, and the text does not rest on
+    /// the extension. A line that uses the bits above does.
+    #[test]
+    fn a_narrow_parameter_whose_extension_is_cut_off_again_needs_no_clause() {
+        const ASSUMES: &str = "// assumes: saves of rbx not shown";
+        const EXTENDED: &str = "// assumes: saves of rbx not shown; callers extend integer \
+                                arguments narrower than 32 bits to 32 bits";
+        let case = |address: u64, body: &'static str| {
+            let header: &'static str = Box::leak(
+                format!("uint64_t sub_{address:x}(uint32_t rdi, uint64_t rsi) {{").into_boxed_str(),
+            );
+            let texts: &'static [&'static str] =
+                Box::leak(vec![header, ASSUMES, body, "}"].into_boxed_slice());
+            texts
+        };
+        let cases: Vec<(u64, &[&str], Vec<&str>)> = vec![
+            // Converted back to its own width.
+            (
+                0x5000,
+                case(0x5000, "    return sub_9000((uint8_t)(rdi ^ 1)) + 8;"),
+                vec![ASSUMES],
+            ),
+            // Masked below 0x100.
+            (
+                0x5100,
+                case(
+                    0x5100,
+                    "    return *(uint64_t*)(rsi + (uint64_t)(rdi & 0x3f) * 8);",
+                ),
+                vec![ASSUMES],
+            ),
+            // Returned as the prototype's `unsigned char`.
+            (
+                0x5200,
+                case(0x5200, "    return rdi * rdi + 3;"),
+                vec![ASSUMES],
+            ),
+            // Handed whole to a call as well.
+            (
+                0x5300,
+                case(0x5300, "    return sub_9000((uint8_t)(rdi ^ 1), rdi) + 8;"),
+                vec![EXTENDED],
+            ),
+            // A mask that keeps a bit above the parameter.
+            (
+                0x5400,
+                case(0x5400, "    return (uint64_t)(rdi & 0x1ff);"),
+                vec![EXTENDED],
+            ),
+            // A right shift moves a bit above the parameter into it.
+            (
+                0x5500,
+                case(0x5500, "    return (uint64_t)(uint8_t)(rdi >> 1);"),
+                vec![EXTENDED],
+            ),
+            // A compare reads all 32 bits.
+            (
+                0x5600,
+                case(0x5600, "    return (uint64_t)(uint8_t)(rdi == 1);"),
+                vec![EXTENDED],
+            ),
+            // The narrowing conversion is of the call's result, not of the
+            // argument.
+            (
+                0x5700,
+                case(0x5700, "    return (uint8_t)(sub_9000(rdi));"),
+                vec![EXTENDED],
+            ),
+        ];
+        let prototypes = [
+            ("0x5000", "long c1(unsigned char c, long p)"),
+            ("0x5100", "long c2(unsigned char c, const long *p)"),
+            ("0x5200", "unsigned char c3(unsigned char c, long p)"),
+            ("0x5300", "long c4(unsigned char c, long p)"),
+            ("0x5400", "long c5(unsigned char c, long p)"),
+            ("0x5500", "long c6(unsigned char c, long p)"),
+            ("0x5600", "long c7(unsigned char c, long p)"),
+            ("0x5700", "long c8(unsigned char c, long p)"),
+        ];
+        for (address, texts, expected) in cases {
+            let applied = applied_lines(Abi::SYSV_X86_64, &prototypes, address, texts);
+            let assumes: Vec<&str> = applied
+                .iter()
+                .filter(|line| line.starts_with("// assumes: "))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(assumes, expected, "{texts:?} -> {applied:?}");
+        }
+    }
+
+    /// The lines of `texts`, a stored text of the function at `address`,
+    /// with the prototypes given applied.
+    fn applied_lines(
+        abi: Abi,
+        prototypes: &[(&str, &str)],
+        address: u64,
+        texts: &[&str],
+    ) -> Vec<String> {
+        let mut set = set();
+        for (entry_key, prototype) in prototypes {
+            let (name, sig) = c::parse_prototype(
+                prototype,
+                &abi,
+                &crate::types::store::SetResolver::new(&set),
+            )
+            .unwrap();
+            set.insert_for_tests(
+                store::SIGNATURE,
+                entry_key,
+                entry(store::signature_to_json(Some(&name), &sig, store::DECLARED)),
+            );
+        }
+        let lines: Vec<SourceLine> = texts
+            .iter()
+            .map(|text| crate::types::flow::tests::stored(text, None))
+            .collect();
+        let applied = apply(
+            &set,
+            &"a".repeat(64),
+            address,
+            &"b".repeat(64),
+            &lines,
+            &[],
+            &lines,
+            None,
+            None,
+        )
+        .unwrap();
+        edited(texts, &applied)
     }
 
     /// A bool argument through a PLT stub or GOT slot takes the prototype
