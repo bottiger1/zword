@@ -8437,6 +8437,109 @@ fn a_this_comment_names_no_structure_the_header_only_declares() {
     assert!(bare > 0, "{rows:?}");
 }
 
+/// `tests/fixtures/class_fold` (see its README), `cross.so`: a body the
+/// linker folded from the methods of two classes that share no base. Each
+/// table that holds it calls it on an object of its own class, so its
+/// accesses are each holder's, at that table's offset.
+#[test]
+fn a_body_folded_across_unrelated_classes_lays_out_each_holder() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_fold");
+    let bytes = fs::read(dir.join("cross.so")).unwrap();
+    let cold = Cold::new("onecall-class-fold-cross", &bytes);
+    sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+    let block = |name: &str| {
+        let start = header
+            .find(&format!("struct {name} {{\n"))
+            .unwrap_or_else(|| panic!("{name}: {header}"));
+        header[start..start + header[start..].find("\n};").unwrap()].to_owned()
+    };
+    assert!(
+        block("Class_Plain").contains("uint64_t field_8;"),
+        "{header}"
+    );
+    assert!(
+        block("Class_Both").contains("uint64_t field_18;"),
+        "{header}"
+    );
+}
+
+/// `tests/fixtures/class_fold` (see its README), `held.so`: classes whose
+/// only code is a folded body their tables hold, placed in a shared base,
+/// are laid out from it in the classes header.
+#[test]
+fn a_class_laid_out_only_by_a_held_body_is_in_the_header() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_fold");
+    let bytes = fs::read(dir.join("held.so")).unwrap();
+    let cold = Cold::new("onecall-class-fold-held", &bytes);
+    sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+    for name in ["Class_One", "Class_Two"] {
+        let start = header
+            .find(&format!("struct {name} {{\n"))
+            .unwrap_or_else(|| panic!("{name}: {header}"));
+        let block = &header[start..start + header[start..].find("\n};").unwrap()];
+        assert!(block.contains("uint64_t field_8;"), "{block}");
+    }
+}
+
+/// `tests/fixtures/class_fold` (see its README), `tagged.so`: the debug
+/// information names a class with an ABI tag without the tag. The loaded
+/// type whose member functions' linkage names spell the tag is the tagged
+/// class's; the other `Mark` stays the untagged class's.
+#[test]
+fn a_class_with_an_abi_tag_takes_the_loaded_type_its_linkage_names_spell() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_fold");
+    let bytes = fs::read(dir.join("tagged.so")).unwrap();
+    let cold = Cold::new("onecall-class-fold-tagged", &bytes);
+    let store = cold.store("store");
+    ok(&store, &["import", cold.path.as_str()]);
+    let loaded = ok(&store, &["types-load", &cold.binary_id, cold.path.as_str()]);
+    assert_ne!(loaded["status"], "failed", "{loaded}");
+    sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+    let tie = |class: &str| {
+        header
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(&format!("// {class}: the loaded type "))?
+                    .strip_suffix(" gives its layout (debug_info); no structure is inferred")
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| panic!("{class}: {header}"))
+    };
+    let tagged = tie("Mark[abi:tg]");
+    let plain = tie("Mark");
+    assert!(tagged.starts_with("Mark"), "{tagged}");
+    assert!(plain.starts_with("Mark"), "{plain}");
+    assert_ne!(tagged, plain, "{header}");
+}
+
+/// `tests/fixtures/class_fold` (see its README), `common.so`: three
+/// anonymous-namespace Cells whose destructors the linker folded into one
+/// body every Cell's table holds. That body is each class's alike, so it
+/// keeps no loaded type from tying: the third Cell, whose `get` is its own,
+/// ties to its own type, and the two whose `get` folded tie to none.
+#[test]
+fn a_body_every_namesake_holds_does_not_keep_a_loaded_type_from_tying() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_fold");
+    let bytes = fs::read(dir.join("common.so")).unwrap();
+    let cold = Cold::new("onecall-class-fold-common", &bytes);
+    let store = cold.store("store");
+    ok(&store, &["import", cold.path.as_str()]);
+    let loaded = ok(&store, &["types-load", &cold.binary_id, cold.path.as_str()]);
+    assert_ne!(loaded["status"], "failed", "{loaded}");
+    sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+    let tied = "// (anonymous namespace)::Cell: the loaded type (anonymous namespace)::Cell#3 \
+                gives its layout (debug_info); no structure is inferred";
+    assert_eq!(header.matches(tied).count(), 1, "{header}");
+    assert_eq!(header.matches("gives its layout").count(), 1, "{header}");
+    let refused = "// (anonymous namespace)::Cell: 3 classes of the image have its name, and \
+                   the code of a member function of the loaded type";
+    assert_eq!(header.matches(refused).count(), 2, "{header}");
+}
+
 /// `tests/fixtures/class_speculate` (see its README): code a compiler
 /// inlined from one override behind a test of a vtable slot adds fields
 /// only to a class whose own or base's function that override is.

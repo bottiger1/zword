@@ -1471,8 +1471,9 @@ struct Family {
     /// whose tables hold them: they run on objects of those classes, not
     /// of the class.
     shared: HashSet<u64>,
-    /// The `shared` methods of each class whose own tables hold them, at
-    /// each table's offset.
+    /// The `shared` methods of each class whose own tables hold them, and
+    /// the folded bodies no class places that its tables hold, at each
+    /// table's offset.
     held: HashMap<usize, Vec<(u64, i64)>>,
     names: Vec<String>,
     /// Accesses of each class's own methods.
@@ -1603,6 +1604,22 @@ fn family(
                 }
             }
             methods.entry(class).or_default().push((entry, offset));
+        } else if let Some(holders) = model.slot_functions.get(&entry) {
+            // A body no class places: the linker folded methods of classes
+            // that share no base (or of one class at two subobjects) into
+            // it. Each table that holds it calls it on an object of its
+            // class at the table's offset, and the code is what that
+            // class's own method compiled to: its accesses are each
+            // holder's, at that offset.
+            for &(table, _) in holders {
+                let table = &model.vtables[table];
+                if let Some(holder) = table.class {
+                    let list = held.entry(holder).or_default();
+                    if !list.contains(&(entry, table.offset)) {
+                        list.push((entry, table.offset));
+                    }
+                }
+            }
         }
     }
     let family = Arc::new(Family {
@@ -1790,8 +1807,15 @@ impl Family {
             let model = &self.model;
             let mut order: Vec<usize> = Vec::new();
             let mut state = vec![0u8; model.classes.len()];
-            let mut roots: Vec<usize> = self.methods.keys().copied().collect();
-            roots.sort_unstable();
+            // Classes with methods or with folded bodies their tables hold.
+            let roots: Vec<usize> = self
+                .methods
+                .keys()
+                .chain(self.held.keys())
+                .copied()
+                .collect::<BTreeSet<usize>>()
+                .into_iter()
+                .collect();
             for root in roots {
                 let mut work = vec![(root, false, 0usize)];
                 while let Some((class, done, depth)) = work.pop() {
@@ -2772,10 +2796,16 @@ fn loaded_types(session: &Session<'_>, class_name: &str) -> Vec<KnownLayout> {
                     .as_str()
                     .and_then(crate::classes::demangle::itanium_symbol)
                     .and_then(|symbol| symbol.scope);
+                // A linker that drops a folded or unused function's code
+                // writes a tombstone (0, or all ones) for its address in the
+                // debug information: no code is there.
                 let addresses = if value["forced"] == true {
                     Vec::new()
                 } else {
                     crate::types::store::member_addresses(&value)
+                        .into_iter()
+                        .filter(|&address| address != 0 && address < u64::MAX - 1)
+                        .collect()
                 };
                 known
                     .entry(canonical_name(name))
@@ -2813,7 +2843,24 @@ fn chosen_type(
     class: usize,
 ) -> Option<Result<KnownLayout, Loaded>> {
     let class_name = &family.model.classes[class].name;
-    let found = loaded_types(session, class_name);
+    let mut found = loaded_types(session, class_name);
+    // The debug information names a class with ABI tags (`T[abi:x]`)
+    // without them: of the loaded types of the plain name, only one whose
+    // member functions' linkage names spell the tagged name is the class.
+    if found.is_empty()
+        && let Some(plain) = without_abi_tags(class_name)
+    {
+        let exact = canonical_spelling(class_name, true);
+        found = loaded_types(session, &plain)
+            .into_iter()
+            .filter(|known| {
+                known
+                    .identity
+                    .as_deref()
+                    .is_some_and(|identity| canonical_spelling(identity, true) == exact)
+            })
+            .collect();
+    }
     if found.is_empty() {
         return None;
     }
@@ -2845,12 +2892,26 @@ fn chosen_type(
                 }
             }
         }
+        // A body the tables of every class of the name hold (a trivial
+        // destructor the linker folded for all of them) is each class's
+        // alike: it neither ties a loaded type nor keeps one from tying.
+        let model = &family.model;
+        let common = |address: u64| {
+            namesakes.len() > 1
+                && model.slot_functions.get(&address).is_some_and(|held| {
+                    namesakes.iter().all(|&namesake| {
+                        held.iter()
+                            .any(|&(table, _)| model.vtables[table].class == Some(namesake))
+                    })
+                })
+        };
         let mut shared = false;
         let tied: Vec<KnownLayout> = found
             .iter()
             .filter(|known| {
-                let ours = known.addresses.iter().any(|address| mine.contains(address));
-                let theirs = known.addresses.iter().any(|&address| {
+                let telling = || known.addresses.iter().copied().filter(|&a| !common(a));
+                let ours = telling().any(|address| mine.contains(&address));
+                let theirs = telling().any(|address| {
                     others.contains(&address)
                         || given.get(&address).is_some_and(|&count| count > 1)
                         || family.folded(address)
@@ -3441,6 +3502,23 @@ fn internal_linkage(name: &str) -> bool {
     ANONYMOUS_NAMESPACES
         .iter()
         .any(|spelling| name.contains(spelling))
+}
+
+/// `name` without its ABI tags (`[abi:x]`, as the demangler prints them),
+/// or `None` when it has none.
+fn without_abi_tags(name: &str) -> Option<String> {
+    if !name.contains("[abi:") {
+        return None;
+    }
+    let mut plain = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(at) = rest.find("[abi:") {
+        plain.push_str(&rest[..at]);
+        let end = rest[at..].find(']')?;
+        rest = &rest[at + end + 1..];
+    }
+    plain.push_str(rest);
+    Some(plain)
 }
 
 /// The spellings of an anonymous namespace: the Itanium demangler's, the
