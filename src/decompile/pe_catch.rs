@@ -968,13 +968,30 @@ fn notes(cleanup: &ExceptionCleanup, address: u64) -> Vec<String> {
                 ))
             )
         };
+        // An FH3 catch funclet returns its continuation: the record is
+        // the instruction that loads it.
+        let record = if scope.kind == "fh3_catch" {
+            "FH3 catch funclet instruction"
+        } else {
+            "FH4 handler record"
+        };
+        let names = if scope.kind == "fh3_catch" {
+            "returns this continuation from catch funclet"
+        } else {
+            "names catch funclet"
+        };
         notes.push(format!(
-            "// observed: FH4 handler record at 0x{:x} (file offset 0x{:x}, bytes {}) of FuncInfo 0x{:x} names catch funclet 0x{:x}, a function of its own, and this continuation; {guarded}{}",
+            "// observed: {record} at 0x{:x} (file offset 0x{:x}, bytes {}) of FuncInfo 0x{:x} {names} 0x{:x}, a function of its own{}; {guarded}{}",
             catch.record.address,
             catch.record.file_offset,
             catch.record.bytes,
             scope.fh4.as_ref().map_or(0, |fh4| fh4.function_info_address),
             catch.catch_function_address,
+            if scope.kind == "fh3_catch" {
+                ""
+            } else {
+                ", and this continuation"
+            },
             catch.clause.as_ref().map_or_else(String::new, |clause| format!(
                 "; it catches {}",
                 super::try_regions::pe_type_text(Some(clause))
@@ -983,8 +1000,13 @@ fn notes(cleanup: &ExceptionCleanup, address: u64) -> Vec<String> {
     }
     if catches.len() > MAX_LISTED {
         notes.push(format!(
-            "// observed: {} more FH4 handler records name this continuation",
-            catches.len() - MAX_LISTED
+            "// observed: {} more {} name this continuation",
+            catches.len() - MAX_LISTED,
+            if scope.kind == "fh3_catch" {
+                "FH3 catch funclets"
+            } else {
+                "FH4 handler records"
+            }
         ));
     }
     let rows: Vec<_> = evidence

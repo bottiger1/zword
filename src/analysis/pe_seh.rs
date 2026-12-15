@@ -512,35 +512,68 @@ pub(super) fn append_by_kind(
                     bytes: hex(&row.bytes),
                 })
                 .collect(),
-            fh4: table.fh4.as_ref().map(|fh4| PeFh4Evidence {
-                function_info_address: fh4.function_info_address,
-                unwind_actions: fh4
-                    .unwind_actions
-                    .iter()
-                    .map(|action| PeFh4UnwindAction {
-                        callback_address: action.target,
-                        record: record(&action.evidence),
-                        body_end: None,
+            fh4: table
+                .fh4
+                .as_ref()
+                .map(|fh4| PeFh4Evidence {
+                    function_info_address: fh4.function_info_address,
+                    unwind_actions: fh4
+                        .unwind_actions
+                        .iter()
+                        .map(|action| PeFh4UnwindAction {
+                            callback_address: action.target,
+                            record: record(&action.evidence),
+                            body_end: None,
+                        })
+                        .collect(),
+                    catch_continuations: fh4
+                        .catch_continuations
+                        .iter()
+                        .map(|catch| PeFh4Catch {
+                            catch_function_address: catch.catch_function,
+                            continuation_address: catch.target,
+                            protected_ranges: catch.protected_ranges.clone(),
+                            record: record(&catch.evidence),
+                            clause: unwind_in_code.then(|| {
+                                catch_clause(image, catch.type_descriptor, catch.qualifiers)
+                            }),
+                        })
+                        .collect(),
+                    unsupported: fh4
+                        .partial
+                        .iter()
+                        .map(|message| (*message).to_owned())
+                        .collect(),
+                })
+                // An FH3 owner's catches: the continuations its catch
+                // funclets return, in the same record.
+                .or_else(|| {
+                    let fh3 = table.fh3.as_ref()?;
+                    (!fh3.catch_continuations.is_empty()).then(|| PeFh4Evidence {
+                        function_info_address: fh3.function_info_address,
+                        unwind_actions: Vec::new(),
+                        catch_continuations: fh3
+                            .catch_continuations
+                            .iter()
+                            .map(|catch| PeFh4Catch {
+                                catch_function_address: catch.catch_function,
+                                continuation_address: catch.target,
+                                protected_ranges: catch.protected_ranges.clone(),
+                                record: record(&catch.evidence),
+                                clause: Some(catch_clause(
+                                    image,
+                                    catch.type_descriptor,
+                                    catch.qualifiers,
+                                )),
+                            })
+                            .collect(),
+                        unsupported: fh3
+                            .partial
+                            .iter()
+                            .map(|message| (*message).to_owned())
+                            .collect(),
                     })
-                    .collect(),
-                catch_continuations: fh4
-                    .catch_continuations
-                    .iter()
-                    .map(|catch| PeFh4Catch {
-                        catch_function_address: catch.catch_function,
-                        continuation_address: catch.target,
-                        protected_ranges: catch.protected_ranges.clone(),
-                        record: record(&catch.evidence),
-                        clause: unwind_in_code
-                            .then(|| catch_clause(image, catch.type_descriptor, catch.qualifiers)),
-                    })
-                    .collect(),
-                unsupported: fh4
-                    .partial
-                    .iter()
-                    .map(|message| (*message).to_owned())
-                    .collect(),
-            }),
+                }),
             // A named handler's witnesses are its thunk or entry bytes, its
             // import slot, and the name and library strings of the import or
             // export record. An FH3 owner's are its FuncInfo, unwind map
@@ -577,6 +610,12 @@ pub(super) fn append_by_kind(
                 .fh4
                 .iter()
                 .flat_map(|fh4| fh4.catch_continuations.iter().map(|row| row.target)),
+        )
+        .chain(
+            table
+                .fh3
+                .iter()
+                .flat_map(|fh3| fh3.catch_continuations.iter().map(|row| row.target)),
         )
         .collect();
     if !continuations.is_empty() {
@@ -691,16 +730,24 @@ pub(super) fn append_by_kind(
             );
         }
     }
-    if table
-        .fh3
-        .as_ref()
-        .is_some_and(|fh3| !fh3.continuations_decoded && !fh3.catch_functions.is_empty())
-    {
-        graph.status = AnalysisStatus::Partial;
-        push_warning(
-            &mut graph.warnings,
-            "Windows FH3 catch continuations are not decoded".to_owned(),
-        );
+    if let Some(fh3) = &table.fh3 {
+        // As for FH4: the catch funclets are functions of their own.
+        if !fh3.catch_continuations.is_empty() {
+            evidence.status = AnalysisStatus::Partial;
+        }
+        if !fh3.continuations_decoded && !fh3.catch_functions.is_empty() {
+            graph.status = AnalysisStatus::Partial;
+            push_warning(
+                &mut graph.warnings,
+                "Windows FH3 catch continuations are not decoded".to_owned(),
+            );
+            for reason in &fh3.partial {
+                push_warning(
+                    &mut graph.warnings,
+                    format!("Windows FH3 metadata: {reason}"),
+                );
+            }
+        }
     }
 
     // Callbacks outside the owner. A funclet with an unwind row of its own is

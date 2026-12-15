@@ -1165,3 +1165,147 @@ fn an_msvc_call_a_try_guards_records_the_registers_its_catch_continuation_resume
     let plain = crate::analysis::analyze_function(&image, 0x1_8000_1060, limits).expect("analysis");
     assert!(protected_calls(&plain).is_empty());
 }
+
+/// `tests/fixtures/msvc_fh3/fh3.dll` (see its README), built by MSVC with
+/// the FH3 tables: every catch's continuation is what its funclet returns,
+/// shown as a routine of the function, with the try's guarded calls.
+#[test]
+fn msvc_fh3_catch_funclets_give_their_continuations() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/msvc_fh3/fh3.dll");
+    let image = crate::image::Image::open(&path).expect("open image");
+    let limits = Limits {
+        max_instructions: 4096,
+        max_blocks: 1024,
+    };
+    let continuations = |graph: &FunctionGraph| -> Vec<(u64, u64)> {
+        let mut rows: Vec<_> = graph
+            .exception_cleanup
+            .iter()
+            .flat_map(|cleanup| &cleanup.evidence.pe_scope_table)
+            .flat_map(|scope| &scope.fh4)
+            .flat_map(|fh3| &fh3.catch_continuations)
+            .map(|catch| (catch.catch_function_address, catch.continuation_address))
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    };
+    for (entry, expected, guarded) in [
+        (
+            0x1_8000_1020u64,
+            &[(0x1_8000_1eb0u64, 0x1_8000_104eu64)][..],
+            0x1_8000_1049u64,
+        ),
+        (
+            0x1_8000_1070,
+            &[
+                (0x1_8000_1ee0, 0x1_8000_1093),
+                (0x1_8000_1f04, 0x1_8000_1093),
+            ],
+            0x1_8000_108e,
+        ),
+        (
+            0x1_8000_10b0,
+            &[(0x1_8000_1f30, 0x1_8000_10db)],
+            0x1_8000_10d6,
+        ),
+        (
+            0x1_8000_1100,
+            &[(0x1_8000_1f60, 0x1_8000_113e)],
+            0x1_8000_112e,
+        ),
+        (
+            0x1_8000_1170,
+            &[
+                (0x1_8000_1fa0, 0x1_8000_11b1),
+                (0x1_8000_1fc6, 0x1_8000_11c5),
+            ],
+            0x1_8000_11a7,
+        ),
+        // The rethrowing catch has no continuation; the other has one.
+        (
+            0x1_8000_1200,
+            &[(0x1_8000_200c, 0x1_8000_1231)],
+            0x1_8000_122c,
+        ),
+        // The catch inside the catch continues in the outer funclet.
+        (
+            0x1_8000_1250,
+            &[(0x1_8000_2030, 0x1_8000_1281)],
+            0x1_8000_127c,
+        ),
+        (
+            0x1_8000_12a0,
+            &[
+                (0x1_8000_2080, 0x1_8000_12cb),
+                (0x1_8000_2080, 0x1_8000_12da),
+            ],
+            0,
+        ),
+        (
+            0x1_8000_2030,
+            &[(0x1_8000_2056, 0x1_8000_2048)],
+            0x1_8000_2042,
+        ),
+    ] {
+        let graph = crate::analysis::analyze_function(&image, entry, limits).expect("analysis");
+        assert!(
+            !graph
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with("Windows FH3")),
+            "0x{entry:x}: {:?}",
+            graph.warnings
+        );
+        assert_eq!(continuations(&graph), expected, "0x{entry:x}");
+        assert!(
+            has_continuations(&graph),
+            "0x{entry:x}: {:?}",
+            graph.warnings
+        );
+        if guarded != 0 {
+            assert!(
+                protected_calls(&graph).contains(&guarded),
+                "0x{entry:x}: {:?}",
+                protected_calls(&graph)
+            );
+        }
+        let text = run(&graph).text();
+        for &(_, continuation) in expected {
+            assert!(
+                text.contains(&format!("exception_continuation_{continuation:x}")),
+                "0x{entry:x}:\n{}",
+                text
+            );
+        }
+    }
+    // The catch by reference names its type and the reference.
+    let graph = crate::analysis::analyze_function(&image, 0x1_8000_1070, limits).expect("analysis");
+    let clauses: Vec<_> = graph
+        .exception_cleanup
+        .iter()
+        .flat_map(|cleanup| &cleanup.evidence.pe_scope_table)
+        .flat_map(|scope| &scope.fh4)
+        .flat_map(|fh3| &fh3.catch_continuations)
+        .filter_map(|catch| catch.clause.clone())
+        .map(|clause| {
+            (
+                clause.type_name,
+                clause.qualifiers & 8 != 0,
+                clause.catch_all,
+            )
+        })
+        .collect();
+    assert_eq!(
+        clauses,
+        [
+            (Some(".?AUFault@@".to_owned()), true, false),
+            (None, false, true)
+        ]
+    );
+    // No try: nothing.
+    let plain = crate::analysis::analyze_function(&image, 0x1_8000_11e0, limits).expect("analysis");
+    assert!(continuations(&plain).is_empty());
+    assert!(protected_calls(&plain).is_empty());
+}

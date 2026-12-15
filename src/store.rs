@@ -2547,7 +2547,8 @@ fn validate_manifest(manifest: &Manifest, payload_bytes: Option<u64>) -> Result<
                         pe.kind.as_str(),
                         "c_scope" | "fh3_catch" | "gs_cookie_check" | "fh4"
                     )
-                    || (pe.kind == "fh4") != pe.fh4.is_some()
+                    || (pe.kind == "fh4" && pe.fh4.is_none())
+                    || (pe.fh4.is_some() && !matches!(pe.kind.as_str(), "fh4" | "fh3_catch"))
                     || pe.fh4.as_ref().is_some_and(|fh4| {
                         !valid_fh4_evidence(fh4, manifest.entry..cleanup.code_end)
                             || !cleanup.call_sites.is_empty()

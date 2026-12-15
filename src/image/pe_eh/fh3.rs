@@ -3,9 +3,17 @@
 //! import. The table layout is the one emitted by LLVM's
 //! WinException::emitCXXFrameHandler3Table.
 
-use std::ops::Range;
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    ops::Range,
+};
 
-use super::{ScopeEvidence, ScopeTarget};
+use iced_x86::{
+    Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
+    OpAccess, Register,
+};
+
+use super::{ScopeEvidence, ScopeTarget, fh4::CatchContinuation, handler_flow::Target};
 
 const FH3_MAGIC: u32 = 0x1993_0522;
 const STD_CATCH_ALL: u32 = 0x40;
@@ -277,20 +285,43 @@ pub(super) fn parse_scope<'a>(
     ))
 }
 
-/// The callbacks an FH3 FuncInfo names, without the narrow shape above.
+/// The callbacks an FH3 FuncInfo names, without the narrow shape above,
+/// and the catch continuations [`Fh3Data::decode_continuations`] recovers
+/// from the catch funclets' code.
 #[derive(Debug)]
 pub(crate) struct Fh3Data {
+    pub function_info_address: u64,
     /// Non-null unwind map actions: cleanup funclets the runtime calls.
     pub unwind_actions: Vec<u64>,
     /// `HandlerType.dispOfHandler` of every catch: catch funclets. Each
-    /// returns the address its parent continues at, which is not decoded.
+    /// returns the address its parent continues at.
     pub catch_functions: Vec<u64>,
-    /// The narrow shape of [`parse_scope`] matched: the owner's scope
-    /// targets are this FuncInfo's catch continuations.
+    /// Either the narrow shape of [`parse_scope`] matched, and the owner's
+    /// scope targets are this FuncInfo's catch continuations, or every
+    /// catch funclet's returns were decoded into `catch_continuations`.
     pub continuations_decoded: bool,
+    /// The continuations inside the owner, one row per catch and target.
+    pub catch_continuations: Vec<CatchContinuation>,
+    /// Why some catch's continuations are not decoded.
+    pub partial: Vec<&'static str>,
     /// The handler data, the FuncInfo, and the unwind map, try map and
     /// HandlerType arrays the callbacks were read from, in that order.
     pub witnesses: Vec<ScopeEvidence>,
+    /// Every HandlerType row, in try-map order.
+    handlers: Vec<Handler>,
+    /// `nIPMapEntries` and `dispIPtoStateMap`.
+    ip_map: (u32, u32),
+    states: u32,
+}
+
+#[derive(Debug)]
+struct Handler {
+    /// The try block's `tryLow` and `tryHigh`.
+    states: (u32, u32),
+    adjectives: u32,
+    /// `dispType`: 0 for `catch (...)`.
+    type_rva: u32,
+    catch_rva: u64,
 }
 
 const MAX_STATES: u32 = 1024;
@@ -343,7 +374,7 @@ pub(super) fn parse_general<'a>(
     }
     let (info, info_evidence) =
         evidence(&read_data, base, info_rva, 28, "FH3 FuncInfo is truncated")?;
-    let [magic, states, unwind_rva, tries, try_rva, _, _] = words(info);
+    let [magic, states, unwind_rva, tries, try_rva, ips, ip_rva] = words(info);
     if !(0x1993_0520..=FH3_MAGIC).contains(&magic) {
         return Err("FH3 FuncInfo has an unknown magic number");
     }
@@ -351,10 +382,18 @@ pub(super) fn parse_general<'a>(
         return Err("FH3 FuncInfo exceeds its row limits");
     }
     let mut out = Fh3Data {
+        function_info_address: base
+            .checked_add(info_rva)
+            .ok_or("FH3 FuncInfo address overflow")?,
         unwind_actions: Vec::new(),
         catch_functions: Vec::new(),
         continuations_decoded: false,
+        catch_continuations: Vec::new(),
+        partial: Vec::new(),
         witnesses: vec![pointer_evidence, info_evidence],
+        handlers: Vec::new(),
+        ip_map: (ips, ip_rva),
+        states,
     };
     let callback = |rva: u32| {
         let rva = u64::from(rva);
@@ -448,10 +487,348 @@ pub(super) fn parse_general<'a>(
             if out.unwind_actions.len() + out.catch_functions.len() == MAX_CALLBACKS {
                 return Err("FH3 FuncInfo exceeds its callback limit");
             }
-            out.catch_functions.push(callback(words::<5>(handler)[3])?);
+            let [adjectives, type_rva, _, catch_rva, _] = words::<5>(handler);
+            let function = callback(catch_rva)?;
+            out.catch_functions.push(function);
+            out.handlers.push(Handler {
+                states: (low, high),
+                adjectives,
+                type_rva,
+                catch_rva: catch_rva.into(),
+            });
         }
     }
     Ok(out)
+}
+
+const MAX_IP_ENTRIES: u32 = 4096;
+const MAX_CONTINUATIONS: usize = 128;
+const MAX_PROTECTED_RANGES: usize = 128;
+/// The longest catch funclet whose returns are decoded.
+pub(super) const MAX_FUNCLET_BYTES: u64 = 4096;
+const MAX_FUNCLET_STEPS: usize = 4096;
+
+/// A catch funclet's code: the extent of its own exception directory row.
+pub(super) struct FuncletCode<'a> {
+    pub rva: u64,
+    pub file_offset: u64,
+    pub bytes: &'a [u8],
+    /// The row and what else shows the extent is the funclet's.
+    pub witnesses: Vec<ScopeEvidence>,
+}
+
+impl Fh3Data {
+    /// Recover the continuation of every catch from its funclet's code
+    /// (an FH3 catch funclet returns the address its parent continues at,
+    /// which no table records), and each try block's guarded ranges inside
+    /// `owner` (RVAs) from the IP-to-state map.
+    ///
+    /// `funclet` gives a catch funclet's code, `throws` whether a call a
+    /// funclet ends in is a proved throw, and `in_family` whether an RVA
+    /// lies in another function whose handler data names this FuncInfo
+    /// (the parent, or a catch funclet whose nested catch continues in it).
+    /// A continuation there belongs to that function. At most
+    /// `witness_budget` witnesses are added.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn decode_continuations<'a>(
+        &mut self,
+        base: u64,
+        owner: Range<u64>,
+        read_data: impl Fn(u64, u64) -> Option<(u64, &'a [u8])>,
+        funclet: impl Fn(u64) -> Option<FuncletCode<'a>>,
+        throws: impl Fn(Target) -> bool,
+        in_family: impl Fn(u64) -> bool,
+        witness_budget: usize,
+    ) {
+        let mut partial = BTreeSet::new();
+        let mut witnesses = Vec::new();
+        let intervals = match self.ip_intervals(base, &owner, &read_data, &mut witnesses) {
+            Ok(intervals) => intervals,
+            Err(error) => {
+                self.partial.push(error);
+                return;
+            }
+        };
+        let mut continuations = Vec::new();
+        let mut walked: BTreeMap<u64, Result<(FuncletExits, u64, &'a [u8]), &'static str>> =
+            BTreeMap::new();
+        for handler in &self.handlers {
+            let exits = walked.entry(handler.catch_rva).or_insert_with(|| {
+                let code = funclet(handler.catch_rva)
+                    .filter(|code| code.rva == handler.catch_rva)
+                    .ok_or("FH3 catch funclet has no exact read-only unwind row")?;
+                let exits = funclet_exits(code.bytes, code.rva)?;
+                if !exits.terminal_calls.iter().all(|&call| throws(call)) {
+                    return Err("FH3 catch funclet ends in a call that is not proved to throw");
+                }
+                witnesses.extend(code.witnesses);
+                Ok((exits, code.file_offset, code.bytes))
+            });
+            let (exits, file_offset, code) = match exits {
+                Ok((exits, file_offset, code)) => (&*exits, *file_offset, *code),
+                Err(error) => {
+                    partial.insert(*error);
+                    continue;
+                }
+            };
+            let (low, high) = handler.states;
+            let mut ranges: Vec<Range<u64>> = Vec::new();
+            for (state, range) in &intervals {
+                if !(low..=high).contains(state) {
+                    continue;
+                }
+                match ranges.last_mut() {
+                    Some(last) if last.end == range.start => last.end = range.end,
+                    _ => ranges.push(range.clone()),
+                }
+            }
+            if ranges.len() > MAX_PROTECTED_RANGES {
+                ranges.clear();
+                partial.insert("FH3 protected ranges exceed their row limit");
+            }
+            for &(target, lea, length) in &exits.returns {
+                if !owner.contains(&target) {
+                    if !in_family(target) {
+                        partial
+                            .insert("FH3 catch continuation is outside the code of its FuncInfo");
+                    }
+                    continue;
+                }
+                if continuations.len() == MAX_CONTINUATIONS {
+                    partial.insert("FH3 catch continuations exceed their row limit");
+                    break;
+                }
+                let at = (lea - handler.catch_rva) as usize;
+                let Some(bytes) = code.get(at..at + length) else {
+                    partial.insert("FH3 catch funclet has no exact read-only unwind row");
+                    continue;
+                };
+                let (Some(address), Some(target), Some(type_descriptor)) = (
+                    base.checked_add(lea),
+                    base.checked_add(target),
+                    (handler.type_rva != 0)
+                        .then(|| base.checked_add(handler.type_rva.into()))
+                        .map_or(Some(None), |address| address.map(Some)),
+                ) else {
+                    partial.insert("FH3 address overflow");
+                    continue;
+                };
+                continuations.push(CatchContinuation {
+                    target,
+                    catch_function: base + handler.catch_rva,
+                    protected_ranges: ranges
+                        .iter()
+                        .map(|range| base + range.start..base + range.end)
+                        .collect(),
+                    evidence: ScopeEvidence {
+                        address,
+                        file_offset: file_offset + at as u64,
+                        bytes: bytes.to_vec(),
+                    },
+                    type_descriptor,
+                    qualifiers: handler.adjectives,
+                });
+            }
+        }
+        if witnesses.len() > witness_budget {
+            partial.insert("FH3 catch evidence exceeds its witness row limit");
+            continuations.clear();
+            witnesses.clear();
+        }
+        self.witnesses.extend(witnesses);
+        self.catch_continuations = continuations;
+        self.continuations_decoded = partial.is_empty();
+        self.partial.extend(partial);
+    }
+
+    /// The owner-local intervals of the IP-to-state map, with their state.
+    /// Each entry's state holds from its IP to the next entry's.
+    fn ip_intervals<'a>(
+        &self,
+        base: u64,
+        owner: &Range<u64>,
+        read_data: &impl Fn(u64, u64) -> Option<(u64, &'a [u8])>,
+        witnesses: &mut Vec<ScopeEvidence>,
+    ) -> Result<Vec<(u32, Range<u64>)>, &'static str> {
+        let (count, rva) = self.ip_map;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        if count > MAX_IP_ENTRIES {
+            return Err("FH3 IP-to-state map exceeds its row limit");
+        }
+        if rva == 0 || !rva.is_multiple_of(4) {
+            return Err("invalid FH3 IP-to-state map address");
+        }
+        let size = 8 * u64::from(count);
+        let why = "FH3 IP-to-state map is truncated";
+        let (_, map) = read_data(rva.into(), size).ok_or(why)?;
+        if map.len() as u64 != size {
+            return Err(why);
+        }
+        table_evidence(read_data, base, rva.into(), size, why, witnesses)?;
+        let rows: Vec<[u32; 2]> = map.chunks_exact(8).map(words::<2>).collect();
+        let mut out = Vec::new();
+        for (index, &[ip, state]) in rows.iter().enumerate() {
+            let next = rows.get(index + 1).map(|row| u64::from(row[0]));
+            let start = u64::from(ip);
+            if next.is_some_and(|next| next <= start) || (state != u32::MAX && state >= self.states)
+            {
+                return Err("invalid FH3 IP-to-state entry");
+            }
+            let end = next.unwrap_or(owner.end).min(owner.end);
+            let start = start.max(owner.start);
+            if state != u32::MAX && start < end {
+                out.push((state, start..end));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Where a catch funclet's paths end.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct FuncletExits {
+    /// Per return: the address RAX holds, which a `lea rax, [rip+disp]`
+    /// on every path to it loaded, and that instruction's RVA and length.
+    pub returns: Vec<(u64, u64, usize)>,
+    /// The calls after which a path runs off the funclet's end (through
+    /// no-ops only): they must not return.
+    pub terminal_calls: Vec<Target>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rax {
+    Unknown,
+    /// Loaded by the `lea` at this RVA, of this length.
+    Address(u64, u64, u8),
+}
+
+/// Follow every path of the funclet whose code is `bytes` at `rva` and
+/// track the value of RAX. A call clobbers RAX. A path ends at a return,
+/// at `int3`, `int 29h` or `ud2`, or by running off the end right after a
+/// call (and no-ops): the caller must prove that call throws. An indirect
+/// jump, a branch out of the funclet, any other end, or a return of a
+/// value other than one `lea rax, [rip+disp]` refuses the funclet.
+pub(super) fn funclet_exits(bytes: &[u8], rva: u64) -> Result<FuncletExits, &'static str> {
+    if bytes.is_empty() || bytes.len() as u64 > MAX_FUNCLET_BYTES {
+        return Err("FH3 catch funclet is empty or too long to decode");
+    }
+    let end = rva + bytes.len() as u64;
+    let mut factory = InstructionInfoFactory::new();
+    let mut seen = BTreeSet::new();
+    let mut work = VecDeque::from([(rva, Rax::Unknown, None::<Target>)]);
+    let mut out = FuncletExits::default();
+    while let Some(state) = work.pop_front() {
+        if !seen.insert(state) {
+            continue;
+        }
+        if seen.len() > MAX_FUNCLET_STEPS {
+            return Err("FH3 catch funclet exceeds its decoding limit");
+        }
+        let (ip, rax, after_call) = state;
+        if ip == end {
+            match after_call {
+                Some(call) => {
+                    if !out.terminal_calls.contains(&call) {
+                        out.terminal_calls.push(call);
+                    }
+                    continue;
+                }
+                None => return Err("FH3 catch funclet runs off its end"),
+            }
+        }
+        if !(rva..end).contains(&ip) {
+            return Err("FH3 catch funclet branches outside its code");
+        }
+        let mut decoder =
+            Decoder::with_ip(64, &bytes[(ip - rva) as usize..], ip, DecoderOptions::NONE);
+        let instruction = decoder.decode();
+        if instruction.is_invalid() {
+            return Err("FH3 catch funclet has an undecodable instruction");
+        }
+        let next = instruction.next_ip();
+        let rax = if instruction.code() == Code::Lea_r64_m
+            && instruction.op0_register() == Register::RAX
+            && instruction.is_ip_rel_memory_operand()
+        {
+            Rax::Address(
+                instruction.ip_rel_memory_address(),
+                ip,
+                instruction.len() as u8,
+            )
+        } else if writes_rax(&mut factory, &instruction) {
+            Rax::Unknown
+        } else {
+            rax
+        };
+        match instruction.flow_control() {
+            FlowControl::Next => {
+                let call = (instruction.mnemonic() == Mnemonic::Nop)
+                    .then_some(after_call)
+                    .flatten();
+                work.push_back((next, rax, call));
+            }
+            FlowControl::UnconditionalBranch if instruction.is_jmp_short_or_near() => {
+                work.push_back((instruction.near_branch_target(), rax, None));
+            }
+            FlowControl::ConditionalBranch if instruction.is_jcc_short_or_near() => {
+                work.push_back((instruction.near_branch_target(), rax, None));
+                work.push_back((next, rax, None));
+            }
+            FlowControl::Call | FlowControl::IndirectCall => {
+                let call = match instruction.code() {
+                    Code::Call_rel32_64 => Some(Target::Direct(instruction.near_branch_target())),
+                    Code::Call_rm64
+                        if instruction.is_ip_rel_memory_operand()
+                            && instruction.segment_prefix() == Register::None =>
+                    {
+                        Some(Target::Slot(instruction.ip_rel_memory_address()))
+                    }
+                    _ => None,
+                };
+                work.push_back((next, Rax::Unknown, call));
+            }
+            FlowControl::Return => match rax {
+                Rax::Address(target, lea, length) => {
+                    let row = (target, lea, usize::from(length));
+                    if !out.returns.contains(&row) {
+                        out.returns.push(row);
+                    }
+                }
+                Rax::Unknown => {
+                    return Err(
+                        "FH3 catch funclet returns a value that is not a code address it loads",
+                    );
+                }
+            },
+            FlowControl::Interrupt | FlowControl::Exception
+                if matches!(instruction.code(), Code::Int3 | Code::Ud2)
+                    || (instruction.code() == Code::Int_imm8
+                        && instruction.immediate8() == 0x29) => {}
+            _ => return Err("FH3 catch funclet has an unsupported transfer"),
+        }
+    }
+    out.returns.sort_unstable();
+    out.terminal_calls.sort_unstable();
+    Ok(out)
+}
+
+fn writes_rax(factory: &mut InstructionInfoFactory, instruction: &Instruction) -> bool {
+    factory
+        .info(instruction)
+        .used_registers()
+        .iter()
+        .any(|used| {
+            used.register().full_register() == Register::RAX
+                && matches!(
+                    used.access(),
+                    OpAccess::Write
+                        | OpAccess::CondWrite
+                        | OpAccess::ReadWrite
+                        | OpAccess::ReadCondWrite
+                )
+        })
 }
 
 #[cfg(test)]
@@ -791,5 +1168,326 @@ mod tests {
             run(&big, false).unwrap_err(),
             "FH3 FuncInfo exceeds its callback limit"
         );
+    }
+
+    /// The two-way catch funclet MSVC emits for a catch with a `return`
+    /// inside it: each path loads its own continuation into RAX.
+    const TWO_EXITS: [u8; 52] = [
+        0x48, 0x89, 0x54, 0x24, 0x10, 0x55, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b,
+        0xea, // prologue
+        0x8b, 0x45, 0x20, // mov eax,[rbp+20h]
+        0x83, 0xf8, 0x02, // cmp eax,2
+        0x7e, 0x0f, // jle +15
+        0x6b, 0xc0, 0x0b, // imul eax,eax,11
+        0x89, 0x45, 0x50, // mov [rbp+50h],eax
+        0x48, 0x8d, 0x05, 0x29, 0xf2, 0xff, 0xff, // lea rax,[rip-0dd7h]
+        0xeb, 0x0a, // jmp +10
+        0x89, 0x45, 0x40, // mov [rbp+40h],eax
+        0x48, 0x8d, 0x05, 0x2c, 0xf2, 0xff, 0xff, // lea rax,[rip-0dd4h]
+        0x48, 0x83, 0xc4, 0x20, 0x5d, 0xc3, // epilogue
+    ];
+
+    /// A rethrowing catch: the funclet ends in a call with both
+    /// arguments null and a no-op.
+    const RETHROW: [u8; 26] = [
+        0x48, 0x89, 0x54, 0x24, 0x10, 0x55, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b,
+        0xea, // prologue
+        0x33, 0xc9, // xor ecx,ecx
+        0xff, 0x55, 0x58, // call [rbp+58h]
+        0x33, 0xd2, 0x33, 0xc9, // xor edx,edx; xor ecx,ecx
+        0xe8, 0xfb, 0xfd, 0xff, // call rel32 (truncated below)
+    ];
+
+    #[test]
+    fn a_catch_funclet_returns_each_address_its_paths_load_into_rax() {
+        let exits = funclet_exits(&TWO_EXITS, 0x2080).unwrap();
+        assert_eq!(exits.returns, [(0x12cb, 0x209b, 7), (0x12da, 0x20a7, 7)]);
+        assert!(exits.terminal_calls.is_empty());
+
+        let mut rethrow = RETHROW.to_vec();
+        rethrow.extend([0xff, 0x90]); // the rest of the rel32, then nop
+        let exits = funclet_exits(&rethrow, 0x1ff0).unwrap();
+        assert!(exits.returns.is_empty());
+        assert_eq!(exits.terminal_calls, [Target::Direct(0x1e06)]);
+        // A trap after the call ends the path with nothing to prove.
+        let mut trapped = rethrow.clone();
+        trapped.push(0xcc);
+        let exits = funclet_exits(&trapped, 0x1ff0).unwrap();
+        assert_eq!(exits, FuncletExits::default());
+    }
+
+    #[test]
+    fn a_catch_funclet_whose_return_value_is_not_a_loaded_address_is_refused() {
+        let refused = |bytes: &[u8]| funclet_exits(bytes, 0x2080).unwrap_err();
+        // A call between the load and the return clobbers RAX.
+        let mut clobbered = TWO_EXITS[..46].to_vec();
+        clobbered.extend([0xe8, 0, 0, 0, 0]);
+        clobbered.extend(&TWO_EXITS[46..]);
+        assert_eq!(
+            refused(&clobbered),
+            "FH3 catch funclet returns a value that is not a code address it loads"
+        );
+        // So does any write to RAX, EAX or AL.
+        for write in [&[0x48, 0x8b, 0xc3][..], &[0x8b, 0xc3], &[0xb0, 1], &[0x58]] {
+            let mut changed = TWO_EXITS[..46].to_vec();
+            changed.extend(write);
+            changed.extend(&TWO_EXITS[46..]);
+            // The jump over the second path lands in the same place.
+            changed[35] += write.len() as u8;
+            assert_eq!(
+                refused(&changed),
+                "FH3 catch funclet returns a value that is not a code address it loads",
+                "{write:x?}"
+            );
+        }
+        // An indirect jump, a branch out of the funclet, an interrupt that
+        // returns, and running off the end without a call.
+        let mut indirect = TWO_EXITS.to_vec();
+        indirect[34..36].copy_from_slice(&[0xff, 0xe1]);
+        assert_eq!(
+            refused(&indirect),
+            "FH3 catch funclet has an unsupported transfer"
+        );
+        let mut out = TWO_EXITS.to_vec();
+        out[35] = 0x40;
+        assert_eq!(refused(&out), "FH3 catch funclet branches outside its code");
+        let mut interrupt = TWO_EXITS.to_vec();
+        interrupt[34..36].copy_from_slice(&[0xcd, 0x2e]);
+        assert_eq!(
+            refused(&interrupt),
+            "FH3 catch funclet has an unsupported transfer"
+        );
+        assert_eq!(
+            refused(&TWO_EXITS[..51]),
+            "FH3 catch funclet runs off its end"
+        );
+        assert_eq!(
+            refused(&RETHROW[..24]),
+            "FH3 catch funclet has an undecodable instruction"
+        );
+        assert_eq!(
+            refused(&[]),
+            "FH3 catch funclet is empty or too long to decode"
+        );
+    }
+
+    /// A parent at 0x1000..0x1100 with two try blocks, one inside a catch
+    /// funclet of its own (0x2000..0x2040) whose catch continues there.
+    #[test]
+    fn catch_continuations_come_from_the_funclets_and_ranges_from_the_ip_map() {
+        const POINTER: u64 = 0x100;
+        const INFO: u64 = 0x160;
+        const UNWIND: u64 = 0x1a0;
+        const TRIES: u64 = 0x210;
+        const HANDLERS: u64 = 0x260;
+        const IP: u64 = 0x2a0;
+        const TYPE: u32 = 0x3000;
+        let mut data = vec![0; 0x300];
+        for (rva, words) in [
+            (POINTER, &[INFO as u32][..]),
+            (
+                INFO,
+                &[FH3_MAGIC, 4, UNWIND as u32, 2, TRIES as u32, 6, IP as u32][..],
+            ),
+            (UNWIND, &[u32::MAX, 0, u32::MAX, 0, 1, 0, u32::MAX, 0][..]),
+            // try 0: state 0, catch state 1; try 1 (in the catch): state 2.
+            (
+                TRIES,
+                &[
+                    0,
+                    0,
+                    1,
+                    1,
+                    HANDLERS as u32,
+                    2,
+                    2,
+                    3,
+                    1,
+                    HANDLERS as u32 + 20,
+                ][..],
+            ),
+            (
+                HANDLERS,
+                &[8, TYPE, 0x28, 0x2000, 0x38, 0x40, 0, 0, 0x2080, 0x38][..],
+            ),
+            (
+                IP,
+                &[
+                    0x1000,
+                    u32::MAX,
+                    0x1010,
+                    0,
+                    0x1020,
+                    u32::MAX,
+                    0x2000,
+                    1,
+                    0x2010,
+                    2,
+                    0x2018,
+                    1,
+                ][..],
+            ),
+        ] {
+            let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            data[rva as usize..][..bytes.len()].copy_from_slice(&bytes);
+        }
+        let read = |rva: u64, size: u64| {
+            Some((0x480 + rva, data.get(rva as usize..(rva + size) as usize)?))
+        };
+        // The outer catch continues in the parent at 0x1030, the inner one
+        // in the outer funclet at 0x2020.
+        let lea = |at: u64, target: u64| -> Vec<u8> {
+            let mut code = vec![0x48, 0x8d, 0x05];
+            code.extend(((target as i64 - (at as i64 + 7)) as i32).to_le_bytes());
+            code.push(0xc3);
+            code
+        };
+        let outer = lea(0x2000, 0x1030);
+        let inner = lea(0x2080, 0x2020);
+        let funclets = [(0x2000, outer), (0x2080, inner)];
+        let funclet = |rva: u64| {
+            let (_, bytes) = funclets.iter().find(|(start, _)| *start == rva)?;
+            Some(FuncletCode {
+                rva,
+                file_offset: 0x8000 + rva,
+                bytes: bytes.as_slice(),
+                witnesses: vec![ScopeEvidence {
+                    address: BASE + rva,
+                    file_offset: 0x8000 + rva,
+                    bytes: vec![1; 12],
+                }],
+            })
+        };
+        let is_code = |rva: u64| rva == 0x2000 || rva == 0x2080;
+        let decode = |owner: Range<u64>, family: &dyn Fn(u64) -> bool| {
+            let mut parsed = parse_general(POINTER, BASE, read, is_code).unwrap();
+            parsed.decode_continuations(BASE, owner, read, funclet, |_| false, family, 128);
+            parsed
+        };
+        // The parent: the outer catch's continuation and its guarded range;
+        // the inner one belongs to the funclet.
+        let parent = decode(0x1000..0x1100, &|rva| (0x2000..0x2040).contains(&rva));
+        assert!(parent.continuations_decoded, "{:?}", parent.partial);
+        assert_eq!(parent.function_info_address, BASE + INFO);
+        let [row] = parent.catch_continuations.as_slice() else {
+            panic!("{:?}", parent.catch_continuations);
+        };
+        assert_eq!(row.target, BASE + 0x1030);
+        assert_eq!(row.catch_function, BASE + 0x2000);
+        assert_eq!(row.protected_ranges, [BASE + 0x1010..BASE + 0x1020]);
+        assert_eq!(row.type_descriptor, Some(BASE + u64::from(TYPE)));
+        assert_eq!(row.qualifiers, 8);
+        assert_eq!(row.evidence.address, BASE + 0x2000);
+        assert_eq!(row.evidence.file_offset, 0xa000);
+        assert_eq!(row.evidence.bytes, funclets[0].1[..7]);
+        // The IP map and the two funclet rows are witnesses.
+        assert!(parent.witnesses.iter().any(|w| w.address == BASE + IP));
+        assert_eq!(
+            parent
+                .witnesses
+                .iter()
+                .filter(|w| w.bytes == [1; 12])
+                .count(),
+            2
+        );
+        // The outer funclet as an owner: the inner catch, `catch (...)`,
+        // guarding 0x2010..0x2018.
+        let outer = decode(0x2000..0x2040, &|rva| (0x1000..0x1100).contains(&rva));
+        assert!(outer.continuations_decoded, "{:?}", outer.partial);
+        let [row] = outer.catch_continuations.as_slice() else {
+            panic!("{:?}", outer.catch_continuations);
+        };
+        assert_eq!(
+            (row.target, row.catch_function, row.type_descriptor),
+            (BASE + 0x2020, BASE + 0x2080, None)
+        );
+        assert_eq!(row.protected_ranges, [BASE + 0x2010..BASE + 0x2018]);
+        // A continuation in no function of this FuncInfo stays undecoded.
+        let alone = decode(0x1000..0x1100, &|_| false);
+        assert!(!alone.continuations_decoded);
+        assert_eq!(
+            alone.partial,
+            ["FH3 catch continuation is outside the code of its FuncInfo"]
+        );
+        assert_eq!(alone.catch_continuations.len(), 1);
+        // Too few witness rows left: nothing is recorded.
+        let mut tight = parse_general(POINTER, BASE, read, is_code).unwrap();
+        tight.decode_continuations(
+            BASE,
+            0x1000..0x1100,
+            read,
+            funclet,
+            |_| false,
+            |rva| (0x2000..0x2040).contains(&rva),
+            2,
+        );
+        assert!(!tight.continuations_decoded);
+        assert!(tight.catch_continuations.is_empty());
+        // An IP map whose entries go backwards is refused.
+        let mut backwards = data.clone();
+        backwards[IP as usize + 8..IP as usize + 12].copy_from_slice(&0x0ff0_u32.to_le_bytes());
+        let read_backwards = |rva: u64, size: u64| {
+            Some((
+                0x480 + rva,
+                backwards.get(rva as usize..(rva + size) as usize)?,
+            ))
+        };
+        let mut parsed = parse_general(POINTER, BASE, read_backwards, is_code).unwrap();
+        parsed.decode_continuations(
+            BASE,
+            0x1000..0x1100,
+            read_backwards,
+            funclet,
+            |_| false,
+            |_| true,
+            128,
+        );
+        assert!(!parsed.continuations_decoded);
+        assert_eq!(parsed.partial, ["invalid FH3 IP-to-state entry"]);
+        assert!(parsed.catch_continuations.is_empty());
+    }
+
+    #[test]
+    fn a_catch_funclet_ending_in_a_call_needs_the_call_proved_to_throw() {
+        const POINTER: u64 = 0x100;
+        const INFO: u64 = 0x160;
+        let mut data = vec![0; 0x300];
+        for (rva, words) in [
+            (POINTER, &[INFO as u32][..]),
+            (INFO, &[FH3_MAGIC, 2, 0x1a0, 1, 0x210, 0, 0][..]),
+            (0x1a0, &[u32::MAX, 0, u32::MAX, 0][..]),
+            (0x210, &[0, 0, 1, 1, 0x260][..]),
+            (0x260, &[0x40, 0, 0, 0x1ff0, 0x38][..]),
+        ] {
+            let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            data[rva as usize..][..bytes.len()].copy_from_slice(&bytes);
+        }
+        let read = |rva: u64, size: u64| {
+            Some((0x480 + rva, data.get(rva as usize..(rva + size) as usize)?))
+        };
+        let mut rethrow = RETHROW.to_vec();
+        rethrow.extend([0xff, 0x90]);
+        let funclet = |rva: u64| {
+            (rva == 0x1ff0).then(|| FuncletCode {
+                rva,
+                file_offset: rva,
+                bytes: rethrow.as_slice(),
+                witnesses: Vec::new(),
+            })
+        };
+        for (throws, decoded) in [(true, true), (false, false)] {
+            let mut parsed = parse_general(POINTER, BASE, read, |rva| rva == 0x1ff0).unwrap();
+            parsed.decode_continuations(
+                BASE,
+                0x1000..0x1100,
+                read,
+                funclet,
+                |call| throws && call == Target::Direct(0x1e06),
+                |_| false,
+                128,
+            );
+            assert_eq!(parsed.continuations_decoded, decoded);
+            assert!(parsed.catch_continuations.is_empty());
+        }
     }
 }

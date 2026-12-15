@@ -1020,12 +1020,22 @@ pub(super) fn owner_table(
             Ok(OwnerEvidence::Note(format!("{note}; this code is {part}")))
         }
         Ok(OwnerEvidence::Table { table, provenance }) => {
-            let continuation = table.targets.first().map(|row| row.target).or_else(|| {
-                table
-                    .fh4
-                    .as_ref()
-                    .and_then(|fh4| fh4.catch_continuations.first().map(|row| row.target))
-            });
+            let continuation = table
+                .targets
+                .first()
+                .map(|row| row.target)
+                .or_else(|| {
+                    table
+                        .fh4
+                        .as_ref()
+                        .and_then(|fh4| fh4.catch_continuations.first().map(|row| row.target))
+                })
+                .or_else(|| {
+                    table
+                        .fh3
+                        .as_ref()
+                        .and_then(|fh3| fh3.catch_continuations.first().map(|row| row.target))
+                });
             let undecoded = table
                 .fh4
                 .as_ref()
@@ -1085,33 +1095,12 @@ fn handler_free_body<'a>(
     max_length: u64,
     witnesses: &mut Vec<ScopeEvidence>,
 ) -> Option<&'a [u8]> {
-    if !index.runtime_is_read_only {
-        return None;
-    }
-    let mut low = 0;
-    let mut high = (index.directory.end - index.directory.start) / 12;
-    let (row_offset, row) = loop {
-        if low == high {
-            return None;
-        }
-        let ordinal = (low + high) / 2;
-        let offset = ordinal * 12;
-        let row = reader
-            .file
-            .read_bytes_at(index.runtime_offset + offset, 12)
-            .ok()?;
-        match dword(row, 0).cmp(&start) {
-            std::cmp::Ordering::Less => low = ordinal + 1,
-            std::cmp::Ordering::Greater => high = ordinal,
-            std::cmp::Ordering::Equal => break (offset, row),
-        }
-    };
+    let (row_offset, row) = exact_row(reader, index, start)?;
     let end = dword(row, 4);
     let unwind = dword(row, 8);
     let length = end.checked_sub(start)?;
     let row_rva = index.directory.start + row_offset;
-    if !reader.immutable(row_rva, 12)
-        || !(1..=max_length).contains(&length)
+    if !(1..=max_length).contains(&length)
         || unwind == 0
         || !unwind.is_multiple_of(4)
         || !reader.immutable(unwind, 4)
@@ -1155,13 +1144,28 @@ fn catch_rethrow(
         fh4_catch::MAX_CATCH_BYTES,
         &mut witnesses,
     )?;
-    let (origin, slot) = match fh4_catch::terminal_rethrow_call(body, catch)? {
+    let call = fh4_catch::terminal_rethrow_call(body, catch)?;
+    let origin = throw_call(reader, index, imports, call, &mut witnesses)?;
+    Some((origin, witnesses))
+}
+
+/// Prove that `call` reaches `_CxxThrowException` through its import, or
+/// a local CRT routine that raises a noncontinuable C++ exception through
+/// `KERNEL32!RaiseException`: either way it does not return normally.
+fn throw_call(
+    reader: &Reader<'_>,
+    index: &KindIndex,
+    imports: &PeImportIndex,
+    call: Target,
+    witnesses: &mut Vec<ScopeEvidence>,
+) -> Option<RethrowOrigin> {
+    let (origin, slot) = match call {
         Target::Slot(slot) => (RethrowOrigin::Imported, slot),
         Target::Direct(target) => {
-            if let Some(slot) = find_throw_slot(reader, target, &mut witnesses) {
+            if let Some(slot) = find_throw_slot(reader, target, witnesses) {
                 (RethrowOrigin::Imported, slot)
             } else {
-                let body = handler_free_body(reader, index, target, 256, &mut witnesses)?;
+                let body = handler_free_body(reader, index, target, 256, witnesses)?;
                 (RethrowOrigin::Static, cpp_rethrow_slot(body, target)?)
             }
         }
@@ -1202,7 +1206,100 @@ fn catch_rethrow(
         }
         witnesses.push(original);
     }
-    Some((origin, witnesses))
+    Some(origin)
+}
+
+/// The exception directory row that starts exactly at `start`: its offset
+/// in the directory and its bytes, if no loader write reaches it.
+fn exact_row<'a>(reader: &Reader<'a>, index: &KindIndex, start: u64) -> Option<(u64, &'a [u8])> {
+    if !index.runtime_is_read_only {
+        return None;
+    }
+    let mut low = 0;
+    let mut high = (index.directory.end - index.directory.start) / 12;
+    loop {
+        if low == high {
+            return None;
+        }
+        let ordinal = (low + high) / 2;
+        let offset = ordinal * 12;
+        let row = reader
+            .file
+            .read_bytes_at(index.runtime_offset + offset, 12)
+            .ok()?;
+        match dword(row, 0).cmp(&start) {
+            std::cmp::Ordering::Less => low = ordinal + 1,
+            std::cmp::Ordering::Greater => high = ordinal,
+            std::cmp::Ordering::Equal => {
+                return reader
+                    .immutable(index.directory.start + offset, 12)
+                    .then_some((offset, row));
+            }
+        }
+    }
+}
+
+/// An FH3 catch funclet's original code: the extent of its own exception
+/// directory row, whose unwind information (versions 1 and 2) is not a
+/// chained fragment's. A catch funclet names its parent's handler, so the
+/// handler flags may be set. The witnesses are the row and the unwind
+/// header; the code bytes stand behind each continuation's record.
+fn funclet_code<'a>(
+    reader: &Reader<'a>,
+    index: &KindIndex,
+    start: u64,
+) -> Option<fh3::FuncletCode<'a>> {
+    let (row_offset, row) = exact_row(reader, index, start)?;
+    let end = dword(row, 4);
+    let unwind = dword(row, 8);
+    let length = end.checked_sub(start)?;
+    if !(1..=fh3::MAX_FUNCLET_BYTES).contains(&length)
+        || unwind == 0
+        || !unwind.is_multiple_of(4)
+        || !reader.immutable(unwind, 4)
+    {
+        return None;
+    }
+    let (unwind_offset, header) = reader.unwind_data(unwind, 4)?;
+    if !matches!(header[0] & 7, 1 | 2) || (header[0] >> 3) & CHAIN_INFO != 0 {
+        return None;
+    }
+    let (file_offset, bytes) = reader.original_code(start, length)?;
+    Some(fh3::FuncletCode {
+        rva: start,
+        file_offset,
+        bytes,
+        witnesses: vec![
+            ScopeEvidence {
+                address: index.base.checked_add(index.directory.start + row_offset)?,
+                file_offset: index.runtime_offset + row_offset,
+                bytes: row.to_vec(),
+            },
+            ScopeEvidence {
+                address: index.base.checked_add(unwind)?,
+                file_offset: unwind_offset,
+                bytes: header.to_vec(),
+            },
+        ],
+    })
+}
+
+/// The FuncInfo RVA the handler data of the owner containing `rva` names,
+/// for the owner's handler data that starts with one.
+fn family_info(reader: &Reader<'_>, index: &KindIndex, rva: u64) -> Option<u64> {
+    let rva = u32::try_from(rva).ok()?;
+    let position = index.owners.partition_point(|owner| owner.start <= rva);
+    let owner = index.owners.get(position.checked_sub(1)?)?;
+    if rva >= owner.end {
+        return None;
+    }
+    let word = u64::from(owner.handler_word) + 4;
+    if word + 4 > u64::from(owner.data_end) || !reader.immutable(word, 4) {
+        return None;
+    }
+    reader
+        .unwind_data(word, 4)
+        .map(|(_, bytes)| dword(bytes, 0))
 }
 
 fn find_throw_slot(
@@ -1247,7 +1344,10 @@ fn decode_owner(
         }
     };
     let provenance = format!("0x{:x} is {}", index.base + language_rva, proof.provenance);
-    let imports = (prove_rethrows && proof.kind == ScopeKind::Fh4)
+    // An FH3 catch funclet that ends in a throw is proved through the
+    // throw's import whether or not FH4 rethrows are.
+    let imports = ((prove_rethrows && proof.kind == ScopeKind::Fh4)
+        || proof.kind == ScopeKind::Fh3)
         .then(|| image.pe_import_index().ok().flatten())
         .flatten();
 
@@ -1468,6 +1568,23 @@ fn decode_with(
                 witnesses.extend(supporting);
                 parsed.continuations_decoded = true;
                 parsed.witnesses.clear();
+            } else {
+                let info = read_xdata(table_rva, 4).map(|(_, word)| dword(word, 0));
+                let budget =
+                    MAX_OWNER_TARGETS.saturating_sub(witnesses.len() + parsed.witnesses.len());
+                parsed.decode_continuations(
+                    base,
+                    start..end,
+                    read_table,
+                    |rva| funclet_code(reader, index, rva),
+                    |call| {
+                        imports.is_some_and(|imports| {
+                            throw_call(reader, index, imports, call, &mut Vec::new()).is_some()
+                        })
+                    },
+                    |rva| info.is_some_and(|info| family_info(reader, index, rva) == Some(info)),
+                    budget,
+                );
             }
             limit(
                 witnesses.len() + parsed.witnesses.len(),

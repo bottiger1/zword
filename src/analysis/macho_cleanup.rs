@@ -199,6 +199,8 @@ pub struct PeExceptionScopeEvidence {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub termination_callbacks: Vec<PeExceptionTermination>,
     pub witnesses: Vec<PeExceptionScopeWitness>,
+    /// The FuncInfo4 of an FH4 owner; for an FH3 owner (`fh3_catch`), the
+    /// catch continuations its catch funclets return, when there are any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fh4: Option<PeFh4Evidence>,
 }
