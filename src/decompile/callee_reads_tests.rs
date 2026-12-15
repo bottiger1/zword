@@ -249,6 +249,11 @@ fn a_microsoft_variadic_prologue_spilling_its_variable_arguments_is_not_a_read_o
             store(based("rsp", 0x20), read("r9")),
             store(based("rsp", -8), add(read("rsp"), constant(va as u64))),
         ];
+        // va_arg: ap += 8 through the frame variable.
+        effects.push(store(
+            based("rsp", -8),
+            add(load(based("rsp", -8)), constant(8)),
+        ));
         effects.extend(named);
         effects.extend(rest);
         effects.push(ret());
@@ -277,6 +282,28 @@ fn a_microsoft_variadic_prologue_spilling_its_variable_arguments_is_not_a_read_o
         reads(&spills(format(), over, 0x10), ms).direct & 0b1110,
         0b1110
     );
+    // The pointer handed straight to a callee, never stepped: a fixed
+    // f(a, b, c, d) passing `&c` looks the same, so the spills stay reads.
+    let handed = program(vec![
+        store(based("rsp", 0x18), read("r8")),
+        store(based("rsp", 0x20), read("r9")),
+        write("rax", read("rdx")),
+        write("rcx", add(read("rsp"), constant(0x18))),
+        call(ms, None),
+        ret(),
+    ]);
+    assert_eq!(reads(&handed, ms).direct & 0b1100, 0b1100);
+    // Two home addresses let go of (`g2(&c, &d)`), even with a step.
+    let two = program(vec![
+        store(based("rsp", 0x18), read("r8")),
+        store(based("rsp", 0x20), read("r9")),
+        write("rax", read("rdx")),
+        store(based("rsp", -8), add(read("rsp"), constant(0x18))),
+        store(based("rsp", -16), add(read("rsp"), constant(0x20))),
+        store(based("rsp", -8), add(load(based("rsp", -8)), constant(8))),
+        ret(),
+    ]);
+    assert_eq!(reads(&two, ms).direct & 0b1100, 0b1100);
     // No address escapes: the spills are reads.
     let ir = program(vec![
         store(based("rsp", 0x10), read("rdx")),

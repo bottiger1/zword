@@ -2,6 +2,8 @@
 # fixed f(a, b, c, d) spilled as MSVC /Od spills, passing &b; mv_over
 # overwrites a slot first; mv_printf is the printf shape; mv_comp reads
 # the slots through a computed index. c_* set RCX only.
+# Round 2: mv_two (&c and &d), mv_c (&c only), mv_b (&b, &c and &d);
+# c_*_p set RCX (and RDX) only.
 # mv.S (self-written, Microsoft x64, built with zig cc -target x86_64-windows-gnu -shared).
 .intel_syntax noprefix
 .text
@@ -84,3 +86,95 @@ CALLER c_ref3 mv_ref3
 CALLER c_comp mv_comp
 CALLER c_over mv_over
 CALLER c_printf mv_printf
+# (E) fixed f(a, b, c, d) { return g2(&c, &d) + b; } as an optimising build homes c and d: &c (R8's slot) and &d
+# escape, b is read from RDX. g2 reads both.
+FN g_two
+  mov rax, [rcx]
+  add rax, [rdx]
+  ret
+FN mv_two
+  mov [rsp+0x18], r8
+  mov [rsp+0x20], r9
+  push rbx
+  sub rsp, 0x20
+  mov rbx, rdx
+  lea rcx, [rsp+0x40]
+  lea rdx, [rsp+0x48]
+  call g_two
+  add rax, rbx
+  add rsp, 0x20
+  pop rbx
+  ret
+FN c_two
+  sub rsp, 0x28
+  mov ecx, 1
+  mov edx, 2
+  mov r8d, 3
+  mov r9d, 4
+  call mv_two
+  add rsp, 0x28
+  ret
+# (F) the same with only &c passed; g3 reads c and the word above it (d).
+FN mv_c
+  mov [rsp+0x18], r8
+  mov [rsp+0x20], r9
+  push rbx
+  sub rsp, 0x20
+  mov rbx, rdx
+  lea rcx, [rsp+0x40]
+  call g_rd3
+  add rax, rbx
+  add rsp, 0x20
+  pop rbx
+  ret
+FN c_c
+  sub rsp, 0x28
+  mov ecx, 1
+  mov edx, 2
+  mov r8d, 3
+  mov r9d, 4
+  call mv_c
+  add rsp, 0x28
+  ret
+# Callers of mv_two / mv_c that set RCX and RDX only and leave R8, R9 as received.
+FN c_two_p
+  sub rsp, 0x28
+  mov ecx, 1
+  mov edx, 2
+  call mv_two
+  add rsp, 0x28
+  ret
+FN c_c_p
+  sub rsp, 0x28
+  mov ecx, 1
+  mov edx, 2
+  call mv_c
+  add rsp, 0x28
+  ret
+# (G) fixed f(a, b, c, d) { return g3(&b, &c, &d) + a; }: b, c, d homed, three addresses escape, a read from RCX.
+FN g_three
+  mov rax, [rcx]
+  add rax, [rdx]
+  add rax, [r8]
+  ret
+FN mv_b
+  mov [rsp+0x10], rdx
+  mov [rsp+0x18], r8
+  mov [rsp+0x20], r9
+  push rbx
+  sub rsp, 0x20
+  mov rbx, rcx
+  lea rcx, [rsp+0x38]
+  lea rdx, [rsp+0x40]
+  lea r8, [rsp+0x48]
+  call g_three
+  add rax, rbx
+  add rsp, 0x20
+  pop rbx
+  ret
+FN c_b_p
+  sub rsp, 0x28
+  mov ecx, 1
+  call mv_b
+  add rsp, 0x28
+  ret

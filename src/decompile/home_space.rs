@@ -166,14 +166,23 @@ pub fn variadic_spills(function: &Function, sp: VarId) -> VariadicSpills {
     for block in &function.blocks {
         block.term.for_each_operand(&mut escape);
     }
-    let Some(first) = let_go
-        .iter()
-        .copied()
-        .min()
-        .filter(|offset| matches!(offset, 0x10 | 0x18))
-    else {
+    // Exactly one home address is let go of: the va_list's start. A fixed
+    // function handing on `&c` and `&d` lets go of two.
+    let_go.sort_unstable();
+    let_go.dedup();
+    let [first] = let_go[..] else {
         return VariadicSpills::default();
     };
+    if !matches!(first, 0x10 | 0x18) {
+        return VariadicSpills::default();
+    }
+    // The function walks it as va_arg does: the pointer, kept in a frame
+    // variable or carried around a loop, is stepped by whole slots. A
+    // fixed function handing `&c` straight to a callee looks the same as
+    // a wrapper handing its va_list on, and keeps its reads.
+    if !walks_va_list(function, &offsets, first) {
+        return VariadicSpills::default();
+    }
     // The last named parameter is read from its register: its entry value
     // has a use besides a store of it to its own home slot.
     let named = HOME_REGISTERS[((first - HOME) / SLOT) as usize - 1];
@@ -243,6 +252,80 @@ pub fn variadic_spills(function: &Function, sp: VarId) -> VariadicSpills {
         slot += SLOT;
     }
     spills
+}
+
+/// Whether `function` steps a pointer that starts at entry offset `start`
+/// by a whole number of 8-byte slots after keeping it in a frame variable
+/// or carrying it through a join: `ap += 8` of va_arg. `offsets` holds the
+/// entry offset of each value that has one.
+fn walks_va_list(function: &Function, offsets: &[Option<i64>], start: i64) -> bool {
+    /// Passes over the values; a cursor stored and loaded back, or joined,
+    /// spreads one step a pass.
+    const MAX_PASSES: usize = 8;
+    let offset_of = |id: ValueId| offsets.get(id as usize).copied().flatten();
+    let mut cursor: Vec<bool> = (0..function.values.len())
+        .map(|id| {
+            offset_of(id as ValueId) == Some(start)
+                && !matches!(function.values[id].op, Op::LiveIn(_))
+        })
+        .collect();
+    let mut cells: Vec<i64> = Vec::new();
+    for _ in 0..MAX_PASSES {
+        let mut changed = false;
+        for (id, value) in function.values.iter().enumerate() {
+            let now = match &value.op {
+                Op::Store { addr, v, .. } => {
+                    if cursor[*v as usize]
+                        && let Some(cell) = offset_of(*addr)
+                        && !cells.contains(&cell)
+                    {
+                        cells.push(cell);
+                        changed = true;
+                    }
+                    false
+                }
+                Op::Load { addr, .. } => offset_of(*addr).is_some_and(|cell| cells.contains(&cell)),
+                Op::Phi { .. } => {
+                    let mut any = false;
+                    value.op.for_each_operand(|operand| {
+                        any |= cursor.get(operand as usize).copied().unwrap_or(false);
+                    });
+                    any
+                }
+                Op::Bin(crate::ir::BinaryOp::Add, a, b) => {
+                    (step(function, *b).is_some() && cursor[*a as usize])
+                        || (step(function, *a).is_some() && cursor[*b as usize])
+                }
+                _ => false,
+            };
+            if now && !cursor[id] {
+                cursor[id] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // A step of a cursor whose offset is not known: one that went through
+    // memory or a join, not `&c + 8` computed from the stack pointer.
+    function.values.iter().enumerate().any(|(id, value)| {
+        offset_of(id as ValueId).is_none()
+            && matches!(value.op, Op::Bin(crate::ir::BinaryOp::Add, a, b)
+                if (step(function, b).is_some() && cursor[a as usize])
+                    || (step(function, a).is_some() && cursor[b as usize]))
+    })
+}
+
+/// A positive constant that is a whole number of 8-byte slots.
+fn step(function: &Function, id: ValueId) -> Option<u128> {
+    match function.value(id).op {
+        Op::Const(constant) => {
+            let value = constant.get() as u64 as i64;
+            (value > 0 && value % 8 == 0).then_some(constant.get())
+        }
+        _ => None,
+    }
 }
 
 /// An access of the frame: its offset from the entry stack pointer, its

@@ -10663,9 +10663,11 @@ fn registers_handed_on_past_a_gap_or_through_a_pushed_slot_are_arguments() {
 }
 
 /// `tests/fixtures/msvariadic` review probes (see its README): a fixed
-/// function spilled as MSVC /Od spills, handing `&b` to a callee, is no
-/// variadic one: its callers take the registers they received. The
-/// printf shape, whose format is read from RCX, still is.
+/// function handing a home slot's address to a callee (`&b` spilled as
+/// MSVC /Od spills, `&c` and `&d`, `&b`, `&c` and `&d`, or `&c` alone)
+/// is not taken for variadic: its callers take the registers they
+/// received. Neither is the printf shape that hands its va pointer
+/// straight on, which looks the same as `&c` alone.
 #[test]
 fn a_fixed_function_handing_on_a_spilled_parameter_s_address_is_not_variadic() {
     let bytes = fs::read(
@@ -10691,7 +10693,12 @@ fn a_fixed_function_handing_on_a_spilled_parameter_s_address_is_not_variadic() {
         ("c_ref", "mv_ref(1, rdx, r8, r9)"),
         ("c_ref3", "mv_ref3(1, rdx, r8, r9)"),
         ("c_over", "mv_over(1, rdx, r8, r9)"),
-        ("c_printf", "mv_printf(1)"),
+        // Its va pointer goes straight to a callee, as `&b` of a fixed
+        // function would: the reads stay.
+        ("c_printf", "mv_printf(1, rdx, r8, r9)"),
+        ("c_two_p", "mv_two(1, 2, r8, r9)"),
+        ("c_c_p", "mv_c(1, 2, r8, r9)"),
+        ("c_b_p", "mv_b(1, rdx, r8, r9)"),
     ] {
         let text = text(name);
         assert!(text.contains(call), "{text}");
