@@ -7086,6 +7086,18 @@ impl Printer<'_> {
         // RAX cleared to 0 for the return after a call that may leave a
         // double, in code that shows no clearing of call-used registers
         // (`Function::zero_return_assumed`).
+        // A System V variadic function tests AL, which its caller sets to
+        // the vector registers the call uses, before it saves them for
+        // `va_arg` (`if ((uint8_t)rax != 0)`): the convention, not a
+        // parameter, gives AL that meaning.
+        if self.summary.convention == Some(crate::ir::CallConvention::SysvAmd64)
+            && super::callee_reads::variadic_prologue(self.function)
+        {
+            parts.push(
+                "the function is variadic: AL, `(uint8_t)rax` at entry, holds an upper bound on the number of vector registers its caller passes arguments in"
+                    .to_owned(),
+            );
+        }
         if self.function.zero_return_assumed {
             parts.push(
                 "RAX cleared before a return after a call is the result, not cleared for hardening"

@@ -3456,6 +3456,58 @@ fn frame_objects_of_built_code_are_named() {
     }
 }
 
+/// A System V variadic function tests AL, the vector registers its caller
+/// used, before it saves them for `va_arg`: the text reads `(uint8_t)rax`
+/// and says what AL holds there. `tests/fixtures/variadic` (gcc) and
+/// `tests/fixtures/stack_objects` (zig cc).
+#[test]
+fn a_variadic_prologue_says_what_al_holds() {
+    const CLAUSE: &str = "the function is variadic: AL, `(uint8_t)rax` at entry, holds an upper \
+                          bound on the number of vector registers its caller passes arguments in";
+    for (dir, file, variadic, plain) in [
+        // vfsum saves XMM0..XMM7; vsum (va_arg of long only) and fixed
+        // save none.
+        (
+            "variadic",
+            "va.so",
+            &["0x1090"][..],
+            &["0x1000", "0x1140"][..],
+        ),
+        (
+            "stack_objects",
+            "stack.so",
+            &["0x19f0"][..],
+            &["0x1900"][..],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(dir)
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-variadic-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        let text = |address: &str| {
+            rows.iter()
+                .find(|row| row.0 == address)
+                .unwrap_or_else(|| panic!("{file}: no row {address}"))
+                .2
+                .clone()
+        };
+        for address in variadic {
+            let text = text(address);
+            assert!(text.contains("(uint8_t)rax"), "{file} {address}: {text}");
+            assert!(text.contains(CLAUSE), "{file} {address}: {text}");
+        }
+        for address in plain {
+            let text = text(address);
+            assert!(!text.contains("variadic"), "{file} {address}: {text}");
+        }
+    }
+}
+
 #[test]
 fn the_readable_view_marks_its_guesses_and_leaves_the_default_text_alone() {
     for (file, [differ, precise, release, counted]) in [

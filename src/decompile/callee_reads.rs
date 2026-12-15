@@ -479,6 +479,23 @@ fn float_reads(function: &Function, used: &[bool], ignored: &[ValueId]) -> u8 {
     mask
 }
 
+/// Whether `function` opens with the register save area of a System V
+/// variadic function: it stores the entry value of an XMM register in a
+/// block that only a branch on AL enters ([`al_gated_vector_stores`]).
+/// AL is then what the convention passes a variadic function there.
+pub(crate) fn variadic_prologue(function: &Function) -> bool {
+    let stored: Vec<(ValueId, ValueId)> = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.body)
+        .filter_map(|&id| match function.values.get(id as usize)?.op {
+            Op::Store { v, .. } => Some((id, v)),
+            _ => None,
+        })
+        .collect();
+    !al_gated_vector_stores(function, &stored).is_empty()
+}
+
 /// The stores among `stored` (store, stored value) that a System V
 /// variadic prologue makes into its register save area: a store of the
 /// entry value of an XMM register in a block that only a branch on AL
