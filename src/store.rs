@@ -152,6 +152,25 @@ impl ImportRootAnchor {
         &self,
         requested: &Path,
         store_root: &Path,
+        after_missing_resolution: F,
+    ) -> Result<(PathBuf, File)> {
+        self.resolve_file_outside_store_hooked(
+            requested,
+            store_root,
+            || {},
+            after_missing_resolution,
+        )
+    }
+
+    /// `after_failed_open` runs (on other than macOS) between a failed open
+    /// of the store root and the check of whether it exists, where a
+    /// concurrent request may create it.
+    #[cfg_attr(target_os = "macos", allow(unused_mut, unused_variables))]
+    fn resolve_file_outside_store_hooked<G: FnMut(), F: FnMut()>(
+        &self,
+        requested: &Path,
+        store_root: &Path,
+        mut after_failed_open: G,
         mut after_missing_resolution: F,
     ) -> Result<(PathBuf, File)> {
         #[cfg(target_os = "macos")]
@@ -244,7 +263,14 @@ impl ImportRootAnchor {
                     );
                     return Ok(resolved);
                 }
-                Err(error) => match fs::symlink_metadata(store_root) {
+                Err(error) => match {
+                    after_failed_open();
+                    fs::symlink_metadata(store_root)
+                } {
+                    // Another request (a preview staging its copy) created
+                    // the store between the open and this check: open it
+                    // again.
+                    Ok(_) if retry == 0 => continue,
                     Err(missing) if missing.kind() == ErrorKind::NotFound => {
                         ensure!(retry == 0, "snapshot store disappeared during import retry");
                         let resolved = self.resolve(requested, false, true, None)?;
@@ -6358,6 +6384,46 @@ mod tests {
             format!("{refusal:#}").contains("snapshot store"),
             "{refusal:#}"
         );
+        drop(anchor);
+        fs::remove_dir_all(scratch)?;
+        Ok(())
+    }
+
+    /// A store that a concurrent request creates between the failed open
+    /// of the store root and the check of whether it exists is opened
+    /// again, not reported as an error (FLAKY-2: two previews of one file
+    /// at once, the first staging its copy in a store not yet created).
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_store_created_after_its_failed_open_is_opened_again() -> Result<()> {
+        let scratch = trust::tests::scratch("import-store-race");
+        fs::create_dir(&scratch)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700))?;
+        }
+        let scratch = scratch.canonicalize()?;
+        let imports = scratch.join("imports");
+        fs::create_dir(&imports)?;
+        let source = imports.join("sample.bin");
+        fs::write(&source, b"input")?;
+        let store = scratch.join("store");
+        let anchor = ImportRootAnchor::new(&imports)?;
+        let mut creations = 0;
+        let (resolved, _) = anchor.resolve_file_outside_store_hooked(
+            &source,
+            &store,
+            || {
+                if creations == 0 {
+                    fs::create_dir(&store).expect("create the store concurrently");
+                }
+                creations += 1;
+            },
+            || {},
+        )?;
+        assert_eq!(creations, 1);
+        assert_eq!(resolved, source);
         drop(anchor);
         fs::remove_dir_all(scratch)?;
         Ok(())
