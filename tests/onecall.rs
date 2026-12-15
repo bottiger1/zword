@@ -10599,6 +10599,22 @@ fn a_microsoft_variadic_callee_takes_only_the_arguments_its_caller_sets() {
         assert!(text.contains(call), "{text}");
         assert!(!text.contains('?'), "{text}");
     }
+    // A caller passing stack arguments too: every register and stack
+    // slot it set is an argument, none is dropped, and no `?` stands for
+    // one it did not set. (The stack ones carry the `/*?*/` and `/*low
+    // 32*/` markers of a call without a prototype.)
+    let five = text("c_five");
+    let call = five
+        .lines()
+        .find(|line| line.contains("v_sum("))
+        .unwrap()
+        .replace("/*?*/ ", "")
+        .replace("/*low 32*/ ", "");
+    assert!(
+        call.contains("v_sum(5, rcx, 2, 3, 4, 5) /* arguments inferred */"),
+        "{five}"
+    );
+    assert!(!call.contains('?'), "{five}");
 }
 
 /// `tests/fixtures/handon` review probes (see its README): a push whose
@@ -10663,11 +10679,12 @@ fn registers_handed_on_past_a_gap_or_through_a_pushed_slot_are_arguments() {
 }
 
 /// `tests/fixtures/msvariadic` review probes (see its README): a fixed
-/// function handing a home slot's address to a callee (`&b` spilled as
-/// MSVC /Od spills, `&c` and `&d`, `&b`, `&c` and `&d`, or `&c` alone)
-/// is not taken for variadic: its callers take the registers they
-/// received. Neither is the printf shape that hands its va pointer
-/// straight on, which looks the same as `&c` alone.
+/// function handing home slot addresses to a callee (`&b` spilled as
+/// MSVC /Od spills, `&c` and `&d`, `&b`, `&c` and `&d`) is not taken for
+/// variadic: its callers take the registers they received. One address
+/// handed on with the spills above it used by nothing else (mv_printf,
+/// mv_c) is what compilers emit for va_start: those callers pass exactly
+/// the registers they set, with no `?`.
 #[test]
 fn a_fixed_function_handing_on_a_spilled_parameter_s_address_is_not_variadic() {
     let bytes = fs::read(
@@ -10693,12 +10710,15 @@ fn a_fixed_function_handing_on_a_spilled_parameter_s_address_is_not_variadic() {
         ("c_ref", "mv_ref(1, rdx, r8, r9)"),
         ("c_ref3", "mv_ref3(1, rdx, r8, r9)"),
         ("c_over", "mv_over(1, rdx, r8, r9)"),
-        // Its va pointer goes straight to a callee, as `&b` of a fixed
-        // function would: the reads stay.
-        ("c_printf", "mv_printf(1, rdx, r8, r9)"),
         ("c_two_p", "mv_two(1, 2, r8, r9)"),
-        ("c_c_p", "mv_c(1, 2, r8, r9)"),
         ("c_b_p", "mv_b(1, rdx, r8, r9)"),
+        // Variadic: the va pointer goes straight to a callee and the
+        // spills above it are used by nothing else, which compilers emit
+        // only for va_start. The callers pass what they set.
+        ("c_printf", "mv_printf(1)"),
+        ("c_c_p", "mv_c(1, 2)"),
+        ("c_c", "mv_c(1, 2, 3, 4)"),
+        ("c_two", "mv_two(1, 2, 3, 4)"),
     ] {
         let text = text(name);
         assert!(text.contains(call), "{text}");

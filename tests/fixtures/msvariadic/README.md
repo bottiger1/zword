@@ -15,7 +15,11 @@ from RCX and passes the va_list pointer: its callers take `(1)`.
 
 Round 2: `mv_two` is fixed `f(a, b, c, d) { return g2(&c, &d) + b; }` as
 an optimising build homes c and d; `mv_c` passes `&c` only; `mv_b` passes
-`&b`, `&c` and `&d`. Their callers keep the registers they received. A
-function is taken for variadic only when one home address escapes and
-the function steps it as va_arg does; `mv_printf`, which hands its
-pointer straight to a callee, is not.
+`&b`, `&c` and `&d`. `mv_two` and `mv_b` let two or three home addresses
+go: their callers keep the registers they received.
+
+`c_five` calls `v_sum(5, a, 2, 3, 4, 5)`: two variable arguments go on
+the stack. `mv_c` and `mv_printf` hand one home address straight to a
+callee with the spill above it used by nothing else, which compilers
+emit only for va_start: they are taken for variadic, and their callers
+pass what they set.

@@ -33,3 +33,4 @@ __declspec(dllexport) long long c_one(long long a) { return v_sum(1, a) + 1; }
 __declspec(dllexport) long long c_two(long long a, long long b) { return v_sum(2, a, b) + 1; }
 __declspec(dllexport) long long c_buf(long long *o, long long a) { return v_buf(o, 1, a) + 1; }
 __declspec(dllexport) long long c_fixed(long long a) { return fixed_addr(a, 2, 3, 4) + 1; }
+__declspec(dllexport) long long c_five(long long a) { return v_sum(5, a, 2, 3, 4, 5) + 1; }

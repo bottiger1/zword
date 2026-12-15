@@ -118,25 +118,28 @@ pub struct VariadicSpills {
     pub stores: Vec<ValueId>,
     /// The registers spilled, in slot order.
     pub registers: Vec<String>,
+    /// The evidence: the function steps the va_start pointer as va_arg
+    /// does (true), or else spills registers past the first that nothing
+    /// else uses (false).
+    pub stepped: bool,
 }
 
 /// The home-slot spills of `function` (Microsoft x64, entry stack pointer
-/// `sp`) that only hand its variable arguments to `va_start`: the address
-/// of RDX's or R8's home slot is used as a value (stored, passed to a
-/// call, handed on at an exit), that slot and every one above it hold
-/// only a 64-bit spill of their own register's entry value, nothing loads
+/// `sp`) that only hand its variable arguments to `va_start`. Exactly one
+/// home address is used as a value (stored, passed to a call, handed on
+/// at an exit), RDX's or R8's slot; that slot and every one above it hold
+/// only a 64-bit spill of their own register's entry value; nothing loads
 /// any of them at a fixed offset, so every later access goes through the
-/// pointer, and the register just below the first, the last named
-/// parameter, is read for its value from the register itself. Those
-/// registers are what a caller passes or not; the spills are no evidence
-/// of a parameter.
+/// pointer; the register just below the first, the last named parameter,
+/// is read from the register itself; and there is evidence of a va_list:
+/// the function steps the pointer as va_arg does, or the registers above
+/// the first are used by nothing but their spills. Those registers are
+/// what a caller passes or not; the spills are no evidence of a parameter.
 ///
-/// `&b` of a fixed parameter looks the same where the function spills the
-/// parameters above `b` too: an MSVC /Od build spills every parameter and
-/// reads each from its slot, so its last named parameter is not read from
-/// the register. Without that read, with the pointer at R9's slot (one
-/// spill: `&d`), or with any slot also stored otherwise, every spill stays
-/// a read.
+/// A fixed function compiles to none of this: an optimising build spills
+/// a parameter only to take its address (`&c` and `&d` escape both) or
+/// read it back, and an MSVC /Od build spills every parameter and reads
+/// the named ones from their slots, not from the registers.
 pub fn variadic_spills(function: &Function, sp: VarId) -> VariadicSpills {
     const HOME: i64 = 8;
     const SLOT: i64 = 8;
@@ -176,13 +179,14 @@ pub fn variadic_spills(function: &Function, sp: VarId) -> VariadicSpills {
     if !matches!(first, 0x10 | 0x18) {
         return VariadicSpills::default();
     }
-    // The function walks it as va_arg does: the pointer, kept in a frame
-    // variable or carried around a loop, is stepped by whole slots. A
-    // fixed function handing `&c` straight to a callee looks the same as
-    // a wrapper handing its va_list on, and keeps its reads.
-    if !walks_va_list(function, &offsets, first) {
-        return VariadicSpills::default();
-    }
+    // The evidence of a va_list: the function walks the pointer as va_arg
+    // does (kept in a frame variable or carried around a loop, stepped by
+    // whole slots), or, checked below, the slots above the first hold
+    // spills nothing else uses. An optimising compiler spills a fixed
+    // parameter only to take its address or read it back, and /Od reads
+    // the named one from its slot; so a dead spill above the escaped slot
+    // is what a compiler emits only for va_start.
+    let stepped = walks_va_list(function, &offsets, first);
     // The last named parameter is read from its register: its entry value
     // has a use besides a store of it to its own home slot.
     let named = HOME_REGISTERS[((first - HOME) / SLOT) as usize - 1];
@@ -250,6 +254,35 @@ pub fn variadic_spills(function: &Function, sp: VarId) -> VariadicSpills {
         spills.stores.extend(stores);
         spills.registers.push(root.to_owned());
         slot += SLOT;
+    }
+    spills.stepped = stepped;
+    if !stepped {
+        // Every register above the first is used only by its spill.
+        let dead = spills.registers.iter().skip(1).all(|root| {
+            function.values.iter().enumerate().all(|(entry, value)| {
+                if !matches!(value.op, Op::LiveIn(var) if is_register(function, var, root)) {
+                    return true;
+                }
+                let entry = entry as ValueId;
+                let mut other = false;
+                for (id, value) in function.values.iter().enumerate() {
+                    if !spills.stores.contains(&(id as ValueId)) {
+                        value
+                            .op
+                            .for_each_operand(|operand| other |= operand == entry);
+                    }
+                }
+                for block in &function.blocks {
+                    block
+                        .term
+                        .for_each_operand(|operand| other |= operand == entry);
+                }
+                !other
+            })
+        });
+        if !dead || spills.registers.len() < 2 {
+            return VariadicSpills::default();
+        }
     }
     spills
 }

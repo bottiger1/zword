@@ -282,17 +282,26 @@ fn a_microsoft_variadic_prologue_spilling_its_variable_arguments_is_not_a_read_o
         reads(&spills(format(), over, 0x10), ms).direct & 0b1110,
         0b1110
     );
-    // The pointer handed straight to a callee, never stepped: a fixed
-    // f(a, b, c, d) passing `&c` looks the same, so the spills stay reads.
-    let handed = program(vec![
-        store(based("rsp", 0x18), read("r8")),
-        store(based("rsp", 0x20), read("r9")),
-        write("rax", read("rdx")),
-        write("rcx", add(read("rsp"), constant(0x18))),
-        call(ms, None),
-        ret(),
-    ]);
-    assert_eq!(reads(&handed, ms).direct & 0b1100, 0b1100);
+    // The pointer handed straight to a callee, never stepped (vsnprintf's
+    // va_list): R9's spill above it is used by nothing else, which no
+    // compiler emits for a fixed parameter.
+    let handed = |r9_used: bool| {
+        let mut effects = vec![
+            store(based("rsp", 0x18), read("r8")),
+            store(based("rsp", 0x20), read("r9")),
+            write("rax", read("rdx")),
+        ];
+        if r9_used {
+            effects.push(write("rax", add(read("rdx"), read("r9"))));
+        }
+        effects.push(write("rcx", add(read("rsp"), constant(0x18))));
+        effects.push(call(ms, None));
+        effects.push(ret());
+        program(effects)
+    };
+    assert_eq!(reads(&handed(false), ms).direct & 0b1100, 0);
+    // R9 also read by value: `&c` of a fixed f(a, b, c, d); the reads stay.
+    assert_eq!(reads(&handed(true), ms).direct & 0b1100, 0b1100);
     // Two home addresses let go of (`g2(&c, &d)`), even with a step.
     let two = program(vec![
         store(based("rsp", 0x18), read("r8")),
