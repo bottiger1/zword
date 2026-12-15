@@ -534,7 +534,9 @@ fn entry_diagnostics(store: &Path, code: &[u8]) -> (Value, Vec<(Option<u64>, Str
 #[test]
 fn pe_x64_float_result_is_rendered_or_partial_with_its_reason() {
     // cvtsi2sd xmm0, ecx; ret: the function returns a double in XMM0,
-    // which the return statement shows (semantic row 74).
+    // which the return statement shows (semantic row 74). The conversion
+    // writes the low lane alone: the assumes line says the upper one is
+    // not shown.
     let scratch = fixtures::Scratch::new("pe-x64-float-return");
     let (standalone, diagnostics) = entry_diagnostics(&scratch.0, &[0xf2, 0x0f, 0x2a, 0xc1, 0xc3]);
     assert_eq!(standalone["status"], "complete", "{standalone}");
@@ -550,7 +552,7 @@ fn pe_x64_float_result_is_rendered_or_partial_with_its_reason() {
     assert_eq!(
         text,
         [
-            "// assumes: default MXCSR (round to nearest, exceptions masked); NaN payloads unspecified",
+            "// assumes: XMM0's result read as its low double; its upper lane is not shown; default MXCSR (round to nearest, exceptions masked); NaN payloads unspecified",
             "/*double*/ uint64_t sub_140001000(uint32_t rcx) {",
             "    return /*double*/ __double_bits((double)(int32_t)rcx);",
             "}",

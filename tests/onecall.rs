@@ -10962,3 +10962,54 @@ fn an_overwritten_save_and_a_changed_preserved_register_are_shown() {
         assert!(!row.2.contains("r12 = "), "{name}: {}", row.2);
     }
 }
+
+/// `tests/fixtures/difftest/fltcall.c` on PE: a float a call returned in
+/// XMM0, moved to another register and on into an XMM argument register,
+/// is the later call's argument, also at a tail jump through a register;
+/// a result read as XMM0's low lane says so; a float result that a call
+/// left and the function adjusted is returned on every path.
+#[test]
+fn call_float_results_pass_on_as_arguments_and_returns() {
+    let file = "fltcall.O2.dll";
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/difftest")
+            .join(file),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-fltcall", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    let text = |name: &str| {
+        let row = rows
+            .iter()
+            .find(|row| row.2.contains(&format!(" {name}(")))
+            .unwrap_or_else(|| panic!("{file}: no {name}"));
+        (row.1.clone(), row.2.clone())
+    };
+    for name in ["fm_kept", "fm_kept_rdx", "fc_two"] {
+        let (status, text) = text(name);
+        assert_eq!(status, "complete", "{name}: {text}");
+        assert!(text.contains("/*xmm1*/ v"), "{name}: {text}");
+        assert!(text.contains("= __result_xmm0();"), "{name}: {text}");
+        assert!(!text.contains("unknown_xmm0"), "{name}: {text}");
+    }
+    let (_, two) = text("fc_two");
+    assert!(two.contains("/*xmm2*/ v"), "{two}");
+    let (_, double) = text("fm_vscale");
+    assert!(
+        double.contains("XMM0's result read as its low double; its upper lane is not shown"),
+        "{double}"
+    );
+    let (_, single) = text("fm_vscalef");
+    assert!(
+        single.contains("XMM0's result read as its low float; its upper lanes are not shown"),
+        "{single}"
+    );
+    let (status, wrap) = text("fm_wrap");
+    assert_eq!(status, "complete", "{wrap}");
+    assert!(wrap.contains("+ 360.0f"), "{wrap}");
+    assert!(wrap.contains("+ -360.0f"), "{wrap}");
+    assert!(!wrap.contains("return /*?*/ rax"), "{wrap}");
+    let (_, minc) = text("fm_minc");
+    assert!(minc.contains("/*float*/ uint32_t fm_minc("), "{minc}");
+}

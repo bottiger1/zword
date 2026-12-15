@@ -172,6 +172,8 @@ finding ctn3.c windows O1 cn3_pass_f return_void
 finding ctn3.c windows O2 cn3_pass_d return_void
 finding ctn3.c windows O2 cn3_pass_d2 return_void
 finding ctn3.c windows O2 cn3_pass_f return_void
+finding fltcall.c linux O1 fc_wrap return_register
+finding fltcall.c linux O2 fc_wrap return_register
 finding fltpos.c windows O0 f_between return_register
 finding fltpos.c windows O0 f_cond_call return_register
 finding fltpos.c windows O0 f_onepath return_register
@@ -278,6 +280,9 @@ limit boolargs.c windows O2 b_ldb compile_error
 limit boolpos.c windows O0 f_bfb untranslatable
 limit boolpos.c windows O0 f_dib untranslatable
 limit boolpos.c windows O0 f_fb untranslatable
+limit fltcall.c linux O0 fc_wrap compile_error
+limit fltcall.c windows O1 fc_kept compile_error
+limit fltcall.c windows O2 fc_kept compile_error
 limit fltpos.c linux O1 f_onepath compile_error
 limit fltpos.c linux O1 f_pos2 compile_error
 limit fltpos.c linux O1 f_pos2_some compile_error
@@ -1909,6 +1914,102 @@ outcome fences.c windows O2 f_mfence complete inputs=42 all-ok ce8f896109c4
 outcome fences.c windows O2 f_poll complete inputs=38 all-ok ce8f896109c4
 outcome fences.c windows O2 f_seq_cst complete inputs=42 all-ok ce8f896109c4
 outcome fences.c windows O2 f_sfence complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O0 fc_getf complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O0 fc_getp complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O0 fc_kept complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O0 fc_min complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O0 fc_rem complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c linux O0 fc_step complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O0 fc_sum complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O0 fc_take complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O0 fc_take3 complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O0 fc_two complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O0 fc_wrap complete/not-run inputs=28 all-ok ce8f896109c4
+outcome fltcall.c linux O1 fc_getf complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O1 fc_getp complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O1 fc_kept complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O1 fc_min complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O1 fc_rem complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c linux O1 fc_step complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O1 fc_sum complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O1 fc_take complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O1 fc_take3 complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O1 fc_two complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O1 fc_wrap partial/partial/not-run inputs=28 all-ok ce8f896109c4
+outcome fltcall.c linux O2 fc_getf complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O2 fc_getp complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O2 fc_kept complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O2 fc_min complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O2 fc_rem complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c linux O2 fc_step complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O2 fc_sum complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O2 fc_take complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O2 fc_take3 complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O2 fc_two complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c linux O2 fc_wrap partial/partial/not-run inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fc_getf complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fc_getp complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fc_kept complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fc_min complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fc_rem complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fc_step complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fc_sum complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fc_take complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fc_take3 complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fc_two complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fc_wrap complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fm_kept complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fm_kept_rdx complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fm_min complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fm_minc partial/partial inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fm_spill complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fm_vadd complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fm_vscale complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fm_vscalef complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fm_wrap complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O0 fm_wrapi complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fc_getf complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fc_getp complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fc_kept complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fc_min complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fc_rem complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fc_step complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fc_sum complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fc_take complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fc_take3 complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fc_two complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fc_wrap complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fm_kept complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fm_kept_rdx complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fm_min complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fm_minc partial/partial inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fm_spill complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fm_vadd complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fm_vscale complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fm_vscalef complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fm_wrap complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O1 fm_wrapi complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fc_getf complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fc_getp complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fc_kept complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fc_min complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fc_rem complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fc_step complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fc_sum complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fc_take complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fc_take3 complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fc_two complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fc_wrap complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fm_kept complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fm_kept_rdx complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fm_min complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fm_minc partial/partial inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fm_spill complete inputs=42 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fm_vadd complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fm_vscale complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fm_vscalef complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fm_wrap complete inputs=28 all-ok ce8f896109c4
+outcome fltcall.c windows O2 fm_wrapi complete inputs=28 all-ok ce8f896109c4
 outcome fltpos.c linux O0 f_between complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O0 f_cond_call complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O0 f_onepath complete inputs=42 all-ok ce8f896109c4

@@ -1075,11 +1075,20 @@ pub(crate) enum FloatResult {
 
 /// [`FloatResult`] of `value`, what the System V register `var` (XMM0)
 /// holds at a return.
+///
+/// A read by an operation the value itself is made of is no other use: a
+/// running minimum reads the value it started from (`m = 1.0f; if (c) m =
+/// fminf(x, m); return m;`). Under Microsoft x64, what a call left in XMM0
+/// that the function reads as a number (a [`Op::CallResult`] there) is a
+/// result handed on, as a value computed on another path is: the callee
+/// returned a floating-point value, so RAX after it is no result.
 pub(crate) fn sysv_float_result(function: &Function, var: VarId, value: ValueId) -> FloatResult {
     let (mut computed, mut parameter, mut other, mut used) = (false, false, false, false);
     let mut seen: Vec<ValueId> = Vec::new();
     let mut work = vec![(value, 0u8)];
     let read = |id: ValueId| super::calls::read_by_an_instruction(function, id);
+    let inside = made_of(function, value);
+    let outside = |id: ValueId| read_outside(function, id, &inside, false);
     while let Some((id, depth)) = work.pop() {
         if seen.contains(&id) {
             continue;
@@ -1087,7 +1096,7 @@ pub(crate) fn sysv_float_result(function: &Function, var: VarId, value: ValueId)
         seen.push(id);
         match &function.value(id).op {
             Op::Phi { inputs, .. } if depth < 8 && seen.len() < 64 => {
-                used |= read(id);
+                used |= outside(id);
                 work.extend(inputs.iter().map(|&(_, input)| (input, depth + 1)));
             }
             // A join too deep to follow may hold anything.
@@ -1099,14 +1108,18 @@ pub(crate) fn sysv_float_result(function: &Function, var: VarId, value: ValueId)
                     other = true;
                 }
             }
+            Op::CallResult {
+                loc: RetLoc::Live(result),
+                ..
+            } if *result == var && !function.sysv_float_returns => {}
             Op::CallResult { .. } | Op::Unknown { .. } => other = true,
             op => {
                 computed = true;
-                used |= read(id);
+                used |= outside(id);
                 // The lane a scalar operation wrote, which a store or a
                 // compare reads; not counting the register value made of it.
                 if let Op::Ext { signed: false, v } | Op::Insert { lo: 0, v, .. } = op {
-                    used |= read_by_another(function, *v, id);
+                    used |= read_outside(function, *v, &inside, true);
                 }
             }
         }
@@ -1116,6 +1129,127 @@ pub(crate) fn sysv_float_result(function: &Function, var: VarId, value: ValueId)
         (true, false, false, false) if !function.sysv_float_shared => FloatResult::Certain,
         _ => FloatResult::Uncertain,
     }
+}
+
+/// The values `value` is computed from, itself included: its operands and
+/// theirs, not through memory (a load's address, a call), 256 at most.
+fn made_of(function: &Function, value: ValueId) -> HashSet<ValueId> {
+    const MAX_MADE_OF: usize = 256;
+    let mut inside = HashSet::new();
+    let mut work = vec![value];
+    while let Some(id) = work.pop() {
+        if inside.len() >= MAX_MADE_OF || !inside.insert(id) {
+            continue;
+        }
+        match &function.value(id).op {
+            Op::Load { .. } | Op::Store { .. } | Op::Call(_) | Op::CallResult { .. } => {}
+            op => op.for_each_operand(|operand| {
+                if function.value(operand).class != Class::Mem {
+                    work.push(operand);
+                }
+            }),
+        }
+    }
+    inside
+}
+
+/// Whether an instruction reads `value` that is not one of `inside`
+/// ([`made_of`]): an operation, a branch on it, a call or jump through it,
+/// and with `arguments` a call or exit that lists it among its candidate
+/// arguments or observed registers (`calls::read_by_an_instruction`
+/// counts only the target).
+fn read_outside(
+    function: &Function,
+    value: ValueId,
+    inside: &HashSet<ValueId>,
+    arguments: bool,
+) -> bool {
+    let target = |site: &super::hir::CallSite| matches!(site.target, Target::Indirect { value: target } if target == value);
+    function.split_reads.contains(&value)
+        || function.blocks.iter().any(|block| {
+            block.body.iter().any(|&id| match &function.value(id).op {
+                _ if inside.contains(&id) => false,
+                Op::Phi { .. } => false,
+                Op::Call(site) if !arguments => target(site),
+                op => {
+                    let mut found = false;
+                    op.for_each_operand(|operand| found |= operand == value);
+                    found
+                }
+            }) || match &block.term {
+                Terminator::Return { .. } => false,
+                Terminator::TailCall { site, .. } if !arguments => target(site),
+                // What a jump out of the function observes is no read.
+                Terminator::IndirectJump { target, .. } if !arguments => *target == value,
+                Terminator::Unrecovered { .. } if !arguments => false,
+                term => {
+                    let mut found = false;
+                    term.for_each_operand(|operand| found |= operand == value);
+                    found
+                }
+            }
+        })
+}
+
+/// The lane a return shows of XMM0, where it shows the low `float` or
+/// `double` of a register whose other lanes hold what the function did not
+/// clear: a scalar operation writes only the low lane (`mulsd xmm0, k`), so
+/// `double f(double)` and `__m128d f(__m128d)` (the vector's upper lane
+/// handed on) compile alike, and the text shows the scalar alone. `None`
+/// where no return shows such a lane.
+pub(crate) fn low_lane_result(function: &Function) -> Option<super::calls::FloatLane> {
+    use super::calls::FloatLane;
+    function.blocks.iter().find_map(|block| {
+        let Terminator::Return { values, .. } = &block.term else {
+            return None;
+        };
+        let Some((RetLoc::Vector(var), _)) = returned_at(function, values) else {
+            return None;
+        };
+        let &(_, register) = values.iter().find(|(loc, _)| *loc == RetLoc::Vector(var))?;
+        let (_, lane) = shown_float_lane(function, register)?;
+        (lane != FloatLane::Register && upper_lanes_kept(function, register)).then_some(lane)
+    })
+}
+
+/// Whether the XMM register value `value` holds, on some path, a scalar
+/// written over the low lane of a register whose bits above it are not
+/// known to be zero.
+fn upper_lanes_kept(function: &Function, value: ValueId) -> bool {
+    // Whether the bits of `id` above the low `width` may be other than
+    // zero.
+    fn above(function: &Function, id: ValueId, width: u16, depth: u8) -> bool {
+        if depth > 8 {
+            return true;
+        }
+        match &function.value(id).op {
+            Op::Const(constant) => width >= 128 || constant.get() >> width != 0,
+            Op::Ext { signed: false, v } => function.value(*v).bits > width,
+            Op::Insert { lo: 0, into, v } => {
+                function.value(*v).bits > width || above(function, *into, width, depth + 1)
+            }
+            Op::Phi { inputs, .. } => inputs
+                .iter()
+                .any(|&(_, input)| input != id && above(function, input, width, depth + 1)),
+            _ => true,
+        }
+    }
+    let mut seen: Vec<ValueId> = Vec::new();
+    let mut work = vec![value];
+    while let Some(id) = work.pop() {
+        if seen.contains(&id) || seen.len() >= 64 {
+            continue;
+        }
+        seen.push(id);
+        match &function.value(id).op {
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            Op::Insert { lo: 0, into, v } if above(function, *into, function.value(*v).bits, 0) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Whether some source of `value`, through joins, is a load
@@ -1146,34 +1280,6 @@ fn loaded(function: &Function, op: &Op) -> bool {
         }
         _ => false,
     }
-}
-
-/// Whether an instruction other than `except` reads `value`
-/// (`calls::read_by_an_instruction`).
-fn read_by_another(function: &Function, value: ValueId, except: ValueId) -> bool {
-    function.split_reads.contains(&value)
-        || function.blocks.iter().any(|block| {
-            block.body.iter().any(|&id| {
-                if id == except {
-                    return false;
-                }
-                match &function.value(id).op {
-                    Op::Phi { .. } => false,
-                    op => {
-                        let mut found = false;
-                        op.for_each_operand(|operand| found |= operand == value);
-                        found
-                    }
-                }
-            }) || {
-                let mut found = false;
-                match &block.term {
-                    Terminator::Return { .. } => {}
-                    term => term.for_each_operand(|operand| found |= operand == value),
-                }
-                found
-            }
-        })
 }
 
 /// The value and lane a System V return shows for what XMM0 holds: the

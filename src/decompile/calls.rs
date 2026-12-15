@@ -1573,7 +1573,9 @@ pub(super) fn float_lane(function: &Function, value: ValueId) -> Option<(ValueId
 }
 
 /// [`held`] for an XMM argument register: a value the function moved
-/// there is set, also when it is what an earlier call returned.
+/// there is set, also when it is what an earlier call returned: the
+/// unknown a call left in another register (`float f = g(); h(p, f);`
+/// keeps XMM0 in XMM6 over a call and moves it to XMM1).
 fn float_held(function: &Function, arg: &Arg) -> Held {
     let ArgLoc::Register(var) = arg.loc;
     let mut seen: Vec<ValueId> = Vec::new();
@@ -1585,6 +1587,7 @@ fn float_held(function: &Function, arg: &Arg) -> Held {
         }
         seen.push(id);
         match &function.value(id).op {
+            Op::Unknown { var: source, .. } if *source != var && arg.written => result = Held::Set,
             Op::Unknown { .. } => return Held::Unknown,
             Op::LiveIn(same) if *same == var => {
                 if depth == 0 && arg.written {
@@ -1600,6 +1603,15 @@ fn float_held(function: &Function, arg: &Arg) -> Held {
         }
     }
     result
+}
+
+/// Whether the XMM argument register `arg` holds, as the function moved it
+/// there, what a call or an instruction the IR does not model left in
+/// another register.
+fn moved_unknown(function: &Function, arg: &Arg) -> bool {
+    let ArgLoc::Register(var) = arg.loc;
+    arg.written
+        && matches!(function.value(arg.value).op, Op::Unknown { var: source, .. } if source != var)
 }
 
 /// The XMM argument registers of a Microsoft x64 call (bit N for XMM N)
@@ -1886,7 +1898,11 @@ fn float_arguments<'a>(
                 }
                 _ => return None,
             }
-            let (value, lane) = float_lane(function, arg.value)?;
+            // A register moved from one a call left holds the whole
+            // register the callee returned: its width is the callee's.
+            let (value, lane) = float_lane(function, arg.value).or_else(|| {
+                moved_unknown(function, arg).then_some((arg.value, FloatLane::Register))
+            })?;
             let (value, lane) = against_read(arg, value, lane, reads, index);
             if reads >> super::callee_reads::FLOAT_READS_SHIFT & (1 << index) != 0
                 && reads & (1 << index) == 0
@@ -1896,9 +1912,16 @@ fn float_arguments<'a>(
             // A register that may be a temporary gives way to an integer
             // register the position has at all, also one that still holds
             // the function's entry value (`this` handed on to a method).
+            // An earlier call's result the function also works with (a
+            // pointer it loads through, copied on to another register) is
+            // no more put there for this call than any other value an
+            // instruction reads.
             let contended = match state.get(index).copied().flatten() {
                 Some((integer, Held::Set)) => {
-                    arg.spare || !leftover(function, integer.value, false)
+                    arg.spare
+                        || !(leftover(function, integer.value, false)
+                            || (matches!(function.value(integer.value).op, Op::CallResult { .. })
+                                && read_by_an_instruction(function, integer.value)))
                 }
                 Some(_) => arg.spare,
                 None => false,

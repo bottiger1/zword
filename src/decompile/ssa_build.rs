@@ -4973,7 +4973,20 @@ impl<'a> Builder<'a> {
                     matches!(&self.vars.list[usize::from(var)].variable,
                         Variable::Register { root } if root == proof.pair.registers()[1])
                 });
-            if lazy && matches!(loc, RetLoc::Live(_)) && !paired && !self.options.observe_all_exits
+            // At a Microsoft x64 jump out of the function, what an earlier
+            // call left in another register, moved into an XMM argument
+            // register, was put there for the function jumped to.
+            let moved = !self.float_sites.sysv
+                && !matches!(self.cfg.nodes[block].exit, NodeExit::Return)
+                && matches!(self.stacks[usize::from(var)].last(),
+                    Some(Reach::Lazy { var: source, .. }) if *source != var)
+                && matches!(&self.vars.list[usize::from(var)].variable,
+                    Variable::Register { root } if MICROSOFT_X64_FLOAT_ARGUMENTS.contains(&root.as_str()));
+            if lazy
+                && matches!(loc, RetLoc::Live(_))
+                && !paired
+                && !moved
+                && !self.options.observe_all_exits
             {
                 if let Some(reach @ Reach::Lazy { .. }) =
                     self.stacks[usize::from(var)].last().copied()
@@ -5452,6 +5465,18 @@ impl<'a> Builder<'a> {
             .iter()
             .map(|value| matches!(value.op, Op::Unknown { .. }))
             .collect();
+        // The register each unknown is of: one moved into another register
+        // (a call's XMM0 kept in XMM6, then moved to XMM1 for a later
+        // call) was put there by the function.
+        let unknown_of: Vec<Option<VarId>> = self
+            .function
+            .values
+            .iter()
+            .map(|value| match value.op {
+                Op::Unknown { var, .. } => Some(var),
+                _ => None,
+            })
+            .collect();
         let keep_all = self.options.observe_all_exits;
         let assumptions = &self.function.assumptions;
         for value in &mut self.function.values {
@@ -5486,15 +5511,20 @@ impl<'a> Builder<'a> {
                         .copied()
                         .unwrap_or(0);
                     let registers = site.convention.map_or(&[][..], float_argument_registers);
+                    let microsoft = site.convention == Some(CallConvention::MicrosoftX64);
                     let vars = &self.vars;
                     site.args.retain(|arg| {
                         let ArgLoc::Register(var) = arg.loc;
+                        let float = |root: &str| registers.iter().position(|name| *name == root);
                         !unknown[arg.value as usize]
                             || matches!(&vars.list[usize::from(var)].variable,
-                                Variable::Register { root } if registers
-                                    .iter()
-                                    .position(|name| name == root)
+                                Variable::Register { root } if float(root)
                                     .is_some_and(|index| handed & (1 << index) != 0))
+                            || (microsoft
+                                && arg.written
+                                && unknown_of[arg.value as usize].is_some_and(|of| of != var)
+                                && matches!(&vars.list[usize::from(var)].variable,
+                                    Variable::Register { root } if float(root).is_some()))
                     });
                 }
             }
@@ -5514,6 +5544,16 @@ impl<'a> Builder<'a> {
                     Variable::Register { root } if root == name)
             })
         };
+        // At a Microsoft x64 jump out of the function, what an earlier call
+        // left in another register, moved into an XMM argument register
+        // (`observed`), is handed on.
+        let sysv = self.float_sites.sysv;
+        let moved = |var: VarId, value: ValueId| {
+            !sysv
+                && unknown_of[value as usize].is_some_and(|of| of != var)
+                && matches!(&vars.list[usize::from(var)].variable,
+                    Variable::Register { root } if MICROSOFT_X64_FLOAT_ARGUMENTS.contains(&root.as_str()))
+        };
         for block in &mut self.function.blocks {
             let ret = matches!(block.term, Terminator::Return { .. });
             if let Terminator::Return { values, .. }
@@ -5524,7 +5564,9 @@ impl<'a> Builder<'a> {
                     keep_all
                         || !unknown[*value as usize]
                         || match loc {
-                            RetLoc::Live(var) => ret && paired(*var),
+                            RetLoc::Live(var) => {
+                                (ret && paired(*var)) || (!ret && moved(*var, *value))
+                            }
                             _ => true,
                         }
                 });
@@ -5962,7 +6004,14 @@ impl Sink for Builder<'_> {
             };
             let position = float_registers.iter().position(|name| name == root);
             let spare = position.is_some_and(|index| float_spare & (1 << index) != 0);
-            let value = if position.is_some_and(|index| handed & (1 << index) != 0) {
+            // What an earlier call left in another register, moved into
+            // this one (a call's XMM0 kept in XMM6, then moved to XMM1): the
+            // function put it there for the call.
+            let moved = convention == CallConvention::MicrosoftX64
+                && position.is_some()
+                && matches!(self.stacks[usize::from(var)].last(),
+                    Some(Reach::Lazy { var: source, .. }) if *source != var);
+            let value = if moved || position.is_some_and(|index| handed & (1 << index) != 0) {
                 Some(self.read(var)?)
             } else {
                 self.peek(var)?

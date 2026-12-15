@@ -7319,6 +7319,22 @@ impl Printer<'_> {
                     .to_owned(),
             );
         }
+        // A scalar written over XMM0's low lane, the other lanes kept: the
+        // code of a `__m128d` result (`__vectorcall`, an intrinsic) is that
+        // of a `double` one.
+        if self.summary.convention == Some(crate::ir::CallConvention::MicrosoftX64)
+            && let Some(lane) = emit::low_lane_result(self.function)
+        {
+            parts.push(
+                match lane {
+                    super::calls::FloatLane::Double => {
+                        "XMM0's result read as its low double; its upper lane is not shown"
+                    }
+                    _ => "XMM0's result read as its low float; its upper lanes are not shown",
+                }
+                .to_owned(),
+            );
+        }
         // A call of a function with no known prototype, under System V, as
         // the first call: XMM0 still holds what this function received, and
         // nothing says whether the call takes it.

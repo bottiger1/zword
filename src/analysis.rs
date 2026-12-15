@@ -2060,8 +2060,20 @@ fn annotate_callee_preserves(
     // the size `sub rsp, rax` subtracts after the call, and every other
     // volatile register this function names.
     let mut probes = BTreeMap::new();
+    // The Microsoft x64 stack-cookie check (`libid::is_msvc_x64_cookie_check`)
+    // changes nothing but RCX, which it rotates back, and the flags: a
+    // compiler calls it after the function's result is in place, so XMM0
+    // holds that result after the call as before it.
+    let mut cookie_checks = BTreeSet::new();
     if convention == CallConvention::MicrosoftX64 {
         for &target in &targets {
+            if crate::libid::is_msvc_x64_helper(
+                image,
+                target,
+                crate::libid::MsvcX64Helper::CookieCheck,
+            ) {
+                cookie_checks.insert(target);
+            }
             if [
                 crate::libid::MsvcX64Helper::StackProbe,
                 crate::libid::MsvcX64Helper::MingwStackProbe,
@@ -2122,6 +2134,12 @@ fn annotate_callee_preserves(
             }
         }
         written.insert(target, outputs);
+    }
+    for target in cookie_checks {
+        let registers = kept.entry(target).or_insert_with(Vec::new);
+        if !registers.iter().any(|root| root == "xmm0") {
+            registers.push("xmm0".to_owned());
+        }
     }
     use crate::callee_effects::{
         CALLEE_OVERWRITES_PRESERVED_WARNING_PREFIX, CALLEE_PRESERVES_WARNING_PREFIX,

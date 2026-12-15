@@ -231,15 +231,41 @@ fn callee_writes(
 /// Which values something other than a call's candidate argument list
 /// reads, directly or through phis. A candidate argument in an XMM
 /// register that the callee takes (`calls::callee_takes_float`, asked of
-/// `callees`) is read.
+/// `callees`), or that the function moved there from another register, is
+/// read.
 fn really_read(function: &Function, callees: Option<&dyn CalleeSource>) -> Vec<bool> {
     let count = function.values.len();
     let mut read = vec![false; count];
     // Phi inputs, propagated below.
     let mut phi_inputs: Vec<(ValueId, ValueId)> = Vec::new();
-    let mut mark = |operand: ValueId, read: &mut Vec<bool>| {
+    let mark = |operand: ValueId, read: &mut Vec<bool>| {
         if let Some(slot) = read.get_mut(operand as usize) {
             *slot = true;
+        }
+    };
+    // A candidate argument in an XMM register that the callee takes, or
+    // that the function moved there from another register.
+    let mark_float_arguments = |site: &super::hir::CallSite, read: &mut Vec<bool>| {
+        for arg in &site.args {
+            let super::hir::ArgLoc::Register(var) = arg.loc;
+            if !function.var_name(var).starts_with("xmm") {
+                continue;
+            }
+            // What an earlier call left in another register,
+            // moved into this one for the call: the function
+            // handed it on.
+            let moved = site.convention == Some(CallConvention::MicrosoftX64)
+                && arg.written
+                && matches!(function.value(arg.value).op,
+                            Op::Unknown { var: of, .. } if of != var);
+            if (moved
+                || callees.is_some_and(|callees| {
+                    super::calls::callee_takes_float(function, site, var, callees)
+                }))
+                && let Some(slot) = read.get_mut(arg.value as usize)
+            {
+                *slot = true;
+            }
         }
     };
     for (id, value) in function.values.iter().enumerate() {
@@ -252,16 +278,7 @@ fn really_read(function: &Function, callees: Option<&dyn CalleeSource>) -> Vec<b
                     mark(value, &mut read);
                 }
                 mark(site.mem, &mut read);
-                if let Some(callees) = callees {
-                    for arg in &site.args {
-                        let super::hir::ArgLoc::Register(var) = arg.loc;
-                        if function.var_name(var).starts_with("xmm")
-                            && super::calls::callee_takes_float(function, site, var, callees)
-                        {
-                            mark(arg.value, &mut read);
-                        }
-                    }
-                }
+                mark_float_arguments(site, &mut read);
             }
             op => op.for_each_operand(|operand| mark(operand, &mut read)),
         }
@@ -272,6 +289,7 @@ fn really_read(function: &Function, callees: Option<&dyn CalleeSource>) -> Vec<b
                 if let Target::Indirect { value } = site.target {
                     mark(value, &mut read);
                 }
+                mark_float_arguments(site, &mut read);
                 for &(_, value) in values {
                     mark(value, &mut read);
                 }
