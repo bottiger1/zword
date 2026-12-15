@@ -254,6 +254,16 @@ fn a_register_saved_only_to_be_restored_is_not_read() {
         ret(),
     ]);
     assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct, 0b100);
+    // A slot whose address goes to a callee may be read through it: push
+    // rsi; mov rdi, rsp; call; pop rsi reads RSI.
+    let ir = program(vec![
+        store(based("rsp", -8), read("rsi")),
+        write("rdi", add(read("rsp"), constant((-8i64) as u64))),
+        call(CallConvention::SysvAmd64, None),
+        write("rsi", load(based("rsp", -8))),
+        ret(),
+    ]);
+    assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct, 0b10);
     // A spill never reloaded is a read (an unused parameter at -O0).
     let ir = program(vec![store(based("rsp", -8), read("rdx")), ret()]);
     assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct, 0b100);

@@ -1021,8 +1021,8 @@ fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32, [u
 /// value at an exit (`push rdx` ... `mov rdx, [rbp - 0x30]; ret` of a
 /// function that preserves RDX for `__builtin_eh_return`; a return does
 /// not observe RDX, so the reload has no use). Such a store is no read of
-/// the register; a spill reloaded for any use, or never reloaded, still
-/// is.
+/// the register; a spill reloaded for any use, or never reloaded, or one
+/// whose address the function lets go of, still is.
 fn register_saves(
     function: &Function,
     convention: CallConvention,
@@ -1052,6 +1052,26 @@ fn register_saves(
     };
     let offsets = entry_offsets(function, sp);
     let offset_of = |addr: ValueId| offsets.get(addr as usize).copied().flatten();
+    // Frame addresses used as values (stored, passed to a call, handed on
+    // at an exit, anything but the address of an access or a step to
+    // another): what is at them may be read through the pointer.
+    let mut escaped: Vec<i64> = Vec::new();
+    let mut escape = |id: ValueId| {
+        if let Some(offset) = offset_of(id) {
+            escaped.push(offset);
+        }
+    };
+    for (id, value) in function.values.iter().enumerate() {
+        match &value.op {
+            Op::Load { .. } => {}
+            Op::Store { v, .. } => escape(*v),
+            Op::Bin(..) | Op::Phi { .. } if offset_of(id as ValueId).is_some() => {}
+            op => op.for_each_operand(&mut escape),
+        }
+    }
+    for block in &function.blocks {
+        block.term.for_each_operand(&mut escape);
+    }
     // Uses of each value, and those that are a register's value at an exit
     // (only ever as the same register).
     let mut uses = vec![0u32; function.values.len()];
@@ -1098,6 +1118,14 @@ fn register_saves(
             let Some(slot) = offset_of(*addr).filter(|offset| *offset < 0) else {
                 return false;
             };
+            // A slot whose address the function lets go of may be read
+            // through it (`push rsi; mov rdi, rsp; call g`).
+            if escaped
+                .iter()
+                .any(|&offset| (slot..slot + 8).contains(&offset))
+            {
+                return false;
+            }
             let mut restores = 0usize;
             for (id, value) in function.values.iter().enumerate() {
                 let Op::Load { addr, .. } = &value.op else {
