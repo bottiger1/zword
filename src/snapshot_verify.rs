@@ -334,6 +334,12 @@ pub fn record_verified(path: &Path, digest: &str, proven: SystemTime) {
     }
 }
 
+/// As [`record_verified`], for the open file `hashed` that was proven, with
+/// the record beside `path`.
+pub(crate) fn record_verified_from(path: &Path, hashed: &File, digest: &str, proven: SystemTime) {
+    record_verified_at(&record_path(path), hashed, digest, proven);
+}
+
 /// As [`record_verified`], for the open file `hashed` whose content was
 /// proven, with the record kept at `record_file` (beside the snapshot, or
 /// elsewhere for a file the store does not own, whose directory it must
@@ -484,7 +490,7 @@ pub fn matches(path: &Path, metadata: &Metadata, digest: &str) -> std::io::Resul
         && hex(&hasher.finalize()) == digest
         && stamp_path(path).is_ok_and(|named| stamp(&file).is_ok_and(|hashed| named == hashed));
     if ok {
-        record_verified_at(&record_path(path), &file, digest, proven);
+        record_verified_from(path, &file, digest, proven);
     }
     Ok(ok)
 }

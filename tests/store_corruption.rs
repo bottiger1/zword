@@ -1385,3 +1385,85 @@ fn a_directory_swapped_in_during_the_full_hash_is_not_vouched_for() -> Result<()
     }
     Ok(())
 }
+
+/// The same for an import of an input already in the store: the stored
+/// copy is hashed in full to prove it, and an object directory swapped in
+/// during that hash (its `input.bin` a damaged copy of the same size,
+/// settled) gets no record vouching for it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_directory_swapped_in_during_a_reimport_hash_is_not_vouched_for() -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    use std::time::{Duration, Instant, SystemTime};
+    let scratch = Scratch::new("swapped-reimport")?;
+    let source = scratch.0.join("sample.elf");
+    let symbols = vec![("entry".to_owned(), 0, 11), ("leaf".to_owned(), 12, 3)];
+    let mut bytes = corpus::elf64(62, &corpus::X86_64_CODE, &symbols, Vec::new(), false).bytes;
+    let damaged_at = bytes.len() as u64 + (32 << 20) + 12345;
+    bytes.extend((0..(128_usize << 20)).map(|i| (i * 7 + 3) as u8));
+    fs::write(&source, &bytes)?;
+    let intact = bytes[damaged_at as usize];
+    drop(bytes);
+    let root = scratch.0.join("store");
+    let id = store::snapshot_input(&source, &root, 1 << 30)?.binary_id;
+    let input = store::open_snapshot(&root, &id)?;
+    let object = input.parent().context("object directory")?.to_owned();
+    let mut record = input.clone().into_os_string();
+    record.push(".verify");
+    let byte_at = |path: &Path| -> Result<u8> {
+        let mut byte = [0_u8];
+        fs::File::open(path)?.read_exact_at(&mut byte, damaged_at)?;
+        Ok(byte[0])
+    };
+    // Until this process holds the stored input open: the proving hash.
+    let hashing = |target: &Path| {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(20) {
+            if fs::read_dir("/proc/self/fd").is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|entry| fs::read_link(entry.path()).is_ok_and(|link| link == target))
+            }) {
+                return;
+            }
+            std::thread::yield_now();
+        }
+    };
+    let old = SystemTime::now() - Duration::from_secs(600);
+    for round in 0..6_u64 {
+        let swap = object.with_file_name(format!("swap-{round}"));
+        fs::create_dir_all(&swap)?;
+        let copy = swap.join("input.bin");
+        fs::copy(&input, &copy)?;
+        make_writable(&copy)?;
+        let file = fs::File::options().write(true).open(&copy)?;
+        file.write_all_at(&[intact ^ 0x40], damaged_at)?;
+        file.set_modified(old)?;
+        drop(file);
+        std::thread::sleep(Duration::from_millis(2200));
+        let _ = fs::remove_file(&record);
+        let (from, store_root) = (source.clone(), root.clone());
+        let importing =
+            std::thread::spawn(move || store::snapshot_input(&from, &store_root, 1 << 30));
+        hashing(&input);
+        std::thread::sleep(Duration::from_millis(round * 10));
+        let aside = object.with_file_name(format!("aside-{round}"));
+        fs::rename(&object, &aside)?;
+        fs::rename(&swap, &object)?;
+        let _ = importing.join();
+        for _ in 0..2 {
+            if let Ok(path) = store::open_snapshot(&root, &id) {
+                assert_eq!(
+                    byte_at(&path)?,
+                    intact,
+                    "damaged input served (round {round})"
+                );
+            }
+        }
+        let gone = object.with_file_name(format!("gone-{round}"));
+        fs::rename(&object, &gone)?;
+        fs::rename(&aside, &object)?;
+        let _ = fs::remove_dir_all(&gone);
+    }
+    Ok(())
+}

@@ -719,11 +719,18 @@ fn snapshot_input_inner_from_file(
     let canonical_is_regular = fs::symlink_metadata(&canonical)
         .is_ok_and(|metadata| !is_redirect(&metadata) && metadata.is_file());
     let mut proven = sealed;
+    // The file an existing snapshot was proven from by a full hash.
+    let mut hashed: Option<File> = None;
     let (path, published) = if canonical.exists() {
         let hashed_from = SystemTime::now();
-        if canonical_is_regular && reusable_snapshot_matches(&canonical, size, &binary_id)? {
+        if let Some(file) = canonical_is_regular
+            .then(|| reusable_snapshot_matches(&canonical, size, &binary_id))
+            .transpose()?
+            .flatten()
+        {
             fs::remove_file(&temporary)?;
             proven = Some(hashed_from);
+            hashed = Some(file);
             (canonical, false)
         } else {
             // Preserve any concurrent readers of the damaged path and publish a
@@ -739,10 +746,14 @@ fn snapshot_input_inner_from_file(
                 let hashed_from = SystemTime::now();
                 let concurrent_is_regular = fs::symlink_metadata(&canonical)
                     .is_ok_and(|metadata| !is_redirect(&metadata) && metadata.is_file());
-                if concurrent_is_regular && reusable_snapshot_matches(&canonical, size, &binary_id)?
+                if let Some(file) = concurrent_is_regular
+                    .then(|| reusable_snapshot_matches(&canonical, size, &binary_id))
+                    .transpose()?
+                    .flatten()
                 {
                     fs::remove_file(&temporary)?;
                     proven = Some(hashed_from);
+                    hashed = Some(file);
                     (canonical, false)
                 } else {
                     let repaired = dir.join(format!("input-{}.bin", unique_suffix()?));
@@ -763,9 +774,14 @@ fn snapshot_input_inner_from_file(
         fs::set_permissions(&path, permissions)?;
     }
     // Record the proof (the hashed copy, or the full hash of the existing
-    // snapshot) for later opens.
-    if let Some(proven) = proven {
-        crate::snapshot_verify::record_verified(&path, &binary_id, proven);
+    // snapshot) for later opens: a full hash describes the file it read,
+    // never whatever the path names by now.
+    match (proven, &hashed) {
+        (Some(proven), Some(file)) => {
+            crate::snapshot_verify::record_verified_from(&path, file, &binary_id, proven);
+        }
+        (Some(proven), None) => crate::snapshot_verify::record_verified(&path, &binary_id, proven),
+        (None, _) => {}
     }
     if !crate::capsule::omit_draft_sync(&dir)
         && let Ok(directory) = File::open(&dir)
@@ -1638,18 +1654,20 @@ fn mac_same_file(opened: &File, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn reusable_snapshot_matches(path: &Path, size: u64, digest: &str) -> Result<bool> {
+/// The open file `path` names, when it has `size` bytes hashing to `digest`
+/// and the path still names it once hashed: the handle a verification
+/// record of the proof must describe.
+fn reusable_snapshot_matches(path: &Path, size: u64, digest: &str) -> Result<Option<File>> {
     #[cfg(target_os = "macos")]
-    {
-        let mut opened = mac_private_existing_file(path)?;
-        let matches = opened.metadata()?.len() == size && hash_open_file(&mut opened)? == digest;
-        mac_same_file(&opened, path)?;
-        Ok(matches)
-    }
+    let mut opened = mac_private_existing_file(path)?;
     #[cfg(not(target_os = "macos"))]
-    {
-        Ok(path.metadata()?.len() == size && hash_file(path)? == digest)
-    }
+    let mut opened = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let matches = opened.metadata()?.len() == size && hash_open_file(&mut opened)? == digest;
+    #[cfg(target_os = "macos")]
+    mac_same_file(&opened, path)?;
+    let still_named = crate::snapshot_verify::stamp_path(path)
+        .is_ok_and(|named| crate::snapshot_verify::stamp(&opened).is_ok_and(|held| named == held));
+    Ok((matches && still_named).then_some(opened))
 }
 
 /// Create one directory of a store unless it exists, and refuse a link, a

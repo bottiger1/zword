@@ -389,6 +389,10 @@ pub(crate) fn resolve_member(descriptor: &Path, id: &str) -> Result<Option<PathB
             "changed since it was selected: its SHA-256 is now {digest}"
         )));
     }
+    // The path must still name the file that was hashed.
+    if snapshot_verify::stamp_path(&path).ok() != Some(snapshot_verify::stamp(&file)?) {
+        return Err(stale("changed while it was hashed".to_owned()));
+    }
     snapshot_verify::record_verified_at(&verify, &file, &id, proven);
     Ok(Some(path))
 }
