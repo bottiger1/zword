@@ -936,6 +936,14 @@ def translate(text, proto, target, index, protos, syms, renames=None, types=None
     notes = set()
     if EXTENDED_ARGUMENTS in text:
         notes.add("assumes_extended_arguments")
+    if target == "windows":
+        # Windows is LLP64: a C `long` zword prints (a prototype's, an
+        # `_Interlocked` intrinsic's cast) is 32 bits there; the harness
+        # compiles for x86-64 Linux, where it is 64 (the replay's rule).
+        llp64 = zt.zword_llp64_longs(text)
+        if zt.strip_comments(llp64) != zt.strip_comments(text):
+            notes.add("llp64_longs")
+        text = llp64
     lines = text.splitlines()
     head_i = next((i for i, l in enumerate(lines) if HEADER.match(l)), None)
     if head_i is None:
