@@ -840,6 +840,32 @@ fn reads_save(
             _ => reloaded(stored),
         }
     };
+    // The register's entry value: as it was entered with, or, through the
+    // joins of a jump back to the function's own entry, the slot's value
+    // restored on the way there (a self tail jump pops its saves and pushes
+    // them again: the written-back value of the slot, unchanged).
+    let entry_value = |stored: ValueId| {
+        let mut work = vec![stored];
+        let mut seen: Vec<ValueId> = Vec::new();
+        let mut entered = false;
+        while let Some(id) = work.pop() {
+            if seen.contains(&id) {
+                continue;
+            }
+            if seen.len() >= 64 {
+                return false;
+            }
+            seen.push(id);
+            match function.value(id).op {
+                Op::LiveIn(same) if same == var => entered = true,
+                Op::Phi { ref inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+                Op::Load { addr: from, .. }
+                    if offset(from) == Some(slot) && function.value(id).bits == bits => {}
+                _ => return false,
+            }
+        }
+        entered
+    };
     let mut pending = vec![mem];
     let mut seen = vec![false; function.values.len()];
     let mut visited = 0_usize;
@@ -860,9 +886,7 @@ fn reads_save(
                 };
                 let stored = function.value(*v);
                 let stop = start.saturating_add(i64::from(stored.bits.div_ceil(8)).max(1));
-                if save == Some(id)
-                    || (start == slot && stored.bits == bits && stored.op == Op::LiveIn(var))
-                {
+                if save == Some(id) || (start == slot && stored.bits == bits && entry_value(*v)) {
                     continue;
                 }
                 if stop > slot && start < end && !own(start, *v) {

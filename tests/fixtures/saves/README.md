@@ -13,3 +13,6 @@ is reproducible.
 - `lea_add`, `lea_store`, `lea_fence`: the return address through
   `[rdx - 16]` after `lea rdx, [rsp + 16]`, changed, overwritten, and
   written back unchanged.
+- `self_jump`: a self tail jump pops its saves, jumps back to its own entry
+  and pushes them again: the slots keep the entry values, and no register
+  is left changed.

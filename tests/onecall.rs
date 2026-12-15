@@ -10919,7 +10919,7 @@ fn an_overwritten_save_and_a_changed_preserved_register_are_shown() {
             .unwrap_or_else(|| panic!("saves.so: no row {address}"))
     };
     // over_save, over_save_fence
-    for address in ["0x13a0", "0x13b0"] {
+    for address in ["0x13d0", "0x13e0"] {
         let row = row(address);
         assert_eq!(row.1, "complete", "{address}: {}", row.2);
         assert!(
@@ -10931,20 +10931,26 @@ fn an_overwritten_save_and_a_changed_preserved_register_are_shown() {
         assert!(row.2.contains("; // rbp = "), "{address}: {}", row.2);
     }
     // kept_save
-    let kept = row("0x13d0");
+    let kept = row("0x1400");
     assert_eq!(kept.1, "complete", "{}", kept.2);
     assert!(kept.2.contains("saves of rbx not shown"), "{}", kept.2);
     assert!(!kept.2.contains("// rbx"), "{}", kept.2);
     // clobber_rbp
-    let clobber = row("0x13e0");
+    let clobber = row("0x1410");
     assert_eq!(clobber.1, "complete", "{}", clobber.2);
     assert!(clobber.2.contains("; // rbp = rdi"), "{}", clobber.2);
     // pop_over_return, lea_add, lea_store
-    for address in ["0x13f0", "0x1400", "0x1410"] {
+    for address in ["0x1420", "0x1430", "0x1440"] {
         let row = row(address);
         assert_eq!(row.1, "partial", "{address}: {}", row.2);
     }
     // lea_fence
-    let fence = row("0x1420");
+    let fence = row("0x1450");
     assert_eq!(fence.1, "complete", "{}", fence.2);
+    // self_jump: the pushes after the jump back to the entry write the
+    // entry values back; no register is listed as left changed.
+    let again = row("0x1460");
+    assert_eq!(again.1, "complete", "{}", again.2);
+    assert!(!again.2.contains("// rbx"), "{}", again.2);
+    assert!(!again.2.contains("rbp = "), "{}", again.2);
 }

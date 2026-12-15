@@ -71,3 +71,24 @@ FN lea_fence
     lock or qword ptr [rdx - 16], 0
     mov eax, edi
     ret
+
+# A self tail jump: the saves are popped, the function jumps back to its
+# own entry and pushes them again. The slots hold the entry values each
+# time: nothing is left changed.
+FN self_jump
+.Lself_jump_entry:
+    push rbx
+    push rbp
+    mov ebx, edi
+    lea ebp, [rdi + 1]
+    cmp edi, 10
+    jge 1f
+    add edi, 3
+    pop rbp
+    pop rbx
+    jmp .Lself_jump_entry
+1:
+    lea eax, [rbx + rbp]
+    pop rbp
+    pop rbx
+    ret
