@@ -3465,12 +3465,12 @@ fn a_variadic_prologue_says_what_al_holds() {
     const CLAUSE: &str = "the function is variadic: AL, `(uint8_t)rax` at entry, holds an upper \
                           bound on the number of vector registers its caller passes arguments in";
     for (dir, file, variadic, plain) in [
-        // vfsum saves XMM0..XMM7; vsum (va_arg of long only) and fixed
-        // save none.
+        // vfsum saves XMM0..XMM7 and vnamed, whose XMM0 is named,
+        // XMM1..XMM7; vsum (va_arg of long only) and fixed save none.
         (
             "variadic",
             "va.so",
-            &["0x1090"][..],
+            &["0x1090", "0x1150"][..],
             &["0x1000", "0x1140"][..],
         ),
         (
@@ -3478,6 +3478,15 @@ fn a_variadic_prologue_says_what_al_holds() {
             "stack.so",
             &["0x19f0"][..],
             &["0x1900"][..],
+        ),
+        // Branches on AL before a store of XMM0 that no save area holds:
+        // an AL the function set itself (`setp al`), a flag in entry AL,
+        // EAX compared with a count.
+        (
+            "variadic",
+            "notva.so",
+            &[][..],
+            &["0x1000", "0x101e", "0x1027"][..],
         ),
     ] {
         let bytes = fs::read(

@@ -480,20 +480,106 @@ fn float_reads(function: &Function, used: &[bool], ignored: &[ValueId]) -> u8 {
 }
 
 /// Whether `function` opens with the register save area of a System V
-/// variadic function: it stores the entry value of an XMM register in a
-/// block that only a branch on AL enters ([`al_gated_vector_stores`]).
-/// AL is then what the convention passes a variadic function there.
+/// variadic function: a branch on AL as the caller left it, the low byte
+/// of RAX's entry value and nothing else (`test al, al`), alone enters a
+/// block that stores the entry values of XMM0 (or of the first XMM
+/// register after the named float parameters) to XMM7, each 16 bytes
+/// above the one before, in its own frame. AL is then what the convention passes
+/// a variadic function there. An AL the function wrote itself (`setp al`)
+/// or a store of one XMM register elsewhere is no such prologue.
 pub(crate) fn variadic_prologue(function: &Function) -> bool {
-    let stored: Vec<(ValueId, ValueId)> = function
-        .blocks
-        .iter()
-        .flat_map(|block| &block.body)
-        .filter_map(|&id| match function.values.get(id as usize)?.op {
-            Op::Store { v, .. } => Some((id, v)),
+    let var = |root: &str| {
+        function.vars.iter().position(
+            |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
+        )
+    };
+    let (Some(rax), Some(sp)) = (var("rax"), var("rsp")) else {
+        return false;
+    };
+    let entry_al = |id: ValueId| {
+        let value = function.value(id);
+        value.bits == 8
+            && matches!(value.op, Op::Extract { lo: 0, v }
+                if matches!(function.value(v).op, Op::LiveIn(var) if usize::from(var) == rax))
+    };
+    // Whether `cond` is computed from entry AL and constants alone.
+    let on_entry_al = |cond: ValueId| {
+        let mut pending = vec![(cond, 0u8)];
+        let mut seen = false;
+        while let Some((id, depth)) = pending.pop() {
+            if entry_al(id) {
+                seen = true;
+                continue;
+            }
+            let op = &function.value(id).op;
+            if matches!(op, Op::Const(_)) {
+                continue;
+            }
+            if depth >= 6 || matches!(op, Op::Phi { .. } | Op::Load { .. } | Op::LiveIn(_)) {
+                return false;
+            }
+            let mut leaves = 0;
+            op.for_each_operand(|operand| {
+                leaves += 1;
+                pending.push((operand, depth + 1));
+            });
+            if leaves == 0 {
+                return false;
+            }
+        }
+        seen
+    };
+    // The XMM register whose entry value (or its low part) `value` is.
+    let entry_xmm = |value: ValueId| {
+        let value = match function.value(value).op {
+            Op::Extract { lo: 0, v } => v,
+            _ => value,
+        };
+        match function.value(value).op {
+            Op::LiveIn(var) => match &function.vars.get(usize::from(var))?.variable {
+                Variable::Register { root } => root
+                    .strip_prefix("xmm")
+                    .and_then(|index| index.parse::<i64>().ok())
+                    .filter(|index| (0..8).contains(index)),
+                _ => None,
+            },
             _ => None,
-        })
-        .collect();
-    !al_gated_vector_stores(function, &stored).is_empty()
+        }
+    };
+    function.blocks.iter().any(|block| {
+        let [pred] = block.preds.as_slice() else {
+            return false;
+        };
+        if !matches!(function.blocks.get(*pred as usize).map(|pred| &pred.term),
+            Some(Terminator::Branch { cond, .. }) if on_entry_al(*cond))
+        {
+            return false;
+        }
+        // Register index to the slot it is stored at, less 16 per index.
+        let mut base = None;
+        let mut saved = 0u8;
+        for &id in &block.body {
+            let Op::Store { addr, v, .. } = function.value(id).op else {
+                continue;
+            };
+            let Some(index) = entry_xmm(v) else {
+                continue;
+            };
+            let Some(offset) =
+                super::calls::entry_stack_offset(function, addr, sp as super::hir::VarId)
+            else {
+                return false;
+            };
+            let start = offset - 16 * index;
+            if *base.get_or_insert(start) != start {
+                return false;
+            }
+            saved |= 1 << index;
+        }
+        // Those from the first an unnamed argument may be in (XMM0 when
+        // no named parameter is a float) to XMM7.
+        saved != 0 && saved == 0xff << saved.trailing_zeros()
+    })
 }
 
 /// The stores among `stored` (store, stored value) that a System V

@@ -20,3 +20,13 @@ N double vfsum(int n, ...) {
     return s;
 }
 N long fixed(long a, long b) { return a * 3 + b; }
+/* A named float parameter in XMM0: the save area starts at XMM1. */
+N double vnamed(double first, int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    double s = first;
+    for (int i = 0; i < n; i++)
+        s += va_arg(ap, double);
+    va_end(ap);
+    return s;
+}
