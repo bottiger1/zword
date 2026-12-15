@@ -24,3 +24,7 @@ Review probes: `probes.S` (as `probes.so`): `e2` pushes RSI and hands the
 slot's address to `g_ptr2`, which reads RSI through it, so the push is no
 save; `k_13` reads RDI and RDX, `k_2` only RSI. `gap.c` (as `gap.so`, gcc
 -O2): `hG(a, b, c)` reads `a` and `c`; `c2` hands RSI and RDX on.
+
+Round 2: `e4` pushes RDX and RSI and passes the lower slot's address, so
+the callee reads both; its callers take RSI and RDX. `e5` passes a
+scratch slot below the pushed RDX: RSI is a marked gap, RDX is read.

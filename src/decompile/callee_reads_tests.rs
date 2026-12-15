@@ -264,6 +264,48 @@ fn a_register_saved_only_to_be_restored_is_not_read() {
         ret(),
     ]);
     assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct, 0b10);
+    // A pointer below a pushed slot reaches it too: push rdx; push rsi;
+    // mov rdi, rsp; call; pop rsi; pop rdx reads both.
+    let ir = program(vec![
+        store(based("rsp", -8), read("rdx")),
+        store(based("rsp", -16), read("rsi")),
+        write("rdi", add(read("rsp"), constant((-16i64) as u64))),
+        call(CallConvention::SysvAmd64, None),
+        write("rsi", load(based("rsp", -16))),
+        write("rdx", load(based("rsp", -8))),
+        ret(),
+    ]);
+    assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct, 0b110);
+    // A buffer below the saves is another object: its address reaching a
+    // save is no C (libgcc's unwinder pushes RDX and RAX and hands out
+    // its context's address).
+    let ir = program(vec![
+        store(based("rsp", -8), read("rdx")),
+        store(based("rsp", -0x40), constant(0)),
+        write("rdi", add(read("rsp"), constant((-0x40i64) as u64))),
+        call(CallConvention::SysvAmd64, None),
+        write("rdx", load(based("rsp", -8))),
+        ret(),
+    ]);
+    assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct & 0b100, 0);
+    // Nor do the flags of the `sub rsp, N` below the saves hand their
+    // block's base on (libgcc's unwinder: push rdx; push rax; sub rsp).
+    let ir = program(vec![
+        store(based("rsp", -8), read("rdx")),
+        store(based("rsp", -16), read("rax")),
+        Effect::Flags {
+            op: crate::ir::BinaryOp::Subtract,
+            rule: crate::ir::FlagRule::X86Subtract,
+            left: add(read("rsp"), constant((-16i64) as u64)),
+            right: constant(0x100),
+            bits: 64,
+        },
+        write("rdi", add(read("rsp"), constant((-0x110i64) as u64))),
+        call(CallConvention::SysvAmd64, None),
+        write("rdx", load(based("rsp", -8))),
+        ret(),
+    ]);
+    assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct & 0b100, 0);
     // A spill never reloaded is a read (an unused parameter at -O0).
     let ir = program(vec![store(based("rsp", -8), read("rdx")), ret()]);
     assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct, 0b100);

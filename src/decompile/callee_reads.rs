@@ -1061,17 +1061,75 @@ fn register_saves(
             escaped.push(offset);
         }
     };
+    // The stack pointer a call or an exit carries as itself is no pointer
+    // handed on; the same value in an argument register is.
+    let is_sp = |var: super::hir::VarId| usize::from(var) == sp;
+    let site_escapes = |site: &super::hir::CallSite, escape: &mut dyn FnMut(ValueId)| {
+        if let Target::Indirect { value } = site.target {
+            escape(value);
+        }
+        for arg in &site.args {
+            let ArgLoc::Register(var) = arg.loc;
+            if !is_sp(var) {
+                escape(arg.value);
+            }
+        }
+        site.stack.iter().for_each(|&value| escape(value));
+    };
     for (id, value) in function.values.iter().enumerate() {
         match &value.op {
             Op::Load { .. } => {}
             Op::Store { v, .. } => escape(*v),
             Op::Bin(..) | Op::Phi { .. } if offset_of(id as ValueId).is_some() => {}
+            Op::Call(site) => site_escapes(site, &mut escape),
+            // The flags of `sub rsp, N` compare the address; they hand
+            // nothing on.
+            Op::Flags { .. } => {}
             op => op.for_each_operand(&mut escape),
         }
     }
     for block in &function.blocks {
-        block.term.for_each_operand(&mut escape);
+        let values = match &block.term {
+            Terminator::Return { values, target, .. } => {
+                target.iter().for_each(|&value| escape(value));
+                values
+            }
+            Terminator::TailCall { site, values } => {
+                site_escapes(site, &mut escape);
+                values
+            }
+            Terminator::IndirectJump { target, values, .. } => {
+                escape(*target);
+                values
+            }
+            Terminator::Unrecovered { values, .. } => values,
+            term => {
+                term.for_each_operand(&mut escape);
+                continue;
+            }
+        };
+        for &(loc, value) in values {
+            if !is_sp(loc.var()) {
+                escape(value);
+            }
+        }
     }
+    // The slots that hold a register's entry value, whole: a block of
+    // saves.
+    let pushed: Vec<i64> = function
+        .values
+        .iter()
+        .filter_map(|value| match value.op {
+            Op::Store { addr, v, .. }
+                if function.values.get(v as usize).is_some_and(|stored| {
+                    stored.bits == 64 && matches!(stored.op, Op::LiveIn(_))
+                }) =>
+            {
+                offset_of(addr).filter(|offset| *offset < 0)
+            }
+            _ => None,
+        })
+        .collect();
     // Uses of each value, and those that are a register's value at an exit
     // (only ever as the same register).
     let mut uses = vec![0u32; function.values.len()];
@@ -1118,12 +1176,24 @@ fn register_saves(
             let Some(slot) = offset_of(*addr).filter(|offset| *offset < 0) else {
                 return false;
             };
-            // A slot whose address the function lets go of may be read
-            // through it (`push rsi; mov rdi, rsp; call g`).
-            if escaped
-                .iter()
-                .any(|&offset| (slot..slot + 8).contains(&offset))
-            {
+            // A slot that a frame address the function lets go of may
+            // reach is read through it: one pointing into the slot (`push
+            // rsi; mov rdi, rsp; call g`), or one below it with only
+            // register saves between: the base of a block of pushes
+            // (`push rdx; push rsi; mov rdi, rsp`) or a slot just below
+            // them (`push rdx; sub rsp, 8; mov rdi, rsp`). A pointer to a
+            // larger object further down (a buffer below the saves)
+            // reaching a save is no C, so it is not counted: libgcc's
+            // unwinder hands out such pointers with RDX and RAX pushed.
+            // Not the stack pointer as itself.
+            if escaped.iter().any(|&offset| {
+                (slot..slot + 8).contains(&offset)
+                    || (offset < slot
+                        && (slot - offset) % 8 == 0
+                        && (offset + 8..slot)
+                            .step_by(8)
+                            .all(|below| pushed.contains(&below)))
+            }) {
                 return false;
             }
             let mut restores = 0usize;

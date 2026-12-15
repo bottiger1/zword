@@ -75,3 +75,63 @@ c_k_2:
  add rax, 1
  ret
 .size c_k_2, .-c_k_2
+# Review round 2: e4 pushes RDX and RSI and passes the lower slot's
+# address; g_ptr3 reads both words. e5 passes a scratch slot below RDX.
+.intel_syntax noprefix
+.text
+.globl g_ptr3
+.type g_ptr3, @function
+g_ptr3:
+ mov rax, [rdi]
+ add rax, [rdi+8]
+ ret
+.size g_ptr3, .-g_ptr3
+# e4: push rdx; push rsi; rdi = rsp (&rsi slot); g reads rsi and rdx through it.
+.globl e4
+.type e4, @function
+e4:
+ push rbx
+ mov rbx, [rdi]
+ push rdx
+ push rsi
+ mov rdi, rsp
+ call g_ptr3
+ pop rsi
+ pop rdx
+ add rax, rbx
+ pop rbx
+ ret
+.size e4, .-e4
+.globl c_e4
+.type c_e4, @function
+c_e4:
+ add rdi, 1
+ call e4
+ add rax, 1
+ ret
+.size c_e4, .-c_e4
+# e5: the slot address escapes through a lea with an offset below the slot (rdi = rsp - 8 + 8 via a base 8 lower).
+.globl e5
+.type e5, @function
+e5:
+ push rbx
+ mov rbx, [rdi]
+ push rdx
+ sub rsp, 8
+ mov rdi, rsp
+ mov qword ptr [rsp], 7
+ call g_ptr3
+ add rsp, 8
+ pop rdx
+ add rax, rbx
+ pop rbx
+ ret
+.size e5, .-e5
+.globl c_e5
+.type c_e5, @function
+c_e5:
+ add rdi, 1
+ call e5
+ add rax, 1
+ ret
+.size c_e5, .-c_e5
