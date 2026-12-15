@@ -10462,6 +10462,39 @@ fn a_partial_write_over_a_register_the_convention_passes_nothing_in_keeps_no_ent
     assert!(!report.contains("read as 0"), "{report}");
 }
 
+/// `tests/fixtures/entry_merge/sysv.so` (see its README): a mask of the
+/// entry RAX or R11 that nothing combines with a written field is a read
+/// of the entry value, not a partial write: the text keeps the read (a
+/// System V variadic function's AL count, an index) and states no clause.
+/// Before, `mask_only` returned 0 and `mask_index` returned `rdi`.
+#[test]
+fn an_entry_value_read_through_a_mask_alone_keeps_its_read() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/entry_merge");
+    let cold = Cold::new(
+        "onecall-entry-merge-mask",
+        &fs::read(dir.join("sysv.so")).unwrap(),
+    );
+    let rows = sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let text_of = |name: &str| {
+        rows.iter()
+            .map(|(_, _, text, _)| text.as_str())
+            .find(|text| text.contains(&format!(" {name}(")))
+            .unwrap_or_else(|| panic!("{name}: {rows:?}"))
+            .to_owned()
+    };
+    for (name, register, wrong) in [
+        ("mask_only", "rax", "return 0;"),
+        ("mask_index", "rax", "return rdi;"),
+        ("mask_r11", "r11", "return *(uint64_t*)rdi;"),
+    ] {
+        let text = text_of(name);
+        assert!(!text.contains("read as 0"), "{text}");
+        assert!(!text.contains(wrong), "{text}");
+        let body = &text[text.find(&format!(" {name}(")).unwrap()..];
+        assert!(body.contains(register), "{text}");
+    }
+}
+
 #[test]
 fn a_register_zeroed_by_xor_on_many_paths_is_zero_on_each() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/zero_idiom");

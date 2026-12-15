@@ -1,6 +1,7 @@
 # Synthetic names only, nothing from the reference images.
 # System V: a partial write over RAX before a return, the same after a
-# variadic prologue's test of AL, and AL written for a variadic call.
+# variadic prologue's test of AL, AL written for a variadic call, and the
+# entry RAX or R11 read through a mask alone.
     .intel_syntax noprefix
     .text
 
@@ -33,5 +34,28 @@ report:                        # AL set for a variadic call it makes
     pop rbx
     ret
     .size report, . - report
+
+    .globl mask_only
+    .type mask_only, @function
+mask_only:                     # the entry AL through a 64-bit mask, returned
+    and rax, 0xff
+    ret
+    .size mask_only, . - mask_only
+
+    .globl mask_index
+    .type mask_index, @function
+mask_index:                    # the entry AL masked and used as an index
+    and rax, 0xff
+    lea rax, [rdi + rax*8]
+    ret
+    .size mask_index, . - mask_index
+
+    .globl mask_r11
+    .type mask_r11, @function
+mask_r11:                      # R11 masked and used as an index
+    and r11, 0xf
+    mov rax, qword ptr [rdi + r11*8]
+    ret
+    .size mask_r11, . - mask_r11
 
     .section .note.GNU-stack,"",@progbits

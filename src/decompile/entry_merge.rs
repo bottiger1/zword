@@ -10,9 +10,11 @@
 //! line (`Function::entry_merges`).
 //!
 //! Only an entry value every reader of which keeps bits around a partial
-//! write (the value an `Insert` writes into, a mask with a constant) is
-//! read as 0. One the text returns, passes to a call, compares, stores or
-//! joins with another value stays as it is. A register merged into a call's
+//! write (the value an `Insert` writes into, a mask clearing a low byte or
+//! word whose result is combined with another value) is read as 0. A mask
+//! read alone, `rax & 0xff`, reads the entry value. One the text returns,
+//! passes to a call, compares, stores or joins with another value stays as
+//! it is. A register merged into a call's
 //! argument is left whole too: at a System V variadic call AL is the
 //! number of vector registers the call uses. A routine whose entry state
 //! the code before it left (a part of another function, a landing pad's
@@ -85,12 +87,47 @@ pub fn run(function: &mut Function, convention: Option<CallConvention>) -> bool 
             }
         }
     }
-    let is_constant = |id: ValueId| matches!(function.values[id as usize].op, Op::Const(_));
-    // Whether `reader` keeps bits of `entry` around a partial write.
+    let constant = |id: ValueId| match function.values[id as usize].op {
+        Op::Const(value) => Some(value.get()),
+        _ => None,
+    };
+    // A mask that clears a low field of 8 or 16 bits and keeps the rest.
+    let clears_low_field = |mask: u128, bits: u16| {
+        let all = if bits >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << bits) - 1
+        };
+        [8u32, 16]
+            .iter()
+            .any(|&field| mask & all == all & !((1u128 << field) - 1))
+    };
+    // Whether `reader` keeps bits of `entry` around a partial write: an
+    // `Insert` of another value into it, or a mask that clears a low field
+    // of it whose result every reader combines (`|`) with another value,
+    // the field the code writes. A mask read alone (`rax & 0xff`) is a
+    // read of the entry value.
     let merges = |reader: ValueId, entry: ValueId| match function.values[reader as usize].op {
         Op::Insert { into, v, .. } => into == entry && v != entry,
         Op::Bin(BinaryOp::And, a, b) => {
-            (a == entry && is_constant(b)) || (b == entry && is_constant(a))
+            let mask = if a == entry {
+                constant(b)
+            } else if b == entry {
+                constant(a)
+            } else {
+                None
+            };
+            mask.is_some_and(|mask| clears_low_field(mask, function.values[reader as usize].bits))
+                && !ended[reader as usize]
+                && !passed[reader as usize]
+                && !readers[reader as usize].is_empty()
+                && readers[reader as usize].iter().all(|&combined| {
+                    matches!(
+                        function.values[combined as usize].op,
+                        Op::Bin(BinaryOp::Or, x, y)
+                            if (x == reader) != (y == reader) && x != entry && y != entry
+                    )
+                })
         }
         _ => false,
     };
