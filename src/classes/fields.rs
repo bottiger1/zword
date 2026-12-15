@@ -1491,6 +1491,9 @@ struct Family {
     loaded: Mutex<(TypesKey, HashMap<usize, Option<Loaded>>)>,
     shown: Mutex<(TypesKey, HashMap<usize, Arc<Layout>>)>,
     layouts: Mutex<HashMap<usize, Slot<Option<Arc<Layout>>>>>,
+    /// The classes [`class_header`] considers, in its order
+    /// ([`Family::header_order`]).
+    header: OnceLock<(Vec<usize>, HashSet<usize>)>,
 }
 
 fn slot<T>(map: &Mutex<HashMap<usize, Slot<T>>>, class: usize) -> Slot<T> {
@@ -1618,6 +1621,7 @@ fn family(
         loaded: Mutex::default(),
         shown: Mutex::default(),
         layouts: Mutex::default(),
+        header: OnceLock::new(),
     });
     if known.len() >= MAX_FAMILIES {
         known.remove(0);
@@ -1776,6 +1780,49 @@ impl Family {
                         .iter()
                         .all(|other| *other == candidate || below.contains(other))
             })
+    }
+
+    /// The classes [`class_header`] considers, and the same as a set:
+    /// those with methods and their bases, bases first (depth-first, the
+    /// order of the model within one level).
+    fn header_order(&self) -> &(Vec<usize>, HashSet<usize>) {
+        self.header.get_or_init(|| {
+            let model = &self.model;
+            let mut order: Vec<usize> = Vec::new();
+            let mut state = vec![0u8; model.classes.len()];
+            let mut roots: Vec<usize> = self.methods.keys().copied().collect();
+            roots.sort_unstable();
+            for root in roots {
+                let mut work = vec![(root, false, 0usize)];
+                while let Some((class, done, depth)) = work.pop() {
+                    if done {
+                        state[class] = 2;
+                        order.push(class);
+                        continue;
+                    }
+                    if state[class] != 0 {
+                        continue;
+                    }
+                    state[class] = 1;
+                    work.push((class, true, depth));
+                    if depth >= MAX_DEPTH {
+                        continue;
+                    }
+                    let bases: Vec<usize> = model.classes[class]
+                        .bases
+                        .iter()
+                        .filter(|base| base.direct)
+                        .filter_map(|base| base.class)
+                        .filter(|&base| state[base] == 0)
+                        .collect();
+                    for base in bases.into_iter().rev() {
+                        work.push((base, false, depth + 1));
+                    }
+                }
+            }
+            let set = order.iter().copied().collect();
+            (order, set)
+        })
     }
 
     /// The code of `class`'s methods: what its own tables hold and what
@@ -2269,14 +2316,27 @@ fn names(text: &str, name: &str) -> bool {
     })
 }
 
-/// The structure name the layer gives `class` (`Class_<name>`).
-pub(crate) fn struct_name(
+/// The structure the classes header ([`class_header`]) defines for
+/// `class` (`Class_<name>`), or why it defines none: `Err(Some(name))`
+/// where the loaded type `name` gives its layout, `Err(None)` where the
+/// header lays out no structure for it. `None` without a class family.
+pub(crate) fn header_struct(
     session: &Session<'_>,
     index: &FunctionIndex,
     model: &Arc<ClassModel>,
     class: usize,
-) -> Option<String> {
-    family(session, index, model)?.names.get(class).cloned()
+) -> Option<Result<String, Option<String>>> {
+    let family = family(session, index, model)?;
+    if !family.header_order().1.contains(&class) {
+        return Some(Err(None));
+    }
+    if let Some(Loaded::Fits(known)) = class_loaded(session, &family, class) {
+        return Some(Err(Some(known.name)));
+    }
+    if shown_layout(session, &family, class).is_none() {
+        return Some(Err(None));
+    }
+    Some(family.names.get(class).cloned().ok_or(None))
 }
 
 /// The register [`apply`] shows as `this` of a class in the function at
@@ -3973,44 +4033,10 @@ pub(crate) fn class_header(session: &Session<'_>) -> Option<Vec<String>> {
         return None;
     }
     let family = family(session, index.as_ref(), &model)?;
-    // Classes with methods, and their bases; bases first (depth-first,
-    // the order of the model within one level).
-    let mut order: Vec<usize> = Vec::new();
-    let mut state = vec![0u8; model.classes.len()];
-    let mut roots: Vec<usize> = family.methods.keys().copied().collect();
-    roots.sort_unstable();
-    for root in roots {
-        let mut work = vec![(root, false, 0usize)];
-        while let Some((class, done, depth)) = work.pop() {
-            if done {
-                state[class] = 2;
-                order.push(class);
-                continue;
-            }
-            if state[class] != 0 {
-                continue;
-            }
-            state[class] = 1;
-            work.push((class, true, depth));
-            if depth >= MAX_DEPTH {
-                continue;
-            }
-            let bases: Vec<usize> = model.classes[class]
-                .bases
-                .iter()
-                .filter(|base| base.direct)
-                .filter_map(|base| base.class)
-                .filter(|&base| state[base] == 0)
-                .collect();
-            for base in bases.into_iter().rev() {
-                work.push((base, false, depth + 1));
-            }
-        }
-    }
     let mut structs = BTreeSet::new();
     let mut bodies = Vec::new();
     let mut vectors = false;
-    for class in order {
+    for &class in &family.header_order().0 {
         let loaded = class_loaded(session, &family, class);
         if let Some(Loaded::Fits(_)) = &loaded {
             bodies.push(String::new());

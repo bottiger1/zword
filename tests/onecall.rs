@@ -8290,6 +8290,51 @@ fn a_pdb_type_of_an_anonymous_class_is_tied_by_its_member_addresses() {
     );
 }
 
+/// `tests/fixtures/class_anon` (see its README), `anon_pqr.dll`: a method
+/// of a class the PDB's type lays out still gets its inferred `this`, but
+/// the classes header defines no structure for that class, so the comment
+/// names the class and the loaded type rather than a structure. Every
+/// structure a `this` comment names is one the header defines.
+#[test]
+fn every_this_comment_names_a_structure_the_classes_header_defines() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_anon");
+    let bytes = fs::read(dir.join("anon_pqr.dll")).unwrap();
+    let cold = Cold::new("onecall-class-anon-pdb-this", &bytes);
+    let store = cold.store("store");
+    let pdb = dir.join("anon_pqr.pdb");
+    ok(&store, &["import", cold.path.as_str()]);
+    let loaded = ok(
+        &store,
+        &["types-load", &cold.binary_id, pdb.to_str().unwrap()],
+    );
+    assert_ne!(loaded["status"], "failed", "{loaded}");
+    let rows = sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+    let mut laid_out = 0;
+    for (_, _, text, _) in &rows {
+        for line in text.lines().map(str::trim_start) {
+            let Some(rest) = line.strip_prefix("// this: ") else {
+                continue;
+            };
+            let name = rest.split(' ').next().unwrap();
+            if name.starts_with("Class_") {
+                assert!(
+                    header.contains(&format!("struct {name} {{\n")),
+                    "{line}: {header}"
+                );
+            }
+            if line.contains("; the loaded type `anonymous-namespace'::Cell") {
+                assert!(
+                    line.starts_with("// this: `anonymous namespace'::Cell inferred ("),
+                    "{line}"
+                );
+                laid_out += 1;
+            }
+        }
+    }
+    assert!(laid_out > 0, "{rows:?}");
+}
+
 /// `tests/fixtures/class_anon` (see its README), `anon_fold.dll`: two
 /// anonymous-namespace Cells whose `take` the linker folded into one body,
 /// and two Nodes, one's non-virtual `peek` folded with the other's virtual

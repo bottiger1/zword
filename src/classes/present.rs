@@ -2252,10 +2252,22 @@ fn declaration_classes(
             }
             (Some(_), Some(_)) => "; other code, data or a symbol refers to it too",
         };
-        inferred_line =
-            super::fields::struct_name(session, &index, &model, class).map(|struct_name| {
-                format!("// this: {struct_name} inferred ({shown}: {reason}{open})")
-            });
+        // The structure is named only where the classes header defines it.
+        inferred_line = super::fields::header_struct(session, &index, &model, class).map(
+            |defined| match defined {
+                Ok(struct_name) => {
+                    format!("// this: {struct_name} inferred ({shown}: {reason}{open})")
+                }
+                Err(Some(loaded)) => format!(
+                    "// this: {shown} inferred ({reason}{open}; the loaded type {loaded} gives \
+                     its layout)"
+                ),
+                Err(None) => format!(
+                    "// this: {shown} inferred ({reason}{open}; no structure is laid out for \
+                     it)"
+                ),
+            },
+        );
         notes.insert(
             1,
             (
