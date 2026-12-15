@@ -10661,3 +10661,39 @@ fn registers_handed_on_past_a_gap_or_through_a_pushed_slot_are_arguments() {
     let text = text(&gap, "c2");
     assert!(text.contains("hG(rdi + 1, /*?*/ rsi, rdx)"), "{text}");
 }
+
+/// `tests/fixtures/msvariadic` review probes (see its README): a fixed
+/// function spilled as MSVC /Od spills, handing `&b` to a callee, is no
+/// variadic one: its callers take the registers they received. The
+/// printf shape, whose format is read from RCX, still is.
+#[test]
+fn a_fixed_function_handing_on_a_spilled_parameter_s_address_is_not_variadic() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/msvariadic/probes.dll"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-msvariadic-probes", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    let text = |name: &str| {
+        rows.iter()
+            .find(|row| {
+                row.2.lines().any(|line| {
+                    !line.starts_with(' ')
+                        && line.contains(&format!(" {name}("))
+                        && line.ends_with('{')
+                })
+            })
+            .unwrap_or_else(|| panic!("no {name}"))
+            .2
+            .clone()
+    };
+    for (name, call) in [
+        ("c_ref", "mv_ref(1, rdx, r8, r9)"),
+        ("c_ref3", "mv_ref3(1, rdx, r8, r9)"),
+        ("c_over", "mv_over(1, rdx, r8, r9)"),
+        ("c_printf", "mv_printf(1)"),
+    ] {
+        let text = text(name);
+        assert!(text.contains(call), "{text}");
+    }
+}

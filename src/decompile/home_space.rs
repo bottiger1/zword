@@ -110,6 +110,125 @@ pub fn parameter_homes(function: &Function, sp: VarId) -> Homes {
     homes
 }
 
+/// The spills of a Microsoft x64 variadic function's variable arguments
+/// to the home space for `va_start`.
+#[derive(Debug, Default, Clone)]
+pub struct VariadicSpills {
+    /// The spills, which the text leaves out.
+    pub stores: Vec<ValueId>,
+    /// The registers spilled, in slot order.
+    pub registers: Vec<String>,
+}
+
+/// The home-slot spills of `function` (Microsoft x64, entry stack pointer
+/// `sp`) that only hand its variable arguments to `va_start`: the address
+/// of RDX's or R8's home slot is used as a value (stored, passed to a
+/// call, handed on at an exit), that slot and every one above it hold
+/// only a 64-bit spill of their own register's entry value, nothing loads
+/// any of them at a fixed offset, so every later access goes through the
+/// pointer, and the register just below the first, the last named
+/// parameter, is read for its value from the register itself. Those
+/// registers are what a caller passes or not; the spills are no evidence
+/// of a parameter.
+///
+/// `&b` of a fixed parameter looks the same where the function spills the
+/// parameters above `b` too: an MSVC /Od build spills every parameter and
+/// reads each from its slot, so its last named parameter is not read from
+/// the register. Without that read, with the pointer at R9's slot (one
+/// spill: `&d`), or with any slot also stored otherwise, every spill stays
+/// a read.
+pub fn variadic_spills(function: &Function, sp: VarId) -> VariadicSpills {
+    const HOME: i64 = 8;
+    const SLOT: i64 = 8;
+    let end = HOME + SLOT * HOME_REGISTERS.len() as i64;
+    let (accesses, mut let_go) = frame_uses(function, sp);
+    // A home address handed on at an exit (a tail call's argument).
+    for block in &function.blocks {
+        block.term.for_each_operand(|operand| {
+            if let Some(offset) = entry_stack_offset(function, operand, sp)
+                && !matches!(function.value(operand).op, Op::LiveIn(_))
+            {
+                let_go.push(offset);
+            }
+        });
+    }
+    let Some(first) = let_go
+        .iter()
+        .copied()
+        .filter(|offset| (HOME..end).contains(offset))
+        .min()
+        .filter(|offset| matches!(offset, 0x10 | 0x18))
+    else {
+        return VariadicSpills::default();
+    };
+    // The last named parameter is read from its register: its entry value
+    // has a use besides a store of it to its own home slot.
+    let named = HOME_REGISTERS[((first - HOME) / SLOT) as usize - 1];
+    let named_slot = first - SLOT;
+    let read_by_value = function.values.iter().enumerate().any(|(id, value)| {
+        matches!(value.op, Op::LiveIn(var) if is_register(function, var, named))
+            && used_besides_spill(function, id as ValueId, sp, named_slot)
+    });
+    if !read_by_value {
+        return VariadicSpills::default();
+    }
+    // Nothing reads the area at a fixed offset.
+    if accesses
+        .iter()
+        .any(|&(offset, bytes, _, store)| !store && offset < end && first < offset + bytes)
+    {
+        return VariadicSpills::default();
+    }
+    let mut spills = VariadicSpills::default();
+    let mut slot = first;
+    while slot < end {
+        let root = HOME_REGISTERS[((slot - HOME) / SLOT) as usize];
+        let stores: Vec<ValueId> = accesses
+            .iter()
+            .filter(|&&(offset, bytes, _, store)| {
+                store && offset < slot + SLOT && slot < offset + bytes
+            })
+            .map(|access| access.2)
+            .collect();
+        // One spill of the slot's own register, whole.
+        let own = |id: ValueId| {
+            let Op::Store { addr, v, .. } = function.value(id).op else {
+                return false;
+            };
+            entry_stack_offset(function, addr, sp) == Some(slot)
+                && function.value(v).bits == 64
+                && matches!(function.value(v).op, Op::LiveIn(var) if is_register(function, var, root))
+        };
+        if stores.is_empty() || !stores.iter().all(|&id| own(id)) {
+            return VariadicSpills::default();
+        }
+        spills.stores.extend(stores);
+        spills.registers.push(root.to_owned());
+        slot += SLOT;
+    }
+    spills
+}
+
+/// Whether `id` has a use besides a store of it at entry offset `slot`.
+fn used_besides_spill(function: &Function, id: ValueId, sp: VarId, slot: i64) -> bool {
+    let mut used = false;
+    for value in &function.values {
+        if let Op::Store { addr, v, mem_in } = value.op
+            && v == id
+            && addr != id
+            && mem_in != id
+            && entry_stack_offset(function, addr, sp) == Some(slot)
+        {
+            continue;
+        }
+        value.op.for_each_operand(|operand| used |= operand == id);
+    }
+    for block in &function.blocks {
+        block.term.for_each_operand(|operand| used |= operand == id);
+    }
+    used
+}
+
 /// An access of the frame: its offset from the entry stack pointer, its
 /// bytes, the load or store, and whether it is a store.
 type Access = (i64, i64, ValueId, bool);

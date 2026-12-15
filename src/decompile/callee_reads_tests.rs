@@ -242,31 +242,41 @@ fn a_microsoft_variadic_prologue_spilling_its_variable_arguments_is_not_a_read_o
     // printf(fmt, ...) as MSVC compiles it: RDX, R8 and R9 spilled to
     // their home slots, va_start's pointer (entry RSP + 0x10) stored to a
     // local, the format in RCX read. The variable arguments are not.
-    let spills = |rest: Vec<Effect>, va: i64| {
+    let spills = |named: Vec<Effect>, rest: Vec<Effect>, va: i64| {
         let mut effects = vec![
             store(based("rsp", 0x10), read("rdx")),
             store(based("rsp", 0x18), read("r8")),
             store(based("rsp", 0x20), read("r9")),
             store(based("rsp", -8), add(read("rsp"), constant(va as u64))),
-            write("rax", load(based("rcx", 0))),
         ];
+        effects.extend(named);
         effects.extend(rest);
         effects.push(ret());
         program(effects)
     };
-    assert_eq!(
-        reads(&spills(vec![], 0x10), CallConvention::MicrosoftX64).direct,
-        0b1
-    );
-    // vprintf-style f(buf, fmt, ...): va_start at R8's slot; RDX's spill
-    // below it stays a read.
-    assert_eq!(
-        reads(&spills(vec![], 0x18), CallConvention::MicrosoftX64).direct,
-        0b11
-    );
+    let format = || vec![write("rax", load(based("rcx", 0)))];
+    let ms = CallConvention::MicrosoftX64;
+    assert_eq!(reads(&spills(format(), vec![], 0x10), ms).direct, 0b1);
+    // vsnprintf-style f(buf, fmt, ...): va_start at R8's slot, the format
+    // in RDX read from the register; RDX's spill below stays a read.
+    let both = vec![write("rax", add(load(based("rcx", 0)), read("rdx")))];
+    assert_eq!(reads(&spills(both, vec![], 0x18), ms).direct, 0b11);
     // A slot also loaded at its fixed offset is a parameter after all.
-    let direct = spills(vec![write("rdx", load(based("rsp", 0x20)))], 0x10);
-    assert_eq!(reads(&direct, CallConvention::MicrosoftX64).direct, 0b1111);
+    let direct = spills(format(), vec![write("rdx", load(based("rsp", 0x20)))], 0x10);
+    assert_eq!(reads(&direct, ms).direct, 0b1111);
+    // &b of a fixed f(a, b, c, d) spilled as MSVC /Od does: RCX, the
+    // parameter below the pointer, is not read from its register, so
+    // nothing shows a variadic function.
+    assert_eq!(reads(&spills(vec![], vec![], 0x10), ms).direct, 0b1110);
+    // The pointer at R9's slot (`&d`): one spill is no evidence.
+    let last = vec![write("rax", add(read("rcx"), read("r8")))];
+    assert_eq!(reads(&spills(last, vec![], 0x20), ms).direct, 0b1111);
+    // A slot also stored with another value holds no spilled argument.
+    let over = vec![store(based("rsp", 0x18), constant(0))];
+    assert_eq!(
+        reads(&spills(format(), over, 0x10), ms).direct & 0b1110,
+        0b1110
+    );
     // No address escapes: the spills are reads.
     let ir = program(vec![
         store(based("rsp", 0x10), read("rdx")),
@@ -274,7 +284,7 @@ fn a_microsoft_variadic_prologue_spilling_its_variable_arguments_is_not_a_read_o
         store(based("rsp", 0x20), read("r9")),
         ret(),
     ]);
-    assert_eq!(reads(&ir, CallConvention::MicrosoftX64).direct, 0b1110);
+    assert_eq!(reads(&ir, ms).direct, 0b1110);
 }
 
 #[test]
