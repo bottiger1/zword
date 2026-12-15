@@ -185,19 +185,7 @@ pub fn summarize(
                 continue;
             };
             let entry = entry as ValueId;
-            let mut other = false;
-            for (id, value) in function.values.iter().enumerate() {
-                if !variadic.stores.contains(&(id as ValueId)) {
-                    value
-                        .op
-                        .for_each_operand(|operand| other |= operand == entry);
-                }
-            }
-            for block in &function.blocks {
-                block
-                    .term
-                    .for_each_operand(|operand| other |= operand == entry);
-            }
+            let other = super::home_space::computed_with(function, entry, &variadic.stores);
             if !other && let Some(flag) = used.get_mut(entry as usize) {
                 *flag = false;
             }
