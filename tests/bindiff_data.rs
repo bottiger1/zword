@@ -1437,6 +1437,35 @@ fn a_name_several_functions_carry_is_neither_recorded_nor_used_to_leave_rows_out
 }
 
 #[test]
+fn a_pair_in_a_row_that_changes_a_register_too_is_counted_as_partly_explained() {
+    let scratch = Scratch::new("bindiff-data-shifts-mix");
+    let store = scratch.0.join("store");
+    let (base, new) = (fixture("shifts_mix_base.so"), fixture("shifts_mix_new.so"));
+    let reply = zword(&store, &["diff", &base, &new, "--view", "shifts"]);
+    assert_eq!(reply["operand_pairs_read"], 3, "{reply}");
+    // g_reg stores another register and nothing else: in no row.
+    assert_eq!(reply["operand_pairs_unexplained"], 1, "{reply}");
+    assert_eq!(
+        reply["unexplained_examples"][0]["old"]["name"], "g_reg",
+        "{reply}"
+    );
+    // g_mix's constant grows by one (a row) and it stores another
+    // register (no row); g_one's constant alone grows.
+    let mix = reply["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"))
+        .iter()
+        .find(|row| row["kind"] == "immediate" && row["delta"] == "0x1")
+        .unwrap_or_else(|| panic!("{reply}"));
+    assert_eq!(mix["examples"][0]["old"]["name"], "g_mix", "{reply}");
+    assert_eq!(reply["operand_pairs_partly_explained"], 1, "{reply}");
+    assert_eq!(
+        reply["partly_explained_examples"][0]["old"]["name"], "g_mix",
+        "{reply}"
+    );
+}
+
+#[test]
 fn a_shift_is_found_whichever_encoding_its_operand_has_and_the_rest_is_counted() {
     let scratch = Scratch::new("bindiff-data-shifts-encoding");
     let store = scratch.0.join("store");

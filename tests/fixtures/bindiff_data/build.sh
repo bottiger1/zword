@@ -131,3 +131,7 @@ done
 for e in base new; do D=""; [ $e = new ] && D="-DEDIT_new"
   gcc -O2 -fPIC -shared -fcf-protection=none -Wl,--build-id=none $D -o shifts_enc_$e.so shifts_enc.c
 done
+# shifts_mix.c: pairs in a row that change a register too (gcc).
+for e in base new; do D=""; [ $e = new ] && D="-DEDIT_new"
+  gcc -O2 -fPIC -shared -fcf-protection=none -Wl,--build-id=none $D -o shifts_mix_$e.so shifts_mix.c
+done

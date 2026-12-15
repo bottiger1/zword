@@ -113,20 +113,25 @@ fn at_width(value: i64, bits: u32) -> i64 {
 }
 
 /// The operands that differ between two instructions of the same shape,
-/// as (kind, old value, new minus old).
-fn moved(old: &Instruction, new: &Instruction) -> Vec<(Kind, i64, i64)> {
+/// as (kind, old value, new minus old), and whether they also differ in
+/// what no shift describes: the mnemonic, an operand's kind or width, a
+/// register, or a memory operand's base, index, scale or size. Branch
+/// targets and addresses relative to the instruction or absolute are not
+/// compared: they move with the code and its data.
+fn moved(old: &Instruction, new: &Instruction) -> (Vec<(Kind, i64, i64)>, bool) {
     if old.mnemonic() != new.mnemonic() || old.op_count() != new.op_count() {
-        return Vec::new();
+        return (Vec::new(), true);
     }
     let mut out = Vec::new();
+    let mut other = false;
     for operand in 0..old.op_count() {
         let (left, right) = (old.op_kind(operand), new.op_kind(operand));
         // Two immediates used at one width compare by value, whichever
         // encoding each has (`cmp rdi, 100` takes a byte, `cmp rdi, 200`
         // four); the change is taken at that width too.
-        if let (Some(bits), Some(other)) = (immediate_bits(left), immediate_bits(right)) {
-            if bits != other {
-                return Vec::new();
+        if let (Some(bits), Some(width)) = (immediate_bits(left), immediate_bits(right)) {
+            if bits != width {
+                return (Vec::new(), true);
             }
             let (from, to) = (
                 signed_immediate(old, operand, bits),
@@ -138,15 +143,20 @@ fn moved(old: &Instruction, new: &Instruction) -> Vec<(Kind, i64, i64)> {
             continue;
         }
         if left != right {
-            return Vec::new();
+            return (Vec::new(), true);
         }
-        if left == OpKind::Memory {
-            if old.is_ip_rel_memory_operand()
-                || old.memory_base() != new.memory_base()
+        if left == OpKind::Register {
+            other |= old.op_register(operand) != new.op_register(operand);
+        } else if left == OpKind::Memory {
+            if old.is_ip_rel_memory_operand() || old.memory_base() == Register::None {
+                continue;
+            }
+            if old.memory_base() != new.memory_base()
                 || old.memory_index() != new.memory_index()
                 || old.memory_index_scale() != new.memory_index_scale()
-                || old.memory_base() == Register::None
+                || old.memory_size() != new.memory_size()
             {
+                other = true;
                 continue;
             }
             let (from, to) = (
@@ -168,7 +178,7 @@ fn moved(old: &Instruction, new: &Instruction) -> Vec<(Kind, i64, i64)> {
             }
         }
     }
-    out
+    (out, other)
 }
 
 /// One row per shift, with the pair indexes it names as examples.
@@ -179,9 +189,11 @@ pub(crate) struct Found {
     pub rows: Rows,
     /// Pairs whose instructions were compared.
     pub read: usize,
-    /// Pairs read whose operand changes are in no row (registers,
-    /// branch targets, addresses relative to the instruction), by index.
+    /// Pairs read that are in no row, by index.
     pub unexplained: Vec<u32>,
+    /// Pairs in a row that also differ in what no row describes (see
+    /// [`moved`]), by index.
+    pub partly_explained: Vec<u32>,
 }
 
 /// The shifts among `pairs` (changed pairs, by index), most pairs first:
@@ -200,6 +212,7 @@ pub(crate) fn shifts(
     let mut table: BTreeMap<(Kind, i64), Moved> = BTreeMap::new();
     let mut read = 0;
     let mut unexplained = Vec::new();
+    let mut partly_explained = Vec::new();
     for (at, pair) in pairs {
         if pair.changes & change::OPERANDS == 0 {
             continue;
@@ -215,8 +228,11 @@ pub(crate) fn shifts(
         }
         read += 1;
         let mut seen: BTreeSet<(Kind, i64)> = BTreeSet::new();
+        let mut other = false;
         for (old, new) in left.iter().zip(&right) {
-            for (kind, from, delta) in moved(old, new) {
+            let (changes, differs) = moved(old, new);
+            other |= differs;
+            for (kind, from, delta) in changes {
                 let entry = table.entry((kind, delta)).or_default();
                 entry.instructions += 1;
                 entry.low = Some(entry.low.map_or(from, |low| low.min(from)));
@@ -228,6 +244,8 @@ pub(crate) fn shifts(
         }
         if seen.is_empty() {
             unexplained.push(*at);
+        } else if other {
+            partly_explained.push(*at);
         }
     }
     let mut rows: Vec<((Kind, i64), Moved)> = table.into_iter().collect();
@@ -266,5 +284,6 @@ pub(crate) fn shifts(
         rows,
         read,
         unexplained,
+        partly_explained,
     })
 }
