@@ -4350,6 +4350,8 @@ pub(crate) fn native(
                 } else {
                     let stats =
                         super::entry_direction::run_and_simplify(&mut function, &options, stats);
+                    let stats =
+                        super::insert_demand::run_and_simplify(&mut function, &options, stats);
                     super::entry_merge::run_and_simplify(
                         &mut function,
                         entry_convention,

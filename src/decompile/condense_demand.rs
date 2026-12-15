@@ -52,10 +52,6 @@ fn low_fill(demand: u128) -> u128 {
 /// Replace every unknown and entry value of which no bit is demanded by
 /// zero. Returns whether anything changed.
 pub fn run(function: &mut Function) -> bool {
-    let count = function.values.len();
-    // Every value, placed or not, takes part: a value nothing reads only
-    // adds demand, which keeps an unknown, never removes one.
-    let all: Vec<ValueId> = (0..count as ValueId).collect();
     if !function
         .values
         .iter()
@@ -63,6 +59,33 @@ pub fn run(function: &mut Function) -> bool {
     {
         return false;
     }
+    // Not settled within the bound: change nothing.
+    let Some(demand) = demands(function, &[]) else {
+        return false;
+    };
+    let mut replaced = false;
+    for (id, value) in function.values.iter_mut().enumerate() {
+        if matches!(value.op, Op::Unknown { .. } | Op::LiveIn(_))
+            && value.class == Class::Int
+            && demand[id] == 0
+            && value.uses > 0
+        {
+            value.op = Op::constant(0);
+            replaced = true;
+        }
+    }
+    replaced
+}
+
+/// The bits of every value its readers demand, by value, starting from
+/// nothing demanded and only growing; `None` where the demand has not
+/// settled within [`MAX_ROUNDS`]. Exits, and the values of `whole`,
+/// observe their values whole.
+pub(crate) fn demands(function: &Function, whole: &[ValueId]) -> Option<Vec<u128>> {
+    let count = function.values.len();
+    // Every value, placed or not, takes part: a value nothing reads only
+    // adds demand, never removes any.
+    let all: Vec<ValueId> = (0..count as ValueId).collect();
     let mut demand = vec![0u128; count];
     let bits = |id: ValueId| function.values[id as usize].bits;
     let constant = |id: ValueId| match function.values[id as usize].op {
@@ -76,6 +99,11 @@ pub fn run(function: &mut Function) -> bool {
         *slot |= wanted;
         *slot != before
     };
+    for &id in whole {
+        if (id as usize) < count {
+            add(&mut demand, id, u128::MAX);
+        }
+    }
     // Exits observe their values whole.
     for block in &function.blocks {
         block.term.for_each_operand(|operand| {
@@ -177,21 +205,8 @@ pub fn run(function: &mut Function) -> bool {
             }
         }
         if !changed {
-            let mut replaced = false;
-            for &id in &all {
-                let value = &mut function.values[id as usize];
-                if matches!(value.op, Op::Unknown { .. } | Op::LiveIn(_))
-                    && value.class == Class::Int
-                    && demand[id as usize] == 0
-                    && value.uses > 0
-                {
-                    value.op = Op::constant(0);
-                    replaced = true;
-                }
-            }
-            return replaced;
+            return Some(demand);
         }
     }
-    // Not settled within the bound: change nothing.
-    false
+    None
 }

@@ -60,6 +60,7 @@ mod guesses_tests;
 pub mod hir;
 pub mod home_space;
 pub mod inferred_types;
+pub(crate) mod insert_demand;
 pub mod library_types;
 pub mod limits;
 pub mod listing;
