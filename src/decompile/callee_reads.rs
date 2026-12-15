@@ -1348,7 +1348,7 @@ fn reads_entry_memory(
 /// The offset from the entry stack pointer of each value that is one: the
 /// entry value of `sp`, a constant added to or subtracted from one, or a
 /// join of equal ones.
-fn entry_offsets(function: &Function, sp: usize) -> Vec<Option<i64>> {
+pub(super) fn entry_offsets(function: &Function, sp: usize) -> Vec<Option<i64>> {
     /// Passes over the values; a join waits for its inputs.
     const MAX_PASSES: usize = 8;
     let mut offsets: Vec<Option<i64>> = vec![None; function.values.len()];

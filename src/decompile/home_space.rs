@@ -141,21 +141,34 @@ pub fn variadic_spills(function: &Function, sp: VarId) -> VariadicSpills {
     const HOME: i64 = 8;
     const SLOT: i64 = 8;
     let end = HOME + SLOT * HOME_REGISTERS.len() as i64;
-    let (accesses, mut let_go) = frame_uses(function, sp);
-    // A home address handed on at an exit (a tail call's argument).
+    // Offsets from the entry stack pointer, through any chain of
+    // adjustments (a prologue's `sub rsp` included).
+    let offsets = super::callee_reads::entry_offsets(function, usize::from(sp));
+    let offset_of = |id: ValueId| offsets.get(id as usize).copied().flatten();
+    // The home addresses used as a value: an operand of anything but a
+    // load's or store's address or an offset computed from it (a call's
+    // operands included, whether or not its arguments are known yet), or
+    // handed on at an exit.
+    let mut let_go: Vec<i64> = Vec::new();
+    let mut escape = |id: ValueId| {
+        if let Some(offset) = offset_of(id).filter(|offset| (HOME..end).contains(offset)) {
+            let_go.push(offset);
+        }
+    };
+    for (id, value) in function.values.iter().enumerate() {
+        match &value.op {
+            Op::Load { .. } => {}
+            Op::Store { v, .. } => escape(*v),
+            Op::Bin(..) | Op::Phi { .. } if offset_of(id as ValueId).is_some() => {}
+            op => op.for_each_operand(&mut escape),
+        }
+    }
     for block in &function.blocks {
-        block.term.for_each_operand(|operand| {
-            if let Some(offset) = entry_stack_offset(function, operand, sp)
-                && !matches!(function.value(operand).op, Op::LiveIn(_))
-            {
-                let_go.push(offset);
-            }
-        });
+        block.term.for_each_operand(&mut escape);
     }
     let Some(first) = let_go
         .iter()
         .copied()
-        .filter(|offset| (HOME..end).contains(offset))
         .min()
         .filter(|offset| matches!(offset, 0x10 | 0x18))
     else {
@@ -165,41 +178,64 @@ pub fn variadic_spills(function: &Function, sp: VarId) -> VariadicSpills {
     // has a use besides a store of it to its own home slot.
     let named = HOME_REGISTERS[((first - HOME) / SLOT) as usize - 1];
     let named_slot = first - SLOT;
+    let spill_of = |store: &Op, id: ValueId, slot: i64| {
+        matches!(*store, Op::Store { addr, v, mem_in }
+            if v == id && addr != id && mem_in != id && offset_of(addr) == Some(slot))
+    };
     let read_by_value = function.values.iter().enumerate().any(|(id, value)| {
-        matches!(value.op, Op::LiveIn(var) if is_register(function, var, named))
-            && used_besides_spill(function, id as ValueId, sp, named_slot)
+        let id = id as ValueId;
+        if !matches!(value.op, Op::LiveIn(var) if is_register(function, var, named)) {
+            return false;
+        }
+        let mut used = false;
+        for value in &function.values {
+            if !spill_of(&value.op, id, named_slot) {
+                value.op.for_each_operand(|operand| used |= operand == id);
+            }
+        }
+        for block in &function.blocks {
+            block.term.for_each_operand(|operand| used |= operand == id);
+        }
+        used
     });
     if !read_by_value {
         return VariadicSpills::default();
     }
     // Nothing reads the area at a fixed offset.
-    if accesses
-        .iter()
-        .any(|&(offset, bytes, _, store)| !store && offset < end && first < offset + bytes)
-    {
+    let loads_area = function.values.iter().any(|value| {
+        matches!(value.op, Op::Load { addr, .. }
+        if offset_of(addr).is_some_and(|offset| {
+            offset < end && first < offset + i64::from(value.bits.div_ceil(8))
+        }))
+    });
+    if loads_area {
         return VariadicSpills::default();
     }
     let mut spills = VariadicSpills::default();
     let mut slot = first;
     while slot < end {
         let root = HOME_REGISTERS[((slot - HOME) / SLOT) as usize];
-        let stores: Vec<ValueId> = accesses
-            .iter()
-            .filter(|&&(offset, bytes, _, store)| {
-                store && offset < slot + SLOT && slot < offset + bytes
-            })
-            .map(|access| access.2)
-            .collect();
-        // One spill of the slot's own register, whole.
-        let own = |id: ValueId| {
-            let Op::Store { addr, v, .. } = function.value(id).op else {
-                return false;
+        let mut stores: Vec<ValueId> = Vec::new();
+        for (id, value) in function.values.iter().enumerate() {
+            let Op::Store { addr, v, .. } = value.op else {
+                continue;
             };
-            entry_stack_offset(function, addr, sp) == Some(slot)
-                && function.value(v).bits == 64
-                && matches!(function.value(v).op, Op::LiveIn(var) if is_register(function, var, root))
-        };
-        if stores.is_empty() || !stores.iter().all(|&id| own(id)) {
+            let Some(offset) = offset_of(addr) else {
+                continue;
+            };
+            let bytes = i64::from(function.value(v).bits.div_ceil(8));
+            if offset < slot + SLOT && slot < offset + bytes {
+                // One spill of the slot's own register, whole.
+                let own = offset == slot
+                    && function.value(v).bits == 64
+                    && matches!(function.value(v).op, Op::LiveIn(var) if is_register(function, var, root));
+                if !own {
+                    return VariadicSpills::default();
+                }
+                stores.push(id as ValueId);
+            }
+        }
+        if stores.is_empty() {
             return VariadicSpills::default();
         }
         spills.stores.extend(stores);
@@ -207,26 +243,6 @@ pub fn variadic_spills(function: &Function, sp: VarId) -> VariadicSpills {
         slot += SLOT;
     }
     spills
-}
-
-/// Whether `id` has a use besides a store of it at entry offset `slot`.
-fn used_besides_spill(function: &Function, id: ValueId, sp: VarId, slot: i64) -> bool {
-    let mut used = false;
-    for value in &function.values {
-        if let Op::Store { addr, v, mem_in } = value.op
-            && v == id
-            && addr != id
-            && mem_in != id
-            && entry_stack_offset(function, addr, sp) == Some(slot)
-        {
-            continue;
-        }
-        value.op.for_each_operand(|operand| used |= operand == id);
-    }
-    for block in &function.blocks {
-        block.term.for_each_operand(|operand| used |= operand == id);
-    }
-    used
 }
 
 /// An access of the frame: its offset from the entry stack pointer, its
