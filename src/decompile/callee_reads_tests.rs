@@ -324,6 +324,40 @@ fn a_register_saved_only_to_be_restored_is_not_read() {
         ret(),
     ]);
     assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct & 0b100, 0b100);
+    // A push the callee reads as its stack argument (e17: push rsi; call
+    // g; pop rsi, g reading [rsp + 8]) is read unless the callee is known
+    // not to read that slot.
+    let handed = |callee: Effect| {
+        program(vec![
+            store(based("rsp", -8), read("rsi")),
+            write("rsp", add(read("rsp"), constant((-8i64) as u64))),
+            callee,
+            write("rsi", load(based("rsp", 0))),
+            write("rsp", add(read("rsp"), constant(8))),
+            ret(),
+        ])
+    };
+    let body = reads(
+        &handed(call(CallConvention::SysvAmd64, None)),
+        CallConvention::SysvAmd64,
+    );
+    assert_eq!(body.direct & 0b10, 0);
+    assert_eq!(body.stack_handed, vec![(0x9000, 0b1, 0b10)]);
+    assert_eq!(body.resolve_with(|_| Some(0), |_| Some(0b1)) & 0b10, 0b10);
+    assert_eq!(body.resolve_with(|_| Some(0), |_| Some(0b10)) & 0b10, 0);
+    assert_eq!(body.resolve_with(|_| Some(0), |_| None) & 0b10, 0b10);
+    // (Through R11: a call through RAX would read AL's register, which
+    // makes the body a variadic prologue.)
+    let indirect = Effect::AbiCall {
+        target: crate::ir::ControlTarget::Indirect { value: read("r11") },
+        convention: CallConvention::SysvAmd64,
+        link_address: None,
+        go_evidence: None,
+    };
+    assert_eq!(
+        reads(&handed(indirect), CallConvention::SysvAmd64).direct & 0b10,
+        0b10
+    );
     // The flags of the `sub rsp, N` below the saves do not hand their
     // block's base on (libgcc's unwinder: push rdx; push rax; sub rsp).
     let ir = program(vec![

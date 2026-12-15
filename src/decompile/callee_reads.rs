@@ -122,6 +122,14 @@ pub struct BodyReads {
     /// where it returns (`xmm_results::result_paths`); `None` when that is
     /// not known.
     pub results: Option<[super::xmm_results::ResultPaths; 2]>,
+    /// Argument registers whose pushes the body was taken to save, on the
+    /// condition that a function of the image it calls (by address) does
+    /// not read the push as a stack argument: the register's bit, the
+    /// destination and the bit of the destination's stack parameter slot
+    /// ([`BodyReads::stack`]) the push lies in at the call. The register
+    /// is read when the destination reads that slot or its stack reads
+    /// are unknown.
+    pub stack_handed: Vec<(u64, u32, u32)>,
 }
 
 /// What a function leaves in the floating-point result registers where it
@@ -158,8 +166,24 @@ pub const FLOAT_SINGLE_SHIFT: u32 = 28;
 impl BodyReads {
     /// The registers the body reads, with each forwarded register counted
     /// when `reads` says its destination reads it.
-    pub fn resolve(&self, mut reads: impl FnMut(u64) -> Option<u32>) -> u32 {
+    pub fn resolve(&self, reads: impl FnMut(u64) -> Option<u32>) -> u32 {
+        self.resolve_with(reads, |_| None)
+    }
+
+    /// [`resolve`](Self::resolve), with `stack` saying which stack
+    /// parameter slots a destination reads (`None`: unknown) for
+    /// [`BodyReads::stack_handed`].
+    pub fn resolve_with(
+        &self,
+        mut reads: impl FnMut(u64) -> Option<u32>,
+        mut stack: impl FnMut(u64) -> Option<u32>,
+    ) -> u32 {
         let mut mask = self.direct;
+        for &(destination, slot, register) in &self.stack_handed {
+            if register & !mask != 0 && stack(destination).is_none_or(|read| read & slot != 0) {
+                mask |= register;
+            }
+        }
         for &(destination, handed) in &self.forwarded {
             if handed & !mask == 0 {
                 continue;
@@ -420,7 +444,8 @@ pub fn body_reads(
         Vec::new()
     };
     if !variadic {
-        let saves = register_saves(function, convention, &stored, &bit_of);
+        let (saves, handed) = register_saves(function, convention, &stored, &bit_of);
+        result.stack_handed = handed;
         for &(store, value) in &stored {
             if !save_area.contains(&store) && !saves.contains(&store) {
                 mark(value, &mut used, &mut work);
@@ -1028,7 +1053,7 @@ fn register_saves(
     convention: CallConvention,
     stored: &[(ValueId, ValueId)],
     bit_of: &HashMap<usize, u32>,
-) -> Vec<ValueId> {
+) -> (Vec<ValueId>, Vec<(u64, u32, u32)>) {
     let candidates: Vec<(ValueId, usize)> = stored
         .iter()
         .filter_map(
@@ -1041,14 +1066,17 @@ fn register_saves(
         )
         .collect();
     if candidates.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
-    let Some(sp) = stack_pointer(convention).and_then(|root| {
-        function.vars.iter().position(
-            |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
-        )
-    }) else {
-        return Vec::new();
+    let (Some(sp), Some(base)) = (
+        stack_pointer(convention).and_then(|root| {
+            function.vars.iter().position(
+                |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
+            )
+        }),
+        incoming_stack_base(convention),
+    ) else {
+        return (Vec::new(), Vec::new());
     };
     let offsets = entry_offsets(function, sp);
     let offset_of = |addr: ValueId| offsets.get(addr as usize).copied().flatten();
@@ -1150,7 +1178,26 @@ fn register_saves(
             }
         }
     }
-    candidates
+    // Every call and tail call, with whether it pushes a return address.
+    let sites: Vec<(&super::hir::CallSite, bool)> = function
+        .values
+        .iter()
+        .filter_map(|value| match &value.op {
+            Op::Call(site) => Some((&**site, true)),
+            _ => None,
+        })
+        .chain(
+            function
+                .blocks
+                .iter()
+                .filter_map(|block| match &block.term {
+                    Terminator::TailCall { site, .. } => Some((&**site, false)),
+                    _ => None,
+                }),
+        )
+        .collect();
+    let mut handed: Vec<(u64, u32, u32)> = Vec::new();
+    let saves = candidates
         .into_iter()
         .filter(|&(store, var)| {
             let Some(Op::Store { addr, .. }) = function.values.get(store as usize).map(|v| &v.op)
@@ -1183,10 +1230,52 @@ fn register_saves(
                 }
                 restores += 1;
             }
-            restores > 0
+            if restores == 0 {
+                return false;
+            }
+            // A push at or above the stack pointer a call (or tail call)
+            // carries lies in the callee's stack arguments
+            // (`push rsi; call g; pop rsi`, `g` reading `[rsp + 8]`): it
+            // is read unless the callee is a function of the image that
+            // does not read that slot, which the reads resolve. A callee
+            // through a pointer, a stack pointer at the call that is no
+            // known offset, or a slot outside the stack parameters the
+            // callee's reads name (home space, past the last) reads it.
+            let register = bit_of.get(&var).copied().unwrap_or(0);
+            let mut conditions = Vec::new();
+            for &(site, pushes_return) in &sites {
+                let Some(at) = site
+                    .args
+                    .iter()
+                    .find(|arg| matches!(arg.loc, ArgLoc::Register(var) if is_sp(var)))
+                    .map(|arg| offset_of(arg.value))
+                else {
+                    return false;
+                };
+                let Some(at) = at else {
+                    return false;
+                };
+                if slot < at {
+                    continue;
+                }
+                let relative = slot - at + if pushes_return { 8 } else { 0 } - base;
+                let index = (relative >= 0
+                    && relative % 8 == 0
+                    && relative / 8 < MAX_STACK_ARGUMENTS as i64)
+                    .then_some(relative / 8);
+                match (site.target, index) {
+                    (Target::Direct { address }, Some(index)) => {
+                        conditions.push((address, 1u32 << index, register));
+                    }
+                    _ => return false,
+                }
+            }
+            handed.extend(conditions);
+            true
         })
         .map(|(store, _)| store)
-        .collect()
+        .collect();
+    (saves, handed)
 }
 
 /// Whether memory state `mem` is the entry's as far as the `bytes` bytes
@@ -1994,17 +2083,40 @@ pub fn resolve_reads(entry: u64, mut body: impl FnMut(u64) -> Option<BodyReads>)
         body: &mut dyn FnMut(u64) -> Option<BodyReads>,
     ) -> Option<u32> {
         let reads = body(entry)?;
+        // The stack parameter slots each destination of a pushed register
+        // reads, from its own body: unknown when it hands its stack
+        // arguments on or leaves through an unknown exit.
+        let stack: Vec<(u64, Option<u32>)> = reads
+            .stack_handed
+            .iter()
+            .map(|&(destination, ..)| {
+                let read = body(destination).and_then(|callee| {
+                    (callee.stack_forwarded.is_empty() && !callee.unknown_exit)
+                        .then_some(callee.stack)
+                });
+                (destination, read)
+            })
+            .collect();
+        let stack_of = |destination: u64| {
+            stack
+                .iter()
+                .find(|(known, _)| *known == destination)
+                .and_then(|(_, read)| *read)
+        };
         if chain.len() >= MAX_DEPTH {
-            return Some(reads.direct);
+            return Some(reads.resolve_with(|_| None, stack_of));
         }
         chain.push(entry);
-        let mask = reads.resolve(|destination| {
-            if chain.contains(&destination) {
-                None
-            } else {
-                visit(destination, chain, body)
-            }
-        });
+        let mask = reads.resolve_with(
+            |destination| {
+                if chain.contains(&destination) {
+                    None
+                } else {
+                    visit(destination, chain, body)
+                }
+            },
+            stack_of,
+        );
         chain.pop();
         Some(mask)
     }

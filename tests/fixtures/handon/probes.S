@@ -266,3 +266,54 @@ FN e14
  pop rdx
  ret
 CALLER c_e14 e14
+
+# Review round 5 probes (e15.S): e15 copies RSP through RAX; e16 passes the slot
+# below the save; e17 pushes RSI as the callee's stack argument; e18 tests the
+# flags of `sub rsp, 8`.
+FN g_one15
+ mov rax, [rdi]
+ ret
+# e15: RSP copied to RAX, then to RDI, then passed.
+FN e15
+ push rsi
+ mov rax, rsp
+ mov rdi, rax
+ call g_one15
+ pop rsi
+ ret
+CALLER c_e15 e15
+# e16: sub rsp, 8 then mov rdi, rsp (the slot below the save), g reads [rdi+8].
+FN g_up8
+ mov rax, [rdi+8]
+ ret
+FN e16
+ push rsi
+ sub rsp, 8
+ mov rdi, rsp
+ call g_up8
+ add rsp, 8
+ pop rsi
+ ret
+CALLER c_e16 e16
+# e17: the pushed RSI is the callee's stack argument (RSP carried as itself); g7 reads [rsp+8].
+FN g7
+ mov rax, [rsp+8]
+ ret
+FN e17
+ push rsi
+ call g7
+ pop rsi
+ ret
+CALLER c_e17 e17
+# e18: RSP passed in RDI by `lea rdi, [rsp+8]` after a `sub rsp, 8` whose flags are tested.
+FN e18
+ push rsi
+ sub rsp, 8
+ jz 1f
+ lea rdi, [rsp+8]
+ call g_one15
+1:
+ add rsp, 8
+ pop rsi
+ ret
+CALLER c_e18 e18

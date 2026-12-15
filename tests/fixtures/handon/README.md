@@ -39,3 +39,8 @@ Round 4: `e12` pushes a computed value between two saves, `e13` writes the
 pad with the call's result after the call, and `e14` stores EDI into the
 pad. Any frame address a function lets go of reaches every save, so each
 caller passes RDX.
+
+Round 5: `e15` copies RSP through RAX into RDI, `e16` passes the slot below
+the save, `e17` pushes RSI as its callee's stack argument (`g7` reads
+`[rsp + 8]`), and `e18` tests the flags of `sub rsp, 8`. Each caller passes
+RSI.
