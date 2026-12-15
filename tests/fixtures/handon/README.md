@@ -34,3 +34,8 @@ reads the save below it. `e7` and `e8` put a pad (`sub rsp, 8`) or a
 pushed immediate between two pushes; `e9` overwrites a save; `e10` stores
 RSP to memory; `e11` passes it by `lea`. Each caller takes every register
 the callee reads through the pointer.
+
+Round 4: `e12` pushes a computed value between two saves, `e13` writes the
+pad with the call's result after the call, and `e14` stores EDI into the
+pad. Any frame address a function lets go of reaches every save, so each
+caller passes RDX.

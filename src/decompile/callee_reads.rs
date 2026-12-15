@@ -1114,43 +1114,6 @@ fn register_saves(
             }
         }
     }
-    // The slots that hold a register's entry value, whole: a block of
-    // saves.
-    let pushed: Vec<i64> = function
-        .values
-        .iter()
-        .filter_map(|value| match value.op {
-            Op::Store { addr, v, .. }
-                if function.values.get(v as usize).is_some_and(|stored| {
-                    stored.bits == 64 && matches!(stored.op, Op::LiveIn(_))
-                }) =>
-            {
-                offset_of(addr).filter(|offset| *offset < 0)
-            }
-            _ => None,
-        })
-        .collect();
-    // The bytes each store writes, with whether it is a push of a
-    // register's entry value or a constant (which leave a block of saves
-    // unbroken).
-    let writes: Vec<(i64, i64, bool)> = function
-        .values
-        .iter()
-        .filter_map(|value| {
-            let Op::Store { addr, v, .. } = value.op else {
-                return None;
-            };
-            let stored = function.values.get(v as usize)?;
-            let start = offset_of(addr)?;
-            let plain = matches!(stored.op, Op::Const(_))
-                || (stored.bits == 64 && matches!(stored.op, Op::LiveIn(_)));
-            Some((
-                start,
-                start + i64::from(stored.bits.div_ceil(8)).max(1),
-                plain,
-            ))
-        })
-        .collect();
     // Uses of each value, and those that are a register's value at an exit
     // (only ever as the same register).
     let mut uses = vec![0u32; function.values.len()];
@@ -1197,33 +1160,13 @@ fn register_saves(
             let Some(slot) = offset_of(*addr).filter(|offset| *offset < 0) else {
                 return false;
             };
-            // A slot that a frame address the function lets go of may
-            // reach is read through it. An address at or above the slot
-            // reaches it (a pointer into it, or the frame's CFA, from
-            // which code locates saves as the unwinder does through its
-            // CFI). One below it reaches it across slots that hold saves
-            // or that nothing writes but pushes and constant stores (a
-            // pad, a pushed immediate): the base of a block of pushes
-            // (`push rdx; push rsi; mov rdi, rsp`) or a slot just below.
-            // A buffer the function writes other values into ends the
-            // block. Not the stack pointer as itself.
-            if escaped.iter().any(|&offset| {
-                if offset >= slot {
-                    return true;
-                }
-                let mut between = slot - 8;
-                while between > offset {
-                    if !pushed.contains(&between)
-                        && !writes.iter().all(|&(start, end, plain)| {
-                            plain || end <= between || start >= between + 8
-                        })
-                    {
-                        return false;
-                    }
-                    between -= 8;
-                }
-                true
-            }) {
+            // Any frame address the function lets go of may reach the
+            // slot: one at or above it (a pointer into it, or the frame's
+            // CFA, from which code locates saves as the unwinder does
+            // through its CFI), and one below it through whatever lies
+            // between (a block of pushes, a pad, a pushed value). The save
+            // is then read through it. Not the stack pointer as itself.
+            if !escaped.is_empty() {
                 return false;
             }
             let mut restores = 0usize;

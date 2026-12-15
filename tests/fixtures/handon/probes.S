@@ -224,3 +224,45 @@ FN e11
  pop rsi
  ret
 CALLER c_e11 e11
+
+# Review round 4 probes (e12.S): e12 pushes a computed value inside the block;
+# e13 writes the pad with the result after the call; e14 stores EDI into it.
+# e12: push rdx; push a computed value; push rsi; rdi = rsp: a three-word block built by pushes; g reads all three.
+FN e12
+ push rdx
+ lea rax, [rdi+1]
+ push rax
+ push rsi
+ mov rdi, rsp
+ call g_three6
+ pop rsi
+ add rsp, 8
+ pop rdx
+ ret
+CALLER c_e12 e12
+# e13: push rdx; pad; push rsi; rdi = rsp; call; the pad written with the result only after the call.
+FN e13
+ push rdx
+ sub rsp, 8
+ push rsi
+ mov rdi, rsp
+ call g_three6
+ mov [rsp+8], rax
+ pop rsi
+ add rsp, 8
+ pop rdx
+ ret
+CALLER c_e13 e13
+# e14: push rdx; push rsi; push the entry RDI half-written (a 32-bit store into the gap); rdi = base.
+FN e14
+ push rdx
+ sub rsp, 8
+ mov dword ptr [rsp], edi
+ push rsi
+ mov rdi, rsp
+ call g_three6
+ pop rsi
+ add rsp, 8
+ pop rdx
+ ret
+CALLER c_e14 e14

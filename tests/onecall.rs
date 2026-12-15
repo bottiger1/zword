@@ -10596,6 +10596,9 @@ fn registers_handed_on_past_a_gap_or_through_a_pushed_slot_are_arguments() {
         ("c_e9", "e9(rdi + 1, rsi, rdx)"),
         ("c_e10", "e10(rdi + 1, rsi)"),
         ("c_e11", "e11(rdi + 1, rsi)"),
+        ("c_e12", "e12(rdi + 1, rsi, rdx)"),
+        ("c_e13", "e13(rdi + 1, rsi, rdx)"),
+        ("c_e14", "e14(rdi + 1, rsi, rdx)"),
     ] {
         let text = text(&probes, name);
         assert!(text.contains(call), "{text}");

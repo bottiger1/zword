@@ -276,9 +276,44 @@ fn a_register_saved_only_to_be_restored_is_not_read() {
         ret(),
     ]);
     assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct, 0b110);
-    // A buffer below the saves that the function writes values into is
-    // another object: its address reaching a save is no C (libgcc's
-    // unwinder pushes RDX and RAX and fills its context below them).
+    // Any frame address let go of below the saves may reach them, across
+    // a buffer, a computed push (e12), a pad written only after the call
+    // (e13) or a narrow store into a pad (e14): the save is read.
+    let below = |between: Vec<Effect>, after: Vec<Effect>| {
+        let mut effects = vec![store(based("rsp", -8), read("rdx"))];
+        effects.extend(between);
+        effects.extend([
+            store(based("rsp", -24), read("rsi")),
+            write("rdi", add(read("rsp"), constant((-24i64) as u64))),
+            call(CallConvention::SysvAmd64, None),
+        ]);
+        effects.extend(after);
+        effects.extend([
+            write("rsi", load(based("rsp", -24))),
+            write("rdx", load(based("rsp", -8))),
+            ret(),
+        ]);
+        reads(&program(effects), CallConvention::SysvAmd64).direct & 0b110
+    };
+    // e12: push rdx; push rdi + 1; push rsi.
+    assert_eq!(
+        below(
+            vec![store(based("rsp", -16), add(read("rdi"), constant(1)))],
+            vec![]
+        ),
+        0b110
+    );
+    // e13: the pad written with the call's result after the call.
+    assert_eq!(
+        below(vec![], vec![store(based("rsp", -16), read("rax"))]),
+        0b110
+    );
+    // e14: a 32-bit store of EDI into the pad.
+    let edi = read_bits("rdi", 32);
+    assert_eq!(below(vec![store(based("rsp", -16), edi)], vec![]), 0b110);
+    // A buffer below the saves (libgcc's unwinder pushes RDX and RAX and
+    // fills its context below them): the saves are read too, a register
+    // shown that may be no argument rather than one dropped.
     let ir = program(vec![
         store(based("rsp", -8), read("rdx")),
         store(based("rsp", -0x10), add(read("rcx"), constant(1))),
@@ -288,8 +323,8 @@ fn a_register_saved_only_to_be_restored_is_not_read() {
         write("rdx", load(based("rsp", -8))),
         ret(),
     ]);
-    assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct & 0b100, 0);
-    // Nor do the flags of the `sub rsp, N` below the saves hand their
+    assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct & 0b100, 0b100);
+    // The flags of the `sub rsp, N` below the saves do not hand their
     // block's base on (libgcc's unwinder: push rdx; push rax; sub rsp).
     let ir = program(vec![
         store(based("rsp", -8), read("rdx")),
