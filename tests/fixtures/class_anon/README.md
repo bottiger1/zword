@@ -65,3 +65,19 @@ reproducible. SHA-256
 (`anon_fold.dll`) and
 `a488e13456cbf7764272d726a3db874b51ddbb972890c026176009c5366d8edd`
 (`anon_fold.pdb`).
+
+## two_gcc.so and two_clang.so
+
+The last part of `build.sh` compiles `anon_c.cpp` and `anon_d.cpp`, both
+with debug information, each with its own `(anonymous namespace)::Cell`
+(`{ vptr; long a; long c; }` and `{ vptr; int lo; int hi; long c; }`). Both
+units also define an out-of-line non-virtual `Cell::take`. It links them
+without folding and without stripping: with g++ 13.3 into `two_gcc.so`,
+and with clang++ 18 in the other link order into `two_clang.so`. Every
+member function has its own code, but the local symbols name the two
+classes' members alike. The builds are reproducible in one directory:
+SHA-256
+`e15818748f3927181b2746f16c460c1653c47546c72322483e14f01a3759d72c`
+(`two_gcc.so`) and
+`b91ae8d2993999387764a6d530bdfcc1bb426654bb7b2436ee0b49e9272c588b`
+(`two_clang.so`).

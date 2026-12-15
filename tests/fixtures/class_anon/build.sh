@@ -22,3 +22,15 @@ g++ -shared -fuse-ld=lld -Wl,--icf=all -Wl,-soname,fold.so -o "$out/fold.debug" 
     "$out/anon_x.o" "$out/anon_y.o"
 rm -f "$out/anon_x.o" "$out/anon_y.o"
 objcopy --strip-all --wildcard --keep-symbol='_ZTV*' "$out/fold.debug" "$out/fold.so"
+# Compile anon_c.cpp and anon_d.cpp, both with debug information, and link
+# them without folding and without stripping: with g++ into two_gcc.so, and
+# with clang++ 18 in the other order into two_clang.so.
+two="$flags -fcf-protection=none -g"
+g++ $two -c "$here/anon_c.cpp" -o "$out/anon_c.o"
+g++ $two -c "$here/anon_d.cpp" -o "$out/anon_d.o"
+g++ -shared -Wl,-soname,two_gcc.so -o "$out/two_gcc.so" "$out/anon_c.o" "$out/anon_d.o"
+two_clang="-std=c++17 -O2 -fPIC -fvisibility=hidden -fno-exceptions -fcf-protection=none -g"
+clang++-18 $two_clang -c "$here/anon_c.cpp" -o "$out/anon_c.o"
+clang++-18 $two_clang -c "$here/anon_d.cpp" -o "$out/anon_d.o"
+clang++-18 -shared -Wl,-soname,two_clang.so -o "$out/two_clang.so" "$out/anon_d.o" "$out/anon_c.o"
+rm -f "$out/anon_c.o" "$out/anon_d.o"

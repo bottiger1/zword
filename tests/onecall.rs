@@ -8322,6 +8322,40 @@ fn a_pdb_type_of_an_anonymous_class_whose_code_another_type_shares_is_not_tied()
     }
 }
 
+/// `tests/fixtures/class_anon` (see its README), `two_gcc.so` and
+/// `two_clang.so`: two anonymous-namespace Cells, both described by the
+/// image's own debug information, whose members the symbols name alike but
+/// whose code is their own. Each class ties to its own loaded type.
+#[test]
+fn two_anonymous_classes_a_symbol_names_alike_each_tie_to_their_own_type() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_anon");
+    for image in ["two_gcc.so", "two_clang.so"] {
+        let bytes = fs::read(dir.join(image)).unwrap();
+        let cold = Cold::new(&format!("onecall-class-anon-two-{image}"), &bytes);
+        let store = cold.store("store");
+        ok(&store, &["import", cold.path.as_str()]);
+        let loaded = ok(&store, &["types-load", &cold.binary_id, cold.path.as_str()]);
+        assert_ne!(loaded["status"], "failed", "{image}: {loaded}");
+        sweep_export_with(&cold, "store", "rows.tsv", &[]);
+        let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+        for name in ["Cell", "Cell#2"] {
+            let layout = format!(
+                "// (anonymous namespace)::Cell: the loaded type (anonymous namespace)::{name} \
+                 gives its layout (debug_info); no structure is inferred"
+            );
+            assert_eq!(
+                header.matches(&layout).count(),
+                1,
+                "{image} {name}: {header}"
+            );
+        }
+        assert!(
+            !header.contains("is also another class's"),
+            "{image}: {header}"
+        );
+    }
+}
+
 /// `tests/fixtures/class_speculate` (see its README): code a compiler
 /// inlined from one override behind a test of a vtable slot adds fields
 /// only to a class whose own or base's function that override is.

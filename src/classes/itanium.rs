@@ -481,6 +481,19 @@ pub(super) fn symbol_members(symbols: &Symbols, model: &mut ClassModel) {
     }
     let mut seen: std::collections::HashMap<(usize, Member), std::collections::HashSet<u64>> =
         std::collections::HashMap::new();
+    // A name several classes have (two units' classes of an anonymous
+    // namespace mangle alike) does not say which of them a member is.
+    let mut named: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for class in &model.classes {
+        *named.entry(class.name.as_str()).or_default() += 1;
+    }
+    let shared: std::collections::HashSet<usize> = model
+        .classes
+        .iter()
+        .enumerate()
+        .filter(|(_, class)| named[class.name.as_str()] > 1)
+        .map(|(index, _)| index)
+        .collect();
     for (address, raw) in &symbols.functions {
         let (scope, text, structor) = if raw.starts_with("_Z") {
             let Some(symbol) = demangle::itanium_symbol(raw) else {
@@ -514,6 +527,9 @@ pub(super) fn symbol_members(symbols: &Symbols, model: &mut ClassModel) {
         let Some(index) = model.class(&scope) else {
             continue;
         };
+        if shared.contains(&index) {
+            continue;
+        }
         let class = &mut model.classes[index];
         let kind = match structor {
             Some(demangle::Structor::Constructor(_)) => Member::Constructor,
