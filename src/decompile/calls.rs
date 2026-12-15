@@ -3229,6 +3229,47 @@ pub fn entry_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Opt
     }
 }
 
+/// The entry stack offset `value` is, following sums and differences
+/// with constants down to the entry stack pointer (`[rdx - 16]` after
+/// `lea rdx, [rsp + 16]`, the slot `pop [rsp]` writes); `None` past
+/// [`MAX_OFFSET_STEPS`] steps or at anything else.
+pub fn entry_stack_offset_through(function: &Function, value: ValueId, sp: VarId) -> Option<i64> {
+    const MAX_OFFSET_STEPS: usize = 16;
+    let mut total: i64 = 0;
+    let mut id = value;
+    for _ in 0..MAX_OFFSET_STEPS {
+        if let Some(offset) = entry_stack_offset(function, id, sp) {
+            return total.checked_add(offset);
+        }
+        let current = function.values.get(id as usize)?;
+        let constant = |operand: ValueId| match function.values.get(operand as usize)?.op {
+            Op::Const(constant) => match current.bits {
+                64 => Some(constant.get() as u64 as i64),
+                32 => Some(i64::from(constant.get() as u32 as i32)),
+                _ => None,
+            },
+            _ => None,
+        };
+        match current.op {
+            Op::Bin(BinaryOp::Add, a, b) => {
+                let (next, step) = match (constant(a), constant(b)) {
+                    (None, Some(step)) => (a, step),
+                    (Some(step), None) => (b, step),
+                    _ => return None,
+                };
+                total = total.checked_add(step)?;
+                id = next;
+            }
+            Op::Bin(BinaryOp::Subtract, a, b) => {
+                total = total.checked_sub(constant(b)?)?;
+                id = a;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Whether `value` is an address on the stack at an offset not proved: not
 /// an entry stack offset itself, but a sum or difference with one among
 /// its parts. A sum too deep to follow counts as one.

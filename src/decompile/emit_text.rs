@@ -258,6 +258,9 @@ pub struct EmitStats {
     /// Registers an exit into other code of the function hands over that
     /// the text has no expression for (`Printer::handed_over`).
     pub unexpressed_handovers: u32,
+    /// Preserved registers a return leaves changed that the text has no
+    /// expression for (`Printer::changed_preserved`).
+    pub unexpressed_preserved: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -1295,10 +1298,30 @@ impl Printer<'_> {
     /// cycle have no such order and count with those the text cannot
     /// express.
     fn handed_over(&mut self, line: &mut Line, values: &[(RetLoc, ValueId)]) {
-        let function = self.function;
+        let registers: Vec<(&str, ValueId)> =
+            super::emit::handed_over(self.function, values).collect();
+        let unnamed = self.register_list(line, &registers);
+        // Registers left out of the text count as unexpressed as well.
+        self.stats.unexpressed_handovers += unnamed;
+    }
+
+    /// The preserved registers a return leaves changed
+    /// (`emit::changed_preserved`), listed after it as a routine's
+    /// handed-over registers are: `return rdi; // rbp = rdi`.
+    fn changed_preserved(&mut self, line: &mut Line, values: &[(RetLoc, ValueId)]) {
+        let registers = super::emit::changed_preserved(self.function, values);
+        let unnamed = self.register_list(line, &registers);
+        self.stats.unexpressed_preserved += unnamed;
+    }
+
+    /// `registers` as one parallel assignment in a comment after the
+    /// statement (`// rbx = rax, rax = v1`), in an order that reading it
+    /// from left to right gives the same; the number of registers left out
+    /// (no expression, a cycle, past the limit).
+    fn register_list(&mut self, line: &mut Line, registers: &[(&str, ValueId)]) -> u32 {
         let mut unnamed = 0usize;
         let mut pending: Vec<(&str, ValueId, Vec<String>)> = Vec::new();
-        for (root, value) in super::emit::handed_over(function, values) {
+        for &(root, value) in registers {
             if !self.expressible(value) {
                 // The code there may read a value the text cannot show:
                 // the function's text is partial (`unexpressed_handovers`).
@@ -1333,8 +1356,6 @@ impl Printer<'_> {
         if more > 0 {
             let _ = write!(line.text, " and {more} more registers");
         }
-        // Registers left out of the text count as unexpressed as well.
-        self.stats.unexpressed_handovers += (unnamed + more) as u32;
         if unnamed > 0 {
             line.text.push_str(if shown == 0 { " // " } else { "; " });
             let _ = write!(
@@ -1343,6 +1364,7 @@ impl Printer<'_> {
                 if unnamed == 1 { "" } else { "s" }
             );
         }
+        (unnamed + more) as u32
     }
 
     /// The registers whose entry values `value` prints with: the leaves of
@@ -5821,6 +5843,7 @@ impl Printer<'_> {
                     line.text.push(')');
                 }
                 line.text.push(';');
+                self.changed_preserved(line, values);
             }
             Terminator::TailCall { site, .. } => {
                 // In a `void` function (readable-declarations layer) the
@@ -9352,6 +9375,25 @@ fn emit_with(
                 stats.unexpressed_handovers,
                 if stats.unexpressed_handovers == 1 { "" } else { "s" },
                 if stats.unexpressed_handovers == 1 { "has" } else { "have" },
+            ),
+        );
+    }
+    if stats.unexpressed_preserved > 0 {
+        result.unknown(
+            None,
+            format!(
+                "{} preserved register{} a return leaves changed {} no expression in the text",
+                stats.unexpressed_preserved,
+                if stats.unexpressed_preserved == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+                if stats.unexpressed_preserved == 1 {
+                    "has"
+                } else {
+                    "have"
+                },
             ),
         );
     }

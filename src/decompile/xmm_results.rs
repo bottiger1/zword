@@ -1481,7 +1481,9 @@ pub(crate) fn moved_returns(function: &Function) -> BTreeMap<u64, bool> {
         return found;
     };
     let sp = sp as super::hir::VarId;
-    let offset = |value| super::calls::entry_stack_offset(function, value, sp);
+    // Read before the passes that fold `lea rdx, [rsp + 16]` into
+    // `[rdx - 16]`: sums and differences are followed to the stack pointer.
+    let offset = |value| super::calls::entry_stack_offset_through(function, value, sp);
     // The bytes each store writes, as offsets of the entry stack pointer.
     let stores: Vec<(i64, i64)> = function
         .blocks
@@ -1630,6 +1632,9 @@ fn overwrites_return_address(instructions: &[InstructionIr]) -> bool {
     for instruction in before.iter().rev() {
         let mut stored: Option<(i64, i64)> = None;
         let mut moves_stack = false;
+        // The constant the instruction adds to the stack pointer, where
+        // that is all it does to it (`pop`: 8).
+        let mut raised: Option<i64> = None;
         for effect in &instruction.effects {
             match effect {
                 // The slot's own value written back (`lock or [rsp], 0`,
@@ -1647,8 +1652,27 @@ fn overwrites_return_address(instructions: &[InstructionIr]) -> bool {
                 }
                 Effect::Write {
                     destination: Location::Register { slice },
+                    value,
                     ..
-                } if stack(slice) => moves_stack = true,
+                } if stack(slice) => {
+                    moves_stack = true;
+                    raised = match value {
+                        crate::ir::Value::Binary {
+                            op: crate::ir::BinaryOp::Add,
+                            left,
+                            right,
+                            ..
+                        } if matches!(&**left, crate::ir::Value::Read { location }
+                                if matches!(&**location, Location::Register { slice } if stack(slice))) =>
+                        {
+                            match **right {
+                                crate::ir::Value::Constant { value, .. } => Some(value as i64),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                }
                 Effect::Write { .. } => {}
                 // Anything else that may store or move the stack: stop.
                 _ if instruction.status != LiftStatus::Exact => return false,
@@ -1660,6 +1684,15 @@ fn overwrites_return_address(instructions: &[InstructionIr]) -> bool {
             (Some((start, end)), false) if start < 8 && end > 0 => return true,
             // A push: the stack pointer moves onto what it stored.
             (Some((-8, 0)), true) => return true,
+            // A pop into memory addressed by the stack pointer: its
+            // address is the old pointer's, the return's is the raised
+            // one (`push rdi; pop qword ptr [rsp]` writes RDI over the
+            // return address).
+            (Some((start, end)), true)
+                if raised.is_some_and(|by| by > 0 && start - by < 8 && end - by > 0) =>
+            {
+                return true;
+            }
             (_, true) => return false,
             _ => {}
         }

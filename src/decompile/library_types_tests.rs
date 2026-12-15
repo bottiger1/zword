@@ -1012,10 +1012,10 @@ fn readable_text_names_a_stack_buffer_and_drops_implicit_conversions() {
         text.contains("*(uint64_t*)0x140005000 = *(uint16_t*)buf_18;"),
         "{text}"
     );
-    assert!(
-        text.contains("uint64_t v2 = *(uint32_t*)(rsp - 0x20);"),
-        "{text}"
-    );
+    // RBX and R12 are left changed (the program saves neither), so the
+    // return lists them and the variables are numbered after them.
+    assert!(text.contains(" = *(uint32_t*)(rsp - 0x20);"), "{text}");
+    assert!(!text.contains("(uint64_t)*(uint32_t*)"), "{text}");
     let report = report(&after);
     let buffer = typed_name(report, "buf_18").expect("the buffer");
     assert_eq!(buffer.kind, "stack_buffer");

@@ -619,9 +619,9 @@ fn a_load_is_not_folded_past_a_store_or_a_call() {
         0,
         &[],
         vec![
-            write("rbx", load(absolute(0x1000))),
+            write("rsi", load(absolute(0x1000))),
             store(absolute(0x1000), constant(5)),
-            store(absolute(0x2000), read("rbx")),
+            store(absolute(0x2000), read("rsi")),
             ret(),
         ],
     )]);
@@ -634,15 +634,15 @@ fn a_load_is_not_folded_past_a_store_or_a_call() {
          \x20   *(uint64_t*)0x2000 = v1;\n\
          }"
     );
-    // The same across a call, which may write any memory. RBX is
+    // The same across a call, which may write any memory. RSI is
     // preserved by the convention, so its value is still the load.
     let mut ir = function(vec![block(
         0,
         &[],
         vec![
-            write("rbx", load(absolute(0x1000))),
+            write("rsi", load(absolute(0x1000))),
             call(CallConvention::MicrosoftX64, None),
-            store(absolute(0x2000), read("rbx")),
+            store(absolute(0x2000), read("rsi")),
             ret(),
         ],
     )]);
@@ -657,8 +657,8 @@ fn a_load_is_not_folded_past_a_store_or_a_call() {
         0,
         &[],
         vec![
-            write("rbx", load(absolute(0x1000))),
-            store(absolute(0x2000), read("rbx")),
+            write("rsi", load(absolute(0x1000))),
+            store(absolute(0x2000), read("rsi")),
             ret(),
         ],
     )]);

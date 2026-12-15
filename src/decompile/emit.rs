@@ -41,7 +41,9 @@ use std::collections::{HashMap, HashSet};
 use crate::ir::{Aarch64PacOp, BinaryOp, CallConvention, Effect};
 use crate::ssa::Variable;
 
-use super::calls::{CallTable, Frame, entry_stack_offset, stack_pointer};
+use super::calls::{
+    CallTable, Frame, entry_stack_offset, entry_stack_offset_through, stack_pointer,
+};
 use super::dom::{self, DomTree, NONE};
 use super::hir::{
     BlockId, Class, Function, IntrinsicDef, Op, RetLoc, Target, Terminator, ValueId, ValueOp, VarId,
@@ -558,6 +560,11 @@ pub fn terminator_operands(
         Terminator::Switch { sel, .. } => out.push(*sel),
         Terminator::Return { target, values, .. } => {
             out.extend(pac_lr_return_target(function, *target));
+            out.extend(
+                changed_preserved(function, values)
+                    .into_iter()
+                    .map(|(_, value)| value),
+            );
             match pair_returned(function, values).filter(|_| target.is_none()) {
                 Some(parts) => out.extend(parts.map(|(value, _)| value)),
                 None => out.extend(returned(function, values)),
@@ -657,6 +664,240 @@ pub fn handed_over<'a>(
             && !super::pad_entry::keeps_entry(function, root, value))
         .then_some((root.as_str(), value))
     })
+}
+
+/// The registers [`changed_preserved`] considers: those both x86-64
+/// conventions preserve. The HIR does not say which convention the
+/// function itself follows, so Microsoft x64's RSI, RDI and XMM6-XMM15 are
+/// left out; other targets restore through forms (swaps, pairs, link
+/// registers) the restore test does not follow.
+const CHANGED_PRESERVED: [&str; 6] = ["rbx", "rbp", "r12", "r13", "r14", "r15"];
+
+/// The registers the caller relies on being preserved that a return
+/// leaves changed, with their values: each of [`CHANGED_PRESERVED`] whose
+/// value is not the one it was entered with, nor what calls left in it,
+/// nor what may be a restore of the function's own save of it
+/// ([`restores_save`]). The text lists them after the return, as it lists
+/// a routine's handed-over registers (`return rdi; // rbp = rdi`): the
+/// caller reads them as they are left.
+pub fn changed_preserved<'a>(
+    function: &'a Function,
+    values: &'a [(RetLoc, ValueId)],
+) -> Vec<(&'a str, ValueId)> {
+    // A part or a routine runs in its function's frame: what it restores
+    // was saved by the code before it, which its text does not show.
+    if function.entry_registers_declared {
+        return Vec::new();
+    }
+    values
+        .iter()
+        .filter_map(move |&(loc, value)| {
+            let RetLoc::Preserved(var) = loc else {
+                return None;
+            };
+            let Variable::Register { root } = &function.vars.get(usize::from(var))?.variable else {
+                return None;
+            };
+            (CHANGED_PRESERVED.contains(&root.as_str())
+                && function.value(value).op != Op::LiveIn(var)
+                && !left_by_calls(function, var, value)
+                && !restores_save(function, var, value))
+            .then_some((root.as_str(), value))
+        })
+        .collect()
+}
+
+/// Whether `value` of the register `var` may be its entry value restored,
+/// on every path that joins into it: the entry value itself, or a load
+/// that may read the function's save of it back. Only a value that is no
+/// load, or a load of the saved slot that a later store overwrote
+/// ([`Restore::Overwritten`]), is a change.
+pub fn restores_save(function: &Function, var: VarId, value: ValueId) -> bool {
+    const MAX_VALUES: usize = 64;
+    let sp = function.vars.iter().position(
+        |candidate| matches!(&candidate.variable, Variable::Register { root } if root == "rsp"),
+    );
+    let mut pending = vec![value];
+    let mut seen: Vec<ValueId> = Vec::new();
+    while let Some(id) = pending.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        if seen.len() == MAX_VALUES {
+            return true;
+        }
+        seen.push(id);
+        match &function.value(id).op {
+            Op::LiveIn(same) if *same == var => {}
+            Op::Phi { inputs, .. } => pending.extend(inputs.iter().map(|&(_, input)| input)),
+            // A load that may read the save back counts as a restore; only
+            // a store over the slot proves it does not.
+            Op::Load { .. } => {
+                if let Some(sp) = sp
+                    && reads_save(function, sp as VarId, var, id, None) == Restore::Overwritten
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether some path back through the memory states before `mem` reaches
+/// the store `target`: a load whose memory no path leads back to a save
+/// from is no restore of it (a part reading what the code before it left
+/// in the slot, before saving there). Past [`MAX_STATES`] steps it is
+/// taken to.
+fn memory_reaches(function: &Function, mem: ValueId, target: ValueId) -> bool {
+    let mut pending = vec![mem];
+    let mut seen = vec![false; function.values.len()];
+    let mut visited = 0_usize;
+    while let Some(id) = pending.pop() {
+        if id == target {
+            return true;
+        }
+        if std::mem::replace(&mut seen[id as usize], true) {
+            continue;
+        }
+        visited += 1;
+        if visited > MAX_STATES {
+            return true;
+        }
+        match &function.value(id).op {
+            Op::Store { mem_in, .. } => pending.push(*mem_in),
+            Op::Phi { inputs, .. } => pending.extend(inputs.iter().map(|&(_, input)| input)),
+            Op::LiveIn(_) | Op::Unknown { .. } | Op::OpaqueEffect { .. } => {}
+            op => op.for_each_operand(|operand| {
+                if function.value(operand).class == Class::Mem
+                    || matches!(op, Op::CallResult { .. } | Op::Result { .. })
+                {
+                    pending.push(operand);
+                }
+            }),
+        }
+    }
+    false
+}
+
+/// The most memory states [`reads_save`] and [`memory_reaches`] follow.
+const MAX_STATES: usize = 1 << 14;
+
+/// What a load of a saved register's slot reads ([`reads_save`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Restore {
+    /// The save, on every path.
+    Kept,
+    /// On some path, a store over the slot after the save.
+    Overwritten,
+    /// Not known: no save on some path, a slot the stack pointer does not
+    /// place, an effect on memory the function does not model, or past
+    /// the bound.
+    Unknown,
+}
+
+/// Whether the load `load`, of a slot at a known entry stack offset, reads
+/// the save of register `var`'s entry value on every path: going back
+/// through the memory states before it, each path reaches a store of the
+/// entry value (`save`, or any store of `var`'s entry value at the same
+/// offset and width) before the entry, and no store on the way writes any
+/// of the slot's bytes but with the slot's own value (`lock or [rsp], 0`).
+/// An effect on memory the function does not model fails it; a store
+/// through an address the stack pointer does not reach is taken not to
+/// write the slot, as the frame's other rules take it.
+fn reads_save(
+    function: &Function,
+    sp: VarId,
+    var: VarId,
+    load: ValueId,
+    save: Option<ValueId>,
+) -> Restore {
+    let loaded = function.value(load);
+    let Op::Load { mem, addr } = loaded.op else {
+        return Restore::Unknown;
+    };
+    let Some(slot) = entry_stack_offset_through(function, addr, sp) else {
+        return Restore::Unknown;
+    };
+    let bits = loaded.bits;
+    let end = slot.saturating_add(i64::from(bits.div_ceil(8)).max(1));
+    let offset = |value: ValueId| entry_stack_offset_through(function, value, sp);
+    // A value read from `start` (own: the slot's bytes as they were),
+    // as `moved_returns` takes a write-back.
+    let own = |start: i64, stored: ValueId| {
+        let width = function.value(stored).bits;
+        let reloaded = |value: ValueId| {
+            let value = function.value(value);
+            matches!(value.op, Op::Load { addr: from, .. } if offset(from) == Some(start) && value.bits == width)
+        };
+        let zero = |value: ValueId| matches!(function.value(value).op, Op::Const(constant) if constant.get() == 0);
+        match function.value(stored).op {
+            Op::Bin(BinaryOp::Or | BinaryOp::Add | BinaryOp::Xor, a, b) => {
+                (reloaded(a) && zero(b)) || (zero(a) && reloaded(b))
+            }
+            Op::Bin(BinaryOp::Subtract, a, b) => reloaded(a) && zero(b),
+            _ => reloaded(stored),
+        }
+    };
+    let mut pending = vec![mem];
+    let mut seen = vec![false; function.values.len()];
+    let mut visited = 0_usize;
+    while let Some(id) = pending.pop() {
+        if std::mem::replace(&mut seen[id as usize], true) {
+            continue;
+        }
+        visited += 1;
+        if visited > MAX_STATES {
+            return Restore::Unknown;
+        }
+        let value = function.value(id);
+        match &value.op {
+            Op::Store { mem_in, addr, v } => {
+                let Some(start) = offset(*addr) else {
+                    pending.push(*mem_in);
+                    continue;
+                };
+                let stored = function.value(*v);
+                let stop = start.saturating_add(i64::from(stored.bits.div_ceil(8)).max(1));
+                if save == Some(id)
+                    || (start == slot && stored.bits == bits && stored.op == Op::LiveIn(var))
+                {
+                    continue;
+                }
+                if stop > slot && start < end && !own(start, *v) {
+                    return Restore::Overwritten;
+                }
+                pending.push(*mem_in);
+            }
+            Op::Phi { inputs, .. } => pending.extend(inputs.iter().map(|&(_, input)| input)),
+            // The entry's memory, with no save on the way.
+            Op::LiveIn(_) | Op::Unknown { .. } => return Restore::Unknown,
+            Op::OpaqueEffect { memory, .. } => {
+                if *memory {
+                    return Restore::Unknown;
+                }
+            }
+            op => {
+                // Calls and intrinsics: the memory states they read. A
+                // result goes back to what made it.
+                let mut found = false;
+                op.for_each_operand(|operand| {
+                    let class = function.value(operand).class;
+                    if class == Class::Mem
+                        || matches!(op, Op::CallResult { .. } | Op::Result { .. })
+                    {
+                        pending.push(operand);
+                        found = true;
+                    }
+                });
+                if !found {
+                    return Restore::Unknown;
+                }
+            }
+        }
+    }
+    Restore::Kept
 }
 
 /// Whether `value` of the register `var` is only what calls left in it
@@ -1790,7 +2031,26 @@ fn hide_saves(
             // PowerPC's back chain: the entry stack pointer stored at the
             // new stack pointer by `stdu`/`stwu`, read only by unwinders.
             let back_chain = power && var == sp;
+            // A save the function overwrites before a restore reads it
+            // (`fp = __builtin_frame_address(0); fp[0] = x;`) is no save:
+            // the restore reads what the overwrite left. A restore the
+            // memory states do not settle (an effect on memory the function
+            // does not model) is taken to read the save, as before.
+            let overwritten = !back_chain
+                && !link
+                && function.values.iter().enumerate().any(|(load, value)| {
+                    let Op::Load { addr: from, .. } = value.op else {
+                        return false;
+                    };
+                    entry_stack_offset_through(function, from, sp).is_some_and(|start| {
+                        start < end
+                            && offset < start.saturating_add(i64::from(value.bits.div_ceil(8)))
+                    }) && matches!(value.op, Op::Load { mem, .. } if memory_reaches(function, mem, id))
+                        && reads_save(function, sp, var, load as ValueId, Some(id))
+                            == Restore::Overwritten
+                });
             if (var == sp && !back_chain)
+                || overwritten
                 || function.value(v).bits != width
                 || !(convention.preserves_register(root) || link)
                 || frame.escapes(offset)
