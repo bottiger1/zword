@@ -14,7 +14,9 @@
 //! `_InterlockedExchangeAdd{8,16,,64}(p, x)` (of `-x` for a subtraction),
 //! `_InterlockedAnd`, `_InterlockedOr`, `_InterlockedXor`,
 //! `_InterlockedExchange` and `_InterlockedCompareExchange(p, new,
-//! expected)`. Each returns the old value: the load is the operation's
+//! expected)`, with `p` cast to the intrinsic's pointer type
+//! (`(long volatile *)&p[1]`), since C++ converts no other pointer to it.
+//! Each returns the old value: the load is the operation's
 //! result. Where anything besides the operation reads that value or one
 //! computed from it (the new value, the flags of the result), the result
 //! is assigned to a variable and those readers compute from it
@@ -86,6 +88,19 @@ impl Rmw {
             Self::Fence => "__atomic_thread_fence",
         }
         .to_owned()
+    }
+}
+
+/// The pointer type a Microsoft x64 intrinsic takes for an operand of
+/// `bits`: `char`, `short`, `long` (32 bits there) or `__int64`, which is
+/// `long long`.
+pub fn msvc_pointer(bits: u16) -> Option<&'static str> {
+    match bits {
+        8 => Some("char volatile *"),
+        16 => Some("short volatile *"),
+        32 => Some("long volatile *"),
+        64 => Some("long long volatile *"),
+        _ => None,
     }
 }
 

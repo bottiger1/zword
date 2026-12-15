@@ -9675,8 +9675,9 @@ fn mask_bounded_dispatches_print_as_switches() {
 /// `tests/fixtures/difftest/atomics.c`: each x86 locked read-modify-write
 /// and memory exchange prints as the builtin of the image's compiler on
 /// the destination's address (GNU C on ELF, the Microsoft intrinsics on
-/// PE), its old value assigned where the text reads it, and what the text
-/// computes from the old value after the operation.
+/// PE, the address cast to the intrinsic's pointer type), its old value
+/// assigned where the text reads it, and what the text computes from the
+/// old value after the operation.
 #[test]
 fn locked_instructions_print_as_atomic_builtins() {
     for (file, pe) in [("atomics.O2.elf", false), ("atomics.O2.dll", true)] {
@@ -9700,43 +9701,47 @@ fn locked_instructions_print_as_atomic_builtins() {
             (
                 "at_add",
                 "= __atomic_fetch_add(&",
-                "= _InterlockedExchangeAdd(&",
+                "= _InterlockedExchangeAdd((long volatile *)&",
             ),
             (
                 "at_inc",
                 "    __atomic_fetch_add(&",
-                "    _InterlockedExchangeAdd(&",
+                "    _InterlockedExchangeAdd((long volatile *)&",
             ),
             (
                 "at_sub64",
                 "= __atomic_fetch_add(&",
-                "= _InterlockedExchangeAdd64(&",
+                "= _InterlockedExchangeAdd64((long long volatile *)&",
             ),
-            ("at_or", "    __atomic_fetch_or(&", "    _InterlockedOr(&"),
+            (
+                "at_or",
+                "    __atomic_fetch_or(&",
+                "    _InterlockedOr((long volatile *)&",
+            ),
             (
                 "at_and16",
                 "    __atomic_fetch_and(&",
-                "    _InterlockedAnd16(&",
+                "    _InterlockedAnd16((short volatile *)&",
             ),
             (
                 "at_xchg",
                 "= __atomic_exchange_n(&",
-                "= _InterlockedExchange64(&",
+                "= _InterlockedExchange64((long long volatile *)&",
             ),
             (
                 "at_store",
                 "    __atomic_store_n(&",
-                "    _InterlockedExchange8(&",
+                "    _InterlockedExchange8((char volatile *)&",
             ),
             (
                 "at_cas",
                 "= __sync_val_compare_and_swap(&",
-                "= _InterlockedCompareExchange(&",
+                "= _InterlockedCompareExchange((long volatile *)&",
             ),
             (
                 "at_cas_loop",
                 "= __sync_val_compare_and_swap(&",
-                "= _InterlockedCompareExchange(&",
+                "= _InterlockedCompareExchange((long volatile *)&",
             ),
             (
                 "at_fence",
@@ -9747,6 +9752,8 @@ fn locked_instructions_print_as_atomic_builtins() {
             let text = text(name);
             let expected = if pe { microsoft } else { gnu };
             assert!(text.contains(expected), "{file} {name}: {text}");
+            // The GNU builtins are generic: an ELF text casts nothing.
+            assert!(pe || !text.contains("volatile *"), "{file} {name}: {text}");
         }
         // The comparison of the old value with the expected one follows
         // the operation that gives the old value.
@@ -10228,7 +10235,7 @@ fn a_register_only_partly_written_and_read_in_that_part_is_not_read_whole() {
     let dec = text("i_dec16");
     assert!(!dec.contains("rax"), "{dec}");
     assert!(
-        dec.contains("_InterlockedExchangeAdd16(&*rcx, 0xffff)"),
+        dec.contains("_InterlockedExchangeAdd16((short volatile *)&*rcx, 0xffff)"),
         "{dec}"
     );
     let exchange = text("x_16");
@@ -10237,7 +10244,7 @@ fn a_register_only_partly_written_and_read_in_that_part_is_not_read_whole() {
         "{exchange}"
     );
     assert!(
-        exchange.contains("_InterlockedExchange16(&rcx[2], rdx)"),
+        exchange.contains("_InterlockedExchange16((short volatile *)&rcx[2], rdx)"),
         "{exchange}"
     );
 }

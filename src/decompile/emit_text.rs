@@ -4773,6 +4773,15 @@ impl Printer<'_> {
             line.text.push(')');
             return;
         }
+        if msvc {
+            // The intrinsic's own pointer type: the destination's pointer
+            // converts to it only by a cast in C++ (and with a warning in C).
+            if let Some(pointer) = super::x86_atomic::msvc_pointer(bits) {
+                line.text.push('(');
+                line.text.push_str(pointer);
+                line.text.push(')');
+            }
+        }
         line.text.push('&');
         self.dereference(line, form.store, bits, addr);
         let operands = if msvc {
