@@ -2110,6 +2110,20 @@ impl CalleeSource for CalleeNames {
             .is_some_and(|reads| reads.hands_on_stack(address, convention))
     }
 
+    /// As for `hands_on_stack`: through a PLT entry or an import slot
+    /// bound to a function the image defines, that function's.
+    fn handed_unknown(&self, address: u64, convention: crate::ir::CallConvention) -> u32 {
+        let address = self
+            .bound_functions
+            .get(&address)
+            .copied()
+            .unwrap_or(address);
+        self.reads
+            .as_ref()
+            .and_then(|reads| reads.handed_unknown(address, convention))
+            .unwrap_or(0)
+    }
+
     fn body_signature(
         &self,
         address: u64,

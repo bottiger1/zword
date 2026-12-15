@@ -10481,3 +10481,65 @@ fn the_stack_pointer_a_text_shows_is_declared_as_the_one_it_was_entered_with() {
         assert!(!text.contains(stack), "{text}");
     }
 }
+
+/// `tests/fixtures/handon` (see its README): a register a call hands on
+/// untouched to a function of the image that reads it is that call's
+/// argument, directly or through a wrapper that jumps on to such a
+/// function; through a wrapper that jumps on to a destination whose reads
+/// are not known (an import, a pointer, a retpoline) the call says it may
+/// take arguments the caller received.
+#[test]
+fn a_register_handed_on_to_a_known_function_is_its_argument() {
+    let rows_of = |file: &str| {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/handon")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-handon-{file}"), &bytes);
+        sweep_export(&cold, "store", "rows.tsv", true)
+    };
+    let text = |rows: &[ExportRow], file: &str, name: &str| {
+        let row = rows
+            .iter()
+            .find(|row| row.2.contains(&format!(" {name}(")))
+            .unwrap_or_else(|| panic!("{file}: no {name}"));
+        assert_eq!(row.1, "complete", "{file} {name}: {}", row.2);
+        row.2.clone()
+    };
+    let says_may_take = |text: &str| {
+        text.contains("a call of a function with no known prototype may also take")
+            && text.contains("arguments this function received")
+    };
+    let rows = rows_of("direct");
+    let direct = text(&rows, "direct", "c_direct");
+    assert!(direct.contains("F5(rdi + 1, rsi)"), "{direct}");
+    assert!(
+        direct.contains("c_direct(uint64_t rdi, uint64_t rsi)"),
+        "{direct}"
+    );
+    let set = text(&rows, "direct", "c_set");
+    assert!(set.contains("F5(rdi + 1, rdi)"), "{set}");
+    for file in ["wrap.so", "wrap_noplt.so", "wrap_retp.so"] {
+        let rows = rows_of(file);
+        let direct = text(&rows, file, "c_direct");
+        assert!(direct.contains("F4(rdi + 1, rsi)"), "{file}: {direct}");
+        let set = text(&rows, file, "c_set");
+        assert!(set.contains("F4(rdi + 1, rdi)"), "{file}: {set}");
+        assert!(!says_may_take(&set), "{file}: {set}");
+        let jump = text(&rows, file, "c_loc");
+        assert!(jump.contains("g_loc(rdi + 1, rsi)"), "{file}: {jump}");
+        for name in ["c_ext", "c_f3", "c_up"] {
+            let text = text(&rows, file, name);
+            assert!(says_may_take(&text), "{file} {name}: {text}");
+        }
+    }
+    let rows = rows_of("pe.dll");
+    let direct = text(&rows, "pe.dll", "c_direct");
+    assert!(direct.contains("(rcx + 1, rdx)"), "{direct}");
+    let jump = text(&rows, "pe.dll", "c_loc");
+    assert!(jump.contains("(rcx + 1, rdx)"), "{jump}");
+    let up = text(&rows, "pe.dll", "c_up");
+    assert!(says_may_take(&up), "{up}");
+}

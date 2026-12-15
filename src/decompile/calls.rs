@@ -415,6 +415,17 @@ pub trait CalleeSource {
         false
     }
 
+    /// The argument registers of `convention`, as a mask over
+    /// [`argument_registers`], that the function of the image at
+    /// `address`, or one it jumps to in tail position, hands on still
+    /// holding what it received to a destination whose reads are not
+    /// known (a jump through a pointer, a retpoline, an import's entry;
+    /// `callee_reads::resolve_handed_unknown`): that destination may take
+    /// them as arguments. 0 when none is known.
+    fn handed_unknown(&self, _address: u64, _convention: CallConvention) -> u32 {
+        0
+    }
+
     /// The widths the function of the image at `address` loads its stack
     /// parameters of `convention` at, packed as
     /// `callee_reads::resolve_stack_widths` gives them: which slots it may
@@ -4311,13 +4322,14 @@ fn ordered_arguments(
         .iter()
         .rposition(|arg| arg.is_some_and(|(_, held)| held == Held::Set))
         .map_or(0, |last| last + 1);
-    let (count, source) = match (prototype, bounds) {
+    let (count, source, read_count) = match (prototype, bounds) {
         (_, Some((least, most))) => {
             let count = if set == 0 { 0 } else { set.clamp(least, most) };
-            (count, Source::Heuristic)
+            (count, Source::Heuristic, count)
         }
         (Some(prototype), None) if !prototype.variadic => {
-            (usize::from(prototype.parameters), Source::Prototype)
+            let count = usize::from(prototype.parameters);
+            (count, Source::Prototype, count)
         }
         _ => {
             let declared = prototype.map_or(0, |prototype| usize::from(prototype.parameters));
@@ -4327,28 +4339,27 @@ fn ordered_arguments(
                 .iter()
                 .rposition(|entry| entry.is_some_and(|(.., uncertain)| !uncertain))
                 .map_or(0, |last| last + 1);
-            let mut count = set.max(float).max(declared);
-            // Microsoft x64: past a position a floating-point argument
-            // decided, an integer position the direct callee reads at
-            // entry is an argument too, as for a call that sets none
-            // (`read_arguments`), while every position before it holds a
-            // known value.
-            if float > set
-                && convention == CallConvention::MicrosoftX64
-                && let Target::Direct { address } = site.target
-            {
-                let integer = callees.argument_reads(address, convention).unwrap_or(0)
-                    & ((1 << registers.len()) - 1);
-                let last = (u32::BITS - integer.leading_zeros()) as usize;
-                if last > count
-                    && (0..last).all(|index| {
-                        state[index].is_some() || floats.get(index).copied().flatten().is_some()
-                    })
-                {
-                    count = last;
-                }
-            }
-            (count, Source::Heuristic)
+            let count = set.max(float).max(declared);
+            // System V and Microsoft x64: past the positions the function
+            // set, an integer position the direct callee reads at entry
+            // (its own header's parameters, through the functions it jumps
+            // to in tail position) is an argument too, as for a call that
+            // sets none (`read_arguments`): the function hands on what
+            // the register holds. A position left unknown on the way ends
+            // the list, and the text shows `?` there (`reads_past`).
+            let reads = if count > 0
+                && matches!(
+                    convention,
+                    CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+                ) {
+                reads_address(function, site, convention)
+                    .and_then(|address| callees.argument_reads(address, convention))
+                    .map_or(0, |reads| reads & ((1 << registers.len()) - 1))
+            } else {
+                0
+            };
+            let last = (u32::BITS - reads.leading_zeros()) as usize;
+            (count.max(last), Source::Heuristic, count)
         }
     };
     // Microsoft x64: the stack parameters a direct callee loads, asked
@@ -4359,8 +4370,15 @@ fn ordered_arguments(
     // (`/*?*/`) unless the callee reads that register too.
     let mut walked = None;
     let mut stack_reads = 0u32;
-    let mut register_reads = u32::MAX;
-    let set_count = count;
+    // The positions past those the function set that the callee reads.
+    let mut register_reads = if count > read_count && source == Source::Heuristic {
+        reads_address(function, site, convention)
+            .and_then(|address| callees.argument_reads(address, convention))
+            .unwrap_or(0)
+    } else {
+        u32::MAX
+    };
+    let set_count = read_count;
     if source == Source::Heuristic
         && convention == CallConvention::MicrosoftX64
         && let Target::Direct { address } = site.target
@@ -4653,11 +4671,50 @@ fn stack_slots(
     Some(slots)
 }
 
+/// Whether the direct callee of a call (System V or Microsoft x64) reads an
+/// integer argument register at entry past the arguments `args` shows: a
+/// register the call leaves unknown ended the list before it
+/// (`ordered_arguments`), so the text shows `?` there.
+fn reads_past(
+    function: &Function,
+    site: &CallSite,
+    args: &[RecoveredArg],
+    callees: &dyn CalleeSource,
+) -> bool {
+    let Some(convention) = site.convention else {
+        return false;
+    };
+    if !matches!(
+        convention,
+        CallConvention::MicrosoftX64 | CallConvention::SysvAmd64
+    ) {
+        return false;
+    }
+    let registers = argument_registers(convention);
+    let Some(reads) = reads_address(function, site, convention)
+        .and_then(|address| callees.argument_reads(address, convention))
+    else {
+        return false;
+    };
+    let reads = reads & ((1 << registers.len()) - 1);
+    // Microsoft x64: a position passes its integer or its XMM register.
+    let shown = args
+        .iter()
+        .filter(|arg| {
+            matches!(arg.place, ArgPlace::Register(_))
+                && (arg.float.is_none() || convention == CallConvention::MicrosoftX64)
+        })
+        .count();
+    (u32::BITS - reads.leading_zeros()) as usize > shown
+}
+
 /// Whether a jump (System V or Microsoft x64) to a destination whose reads
-/// are not known (an import, a pointer) may take more than the arguments
-/// `args` shows: an argument register past them still holds what this
-/// function received, or every register position is shown and the stack
-/// arguments this function received are handed on with them.
+/// are not known (an import, a pointer), or to a function of the image that
+/// hands registers on to one, may take more than the arguments `args`
+/// shows: an argument register past them (one that function hands on)
+/// still holds what this function received, or every register position is
+/// shown and the stack arguments this function received are handed on with
+/// them.
 fn hands_on_received(
     function: &Function,
     site: &CallSite,
@@ -4672,9 +4729,19 @@ fn hands_on_received(
             convention,
             CallConvention::MicrosoftX64 | CallConvention::SysvAmd64
         )
-        || reads_address(function, site, convention)
-            .is_some_and(|address| callees.argument_reads(address, convention).is_some())
     {
+        return false;
+    }
+    // A function of the image whose reads are known takes past them only
+    // the registers it hands on to a destination whose reads are not
+    // (`CalleeSource::handed_unknown`).
+    let open = match reads_address(function, site, convention) {
+        Some(address) if callees.argument_reads(address, convention).is_some() => {
+            callees.handed_unknown(address, convention)
+        }
+        _ => u32::MAX,
+    };
+    if open == 0 {
         return false;
     }
     let registers = argument_registers(convention);
@@ -4682,16 +4749,21 @@ fn hands_on_received(
         .iter()
         .filter(|arg| arg.float.is_none() && matches!(arg.place, ArgPlace::Register(_)))
         .count();
-    shown >= registers.len()
-        || registers[shown..].iter().any(|root| {
-            // A register the function never names holds what it received.
-            register(function, root).is_none_or(|var| {
-                site.args
-                    .iter()
-                    .find(|arg| arg.loc == ArgLoc::Register(var))
-                    .is_some_and(|arg| held(function, arg) == Held::Entry)
+    (shown >= registers.len() && open == u32::MAX)
+        || registers
+            .iter()
+            .enumerate()
+            .skip(shown)
+            .any(|(index, root)| {
+                // A register the function never names holds what it received.
+                open & (1 << index) != 0
+                    && register(function, root).is_none_or(|var| {
+                        site.args
+                            .iter()
+                            .find(|arg| arg.loc == ArgLoc::Register(var))
+                            .is_some_and(|arg| held(function, arg) == Held::Entry)
+                    })
             })
-        })
 }
 
 /// The entry offset of the first stack argument slot of a call, `tail`
@@ -5319,6 +5391,9 @@ fn describe(
             || (tail
                 && arity == Source::Heuristic
                 && hands_on_received(function, site, &args, callees))
+            || (arity == Source::Heuristic
+                && prototype.is_none()
+                && reads_past(function, site, &args, callees))
             || match arity {
                 Source::Prototype => prototype
                     .is_some_and(|prototype| args.len() < usize::from(prototype.parameters)),

@@ -3406,10 +3406,14 @@ mod callee_log {
         /// entry. Encoded after the stack hand-ons, which are then written
         /// even when empty.
         stack_widths: BTreeMap<u64, u64>,
-        /// `CalleeSource::clears_call_used` answered yes. Encoded last, as
-        /// one byte 1, only when it did; the stack widths are then written
-        /// even when empty.
+        /// `CalleeSource::clears_call_used` answered yes. Encoded after the
+        /// stack widths, as one byte 1, only when it did or when register
+        /// hand-ons follow (then 0 when it did not); the stack widths are
+        /// then written even when empty.
         clears_call_used: bool,
+        /// `CalleeSource::handed_unknown` answers that are not 0, by
+        /// address. Encoded last, only when not empty.
+        register_hand_ons: BTreeMap<u64, u32>,
     }
 
     impl Extension {
@@ -3437,6 +3441,7 @@ mod callee_log {
                 && self.stack_hand_ons.is_empty()
                 && self.stack_widths.is_empty()
                 && !self.clears_call_used
+                && self.register_hand_ons.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3459,7 +3464,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let widths = !self.stack_widths.is_empty() || self.clears_call_used;
+            let call_used = self.clears_call_used || !self.register_hand_ons.is_empty();
+            let widths = !self.stack_widths.is_empty() || call_used;
             let hand_ons = !self.stack_hand_ons.is_empty() || widths;
             let unbound = !self.unbound_imports.is_empty() || hand_ons;
             let ends = !self.declared_ends.is_empty() || unbound;
@@ -3598,8 +3604,17 @@ mod callee_log {
                     previous = address;
                 }
             }
-            if self.clears_call_used {
-                out.push(1);
+            if call_used {
+                out.push(u8::from(self.clears_call_used));
+            }
+            if !self.register_hand_ons.is_empty() {
+                push_varint(out, self.register_hand_ons.len() as u64);
+                let mut previous = entry;
+                for (&address, &mask) in &self.register_hand_ons {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    push_varint(out, u64::from(mask));
+                    previous = address;
+                }
             }
         }
 
@@ -3944,11 +3959,38 @@ mod callee_log {
             let clears_call_used = if input.0.is_empty() {
                 false
             } else {
+                let byte = input.byte()?;
                 ensure!(
-                    input.byte()? == 1,
+                    byte == 1 || byte == 0 && !input.0.is_empty(),
                     "callee answers have an invalid call-used section"
                 );
-                true
+                byte == 1
+            };
+            let register_hand_ons = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let count = input.varint()?;
+                ensure!(
+                    count != 0 && count <= input.0.len() as u64,
+                    "callee answers have an invalid register hand-on section"
+                );
+                let mut hand_ons = BTreeMap::new();
+                let mut previous = entry;
+                for _ in 0..count {
+                    let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
+                    let mask = u32::try_from(input.varint()?)
+                        .ok()
+                        .filter(|&mask| mask != 0);
+                    let Some(mask) = mask else {
+                        bail!("callee answers have an invalid register hand-on");
+                    };
+                    ensure!(
+                        hand_ons.insert(address, mask).is_none(),
+                        "callee answers repeat a register hand-on"
+                    );
+                    previous = address;
+                }
+                hand_ons
             };
             let extension = Self {
                 defined_names,
@@ -3974,6 +4016,7 @@ mod callee_log {
                 stack_hand_ons,
                 stack_widths,
                 clears_call_used,
+                register_hand_ons,
             };
             ensure!(
                 !extension.is_empty(),
@@ -4455,6 +4498,14 @@ mod callee_log {
             self.extension.stack_hand_ons.contains(&address)
         }
 
+        fn handed_unknown(&self, address: u64, _convention: CallConvention) -> u32 {
+            self.extension
+                .register_hand_ons
+                .get(&address)
+                .copied()
+                .unwrap_or(0)
+        }
+
         fn stack_argument_widths(&self, address: u64, _convention: CallConvention) -> Option<u64> {
             self.extension.stack_widths.get(&address).copied()
         }
@@ -4868,6 +4919,18 @@ mod callee_log {
             let answer = self.inner.clears_call_used();
             if answer {
                 self.log.borrow_mut().extension.clears_call_used = true;
+            }
+            answer
+        }
+
+        fn handed_unknown(&self, address: u64, convention: CallConvention) -> u32 {
+            let answer = self.inner.handed_unknown(address, convention);
+            if answer != 0 {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .register_hand_ons
+                    .insert(address, answer);
             }
             answer
         }
@@ -5360,6 +5423,42 @@ mod callee_log_tests {
         assert_eq!(replay, log);
         assert_eq!(
             addresses.map(|address| replay.unbound_import(address)),
+            answers
+        );
+        let mut invalid = bytes;
+        invalid.push(0);
+        assert!(CalleeLog::decode(&invalid, 0x1000).is_err());
+        Ok(())
+    }
+
+    /// Register hand-ons replay from the log, after the sections before
+    /// them written empty and a call-used byte of 0; a trailing empty
+    /// section is refused.
+    #[test]
+    fn register_hand_on_answers_round_trip_after_empty_sections() -> Result<()> {
+        struct HandsOn;
+        impl CalleeSource for HandsOn {
+            fn handed_unknown(&self, address: u64, _convention: crate::ir::CallConvention) -> u32 {
+                match address {
+                    0x6000 => 0b10,
+                    0x9008 => 0b111,
+                    _ => 0,
+                }
+            }
+        }
+        let recording = Recording::new(&HandsOn);
+        let addresses = [0x6000, 0x1000, 0x9008];
+        let answers = addresses
+            .map(|address| recording.handed_unknown(address, crate::ir::CallConvention::SysvAmd64));
+        assert_eq!(answers, [0b10, 0, 0b111]);
+        let log = recording.into_log();
+        let bytes = log.encode(0x1000)?;
+        let replay = CalleeLog::decode(&bytes, 0x1000)?;
+        assert_eq!(replay, log);
+        assert!(!replay.clears_call_used());
+        assert_eq!(
+            addresses
+                .map(|address| replay.handed_unknown(address, crate::ir::CallConvention::SysvAmd64)),
             answers
         );
         let mut invalid = bytes;

@@ -2121,12 +2121,20 @@ fn unknown_float_passthroughs(
             continue;
         };
         let address = call.target.or(call.slot);
+        let unknown = call.import.is_some()
+            || address.is_some_and(|address| callees.unbound_import(address))
+            || address.is_none();
+        // A function of the image that hands these registers on, still
+        // holding what it received, to a destination whose reads are not
+        // known (`CalleeSource::handed_unknown`).
+        let handed = match address {
+            Some(address) if !unknown => callees.handed_unknown(address, convention),
+            _ => 0,
+        };
         if call.arity != Source::Heuristic
             || call.args.is_empty()
             || call.prototyped
-            || !(call.import.is_some()
-                || address.is_some_and(|address| callees.unbound_import(address))
-                || address.is_none())
+            || !(unknown || handed != 0)
         {
             continue;
         }
@@ -2172,7 +2180,8 @@ fn unknown_float_passthroughs(
         // call comes before: the callee may read it as an argument this
         // function hands on (`RecoveredCall::integer_unshown`). A later
         // register alone says nothing the next one does not. A tail call
-        // that may hand on more already shows `?`.
+        // that may hand on more already shows `?`. Through a function of
+        // the image, the register must be one it hands on.
         let positions: &[&str] = match convention {
             CallConvention::SysvAmd64 => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
             CallConvention::MicrosoftX64 => &["rcx", "rdx", "r8", "r9"],
@@ -2193,6 +2202,7 @@ fn unknown_float_passthroughs(
         };
         if position.is_some()
             && !call.incomplete_arguments
+            && (unknown || handed & (1 << shown_integers) != 0)
             && positions
                 .get(shown_integers)
                 .is_some_and(|root| match var_of(root) {
@@ -2205,6 +2215,11 @@ fn unknown_float_passthroughs(
             && first()
         {
             integers_unshown.push(call.instruction);
+        }
+        // What a function of the image reads of the XMM registers is
+        // known: no floating-point clause.
+        if !unknown {
+            continue;
         }
         let integers = ["rcx", "rdx", "r8", "r9"];
         // The XMM argument registers that hold the function's entry value

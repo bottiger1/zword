@@ -114,6 +114,10 @@ pub struct BodyReads {
     /// does not know, which may load any stack argument the body's caller
     /// wrote (the reads above are a lower bound there).
     pub unknown_exit: bool,
+    /// Registers that reach an exit to a destination the body does not
+    /// know (a jump through a pointer) still holding their entry value:
+    /// that destination may read them as arguments.
+    pub handed_unknown: u32,
     /// System V and Microsoft x64: what the body leaves in XMM0 and XMM1
     /// where it returns (`xmm_results::result_paths`); `None` when that is
     /// not known.
@@ -256,6 +260,7 @@ pub fn body_reads(
     };
     // Whether some exit jumps to a destination the body does not know.
     let mut unknown_exit = false;
+    let mut handed_unknown = 0u32;
     let mut operands: Vec<ValueId> = Vec::new();
     // Values the body only stores, decided below.
     let mut stored: Vec<(ValueId, ValueId)> = Vec::new();
@@ -343,15 +348,32 @@ pub fn body_reads(
             // A jump to a destination the body does not know
             // (`BodyReads::unknown_exit`).
             Terminator::IndirectJump {
-                target, targets, ..
+                target,
+                targets,
+                values,
             } => {
                 operands.push(*target);
-                unknown_exit |= targets.is_empty();
+                if targets.is_empty() {
+                    unknown_exit = true;
+                    if !super::calls::unnamed_may_change(function, index) {
+                        handed_unknown |= unnamed;
+                    }
+                    for &(loc, value) in values {
+                        handed_unknown |= handed_bit(usize::from(loc.var()), value);
+                    }
+                }
             }
             Terminator::TailCall { site, .. } => {
                 if let Target::Indirect { value } = site.target {
                     operands.push(value);
                     unknown_exit = true;
+                    if !super::calls::unnamed_may_change(function, index) {
+                        handed_unknown |= unnamed;
+                    }
+                    for arg in &site.args {
+                        let ArgLoc::Register(var) = arg.loc;
+                        handed_unknown |= handed_bit(usize::from(var), arg.value);
+                    }
                 }
             }
             // A return's observed state and the return address are not
@@ -436,6 +458,7 @@ pub fn body_reads(
         ],
     ) = stack_reads(function, convention);
     result.unknown_exit = unknown_exit;
+    result.handed_unknown = handed_unknown;
     result.stack_forwarded = stack_forwarded(function, convention, tail_jumps);
     let floats = match convention {
         CallConvention::SysvAmd64 => float_reads(function, &used, &save_area),
@@ -1239,8 +1262,60 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
         )
     });
     let mut reads = body_reads(&build.function, convention, &tail_jumps);
+    // A function that starts with a call into a speculation trap whose
+    // callee does not return to this function's caller is a retpoline:
+    // that callee returns through the pointer it stored, a jump through a
+    // pointer with every register this function received.
+    if abi.is_some() && retpoline(&ir, &pops) {
+        reads.handed_unknown = (1 << argument_registers(convention).len()) - 1;
+    }
     reads.results = paths;
     Some(reads)
+}
+
+/// Whether `ir` starts (after an `endbr64`) with a call into a
+/// speculation trap whose callee is no return thunk (`pops`, the callees
+/// that return to the caller's caller): a retpoline.
+fn retpoline(ir: &crate::ir::FunctionIr, pops: &BTreeSet<u64>) -> bool {
+    let Some(first) = ir.blocks.iter().find(|block| block.start == ir.entry) else {
+        return false;
+    };
+    let mut instructions = first.instructions.iter();
+    let Some(mut call) = instructions.next() else {
+        return false;
+    };
+    if call.bytes == "f30f1efa" {
+        let Some(next) = instructions.next() else {
+            return false;
+        };
+        call = next;
+    }
+    trap_targets(ir)
+        .iter()
+        .any(|&(at, target)| at == call.address && !pops.contains(&target))
+}
+
+/// The functions `ir` calls directly into a speculation trap
+/// ([`xmm_results::calls_into_traps`]), with the address of each call.
+fn trap_targets(ir: &crate::ir::FunctionIr) -> Vec<(u64, u64)> {
+    let traps = super::xmm_results::calls_into_traps(ir);
+    ir.blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| traps.contains(&instruction.address))
+        .filter_map(|instruction| {
+            instruction.effects.iter().find_map(|effect| match effect {
+                Effect::Call {
+                    target: ControlTarget::Direct { address },
+                }
+                | Effect::AbiCall {
+                    target: ControlTarget::Direct { address },
+                    ..
+                } => Some((instruction.address, *address)),
+                _ => None,
+            })
+        })
+        .collect()
 }
 
 /// The functions `ir` calls into a speculation trap
@@ -1249,23 +1324,9 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
 /// call is `ir`'s own return (a return thunk).
 fn pops_to_caller(image: &Image, ir: &crate::ir::FunctionIr) -> BTreeSet<u64> {
     let profile = super::profile::profile(super::profile::NATIVE_HIR_PROFILE);
-    let traps = super::xmm_results::calls_into_traps(ir);
     let mut found = BTreeSet::new();
-    for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
-        if !traps.contains(&instruction.address) {
-            continue;
-        }
-        let target = instruction.effects.iter().find_map(|effect| match effect {
-            Effect::Call {
-                target: ControlTarget::Direct { address },
-            }
-            | Effect::AbiCall {
-                target: ControlTarget::Direct { address },
-                ..
-            } => Some(*address),
-            _ => None,
-        });
-        let (Some(target), Some(profile)) = (target, profile) else {
+    for (_, target) in trap_targets(ir) {
+        let Some(profile) = profile else {
             continue;
         };
         if found.contains(&target) {
@@ -1591,6 +1652,13 @@ impl StoredReads {
     /// may load past their low bits; see [`resolve_stack_widths`].
     pub fn stack_argument_widths(&self, entry: u64, convention: CallConvention) -> Option<u64> {
         resolve_stack_widths(entry, |address| self.body(address, convention))
+    }
+
+    /// The argument registers the function at `entry` hands on unchanged
+    /// to a destination whose reads are not known; see
+    /// [`resolve_handed_unknown`].
+    pub fn handed_unknown(&self, entry: u64, convention: CallConvention) -> Option<u32> {
+        resolve_handed_unknown(entry, |address| self.body(address, convention))
     }
 
     /// Whether the function at `entry`, or a function it jumps to in tail
@@ -2039,6 +2107,48 @@ pub fn resolve_unknown_exit(entry: u64, mut body: impl FnMut(u64) -> Option<Body
             .any(|&destination| !chain.contains(&destination) && visit(destination, chain, body));
         chain.pop();
         found
+    }
+    visit(entry, &mut Vec::new(), &mut limited)
+}
+
+/// The argument registers the function at `entry` hands on, still
+/// holding their entry value, to a destination whose reads are not known:
+/// through a jump to a pointer ([`BodyReads::handed_unknown`]), or a jump
+/// in tail position to an address with no body (an import's entry), and
+/// so through the functions it jumps to in tail position, at most
+/// [`MAX_DEPTH`] deep and [`MAX_BODIES`] bodies in all. `None` when the
+/// function at `entry` itself has no answer.
+pub fn resolve_handed_unknown(
+    entry: u64,
+    mut body: impl FnMut(u64) -> Option<BodyReads>,
+) -> Option<u32> {
+    let mut budget = MAX_BODIES;
+    let mut limited = |address: u64| {
+        budget = budget.checked_sub(1)?;
+        body(address)
+    };
+    fn visit(
+        entry: u64,
+        chain: &mut Vec<u64>,
+        body: &mut dyn FnMut(u64) -> Option<BodyReads>,
+    ) -> Option<u32> {
+        let reads = body(entry)?;
+        let mut mask = reads.handed_unknown;
+        if chain.len() >= MAX_DEPTH {
+            return Some(mask);
+        }
+        chain.push(entry);
+        for &(destination, handed) in &reads.forwarded {
+            if handed & !mask == 0
+                || chain.contains(&destination)
+                || !reads.stack_forwarded.contains(&destination)
+            {
+                continue;
+            }
+            mask |= handed & visit(destination, chain, body).unwrap_or(u32::MAX);
+        }
+        chain.pop();
+        Some(mask)
     }
     visit(entry, &mut Vec::new(), &mut limited)
 }
