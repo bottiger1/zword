@@ -1687,3 +1687,63 @@ fn texts_the_decompiler_cut_are_never_equal_and_say_which_side_was_cut() {
     assert_eq!(lines["lines_added"], 0, "{lines}");
     assert_eq!(lines["lines_removed"], 0, "{lines}");
 }
+
+#[test]
+fn a_text_cut_on_one_side_only_ends_with_a_changed_line_saying_so() {
+    use std::io::Read;
+    let scratch = Scratch::new("bindiff-data-cut-one-side");
+    let store = scratch.0.join("store");
+    let image = |name: &str| {
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(
+            std::fs::File::open(fixture(&format!("{name}.so.gz"))).unwrap(),
+        )
+        .read_to_end(&mut bytes)
+        .unwrap();
+        let path = scratch.0.join(format!("{name}.so"));
+        std::fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    // 12,000 stores, cut by the decompiler, against 11,000, printed whole.
+    let (base, short) = (image("cut_base"), image("cut_short"));
+    let page = |offset: usize, limit: usize| {
+        zword(
+            &store,
+            &[
+                "diff",
+                &base,
+                &short,
+                "--view",
+                "pair",
+                "--function",
+                "f_tail",
+                "--budget-ms",
+                "60000",
+                "--offset",
+                &offset.to_string(),
+                "--limit",
+                &limit.to_string(),
+            ],
+        )["pseudocode_diff"]
+            .clone()
+    };
+    let first = page(0, 1);
+    assert_eq!(first["status"], "partial", "{first}");
+    assert_eq!(
+        first["texts_cut"]["old"], "pseudocode output limit reached",
+        "{first}"
+    );
+    assert!(first["texts_cut"]["new"].is_null(), "{first}");
+    let total = first["total"].as_u64().unwrap() as usize;
+    let last = page(total.saturating_sub(20), 20);
+    let lines = last["hunk_lines"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{last}"));
+    assert!(
+        lines
+            .iter()
+            .any(|line| line["kind"] == "-"
+                && line["text"] == "// cut: pseudocode output limit reached"),
+        "{last}"
+    );
+}

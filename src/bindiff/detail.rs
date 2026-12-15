@@ -1328,6 +1328,7 @@ pub(crate) fn pseudocode(
     old_text: &[SourceText],
     new_text: &[SourceText],
     differing: [HashSet<u64>; 2],
+    cuts: [Option<&str>; 2],
     offset: usize,
     limit: usize,
 ) -> Value {
@@ -1370,8 +1371,15 @@ pub(crate) fn pseudocode(
         }
         lines.into_iter().take(MAX_DIFF_LINES).collect()
     };
-    let old_lines = normalise(old_text, old, false, &old_addresses);
-    let new_lines = normalise(new_text, new, true, &new_addresses);
+    let mut old_lines = normalise(old_text, old, false, &old_addresses);
+    let mut new_lines = normalise(new_text, new, true, &new_addresses);
+    // A text that ends before its function does ends with a line that says
+    // so: a cut on one side only is a changed line.
+    for (lines, cut) in [(&mut old_lines, cuts[0]), (&mut new_lines, cuts[1])] {
+        if let Some(reason) = cut {
+            lines.push(format!("// cut: {reason}"));
+        }
+    }
     let mut reply = json!({
         "old_lines": old_lines.len(),
         "new_lines": new_lines.len(),

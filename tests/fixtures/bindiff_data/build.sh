@@ -140,3 +140,11 @@ done
 for e in base new; do D=""; [ $e = new ] && D="-DEDIT_new"
   gcc -O2 -fPIC -shared -masm=intel -fcf-protection=none -Wl,--build-id=none $D -o shifts_mem_$e.so shifts_mem.c
 done
+# The same function with 11,000 stores, which the decompiler prints whole:
+# against cut_base only the old text is cut.
+awk 'BEGIN { print "void f_tail(volatile long *g, long x) {";
+  for (i = 0; i < 11000; i++) printf "    g[%d] = x * %d + %d;\n", i % 4000, i * 29 + 9, i;
+  print "}" }' > /tmp/cut_short.c
+gcc -O2 -fPIC -shared -fcf-protection=none -Wl,--build-id=none /tmp/cut_short.c -o cut_short.so
+gzip -9 -n -f cut_short.so
+rm -f /tmp/cut_short.c

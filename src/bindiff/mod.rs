@@ -1520,6 +1520,7 @@ impl Context<'_> {
             source_text(request.new, self.new_index, pair.new, &new_text),
         ) {
             (Some(left), Some(right)) => {
+                let (old_cut, new_cut) = (text_cut(&old_text), text_cut(&new_text));
                 let mut lines = detail::pseudocode(
                     diff,
                     &pairs,
@@ -1529,10 +1530,10 @@ impl Context<'_> {
                     &left,
                     &right,
                     differing,
+                    [old_cut, new_cut],
                     self.request.offset,
                     self.limit,
                 );
-                let (old_cut, new_cut) = (text_cut(&old_text), text_cut(&new_text));
                 if old_cut.is_some() || new_cut.is_some() {
                     // Lines past a cut are not compared: equal is not known.
                     lines["status"] = json!("partial");
@@ -1541,7 +1542,7 @@ impl Context<'_> {
                     }
                     lines["texts_cut"] = json!({ "old": old_cut, "new": new_cut });
                     lines["cut_note"] = json!(
-                        "The text of the side texts_cut names ends before the function does, so no line past the cut is compared: a difference there is not shown, and equal is null instead of true."
+                        "The text of the side texts_cut names ends before the function does, so no line past the cut is compared: a difference there is not shown, and equal is null instead of true. That text ends with the line `// cut: <reason>`, so a cut on one side only shows as a changed line."
                     );
                 }
                 lines
