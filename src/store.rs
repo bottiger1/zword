@@ -692,18 +692,19 @@ fn snapshot_input_inner_from_file(
         drop(output);
         return Err(error);
     }
-    // The copy is hashed while it is written and is private until renamed:
-    // seal it (backdate its last-write time) so its verification record is
-    // not racy and any later write is visible (see snapshot_verify).
+    // The copy is hashed while it is written. It gets no verification
+    // record: by the time one could be written the path may name another
+    // file, and its change time is too recent for a record anyway (see
+    // snapshot_verify). The first open after the racy window hashes it and
+    // records the file it hashed.
     let result = copy_input(input, &mut output, max_bytes, capture).and_then(|copied| {
-        let sealed = crate::snapshot_verify::seal_private(&output).ok();
         if !crate::capsule::omit_draft_sync(&temporary) {
             output.sync_all()?;
         }
-        Ok((copied, sealed))
+        Ok(copied)
     });
     drop(output);
-    let ((size, binary_id), sealed) = match result {
+    let (size, binary_id) = match result {
         Ok(value) => value,
         Err(error) => {
             let _ = fs::remove_file(&temporary);
@@ -718,7 +719,7 @@ fn snapshot_input_inner_from_file(
     let canonical = dir.join("input.bin");
     let canonical_is_regular = fs::symlink_metadata(&canonical)
         .is_ok_and(|metadata| !is_redirect(&metadata) && metadata.is_file());
-    let mut proven = sealed;
+    let mut proven = None;
     // The file an existing snapshot was proven from by a full hash.
     let mut hashed: Option<File> = None;
     let (path, published) = if canonical.exists() {
@@ -773,15 +774,16 @@ fn snapshot_input_inner_from_file(
         permissions.set_readonly(true);
         fs::set_permissions(&path, permissions)?;
     }
-    // Record the proof (the hashed copy, or the full hash of the existing
-    // snapshot) for later opens: a full hash describes the file it read,
-    // never whatever the path names by now.
-    match (proven, &hashed) {
-        (Some(proven), Some(file)) => {
-            crate::snapshot_verify::record_verified_from(&path, file, &binary_id, proven);
+    #[cfg(test)]
+    AFTER_PUBLISH.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(&path);
         }
-        (Some(proven), None) => crate::snapshot_verify::record_verified(&path, &binary_id, proven),
-        (None, _) => {}
+    });
+    // Record the full hash of an existing snapshot for later opens: it
+    // describes the file it read, never whatever the path names by now.
+    if let (Some(proven), Some(file)) = (proven, &hashed) {
+        crate::snapshot_verify::record_verified_from(&path, file, &binary_id, proven);
     }
     if !crate::capsule::omit_draft_sync(&dir)
         && let Ok(directory) = File::open(&dir)
@@ -883,9 +885,8 @@ pub fn adopt_materialized(
     if !snapshot_matches(&staged, &binary_id, Some(size))? {
         bail!("materialized child failed size or SHA-256 verification");
     }
-    // The staged child is private to this materialization and was just
-    // hashed in full: seal it so its published record is not racy.
-    let sealed = crate::snapshot_verify::seal_private_path(&staged).ok();
+    // The published child gets no verification record (see snapshot_input):
+    // its first open after the racy window hashes it and records it.
     let dir = object_directory(&materialization.root, &binary_id, true)?;
     #[cfg(target_os = "macos")]
     let _object_guard = mac_private_container(&dir)?;
@@ -916,9 +917,6 @@ pub fn adopt_materialized(
             let mut permissions = path.metadata()?.permissions();
             permissions.set_readonly(true);
             fs::set_permissions(&path, permissions)?;
-            if let Some(sealed) = sealed {
-                crate::snapshot_verify::record_verified(&path, &binary_id, sealed);
-            }
         }
         if let Ok(directory) = File::open(&dir) {
             let _ = directory.sync_all();
@@ -1400,6 +1398,17 @@ thread_local! {
     /// records them. Recorded on every platform, also where a directory
     /// cannot be synced and the request does nothing.
     pub(crate) static SYNCED_DIRECTORIES: std::cell::RefCell<Option<Vec<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+type PublishHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Called on this thread with the path an import has just published
+    /// its snapshot under, before anything else reads that path.
+    pub(crate) static AFTER_PUBLISH: std::cell::RefCell<Option<PublishHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -5166,6 +5175,56 @@ mod tests {
             load_function_graph(&root, &binary_id, address, Some(&saved.artifact_id), 10, 10)?;
         assert_eq!(artifact_id, saved.artifact_id);
         assert_eq!(serde_json::to_vec(&loaded)?, serde_json::to_vec(&graph)?);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// A settled file put at the path a fresh import has just published
+    /// (here a whole object directory swapped in) is not vouched for: the
+    /// import writes no record by path, so the first open hashes what the
+    /// path names and refuses it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_swapped_in_after_an_import_publishes_is_not_vouched_for() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "zword-snapshot-swap-test-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        private_directory_builder(true).create(&root)?;
+        let input = root.join("source.bin");
+        let original = vec![0x5a_u8; 300_000];
+        fs::write(&input, &original)?;
+        let store = root.join("store");
+        let binary_id = hash_file(&input)?;
+        // The directory to swap in: the same name inside, a damaged copy of
+        // the same size, written and changed long before.
+        let swap = root.join("swap");
+        fs::create_dir_all(&swap)?;
+        let mut damaged = original.clone();
+        damaged[200_000] ^= 1;
+        fs::write(swap.join("input.bin"), &damaged)?;
+        File::options()
+            .write(true)
+            .open(swap.join("input.bin"))?
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(600))?;
+        std::thread::sleep(
+            crate::snapshot_verify::RACY_WINDOW + std::time::Duration::from_millis(100),
+        );
+        let (from, aside) = (swap.clone(), root.join("aside"));
+        AFTER_PUBLISH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |path: &Path| {
+                let object = path.parent().unwrap();
+                fs::rename(object, &aside).unwrap();
+                fs::rename(&from, object).unwrap();
+            }));
+        });
+        let snapshot = snapshot_input(&input, &store, 1 << 20);
+        AFTER_PUBLISH.with(|hook| *hook.borrow_mut() = None);
+        let snapshot = snapshot?;
+        assert_eq!(snapshot.binary_id, binary_id);
+        assert!(!crate::snapshot_verify::vouches(&snapshot.path, &binary_id));
+        assert!(open_snapshot(&store, &binary_id).is_err());
         fs::remove_dir_all(root)?;
         Ok(())
     }

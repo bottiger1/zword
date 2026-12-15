@@ -24,15 +24,15 @@
 //! * the record is not *racy*: the file's last-write time, and its change
 //!   time where the host reports one, are both more than `RACY_WINDOW` older
 //!   than the moment its content was last proven (the start of the full
-//!   hash, or the moment the store sealed a private copy). File times have
+//!   hash). File times have
 //!   coarse granularity (a kernel tick on Linux, 2 s on FAT), so a write in
 //!   the same tick as the proof could otherwise leave the times unchanged;
 //!   this is git's "racy clean" rule. The last-write time can be set back
 //!   by whoever writes the file, so it alone does not show that the tick
-//!   has passed; the change time cannot be set on Unix. Sealing a private
-//!   copy changes its change time, so a freshly imported snapshot gets no
-//!   record: its first open after `RACY_WINDOW` hashes it in full once and
-//!   records it then.
+//!   has passed; the change time cannot be set on Unix. A record is only
+//!   ever written from the open file that was hashed: a freshly imported
+//!   snapshot gets none, and its first open after `RACY_WINDOW` hashes it
+//!   in full once and records it then.
 //!
 //! What is detected without a full hash: any change of size; any write
 //! through the file system API after the content was proven (it moves the

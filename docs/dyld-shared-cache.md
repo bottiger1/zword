@@ -198,10 +198,10 @@ least 2 s older than that moment, a write in the same timestamp tick (a
 kernel tick on Linux, 2 s on FAT) could have left the times unchanged, so
 the record is never written or accepted. The change time counts because the
 writer can set the last-write time back but, on Unix, not the change time.
-The store backdates the last-write time of the copies it writes itself by
-3 s while they are still private (import, materialized children); that
-changes their change time, so a fresh import is hashed in full once more on
-its first open after 2 s, and recorded then.
+The store writes no record for the copies it writes itself (import,
+materialized children): a record is only written from the open file that a
+full hash read, so a fresh import is hashed in full once more on its first
+open after 2 s, and recorded then.
 
 Detected without a full hash: any size change; any write through the file
 system after the content was proven, including one in the same clock tick
