@@ -2344,11 +2344,11 @@ fn a_callee_loading_a_stack_parameter_takes_every_register_position() {
         printed.contains("sub_9000(1, 2, 3, /*?*/ r9, 5, 6)"),
         "{printed}"
     );
-    // A callee that loads no stack parameter leaves the list as the
-    // caller's writes give it.
+    // A callee that loads no stack parameter and does not read R9 leaves
+    // the list as the caller's writes give it.
     let printed = shown(&StackReads {
         stack: 0,
-        registers: 0b1111,
+        registers: 0b0111,
     });
     assert!(printed.contains("sub_9000(1, 2, 3)"), "{printed}");
 }
@@ -2697,7 +2697,11 @@ fn system_v_stack_arguments_the_callee_loads_are_not_marked() {
     );
     // A stack parameter adds no register position under System V: a
     // structure passed in memory leaves the integer registers free.
-    let printed = shown(sysv_stack_call(false), &both);
+    let three = StackReads {
+        stack: 0b11,
+        registers: 0b111,
+    };
+    let printed = shown(sysv_stack_call(false), &three);
     assert!(printed.contains("sub_9000(1, 2, 3)"), "{printed}");
 }
 
@@ -3759,9 +3763,9 @@ fn a_call_with_no_argument_of_its_own_shows_what_the_callee_reads() {
         printed.contains("sub_9000(rdi);") && printed.contains("sub_9000();"),
         "{printed}"
     );
-    // A caller that sets an argument register shows its own arguments; the
-    // callee's reads are asked for only about the XMM registers (once for
-    // the entry values, once for the XMM arguments the call does not show).
+    // A caller that sets an argument register shows its own arguments and
+    // past them every register the callee reads: RDX still holds the
+    // caller's entry value.
     let ir = program(vec![
         set("rsi", 5),
         call(CallConvention::SysvAmd64, None),
@@ -3769,8 +3773,10 @@ fn a_call_with_no_argument_of_its_own_shows_what_the_callee_reads() {
     ]);
     let source = Reads::new(0b111);
     let printed = text(&native_with(ir, "elf", &source));
-    assert!(printed.contains("sub_9000(rdi, 5);"), "{printed}");
-    assert_eq!(source.asked.get(), 2);
+    assert!(printed.contains("sub_9000(rdi, 5, rdx);"), "{printed}");
+    // Twice for the XMM registers as above, once for the positions past
+    // the caller's own and once for the reads that keep them unmarked.
+    assert_eq!(source.asked.get(), 4);
 }
 
 #[test]

@@ -390,10 +390,23 @@ pub fn body_reads(
     // whether or not the call passed one. Those stores are no evidence of
     // a parameter; every other use still is. Elsewhere a store of a
     // register (MSVC's home-space spill of a parameter) is a read.
+    // AL is read out of RAX's entry value (`test al, al`); the marks above
+    // reach the low byte, not yet the value it is taken from.
     let variadic = convention == CallConvention::SysvAmd64
         && var_of("rax").is_some_and(|rax| {
+            let entry = |id: ValueId| {
+                matches!(
+                    function.values.get(id as usize).map(|value| &value.op),
+                    Some(Op::LiveIn(var)) if usize::from(*var) == rax
+                )
+            };
             function.values.iter().enumerate().any(|(id, value)| {
-                matches!(value.op, Op::LiveIn(var) if usize::from(var) == rax) && used[id]
+                used[id]
+                    && match value.op {
+                        Op::LiveIn(var) => usize::from(var) == rax,
+                        Op::Extract { v, .. } => entry(v),
+                        _ => false,
+                    }
             })
         });
     // A System V variadic prologue stores XMM0 to XMM7 into its register

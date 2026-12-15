@@ -242,7 +242,14 @@ fn a_variadic_prologue_saving_every_register_is_not_a_read_of_each() {
     // The System V variadic prologue: the register save area receives
     // RSI, RDX, RCX, R8 and R9, and AL (the vector register count) is
     // tested. The fixed parameter RDI is used as a pointer.
-    let mut effects = vec![compare(read("rax"), constant(0))];
+    // test al, al
+    let mut effects = vec![Effect::Flags {
+        op: crate::ir::BinaryOp::And,
+        rule: crate::ir::FlagRule::X86Logic,
+        left: read_bits("rax", 8),
+        right: read_bits("rax", 8),
+        bits: 8,
+    }];
     for (slot, root) in ["rsi", "rdx", "rcx", "r8", "r9"].iter().enumerate() {
         effects.push(store(based("rsp", -0xa8 + 8 * slot as i64), read(root)));
     }

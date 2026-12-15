@@ -10503,7 +10503,14 @@ fn a_register_handed_on_to_a_known_function_is_its_argument() {
     let text = |rows: &[ExportRow], file: &str, name: &str| {
         let row = rows
             .iter()
-            .find(|row| row.2.contains(&format!(" {name}(")))
+            .find(|row| {
+                // The row whose header names the function, not a caller's.
+                row.2.lines().any(|line| {
+                    !line.starts_with(' ')
+                        && line.contains(&format!(" {name}("))
+                        && line.ends_with('{')
+                })
+            })
             .unwrap_or_else(|| panic!("{file}: no {name}"));
         assert_eq!(row.1, "complete", "{file} {name}: {}", row.2);
         row.2.clone()
