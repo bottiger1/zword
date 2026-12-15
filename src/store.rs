@@ -2025,14 +2025,28 @@ impl MismatchStamp {
         }
     }
 
-    /// Whether the file was last written more than `RACY_WINDOW` before
-    /// `started`, so a later write must move its last-write time.
+    /// Whether the file was last written, and on Unix last changed, more
+    /// than `RACY_WINDOW` before `started`, so a later write must move its
+    /// times. The last-write time alone may have been set back by the
+    /// writer; the change time cannot be.
     fn settled_before(&self, started: SystemTime) -> bool {
-        self.modified.is_some_and(|modified| {
-            modified
-                .checked_add(crate::snapshot_verify::RACY_WINDOW)
+        let settled = |time: SystemTime| {
+            time.checked_add(crate::snapshot_verify::RACY_WINDOW)
                 .is_some_and(|settled| settled < started)
-        })
+        };
+        let changed = self.object.map(|(_, _, seconds, nanoseconds)| {
+            u64::try_from(seconds).ok().and_then(|seconds| {
+                UNIX_EPOCH.checked_add(std::time::Duration::new(
+                    seconds,
+                    u32::try_from(nanoseconds).unwrap_or(0),
+                ))
+            })
+        });
+        self.modified.is_some_and(settled)
+            && match changed {
+                None => true,
+                Some(changed) => changed.is_some_and(settled),
+            }
     }
 }
 
@@ -5157,8 +5171,9 @@ mod tests {
         fs::write(&input, b"original binary bytes")?;
         let snapshot = snapshot_input(&input, &root.join("store"), 1024)?;
         assert_eq!(snapshot.binary_id, hash_file(&snapshot.path)?);
-        // The sealed import is vouched for at once (no racy record) ...
-        assert!(crate::snapshot_verify::vouches(
+        // The sealed import changed a moment ago, so no record vouches for
+        // it yet: its first open hashes it ...
+        assert!(!crate::snapshot_verify::vouches(
             &snapshot.path,
             &snapshot.binary_id
         ));
@@ -6266,11 +6281,15 @@ mod tests {
         for (n, path) in padding.iter().enumerate() {
             let mut file = private_file_options().open(path)?;
             file.write_all(&vec![n as u8; 4096])?;
-            // Written long enough ago that a later write must move the time.
             file.set_modified(SystemTime::now() - std::time::Duration::from_secs(60))?;
         }
-        // With the record this installation wrote, the input is found
-        // without hashing the padding: none of it is remembered as tried.
+        // Written and changed long enough ago that a later write must move
+        // their times: the change time cannot be set back, only waited out.
+        std::thread::sleep(
+            crate::snapshot_verify::RACY_WINDOW + std::time::Duration::from_millis(100),
+        );
+        // The input is found without hashing the padding: none of it is
+        // remembered as tried.
         assert_eq!(open_snapshot(&root, &id)?, snapshot.path);
         let stamp = |path: &Path| fs::symlink_metadata(path).map(|m| MismatchStamp::of(&m));
         for path in &padding {

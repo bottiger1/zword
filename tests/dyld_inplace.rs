@@ -30,8 +30,9 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// Write the cache into `dir/cache`, with file times a minute old so a
-/// verification record is not racy (see `snapshot_verify`).
+/// Write the cache into `dir/cache`, with file times a minute old and
+/// change times past the racy window, so a verification record is not racy
+/// (see `snapshot_verify`).
 fn write(spec: &Spec, dir: &Path) -> PathBuf {
     let cache = dir.join("cache");
     std::fs::create_dir_all(&cache).unwrap();
@@ -39,6 +40,8 @@ fn write(spec: &Spec, dir: &Path) -> PathBuf {
     for entry in std::fs::read_dir(&cache).unwrap() {
         age(&entry.unwrap().path());
     }
+    // The change time cannot be set back, only waited out.
+    std::thread::sleep(zword::snapshot_verify::RACY_WINDOW + Duration::from_millis(100));
     main
 }
 

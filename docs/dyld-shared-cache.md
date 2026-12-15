@@ -193,13 +193,15 @@ to the full hash, and a successful full hash rewrites the record.
 
 A record is also refused when it is *racy* (git's "racily clean" rule):
 the record keeps the moment the content was proven (the start of the full
-hash), and if the file's last-write time is not at least 2 s older than
-that moment, a write in the same timestamp tick (a kernel tick on Linux,
-2 s on FAT) could have left the time unchanged, so the record is never
-written or accepted. The store backdates the last-write time of the copies
-it writes itself by 3 s while they are still private (import, materialized
-children), so a fresh import is accepted at once and any later write sets
-a time that cannot match.
+hash), and if the file's last-write time or its change time is not at
+least 2 s older than that moment, a write in the same timestamp tick (a
+kernel tick on Linux, 2 s on FAT) could have left the times unchanged, so
+the record is never written or accepted. The change time counts because the
+writer can set the last-write time back but, on Unix, not the change time.
+The store backdates the last-write time of the copies it writes itself by
+3 s while they are still private (import, materialized children); that
+changes their change time, so a fresh import is hashed in full once more on
+its first open after 2 s, and recorded then.
 
 Detected without a full hash: any size change; any write through the file
 system after the content was proven, including one in the same clock tick

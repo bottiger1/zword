@@ -21,20 +21,26 @@
 //! identity, a different sample) falls back to the full SHA-256, and a
 //! successful full hash rewrites the record.
 //!
-//! * the record is not *racy*: the file's last-write time is more than
-//!   `RACY_WINDOW` older than the moment its content was last proven (the
-//!   start of the full hash, or the moment the store sealed a private copy).
-//!   File times have coarse granularity (a kernel tick on Linux, 2 s on FAT),
-//!   so a write in the same tick as the hash could otherwise leave the time
-//!   unchanged; this is git's "racy clean" rule. The store backdates the
-//!   last-write time of copies it writes itself (while still private), so
-//!   freshly imported snapshots are not racy.
+//! * the record is not *racy*: the file's last-write time, and its change
+//!   time where the host reports one, are both more than `RACY_WINDOW` older
+//!   than the moment its content was last proven (the start of the full
+//!   hash, or the moment the store sealed a private copy). File times have
+//!   coarse granularity (a kernel tick on Linux, 2 s on FAT), so a write in
+//!   the same tick as the proof could otherwise leave the times unchanged;
+//!   this is git's "racy clean" rule. The last-write time can be set back
+//!   by whoever writes the file, so it alone does not show that the tick
+//!   has passed; the change time cannot be set on Unix. Sealing a private
+//!   copy changes its change time, so a freshly imported snapshot gets no
+//!   record: its first open after `RACY_WINDOW` hashes it in full once and
+//!   records it then.
 //!
 //! What is detected without a full hash: any change of size; any write
-//! through the file system API after the content was proven (it sets the
-//! last-write time to "now", which is newer than the recorded time, and on
-//! Unix also moves ctime), including writes in the same clock tick as the
-//! hash and writes through another hard link; replacing the file (new inode
+//! through the file system API after the content was proven (it moves the
+//! change time, which on Unix the writer cannot set back, and sets the
+//! last-write time to "now"), including writes that set the last-write
+//! time back and writes through another hard link (a record is only
+//! written once the change time is `RACY_WINDOW` old, so no later write
+//! can land in its tick); replacing the file (new inode
 //! or creation time); clearing the read-only attribute the store sets; any
 //! change to a sampled page even with forged timestamps.
 //! What is not: an in-place edit of unsampled pages whose author also
@@ -292,16 +298,16 @@ pub(crate) fn vouches(path: &Path, digest: &str) -> bool {
     fs::metadata(path).is_ok_and(|metadata| record_accepts(path, &metadata, digest, metadata.len()))
 }
 
-/// A record whose file was last written within `RACY_WINDOW` of (or after)
-/// the moment its content was proven: a later write in the same timestamp
-/// tick would not have moved the recorded time.
+/// A record whose file was last written or changed within `RACY_WINDOW`
+/// of (or after) the moment its content was proven: a later write in the
+/// same timestamp tick would not have moved the recorded times. The change
+/// time counts where the host reports one: the last-write time may have
+/// been set back by the writer.
 fn is_racy(record: &Record) -> bool {
+    let recent = |time: u64| time.saturating_add(RACY_WINDOW.as_nanos() as u64) >= record.proven_ns;
     record.identity.modified_ns == 0
-        || record
-            .identity
-            .modified_ns
-            .saturating_add(RACY_WINDOW.as_nanos() as u64)
-            >= record.proven_ns
+        || recent(record.identity.modified_ns)
+        || (record.identity.changed_ns != 0 && recent(record.identity.changed_ns))
 }
 
 /// Backdate the last-write time of a file the caller wrote itself and that
@@ -532,6 +538,12 @@ mod tests {
             .unwrap();
     }
 
+    /// Wait until the file's change time, which cannot be set back, is
+    /// older than `RACY_WINDOW`, so a record of it is not racy.
+    fn settle() {
+        std::thread::sleep(RACY_WINDOW + Duration::from_millis(100));
+    }
+
     fn accepts(path: &Path, id: &str) -> bool {
         let metadata = fs::metadata(path).unwrap();
         record_accepts(path, &metadata, id, metadata.len())
@@ -545,6 +557,7 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         // An input written well before it was hashed (not racy).
         set_modified(&path, SystemTime::now() - Duration::from_secs(60));
+        settle();
         let id = digest(&bytes);
         let meta = || fs::metadata(&path).unwrap();
         // First open hashes fully and writes the record; the record then vouches.
@@ -567,6 +580,7 @@ mod tests {
         bytes[150_000] ^= 1;
         fs::write(&path, &bytes).unwrap();
         set_modified(&path, SystemTime::now() - Duration::from_secs(60));
+        settle();
         assert!(matches(&path, &meta(), &id).unwrap());
         assert!(accepts(&path, &id));
         let mut record: Record =
@@ -591,6 +605,7 @@ mod tests {
         let bytes = b"input with a separately verified digest";
         fs::write(&path, bytes).unwrap();
         set_modified(&path, SystemTime::now() - Duration::from_secs(60));
+        settle();
         let id = digest(bytes);
         let metadata = fs::metadata(&path).unwrap();
         assert!(matches(&path, &metadata, &id).unwrap());
@@ -631,10 +646,38 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A sealed private copy is accepted at once, and any later write is seen
-    /// even when it happens in the same clock tick as the seal.
+    /// A proof taken right after a write whose author set the last-write
+    /// time back leaves no record: a rewrite of an unsampled page in the
+    /// proof's change-time tick, with the last-write time set back again,
+    /// would keep the whole identity.
+    #[cfg(unix)]
     #[test]
-    fn sealed_private_copies_are_not_racy_and_later_writes_are_seen() {
+    fn a_backdated_write_just_before_the_proof_leaves_no_record() {
+        use std::os::unix::fs::FileExt;
+        let dir = scratch("backdated");
+        let path = dir.join("input.bin");
+        let original: Vec<u8> = (0..270_000u32).map(|i| (i * 7 + 3) as u8).collect();
+        let id = digest(&original);
+        let old = SystemTime::now() - Duration::from_secs(600);
+        fs::write(&path, &original).unwrap();
+        set_modified(&path, old);
+        // The proof: a full hash of intact bytes whose last-write time is old
+        // but whose change time is now.
+        assert!(matches(&path, &fs::metadata(&path).unwrap(), &id).unwrap());
+        assert!(!accepts(&path, &id));
+        // The rewrite: a page away from the first and last, time set back.
+        let file = File::options().write(true).open(&path).unwrap();
+        file.write_all_at(&[0xaa; 16], 33 * PAGE + 100).unwrap();
+        file.set_modified(old).unwrap();
+        assert!(!accepts(&path, &id));
+        assert!(!matches(&path, &fs::metadata(&path).unwrap(), &id).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Sealing changes a private copy's change time, so its record waits
+    /// until that time is `RACY_WINDOW` old; any later write is seen.
+    #[test]
+    fn sealed_private_copies_are_recorded_once_settled_and_later_writes_are_seen() {
         let dir = scratch("sealed");
         let path = dir.join("input.bin");
         let bytes = vec![7u8; 50_000];
@@ -642,6 +685,10 @@ mod tests {
         let id = digest(&bytes);
         let sealed = seal_private_path(&path).unwrap();
         record_verified(&path, &id, sealed);
+        #[cfg(unix)]
+        assert!(!accepts(&path, &id));
+        settle();
+        assert!(matches(&path, &fs::metadata(&path).unwrap(), &id).unwrap());
         assert!(accepts(&path, &id));
         let mut altered = bytes.clone();
         altered[25_000] = 8;
@@ -682,6 +729,7 @@ mod tests {
         other[123_456] ^= 0xff;
         fs::write(&path, &other).unwrap();
         set_modified(&path, SystemTime::now() - Duration::from_secs(60));
+        settle();
         let meta = || fs::metadata(&path).unwrap();
 
         let mut forged = store_author_record(&path, &trusted_id);

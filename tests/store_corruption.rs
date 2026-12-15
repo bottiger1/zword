@@ -1264,3 +1264,52 @@ fn an_input_repaired_within_one_timestamp_tick_is_served() -> Result<()> {
     );
     Ok(())
 }
+
+/// A full hash of an input whose last-write time was set back but whose
+/// change time is fresh must leave no record behind: a rewrite of a page in
+/// the same change-time tick, with the last-write time set back again,
+/// keeps size, times, device and inode, and the keyed sample may miss the
+/// page. Such a rewrite is never served.
+#[cfg(unix)]
+#[test]
+fn a_backdated_rewrite_right_after_a_full_hash_is_never_served() -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    use std::time::{Duration, SystemTime};
+    const PAGE: usize = 4096;
+    let scratch = Scratch::new("backdated-rewrite")?;
+    let source = scratch.0.join("sample.elf");
+    let symbols = vec![("entry".to_owned(), 0, 11), ("leaf".to_owned(), 12, 3)];
+    let mut bytes = corpus::elf64(62, &corpus::X86_64_CODE, &symbols, Vec::new(), false).bytes;
+    bytes.extend((0..64 * PAGE).map(|i| (i * 7 + 3) as u8));
+    fs::write(&source, &bytes)?;
+    let root = scratch.0.join("store");
+    let id = store::snapshot_input(&source, &root, 1 << 24)?.binary_id;
+    let input = store::open_snapshot(&root, &id)?;
+    let original = fs::read(&input)?;
+    make_writable(&input)?;
+    let mut record = input.clone().into_os_string();
+    record.push(".verify");
+    let pages = original.len().div_ceil(PAGE);
+    let old = SystemTime::now() - Duration::from_secs(600);
+    let file = fs::File::options().read(true).write(true).open(&input)?;
+    for round in 0..40 {
+        // Intact bytes with an old last-write time, then a full hash.
+        file.write_all_at(&original, 0)?;
+        file.set_modified(old)?;
+        let _ = fs::remove_file(&record);
+        assert_eq!(store::open_snapshot(&root, &id)?, input);
+        // A page away from the first and last rewritten at once, its
+        // last-write time set back.
+        let page = 1 + round % (pages - 2);
+        file.write_all_at(&[0xaa; 16], (page * PAGE + 100) as u64)?;
+        file.set_modified(old)?;
+        if let Ok(path) = store::open_snapshot(&root, &id) {
+            assert_eq!(
+                fs::read(path)?,
+                original,
+                "damaged input served (round {round})"
+            );
+        }
+    }
+    Ok(())
+}

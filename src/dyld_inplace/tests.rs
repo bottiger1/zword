@@ -48,6 +48,9 @@ fn members_resolve_only_from_verified_in_place_records() {
         .unwrap()
         .set_modified(SystemTime::now() - std::time::Duration::from_secs(60))
         .unwrap();
+    // The change time cannot be set back, only waited out: a record of a
+    // file changed within the racy window is not written.
+    std::thread::sleep(snapshot_verify::RACY_WINDOW + std::time::Duration::from_millis(100));
     let (digest, _) = snapshot_verify::hash_file(&File::open(&source).unwrap()).unwrap();
     assert_eq!(resolve_member(&descriptor, &digest).unwrap(), None);
 
