@@ -3326,6 +3326,12 @@ pub(crate) struct Frame {
     load_states: Vec<ValueId>,
     /// Entry-relative offsets whose address is used as a value.
     escaped: BTreeSet<i64>,
+    /// Those of `escaped` whose address is used as a value other than to
+    /// derive another stack address from it: a variable index added to it
+    /// (a frame pointer indexing a local array), a mask realigning it or a
+    /// variable size taken from it (`and rsp, -16` and `sub rsp, rax`
+    /// right after a push, which leaves RSP at the pushed slot).
+    taken: BTreeSet<i64>,
     /// The lowest entry-relative offset to which a part that is not a
     /// constant is added: every byte from there up may be reached.
     indexed: Option<i64>,
@@ -3336,6 +3342,16 @@ impl Frame {
     /// as a value.
     pub(crate) fn escapes(&self, offset: i64) -> bool {
         self.escapes_slot(offset, 8)
+    }
+
+    /// Whether the address of any of the `bytes` bytes at `offset` is used
+    /// as a value other than to derive another stack address from it
+    /// (`taken`).
+    pub(crate) fn taken(&self, offset: i64, bytes: i64) -> bool {
+        self.taken
+            .range(offset..offset.saturating_add(bytes))
+            .next()
+            .is_some()
     }
 
     fn escapes_slot(&self, offset: i64, bytes: i64) -> bool {
@@ -3368,6 +3384,7 @@ impl Frame {
             loaded: Vec::new(),
             load_states: Vec::new(),
             escaped: BTreeSet::new(),
+            taken: BTreeSet::new(),
             indexed: None,
         };
         let escape = |frame: &mut Self, id: ValueId| {
@@ -3375,8 +3392,18 @@ impl Frame {
                 && !matches!(function.value(id).op, Op::LiveIn(_))
             {
                 frame.escaped.insert(offset);
+                frame.taken.insert(offset);
             }
         };
+        // A use that derives another stack address: escaped, not taken.
+        let derive = |frame: &mut Self, id: ValueId| {
+            if let Some(offset) = entry_stack_offset(function, id, sp)
+                && !matches!(function.value(id).op, Op::LiveIn(_))
+            {
+                frame.escaped.insert(offset);
+            }
+        };
+        let constant = |id: ValueId| matches!(function.value(id).op, Op::Const(_));
         for (id, value) in function.values.iter().enumerate() {
             match &value.op {
                 Op::Load { mem, addr } if !ignored.contains(&(id as ValueId)) => {
@@ -3409,8 +3436,24 @@ impl Frame {
                             frame.indexed =
                                 Some(frame.indexed.map_or(offset, |base| base.min(offset)));
                         }
-                        escape(&mut frame, operand);
+                        derive(&mut frame, operand);
                     }
+                }
+                // A stack address realigned (`and rsp, -16`) or lowered by
+                // a variable size (`sub rsp, rax`): a new stack address.
+                Op::Bin(BinaryOp::And, a, b) if constant(*a) || constant(*b) => {
+                    derive(&mut frame, *a);
+                    derive(&mut frame, *b);
+                }
+                Op::Bin(BinaryOp::Subtract, a, b) => {
+                    derive(&mut frame, *a);
+                    escape(&mut frame, *b);
+                }
+                // A stack address compared (the bound of a stack probe
+                // loop) is handed to nothing.
+                Op::Cmp { a, b, .. } => {
+                    derive(&mut frame, *a);
+                    derive(&mut frame, *b);
                 }
                 op => op.for_each_operand(|operand| escape(&mut frame, operand)),
             }
@@ -3440,7 +3483,7 @@ impl Frame {
     }
 
     /// Whether this slot is free of loads and escapes.
-    fn is_outgoing(&self, offset: i64, bytes: i64) -> bool {
+    pub(crate) fn is_outgoing(&self, offset: i64, bytes: i64) -> bool {
         let end = offset.saturating_add(bytes);
         !self
             .loaded

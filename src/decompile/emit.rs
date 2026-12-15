@@ -46,7 +46,8 @@ use super::calls::{
 };
 use super::dom::{self, DomTree, NONE};
 use super::hir::{
-    BlockId, Class, Function, IntrinsicDef, Op, RetLoc, Target, Terminator, ValueId, ValueOp, VarId,
+    ArgLoc, BlockId, Class, Function, IntrinsicDef, Op, RetLoc, Target, Terminator, ValueId,
+    ValueOp, VarId,
 };
 use super::limits::{Budget, LimitHit, Stage};
 use super::liveness::{self, BitMatrix};
@@ -2071,6 +2072,7 @@ pub(crate) fn big_endian_memory(convention: Option<CallConvention>) -> bool {
 /// own frame after the return.
 fn hide_saves(
     function: &Function,
+    calls: &CallTable,
     convention: Option<CallConvention>,
     marked: &[bool],
     kind: &mut [Kind],
@@ -2130,7 +2132,38 @@ fn hide_saves(
             read.push((offset, i64::from(value.bits.div_ceil(8))));
         }
     }
+    // Printed loads and stores through a stack address that is not one
+    // constant offset (`fp[i]`, `p = fp - 2; p[i]`, a pointer stepped in a
+    // loop): the entry offsets they may reach, or `None` where that is not
+    // bounded and they may reach any slot.
+    // Where frame addresses are stored: what a load may read one back
+    // from, and whether one may be a call's stack argument.
+    let memory = FrameMemory::of(function, calls, sp, &frame);
+    let reaches: Vec<Option<(i128, i128)>> = function
+        .values
+        .iter()
+        .enumerate()
+        .filter(|&(slot, _)| marked[slot])
+        .filter_map(|(_, value)| {
+            let (addr, bits) = match value.op {
+                Op::Load { addr, .. } => (addr, value.bits),
+                Op::Store { addr, v, .. } => (addr, function.value(v).bits),
+                _ => return None,
+            };
+            variable_stack_reach(
+                function,
+                calls,
+                addr,
+                sp,
+                &memory,
+                i128::from(bits.div_ceil(8)),
+            )
+        })
+        .collect();
     let mut hidden = Vec::new();
+    // The addresses of hidden saves into a realigned frame, which name a
+    // value of their own.
+    let mut aligned_addresses = Vec::new();
     for block in &function.blocks {
         for &id in &block.body {
             let Op::Store { addr, v, .. } = function.value(id).op else {
@@ -2154,8 +2187,21 @@ fn hide_saves(
             else {
                 continue;
             };
-            let Some(offset) = entry_stack_offset(function, addr, sp) else {
-                continue;
+            // A slot of a frame realigned by `and rsp, -K` is placed by its
+            // displacement from the realigned address.
+            let (offset, aligned) = match entry_stack_offset(function, addr, sp) {
+                Some(offset) => (offset, None),
+                None if matches!(
+                    convention,
+                    CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+                ) =>
+                {
+                    match aligned_slot(function, addr, sp) {
+                        Some((base, offset)) => (offset, Some(base)),
+                        None => continue,
+                    }
+                }
+                None => continue,
             };
             let power = matches!(
                 convention,
@@ -2210,19 +2256,83 @@ fn hide_saves(
                         && reads_save(function, sp, var, load as ValueId, Some(id))
                             == Restore::Overwritten
                 });
+            let preserved = convention.preserves_register(root) || link;
+            let bytes = end.saturating_sub(offset);
+            // A slot whose address only derives other stack addresses (a
+            // frame pointer at the slot pushed last, RSP realigned or
+            // lowered right after a push) holds a save when every exit
+            // restores the register from it and nothing else stores there.
+            let escapes = frame.escapes(offset) || (vector && frame.escapes(offset + 8));
+            let written = || {
+                function.values.iter().enumerate().any(|(other, value)| {
+                    other != id as usize
+                        && matches!(value.op, Op::Store { addr, v: stored, .. }
+                        if entry_stack_offset(function, addr, sp).is_some_and(|start| {
+                            start < end
+                                && offset
+                                    < start.saturating_add(i64::from(
+                                        function.value(stored).bits.div_ceil(8),
+                                    ))
+                        }))
+                })
+            };
+            let kept = match aligned {
+                None => {
+                    !escapes
+                        || (preserved
+                            && !frame.taken(offset, bytes)
+                            && restored(
+                                function,
+                                var,
+                                |addr| entry_stack_offset(function, addr, sp) == Some(offset),
+                                width,
+                            )
+                            && !written())
+                }
+                Some(base) => {
+                    aligned_save_kept(function, sp, &frame, marked, id, base, (offset, bytes))
+                        && (!preserved
+                            || restored(
+                                function,
+                                var,
+                                |addr| aligned_slot(function, addr, sp) == Some((base, offset)),
+                                width,
+                            ))
+                }
+            };
+            // A scratch register's entry value stored where nothing reads
+            // it back and no address of it goes anywhere passes nothing on:
+            // System V RAX pushed only to keep the stack aligned, R10 or
+            // R11 kept over a realignment.
+            let scratch = match aligned {
+                None => {
+                    convention == CallConvention::SysvAmd64
+                        && root == "rax"
+                        && frame.is_outgoing(offset, bytes)
+                }
+                Some(_) => matches!(root.as_str(), "r10" | "r11"),
+            };
             if (var == sp && !back_chain)
                 || overwritten
                 || function.value(v).bits != width
-                || !(convention.preserves_register(root) || link)
-                || frame.escapes(offset)
-                || (vector && frame.escapes(offset.saturating_add(8)))
-                || read
-                    .iter()
-                    .any(|&(start, bytes)| start < end && offset < start.saturating_add(bytes))
+                || !(preserved || scratch)
+                || !kept
+                || aligned.is_none()
+                    && (read
+                        .iter()
+                        .any(|&(start, bytes)| start < end && offset < start.saturating_add(bytes))
+                        || reaches.iter().any(|reach| {
+                            reach.is_none_or(|(low, high)| {
+                                low < i128::from(end) && i128::from(offset) < high
+                            })
+                        }))
             {
                 continue;
             }
             kind[id as usize] = Kind::HiddenSave;
+            if aligned.is_some() {
+                aligned_addresses.push(addr);
+            }
             // The swap a big-endian save stores is printed nowhere else
             // when the save is its only reader.
             if let Some(swap) = swap {
@@ -2243,7 +2353,577 @@ fn hide_saves(
             }
         }
     }
+    // Such an address that only hidden saves and unprinted restores use
+    // is printed nowhere.
+    for address in aligned_addresses {
+        let unused = function.values.iter().enumerate().all(|(user, value)| {
+            let mut uses = false;
+            value
+                .op
+                .for_each_operand(|operand| uses |= operand == address);
+            !uses || kind[user] == Kind::HiddenSave || !marked[user]
+        }) && function.blocks.iter().all(|block| {
+            let mut uses = false;
+            block
+                .term
+                .for_each_operand(|operand| uses |= operand == address);
+            !uses
+        });
+        if unused {
+            kind[address as usize] = Kind::Skip;
+        }
+    }
     hidden
+}
+
+/// The entry offsets `[low, high)` a load or store of `bytes` at `addr`
+/// may reach when `addr` is computed from the entry stack pointer but is
+/// not one constant offset from it: `Some(None)` when the reach is not
+/// bounded (an index of unknown range, a pointer stepped in a loop, a
+/// computation not followed), `None` when the address is a constant stack
+/// offset or not made from the stack pointer. `memory` says where frame
+/// addresses are stored (see [`stack_derived`]).
+fn variable_stack_reach(
+    function: &Function,
+    calls: &CallTable,
+    addr: ValueId,
+    sp: VarId,
+    memory: &FrameMemory,
+    bytes: i128,
+) -> Option<Option<(i128, i128)>> {
+    if entry_stack_offset(function, addr, sp).is_some()
+        || !stack_derived(function, calls, addr, sp, memory)
+    {
+        return None;
+    }
+    let mut walk = IntervalWalk {
+        memory: std::rc::Rc::new(memory.clone()),
+        ..IntervalWalk::default()
+    };
+    Some(
+        stack_interval(function, calls, addr, sp, &mut walk)
+            .filter(|interval| interval.stack == 1)
+            .map(|interval| (interval.low, interval.high + bytes)),
+    )
+}
+
+/// Where a function stores frame addresses (values computed from the
+/// entry stack pointer), so that a load may read one back.
+#[derive(Clone, Default)]
+struct FrameMemory {
+    /// Stack slots, as entry offsets and sizes, a frame address is stored to.
+    slots: Vec<(i64, i64)>,
+    /// A frame address is stored through an address that is not one stack
+    /// slot (another object, a global, a variable index).
+    elsewhere: bool,
+    /// A frame address is stored into a slot the function never loads
+    /// back, which may be a call's stack argument.
+    stack_arguments: bool,
+}
+
+impl FrameMemory {
+    fn of(function: &Function, calls: &CallTable, sp: VarId, frame: &Frame) -> Self {
+        // A frame address loaded back and stored again is found by
+        // repeating until nothing more is.
+        let mut memory = Self::default();
+        for _ in 0..4 {
+            let mut next = Self::default();
+            for value in &function.values {
+                let Op::Store { addr, v, .. } = value.op else {
+                    continue;
+                };
+                if !stack_derived(function, calls, v, sp, &memory) {
+                    continue;
+                }
+                let bytes = i64::from(function.value(v).bits.div_ceil(8));
+                match entry_stack_offset(function, addr, sp) {
+                    Some(offset) => {
+                        next.slots.push((offset, bytes));
+                        next.stack_arguments |= frame.is_outgoing(offset, bytes);
+                    }
+                    None => next.elsewhere = true,
+                }
+            }
+            let done = next.slots.len() == memory.slots.len()
+                && next.elsewhere == memory.elsewhere
+                && next.stack_arguments == memory.stack_arguments;
+            memory = next;
+            if done {
+                break;
+            }
+        }
+        memory
+    }
+
+    /// Whether a load of `bytes` from `addr` may read a stored frame
+    /// address back.
+    fn may_hold_frame(&self, function: &Function, addr: ValueId, bytes: i64, sp: VarId) -> bool {
+        match entry_stack_offset(function, addr, sp) {
+            Some(offset) => self.slots.iter().any(|&(start, size)| {
+                start < offset.saturating_add(bytes) && offset < start.saturating_add(size)
+            }),
+            None => self.elsewhere || !self.slots.is_empty(),
+        }
+    }
+}
+
+/// Whether `value` is computed from the entry stack pointer: it or one of
+/// the values it is computed from, through phis, is the entry stack
+/// pointer. A call's result counts as computed from what the call is
+/// explicitly handed, which may come back (an identity-like helper,
+/// `memcpy` returning its destination): its argument registers other than
+/// the stack pointer every call carries, its tail-call stack arguments,
+/// and, when `memory` says a frame address may be among the stack
+/// arguments of a call, any call. A loaded value counts when `memory` says
+/// the load may read a stored frame address back. A computation too large
+/// to follow counts as one.
+fn stack_derived(
+    function: &Function,
+    calls: &CallTable,
+    value: ValueId,
+    sp: VarId,
+    memory: &FrameMemory,
+) -> bool {
+    let mut seen = HashSet::new();
+    let mut work = vec![value];
+    while let Some(id) = work.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if seen.len() > 512 {
+            return true;
+        }
+        match &function.value(id).op {
+            Op::LiveIn(var) if *var == sp => return true,
+            Op::Load { addr, .. } => {
+                let bytes = i64::from(function.value(id).bits.div_ceil(8));
+                if memory.may_hold_frame(function, *addr, bytes, sp) {
+                    return true;
+                }
+            }
+            Op::Call(_) if memory.stack_arguments => return true,
+            Op::Call(site) => {
+                // The arguments the text shows the call taking, where it
+                // shows a fixed list; otherwise every candidate register.
+                match calls.of_value(id).filter(|call| fixed_arguments(call)) {
+                    Some(call) => work.extend(call.args.iter().map(|arg| arg.value)),
+                    None => work.extend(
+                        site.args
+                            .iter()
+                            .filter(|arg| arg.loc != ArgLoc::Register(sp))
+                            .map(|arg| arg.value),
+                    ),
+                }
+                work.extend(site.stack.iter().copied());
+            }
+            Op::CallResult { call, .. } => work.push(*call),
+            op => op.for_each_operand(|operand| work.push(operand)),
+        }
+    }
+    false
+}
+
+/// Whether the text shows `call` taking exactly its recovered arguments,
+/// with no `?` or `...` for arguments it may also take.
+fn fixed_arguments(call: &super::calls::RecoveredCall) -> bool {
+    // As the printer counts them: System V floating-point arguments follow
+    // the integer ones.
+    let integer_arguments = if call.convention == Some(CallConvention::SysvAmd64) {
+        call.args
+            .iter()
+            .position(|arg| arg.float.is_some())
+            .unwrap_or(call.args.len())
+    } else {
+        call.args.len()
+    };
+    !(call.hide_arguments
+        || call.incomplete_arguments
+        || call.stale_stack
+        || matches!(
+            call.arity,
+            super::calls::Source::Unknown | super::calls::Source::AbiDefault
+        )
+        || (call.arity == super::calls::Source::Heuristic && integer_arguments == 0))
+}
+
+/// A value known to be `stack` times the entry stack pointer plus a
+/// signed integer in `low ..= high`.
+#[derive(Clone, Copy)]
+struct StackInterval {
+    stack: i8,
+    low: i128,
+    high: i128,
+}
+
+/// The state of one [`stack_interval`] walk: the values being computed,
+/// those computed, and the steps taken.
+#[derive(Default)]
+struct IntervalWalk {
+    /// As for [`stack_derived`].
+    memory: std::rc::Rc<FrameMemory>,
+    open: HashSet<ValueId>,
+    done: HashMap<ValueId, Option<StackInterval>>,
+    steps: usize,
+}
+
+/// The [`StackInterval`] of `value`, `None` when it is not known. A value
+/// reached again while it is being computed (a loop through a phi) is not
+/// bounded, nor is a computation too large to follow.
+fn stack_interval(
+    function: &Function,
+    calls: &CallTable,
+    value: ValueId,
+    sp: VarId,
+    walk: &mut IntervalWalk,
+) -> Option<StackInterval> {
+    if let Some(&known) = walk.done.get(&value) {
+        return known;
+    }
+    walk.steps += 1;
+    if walk.steps > 1024 || walk.open.len() > 64 || !walk.open.insert(value) {
+        return None;
+    }
+    let result = stack_interval_of(function, calls, value, sp, walk);
+    walk.open.remove(&value);
+    walk.done.insert(value, result);
+    result
+}
+
+fn stack_interval_of(
+    function: &Function,
+    calls: &CallTable,
+    value: ValueId,
+    sp: VarId,
+    walk: &mut IntervalWalk,
+) -> Option<StackInterval> {
+    let node = function.value(value);
+    let bits = node.bits;
+    if bits == 0 || bits > 64 {
+        return None;
+    }
+    let scalar = |low: i128, high: i128| StackInterval {
+        stack: 0,
+        low,
+        high,
+    };
+    // Every value of the width, read as signed.
+    let signed_range = |bits: u16| {
+        let half = 1_i128 << (bits - 1);
+        scalar(-half, half - 1)
+    };
+    let constant = |id: ValueId| {
+        let value = function.value(id);
+        match value.op {
+            Op::Const(constant) if (1..=64).contains(&value.bits) => {
+                let shift = 128 - u32::from(value.bits);
+                Some(((constant.get() as i128) << shift) >> shift)
+            }
+            _ => None,
+        }
+    };
+    // A scalar result that must fit the width without wrapping.
+    let fits = |interval: StackInterval| {
+        let half = 1_i128 << (bits - 1);
+        (interval.stack != 0 || (interval.low >= -half && interval.high < half)).then_some(interval)
+    };
+    let memory = std::rc::Rc::clone(&walk.memory);
+    let mut sub = |id: ValueId| stack_interval(function, calls, id, sp, walk);
+    match &node.op {
+        Op::LiveIn(var) if *var == sp && bits == 64 => Some(StackInterval {
+            stack: 1,
+            low: 0,
+            high: 0,
+        }),
+        Op::Const(_) => constant(value).map(|c| scalar(c, c)),
+        Op::Bin(BinaryOp::Add, a, b) => {
+            let (a, b) = (sub(*a)?, sub(*b)?);
+            fits(StackInterval {
+                stack: a.stack.checked_add(b.stack)?,
+                low: a.low + b.low,
+                high: a.high + b.high,
+            })
+        }
+        Op::Bin(BinaryOp::Subtract, a, b) => {
+            let (a, b) = (sub(*a)?, sub(*b)?);
+            fits(StackInterval {
+                stack: a.stack.checked_sub(b.stack)?,
+                low: a.low - b.high,
+                high: a.high - b.low,
+            })
+        }
+        Op::Bin(op @ (BinaryOp::Multiply | BinaryOp::ShiftLeft | BinaryOp::X86ShiftLeft), a, b) => {
+            let (a, factor) = match (constant(*a), constant(*b)) {
+                (None, Some(k)) => (*a, k),
+                (Some(k), None) if *op == BinaryOp::Multiply => (*b, k),
+                _ => return None,
+            };
+            let factor = match op {
+                BinaryOp::Multiply => factor,
+                _ if (0..32).contains(&factor) => 1_i128 << factor,
+                _ => return None,
+            };
+            let a = sub(a)?;
+            if a.stack != 0 {
+                return None;
+            }
+            let (x, y) = (a.low * factor, a.high * factor);
+            fits(scalar(x.min(y), x.max(y)))
+        }
+        Op::Bin(BinaryOp::And, a, b) => {
+            let (operand, mask) = match (constant(*a), constant(*b)) {
+                (None, Some(mask)) => (*a, mask),
+                (Some(mask), None) => (*b, mask),
+                _ => return None,
+            };
+            if mask < 0 {
+                // A mask with the sign bit keeps an unknown sign.
+                return sub(operand)
+                    .filter(|a| a.stack == 0)
+                    .map(|_| signed_range(bits));
+            }
+            Some(match sub(operand) {
+                Some(a) if a.stack == 0 && a.low >= 0 => scalar(0, a.high.min(mask)),
+                Some(a) if a.stack != 0 => return None,
+                _ => scalar(0, mask),
+            })
+        }
+        Op::Ext { signed, v } => {
+            let inner = function.value(*v).bits;
+            if inner == 0 || inner >= bits {
+                return None;
+            }
+            match sub(*v) {
+                Some(a) if a.stack != 0 => None,
+                Some(a) if *signed || a.low >= 0 => Some(a),
+                _ if *signed => Some(signed_range(inner)),
+                _ => Some(scalar(0, (1_i128 << inner) - 1)),
+            }
+        }
+        Op::Extract { lo: 0, v } => match sub(*v) {
+            Some(a) if a.stack != 0 => None,
+            Some(a) => fits(a).or(Some(signed_range(bits))),
+            None => Some(signed_range(bits)),
+        },
+        Op::Phi { inputs, .. } => {
+            let mut union: Option<StackInterval> = None;
+            for &(_, input) in inputs.iter() {
+                let a = sub(input)?;
+                union = Some(match union {
+                    None => a,
+                    Some(u) if u.stack == a.stack => StackInterval {
+                        stack: u.stack,
+                        low: u.low.min(a.low),
+                        high: u.high.max(a.high),
+                    },
+                    Some(_) => return None,
+                });
+            }
+            union
+        }
+        Op::Select { t, f, .. } => {
+            let (t, f) = (sub(*t)?, sub(*f)?);
+            (t.stack == f.stack).then_some(StackInterval {
+                stack: t.stack,
+                low: t.low.min(f.low),
+                high: t.high.max(f.high),
+            })
+        }
+        // Any other value not computed from the stack pointer is some
+        // integer of its width.
+        _ if !stack_derived(function, calls, value, sp, &memory) => Some(signed_range(bits)),
+        _ => None,
+    }
+}
+
+/// Whether every exit of `function` that returns to its caller (a
+/// return, a tail call) gives the preserved register `var` back as it
+/// came in or as `width` bits loaded from the entry-relative stack slot
+/// `offset`. An exit to code not known (a jump through a pointer) does
+/// not count as restoring.
+fn restored(function: &Function, var: VarId, slot: impl Fn(ValueId) -> bool, width: u16) -> bool {
+    let from_slot = |value: ValueId| match function.value(value).op {
+        Op::LiveIn(entry) => entry == var,
+        Op::Load { addr, .. } => function.value(value).bits == width && slot(addr),
+        _ => false,
+    };
+    function.blocks.iter().all(|block| match &block.term {
+        Terminator::Return { values, .. } | Terminator::TailCall { values, .. } => values
+            .iter()
+            .find(|(loc, _)| matches!(loc, RetLoc::Preserved(preserved) if *preserved == var))
+            .is_some_and(|&(_, value)| from_slot(value)),
+        Terminator::IndirectJump { targets, .. } => !targets.is_empty(),
+        _ => true,
+    })
+}
+
+/// The slot `value` addresses in a frame realigned by `and rsp, -K`:
+/// the `and` of an entry stack address with a mask of at most 4096 bytes'
+/// alignment that is the frame's base, and the constant displacement from
+/// it.
+fn aligned_slot(function: &Function, value: ValueId, sp: VarId) -> Option<(ValueId, i64)> {
+    let constant = |id: ValueId| {
+        let value = function.value(id);
+        match value.op {
+            Op::Const(constant) if value.bits == 64 => Some(constant.get() as u64 as i64),
+            _ => None,
+        }
+    };
+    let mut id = value;
+    let mut displacement = 0_i64;
+    for _ in 0..64 {
+        match function.values.get(id as usize)?.op {
+            Op::Bin(BinaryOp::And, a, b) => {
+                let (operand, mask) = match (constant(a), constant(b)) {
+                    (None, Some(mask)) => (a, mask),
+                    (Some(mask), None) => (b, mask),
+                    _ => return None,
+                };
+                let align = mask.checked_neg()?;
+                return (align > 1
+                    && align <= 4096
+                    && (align as u64).is_power_of_two()
+                    && entry_stack_offset(function, operand, sp).is_some())
+                .then_some((id, displacement));
+            }
+            Op::Bin(BinaryOp::Add, a, b) => {
+                let (operand, part) = match (constant(a), constant(b)) {
+                    (None, Some(part)) => (a, part),
+                    (Some(part), None) => (b, part),
+                    _ => return None,
+                };
+                displacement = displacement.checked_add(part)?;
+                id = operand;
+            }
+            Op::Bin(BinaryOp::Subtract, a, b) => {
+                displacement = displacement.checked_sub(constant(b)?)?;
+                id = a;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether the `bytes` at displacement `offset` from the realigned frame
+/// base `base` are written by `save` alone, read by nothing printed, and
+/// reached through no address handed on: one of the slot's own addresses
+/// used other than as the address of a load or store, a constant step to
+/// another address, a realignment or a comparison, as with the slots of
+/// an unaligned frame. A frame with another realigned base, or a store or
+/// address use at an entry stack offset the slot may fall on (the base is
+/// up to the alignment below the address it is made from), keeps the save
+/// shown.
+fn aligned_save_kept(
+    function: &Function,
+    sp: VarId,
+    frame: &Frame,
+    marked: &[bool],
+    save: ValueId,
+    base: ValueId,
+    (offset, bytes): (i64, i64),
+) -> bool {
+    let Op::Bin(BinaryOp::And, a, b) = function.value(base).op else {
+        return false;
+    };
+    let (Some(start), align) = (
+        entry_stack_offset(function, a, sp).or_else(|| entry_stack_offset(function, b, sp)),
+        [a, b]
+            .iter()
+            .find_map(|&id| match function.value(id).op {
+                Op::Const(mask) => (mask.get() as u64 as i64).checked_neg(),
+                _ => None,
+            })
+            .unwrap_or(4096),
+    ) else {
+        return false;
+    };
+    // The entry stack bytes the slot may fall on.
+    let low = start.saturating_add(offset).saturating_sub(align - 1);
+    let high = start.saturating_add(offset).saturating_add(bytes);
+    let overlaps = |from: i64, width: i64| from < high && low < from.saturating_add(width);
+    let ours = |from: i64, width: i64| from < offset + bytes && offset < from.saturating_add(width);
+    let width = |id: ValueId| i64::from(function.value(id).bits.div_ceil(8));
+    if (low..high).any(|at| frame.taken(at, 1)) {
+        return false;
+    }
+    // A use of an address made from a realigned base that hands it on:
+    // of the slot, or of a frame whose base is not `base`.
+    let mut handed = false;
+    let mut hand = |id: ValueId| {
+        if let Some((other, from)) = aligned_slot(function, id, sp)
+            && (other != base || ours(from, 1))
+        {
+            handed = true;
+        }
+    };
+    for (id, value) in function.values.iter().enumerate() {
+        let id = id as ValueId;
+        match &value.op {
+            Op::Load { addr, .. } => {
+                if let Some((other, from)) = aligned_slot(function, *addr, sp) {
+                    if other != base || (marked[id as usize] && ours(from, width(id))) {
+                        return false;
+                    }
+                } else if marked[id as usize]
+                    && entry_stack_offset(function, *addr, sp)
+                        .is_some_and(|from| overlaps(from, width(id)))
+                {
+                    return false;
+                }
+            }
+            Op::Store { addr, v, .. } => {
+                hand(*v);
+                if let Some((other, from)) = aligned_slot(function, *addr, sp) {
+                    if other != base || (id != save && ours(from, width(*v))) {
+                        return false;
+                    }
+                } else if entry_stack_offset(function, *addr, sp)
+                    .is_some_and(|from| overlaps(from, width(*v)))
+                {
+                    return false;
+                }
+            }
+            Op::Call(site) => {
+                for arg in &site.args {
+                    let ArgLoc::Register(var) = arg.loc;
+                    if var != sp {
+                        hand(arg.value);
+                    }
+                }
+                site.stack.iter().for_each(|&value| hand(value));
+                if let Target::Indirect { value } = site.target {
+                    hand(value);
+                }
+            }
+            Op::Bin(BinaryOp::Add | BinaryOp::Subtract | BinaryOp::And, _, _) | Op::Cmp { .. } => {}
+            op => op.for_each_operand(&mut hand),
+        }
+    }
+    for block in &function.blocks {
+        match &block.term {
+            Terminator::Return { values, .. } | Terminator::TailCall { values, .. } => {
+                for &(loc, value) in values {
+                    if !matches!(loc, RetLoc::Preserved(var) | RetLoc::Live(var) if var == sp) {
+                        hand(value);
+                    }
+                }
+                if let Terminator::TailCall { site, .. } = &block.term {
+                    for arg in &site.args {
+                        let ArgLoc::Register(var) = arg.loc;
+                        if var != sp {
+                            hand(arg.value);
+                        }
+                    }
+                    site.stack.iter().for_each(|&value| hand(value));
+                    if let Target::Indirect { value } = site.target {
+                        hand(value);
+                    }
+                }
+            }
+            term => term.for_each_operand(&mut hand),
+        }
+    }
+    !handed
 }
 
 const LAST: i64 = i64::MAX;
@@ -2432,7 +3112,7 @@ fn plan(
         aliasing.is_some(),
         budget,
     )?;
-    let hidden_saves = hide_saves(function, convention, &marked, &mut kind);
+    let hidden_saves = hide_saves(function, calls, convention, &marked, &mut kind);
     // Under the readable-declarations layer: Microsoft x64 parameter
     // spills to their home slots are left out and the slots read as the
     // parameters (`home_space`).

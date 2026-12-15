@@ -3517,6 +3517,113 @@ fn a_variadic_prologue_says_what_al_holds() {
     }
 }
 
+/// `tests/fixtures/saves`: a register saved in a frame slot whose address
+/// also derives other stack addresses (a frame pointer indexing a local
+/// array within its bounds), restored on every exit, is a save the text
+/// does not show, and so is one into a frame realigned before the pushes;
+/// one whose slot's address a call is handed stays, and so does one a
+/// printed access may reach through a stack address plus a variable part
+/// not bounded away from it (`fp[i]` reads the saved RBP at `i == 0`,
+/// `fp[i - 1]` at `i == 1`, a byte index, a pointer stepped in a loop, an
+/// index into an array RSP was lowered to by a variable size, a frame
+/// address kept in a frame slot and read back alike). A
+/// slot clang pushes RAX into only to align the stack, which nothing
+/// reads, is not shown either.
+#[test]
+fn saves_beside_a_frame_pointer_or_an_alloca_are_not_shown() {
+    for (file, hidden, shown) in [
+        (
+            "saves_gcc.so",
+            &[
+                ("fp_buf", "rbp"),
+                ("realigned", "rbp"),
+                ("realigned", "r12"),
+                ("realigned", "r13"),
+                ("realigned", "rbx"),
+            ][..],
+            &[
+                ("frame_out", "rbp"),
+                ("vla", "rbp"),
+                ("fp_index", "rbp"),
+                ("fp_below", "rbp"),
+                ("fp_lowered", "rbp"),
+                ("fp_bytes", "rbp"),
+                ("fp_walk", "rbp"),
+                ("fp_raised", "rbp"),
+                ("fp_kept", "rbp"),
+                ("fp_store", "rbp"),
+                ("fp_kept_store", "rbp"),
+                ("fp_handed", "rbp"),
+            ][..],
+        ),
+        (
+            "saves_gcc_o0.so",
+            &[][..],
+            &[
+                ("fp_lowered", "rbp"),
+                ("fp_raised", "rbp"),
+                ("fp_kept", "rbp"),
+                ("fp_store", "rbp"),
+                ("fp_kept_store", "rbp"),
+                ("fp_handed", "rbp"),
+            ][..],
+        ),
+        (
+            "saves_clang.so",
+            &[("keep_two", "rax")][..],
+            &[
+                ("fp_index", "rbp"),
+                ("fp_below", "rbp"),
+                ("fp_lowered", "rbp"),
+                ("fp_bytes", "rbp"),
+                ("fp_walk", "rbp"),
+                ("fp_raised", "rbp"),
+                ("fp_kept", "rbp"),
+                ("fp_store", "rbp"),
+                ("fp_kept_store", "rbp"),
+                ("fp_handed", "rbp"),
+            ][..],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/saves")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-saves-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        let text = |name: &str| {
+            rows.iter()
+                .find(|row| row.2.contains(&format!(" {name}(")))
+                .unwrap_or_else(|| panic!("{file}: no {name}"))
+                .2
+                .clone()
+        };
+        for &(name, register) in hidden {
+            let text = text(name);
+            assert!(
+                !text.contains(&format!(" = {register};")),
+                "{file} {name}: {text}"
+            );
+            assert!(text.contains("saves of "), "{file} {name}: {text}");
+            assert!(text.contains(register), "{file} {name}: {text}");
+        }
+        // Nor is a name for the address of a hidden save.
+        if file == "saves_gcc.so" {
+            let text = text("realigned");
+            assert!(!text.contains("(uint64_t *)((rsp &"), "{text}");
+        }
+        for &(name, register) in shown {
+            let text = text(name);
+            assert!(
+                text.contains(&format!(" = {register};")),
+                "{file} {name}: {text}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_readable_view_marks_its_guesses_and_leaves_the_default_text_alone() {
     for (file, [differ, precise, release, counted]) in [

@@ -954,7 +954,8 @@ fn a_register_save_nothing_reads_is_hidden_and_counted_as_an_assumption() {
     let (output, text) = checked("hidden save", &saved(Vec::new()));
     assert_eq!(
         text,
-        "// assumes: saves of rbx not shown\n\
+        "// assumes: saves of rbx not shown, assuming each call reaches only the objects it is \
+         handed\n\
          void sub_0(uint64_t rcx) {\n\
          \x20   *(uint64_t*)0x2000 = rcx + 1;\n\
          }"

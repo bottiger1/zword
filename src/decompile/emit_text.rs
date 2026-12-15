@@ -7611,7 +7611,7 @@ impl Printer<'_> {
         }
         if !self.tree.hidden_saves.is_empty() {
             parts.push(format!(
-                "saves of {} not shown",
+                "saves of {} not shown, assuming each call reaches only the objects it is handed",
                 self.tree.hidden_saves.join(", ")
             ));
         }

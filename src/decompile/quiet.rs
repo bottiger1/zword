@@ -103,7 +103,9 @@ pub fn partial_line(first: &Unknown, more: usize) -> String {
 /// function of a stripped binary carries.
 fn standard_clause(clause: &str) -> bool {
     clause.ends_with(" with inferred arguments")
-        || (clause.starts_with("saves of ") && clause.ends_with(" not shown"))
+        || (clause.starts_with("saves of ")
+            && clause
+                .ends_with(" not shown, assuming each call reaches only the objects it is handed"))
         || clause.ends_with(" shown only as the arguments of their calls")
         || clause.ends_with(" overwritten before any read not shown")
         || clause.starts_with("the stack cookie is intact: ")

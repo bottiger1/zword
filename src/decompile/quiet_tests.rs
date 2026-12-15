@@ -113,11 +113,11 @@ fn the_assumes_header_keeps_only_unusual_clauses() {
                     2 stores of stack arguments shown only as the arguments of their calls; \
                     1 store overwritten before any read not shown; \
                     the stack cookie is intact: 1 check and its store not shown; \
-                    saves of rbx, rsi not shown";
+                    saves of rbx, rsi not shown, assuming each call reaches only the objects it is handed";
     assert_eq!(shown(&stored(standard, &[])), None);
     let unusual = "// assumes: microsoft_x64 at 1 call with inferred arguments; \
                    rax is set for 1 call, which the convention does not pass; \
-                   saves of rbx not shown";
+                   saves of rbx not shown, assuming each call reaches only the objects it is handed";
     assert_eq!(
         shown(&stored(unusual, &[])).as_deref(),
         Some("// assumes: rax is set for 1 call, which the convention does not pass")
@@ -138,7 +138,7 @@ fn the_stack_pointer_a_text_reads_stays_declared_in_the_quiet_view() {
     // where the standard clauses beside it are left out.
     let header = "// assumes: microsoft_x64 at 1 call with inferred arguments; \
                   rsp is the stack pointer this code is entered with; \
-                  saves of rbx not shown";
+                  saves of rbx not shown, assuming each call reaches only the objects it is handed";
     assert_eq!(
         shown(&stored(header, &[])).as_deref(),
         Some("// assumes: rsp is the stack pointer this code is entered with")
@@ -187,6 +187,16 @@ fn a_rewritten_line_loses_the_same_occurrence_of_each_comment() {
         .as_deref(),
         Some(r#"    count = add6("/* arguments inferred */");"#)
     );
-    let header = stored("// assumes: saves of rbx not shown", &[]);
-    assert_eq!(project(&header, "// assumes: saves of rbx not shown"), None);
+    let header = stored(
+        "// assumes: saves of rbx not shown, assuming each call reaches only the objects it is handed",
+        &[],
+    );
+    assert_eq!(
+        project(
+            &header,
+            "// assumes: saves of rbx not shown, assuming each call reaches only the objects it is \
+             handed"
+        ),
+        None
+    );
 }
