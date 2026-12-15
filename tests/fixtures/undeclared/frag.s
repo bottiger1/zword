@@ -5,7 +5,9 @@
 # of its caller's frame, one that branches on the carry flag it was entered
 # with, one that sets the flags it branches on, one that fills bytes with
 # `rep stosb` in the direction it was entered with and one that clears the
-# direction flag first.
+# direction flag first, and two functions that set the direction flag and
+# jump to a piece chained to them that fills bytes with `rep stosb`: in
+# the direction left by the code before it, or after clearing the flag.
     .intel_syntax noprefix
     .text
 
@@ -89,6 +91,50 @@ zero_fill_cld:                 # the same after `cld`
     pop rdi
     ret
 
+    .globl backward
+backward:                      # sets DF; the piece fills backward
+    push rdi
+    sub rsp, 0x20
+    mov rdi, rcx
+    mov rcx, rdx
+    xor eax, eax
+    std
+    test rdx, rdx
+    jne backward_piece
+    cld
+    add rsp, 0x20
+    pop rdi
+    ret
+backward_piece:                # reads the DF `backward` set
+    rep stosb
+    cld
+    add rsp, 0x20
+    pop rdi
+    ret
+backward_end:
+
+    .globl forward
+forward:                       # sets DF; the piece clears it first
+    push rdi
+    sub rsp, 0x20
+    mov rdi, rcx
+    mov rcx, rdx
+    xor eax, eax
+    std
+    test rdx, rdx
+    jne forward_piece
+    cld
+    add rsp, 0x20
+    pop rdi
+    ret
+forward_piece:                 # clears DF, then fills forward
+    cld
+    rep stosb
+    add rsp, 0x20
+    pop rdi
+    ret
+forward_end:
+
     .section .xdata,"dr"
     .p2align 2
 parent_unwind:                 # version 1, prolog 5 bytes, 2 codes
@@ -101,6 +147,23 @@ piece_unwind:                  # version 1, UNW_FLAG_CHAININFO, no codes
     .long parent@IMGREL
     .long piece@IMGREL
     .long parent_unwind@IMGREL
+    .p2align 2
+fill_unwind:                   # version 1, prolog 5 bytes, 2 codes
+    .byte 1, 5, 2, 0
+    .byte 5, 0x32              # sub rsp, 0x20 (UWOP_ALLOC_SMALL)
+    .byte 1, 0x70              # push rdi (UWOP_PUSH_NONVOL)
+    .p2align 2
+backward_piece_unwind:         # chained to `backward`
+    .byte 0x21, 0, 0, 0
+    .long backward@IMGREL
+    .long backward_piece@IMGREL
+    .long fill_unwind@IMGREL
+    .p2align 2
+forward_piece_unwind:          # chained to `forward`
+    .byte 0x21, 0, 0, 0
+    .long forward@IMGREL
+    .long forward_piece@IMGREL
+    .long fill_unwind@IMGREL
     .p2align 2
 leaf_unwind:                   # version 1, no prolog
     .byte 1, 0, 0, 0
@@ -127,6 +190,18 @@ leaf_unwind:                   # version 1, no prolog
     .long compared@IMGREL
     .long compared_end@IMGREL
     .long leaf_unwind@IMGREL
+    .long backward@IMGREL
+    .long backward_piece@IMGREL
+    .long fill_unwind@IMGREL
+    .long backward_piece@IMGREL
+    .long backward_end@IMGREL
+    .long backward_piece_unwind@IMGREL
+    .long forward@IMGREL
+    .long forward_piece@IMGREL
+    .long fill_unwind@IMGREL
+    .long forward_piece@IMGREL
+    .long forward_end@IMGREL
+    .long forward_piece_unwind@IMGREL
 
     .section .drectve
-    .ascii " -export:parent -export:capture -export:plain -export:frame -export:flagged -export:compared -export:zero_fill -export:zero_fill_cld"
+    .ascii " -export:parent -export:capture -export:plain -export:frame -export:flagged -export:compared -export:zero_fill -export:zero_fill_cld -export:backward -export:forward"

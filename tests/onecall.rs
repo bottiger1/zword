@@ -10271,6 +10271,36 @@ fn a_register_only_partly_written_and_read_in_that_part_is_not_read_whole() {
     );
 }
 
+/// `tests/fixtures/undeclared` (see its README): a part of another
+/// function is entered with the direction flag the code before it left,
+/// not under the convention. `backward` sets the flag and jumps to its
+/// chained piece, whose `rep stosb` fills backward: the piece prints the
+/// string intrinsic with the flag as an operand, not a forward `memset`.
+/// `forward`'s piece clears the flag first, so its fill is a `memset`.
+#[test]
+fn a_string_instruction_in_a_part_runs_in_the_direction_the_code_before_it_left() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/undeclared");
+    let cold = Cold::new(
+        "onecall-undeclared-direction",
+        &fs::read(dir.join("frag.dll")).unwrap(),
+    );
+    let rows = sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let text_of = |start: &str| {
+        rows.iter()
+            .map(|(_, _, text, _)| text.as_str())
+            .find(|text| text.starts_with(start))
+            .unwrap_or_else(|| panic!("{start}: {rows:?}"))
+            .to_owned()
+    };
+    let backward = text_of("// part of backward: chained unwind record");
+    assert!(!backward.contains("memset("), "{backward}");
+    assert!(backward.contains("df=df"), "{backward}");
+    assert!(!backward.contains("df is clear at entry"), "{backward}");
+    let forward = text_of("// part of forward: chained unwind record");
+    assert!(forward.contains("memset("), "{forward}");
+    assert!(!forward.contains("df="), "{forward}");
+}
+
 /// `tests/fixtures/undeclared` (see its README): every register a text
 /// reads as it was entered with is declared. A part of another function (a
 /// PE chained-unwind piece, an ELF cold part) says, as a landing pad's

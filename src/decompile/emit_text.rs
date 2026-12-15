@@ -339,6 +339,10 @@ const MAX_DF_SOURCES: usize = 64;
 /// Whether the direction flag a string instruction reads is clear on every
 /// path: set to 0 in the function, as the function received it or as a
 /// call left it (both x86-64 conventions clear it on entry and on return).
+/// A routine entered from code before it (a part of another function, a
+/// landing pad's routine, an exception continuation;
+/// `Function::entry_registers_declared`) has no such entry: the flag it
+/// receives is whatever that code left.
 pub(super) fn direction_clear(function: &Function, df: ValueId) -> bool {
     let mut work = vec![df];
     let mut seen = std::collections::HashSet::new();
@@ -348,7 +352,8 @@ pub(super) fn direction_clear(function: &Function, df: ValueId) -> bool {
         }
         match &function.value(value).op {
             Op::Const(constant) if constant.get() & 1 == 0 => {}
-            Op::LiveIn(var) if function.var_name(*var) == "df" => {}
+            Op::LiveIn(var)
+                if function.var_name(*var) == "df" && !function.entry_registers_declared => {}
             Op::CallResult {
                 loc: RetLoc::Live(var),
                 ..
