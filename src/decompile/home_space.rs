@@ -260,24 +260,8 @@ pub fn variadic_spills(function: &Function, sp: VarId) -> VariadicSpills {
         // Every register above the first is used only by its spill.
         let dead = spills.registers.iter().skip(1).all(|root| {
             function.values.iter().enumerate().all(|(entry, value)| {
-                if !matches!(value.op, Op::LiveIn(var) if is_register(function, var, root)) {
-                    return true;
-                }
-                let entry = entry as ValueId;
-                let mut other = false;
-                for (id, value) in function.values.iter().enumerate() {
-                    if !spills.stores.contains(&(id as ValueId)) {
-                        value
-                            .op
-                            .for_each_operand(|operand| other |= operand == entry);
-                    }
-                }
-                for block in &function.blocks {
-                    block
-                        .term
-                        .for_each_operand(|operand| other |= operand == entry);
-                }
-                !other
+                !matches!(value.op, Op::LiveIn(var) if is_register(function, var, root))
+                    || !computed_with(function, entry as ValueId, &spills.stores)
             })
         });
         if !dead || spills.registers.len() < 2 {
@@ -285,6 +269,40 @@ pub fn variadic_spills(function: &Function, sp: VarId) -> VariadicSpills {
         }
     }
     spills
+}
+
+/// Whether `function` computes with value `id` anywhere but in the stores
+/// `except`: an operand of an operation, a store, a call's target or stack
+/// argument, a branch or an exit's target. A call's candidate argument
+/// registers and the registers standing at an exit are no such use: they
+/// list what a register holds there, whether or not anything takes it.
+pub fn computed_with(function: &Function, id: ValueId, except: &[ValueId]) -> bool {
+    let mut used = false;
+    let site_uses = |site: &super::hir::CallSite, used: &mut bool| {
+        if let super::hir::Target::Indirect { value } = site.target {
+            *used |= value == id;
+        }
+        *used |= site.stack.contains(&id);
+    };
+    for (index, value) in function.values.iter().enumerate() {
+        if except.contains(&(index as ValueId)) {
+            continue;
+        }
+        match &value.op {
+            Op::Call(site) => site_uses(site, &mut used),
+            op => op.for_each_operand(|operand| used |= operand == id),
+        }
+    }
+    for block in &function.blocks {
+        match &block.term {
+            super::hir::Terminator::Return { target, .. } => used |= *target == Some(id),
+            super::hir::Terminator::TailCall { site, .. } => site_uses(site, &mut used),
+            super::hir::Terminator::IndirectJump { target, .. } => used |= *target == id,
+            super::hir::Terminator::Unrecovered { .. } => {}
+            term => term.for_each_operand(|operand| used |= operand == id),
+        }
+    }
+    used
 }
 
 /// Whether `function` steps a pointer that starts at entry offset `start`
