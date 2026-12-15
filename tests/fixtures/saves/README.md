@@ -16,3 +16,6 @@ is reproducible.
 - `self_jump`: a self tail jump pops its saves, jumps back to its own entry
   and pushes them again: the slots keep the entry values, and no register
   is left changed.
+- `over_jump`, `over_jump_some`: a store over the saved RBP (on every path,
+  or on one) before a jump back to the entry; the push there saves the
+  changed value again, and RBP is left changed.

@@ -843,28 +843,37 @@ fn reads_save(
     // The register's entry value: as it was entered with, or, through the
     // joins of a jump back to the function's own entry, the slot's value
     // restored on the way there (a self tail jump pops its saves and pushes
-    // them again: the written-back value of the slot, unchanged).
-    let entry_value = |stored: ValueId| {
+    // them again). Those restores must read the save themselves: the
+    // memory states they read are returned, to be walked as the load's
+    // are. A loop back to a state already walked is taken to keep the
+    // save; any store over the slot the walk reaches fails it, on the loop
+    // as before it.
+    let entry_value = |stored: ValueId| -> Option<Vec<ValueId>> {
         let mut work = vec![stored];
         let mut seen: Vec<ValueId> = Vec::new();
         let mut entered = false;
+        let mut states = Vec::new();
         while let Some(id) = work.pop() {
             if seen.contains(&id) {
                 continue;
             }
             if seen.len() >= 64 {
-                return false;
+                return None;
             }
             seen.push(id);
             match function.value(id).op {
                 Op::LiveIn(same) if same == var => entered = true,
                 Op::Phi { ref inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
-                Op::Load { addr: from, .. }
-                    if offset(from) == Some(slot) && function.value(id).bits == bits => {}
-                _ => return false,
+                Op::Load {
+                    mem: state,
+                    addr: from,
+                } if offset(from) == Some(slot) && function.value(id).bits == bits => {
+                    states.push(state);
+                }
+                _ => return None,
             }
         }
-        entered
+        entered.then_some(states)
     };
     let mut pending = vec![mem];
     let mut seen = vec![false; function.values.len()];
@@ -886,7 +895,14 @@ fn reads_save(
                 };
                 let stored = function.value(*v);
                 let stop = start.saturating_add(i64::from(stored.bits.div_ceil(8)).max(1));
-                if save == Some(id) || (start == slot && stored.bits == bits && entry_value(*v)) {
+                if save == Some(id) {
+                    continue;
+                }
+                if start == slot
+                    && stored.bits == bits
+                    && let Some(states) = entry_value(*v)
+                {
+                    pending.extend(states);
                     continue;
                 }
                 if stop > slot && start < end && !own(start, *v) {

@@ -92,3 +92,58 @@ FN self_jump
     pop rbp
     pop rbx
     ret
+
+# A store over the saved RBP, then a jump back to the entry: the pop
+# restores the stored value and the push saves it again. RBP is left
+# changed on the return after the jump (gcc and clang -O2 with a frame
+# pointer, `*(long *)__builtin_frame_address(0) = x;` before a self tail
+# call).
+FN over_jump
+.Lover_jump_entry:
+    push rbp
+    mov rbp, rsp
+    push r12
+    push rbx
+    mov rbx, rdi
+    mov r12, rsi
+    test rbx, rbx
+    jg 1f
+    mov rax, rbx
+    pop rbx
+    pop r12
+    pop rbp
+    ret
+1:
+    mov qword ptr [rbp], r12
+    lea rdi, [rbx - 1]
+    pop rbx
+    pop r12
+    pop rbp
+    jmp .Lover_jump_entry
+
+# The same with the store on one path only: the paths join before the jump.
+FN over_jump_some
+.Lover_jump_some_entry:
+    push rbp
+    mov rbp, rsp
+    push r12
+    push rbx
+    mov rbx, rdi
+    mov r12, rsi
+    test rbx, rbx
+    jg 1f
+    mov rax, rbx
+    pop rbx
+    pop r12
+    pop rbp
+    ret
+1:
+    test r12b, 1
+    je 2f
+    mov qword ptr [rbp], r12
+2:
+    lea rdi, [rbx - 1]
+    pop rbx
+    pop r12
+    pop rbp
+    jmp .Lover_jump_some_entry

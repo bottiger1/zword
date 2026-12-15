@@ -10913,13 +10913,13 @@ fn an_overwritten_save_and_a_changed_preserved_register_are_shown() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/saves/saves.so");
     let cold = Cold::new("onecall-saves", &fs::read(&path).unwrap());
     let rows = sweep_export(&cold, "store", "rows.tsv", true);
-    let row = |address: &str| {
+    let row = |name: &str| {
         rows.iter()
-            .find(|row| row.0 == address)
-            .unwrap_or_else(|| panic!("saves.so: no row {address}"))
+            .find(|row| row.2.contains(&format!(" {name}(")))
+            .unwrap_or_else(|| panic!("saves.so: no {name}"))
     };
     // over_save, over_save_fence
-    for address in ["0x13d0", "0x13e0"] {
+    for address in ["over_save", "over_save_fence"] {
         let row = row(address);
         assert_eq!(row.1, "complete", "{address}: {}", row.2);
         assert!(
@@ -10931,26 +10931,34 @@ fn an_overwritten_save_and_a_changed_preserved_register_are_shown() {
         assert!(row.2.contains("; // rbp = "), "{address}: {}", row.2);
     }
     // kept_save
-    let kept = row("0x1400");
+    let kept = row("kept_save");
     assert_eq!(kept.1, "complete", "{}", kept.2);
     assert!(kept.2.contains("saves of rbx not shown"), "{}", kept.2);
     assert!(!kept.2.contains("// rbx"), "{}", kept.2);
     // clobber_rbp
-    let clobber = row("0x1410");
+    let clobber = row("clobber_rbp");
     assert_eq!(clobber.1, "complete", "{}", clobber.2);
     assert!(clobber.2.contains("; // rbp = rdi"), "{}", clobber.2);
     // pop_over_return, lea_add, lea_store
-    for address in ["0x1420", "0x1430", "0x1440"] {
+    for address in ["pop_over_return", "lea_add", "lea_store"] {
         let row = row(address);
         assert_eq!(row.1, "partial", "{address}: {}", row.2);
     }
     // lea_fence
-    let fence = row("0x1450");
+    let fence = row("lea_fence");
     assert_eq!(fence.1, "complete", "{}", fence.2);
     // self_jump: the pushes after the jump back to the entry write the
     // entry values back; no register is listed as left changed.
-    let again = row("0x1460");
+    let again = row("self_jump");
     assert_eq!(again.1, "complete", "{}", again.2);
     assert!(!again.2.contains("// rbx"), "{}", again.2);
     assert!(!again.2.contains("rbp = "), "{}", again.2);
+    // over_jump, over_jump_some: the store over the saved RBP is pushed
+    // again at the entry; RBP alone is left changed.
+    for name in ["over_jump", "over_jump_some"] {
+        let row = row(name);
+        assert!(row.2.contains("; // rbp = "), "{name}: {}", row.2);
+        assert!(!row.2.contains("rbx = "), "{name}: {}", row.2);
+        assert!(!row.2.contains("r12 = "), "{name}: {}", row.2);
+    }
 }
