@@ -2319,7 +2319,8 @@ fn names(text: &str, name: &str) -> bool {
 /// The structure the classes header ([`class_header`]) defines for
 /// `class` (`Class_<name>`), or why it defines none: `Err(Some(name))`
 /// where the loaded type `name` gives its layout, `Err(None)` where the
-/// header lays out no structure for it. `None` without a class family.
+/// header lays out no structure for it or only declares one without
+/// fields. `None` without a class family.
 pub(crate) fn header_struct(
     session: &Session<'_>,
     index: &FunctionIndex,
@@ -2333,7 +2334,8 @@ pub(crate) fn header_struct(
     if let Some(Loaded::Fits(known)) = class_loaded(session, &family, class) {
         return Some(Err(Some(known.name)));
     }
-    if shown_layout(session, &family, class).is_none() {
+    // A layout without a field is only declared there (`struct X;`).
+    if shown_layout(session, &family, class).is_none_or(|layout| layout.fields.is_empty()) {
         return Some(Err(None));
     }
     Some(family.names.get(class).cloned().ok_or(None))

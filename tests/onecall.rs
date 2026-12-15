@@ -8401,6 +8401,42 @@ fn two_anonymous_classes_a_symbol_names_alike_each_tie_to_their_own_type() {
     }
 }
 
+/// `tests/fixtures/class_this` (see its README), `shared.so`: a folded
+/// body placed in a shared base whose methods lay out no field of it. The
+/// header only declares that structure, so the `this` comment names the
+/// class, not the structure.
+#[test]
+fn a_this_comment_names_no_structure_the_header_only_declares() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_this");
+    let bytes = fs::read(dir.join("shared.so")).unwrap();
+    let cold = Cold::new("onecall-class-this-shared", &bytes);
+    let rows = sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let header = fs::read_to_string(cold.store("rows.tsv.classes.h")).unwrap();
+    let mut bare = 0;
+    for (_, _, text, _) in &rows {
+        for line in text.lines().map(str::trim_start) {
+            let Some(rest) = line.strip_prefix("// this: ") else {
+                continue;
+            };
+            let name = rest.split(' ').next().unwrap();
+            if name.starts_with("Class_") {
+                assert!(
+                    header.contains(&format!("struct {name} {{\n")),
+                    "{line}: {header}"
+                );
+            }
+            if line.starts_with("// this: Root inferred (") {
+                assert!(
+                    line.ends_with("; no structure is laid out for it)"),
+                    "{line}"
+                );
+                bare += 1;
+            }
+        }
+    }
+    assert!(bare > 0, "{rows:?}");
+}
+
 /// `tests/fixtures/class_speculate` (see its README): code a compiler
 /// inlined from one override behind a test of a vtable slot adds fields
 /// only to a class whose own or base's function that override is.
