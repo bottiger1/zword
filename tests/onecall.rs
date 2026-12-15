@@ -10550,3 +10550,49 @@ fn a_register_handed_on_to_a_known_function_is_its_argument() {
     let up = text(&rows, "pe.dll", "c_up");
     assert!(says_may_take(&up), "{up}");
 }
+
+/// `tests/fixtures/handon` review probes (see its README): a push whose
+/// slot's address goes to a callee is no save, so the pushed register is
+/// read; a callee's reads with a gap, or that skip RDI, still give the
+/// caller every position up to the last register read, a skipped one
+/// marked `/*?*/`. The calls go through PLT entries bound to the image's
+/// own functions.
+#[test]
+fn registers_handed_on_past_a_gap_or_through_a_pushed_slot_are_arguments() {
+    let rows_of = |file: &str| {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/handon")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-handon-review-{file}"), &bytes);
+        sweep_export(&cold, "store", "rows.tsv", true)
+    };
+    let text = |rows: &[ExportRow], name: &str| {
+        let row = rows
+            .iter()
+            .find(|row| {
+                row.2.lines().any(|line| {
+                    !line.starts_with(' ')
+                        && line.contains(&format!(" {name}("))
+                        && line.ends_with('{')
+                })
+            })
+            .unwrap_or_else(|| panic!("no {name}"));
+        assert_eq!(row.1, "complete", "{name}: {}", row.2);
+        row.2.clone()
+    };
+    let probes = rows_of("probes.so");
+    for (name, call) in [
+        ("c_e2", "e2(rdi + 1, rsi)"),
+        ("c_k_13", "k_13(rdi + 1, /*?*/ rsi, rdx)"),
+        ("c_k_2", "k_2(rdi + 1, rsi)"),
+    ] {
+        let text = text(&probes, name);
+        assert!(text.contains(call), "{text}");
+    }
+    let gap = rows_of("gap.so");
+    let text = text(&gap, "c2");
+    assert!(text.contains("hG(rdi + 1, /*?*/ rsi, rdx)"), "{text}");
+}

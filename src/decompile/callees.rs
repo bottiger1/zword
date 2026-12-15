@@ -1970,15 +1970,13 @@ impl CalleeSource for CalleeNames {
     }
 
     /// A PLT entry or an import slot bound to a function the image defines
-    /// reads what that function reads, unless another module interposes it:
-    /// only reads without a skipped register before the last are taken
-    /// from there. Another import slot, or an import's stub, has no body.
+    /// reads what that function reads (another module may interpose it; the
+    /// image's own definition is the evidence there is). Another import
+    /// slot, or an import's stub, has no body.
     fn argument_reads(&self, address: u64, convention: crate::ir::CallConvention) -> Option<u32> {
         let address = match self.bound_functions.get(&address) {
             Some(&function) => {
-                let mask = self.reads.as_ref()?.argument_reads(function, convention)?;
-                let integer = mask & ((1 << super::callee_reads::FLOAT_READS_SHIFT) - 1);
-                return (integer & integer.wrapping_add(1) == 0).then_some(mask);
+                return self.reads.as_ref()?.argument_reads(function, convention);
             }
             None if self.elf_slots.contains(&address)
                 || self.slots.contains_key(&address)
