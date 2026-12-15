@@ -2036,7 +2036,11 @@ fn plan(
             .vars
             .iter()
             .position(|var| matches!(&var.variable, Variable::Register { root } if root == "rsp"))
-            .map(|sp| super::home_space::variadic_spills(function, sp as VarId))
+            .map(|sp| {
+                super::home_space::variadic_spills(function, sp as VarId, &mut |site, at, root| {
+                    super::home_space::call_may_read(calls, site, at, root)
+                })
+            })
             .unwrap_or_default(),
         _ => super::home_space::VariadicSpills::default(),
     };

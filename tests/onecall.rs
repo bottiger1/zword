@@ -10776,4 +10776,16 @@ fn a_fixed_function_handing_on_a_spilled_parameter_s_address_is_not_variadic() {
             .unwrap();
         assert!(!header.contains("r8") && !header.contains("r9"), "{text}");
     }
+    // mv_pass hands R9 to g_r9, which reads it: its spill is used, so the
+    // function is fixed, declares R9 and shows the R8 spill g_r9 reads
+    // through its pointer.
+    let text = text("mv_pass");
+    assert!(!text.contains("variadic"), "{text}");
+    assert!(!text.contains("for va_start"), "{text}");
+    let header = text
+        .lines()
+        .find(|line| line.contains(" mv_pass(") && line.ends_with('{'))
+        .unwrap();
+    assert!(header.contains("r9"), "{text}");
+    assert!(text.contains("= r8;"), "{text}");
 }

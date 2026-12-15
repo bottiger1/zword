@@ -23,6 +23,7 @@ use std::collections::HashMap;
 
 use super::calls::entry_stack_offset;
 use super::hir::{Function, Op, ValueId, VarId};
+use crate::ir::CallConvention;
 use crate::ssa::Variable;
 
 /// The register parameters of the Microsoft x64 convention, by home slot.
@@ -143,7 +144,7 @@ pub struct VariadicSpills {
 pub fn variadic_spills(
     function: &Function,
     sp: VarId,
-    may_read: &mut dyn FnMut(&super::hir::CallSite, &str) -> bool,
+    may_read: &mut dyn FnMut(&super::hir::CallSite, CallAt, &str) -> bool,
 ) -> VariadicSpills {
     const HOME: i64 = 8;
     const SLOT: i64 = 8;
@@ -275,20 +276,50 @@ pub fn variadic_spills(
     spills
 }
 
+/// Where a call stands: the value of a call, or the block a tail call
+/// ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CallAt {
+    Value(ValueId),
+    Block(super::hir::BlockId),
+}
+
 /// Whether `function` uses value `id` anywhere but in the stores
 /// `except`: an operand of an operation, a store, a call's target or stack
 /// argument, a branch or an exit's target, or a call's (or tail call's)
 /// candidate argument register that `may_read` says the callee may read
 /// (an unknown or indirect callee may). The registers standing at a
 /// return or an unrecovered exit are no use.
+/// Whether the call at `at` may read `root`, from the calls `calls`
+/// recovered: a callee through a pointer may, and so does one of the
+/// image that reads it or has no answer ([`super::calls::CallTable::callee_reads`]),
+/// as `callee_reads` reckons for the callers.
+pub fn call_may_read(
+    calls: &super::calls::CallTable,
+    site: &super::hir::CallSite,
+    at: CallAt,
+    root: &str,
+) -> bool {
+    if matches!(site.target, super::hir::Target::Indirect { .. }) {
+        return true;
+    }
+    let registers = super::calls::argument_registers(CallConvention::MicrosoftX64);
+    let Some(bit) = registers.iter().position(|name| *name == root) else {
+        return false;
+    };
+    calls
+        .callee_reads(at)
+        .is_none_or(|reads| reads & 1 << bit != 0)
+}
+
 pub fn computed_with(
     function: &Function,
     id: ValueId,
     except: &[ValueId],
-    may_read: &mut dyn FnMut(&super::hir::CallSite, &str) -> bool,
+    may_read: &mut dyn FnMut(&super::hir::CallSite, CallAt, &str) -> bool,
 ) -> bool {
     let mut used = false;
-    let mut site_uses = |site: &super::hir::CallSite, used: &mut bool| {
+    let mut site_uses = |site: &super::hir::CallSite, at: CallAt, used: &mut bool| {
         if let super::hir::Target::Indirect { value } = site.target {
             *used |= value == id;
         }
@@ -302,7 +333,7 @@ pub fn computed_with(
                 Some(Variable::Register { root }) => root.as_str(),
                 _ => "",
             };
-            *used |= may_read(site, root);
+            *used |= may_read(site, at, root);
         }
     };
     for (index, value) in function.values.iter().enumerate() {
@@ -310,14 +341,16 @@ pub fn computed_with(
             continue;
         }
         match &value.op {
-            Op::Call(site) => site_uses(site, &mut used),
+            Op::Call(site) => site_uses(site, CallAt::Value(index as ValueId), &mut used),
             op => op.for_each_operand(|operand| used |= operand == id),
         }
     }
-    for block in &function.blocks {
+    for (index, block) in function.blocks.iter().enumerate() {
         match &block.term {
             super::hir::Terminator::Return { target, .. } => used |= *target == Some(id),
-            super::hir::Terminator::TailCall { site, .. } => site_uses(site, &mut used),
+            super::hir::Terminator::TailCall { site, .. } => {
+                site_uses(site, CallAt::Block(index as super::hir::BlockId), &mut used)
+            }
             super::hir::Terminator::IndirectJump { target, .. } => used |= *target == id,
             super::hir::Terminator::Unrecovered { .. } => {}
             term => term.for_each_operand(|operand| used |= operand == id),

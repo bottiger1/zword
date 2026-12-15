@@ -179,13 +179,17 @@ pub fn summarize(
         && let Some(sp) =
             stack_pointer(CallConvention::MicrosoftX64).and_then(|root| register(function, root))
     {
-        let variadic = super::home_space::variadic_spills(function, sp);
+        let mut may_read = |site: &super::hir::CallSite, at, root: &str| {
+            super::home_space::call_may_read(calls, site, at, root)
+        };
+        let variadic = super::home_space::variadic_spills(function, sp, &mut may_read);
         for root in &variadic.registers {
             let Some(entry) = register(function, root).and_then(live_in) else {
                 continue;
             };
             let entry = entry as ValueId;
-            let other = super::home_space::computed_with(function, entry, &variadic.stores);
+            let other =
+                super::home_space::computed_with(function, entry, &variadic.stores, &mut may_read);
             if !other && let Some(flag) = used.get_mut(entry as usize) {
                 *flag = false;
             }

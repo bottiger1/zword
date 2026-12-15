@@ -2102,9 +2102,20 @@ pub struct CallTable {
     pub constants: super::literals::Constants,
     by_value: HashMap<ValueId, u32>,
     by_block: HashMap<BlockId, u32>,
+    /// Microsoft x64, in a function that spills argument registers to its
+    /// home space: what each direct call's callee reads, as
+    /// [`CalleeSource::argument_reads`] gives it, for
+    /// [`super::home_space::call_may_read`].
+    callee_reads: HashMap<super::home_space::CallAt, Option<u32>>,
 }
 
 impl CallTable {
+    /// What the callee of the direct call at `at` reads, when the table
+    /// asked: `None` when it did not or the callee has no answer.
+    pub fn callee_reads(&self, at: super::home_space::CallAt) -> Option<u32> {
+        self.callee_reads.get(&at).copied().flatten()
+    }
+
     /// The recovered form of a call value.
     pub fn of_value(&self, call: ValueId) -> Option<&RecoveredCall> {
         self.by_value
@@ -5703,6 +5714,53 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
     )
 }
 
+/// What the callee of each direct Microsoft x64 call reads, in a function
+/// with home-space spills that `super::home_space::variadic_spills` would
+/// take for `va_start` were every callee to leave the registers unread.
+fn home_callee_reads(
+    function: &Function,
+    callees: &dyn CalleeSource,
+) -> HashMap<super::home_space::CallAt, Option<u32>> {
+    use super::home_space::CallAt;
+    let mut reads = HashMap::new();
+    let Some(sp) = register(function, "rsp") else {
+        return reads;
+    };
+    let microsoft = |site: &CallSite| site.convention == Some(CallConvention::MicrosoftX64);
+    let any = function
+        .values
+        .iter()
+        .any(|value| matches!(&value.op, Op::Call(site) if microsoft(site)));
+    if !any
+        || super::home_space::variadic_spills(function, sp, &mut |_, _, _| false)
+            .stores
+            .is_empty()
+    {
+        return reads;
+    }
+    let mut ask = |site: &CallSite, at: CallAt| {
+        if let Target::Direct { address } = site.target
+            && microsoft(site)
+        {
+            reads.insert(
+                at,
+                callees.argument_reads(address, CallConvention::MicrosoftX64),
+            );
+        }
+    };
+    for (index, value) in function.values.iter().enumerate() {
+        if let Op::Call(site) = &value.op {
+            ask(site, CallAt::Value(index as ValueId));
+        }
+    }
+    for (index, block) in function.blocks.iter().enumerate() {
+        if let Terminator::TailCall { site, .. } = &block.term {
+            ask(site, CallAt::Block(index as BlockId));
+        }
+    }
+    reads
+}
+
 /// `carry_through_loads`: the profile shows a carried return register
 /// whose value is a load whatever the history of the memory it reads
 /// (`SemanticProfile::carries_registers_through_loads`). `guard_dispatch`:
@@ -5822,6 +5880,7 @@ pub(super) fn recover_with_objc_arc(
         }
     }
     carry_return_registers(function, &mut table, carry_through_loads);
+    table.callee_reads = home_callee_reads(function, callees);
     table.own_name = callees
         .name(function.entry)
         .map(|name| (super::callees::c_identifier(&name), false))

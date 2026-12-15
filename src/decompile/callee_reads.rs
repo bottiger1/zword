@@ -1090,16 +1090,17 @@ fn variadic_home_spills(
     // callee may read it.
     let registers = argument_registers(convention);
     let mut unless: Vec<(u64, u32)> = Vec::new();
-    let mut may_read = |site: &super::hir::CallSite, root: &str| match site.target {
-        Target::Direct { address } => {
-            match registers.iter().position(|name| *name == root) {
-                Some(bit) => unless.push((address, 1 << bit)),
-                None => {}
+    let mut may_read =
+        |site: &super::hir::CallSite, _: super::home_space::CallAt, root: &str| match site.target {
+            Target::Direct { address } => {
+                match registers.iter().position(|name| *name == root) {
+                    Some(bit) => unless.push((address, 1 << bit)),
+                    None => {}
+                }
+                false
             }
-            false
-        }
-        Target::Indirect { .. } => true,
-    };
+            Target::Indirect { .. } => true,
+        };
     let spills =
         super::home_space::variadic_spills(function, sp as super::hir::VarId, &mut may_read);
     if spills.stores.is_empty() {
