@@ -2559,6 +2559,14 @@ impl Context<'_> {
             let Some(close) = close else {
                 return false;
             };
+            // A subscript, member access or call of the group binds before
+            // any cast in front of it: the whole value is used, as an
+            // address or a function.
+            if text[close + 1..].trim_start().starts_with(['[', '.', '('])
+                || text[close + 1..].trim_start().starts_with("->")
+            {
+                return false;
+            }
             let Some(group) = without_comments(&text[open + 1..close]) else {
                 return false;
             };
@@ -4707,6 +4715,28 @@ mod tests {
                 case(0x5700, "    return (uint8_t)(sub_9000(rdi));"),
                 vec![EXTENDED],
             ),
+            // A subscript, member access or call after the group applies to
+            // the whole sum before the cast: it is used as an address.
+            (
+                0x5800,
+                case(0x5800, "    return (uint8_t)(rsi + rdi)[2];"),
+                vec![EXTENDED],
+            ),
+            (
+                0x5900,
+                case(0x5900, "    return (uint8_t)(rsi + rdi)->field_8;"),
+                vec![EXTENDED],
+            ),
+            (
+                0x5a00,
+                case(0x5a00, "    return (uint8_t)(rsi + rdi).field_8;"),
+                vec![EXTENDED],
+            ),
+            (
+                0x5b00,
+                case(0x5b00, "    return (uint8_t)(rsi + rdi)(1);"),
+                vec![EXTENDED],
+            ),
         ];
         let prototypes = [
             ("0x5000", "long c1(unsigned char c, long p)"),
@@ -4717,6 +4747,10 @@ mod tests {
             ("0x5500", "long c6(unsigned char c, long p)"),
             ("0x5600", "long c7(unsigned char c, long p)"),
             ("0x5700", "long c8(unsigned char c, long p)"),
+            ("0x5800", "long c9(unsigned char c, long p)"),
+            ("0x5900", "long c10(unsigned char c, long p)"),
+            ("0x5a00", "long c11(unsigned char c, long p)"),
+            ("0x5b00", "long c12(unsigned char c, long p)"),
         ];
         for (address, texts, expected) in cases {
             let applied = applied_lines(Abi::SYSV_X86_64, &prototypes, address, texts);
