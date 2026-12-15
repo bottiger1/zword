@@ -189,10 +189,10 @@ thread_local! {
 /// digest of the signatures a set of names was read from: what is stored
 /// with text those names rendered is filed under their digest, whatever
 /// is applied meanwhile.
-pub(crate) struct SignatureScope(Option<Option<String>>);
+pub struct SignatureScope(Option<Option<String>>);
 
 impl SignatureScope {
-    pub(crate) fn enter(names: &CalleeNames) -> Self {
+    pub fn enter(names: &CalleeNames) -> Self {
         Self(
             CAPTURED_SIGNATURES
                 .with(|captured| captured.borrow_mut().replace(names.signatures.clone())),

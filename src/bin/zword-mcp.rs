@@ -9382,6 +9382,9 @@ impl Zword {
                     4_096,
                 )?;
                 let callees = decompile::callees::for_binary(&state.store, &id, None);
+                // Filed under the digest of the signatures these names
+                // were read from, whatever is applied meanwhile.
+                let _signatures = decompile::callees::SignatureScope::enter(&callees);
                 let output = decompile::pipeline::run_owned_with(graph, &context, callees.as_ref());
                 let saved = decomp_store::save_output(&state.store, &id, &graph_id, &output)?;
                 let result = semantic_summary(&saved, false)?;

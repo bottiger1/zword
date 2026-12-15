@@ -1050,7 +1050,9 @@ fn decompile_at_keeping_with_entry_sync(
                         SEMANTIC_GRAPH_LIMITS.max_instructions,
                         SEMANTIC_GRAPH_LIMITS.max_blocks,
                     )?;
-                    let output = render_graph(root, binary_id, graph)?;
+                    let callees = decompile::callees::for_binary(root, binary_id, None);
+                    let _signatures = decompile::callees::SignatureScope::enter(&callees);
+                    let output = render_graph(graph, &callees)?;
                     let saved = decomp_store::save_output(root, binary_id, graph_id, &output)?;
                     kept = Some(output);
                     (saved, false)
@@ -1098,14 +1100,31 @@ fn decompile_at_keeping_with_entry_sync(
     Ok((outcome, kept))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run between rendering a function and saving it: what another
+    /// process may do meanwhile.
+    static AFTER_RENDER: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The decompilation of `graph` with the names and prototypes `callees`
+/// gives its call targets. A caller that saves it holds a
+/// [`SignatureScope`](decompile::callees::SignatureScope) of `callees`
+/// meanwhile: what it saves is filed under the digest of the library
+/// signatures those names were read from, whatever is applied meanwhile.
 fn render_graph(
-    root: &Path,
-    binary_id: &str,
     graph: analysis::FunctionGraph,
+    callees: &decompile::callees::CalleeNames,
 ) -> Result<decompile::pipeline::Output> {
     let context = decompile::pipeline::Context::current();
-    let callees = decompile::callees::for_binary(root, binary_id, None);
-    let output = decompile::pipeline::run_owned_with(graph, &context, callees.as_ref());
+    let output = decompile::pipeline::run_owned_with(graph, &context, callees);
+    #[cfg(test)]
+    AFTER_RENDER.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook();
+        }
+    });
     // A cancelled run skipped stages, so its output cannot be saved.
     ensure!(
         !context.is_cancelled(),
@@ -1127,8 +1146,11 @@ fn publish_graph_and_decompilation(
 )> {
     let address = graph.entry;
     let requested = decompile::profile::current();
+    // One read of the call targets' names for the profile, the text and
+    // the key it is filed under.
+    let callees = decompile::callees::for_binary(root, binary_id, None);
+    let _signatures = decompile::callees::SignatureScope::enter(&callees);
     let profile = if decompile::profile::has_macho_callee_candidates(&graph) {
-        let callees = decompile::callees::for_binary(root, binary_id, None);
         decompile::profile::for_graph_with_callees(requested, &graph, callees.as_ref())
     } else {
         decompile::profile::for_graph(requested, &graph)
@@ -1149,7 +1171,7 @@ fn publish_graph_and_decompilation(
                     SEMANTIC_GRAPH_LIMITS.max_instructions,
                     SEMANTIC_GRAPH_LIMITS.max_blocks,
                 )?;
-                let output = render_graph(root, binary_id, graph)?;
+                let output = render_graph(graph, &callees)?;
                 let staged = decomp_store::stage_output(root, binary_id, &graph_id, &output)?;
                 anyhow::Ok((staged, output))
             })?;
@@ -1236,7 +1258,8 @@ mod tests {
         let image = Image::open(&store::open_snapshot(&reference.0, &binary_id)?)?;
         let graph = analysis::analyze_function(&image, address, GRAPH_LOAD_LIMITS)?;
         let graph_id = store::save_function(&reference.0, &binary_id, &graph)?.artifact_id;
-        let output = render_graph(&reference.0, &binary_id, graph)?;
+        let callees = decompile::callees::for_binary(&reference.0, &binary_id, None);
+        let output = render_graph(graph, &callees)?;
         let expected = decomp_store::save_output(&reference.0, &binary_id, &graph_id, &output)?;
 
         // A destination that cannot be read (a directory in the pack's
@@ -1570,6 +1593,70 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Signatures cleared while a function is rendered with the names they
+    /// gave: its text is filed under the signatures it was rendered with,
+    /// so a later call, with none applied, renders the function again
+    /// instead of serving that text.
+    #[test]
+    fn a_text_rendered_while_signatures_change_is_filed_under_those_it_used() -> Result<()> {
+        use crate::libsig::{
+            matcher::{Counts, MatchRow},
+            stored::{APPLIED_FORMAT, APPLIED_VERSION, AppliedDoc},
+        };
+        let scratch = fixtures::Scratch::new("lookup-signatures-race");
+        let root = scratch.0.clone();
+        let binary_id = import_fixture(&root, &fixtures::elf64());
+        let doc = |matches: Vec<MatchRow>| AppliedDoc {
+            format: APPLIED_FORMAT.to_owned(),
+            version: APPLIED_VERSION,
+            binary_id: binary_id.clone(),
+            revision: 0,
+            time_ms: 0,
+            sets: Vec::new(),
+            function_index: "index".to_owned(),
+            complete: true,
+            counts: Counts::default(),
+            matches,
+        };
+        let row: MatchRow = serde_json::from_value(serde_json::json!({
+            "address": "0x1000", "status": "matched", "name": "memcpy",
+            "confidence": "high", "score": 100, "solid_bytes": 64, "length": 64,
+            "references": {"recorded": 0, "confirmed": 0, "unknown": 0},
+            "set": "libc", "version": "1", "set_id": "set", "shown": true,
+        }))?;
+        crate::libsig::stored::save(&root, &binary_id, doc(vec![row]))?;
+        assert!(decompile::callees::library_signature_digest(&root, &binary_id).is_some());
+        let run = || -> Result<Box<QuickDecompilation>> {
+            match decompile_at(&root, &binary_id, 0x400100, 16, || {
+                open_image_in_store(&root, &binary_id)
+            })? {
+                QuickOutcome::Decompiled(decompiled) => Ok(decompiled),
+                QuickOutcome::Unsupported { message, .. } => anyhow::bail!(message),
+            }
+        };
+        // Another process clears the signatures after the names are read.
+        let (hook_root, hook_id) = (root.clone(), binary_id.clone());
+        let cleared = doc(Vec::new());
+        AFTER_RENDER.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                crate::libsig::stored::save(&hook_root, &hook_id, cleared.clone()).unwrap();
+            }));
+        });
+        let first = run();
+        AFTER_RENDER.with(|hook| *hook.borrow_mut() = None);
+        assert!(!first?.decompilation_cached);
+        assert_eq!(
+            decompile::callees::library_signature_digest(&root, &binary_id),
+            None
+        );
+        let second = run()?;
+        assert!(
+            !second.decompilation_cached,
+            "a text rendered with signatures was served with none applied"
+        );
+        Ok(())
     }
 
     #[test]
