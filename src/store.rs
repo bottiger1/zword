@@ -1932,8 +1932,10 @@ pub(crate) fn open_snapshot_with_max_bytes(
         regular.push((path, metadata));
     }
     // What is left is hashed in full. A file that failed is not hashed
-    // again by this process while its size and times stay as they were:
-    // without that, every request for the ID would hash every such file.
+    // again by this process while its size, times and (on Unix) inode stay
+    // as they were, when it was last written long enough before the hash
+    // that a later write must move its last-write time: without that,
+    // every request for the ID would hash every such file.
     let mut refused = 0_usize;
     for (path, metadata) in regular {
         let stamp = MismatchStamp::of(&metadata);
@@ -1941,10 +1943,16 @@ pub(crate) fn open_snapshot_with_max_bytes(
             refused += 1;
             continue;
         }
+        let started = SystemTime::now();
         if snapshot_matches(&path, binary_id, None)? {
             return Ok(path);
         }
-        remember_mismatch(path, binary_id, stamp);
+        // A file written within a timestamp tick of the hash could be
+        // rewritten in place without moving its times (git's racy-clean
+        // rule): such a mismatch is not remembered, and is hashed again.
+        if stamp.settled_before(started) {
+            remember_mismatch(path, binary_id, stamp);
+        }
         refused += 1;
     }
     if oversized > 0 {
@@ -1961,15 +1969,42 @@ struct MismatchStamp {
     size: u64,
     modified: Option<SystemTime>,
     created: Option<SystemTime>,
+    /// Device, inode and change time on Unix: a rename over the candidate
+    /// or any write moves them, and the change time cannot be set back
+    /// without privilege.
+    object: Option<(u64, u64, i64, i64)>,
 }
 
 impl MismatchStamp {
     fn of(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let object = {
+            use std::os::unix::fs::MetadataExt;
+            Some((
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ))
+        };
+        #[cfg(not(unix))]
+        let object = None;
         Self {
             size: metadata.len(),
             modified: metadata.modified().ok(),
             created: metadata.created().ok(),
+            object,
         }
+    }
+
+    /// Whether the file was last written more than `RACY_WINDOW` before
+    /// `started`, so a later write must move its last-write time.
+    fn settled_before(&self, started: SystemTime) -> bool {
+        self.modified.is_some_and(|modified| {
+            modified
+                .checked_add(crate::snapshot_verify::RACY_WINDOW)
+                .is_some_and(|settled| settled < started)
+        })
     }
 }
 
@@ -6201,9 +6236,10 @@ mod tests {
             .map(|n| object.join(format!("input-{n}.bin")))
             .collect();
         for (n, path) in padding.iter().enumerate() {
-            private_file_options()
-                .open(path)?
-                .write_all(&vec![n as u8; 4096])?;
+            let mut file = private_file_options().open(path)?;
+            file.write_all(&vec![n as u8; 4096])?;
+            // Written long enough ago that a later write must move the time.
+            file.set_modified(SystemTime::now() - std::time::Duration::from_secs(60))?;
         }
         // With the record this installation wrote, the input is found
         // without hashing the padding: none of it is remembered as tried.

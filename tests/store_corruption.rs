@@ -1222,3 +1222,45 @@ fn wasm_build_rejects_a_snapshot_that_no_longer_matches_its_id() -> Result<()> {
     );
     Ok(())
 }
+
+/// A snapshot that failed its hash and is then rewritten in place with the
+/// right bytes, the same size and the same last-write time (a repair within
+/// one timestamp tick of the damage) is hashed again and served, not
+/// refused as the mismatch this process saw before.
+#[test]
+fn an_input_repaired_within_one_timestamp_tick_is_served() -> Result<()> {
+    let scratch = Scratch::new("same-tick")?;
+    let source = scratch.0.join("sample.elf");
+    let symbols = vec![("entry".to_owned(), 0, 11), ("leaf".to_owned(), 12, 3)];
+    fs::write(
+        &source,
+        corpus::elf64(62, &corpus::X86_64_CODE, &symbols, Vec::new(), false).bytes,
+    )?;
+    let root = scratch.0.join("store");
+    let id = store::snapshot_input(&source, &root, 1 << 20)?.binary_id;
+    let input = store::open_snapshot(&root, &id)?;
+    let original = fs::read(&input)?;
+    make_writable(&input)?;
+    // One bit flipped, the size kept: refused.
+    let mut damaged = original.clone();
+    damaged[original.len() / 2] ^= 1;
+    fs::write(&input, &damaged)?;
+    let damaged_at = fs::metadata(&input)?.modified()?;
+    assert!(
+        store::open_snapshot(&root, &id).is_err(),
+        "damaged input served"
+    );
+    // The intact bytes back in place, in the same tick as the damage.
+    fs::write(&input, &original)?;
+    fs::File::options()
+        .write(true)
+        .open(&input)?
+        .set_modified(damaged_at)?;
+    let restored = store::open_snapshot(&root, &id);
+    assert!(
+        restored.is_ok(),
+        "intact input refused after a same-tick repair: {:#}",
+        restored.unwrap_err()
+    );
+    Ok(())
+}
