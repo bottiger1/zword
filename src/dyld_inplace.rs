@@ -297,7 +297,7 @@ fn digest_source(
     let mut stored = write_atomic(&source_record_file(&directory, &digest), &record)?;
     stored += write_atomic(&index_file, &record)?;
     let verify = verify_record_file(&directory, &digest);
-    snapshot_verify::record_verified_at(&verify, path, &digest, proven);
+    snapshot_verify::record_verified_at(&verify, file, &digest, proven);
     stored += fs::metadata(&verify).map_or(0, |metadata| metadata.len());
     Ok((
         InPlaceSource {
@@ -389,7 +389,7 @@ pub(crate) fn resolve_member(descriptor: &Path, id: &str) -> Result<Option<PathB
             "changed since it was selected: its SHA-256 is now {digest}"
         )));
     }
-    snapshot_verify::record_verified_at(&verify, &path, &id, proven);
+    snapshot_verify::record_verified_at(&verify, &file, &id, proven);
     Ok(Some(path))
 }
 

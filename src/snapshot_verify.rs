@@ -329,19 +329,25 @@ pub fn seal_private_path(path: &Path) -> std::io::Result<SystemTime> {
 /// hash to `digest` at `proven` (when a full hash started, or when a private
 /// copy was sealed). Best effort: failure only costs a later full hash.
 pub fn record_verified(path: &Path, digest: &str, proven: SystemTime) {
-    record_verified_at(&record_path(path), path, digest, proven);
+    if let Ok(file) = File::open(path) {
+        record_verified_at(&record_path(path), &file, digest, proven);
+    }
 }
 
-/// As [`record_verified`], with the record kept at `record_file` (for a file
-/// the store does not own, whose directory it must not write to).
+/// As [`record_verified`], for the open file `hashed` whose content was
+/// proven, with the record kept at `record_file` (beside the snapshot, or
+/// elsewhere for a file the store does not own, whose directory it must
+/// not write to). The identity and the sample are taken from `hashed`
+/// itself, never from whatever its path names by now: a file put at the
+/// path while it was hashed would otherwise get a record vouching for it.
 pub(crate) fn record_verified_at(
     record_file: &Path,
-    path: &Path,
+    hashed: &File,
     digest: &str,
     proven: SystemTime,
 ) {
     let _ = (|| -> std::io::Result<()> {
-        let mut file = File::open(path)?;
+        let mut file = hashed.try_clone()?;
         let size = file.metadata()?.len();
         let key = fresh_key();
         let sample = sample_digest(&mut file, size, key.as_bytes())?;
@@ -472,9 +478,13 @@ pub fn matches(path: &Path, metadata: &Metadata, digest: &str) -> std::io::Resul
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let bytes = std::io::copy(&mut (&mut file).take(size.saturating_add(1)), &mut hasher)?;
-    let ok = bytes == size && hex(&hasher.finalize()) == digest;
+    // The path must still name the file that was hashed: one put there
+    // meanwhile was not.
+    let ok = bytes == size
+        && hex(&hasher.finalize()) == digest
+        && stamp_path(path).is_ok_and(|named| stamp(&file).is_ok_and(|hashed| named == hashed));
     if ok {
-        record_verified(path, digest, proven);
+        record_verified_at(&record_path(path), &file, digest, proven);
     }
     Ok(ok)
 }
