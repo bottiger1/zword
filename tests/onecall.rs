@@ -10770,5 +10770,10 @@ fn a_fixed_function_handing_on_a_spilled_parameter_s_address_is_not_variadic() {
             text.contains("to the home space for va_start not shown"),
             "{text}"
         );
+        let header = text
+            .lines()
+            .find(|line| line.contains(&format!(" {name}(")) && line.ends_with('{'))
+            .unwrap();
+        assert!(!header.contains("r8") && !header.contains("r9"), "{text}");
     }
 }
