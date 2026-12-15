@@ -435,7 +435,34 @@ pub fn body_reads(
                 }
             }
             Op::Insert { into, .. } => mark(*into, &mut used, &mut work),
-            Op::Extract { v, .. } => mark(*v, &mut used, &mut work),
+            // Bits that lie within a value inserted into a register come
+            // from that value alone (`mov r8b, [m]; test r8b, 1` reads
+            // nothing of R8's entry value); the inserted value is read
+            // already.
+            Op::Extract { lo, v } => {
+                let bits = function
+                    .values
+                    .get(id as usize)
+                    .map_or(0, |value| value.bits);
+                let within = match function.values.get(*v as usize).map(|value| &value.op) {
+                    Some(Op::Insert {
+                        lo: at,
+                        v: inserted,
+                        ..
+                    }) => {
+                        let width = function
+                            .values
+                            .get(*inserted as usize)
+                            .map_or(0, |value| value.bits);
+                        lo >= at
+                            && u32::from(*lo) + u32::from(bits) <= u32::from(*at) + u32::from(width)
+                    }
+                    _ => false,
+                };
+                if !within {
+                    mark(*v, &mut used, &mut work);
+                }
+            }
             _ => {}
         }
     }

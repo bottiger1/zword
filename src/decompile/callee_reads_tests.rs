@@ -206,6 +206,38 @@ fn zeroing_the_low_half_of_a_register_is_not_a_read() {
 }
 
 #[test]
+fn the_low_bits_a_body_wrote_are_no_read_of_the_register() {
+    // mov r8b, [rsp + 8]; mov [rsp - 8], r8b: the byte stored is the one
+    // written, not R8's entry value. RDX's low byte written, then all of
+    // RDX read: RDX is read.
+    let byte = |root: &str| Effect::Write {
+        destination: crate::decompile::ssa_build::tests::location(root, 0, 8),
+        value: crate::ir::Value::Read {
+            location: Box::new(crate::ir::Location::Memory {
+                address: based("rsp", 8),
+                bits: 8,
+            }),
+        },
+        zero_extend_upper: false,
+    };
+    let ir = program(vec![
+        byte("r8"),
+        Effect::Write {
+            destination: crate::ir::Location::Memory {
+                address: based("rsp", -8),
+                bits: 8,
+            },
+            value: read_bits("r8", 8),
+            zero_extend_upper: false,
+        },
+        byte("rdx"),
+        write("rcx", add(read("rdx"), constant(1))),
+        ret(),
+    ]);
+    assert_eq!(reads(&ir, CallConvention::MicrosoftX64).direct, 0b10);
+}
+
+#[test]
 fn a_variadic_prologue_saving_every_register_is_not_a_read_of_each() {
     // The System V variadic prologue: the register save area receives
     // RSI, RDX, RCX, R8 and R9, and AL (the vector register count) is
