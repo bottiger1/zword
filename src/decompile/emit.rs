@@ -1684,10 +1684,43 @@ fn hide_saves(
     };
     let sp = sp as VarId;
     let frame = Frame::new(function, sp);
+    // Loads only written back where they came from, unchanged (`lock or
+    // [rsp], 0`, a fence): no read of what the slot holds.
+    let mut uses = vec![0u32; function.values.len()];
+    for value in &function.values {
+        value.op.for_each_operand(|operand| {
+            if let Some(count) = uses.get_mut(operand as usize) {
+                *count += 1;
+            }
+        });
+    }
+    for block in &function.blocks {
+        block.term.for_each_operand(|operand| {
+            if let Some(count) = uses.get_mut(operand as usize) {
+                *count += 1;
+            }
+        });
+    }
+    let written_back: Vec<ValueId> = function
+        .values
+        .iter()
+        .filter_map(|value| match value.op {
+            Op::Store { mem_in, addr, v } => match function.value(v).op {
+                Op::Load { mem, addr: from }
+                    if mem == mem_in && from == addr && uses[v as usize] == 1 =>
+                {
+                    Some(v)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
     // Slots something printed loads from.
     let mut read: Vec<(i64, i64)> = Vec::new();
     for (slot, value) in function.values.iter().enumerate() {
         if marked[slot]
+            && !written_back.contains(&(slot as ValueId))
             && let Op::Load { addr, .. } = value.op
             && let Some(offset) = entry_stack_offset(function, addr, sp)
         {

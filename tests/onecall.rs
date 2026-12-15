@@ -9831,18 +9831,16 @@ fn explicit_fences_print_as_builtins() {
             );
         }
         // The thread fence prints as the builtin of the instruction the
-        // compiler chose (GCC's locked OR of the stack leaves the function
-        // partial, as it did before fences printed); a fence in a loop is
-        // kept.
-        let seq_cst = &rows
-            .iter()
-            .find(|row| row.2.contains(" f_seq_cst("))
-            .unwrap_or_else(|| panic!("{file}: no f_seq_cst"))
-            .2;
+        // compiler chose. A locked OR of zero at the stack pointer writes
+        // back what the slot holds: the return address (GCC's fence at
+        // entry) still returns, and a saved RBP (clang's after its push)
+        // is still a hidden save. A fence in a loop is kept.
+        let seq_cst = text("f_seq_cst");
         assert!(
             seq_cst.contains(mfence) || pe && seq_cst.contains("    __faststorefence();"),
             "{file}: {seq_cst}"
         );
+        assert!(!seq_cst.contains("rsp"), "{file}: {seq_cst}");
         let poll = text("f_poll");
         assert!(poll.contains("_mm_lfence();"), "{file}: {poll}");
     }

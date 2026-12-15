@@ -1614,6 +1614,12 @@ fn overwrites_return_address(instructions: &[InstructionIr]) -> bool {
         let mut moves_stack = false;
         for effect in &instruction.effects {
             match effect {
+                // The slot's own value written back (`lock or [rsp], 0`,
+                // the barrier compilers emit for a sequentially consistent
+                // fence) leaves the return address as it was.
+                Effect::Write {
+                    destination, value, ..
+                } if keeps_own_value(destination, value) => {}
                 Effect::Write {
                     destination: Location::Memory { address, bits },
                     ..
@@ -1641,6 +1647,32 @@ fn overwrites_return_address(instructions: &[InstructionIr]) -> bool {
         }
     }
     false
+}
+
+/// Whether writing `value` to `destination` leaves it as it was: the
+/// destination's own value read, or it ORed, added, XORed or subtracted
+/// with zero.
+fn keeps_own_value(destination: &crate::ir::Location, value: &crate::ir::Value) -> bool {
+    use crate::ir::{BinaryOp, Value};
+    let own =
+        |value: &Value| matches!(value, Value::Read { location } if **location == *destination);
+    let zero = |value: &Value| matches!(value, Value::Constant { value: 0, .. });
+    match value {
+        Value::Read { .. } => own(value),
+        Value::Binary {
+            op: BinaryOp::Or | BinaryOp::Add | BinaryOp::Xor,
+            left,
+            right,
+            ..
+        } => (own(left) && zero(right)) || (zero(left) && own(right)),
+        Value::Binary {
+            op: BinaryOp::Subtract,
+            left,
+            right,
+            ..
+        } => own(left) && zero(right),
+        _ => false,
+    }
 }
 
 /// The return instructions that some path reaches with a value the
@@ -2161,6 +2193,28 @@ mod tests {
     const RET: &[u8] = &[0xc3];
     const CALL: &[u8] = &[0xe8, 0x10, 0, 0, 0];
     use IssueKind::{FloatCallArgumentNotRendered as Argument, FloatReturnNotRendered as Return};
+
+    #[test]
+    fn a_return_address_written_back_unchanged_is_not_overwritten() {
+        // lock or qword [rsp], 0; ret: the fence GCC emits for a
+        // sequentially consistent barrier keeps the return address.
+        let fence: &[u8] = &[0xf0, 0x48, 0x83, 0x0c, 0x24, 0x00];
+        assert!(returns_through_stored_addresses(&lifted(&[fence, RET])).is_empty());
+        // add qword [rsp], 0 likewise.
+        let add: &[u8] = &[0x48, 0x83, 0x04, 0x24, 0x00];
+        assert!(returns_through_stored_addresses(&lifted(&[add, RET])).is_empty());
+        // or qword [rsp], 1 and mov [rsp], rcx do change it: a jump.
+        let or_one: &[u8] = &[0x48, 0x83, 0x0c, 0x24, 0x01];
+        assert_eq!(
+            returns_through_stored_addresses(&lifted(&[or_one, RET])),
+            vec![0x1005]
+        );
+        let store: &[u8] = &[0x48, 0x89, 0x0c, 0x24];
+        assert_eq!(
+            returns_through_stored_addresses(&lifted(&[store, RET])),
+            vec![0x1004]
+        );
+    }
 
     #[test]
     fn a_value_left_in_xmm0_at_a_return_is_reported_unless_the_text_shows_it() {
