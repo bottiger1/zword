@@ -285,7 +285,7 @@ fn a_microsoft_variadic_prologue_spilling_its_variable_arguments_is_not_a_read_o
     // The pointer handed straight to a callee, never stepped (vsnprintf's
     // va_list): R9's spill above it is used by nothing else, which no
     // compiler emits for a fixed parameter.
-    let handed = |r9_used: bool| {
+    let handed_to = |r9_used: bool, callee: Effect| {
         let mut effects = vec![
             store(based("rsp", 0x18), read("r8")),
             store(based("rsp", 0x20), read("r9")),
@@ -295,11 +295,31 @@ fn a_microsoft_variadic_prologue_spilling_its_variable_arguments_is_not_a_read_o
             effects.push(write("rax", add(read("rdx"), read("r9"))));
         }
         effects.push(write("rcx", add(read("rsp"), constant(0x18))));
-        effects.push(call(ms, None));
+        effects.push(callee);
         effects.push(ret());
         program(effects)
     };
-    assert_eq!(reads(&handed(false), ms).direct & 0b1100, 0);
+    let handed = |r9_used: bool| handed_to(r9_used, call(ms, None));
+    let body = reads(&handed(false), ms);
+    assert_eq!(body.direct & 0b1100, 0);
+    // R9 reaches the call as a candidate argument: the spills are unread
+    // only if the callee (0x9000) does not read R9.
+    assert_eq!(body.variadic_unless, vec![(0x9000, 0b1000)]);
+    assert_eq!(body.variadic_registers, 0b1100);
+    assert_eq!(body.resolve(|_| Some(0b1)) & 0b1100, 0);
+    assert_eq!(body.resolve(|_| Some(0b1001)) & 0b1100, 0b1100);
+    assert_eq!(body.resolve(|_| None) & 0b1100, 0b1100);
+    // A callee through a pointer may read it: the spills stay reads.
+    let indirect = Effect::AbiCall {
+        target: crate::ir::ControlTarget::Indirect { value: read("rax") },
+        convention: ms,
+        link_address: None,
+        go_evidence: None,
+    };
+    assert_eq!(
+        reads(&handed_to(false, indirect), ms).direct & 0b1100,
+        0b1100
+    );
     // R9 also read by value: `&c` of a fixed f(a, b, c, d); the reads stay.
     assert_eq!(reads(&handed(true), ms).direct & 0b1100, 0b1100);
     // Two home addresses let go of (`g2(&c, &d)`), even with a step.

@@ -4,6 +4,8 @@
 # the slots through a computed index. c_* set RCX only.
 # Round 2: mv_two (&c and &d), mv_c (&c only), mv_b (&b, &c and &d);
 # c_*_p set RCX (and RDX) only.
+# Round 3: mv_pass hands &c on and passes R9 to g_r9, which reads it;
+# c_pass_p sets RCX and RDX only.
 # mv.S (self-written, Microsoft x64, built with zig cc -target x86_64-windows-gnu -shared).
 .intel_syntax noprefix
 .text
@@ -176,5 +178,29 @@ FN c_b_p
   sub rsp, 0x28
   mov ecx, 1
   call mv_b
+  add rsp, 0x28
+  ret
+# (H) mv1 round 4: R9 spilled and passed through, unchanged, to a callee that reads R9; &c is the one escape.
+FN g_r9
+  mov rax, [rcx]
+  add rax, r9
+  ret
+FN mv_pass
+  mov [rsp+0x18], r8
+  mov [rsp+0x20], r9
+  push rbx
+  sub rsp, 0x20
+  mov rbx, rdx
+  lea rcx, [rsp+0x40]
+  call g_r9
+  add rax, rbx
+  add rsp, 0x20
+  pop rbx
+  ret
+FN c_pass_p
+  sub rsp, 0x28
+  mov ecx, 1
+  mov edx, 2
+  call mv_pass
   add rsp, 0x28
   ret

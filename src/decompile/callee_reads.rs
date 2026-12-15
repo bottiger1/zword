@@ -130,6 +130,14 @@ pub struct BodyReads {
     /// is read when the destination reads that slot or its stack reads
     /// are unknown.
     pub stack_handed: Vec<(u64, u32, u32)>,
+    /// Microsoft x64: the registers whose home spills for `va_start` the
+    /// body was taken not to read ([`super::home_space::variadic_spills`]),
+    /// and the functions of the image each handed one of them as a
+    /// candidate argument, by address and register bit. The spills are
+    /// read after all (the bits join the reads) when one of those
+    /// functions reads its register or has no answer.
+    pub variadic_registers: u32,
+    pub variadic_unless: Vec<(u64, u32)>,
 }
 
 /// What a function leaves in the floating-point result registers where it
@@ -183,6 +191,11 @@ impl BodyReads {
             if register & !mask != 0 && stack(destination).is_none_or(|read| read & slot != 0) {
                 mask |= register;
             }
+        }
+        if self.variadic_unless.iter().any(|&(destination, register)| {
+            reads(destination).is_none_or(|read| read & register != 0)
+        }) {
+            mask |= self.variadic_registers;
         }
         for &(destination, handed) in &self.forwarded {
             if handed & !mask == 0 {
@@ -446,12 +459,21 @@ pub fn body_reads(
     if !variadic {
         let (saves, handed) = register_saves(function, convention, &stored, &bit_of);
         result.stack_handed = handed;
-        let spills = variadic_home_spills(function, convention, &stored);
+        let (spills, unless) = variadic_home_spills(function, convention, &stored);
         for &(store, value) in &stored {
-            if !save_area.contains(&store) && !saves.contains(&store) && !spills.contains(&store) {
+            if !save_area.contains(&store)
+                && !saves.contains(&store)
+                && !spills.stores.contains(&store)
+            {
                 mark(value, &mut used, &mut work);
             }
         }
+        result.variadic_unless = unless;
+        result.variadic_registers = spills
+            .registers
+            .iter()
+            .filter_map(|root| registers.iter().position(|name| name == root))
+            .fold(0, |mask, bit| mask | 1 << bit);
     }
     // A return hands RAX back to the caller: an argument register's entry
     // value returned there (`mov rax, rdi; ret`) is read, as the result
@@ -1050,18 +1072,40 @@ fn variadic_home_spills(
     function: &Function,
     convention: CallConvention,
     stored: &[(ValueId, ValueId)],
-) -> Vec<ValueId> {
+) -> (super::home_space::VariadicSpills, Vec<(u64, u32)>) {
+    let none = (super::home_space::VariadicSpills::default(), Vec::new());
     if convention != CallConvention::MicrosoftX64 || stored.is_empty() {
-        return Vec::new();
+        return none;
     }
     let Some(sp) = stack_pointer(convention).and_then(|root| {
         function.vars.iter().position(
             |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
         )
     }) else {
-        return Vec::new();
+        return none;
     };
-    super::home_space::variadic_spills(function, sp as super::hir::VarId).stores
+    // A register handed as a candidate argument to a function of the
+    // image is taken for unread here, on the condition, checked when the
+    // reads are resolved, that the function does not read it. Any other
+    // callee may read it.
+    let registers = argument_registers(convention);
+    let mut unless: Vec<(u64, u32)> = Vec::new();
+    let mut may_read = |site: &super::hir::CallSite, root: &str| match site.target {
+        Target::Direct { address } => {
+            match registers.iter().position(|name| *name == root) {
+                Some(bit) => unless.push((address, 1 << bit)),
+                None => {}
+            }
+            false
+        }
+        Target::Indirect { .. } => true,
+    };
+    let spills =
+        super::home_space::variadic_spills(function, sp as super::hir::VarId, &mut may_read);
+    if spills.stores.is_empty() {
+        return none;
+    }
+    (spills, unless)
 }
 
 /// The stores among `stored` that save an argument register's entry value

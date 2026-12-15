@@ -23,3 +23,7 @@ the stack. `mv_c` and `mv_printf` hand one home address straight to a
 callee with the spill above it used by nothing else, which compilers
 emit only for va_start: they are taken for variadic, and their callers
 pass what they set.
+
+Round 3: `mv_pass` hands `&c` to `g_r9`, which also reads R9 as it came:
+R9's spill is not dead, so the function is not variadic and `c_pass_p`
+passes R8 and R9 on.

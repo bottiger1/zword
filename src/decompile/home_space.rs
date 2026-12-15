@@ -140,7 +140,11 @@ pub struct VariadicSpills {
 /// a parameter only to take its address (`&c` and `&d` escape both) or
 /// read it back, and an MSVC /Od build spills every parameter and reads
 /// the named ones from their slots, not from the registers.
-pub fn variadic_spills(function: &Function, sp: VarId) -> VariadicSpills {
+pub fn variadic_spills(
+    function: &Function,
+    sp: VarId,
+    may_read: &mut dyn FnMut(&super::hir::CallSite, &str) -> bool,
+) -> VariadicSpills {
     const HOME: i64 = 8;
     const SLOT: i64 = 8;
     let end = HOME + SLOT * HOME_REGISTERS.len() as i64;
@@ -261,7 +265,7 @@ pub fn variadic_spills(function: &Function, sp: VarId) -> VariadicSpills {
         let dead = spills.registers.iter().skip(1).all(|root| {
             function.values.iter().enumerate().all(|(entry, value)| {
                 !matches!(value.op, Op::LiveIn(var) if is_register(function, var, root))
-                    || !computed_with(function, entry as ValueId, &spills.stores)
+                    || !computed_with(function, entry as ValueId, &spills.stores, may_read)
             })
         });
         if !dead || spills.registers.len() < 2 {
@@ -271,18 +275,35 @@ pub fn variadic_spills(function: &Function, sp: VarId) -> VariadicSpills {
     spills
 }
 
-/// Whether `function` computes with value `id` anywhere but in the stores
+/// Whether `function` uses value `id` anywhere but in the stores
 /// `except`: an operand of an operation, a store, a call's target or stack
-/// argument, a branch or an exit's target. A call's candidate argument
-/// registers and the registers standing at an exit are no such use: they
-/// list what a register holds there, whether or not anything takes it.
-pub fn computed_with(function: &Function, id: ValueId, except: &[ValueId]) -> bool {
+/// argument, a branch or an exit's target, or a call's (or tail call's)
+/// candidate argument register that `may_read` says the callee may read
+/// (an unknown or indirect callee may). The registers standing at a
+/// return or an unrecovered exit are no use.
+pub fn computed_with(
+    function: &Function,
+    id: ValueId,
+    except: &[ValueId],
+    may_read: &mut dyn FnMut(&super::hir::CallSite, &str) -> bool,
+) -> bool {
     let mut used = false;
-    let site_uses = |site: &super::hir::CallSite, used: &mut bool| {
+    let mut site_uses = |site: &super::hir::CallSite, used: &mut bool| {
         if let super::hir::Target::Indirect { value } = site.target {
             *used |= value == id;
         }
         *used |= site.stack.contains(&id);
+        for arg in &site.args {
+            let super::hir::ArgLoc::Register(var) = arg.loc;
+            if arg.value != id {
+                continue;
+            }
+            let root = match function.vars.get(usize::from(var)).map(|var| &var.variable) {
+                Some(Variable::Register { root }) => root.as_str(),
+                _ => "",
+            };
+            *used |= may_read(site, root);
+        }
     };
     for (index, value) in function.values.iter().enumerate() {
         if except.contains(&(index as ValueId)) {

@@ -10719,6 +10719,8 @@ fn a_fixed_function_handing_on_a_spilled_parameter_s_address_is_not_variadic() {
         ("c_c_p", "mv_c(1, 2)"),
         ("c_c", "mv_c(1, 2, 3, 4)"),
         ("c_two", "mv_two(1, 2, 3, 4)"),
+        // R9 reaches g_r9, which reads it: no dead spill, not variadic.
+        ("c_pass_p", "mv_pass(1, 2, r8, r9)"),
     ] {
         let text = text(name);
         assert!(text.contains(call), "{text}");
