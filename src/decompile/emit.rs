@@ -323,6 +323,9 @@ pub struct Tree {
     /// Microsoft x64 parameter spills to their home slots, which are not
     /// printed, and the loads of those slots, printed as the parameter.
     pub homes: super::home_space::Homes,
+    /// A Microsoft x64 variadic function's spills of its variable
+    /// arguments to the home space for `va_start`, which are not printed.
+    pub variadic: super::home_space::VariadicSpills,
     pub stats: TreeStats,
     /// Headers of the `while` loops that print as `for` loops with the
     /// statement before them and the last statement of their body
@@ -1618,6 +1621,7 @@ struct Plan {
     binds: HashMap<ValueId, Vec<ValueId>>,
     hidden_saves: Vec<String>,
     homes: super::home_space::Homes,
+    variadic: super::home_space::VariadicSpills,
 }
 
 /// The operand of a byte swap of a whole value (`Value::ByteSwap` with one
@@ -2023,6 +2027,22 @@ fn plan(
     for &store in &homes.stores {
         kind[store as usize] = Kind::HiddenSave;
     }
+    // Microsoft x64 variadic spills for `va_start`: the text reads the
+    // variable arguments through the va_list, and the registers are no
+    // parameters the header declares (`callee_reads` leaves them out of
+    // what a caller passes).
+    let variadic = match convention {
+        Some(CallConvention::MicrosoftX64) => function
+            .vars
+            .iter()
+            .position(|var| matches!(&var.variable, Variable::Register { root } if root == "rsp"))
+            .map(|sp| super::home_space::variadic_spills(function, sp as VarId))
+            .unwrap_or_default(),
+        _ => super::home_space::VariadicSpills::default(),
+    };
+    for &store in &variadic.stores {
+        kind[store as usize] = Kind::HiddenSave;
+    }
     super::condense_loads::rematerialize(
         function,
         calls,
@@ -2040,6 +2060,7 @@ fn plan(
         binds,
         hidden_saves,
         homes,
+        variadic,
     })
 }
 
@@ -5933,6 +5954,7 @@ fn build_layout(
         hidden_saves: builder.plan.hidden_saves,
         for_loops,
         homes: builder.plan.homes,
+        variadic: builder.plan.variadic,
         stats,
     };
     Ok((tree, tail_copies))

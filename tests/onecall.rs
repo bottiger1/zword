@@ -10615,6 +10615,25 @@ fn a_microsoft_variadic_callee_takes_only_the_arguments_its_caller_sets() {
         "{five}"
     );
     assert!(!call.contains('?'), "{five}");
+    // The callees: the spills for va_start are not printed, the header
+    // declares only the named parameters, and the assumes line says why.
+    for (name, spilled) in [("v_sum", "rdx, r8, r9"), ("v_buf", "r8, r9")] {
+        let text = text(name);
+        let header = text
+            .lines()
+            .find(|line| line.contains(&format!(" {name}(")) && line.ends_with('{'))
+            .unwrap();
+        assert!(!header.contains("r8") && !header.contains("r9"), "{text}");
+        assert!(
+            text.contains(&format!(
+                "spills of {spilled} to the home space for va_start not shown"
+            )),
+            "{text}"
+        );
+        assert!(text.contains("the function is variadic: "), "{text}");
+        assert!(!text.contains("= r9;"), "{text}");
+    }
+    assert!(!text("fixed_addr").contains("variadic"));
 }
 
 /// `tests/fixtures/handon` review probes (see its README): a push whose
@@ -10724,5 +10743,12 @@ fn a_fixed_function_handing_on_a_spilled_parameter_s_address_is_not_variadic() {
     ] {
         let text = text(name);
         assert!(text.contains(call), "{text}");
+    }
+    // Nor do the fixed functions' own texts say they are variadic or
+    // leave out the stores of their named parameters.
+    for name in ["mv_two", "mv_c", "mv_b", "mv_ref3"] {
+        let text = text(name);
+        assert!(!text.contains("variadic"), "{text}");
+        assert!(!text.contains("for va_start"), "{text}");
     }
 }

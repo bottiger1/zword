@@ -166,13 +166,43 @@ pub fn summarize(
     convention: Option<CallConvention>,
     float_parameters: bool,
 ) -> FunctionSummary {
-    let used = real_uses(function, calls);
+    let mut used = real_uses(function, calls);
     let live_in = |var: VarId| {
         function
             .values
             .iter()
             .position(|value| matches!(value.op, Op::LiveIn(same) if same == var))
     };
+    // A Microsoft x64 variadic function's spills for `va_start` are no
+    // reads of a parameter: a register used only by them is not declared.
+    if convention == Some(CallConvention::MicrosoftX64)
+        && let Some(sp) =
+            stack_pointer(CallConvention::MicrosoftX64).and_then(|root| register(function, root))
+    {
+        let variadic = super::home_space::variadic_spills(function, sp);
+        for root in &variadic.registers {
+            let Some(entry) = register(function, root).and_then(live_in) else {
+                continue;
+            };
+            let entry = entry as ValueId;
+            let mut other = false;
+            for (id, value) in function.values.iter().enumerate() {
+                if !variadic.stores.contains(&(id as ValueId)) {
+                    value
+                        .op
+                        .for_each_operand(|operand| other |= operand == entry);
+                }
+            }
+            for block in &function.blocks {
+                block
+                    .term
+                    .for_each_operand(|operand| other |= operand == entry);
+            }
+            if !other && let Some(flag) = used.get_mut(entry as usize) {
+                *flag = false;
+            }
+        }
+    }
     let mut params = Vec::new();
     if let Some(convention) = convention {
         let registers = argument_registers(convention);

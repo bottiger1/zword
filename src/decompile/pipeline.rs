@@ -4681,7 +4681,9 @@ pub(crate) fn native(
                         let assumed = confidence(
                             &table,
                             &result.stats,
-                            result.tree.hidden_saves.len() + result.tree.homes.registers.len(),
+                            result.tree.hidden_saves.len()
+                                + result.tree.homes.registers.len()
+                                + result.tree.variadic.registers.len(),
                         );
                         decompilation.confidence = Some(assumed.clone());
                         provenance = Some(Box::new(provenance::build(

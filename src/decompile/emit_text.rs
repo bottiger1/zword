@@ -7404,6 +7404,16 @@ impl Printer<'_> {
                 self.tree.homes.registers.join(", ")
             ));
         }
+        if !self.tree.variadic.registers.is_empty() {
+            parts.push(
+                "the function is variadic: the arguments after its named ones arrive in the remaining argument registers and on the stack, and it reads them through its va_list"
+                    .to_owned(),
+            );
+            parts.push(format!(
+                "spills of {} to the home space for va_start not shown",
+                self.tree.variadic.registers.join(", ")
+            ));
+        }
         self.assumes_at = self.lines.len();
         if !parts.is_empty() {
             let mut line = Line::new(0);
