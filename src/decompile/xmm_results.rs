@@ -1469,7 +1469,8 @@ pub(crate) fn may_change_results(instruction: &InstructionIr, schema_version: u3
 /// the text does not show); or the stack pointer at the return is a known
 /// offset from the entry one other than 0, so the return reads another
 /// slot: one the function stores into, or one it does not (a return
-/// thunk's frame pop, whose return is its caller's).
+/// thunk's frame pop, whose return is its caller's). A store of the
+/// slot's own value back (`lock or [rsp], 0`) changes nothing.
 pub(crate) fn moved_returns(function: &Function) -> BTreeMap<u64, bool> {
     let mut found = BTreeMap::new();
     let Some(sp) = function
@@ -1491,7 +1492,24 @@ pub(crate) fn moved_returns(function: &Function) -> BTreeMap<u64, bool> {
                 return None;
             };
             let bytes = i64::from(function.value(*v).bits.div_ceil(8)).max(1);
-            offset(*addr).map(|start| (start, start.saturating_add(bytes)))
+            let start = offset(*addr)?;
+            // The slot's own value written back (`lock or [rsp], 0`, the
+            // barrier for a sequentially consistent fence) changes nothing.
+            let reloaded = |value: super::hir::ValueId| {
+                let value = function.value(value);
+                matches!(value.op, Op::Load { addr: from, .. }
+                    if offset(from) == Some(start) && value.bits == function.value(*v).bits)
+            };
+            let zero = |value: super::hir::ValueId| {
+                matches!(function.value(value).op, Op::Const(constant) if constant.get() == 0)
+            };
+            let own = reloaded(*v)
+                || matches!(function.value(*v).op,
+                    Op::Bin(crate::ir::BinaryOp::Or | crate::ir::BinaryOp::Add | crate::ir::BinaryOp::Xor, a, b)
+                        if (reloaded(a) && zero(b)) || (zero(a) && reloaded(b)))
+                || matches!(function.value(*v).op,
+                    Op::Bin(crate::ir::BinaryOp::Subtract, a, b) if reloaded(a) && zero(b));
+            (!own).then(|| (start, start.saturating_add(bytes)))
         })
         .collect();
     let stored = |slot: i64| {
