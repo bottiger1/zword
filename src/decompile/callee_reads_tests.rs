@@ -238,6 +238,28 @@ fn the_low_bits_a_body_wrote_are_no_read_of_the_register() {
 }
 
 #[test]
+fn a_register_saved_only_to_be_restored_is_not_read() {
+    // push rdx; ... mov rdx, [slot]; ret: RDX is preserved, not read.
+    let ir = program(vec![
+        store(based("rsp", -8), read("rdx")),
+        write("rax", load(based("rdi", 0))),
+        write("rdx", load(based("rsp", -8))),
+        ret(),
+    ]);
+    assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct, 0b1);
+    // A spill reloaded for another use is a read: returned in RAX.
+    let ir = program(vec![
+        store(based("rsp", -8), read("rdx")),
+        write("rax", load(based("rsp", -8))),
+        ret(),
+    ]);
+    assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct, 0b100);
+    // A spill never reloaded is a read (an unused parameter at -O0).
+    let ir = program(vec![store(based("rsp", -8), read("rdx")), ret()]);
+    assert_eq!(reads(&ir, CallConvention::SysvAmd64).direct, 0b100);
+}
+
+#[test]
 fn a_variadic_prologue_saving_every_register_is_not_a_read_of_each() {
     // The System V variadic prologue: the register save area receives
     // RSI, RDX, RCX, R8 and R9, and AL (the vector register count) is

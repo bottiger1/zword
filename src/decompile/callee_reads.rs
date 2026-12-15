@@ -420,8 +420,9 @@ pub fn body_reads(
         Vec::new()
     };
     if !variadic {
+        let saves = register_saves(function, convention, &stored, &bit_of);
         for &(store, value) in &stored {
-            if !save_area.contains(&store) {
+            if !save_area.contains(&store) && !saves.contains(&store) {
                 mark(value, &mut used, &mut work);
             }
         }
@@ -1012,6 +1013,109 @@ fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32, [u
         }
     }
     ((loaded & !stored) | fresh, stored, wide)
+}
+
+/// The stores among `stored` that save an argument register's entry value
+/// below the entry stack pointer only to restore it: every load of the
+/// slot (one at least) is used nowhere, or only as that same register's
+/// value at an exit (`push rdx` ... `mov rdx, [rbp - 0x30]; ret` of a
+/// function that preserves RDX for `__builtin_eh_return`; a return does
+/// not observe RDX, so the reload has no use). Such a store is no read of
+/// the register; a spill reloaded for any use, or never reloaded, still
+/// is.
+fn register_saves(
+    function: &Function,
+    convention: CallConvention,
+    stored: &[(ValueId, ValueId)],
+    bit_of: &HashMap<usize, u32>,
+) -> Vec<ValueId> {
+    let candidates: Vec<(ValueId, usize)> = stored
+        .iter()
+        .filter_map(
+            |&(store, value)| match function.values.get(value as usize)?.op {
+                Op::LiveIn(var) if bit_of.contains_key(&usize::from(var)) => {
+                    Some((store, usize::from(var)))
+                }
+                _ => None,
+            },
+        )
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let Some(sp) = stack_pointer(convention).and_then(|root| {
+        function.vars.iter().position(
+            |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
+        )
+    }) else {
+        return Vec::new();
+    };
+    let offsets = entry_offsets(function, sp);
+    let offset_of = |addr: ValueId| offsets.get(addr as usize).copied().flatten();
+    // Uses of each value, and those that are a register's value at an exit
+    // (only ever as the same register).
+    let mut uses = vec![0u32; function.values.len()];
+    let mut at_exit: Vec<(u32, Option<usize>)> = vec![(0, None); function.values.len()];
+    let count = |id: ValueId, uses: &mut Vec<u32>| {
+        if let Some(slot) = uses.get_mut(id as usize) {
+            *slot += 1;
+        }
+    };
+    for value in &function.values {
+        value
+            .op
+            .for_each_operand(|operand| count(operand, &mut uses));
+    }
+    for block in &function.blocks {
+        block
+            .term
+            .for_each_operand(|operand| count(operand, &mut uses));
+        let values = match &block.term {
+            Terminator::Return { values, .. }
+            | Terminator::TailCall { values, .. }
+            | Terminator::IndirectJump { values, .. }
+            | Terminator::Unrecovered { values, .. } => values,
+            _ => continue,
+        };
+        for &(loc, value) in values {
+            if let Some((times, var)) = at_exit.get_mut(value as usize) {
+                *times += 1;
+                *var = match *var {
+                    None if *times == 1 => Some(usize::from(loc.var())),
+                    Some(known) if known == usize::from(loc.var()) => Some(known),
+                    _ => Some(usize::MAX),
+                };
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|&(store, var)| {
+            let Some(Op::Store { addr, .. }) = function.values.get(store as usize).map(|v| &v.op)
+            else {
+                return false;
+            };
+            let Some(slot) = offset_of(*addr).filter(|offset| *offset < 0) else {
+                return false;
+            };
+            let mut restores = 0usize;
+            for (id, value) in function.values.iter().enumerate() {
+                let Op::Load { addr, .. } = &value.op else {
+                    continue;
+                };
+                if offset_of(*addr) != Some(slot) {
+                    continue;
+                }
+                let (times, exit_var) = at_exit[id];
+                if uses[id] != times || (times > 0 && exit_var != Some(var)) {
+                    return false;
+                }
+                restores += 1;
+            }
+            restores > 0
+        })
+        .map(|(store, _)| store)
+        .collect()
 }
 
 /// Whether memory state `mem` is the entry's as far as the `bytes` bytes
