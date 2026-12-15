@@ -49,6 +49,7 @@ pub mod emit_text;
 #[cfg(test)]
 mod emit_text_inferred_tests;
 pub(crate) mod entry_direction;
+pub(crate) mod entry_merge;
 pub mod eval;
 mod exit_jumps;
 pub mod float_branches;

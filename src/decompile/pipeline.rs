@@ -4328,6 +4328,7 @@ pub(crate) fn native(
             // cancelled run skips the stages left and returns the flat
             // listing, which its caller discards.
             let mut cancelled = super::cancel::requested();
+            let entry_convention = calls::function_convention(&ir, side.as_ref());
             let simplify = (profile.passes.contains(PassSet::SIMPLIFY) && !cancelled).then(|| {
                 let options = simplify::Options {
                     work_budget: options
@@ -4347,7 +4348,14 @@ pub(crate) fn native(
                 if profile.is_legacy() {
                     stats
                 } else {
-                    super::entry_direction::run_and_simplify(&mut function, &options, stats)
+                    let stats =
+                        super::entry_direction::run_and_simplify(&mut function, &options, stats);
+                    super::entry_merge::run_and_simplify(
+                        &mut function,
+                        entry_convention,
+                        &options,
+                        stats,
+                    )
                 }
             });
             let mut fallback = None;

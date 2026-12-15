@@ -10395,6 +10395,74 @@ fn every_register_a_text_reads_as_it_was_entered_with_is_declared() {
 }
 
 #[test]
+fn a_partial_write_over_a_register_the_convention_passes_nothing_in_keeps_no_entry_bits() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/entry_merge");
+    let read_as_0 = |name: &str, them: &str| {
+        format!(
+            "// assumes: {name} read as 0 where code writes only part of {them}: the \
+             convention passes nothing in {them}\n"
+        )
+    };
+    let text_of = |rows: &[ExportRow], name: &str| {
+        rows.iter()
+            .map(|(_, _, text, _)| text.as_str())
+            .find(|text| text.contains(&format!(" {name}(")))
+            .unwrap_or_else(|| panic!("{name}: {rows:?}"))
+            .to_owned()
+    };
+
+    let cold = Cold::new(
+        "onecall-entry-merge-pe",
+        &fs::read(dir.join("merge.dll")).unwrap(),
+    );
+    let rows = sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    // RAX and R11 carry nothing into a function: the bits a partial write
+    // keeps of them are read as 0, and the text says so once.
+    for (name, register, body) in [
+        ("is_five", "rax", "return rcx == 5;"),
+        ("one", "rax", "return 1;"),
+        ("pick", "rax", "return /*?*/ 2;"),
+        ("low_byte", "r11", "*rdx = rcx;"),
+    ] {
+        let text = text_of(&rows, name);
+        assert!(text.contains(&read_as_0(register, "it")), "{text}");
+        assert!(text.contains(body), "{text}");
+        assert!(!text.contains("0xffffffffffffff00"), "{text}");
+    }
+    // A parameter, a callee-saved register and a whole read keep what the
+    // caller left.
+    for (name, body) in [
+        ("arg_merge", "*rdx = (rcx & 0xffffffffffffff00) | 1;"),
+        ("saved_merge", "*rdx = (rbx & 0xffffffffffffff00) | 1;"),
+        ("whole", "*rcx = rax;"),
+    ] {
+        let text = text_of(&rows, name);
+        assert!(text.contains(body), "{text}");
+        assert!(!text.contains("read as 0"), "{text}");
+    }
+
+    let cold = Cold::new(
+        "onecall-entry-merge-sysv",
+        &fs::read(dir.join("sysv.so")).unwrap(),
+    );
+    let rows = sweep_export_with(&cold, "store", "rows.tsv", &[]);
+    let ready = text_of(&rows, "ready");
+    assert!(ready.contains(&read_as_0("rax", "it")), "{ready}");
+    assert!(ready.contains("return 1;"), "{ready}");
+    // A variadic function's AL is what its caller passes; AL set for a
+    // variadic call is what the call reads.
+    let gather = text_of(&rows, "gather");
+    assert!(gather.contains("(uint8_t)rax != 0"), "{gather}");
+    assert!(
+        gather.contains("(rax & 0xffffffffffffff00) | 1"),
+        "{gather}"
+    );
+    assert!(!gather.contains("read as 0"), "{gather}");
+    let report = text_of(&rows, "report");
+    assert!(!report.contains("read as 0"), "{report}");
+}
+
+#[test]
 fn a_register_zeroed_by_xor_on_many_paths_is_zero_on_each() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/zero_idiom");
     let cold = Cold::new(

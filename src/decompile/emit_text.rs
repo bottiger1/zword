@@ -7261,6 +7261,20 @@ impl Printer<'_> {
         if self.function.direction_assumed {
             parts.push(DIRECTION_CLEAR.to_owned());
         }
+        // Registers the convention passes nothing in, whose entry value is
+        // read as 0 where a partial write keeps bits of it
+        // (`Function::entry_merges`).
+        if !self.function.entry_merges.is_empty() {
+            let them = if self.function.entry_merges.len() == 1 {
+                "it"
+            } else {
+                "them"
+            };
+            parts.push(format!(
+                "{} read as 0 where code writes only part of {them}: the convention passes nothing in {them}",
+                self.function.entry_merges.join(", "),
+            ));
+        }
         // RAX cleared to 0 for the return after a call that may leave a
         // double, in code that shows no clearing of call-used registers
         // (`Function::zero_return_assumed`).

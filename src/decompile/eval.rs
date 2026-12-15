@@ -3885,6 +3885,16 @@ pub fn assumed_entry(function: &crate::decompile::hir::Function) -> Vec<String> 
     if function.direction_assumed {
         names.push("df".to_owned());
     }
+    // `rax read as 0 where code writes only part of it: the convention
+    // passes nothing in it`: only the registers that clause can name, which
+    // no x86-64 convention passes arguments in or preserves.
+    names.extend(
+        function
+            .entry_merges
+            .iter()
+            .filter(|root| crate::decompile::entry_merge::MEANINGLESS.contains(&root.as_str()))
+            .cloned(),
+    );
     names
 }
 

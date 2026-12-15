@@ -62,6 +62,7 @@ impl Sketch {
                 zero_return_assumed: false,
                 entry_registers_declared: false,
                 direction_assumed: false,
+                entry_merges: Vec::new(),
                 split_reads: Vec::new(),
                 read_only: Default::default(),
                 atomics: Vec::new(),

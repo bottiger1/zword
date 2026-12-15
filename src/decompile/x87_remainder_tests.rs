@@ -378,7 +378,13 @@ fn long_double_negate_compare_and_convert() {
         text.contains(&format!("*(double*)rdx = (double){name};")),
         "{text}"
     );
-    assert!(text.contains(&format!("> {name})")), "{text}");
+    // SETA writes AL only; RAX carries nothing in, so the comparison is
+    // the result (`entry_merge`).
+    assert!(text.contains(&format!("> {name};")), "{text}");
+    assert!(
+        text.contains("rax read as 0 where code writes only part of it"),
+        "{text}"
+    );
     assert!(text.contains("default x87 control word"), "{text}");
 }
 

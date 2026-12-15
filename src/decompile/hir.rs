@@ -1202,6 +1202,11 @@ pub struct Function {
     /// Not stored.
     #[serde(skip)]
     pub direction_assumed: bool,
+    /// The registers the convention passes nothing in whose entry value
+    /// the text reads as 0 where a partial write keeps bits of it
+    /// (`entry_merge::run`). Not stored.
+    #[serde(skip)]
+    pub entry_merges: Vec<String>,
     /// A two-register result proven by the code or the callers whose text
     /// cannot show both registers (`emit::pair_shown`): the result may
     /// still be the pair, so no one-register type is proven.
