@@ -209,7 +209,10 @@ pub(super) fn objc_arc_calls(
 pub trait CalleeSource {
     /// Whether `address` is an import with no body in the image: an import
     /// slot, a PLT entry or an import stub that no relocation binds to a
-    /// function the image defines. What it takes is not known.
+    /// function the image defines, or code that only jumps through a
+    /// pointer slot no relocation binds to one (an IPLT entry, a
+    /// trampoline through a function pointer variable). What it takes is
+    /// not known.
     fn unbound_import(&self, _address: u64) -> bool {
         false
     }

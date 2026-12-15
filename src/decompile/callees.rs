@@ -1062,6 +1062,35 @@ fn operator_code(rest: &str) -> Option<(&'static str, usize)> {
 }
 
 impl CalleeNames {
+    /// The pointer slot of x86-64 code at `address` that is only
+    /// `jmp [rip + disp32]` (after an optional `endbr64` and `bnd`
+    /// prefix): an IPLT or PLT entry, or a trampoline through a function
+    /// pointer variable. It writes no register, so its destination takes
+    /// what the caller passed.
+    fn jump_stub_slot(&self, address: u64) -> Option<u64> {
+        let reads = self.reads.as_ref()?;
+        let byte = |offset: u64| reads.code_byte(address.wrapping_add(offset));
+        let mut at = 0;
+        if (0..4).map(byte).collect::<Option<Vec<u8>>>()? == [0xf3, 0x0f, 0x1e, 0xfa] {
+            at = 4;
+        }
+        if byte(at)? == 0xf2 {
+            at += 1;
+        }
+        if byte(at)? != 0xff || byte(at + 1)? != 0x25 {
+            return None;
+        }
+        let disp = (0..4)
+            .map(|index| byte(at + 2 + index))
+            .collect::<Option<Vec<u8>>>()?;
+        let disp = i32::from_le_bytes([disp[0], disp[1], disp[2], disp[3]]);
+        Some(
+            address
+                .wrapping_add(at + 6)
+                .wrapping_add(disp as i64 as u64),
+        )
+    }
+
     pub fn len(&self) -> usize {
         self.functions.len() + self.slots.len()
     }
@@ -1780,14 +1809,22 @@ impl CalleeSource for CalleeNames {
     }
 
     fn unbound_import(&self, address: u64) -> bool {
-        !self.bound_functions.contains_key(&address)
-            && !self.defined_stubs.contains(&address)
+        let stub = |address: u64| {
+            self.jump_stub_slot(address)
+                .is_some_and(|slot| !self.bound_functions.contains_key(&slot))
+        };
+        // A PLT entry or slot bound to such a stub of the image.
+        if let Some(&function) = self.bound_functions.get(&address) {
+            return stub(function);
+        }
+        !self.defined_stubs.contains(&address)
             && (self.elf_slots.contains(&address)
                 || self.slots.contains_key(&address)
                 || self
                     .functions
                     .get(&address)
-                    .is_some_and(|entry| entry.source == NameSource::ImportStub))
+                    .is_some_and(|entry| entry.source == NameSource::ImportStub)
+                || stub(address))
     }
 
     fn start(&self, address: u64) -> Option<calls::Start> {

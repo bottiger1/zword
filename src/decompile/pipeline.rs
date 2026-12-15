@@ -1958,8 +1958,8 @@ fn dropped_stack_arguments(
 }
 
 /// Calls of a function whose prototype is not known (an import, a PLT
-/// entry of a function the image does not define, a call through a
-/// pointer) that may take a floating-point argument this function received
+/// entry of a function the image does not define, a stub that only jumps
+/// through a pointer slot, a call through a pointer) that may take a floating-point argument this function received
 /// and hands on untouched: the call shows the integer arguments its
 /// registers give, and nothing shows whether the XMM register of a
 /// position also holds one. Microsoft x64: the XMM register of a position

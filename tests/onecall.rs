@@ -9590,6 +9590,42 @@ fn a_call_that_may_take_a_received_integer_argument_says_so() {
     }
 }
 
+/// `tests/fixtures/passthrough` stub and tramp.so (see the README): a call through
+/// code of the image that jumps on through a pointer (an IPLT entry of an
+/// indirect function, a trampoline, directly or through the PLT) takes what its destination takes,
+/// which is not known: past the arguments shown, an argument register
+/// still holding what the caller received may be one, and the text says
+/// so.
+#[test]
+fn a_call_through_a_stub_that_jumps_on_says_what_it_may_take() {
+    for (file, names) in [
+        ("stub", &["p_iplt", "p_tramp"][..]),
+        ("tramp.so", &["p_plt_tramp"][..]),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/passthrough")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-passthrough-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for name in names {
+            let row = rows
+                .iter()
+                .find(|row| row.2.contains(&format!(" {name}(")))
+                .unwrap_or_else(|| panic!("{file}: no {name}"));
+            assert!(
+                row.2.contains(
+                    "a call of a function with no known prototype may also take arguments this function received"
+                ),
+                "{file} {name}: {}",
+                row.2
+            );
+        }
+    }
+}
+
 /// `tests/fixtures/stack_probe` (see its README): a frame of a page or
 /// more allocated through the Microsoft x64 stack probe is a fixed frame,
 /// the probe and the stack-cookie check are named from their code, and the
