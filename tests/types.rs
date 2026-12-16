@@ -694,7 +694,7 @@ fn a_small_class_result_with_member_functions_names_no_system_v_parameter() {
     );
 }
 
-/// `tests/fixtures/types/dwarf/{trivial,vec,dup}_*.so` (see the README):
+/// `tests/fixtures/types/dwarf/{trivial,vec,dup,calls,anon}_*.so` (see the README):
 /// a class that declares nothing but holds a member or base with a
 /// destructor, or a member with a copy constructor, comes back in memory
 /// (RDI); a record that is one `__m256` comes back in YMM0 with AVX; and
@@ -735,6 +735,48 @@ fn a_result_class_that_is_not_trivial_through_its_members_or_one_vector_names_no
         (
             "dwarf/dup_gcc_O2.so",
             &[("make_twin_a", "p"), ("make_twin_b", "rsi")][..],
+        ),
+        // Special members only declared: clang gives them no linkage name
+        // but states how each class is passed; gcc names them.
+        (
+            "dwarf/calls_clang_O2.so",
+            &[
+                ("make_by_member", "rsi"),
+                ("make_by_base", "rsi"),
+                ("make_by_copy", "rsi"),
+                ("make_by_virtual", "rsi"),
+                ("make_by_empty_base", "rsi"),
+                ("make_by_array", "rsi"),
+                ("make_by_nested", "rsi"),
+                ("make_by_anon", "rsi"),
+                ("make_holds_union", "p"),
+                ("make_bits", "p"),
+                ("make_by_trivial_base", "p"),
+                ("make_with_method", "p"),
+            ][..],
+        ),
+        // gcc states no calling convention: a class declaring a member
+        // function is not known to be trivial, so its result names nothing.
+        (
+            "dwarf/calls_gcc_O2.so",
+            &[
+                ("make_by_member", "rsi"),
+                ("make_by_base", "rsi"),
+                ("make_by_copy", "rsi"),
+                ("make_by_virtual", "rsi"),
+                ("make_by_empty_base", "rsi"),
+                ("make_by_array", "rsi"),
+                ("make_by_nested", "rsi"),
+                ("make_by_anon", "rsi"),
+                ("make_holds_union", "p"),
+                ("make_bits", "p"),
+                ("make_by_trivial_base", "p"),
+                ("make_with_method", "rdi"),
+            ][..],
+        ),
+        (
+            "dwarf/anon_clang_O2.so",
+            &[("make_pair_a", "p"), ("make_pair_b", "rsi")][..],
         ),
     ] {
         let store = scratch.0.join(file.replace('/', "_"));

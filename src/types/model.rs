@@ -315,6 +315,13 @@ pub struct TypeDef {
     /// internal linkage, say) are in an image, they tell which one the type
     /// describes.
     pub member_addresses: Vec<u64>,
+    /// The debug information declares a member function in the type
+    /// (with or without a linkage name or an address).
+    pub member_functions: bool,
+    /// How the producer says the type is passed (DWARF
+    /// `DW_AT_calling_convention` on the type): `Some(true)` by reference
+    /// (not trivial for the purpose of calls), `Some(false)` by value.
+    pub pass_by_reference: Option<bool>,
 }
 
 /// Addresses of member function definitions kept per type.
@@ -335,6 +342,8 @@ impl TypeDef {
             pack: None,
             member_linkage: None,
             member_addresses: Vec::new(),
+            member_functions: false,
+            pass_by_reference: None,
         }
     }
 }

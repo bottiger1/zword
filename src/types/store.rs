@@ -428,6 +428,12 @@ pub fn def_to_json(
     if let Some(linkage) = &def.member_linkage {
         value.insert("member_linkage".into(), json!(linkage));
     }
+    if def.member_functions {
+        value.insert("member_functions".into(), json!(true));
+    }
+    if let Some(by_reference) = def.pass_by_reference {
+        value.insert("pass_by_reference".into(), json!(by_reference));
+    }
     if !def.member_addresses.is_empty() {
         let addresses: Vec<String> = def
             .member_addresses
@@ -596,6 +602,8 @@ pub fn def_from_json(kind: DefKind, name: &str, value: &Value) -> Result<TypeDef
     def.pack = value["pack"].as_u64().and_then(|n| u32::try_from(n).ok());
     def.member_linkage = value["member_linkage"].as_str().map(str::to_owned);
     def.member_addresses = member_addresses(value);
+    def.member_functions = value["member_functions"].as_bool().unwrap_or(false);
+    def.pass_by_reference = value["pass_by_reference"].as_bool();
     for field in value["fields"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         def.fields.push(Field {
             name: member_name(field["name"].as_str().unwrap_or(""))?,

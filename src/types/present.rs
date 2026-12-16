@@ -1338,8 +1338,9 @@ impl Context<'_> {
 
     /// Whether the class `name` may not be trivial for the purpose of
     /// calls: it, or a class it holds as a member, base or array element,
-    /// has member functions in the debug information, or a definition that
-    /// is missing or only declared. (The DWARF reader names each different
+    /// declares member functions in the debug information, or a definition
+    /// that is missing or only declared. Where the producer states how the
+    /// class is passed (`DW_AT_calling_convention`), that decides instead. (The DWARF reader names each different
     /// definition of one name apart, `Name#2`, and a unit's references the
     /// one it defines, so a name here is one definition.)
     fn may_be_nontrivial(&self, kind: DefKind, name: &str, depth: usize) -> bool {
@@ -1349,7 +1350,14 @@ impl Context<'_> {
         let Some(def) = self.resolvers.lookup(kind, name) else {
             return true;
         };
-        if def.declaration_only || def.member_linkage.is_some() || !def.member_addresses.is_empty()
+        // Where the producer says how the class is passed, that decides.
+        if let Some(by_reference) = def.pass_by_reference {
+            return by_reference;
+        }
+        if def.declaration_only
+            || def.member_functions
+            || def.member_linkage.is_some()
+            || !def.member_addresses.is_empty()
         {
             return true;
         }

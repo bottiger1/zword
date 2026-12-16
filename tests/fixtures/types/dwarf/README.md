@@ -2,8 +2,8 @@
 
 Inputs for the tests in `src/types/dwarf.rs`. Built on Ubuntu 24.04 (WSL) with
 GCC 13.3.0, clang 18.1.3, ld.lld 18, GNU objcopy 2.42 and llvm-objcopy 18, in a
-directory holding `a.c`, `b.c`, `common.h`, `dup_a.cpp`, `dup_b.cpp`,
-`long.cpp`, `p.cpp`, `ranges.c`, `ret.cpp`, `scope.cpp`, `trivial.cpp` and
+directory holding `a.c`, `anon_a.cpp`, `anon_b.cpp`, `b.c`, `calls.cpp`,
+`common.h`, `dup_a.cpp`, `dup_b.cpp`, `long.cpp`, `p.cpp`, `ranges.c`, `ret.cpp`, `scope.cpp`, `trivial.cpp` and
 `vec.cpp` (all here).
 `--only-keep-debug` files keep the section headers and the debug sections; code
 sections are `SHT_NOBITS`. None of the debug sections is compressed.
@@ -50,6 +50,9 @@ use `clang-18` and `clang++-18` and add these target arguments.
 | `vec_gcc_O2.so` | `g++ "$map" -std=c++17 -gdwarf-5 -O2 -mavx -fPIC -shared -fvisibility=hidden -o vec_gcc_O2.so vec.cpp` (GCC 11.4.0) |
 | `vec_clang_O2.so` | `clang++ "$map" -std=c++17 -gdwarf-5 -O2 -mavx -fPIC -shared -fvisibility=hidden -o vec_clang_O2.so vec.cpp` (clang 20.1.8) |
 | `dup_gcc_O2.so` | `g++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o dup_gcc_O2.so dup_a.cpp dup_b.cpp` (GCC 11.4.0) |
+| `calls_clang_O2.so` | `clang++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o calls_clang_O2.so calls.cpp` (clang 20.1.8) |
+| `calls_gcc_O2.so` | `g++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o calls_gcc_O2.so calls.cpp` (GCC 11.4.0) |
+| `anon_clang_O2.so` | `clang++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o anon_clang_O2.so anon_a.cpp anon_b.cpp` (clang 20.1.8) |
 
 What each covers:
 
@@ -68,6 +71,16 @@ What each covers:
   memory, its address in RDI.
 - `dup_gcc_O2.so`: two units define `Twin` differently. In `dup_a.cpp` it
   is trivial (RAX); in `dup_b.cpp` it has a destructor (memory, RDI).
+- `calls_*_O2.so`: results whose special members are only declared (defined
+  in no unit here), so none has an address and clang gives constructors and
+  destructors no linkage name. A member, base, virtual base, empty base,
+  array, nested array or anonymous member with a destructor or copy
+  constructor puts the result in memory (RDI); a union holder, bitfields, a
+  trivial empty base and a trivial class with a method come back in RAX.
+  clang states `DW_AT_calling_convention` on each class; gcc does not.
+- `anon_clang_O2.so`: two units each define `Pair` in an anonymous
+  namespace, trivial in `anon_a.cpp` (RAX) and holding a member with a
+  destructor in `anon_b.cpp` (memory, RDI).
 
 - C fixtures: two compile units sharing `common.h` (structs, an anonymous union
   member, an anonymous struct type, bitfields, enums, typedefs, a 2-D array, a

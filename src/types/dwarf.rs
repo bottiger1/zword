@@ -1353,6 +1353,10 @@ struct RawDef {
     cut: bool,
     /// The linkage name of the first member function it declares.
     member_linkage: Option<String>,
+    /// It declares a member function.
+    member_functions: bool,
+    /// `DW_AT_calling_convention`: by reference (true) or by value.
+    pass_by_reference: Option<bool>,
 }
 
 struct RawGlobal {
@@ -2126,6 +2130,13 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     target,
                     cut: false,
                     member_linkage: None,
+                    member_functions: false,
+                    // DW_CC_pass_by_reference (4) or DW_CC_pass_by_value (5).
+                    pass_by_reference: match find(attrs, at::CALLING_CONVENTION).and_then(const_u) {
+                        Some(4) => Some(true),
+                        Some(5) => Some(false),
+                        _ => None,
+                    },
                 });
                 if kind != DefKind::Typedef {
                     frame.def = Some(self.defs.len() - 1);
@@ -2253,6 +2264,11 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 }
             }
             tag::SUBPROGRAM => {
+                // Any member function the type declares, defined here or
+                // not, with or without a linkage name.
+                if let Some(di) = parent.def {
+                    self.defs[di].member_functions = true;
+                }
                 let own = self.rd.name(u, attrs, at::NAME);
                 let range = self.rd.code_range(u, attrs);
                 let tomb = |a: u64| {
@@ -2863,6 +2879,8 @@ impl<'a, 'l> Ctx<'a, 'l> {
             td.align = rd.align;
             td.declaration_only = rd.decl;
             td.member_linkage = rd.member_linkage;
+            td.member_functions = rd.member_functions;
+            td.pass_by_reference = rd.pass_by_reference;
             td.member_addresses = addresses.remove(&index).unwrap_or_default();
             if rd.kind == DefKind::Typedef || rd.kind == DefKind::Enum {
                 if rd.target.is_some() || rd.kind == DefKind::Typedef {
@@ -3112,14 +3130,21 @@ impl<'a, 'l> Ctx<'a, 'l> {
             let definition = !td.declaration_only && !td.anonymous;
             let kind = td.kind;
             let hits = std::mem::take(&mut resolved_hits[i]);
-            if let Some(at) = self.add_def(td, u, hits)
-                && definition
-            {
-                let name = self.out.types[at].name.clone();
-                placed.insert((kind, used.clone()), name.clone());
-                if name != used {
-                    stored.insert(used, name);
+            match self.add_def(td, u, hits) {
+                Some(at) if definition => {
+                    let name = self.out.types[at].name.clone();
+                    placed.insert((kind, used.clone()), name.clone());
+                    if name != used {
+                        stored.insert(used, name);
+                    }
                 }
+                // Not stored (too many definitions of its name): the
+                // unit's references to it must not name another one.
+                None if definition && !used.contains(UNIT_NAME_MARK) => {
+                    let dropped = format!("{used}{UNIT_NAME_MARK}");
+                    stored.insert(used, dropped);
+                }
+                _ => {}
             }
         }
         let unresolved =
@@ -3648,6 +3673,8 @@ fn same_def(a: &TypeDef, b: &TypeDef) -> bool {
         && a.target == b.target
         && a.declaration_only == b.declaration_only
         && a.pack == b.pack
+        && a.member_functions == b.member_functions
+        && a.pass_by_reference == b.pass_by_reference
         && mangled_scope(a) == mangled_scope(b)
 }
 
@@ -4484,6 +4511,45 @@ mod tests {
         b.push(0); // end of f
         b.push(0); // end of unit
         unit(&b)
+    }
+
+    /// Past the cap on different definitions of one name, a unit whose
+    /// definition was dropped refers to an Unknown type, not to another
+    /// unit's definition of the name.
+    #[test]
+    fn a_dropped_definition_leaves_its_unit_references_unknown() {
+        let mut info = Vec::new();
+        let units = MAX_DUPLICATE_DEFS + 2;
+        for i in 0..units {
+            let mut b = Vec::new();
+            b.push(1);
+            s("u.c", &mut b);
+            let d_off = 11 + b.len() as u32;
+            b.push(4);
+            s("D", &mut b);
+            b.push(i as u8 + 1); // a different size in each unit
+            b.push(0); // no members
+            b.push(6);
+            s(&format!("T{i}"), &mut b);
+            r4(d_off, &mut b);
+            b.push(0);
+            info.extend(unit(&b));
+        }
+        let d = read_synthetic(&info, &abbrevs(), &DebugLimits::default());
+        let target = |i: usize| ty(&d, DefKind::Typedef, &format!("T{i}")).target.unwrap();
+        assert_eq!(target(0), named(DefKind::Struct, "D"));
+        let last = MAX_DUPLICATE_DEFS - 1;
+        assert_eq!(
+            target(last),
+            named(DefKind::Struct, &format!("D#{MAX_DUPLICATE_DEFS}"))
+        );
+        for i in [MAX_DUPLICATE_DEFS, MAX_DUPLICATE_DEFS + 1] {
+            assert!(
+                matches!(target(i), Ty::Unknown { .. }),
+                "T{i}: {:?}",
+                target(i)
+            );
+        }
     }
 
     #[test]
