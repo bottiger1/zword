@@ -442,3 +442,54 @@ fn a_declaration_claiming_no_type_is_likely_void_too() {
     assert_eq!(shown, text);
     assert_eq!(guesses.total(), 0);
 }
+
+#[test]
+fn a_function_writing_only_the_result_s_low_byte_returns_a_byte() {
+    // Every return writes AL alone (`mov al, 1`), returns a small
+    // constant, or returns a value the code reads as its low byte.
+    let (shown, guesses) = readable(
+        "// return type: unknown (RAX as code another function may start at leaves it)\n\
+         /*?*/ uint64_t f(uint64_t *rcx) {\n\
+         \x20   uint64_t v1 = sub_2000(rcx);\n\
+         \x20   if ((uint8_t)v1 == 0) return /*?*/ v1;\n\
+         \x20   if (rcx[1] != 0) return /*?*/ (v1 & 0xffffffffffffff00) | 1;\n\
+         \x20   if (rcx[2] != 0) return 0;\n\
+         \x20   return /*?*/ ((uint64_t)rcx[3] /* 0x18 bytes */ & 0xffffffffffffff00) | (rcx[4] != 0);\n\
+         }",
+    );
+    assert_eq!(
+        shown,
+        "// return type: unknown (RAX as code another function may start at leaves it)\n\
+         // guesses: 1 marked /*~*/ (byte result 1)\n\
+         uint8_t /*~*/ f(uint64_t *rcx) {\n\
+         \x20   uint64_t v1 = sub_2000(rcx);\n\
+         \x20   if ((uint8_t)v1 == 0) return (uint8_t)v1;\n\
+         \x20   if (rcx[1] != 0) return 1 /*~ upper bits v1 */;\n\
+         \x20   if (rcx[2] != 0) return 0;\n\
+         \x20   return (rcx[4] != 0) /*~ upper bits (uint64_t)rcx[3] */;\n\
+         }"
+    );
+    assert_eq!(guesses.count(Candidate::ByteResult), 1);
+}
+
+#[test]
+fn returns_of_more_than_a_byte_are_no_byte_result() {
+    for text in [
+        // No return writes the low byte alone.
+        "uint64_t f() {\n    return 1;\n}",
+        // A constant past a byte.
+        "uint64_t f() {\n    if (g()) return 0x100;\n    return (v1 & 0xffffffffffffff00) | 1;\n}",
+        // A value the code never reads as a byte.
+        "uint64_t f() {\n    if (g()) return v2;\n    return (v1 & 0xffffffffffffff00) | 1;\n}",
+        // A tail call.
+        "uint64_t f() {\n    if (g()) return h(); /* tail call */\n    return (v1 & 0xffffffffffffff00) | 1;\n}",
+        // A path returning nothing (likely void instead).
+        "uint32_t f() {\n    if (g()) return;\n    return (v1 & 0xffffffffffffff00) | 1;\n}",
+        // Upper bits that cannot move into a comment.
+        "uint64_t f() {\n    return (g() & 0xffffffffffffff00) | 1;\n}",
+    ] {
+        let (shown, guesses) = readable(text);
+        assert_eq!(shown, text);
+        assert_eq!(guesses.total(), 0);
+    }
+}

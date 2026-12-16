@@ -25,6 +25,14 @@
 //!   or an unknown one there) and returns no constant on any other is
 //!   declared `void /*~*/`. Its other returns keep their calls; a value
 //!   without a call moves into a comment, `return /*~ v1 */;`.
+//! - byte result: a function declared `uint64_t` whose every return writes
+//!   only RAX's low byte over what the register held,
+//!   `return (v1 & 0xffffffffffffff00) | 1;` (`mov al, 1`, `setcc al`: a
+//!   `bool` or `char` result, whose upper bits the conventions leave
+//!   undefined), or returns a constant below 0x100, or a value the function
+//!   also reads as its low byte, is declared `uint8_t /*~*/`. Each such
+//!   return gives the byte, `return 1 /*~ upper bits v1 */;`, and a value
+//!   read as a byte its low byte, `return (uint8_t)v1;`.
 //! - compare without NaNs: `islessgreater(a, b)` (an equality compare
 //!   that does not test for unordered operands, as fast floating-point
 //!   code compiles `!=`) prints `a != b /*~*/`, and `!islessgreater(a, b)`
@@ -86,6 +94,8 @@ pub enum Candidate {
     InferredReturn,
     /// `void` for a function returning a value only on some paths.
     LikelyVoid,
+    /// `uint8_t` for a function whose returns write only RAX's low byte.
+    ByteResult,
     /// `a != b` / `a == b` for an equality compare without NaN checks.
     NoNanCompare,
     /// A parameter typed with the class its callers pass.
@@ -117,9 +127,10 @@ pub enum Candidate {
 }
 
 impl Candidate {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::InferredReturn,
         Self::LikelyVoid,
+        Self::ByteResult,
         Self::NoNanCompare,
         Self::ParameterClass,
         Self::ConstructorClass,
@@ -138,6 +149,7 @@ impl Candidate {
         match self {
             Self::InferredReturn => "inferred_return",
             Self::LikelyVoid => "likely_void",
+            Self::ByteResult => "byte_result",
             Self::NoNanCompare => "no_nan_compare",
             Self::ParameterClass => "parameter_class",
             Self::ConstructorClass => "constructor_class",
@@ -157,6 +169,7 @@ impl Candidate {
         match self {
             Self::InferredReturn => "inferred return type",
             Self::LikelyVoid => "likely void",
+            Self::ByteResult => "byte result",
             Self::NoNanCompare => "compare without NaNs",
             Self::ParameterClass => "parameter class",
             Self::ConstructorClass => "constructor class",
@@ -278,6 +291,7 @@ pub fn apply_framed(
         guesses.add(Candidate::NoNanCompare, compares);
         guesses.add(Candidate::InferredReturn, inferred_return(lines));
         guesses.add(Candidate::LikelyVoid, likely_void(lines));
+        guesses.add(Candidate::ByteResult, byte_result(lines));
         guesses.add(Candidate::CountedLoop, counted_loops(lines));
         let mut arguments = 0;
         for line in lines.iter_mut() {
@@ -1191,6 +1205,96 @@ fn likely_void(lines: &mut [String]) -> usize {
         }
         *line = text;
     }
+    1
+}
+
+/// `expression` as RAX with only its low byte written,
+/// `(upper & 0xffffffffffffff00) | low`: (upper, low).
+fn byte_merge(expression: &str) -> Option<(&str, &str)> {
+    if !expression.starts_with('(') {
+        return None;
+    }
+    let close = closing(expression, 0, &code_ranges(expression))?;
+    let upper = expression[1..close].strip_suffix(" & 0xffffffffffffff00")?;
+    let low = expression[close + 1..].strip_prefix(" | ")?;
+    (!upper.is_empty() && !low.is_empty()).then_some((upper, low))
+}
+
+/// The byte-result guess on the whole function `lines`: 1 when made.
+fn byte_result(lines: &mut [String]) -> usize {
+    const TYPE: &str = "uint64_t ";
+    let Some(at) = declaration(lines) else {
+        return 0;
+    };
+    let declared = lines[at].strip_prefix(UNCLAIMED).unwrap_or(&lines[at]);
+    let Some(rest) = declared.strip_prefix(TYPE) else {
+        return 0;
+    };
+    if rest.contains(MARKER) {
+        return 0;
+    }
+    let rest = rest.to_owned();
+    let Some(end) = lines[at + 1..].iter().position(|line| line == "}") else {
+        return 0;
+    };
+    let body = at + 1..at + 1 + end;
+    // A value the body reads as its low byte, `(uint8_t)v1`.
+    let read_as_byte = |name: &str| {
+        let cast = format!("(uint8_t){name}");
+        lines[body.clone()].iter().any(|line| {
+            let ranges = code_ranges(line);
+            line.match_indices(&cast).any(|(from, _)| {
+                in_code(&ranges, from)
+                    && !line[from + cast.len()..]
+                        .bytes()
+                        .next()
+                        .is_some_and(ident_byte)
+            })
+        })
+    };
+    let mut merges = 0;
+    let mut edits: Vec<(usize, Range<usize>, String)> = Vec::new();
+    for index in body.clone() {
+        for (returned, range) in returns(&lines[index]) {
+            let replaced = match returned {
+                Returned::Nothing => return 0,
+                Returned::Constant => {
+                    let expression = lines[index][range.clone()].trim();
+                    let expression = expression.strip_prefix(UNCLAIMED).unwrap_or(expression);
+                    match literal(expression) {
+                        Some((value, _)) if value < 0x100 => format!(" {expression}"),
+                        _ => return 0,
+                    }
+                }
+                Returned::Value(expression) => {
+                    let expression = expression.strip_prefix(UNCLAIMED).unwrap_or(expression);
+                    if let Some((upper, low)) = byte_merge(expression) {
+                        let upper = without_notes(upper);
+                        if !commentable(&upper) {
+                            return 0;
+                        }
+                        merges += 1;
+                        format!(" {low} /*~ upper bits {upper} */")
+                    } else if !expression.is_empty()
+                        && expression.bytes().all(ident_byte)
+                        && read_as_byte(expression)
+                    {
+                        format!(" (uint8_t){expression}")
+                    } else {
+                        return 0;
+                    }
+                }
+            };
+            edits.push((index, range, replaced));
+        }
+    }
+    if merges == 0 {
+        return 0;
+    }
+    for (index, range, replaced) in edits.into_iter().rev() {
+        lines[index].replace_range(range, &replaced);
+    }
+    lines[at] = format!("uint8_t {MARKER} {rest}");
     1
 }
 
