@@ -34,9 +34,12 @@ built by `build.sh` from `saves.c`:
 - `fp_store`, `fp_kept_store`, `fp_handed`: stores that may overwrite the
   saved RBP, by an index, through a volatile local, and by a callee handed
   the frame address; shown.
-- `ret_kept`, `fp_store`, `fp_kept_store`: stores that may write the
-  return address leave the function partial; `buf_store`, a store into a
-  local array by a bounded index, and `fp_handed` do not, nor does
-  `buf_index`, a store into a local array by an index of unknown range,
-  which the header assumes stays within the array, nor `buf_kept`, the
-  same through the array's address kept in a volatile local.
+- `ret_kept`, `fp_store`, `fp_kept_store`, `buf_trunc`: stores that may
+  write the return address leave the function partial (`buf_trunc` joins
+  a local array with the frame address cut to 32 bits and extended back);
+  `buf_store`, a store into a local array by a bounded index, and
+  `fp_handed` do not. Nor do `buf_index`, a store into a local array by an
+  index of unknown range, `buf_kept`, the same through the array's address
+  kept in a volatile local, and `buf_handed`, the same through the address
+  a callee hands back: the header assumes these stay below the saves, and
+  for `buf_handed` that the callee reaches only what it is handed.

@@ -1,6 +1,7 @@
 /* Saves of registers into frame slots whose address also derives other
    stack addresses, and a slot pushed only to align the stack. Built by
    build.sh with gcc (frame pointers kept) and zig cc. Never run. */
+#include <stdint.h>
 #include <string.h>
 #define N __attribute__((noinline, visibility("default")))
 extern void fill(char *p, int n);
@@ -144,4 +145,22 @@ N void buf_kept(int i, long x) {
     fill((char *)buf, i);
     v[i] = x;
     fill((char *)buf, i);
+}
+/* A buffer joined with the frame address cut to 32 bits and extended
+   back, which gives the address again when the stack lies below 4 GB. */
+N void buf_trunc(int c, long i, long x) {
+    long buf[8];
+    fill((char *)buf, (int)i);
+    long *p = c ? buf : (long *)(uintptr_t)(uint32_t)(uintptr_t)__builtin_frame_address(0);
+    p[i] = x;
+    fill((char *)buf, (int)i);
+}
+/* The array's address as a callee hands it back. */
+extern long *handed(long *p);
+N void buf_handed(long i, long x) {
+    long buf[8];
+    fill((char *)buf, (int)i);
+    long *p = handed(buf);
+    p[i] = x;
+    fill((char *)buf, (int)i);
 }

@@ -326,9 +326,12 @@ pub struct Tree {
     /// Printed stores through a frame address that may write the return
     /// address (`hide_saves`), which leave the function partial.
     pub return_slot_stores: u32,
-    /// Printed indexed stores into stack objects below the saves, taken
-    /// to stay within them (`hide_saves`), which the text states.
+    /// Printed indexed stores from an address below the saves, taken to
+    /// stay below them (`hide_saves`), which the text states.
     pub bounded_stores: u32,
+    /// Whether that rests on a call's result being made from what the
+    /// call is handed, which the text states too.
+    pub bounded_through_calls: bool,
     /// Microsoft x64 parameter spills to their home slots, which are not
     /// printed, and the loads of those slots, printed as the parameter.
     pub homes: super::home_space::Homes,
@@ -2028,6 +2031,7 @@ struct Plan {
     hidden_saves: Vec<String>,
     return_slot_stores: u32,
     bounded_stores: u32,
+    bounded_through_calls: bool,
     homes: super::home_space::Homes,
     variadic: super::home_space::VariadicSpills,
 }
@@ -2182,6 +2186,7 @@ fn hide_saves(
     // pointer or another address at or above the saves is not. Loads are
     // left as they are: a save one may read stays shown.
     let (mut return_slot_stores, mut bounded_stores) = (0_u32, 0_u32);
+    let mut bounded_through_calls = false;
     if matches!(
         convention,
         CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
@@ -2220,10 +2225,12 @@ fn hide_saves(
             if !reach.is_none_or(|(low, high)| low < 8 && 0 < high) {
                 continue;
             }
-            if frame_origins(function, calls, addr, sp, &memory, &stored)
-                .is_some_and(|origins| origins.iter().all(|&origin| origin < saves))
+            if let Some((_, through_calls)) =
+                frame_origins(function, calls, addr, sp, &memory, &stored)
+                    .filter(|(origins, _)| origins.iter().all(|&origin| origin < saves))
             {
                 bounded_stores += 1;
+                bounded_through_calls |= through_calls;
             } else {
                 return_slot_stores += 1;
             }
@@ -2446,6 +2453,7 @@ fn hide_saves(
         hidden,
         return_slot_stores,
         bounded_stores,
+        bounded_through_calls,
     }
 }
 
@@ -2457,9 +2465,12 @@ struct Saves {
     /// Printed stores through a frame address that may write the return
     /// address.
     return_slot_stores: u32,
-    /// Printed indexed stores into a stack object below the saves that
-    /// could reach the return address only by leaving the object.
+    /// Printed indexed stores from an address below the saves that could
+    /// reach the return address only by rising above them.
     bounded_stores: u32,
+    /// Whether one of those addresses was taken from a call's result as
+    /// made from what the call is handed.
+    bounded_through_calls: bool,
 }
 
 /// The stack objects the frame address `addr` may point into, as the
@@ -2470,10 +2481,11 @@ struct Saves {
 /// or returned by a call handed one starts where the frame addresses it
 /// comes from do, an index or step staying within the object. A frame
 /// address rounded down (`(rsp - 0x30) & -16`) starts no higher than the
-/// one rounded. A value narrower than a pointer, or a difference of frame
-/// addresses, points nowhere. `None` where a frame address is made
-/// otherwise (two combined, one negated or scaled) or past
-/// [`MAX_ORIGIN_VALUES`] values.
+/// one rounded. A truth value or a difference of frame addresses points
+/// nowhere. `None` where a frame address is made otherwise (two
+/// combined, one negated or scaled, one narrowed and extended back) or
+/// past [`MAX_ORIGIN_VALUES`] values. With the origins, whether a call's
+/// result was taken to be made from what the call is handed.
 fn frame_origins(
     function: &Function,
     calls: &CallTable,
@@ -2481,7 +2493,7 @@ fn frame_origins(
     sp: VarId,
     memory: &FrameMemory,
     stored: &[ValueId],
-) -> Option<Vec<i64>> {
+) -> Option<(Vec<i64>, bool)> {
     let constant = |operand: ValueId| {
         let value = function.values.get(operand as usize)?;
         match value.op {
@@ -2493,11 +2505,8 @@ fn frame_origins(
             _ => None,
         }
     };
-    let mut walk = IntervalWalk {
-        memory: std::rc::Rc::new(memory.clone()),
-        ..IntervalWalk::default()
-    };
     let mut origins = Vec::new();
+    let mut through_calls = false;
     let mut seen = HashSet::new();
     let mut steps = 0_usize;
     let mut pointers = vec![addr];
@@ -2505,8 +2514,10 @@ fn frame_origins(
         if !seen.insert(pointer) {
             continue;
         }
-        // A call may hand back what it is handed.
+        // A call may hand back what it is handed: an assumption the text
+        // states (`each call reaches only the objects it is handed`).
         if let Op::Call(site) = &function.value(pointer).op {
+            through_calls = true;
             match calls.of_value(pointer).filter(|call| fixed_arguments(call)) {
                 Some(call) => pointers.extend(call.args.iter().map(|arg| arg.value)),
                 None => pointers.extend(
@@ -2522,8 +2533,14 @@ fn frame_origins(
             }
             continue;
         }
+        // Narrower than a pointer: a truncated frame address may be
+        // extended back to the address (`(uint64_t)(uint32_t)p` below 2
+        // GB), which is not followed.
         if function.value(pointer).bits != 64 {
-            continue;
+            if points_nowhere(function, calls, pointer, sp, memory) {
+                continue;
+            }
+            return None;
         }
         // The pointer as a sum: its stack offset, its constants, and the
         // frame addresses among its other parts.
@@ -2571,12 +2588,7 @@ fn frame_origins(
                 {
                     terms.push((b, false));
                 }
-                _ if !stack_derived(function, calls, id, sp, memory) => {}
-                // No pointer: narrower than one, or a difference of frame
-                // addresses (`p - a`, a count of elements).
-                _ if function.value(id).bits != 64
-                    || stack_interval(function, calls, id, sp, &mut walk)
-                        .is_some_and(|interval| interval.stack == 0) => {}
+                _ if points_nowhere(function, calls, id, sp, memory) => {}
                 _ if negated => return None,
                 _ => inner.push(id),
             }
@@ -2601,8 +2613,83 @@ fn frame_origins(
             }
         }
     }
-    (!origins.is_empty()).then_some(origins)
+    (!origins.is_empty()).then_some((origins, through_calls))
 }
+
+/// Whether `id` holds no frame address: it is not made from the stack
+/// pointer, it is a truth value (a comparison, extended or not), or it is
+/// a difference of frame addresses (`p - a`, a count of elements).
+fn points_nowhere(
+    function: &Function,
+    calls: &CallTable,
+    id: ValueId,
+    sp: VarId,
+    memory: &FrameMemory,
+) -> bool {
+    let value = function.value(id);
+    let truth = |id: ValueId| function.value(id).bits == 1;
+    let mut budget = MAX_COEFFICIENT_VALUES;
+    truth(id)
+        || matches!(value.op, Op::Ext { v, .. } if truth(v))
+        || !stack_derived(function, calls, id, sp, memory)
+        || stack_coefficient(function, calls, id, sp, memory, &mut budget) == Some(0)
+}
+
+/// How many times the entry stack pointer `id` holds, where it is made
+/// from entry stack offsets and values not made from the stack pointer by
+/// sums, differences, negation, scaling by a constant and selects alone:
+/// 0 for a difference of frame addresses. `None` for anything else made
+/// from the stack pointer (a narrowed or extended frame address, one read
+/// from memory or returned by a call), or past `budget` values.
+fn stack_coefficient(
+    function: &Function,
+    calls: &CallTable,
+    id: ValueId,
+    sp: VarId,
+    memory: &FrameMemory,
+    budget: &mut usize,
+) -> Option<i64> {
+    *budget = budget.checked_sub(1)?;
+    if entry_stack_offset(function, id, sp).is_some() {
+        return Some(1);
+    }
+    if !stack_derived(function, calls, id, sp, memory) {
+        return Some(0);
+    }
+    let value = function.value(id);
+    let constant = |operand: ValueId| match function.value(operand).op {
+        Op::Const(constant) if function.value(operand).bits == 64 => {
+            i64::try_from(constant.get() as u64).ok()
+        }
+        _ => None,
+    };
+    let mut of = |operand: ValueId| stack_coefficient(function, calls, operand, sp, memory, budget);
+    match value.op {
+        _ if value.bits != 64 => None,
+        Op::Bin(BinaryOp::Add, a, b) => of(a)?.checked_add(of(b)?),
+        Op::Bin(BinaryOp::Subtract, a, b) => of(a)?.checked_sub(of(b)?),
+        Op::Neg(a) => of(a)?.checked_neg(),
+        Op::Bin(BinaryOp::Multiply, a, b) => match (constant(a), constant(b)) {
+            (None, Some(k)) => of(a)?.checked_mul(k),
+            (Some(k), None) => of(b)?.checked_mul(k),
+            _ => None,
+        },
+        Op::Bin(BinaryOp::ShiftLeft | BinaryOp::X86ShiftLeft, a, b) => {
+            let shift = u32::try_from(constant(b)?)
+                .ok()
+                .filter(|shift| *shift < 63)?;
+            of(a)?.checked_mul(1_i64 << shift)
+        }
+        Op::Select { t, f, .. } => {
+            let (t, f) = (of(t)?, of(f)?);
+            (t == f).then_some(t)
+        }
+        _ => None,
+    }
+}
+
+/// The most values [`stack_coefficient`] follows.
+const MAX_COEFFICIENT_VALUES: usize = 64;
 
 /// The most values [`frame_origins`] follows.
 const MAX_ORIGIN_VALUES: usize = 512;
@@ -3351,6 +3438,7 @@ fn plan(
         hidden: hidden_saves,
         return_slot_stores,
         bounded_stores,
+        bounded_through_calls,
     } = hide_saves(function, calls, convention, &marked, &mut kind);
     // Under the readable-declarations layer: Microsoft x64 parameter
     // spills to their home slots are left out and the slots read as the
@@ -3405,6 +3493,7 @@ fn plan(
         hidden_saves,
         return_slot_stores,
         bounded_stores,
+        bounded_through_calls,
         homes,
         variadic,
     })
@@ -7300,6 +7389,7 @@ fn build_layout(
         hidden_saves: builder.plan.hidden_saves,
         return_slot_stores: builder.plan.return_slot_stores,
         bounded_stores: builder.plan.bounded_stores,
+        bounded_through_calls: builder.plan.bounded_through_calls,
         for_loops,
         homes: builder.plan.homes,
         variadic: builder.plan.variadic,

@@ -3637,12 +3637,15 @@ fn saves_beside_a_frame_pointer_or_an_alloca_are_not_shown() {
 /// to it does not, and neither does a callee handed the frame address,
 /// which is assumed to stay within the object it is handed. A store into
 /// a local array below the saves by an index of unknown range
-/// (`buf[i] = x`), also through its address kept in a volatile local, is
-/// taken to stay within the array, as in valid source, and the text
-/// states it.
+/// (`buf[i] = x`), also through its address kept in a volatile local or
+/// handed back by a callee, is taken to stay below the saves, as in valid
+/// source, and the text states it, with the call assumption for the
+/// callee. A frame address cut to 32 bits and extended back
+/// (`c ? buf : (long *)(uint32_t)fp`) is not followed: partial.
 #[test]
 fn a_store_that_may_write_the_return_address_leaves_the_function_partial() {
-    const CLAUSE: &str = "indexed stores into stack objects below the saves stay within them";
+    const CLAUSE: &str = "indexed stores from an address below the saves stay below them";
+    const CALLS: &str = "assuming each call reaches only the objects it is handed";
     for file in ["saves_gcc.so", "saves_clang.so", "saves_gcc_o0.so"] {
         let bytes = fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3657,17 +3660,30 @@ fn a_store_that_may_write_the_return_address_leaves_the_function_partial() {
                 .find(|row| row.2.contains(&format!(" {name}(")))
                 .unwrap_or_else(|| panic!("{file}: no {name}"))
         };
-        for name in ["ret_kept", "fp_store", "fp_kept_store"] {
+        for name in ["ret_kept", "fp_store", "fp_kept_store", "buf_trunc"] {
             let row = row(name);
             assert_eq!(row.1, "partial", "{file} {name}: {}", row.2);
             assert!(!row.2.contains(CLAUSE), "{file} {name}: {}", row.2);
         }
-        for name in ["buf_store", "fp_handed", "buf_index", "buf_kept"] {
+        for name in [
+            "buf_store",
+            "fp_handed",
+            "buf_index",
+            "buf_kept",
+            "buf_handed",
+        ] {
             let row = row(name);
             assert_eq!(row.1, "complete", "{file} {name}: {}", row.2);
             assert_eq!(
                 row.2.contains(CLAUSE),
-                matches!(name, "buf_index" | "buf_kept"),
+                matches!(name, "buf_index" | "buf_kept" | "buf_handed"),
+                "{file} {name}: {}",
+                row.2
+            );
+            // The clause on a callee's result names the call assumption too.
+            assert_eq!(
+                row.2.contains(&format!("{CLAUSE}, {CALLS}")),
+                name == "buf_handed",
                 "{file} {name}: {}",
                 row.2
             );

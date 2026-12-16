@@ -241,11 +241,17 @@ const MAX_HANDED_OVER: usize = 16;
 /// printed over several lines, and the search for a run stays linear.
 const MAX_CHAINED_STORES: usize = 8;
 
-/// The `// assumes:` clause of a function whose indexed stores into stack
-/// objects below the saves could reach the return address only by leaving
-/// their object (`emit::Tree::bounded_stores`).
+/// The `// assumes:` clause of a function whose indexed stores from an
+/// address below the saves could reach the return address only by rising
+/// above them (`emit::Tree::bounded_stores`).
 pub(crate) const BOUNDED_STORES: &str =
-    "indexed stores into stack objects below the saves stay within them";
+    "indexed stores from an address below the saves stay below them";
+
+/// The assumption that a call reaches only the objects it is handed: it
+/// keeps the saves of a frame address handed to it, and gives back only
+/// what it is handed.
+pub(crate) const CALLS_REACH_HANDED: &str =
+    "assuming each call reaches only the objects it is handed";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EmitStats {
@@ -7617,12 +7623,16 @@ impl Printer<'_> {
         }
         if !self.tree.hidden_saves.is_empty() {
             parts.push(format!(
-                "saves of {} not shown, assuming each call reaches only the objects it is handed",
+                "saves of {} not shown, {CALLS_REACH_HANDED}",
                 self.tree.hidden_saves.join(", ")
             ));
         }
         if self.tree.bounded_stores > 0 {
-            parts.push(BOUNDED_STORES.to_owned());
+            parts.push(if self.tree.bounded_through_calls {
+                format!("{BOUNDED_STORES}, {CALLS_REACH_HANDED}")
+            } else {
+                BOUNDED_STORES.to_owned()
+            });
         }
         if !self.tree.homes.registers.is_empty() {
             parts.push(format!(
