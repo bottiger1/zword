@@ -1428,7 +1428,15 @@ def run_image(job):
         return res
     prebuilt = job_image(unit, target, opt)
     if prebuilt:
-        image = prebuilt
+        # The checked-in image is read several times (symbols, the import,
+        # the runner): work from a private copy, so that a checkout or a
+        # rebuild of the fixtures meanwhile cannot hand the runner other
+        # bytes than the texts were made from.
+        image = stable_copy(prebuilt, os.path.join(wd, "image" + os.path.splitext(prebuilt)[1]))
+        # A Windows image's types come from the PDB beside it.
+        pdb = os.path.splitext(prebuilt)[0] + ".pdb"
+        if prebuilt.endswith(".dll") and os.path.exists(pdb):
+            stable_copy(pdb, os.path.join(wd, "image.pdb"))
     else:
         image, err = build_image(unit, target, opt, os.path.join(wd, "image"))
         if not image:
@@ -1803,6 +1811,27 @@ def run_jobs(jobs, workers, quiet=False):
 
 def default_zword():
     return os.environ.get("ZWORD", "zword")
+
+
+def file_digest(path):
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+class FixtureChanged(Exception):
+    pass
+
+
+def stable_copy(source, target):
+    """Copy `source` to `target` and return `target`. The source must read
+    the same before and after the copy and the copy must hold those bytes;
+    otherwise the run stops, never recording a finding or a limit."""
+    before = file_digest(source)
+    shutil.copyfile(source, target)
+    if not before == file_digest(source) == file_digest(target):
+        raise FixtureChanged(f"fixture {source} changed during the run "
+                             "(another job rewrote the source tree); run again")
+    return target
 
 
 def cmd_run(a):
