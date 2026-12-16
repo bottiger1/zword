@@ -1775,8 +1775,14 @@ fn a_shift_inside_a_cold_part_is_the_same_shift_as_in_its_owners_code() {
     examples.sort();
     assert_eq!(examples, ["t_cold.cold", "t_hot"], "{reply}");
     // t_cold's own code is the same: it is not read, and is never called
-    // unexplained.
-    assert_eq!(reply["operand_pairs_unexplained"], 0, "{reply}");
+    // unexplained. br2's own code differs in a branch target alone, which
+    // no row describes: it is read and unexplained.
+    assert_eq!(reply["operand_pairs_read"], 3, "{reply}");
+    assert_eq!(reply["operand_pairs_unexplained"], 1, "{reply}");
+    assert_eq!(
+        reply["unexplained_examples"][0]["old"]["name"], "br2",
+        "{reply}"
+    );
     assert_eq!(reply["changed_part_pairs"], 1, "{reply}");
     // The changed list still shows one row per function.
     let changed = zword(&store, &["diff", &base, &field, "--view", "changed"]);

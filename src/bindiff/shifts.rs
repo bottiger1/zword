@@ -221,6 +221,18 @@ pub(crate) fn shifts(
         if pair.changes & change::OPERANDS == 0 {
             continue;
         }
+        // A function whose own code is the same, token for token: its
+        // operands differ in a part of its code, read as the part's own
+        // pair. Nothing to read here.
+        let (Some(old_function), Some(new_function)) = (
+            old.1.functions.get(pair.old as usize),
+            new.1.functions.get(pair.new as usize),
+        ) else {
+            continue;
+        };
+        if old.1.strict_of(old_function) == new.1.strict_of(new_function) {
+            continue;
+        }
         let (Some(left), Some(right)) = (
             instructions(old.0, old.1, pair.old, bits),
             instructions(new.0, new.1, pair.new, bits),
@@ -230,6 +242,7 @@ pub(crate) fn shifts(
         if left.len() != right.len() {
             continue;
         }
+        read += 1;
         let mut seen: BTreeSet<(Kind, i64)> = BTreeSet::new();
         let mut other = false;
         for (old, new) in left.iter().zip(&right) {
@@ -245,13 +258,6 @@ pub(crate) fn shifts(
                 }
             }
         }
-        // A function whose own code is the same and whose operands differ
-        // in a part of its code (read as the part's own pair): nothing to
-        // read here.
-        if seen.is_empty() && !other {
-            continue;
-        }
-        read += 1;
         if seen.is_empty() {
             unexplained.push(*at);
         } else if other {

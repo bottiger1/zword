@@ -148,8 +148,13 @@ awk 'BEGIN { print "void f_tail(volatile long *g, long x) {";
 gcc -O2 -fPIC -shared -fcf-protection=none -Wl,--build-id=none /tmp/cut_short.c -o cut_short.so
 gzip -9 -n -f cut_short.so
 rm -f /tmp/cut_short.c
-# A member offset that moves only in a cold part (t_cold.cold), with gcc.
+# A member offset that moves only in a cold part (t_cold.cold), with gcc;
+# coldshift_br.c (at -O1) changes only a branch target.
 for e in base field; do
-  gcc -O2 -fPIC -shared -nostdlib -ffunction-sections -fno-stack-protector -fcf-protection=none -g0 \
-    -Wl,--build-id=none -Wl,--unresolved-symbols=ignore-all -DEDIT_$e -o coldshift_$e.so coldshift.c
+  F="-fPIC -ffunction-sections -fno-stack-protector -fcf-protection=none -g0 -DEDIT_$e"
+  gcc -O2 $F -c -o /tmp/coldshift_$e.o coldshift.c
+  gcc -O1 $F -c -o /tmp/coldshift_br_$e.o coldshift_br.c
+  gcc -shared -nostdlib -Wl,--build-id=none -Wl,--unresolved-symbols=ignore-all \
+    -o coldshift_$e.so /tmp/coldshift_$e.o /tmp/coldshift_br_$e.o
+  rm -f /tmp/coldshift_$e.o /tmp/coldshift_br_$e.o
 done
