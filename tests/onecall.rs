@@ -5267,19 +5267,18 @@ fn a_handed_on_position_that_may_pass_either_register_is_shown_as_unknown() {
         text.contains("a call shown with `(?)` may take arguments this function received"),
         "{text}"
     );
-    // The readable view guesses the XMM register next to the call's float
-    // argument (the source hands on a float), marked with the integer
-    // register it may be instead; the default text keeps `?`.
+    // fh_pass reads neither RCX nor XMM0 itself: nothing tells which one
+    // the callee reads, and the readable view keeps `?` too.
     let answer = ok(
         &store,
         &["decompile", cold.path.as_str(), "0x180001000", "--readable"],
     );
     let text = answer["pseudocode"].as_str().unwrap();
     assert!(
-        text.contains("(*g_180004008)(/*xmm0*/ xmm0/*~ or rcx */, /*float*/ g_180004000)"),
+        text.contains("(*g_180004008)(?, /*float*/ g_180004000)"),
         "{text}"
     );
-    assert!(text.contains("integer register of a position 1"), "{text}");
+    assert!(!text.contains("integer register of a position"), "{text}");
 }
 
 /// `tests/fixtures/tail_args` (see its README): a tail call passes what an

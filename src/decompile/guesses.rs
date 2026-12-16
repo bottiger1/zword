@@ -798,23 +798,20 @@ fn table_call(
     }
 }
 
-/// The readable guess that a Microsoft x64 position whose callee may read
-/// either register reads the integer one: a `?` in a call's list, not its
-/// last argument, at position `i` (of the first four) becomes the entry
-/// value of that position's integer register, with the XMM register it
-/// may be instead, `rdx/*~ or xmm1 */`. The XMM register instead,
-/// `/*xmm0*/ xmm0/*~ or rcx */`, where the function's own parameters name
-/// that position's XMM register and not its integer one, where the call
-/// passes floating point at another position, or where the function
-/// returns floating point: code that hands on a value untouched next to
-/// floating-point work most often hands on a floating-point value (every
-/// such case in the difftest corpus and fixtures does). Where the
-/// parameters name both registers, nothing. In a
-/// Microsoft x64 text a `?`
+/// The readable guess of which register a Microsoft x64 position whose
+/// callee may read either passes: a `?` in a call's list, not its last
+/// argument, at position `i` (of the first four) becomes the register the
+/// function's own code reads as its parameter there, outside the call,
+/// with the other one it may be instead: `rdx/*~ or xmm1 */` where it
+/// reads RDX and not XMM1, `/*xmm1*/ xmm1/*~ or rdx */` where it reads
+/// XMM1 and not RDX. Where it reads both or neither, nothing tells, and
+/// the `?` stays: what else the call passes and what the function returns
+/// say nothing of it (an integer context passed next to a float, an
+/// integer result converted to a double). In a Microsoft x64 text a `?`
 /// before another argument is only ever such a position
-/// (`calls::RecoveredCall::undecided_positions`): the register holds the
-/// value this function received there on every path. A last `?` may
-/// also stand for further arguments and is left as it is. Runs after
+/// (`calls::RecoveredCall::undecided_positions`): both registers hold the
+/// value this function received there on every path. A last `?` may also
+/// stand for further arguments and is left as it is. Runs after
 /// [`table_pointers`], whose comments hold what they moved. Returns the
 /// number of positions changed.
 fn position_registers(
@@ -828,22 +825,27 @@ fn position_registers(
         return 0;
     }
     let registers = argument_registers(CallConvention::MicrosoftX64);
-    // The function's own parameters say which register of a position it
-    // received a value in: one that reads only the XMM register of a
-    // position (a floating-point parameter) hands on that register.
-    let parameters = parameter_names(lines);
-    let declares = |name: &str| parameters.iter().any(|parameter| parameter == name);
-    // A function that returns floating point hands on floating point.
-    let float_result = declaration(lines).is_some_and(|at| {
-        let line = lines[at].strip_prefix(UNCLAIMED).unwrap_or(&lines[at]);
-        line.starts_with("/*float*/ ") || line.starts_with("/*double*/ ")
-    });
+    // Which register of each position the function's own code reads as a
+    // parameter, outside the call: the only evidence of what it received
+    // there. Reading neither or both leaves the `?`.
+    let Some(at) = declaration(lines) else {
+        return 0;
+    };
+    let reads = |name: &str| {
+        lines[at + 1..]
+            .iter()
+            .filter(|line| !line.starts_with("//"))
+            .any(|line| !identifier_places(line, name, &code_ranges(line)).is_empty())
+    };
+    let read: Vec<(bool, bool)> = (0..registers.len())
+        .map(|index| (reads(registers[index]), reads(&format!("xmm{index}"))))
+        .collect();
     let mut changed = 0;
     for line in lines.iter_mut().filter(|line| !line.starts_with("//")) {
         let ranges = code_ranges(line);
         let bytes = line.as_bytes();
         // The places of the `?`s to change, with their positions.
-        let mut places: Vec<(usize, usize, bool)> = Vec::new();
+        let mut places: Vec<(usize, usize)> = Vec::new();
         for open in 1..bytes.len() {
             let before = bytes[open - 1];
             if bytes[open] != b'('
@@ -856,24 +858,22 @@ fn position_registers(
                 continue;
             };
             let shown = arguments(line, open, close, &ranges);
-            // A call that passes floating point elsewhere in its list.
-            let floats = shown.iter().any(|argument| xmm_passed(argument));
             for (index, argument) in shown.iter().enumerate().take(shown.len() - 1) {
                 if index < registers.len() && *argument == "?" {
                     let at = argument.as_ptr() as usize - line.as_ptr() as usize;
-                    places.push((at, index, floats));
+                    places.push((at, index));
                 }
             }
         }
         places.sort_unstable();
         places.dedup();
-        for &(at, index, floats) in places.iter().rev() {
+        for &(at, index) in places.iter().rev() {
             let integer = registers[index];
             let xmm = format!("xmm{index}");
-            let float = match (declares(integer), declares(&xmm)) {
-                (true, true) => continue,
+            let float = match read[index] {
                 (false, true) => true,
-                _ => floats || float_result,
+                (true, false) => false,
+                _ => continue,
             };
             let shown = if float {
                 format!("/*{xmm}*/ {xmm}/*~ or {integer} */")
@@ -885,28 +885,6 @@ fn position_registers(
         }
     }
     changed
-}
-
-/// The names of the function's own parameters, from its declaration.
-fn parameter_names(lines: &[String]) -> Vec<String> {
-    let Some(at) = declaration(lines) else {
-        return Vec::new();
-    };
-    let declared = &lines[at];
-    let (Some(open), Some(close)) = (declared.find('('), declared.rfind(')')) else {
-        return Vec::new();
-    };
-    declared[open + 1..close]
-        .split(',')
-        .filter_map(|parameter| {
-            parameter
-                .trim()
-                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .next()
-                .filter(|name| !name.is_empty() && *name != "void")
-                .map(str::to_owned)
-        })
-        .collect()
 }
 
 /// The System V clause of a text whose calls list floating-point arguments
@@ -925,7 +903,10 @@ const MAY_TAKE_INTEGERS: &str = "a call of a function with no known prototype ma
 /// takes only floating-point parameters, and only at its first call,
 /// before any loop. A callee reading an integer register there would read
 /// what this function's caller left in it, which this function never
-/// read. Returns the number of calls changed.
+/// read. The known false case is a context pointer handed on untouched
+/// next to the floating-point arguments (`ext_cb(ctx, x * 2)` with `ctx`
+/// still in RDI), which the code cannot tell apart. Returns the number of
+/// calls changed.
 fn no_integer_arguments(lines: &mut [String]) -> usize {
     let Some(header) = lines
         .iter()
