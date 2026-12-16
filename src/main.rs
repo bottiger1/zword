@@ -4877,7 +4877,9 @@ struct DiffArgs {
     /// identical, added, removed, unmatched (ambiguous groups), or pair
     /// (with --function), or shifts (operand changes many changed pairs
     /// share: a member offset, a call slot or an immediate moved by the
-    /// same amount).
+    /// same amount). A part of a function's own code (a .cold or .part.
+    /// piece, or a PE chained unwind fragment) is shown in its owner's
+    /// row, with what differs in it beside cold_part.
     #[arg(long, default_value = "summary")]
     view: String,
     /// For --view pair: a function name, or an address with 0x, of the

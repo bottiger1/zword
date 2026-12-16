@@ -14,8 +14,8 @@ use crate::{function_index::FunctionIndex, image::Image, onecall::hex};
 use super::{
     features::{Decoded, Features, FunctionDecoder, Hash, Isa, Layout, mapped_bytes, string_at},
     matcher::{
-        DataMap, DeepKeys, Identity, KeyContext, Resolver, Target, UNPROVEN, combined_tokens, dice,
-        name_hash, observed_name, reference_keys, thunk_import,
+        DataMap, DeepKeys, Identity, KeyContext, READ_ONLY_VALUE, Resolver, Target, UNPROVEN,
+        combined_tokens, dice, name_hash, observed_name, reference_keys, thunk_import,
     },
     result::Diff,
 };
@@ -275,12 +275,14 @@ fn tokens(
 }
 
 /// The data places one body refers to that the other does not refer to
-/// the same way (where it lies, or what it holds), as display labels.
+/// the same way (where it lies, or what it holds), as display labels:
+/// those whose key tag is one of `tags` (places, or read-only values).
 fn data_places(
     decoded: &Decoded,
     resolver: &Resolver<'_>,
     keys: &[(u8, u64)],
     other: &[(u8, u64)],
+    tags: &[u8],
 ) -> Vec<String> {
     let mut counts: HashMap<(u8, u64), usize> = HashMap::new();
     for key in other {
@@ -288,7 +290,7 @@ fn data_places(
     }
     let mut out = Vec::new();
     for (reference, key) in decoded.references.iter().zip(keys) {
-        if reference.kind.is_transfer() || !matches!(key.0 & !UNPROVEN, 5 | 6 | 7 | 9) {
+        if reference.kind.is_transfer() || !tags.contains(&(key.0 & !UNPROVEN)) {
             continue;
         }
         match counts.get_mut(key) {
@@ -301,6 +303,14 @@ fn data_places(
     out
 }
 
+/// The key tags of data places listed under `data`: mapped, named,
+/// read-only holding pointers, and unmapped places.
+const DATA_TAGS: [u8; 4] = [5, 6, 7, 9];
+
+/// The key tags of every place a body refers to as data: [`DATA_TAGS`]
+/// and read-only values, which are listed under `constants`.
+const PLACE_TAGS: [u8; 5] = [5, 6, 7, 9, READ_ONLY_VALUE];
+
 /// The addresses of the data places of one body whose keys `other` does
 /// not have, as [`data_places`] counts them.
 fn differing_places(decoded: &Decoded, keys: &[(u8, u64)], other: &[(u8, u64)]) -> HashSet<u64> {
@@ -310,7 +320,7 @@ fn differing_places(decoded: &Decoded, keys: &[(u8, u64)], other: &[(u8, u64)]) 
     }
     let mut out = HashSet::new();
     for (reference, key) in decoded.references.iter().zip(keys) {
-        if reference.kind.is_transfer() || !matches!(key.0 & !UNPROVEN, 5 | 6 | 7 | 9) {
+        if reference.kind.is_transfer() || !PLACE_TAGS.contains(&(key.0 & !UNPROVEN)) {
             continue;
         }
         match counts.get_mut(key) {
@@ -618,12 +628,12 @@ pub(crate) fn code(
             "removed": listed(minus(&old_strings, &new_strings)),
         },
         "constants": {
-            "added": listed(minus(&new_constants, &old_constants)),
-            "removed": listed(minus(&old_constants, &new_constants)),
+            "added": listed([minus(&new_constants, &old_constants), data_places(&new_decoded, &new_resolver, &new_keys, &old_keys, &[READ_ONLY_VALUE])].concat()),
+            "removed": listed([minus(&old_constants, &new_constants), data_places(&old_decoded, &old_resolver, &old_keys, &new_keys, &[READ_ONLY_VALUE])].concat()),
         },
         "data": {
-            "added": listed(data_places(&new_decoded, &new_resolver, &new_keys, &old_keys)),
-            "removed": listed(data_places(&old_decoded, &old_resolver, &old_keys, &new_keys)),
+            "added": listed(data_places(&new_decoded, &new_resolver, &new_keys, &old_keys, &DATA_TAGS)),
+            "removed": listed(data_places(&old_decoded, &old_resolver, &old_keys, &new_keys, &DATA_TAGS)),
         },
         "unproven": {
             "old": listed(unproven_references(&old_decoded, old, &old_resolver, &old_keys)),

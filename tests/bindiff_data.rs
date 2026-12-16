@@ -37,7 +37,8 @@ fn changed_by(edit: &str) -> Vec<String> {
             .map(str::to_owned)
             .to_vec(),
         "maj" => ["t_maj", "r_a", "r_b", "r_c"].map(str::to_owned).to_vec(),
-        "cold" => ["t_cold", "t_cold.cold"].map(str::to_owned).to_vec(),
+        // t_cold.cold is part of t_cold's code: t_cold's row shows it.
+        "cold" => vec!["t_cold".to_owned()],
         "coldi" => vec!["t_coldb".to_owned()],
         "vslot" => vec!["b_two".to_owned()],
         _ => vec![format!("t_{edit}")],
@@ -220,6 +221,121 @@ fn a_pair_whose_data_starts_with_other_bytes_lists_the_place() {
                 "{optimisation} {side}: {pair}"
             );
         }
+    }
+}
+
+#[test]
+fn a_changed_value_the_code_reads_from_read_only_memory_is_a_changed_constant() {
+    let scratch = Scratch::new("bindiff-data-table");
+    let store = scratch.0.join("store");
+    for optimisation in ["O0", "O2"] {
+        let old = fixture(&format!("places_{optimisation}_base.elf"));
+        let new = fixture(&format!("places_{optimisation}_table.elf"));
+        let pair = zword(
+            &store,
+            &[
+                "diff",
+                &old,
+                &new,
+                "--view",
+                "pair",
+                "--function",
+                "t_table",
+            ],
+        );
+        assert_eq!(
+            pair["pair"]["changes"],
+            serde_json::json!(["constants"]),
+            "{optimisation}: {pair}"
+        );
+        for side in ["added", "removed"] {
+            let items = pair["code"]["constants"][side]["items"].as_array().unwrap();
+            assert!(
+                items
+                    .iter()
+                    .any(|item| item.as_str().unwrap().starts_with("squares")),
+                "{optimisation} {side}: {pair}"
+            );
+            assert_eq!(
+                pair["code"]["data"][side]["total"], 0,
+                "{optimisation}: {pair}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_field_read_at_another_offset_of_a_register_is_changed_however_its_data_maps() {
+    // Every reader of a structure through a pointer reads one member 8
+    // bytes further on: the displacement is a changed operand, which no
+    // mapping of places forgives.
+    let scratch = Scratch::new("bindiff-data-displacement");
+    let store = scratch.0.join("store");
+    let (old, new) = (
+        fixture("shifts_O2_base.elf"),
+        fixture("shifts_O2_field.elf"),
+    );
+    let names = symbols(&old);
+    for extra in [&[][..], &["--no-names"][..]] {
+        let changed = rows(&store, &old, &new, "changed", extra, &names);
+        let same = rows(&store, &old, &new, "same_code", extra, &names);
+        let identical = rows(&store, &old, &new, "identical", extra, &names);
+        for field in ["id", "size", "flags", "owner", "count", "limit"] {
+            let function = format!("record_{field}");
+            assert!(
+                !same.contains_key(&function) && !identical.contains_key(&function),
+                "{extra:?}: {function} is not changed"
+            );
+            if extra.is_empty() {
+                let kinds = changed
+                    .get(&function)
+                    .unwrap_or_else(|| panic!("{function} is not changed: {changed:?}"));
+                assert!(
+                    kinds.iter().any(|kind| kind == "operands"),
+                    "{function}: {kinds:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cold_part_of_a_paired_function_is_shown_with_its_changes_in_its_owner_s_row() {
+    let scratch = Scratch::new("bindiff-data-fold");
+    let store = scratch.0.join("store");
+    for optimisation in ["O0", "O2"] {
+        let old = fixture(&format!("places_{optimisation}_base.elf"));
+        let new = fixture(&format!("places_{optimisation}_cold.elf"));
+        let names = symbols(&old);
+        for view in ["changed", "same_code", "identical"] {
+            let listed = rows(&store, &old, &new, view, &[], &names);
+            assert!(
+                !listed.contains_key("t_cold.cold"),
+                "{optimisation} {view}: {listed:?}"
+            );
+            // The change sits only in the cold part, and the owner's row
+            // says what it is, not only that a part differs.
+            if view == "changed" {
+                let kinds = &listed["t_cold"];
+                for kind in ["instructions", "cold_part"] {
+                    assert!(
+                        kinds.iter().any(|listed| listed == kind),
+                        "{optimisation}: {kinds:?}"
+                    );
+                }
+            }
+        }
+        let summary = zword(&store, &["diff", &old, &new, "--view", "summary"]);
+        let counts = &summary["counts"];
+        assert!(counts["parts"].as_u64().unwrap() >= 1, "{summary}");
+        assert_eq!(
+            counts["matched"].as_u64().unwrap(),
+            ["parts", "identical", "same_code", "changed"]
+                .iter()
+                .map(|key| counts[key].as_u64().unwrap())
+                .sum::<u64>(),
+            "{summary}"
+        );
     }
 }
 

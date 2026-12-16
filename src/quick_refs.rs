@@ -618,7 +618,11 @@ fn read_file_at(file: &mut std::fs::File, offset: u64, length: usize) -> Option<
 /// record that is not chained. Read from the snapshot file, so the table is
 /// observed metadata. Returns sorted (fragment ordinal, parent ordinal)
 /// pairs; malformed or unmapped records are skipped. Every read is bounded.
-fn pe_chained_parents(snapshot: &Path, image: &Image, index: &FunctionIndex) -> Vec<(u32, u32)> {
+pub(crate) fn pe_chained_parents(
+    snapshot: &Path,
+    image: &Image,
+    index: &FunctionIndex,
+) -> Vec<(u32, u32)> {
     use crate::function_index::evidence::FRAGMENT;
     if image.info.format != "pe" {
         return Vec::new();

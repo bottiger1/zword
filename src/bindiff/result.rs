@@ -45,6 +45,11 @@ pub(crate) struct Counts {
     /// correspond.
     pub same_code: usize,
     pub changed: usize,
+    /// Pairs of parts of paired functions' code, shown in their owners'
+    /// rows (`cold_part`) and not counted as changed, same code or
+    /// identical.
+    #[serde(default)]
+    pub parts: usize,
     pub added: usize,
     pub removed: usize,
     pub unmatched_old: usize,
@@ -110,7 +115,10 @@ fn path(root: &Path, id: &str, create: bool) -> Result<PathBuf> {
 
 fn changed_order(pairs: &[Pair]) -> Vec<u32> {
     let mut changed: Vec<u32> = (0..pairs.len() as u32)
-        .filter(|at| !pairs[*at as usize].identical && !pairs[*at as usize].same_code)
+        .filter(|at| {
+            let pair = &pairs[*at as usize];
+            !pair.identical && !pair.same_code && !pair.part
+        })
         .collect();
     changed.sort_by_key(|at| (pairs[*at as usize].similarity, pairs[*at as usize].old));
     changed
@@ -119,8 +127,17 @@ fn changed_order(pairs: &[Pair]) -> Vec<u32> {
 pub(crate) fn counts(outcome: &Outcome) -> Counts {
     let mut counts = Counts {
         matched: outcome.pairs.len(),
-        identical: outcome.pairs.iter().filter(|pair| pair.identical).count(),
-        same_code: outcome.pairs.iter().filter(|pair| pair.same_code).count(),
+        identical: outcome
+            .pairs
+            .iter()
+            .filter(|pair| pair.identical && !pair.part)
+            .count(),
+        same_code: outcome
+            .pairs
+            .iter()
+            .filter(|pair| pair.same_code && !pair.part)
+            .count(),
+        parts: outcome.pairs.iter().filter(|pair| pair.part).count(),
         added: outcome.added.len(),
         removed: outcome.removed.len(),
         unmatched_old: outcome.groups.iter().map(|group| group.0.len()).sum(),
@@ -128,7 +145,7 @@ pub(crate) fn counts(outcome: &Outcome) -> Counts {
         ambiguous_groups: outcome.groups.len(),
         ..Counts::default()
     };
-    counts.changed = counts.matched - counts.identical - counts.same_code;
+    counts.changed = counts.matched - counts.parts - counts.identical - counts.same_code;
     for pair in &outcome.pairs {
         *counts
             .by_basis
@@ -147,12 +164,12 @@ pub(crate) fn write(root: &Path, id: &str, header: Header, outcome: Outcome) -> 
         rows.extend_from_slice(&[
             pair.basis,
             // Class: 0 changed, 1 identical, 2 same code (with the
-            // unproven kinds above bit 2).
-            if pair.same_code {
+            // unproven kinds from bit 2), and bit 7 for a part pair.
+            (if pair.same_code {
                 2 | pair.unproven << 2
             } else {
                 u8::from(pair.identical)
-            },
+            }) | u8::from(pair.part) << 7,
             pair.changes,
             pair.sources,
         ]);
@@ -248,7 +265,8 @@ fn open(loaded: &nav_file::Loaded, id: &str) -> Result<Opened> {
             basis: row[8],
             identical: row[9] & 3 == 1,
             same_code: row[9] & 3 == 2,
-            unproven: row[9] >> 2,
+            unproven: (row[9] & 0x7f) >> 2,
+            part: row[9] & 0x80 != 0,
             changes: row[10],
             sources: row[11],
             confidence: u16_at(row, 12),
@@ -331,6 +349,7 @@ mod tests {
             unproven: 0,
             changes: 0,
             sources: 0,
+            part: false,
         }
     }
 

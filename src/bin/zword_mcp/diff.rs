@@ -34,7 +34,11 @@ pub(crate) struct DiffRequest {
     /// pseudocode line diff. shifts: what the operand changes of the
     /// changed pairs have in common, one row per shift (a member offset,
     /// call slot, stack offset or immediate moved by the same amount) with
-    /// how many pairs it explains.
+    /// how many pairs it explains. A part of a function's own code (a
+    /// .cold or .part. piece, or a PE chained unwind fragment) has no row
+    /// of its own: its owner's row lists what differs in it, beside
+    /// cold_part. A value read from read-only memory that holds no pointer
+    /// compares as a constant, not as data.
     pub view: Option<String>,
     /// For view pair: a function name, or an address with 0x anywhere in
     /// the function, of the build side names.

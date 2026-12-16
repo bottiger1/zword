@@ -280,6 +280,18 @@ fn unsupported(message: String) -> Value {
     json!({ "status": "unsupported", "message": message })
 }
 
+/// The (part, owner) ordinals a PE image's chained unwind records tie
+/// together; none for other formats or an image that does not open.
+fn chained(session: &Session<'_>, index: &FunctionIndex) -> Result<Vec<(u32, u32)>> {
+    if index.header.format != "pe" {
+        return Ok(Vec::new());
+    }
+    Ok(match session.image()? {
+        Ok((snapshot, image)) => crate::quick_refs::pe_chained_parents(snapshot, image, index),
+        Err(_) => Vec::new(),
+    })
+}
+
 /// The image of a session, or the unsupported reply.
 fn image_of(session: &Session<'_>) -> Result<std::result::Result<Arc<Image>, Value>> {
     Ok(match session.image()? {
@@ -444,8 +456,10 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         Some(diff) => diff,
         None => {
             let matching = Instant::now();
-            let old_side = matcher::Side::new(&old_features, &old_index);
-            let new_side = matcher::Side::new(&new_features, &new_index);
+            let old_side =
+                matcher::Side::new(&old_features, &old_index, &chained(old, &old_index)?);
+            let new_side =
+                matcher::Side::new(&new_features, &new_index, &chained(new, &new_index)?);
             let outcome = matcher::run(&old_side, &new_side, request.use_names);
             let header = result::Header {
                 profile: result::DIFF_PROFILE.to_owned(),
@@ -880,6 +894,9 @@ impl Context<'_> {
     }
 
     fn keep_pair(&self, pair: &Pair) -> bool {
+        if pair.part {
+            return false;
+        }
         let range = match self.request.side.unwrap_or(Which::Old) {
             Which::Old => self.in_range(self.old_index, pair.old),
             Which::New => self.in_range(self.new_index, pair.new),

@@ -134,6 +134,10 @@ pub(crate) struct Pair {
     pub changes: u8,
     /// Candidate sources of a structural match.
     pub sources: u8,
+    /// A pair of parts of paired functions' code (see [`Side::part_of`]):
+    /// what differs in it is the owner pair's `cold_part`, so the lists
+    /// show the owner alone.
+    pub part: bool,
 }
 
 #[derive(Debug, Default)]
@@ -606,6 +610,11 @@ impl DataMap {
 /// same, not that the references correspond.
 pub(crate) const UNPROVEN: u8 = 0x80;
 
+/// The tag of a read-only place that holds no pointer: a constant the code
+/// reads from memory (a float, a mask, a table of numbers), which compares
+/// as a constant, not as a data reference.
+pub(crate) const READ_ONLY_VALUE: u8 = 12;
+
 /// How one build's references are keyed for comparison with the other's.
 pub(crate) struct KeyContext<'k, 'a> {
     pub resolver: &'k Resolver<'a>,
@@ -749,7 +758,14 @@ impl KeyContext<'_, '_> {
             return (9 | UNPROVEN, 0);
         }
         let (tag, key, initial) = match self.resolver.place(target, width, self.use_names) {
-            PlaceKind::ReadOnly(place) => (7, 0, place),
+            PlaceKind::ReadOnly(place) => {
+                let tag = if self.resolver.features.pointers_of(place).is_empty() {
+                    READ_ONLY_VALUE
+                } else {
+                    7
+                };
+                (tag, 0, place)
+            }
             PlaceKind::Named(key, initial) => match initial {
                 Some(initial) => (6, key, initial),
                 None => return (6, key),
@@ -881,7 +897,10 @@ pub(crate) fn observed_name<'a>(index: &'a FunctionIndex, ordinal: usize) -> Opt
 }
 
 impl<'a> Side<'a> {
-    pub fn new(features: &'a Features, index: &'a FunctionIndex) -> Self {
+    /// `chained` lists (part, owner) ordinals that the image's unwind
+    /// tables tie together (a PE chained unwind record), which decide a
+    /// part before names and jumps do.
+    pub fn new(features: &'a Features, index: &'a FunctionIndex, chained: &[(u32, u32)]) -> Self {
         let count = features.functions.len();
         let resolver = Resolver::new(features, index);
         let mut thunk = vec![None; count];
@@ -982,7 +1001,7 @@ impl<'a> Side<'a> {
                 side.callers[callee].push(caller as u32);
             }
         }
-        side.find_parts();
+        side.find_parts(chained);
         side
     }
 
@@ -991,8 +1010,14 @@ impl<'a> Side<'a> {
     /// to; and a function with no name (or such a name) that only jumps
     /// from one other function reach, as a cold block with its own unwind
     /// entry is.
-    fn find_parts(&mut self) {
+    fn find_parts(&mut self, chained: &[(u32, u32)]) {
         let count = self.len();
+        let mut chained_owner: Vec<Option<u32>> = vec![None; count];
+        for &(part, owner) in chained {
+            if (part as usize) < count && (owner as usize) < count && part != owner {
+                chained_owner[part as usize] = Some(owner);
+            }
+        }
         // Per function: the one function that refers to it, and whether
         // every reference to it is a jump from that function.
         let mut referrer: Vec<Option<u32>> = vec![None; count];
@@ -1030,6 +1055,11 @@ impl<'a> Side<'a> {
             }
         }
         for part in 0..count {
+            if let Some(owner) = chained_owner[part] {
+                self.part_of[part] = Some(owner);
+                self.parts[owner as usize].push(part as u32);
+                continue;
+            }
             let base = self.observed[part].map(|name| {
                 [".cold", ".part."]
                     .iter()
@@ -1196,6 +1226,7 @@ impl Matching<'_, '_> {
             unproven: 0,
             changes: 0,
             sources,
+            part: false,
         });
     }
 
@@ -1896,6 +1927,24 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         );
     }
     compare_parts(old, new, &matching.old_pair, &matching.new_pair, &mut pairs);
+    // A part pair whose owners are paired with each other is folded into
+    // the owner pair, which compare_parts marked if the part differs.
+    let parts: Vec<bool> = pairs
+        .iter()
+        .map(|pair| {
+            match (
+                old.part_of[pair.old as usize],
+                new.part_of[pair.new as usize],
+            ) {
+                (Some(old_owner), Some(new_owner)) => matching.old_pair[old_owner as usize]
+                    .is_some_and(|at| pairs[at as usize].new == new_owner),
+                _ => false,
+            }
+        })
+        .collect();
+    for (pair, part) in pairs.iter_mut().zip(parts) {
+        pair.part = part;
+    }
     // A pair that lists a kind of change is never identical.
     for pair in &mut pairs {
         if pair.identical && pair.changes != 0 {
@@ -1937,6 +1986,9 @@ pub(crate) fn combined_tokens(
 /// with something other than a part of the other side's function, or
 /// whose part pair is not identical, is changed (`cold_part`); a part pair
 /// that is only the same code makes an identical parent the same code.
+/// What differs in a part paired with a part of the other side's function
+/// is the function's own change too: its kinds (instructions, operands,
+/// calls) are the pair's, beside `cold_part`.
 fn compare_parts(
     old: &Side<'_>,
     new: &Side<'_>,
@@ -1955,6 +2007,7 @@ fn compare_parts(
                 continue;
             }
             let mut differs = false;
+            let mut kinds = 0;
             let mut unproven_bits = 0;
             // Code it runs in the middle of another function: the keys
             // put it at the same offset of the paired function; that pair
@@ -1972,10 +2025,11 @@ fn compare_parts(
             for part in &old.parts[o as usize] {
                 if let Some(index) = old_pair[*part as usize] {
                     let part_pair = &pairs[index as usize];
-                    if new.part_of[part_pair.new as usize] != Some(n)
-                        || !(part_pair.identical || part_pair.same_code)
-                    {
+                    if new.part_of[part_pair.new as usize] != Some(n) {
                         differs = true;
+                    } else if !(part_pair.identical || part_pair.same_code) {
+                        differs = true;
+                        kinds |= part_pair.changes;
                     } else if part_pair.same_code {
                         unproven_bits |= part_pair.unproven | unproven::CALLS;
                     }
@@ -1989,8 +2043,8 @@ fn compare_parts(
                 }
             }
             let pair = &mut pairs[at];
-            if differs && pair.changes & change::PART == 0 {
-                pair.changes |= change::PART;
+            if differs && (pair.changes & change::PART == 0 || pair.changes & kinds != kinds) {
+                pair.changes |= change::PART | kinds;
                 pair.identical = false;
                 pair.same_code = false;
                 pair.unproven = 0;
@@ -2076,21 +2130,31 @@ fn classify(
                     change::CALL_TARGETS => reference.kind.is_transfer() && !part(),
                     change::PART => reference.kind.is_transfer() && part(),
                     change::STRINGS => !reference.kind.is_transfer() && key.0 == 4,
-                    _ => !reference.kind.is_transfer() && key.0 != 4,
+                    change::CONSTANTS => {
+                        !reference.kind.is_transfer() && key.0 & !UNPROVEN == READ_ONLY_VALUE
+                    }
+                    _ => {
+                        !reference.kind.is_transfer()
+                            && key.0 != 4
+                            && key.0 & !UNPROVEN != READ_ONLY_VALUE
+                    }
                 }
             })
             .map(|((_, key), _)| *key)
             .collect();
-        if !matches!(kind, change::DATA | change::PART) {
+        if !matches!(kind, change::DATA | change::PART | change::CONSTANTS) {
             selected.sort_unstable();
         }
         selected
     };
+    // Read-only values (a float or mask the code loads) compare in
+    // reference order with the constants.
     for kind in [
         change::CALL_TARGETS,
         change::STRINGS,
         change::DATA,
         change::PART,
+        change::CONSTANTS,
     ] {
         if select(old, pair.old, &old_keys, kind) != select(new, pair.new, &new_keys, kind) {
             changes |= kind;
