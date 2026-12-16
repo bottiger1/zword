@@ -567,8 +567,8 @@ pub(crate) fn code(
     new: &PairSide<'_>,
     isa: Isa,
 ) -> (Value, [HashSet<u64>; 2]) {
-    let old_resolver = Resolver::new(old.features, old.index);
-    let new_resolver = Resolver::new(new.features, new.index);
+    let old_resolver = Resolver::new(old.features, old.index, new.features);
+    let new_resolver = Resolver::new(new.features, new.index, old.features);
     let old_decoded = decode(old, isa);
     let new_decoded = decode(new, isa);
     let use_names = diff.header.use_names;

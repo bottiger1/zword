@@ -163,6 +163,9 @@ pub struct Request {
     /// Add `names`: the names of every row of the view (all pages), to
     /// record them.
     pub names: bool,
+    /// Give each function of a row its name demangled, beside the name,
+    /// where it demangles.
+    pub demangle: bool,
 }
 
 impl Default for Request {
@@ -184,6 +187,7 @@ impl Default for Request {
             except_names: None,
             except_names_notes: 0,
             names: false,
+            demangle: false,
         }
     }
 }
@@ -522,10 +526,18 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         Some(diff) => diff,
         None => {
             let matching = Instant::now();
-            let old_side =
-                matcher::Side::new(&old_features, &old_index, &chained(old, &old_index)?);
-            let new_side =
-                matcher::Side::new(&new_features, &new_index, &chained(new, &new_index)?);
+            let old_side = matcher::Side::new(
+                &old_features,
+                &old_index,
+                &chained(old, &old_index)?,
+                &new_features,
+            );
+            let new_side = matcher::Side::new(
+                &new_features,
+                &new_index,
+                &chained(new, &new_index)?,
+                &old_features,
+            );
             let outcome = matcher::run(&old_side, &new_side, request.use_names);
             let header = result::Header {
                 profile: result::DIFF_PROFILE.to_owned(),
@@ -606,11 +618,12 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
             else {
                 return Ok(missing_build(label));
             };
-            let there = matcher::Resolver::new(&features, &index);
-            let here = match flip(differs.side) {
-                Which::Old => matcher::Resolver::new(&old_features, &old_index),
-                Which::New => matcher::Resolver::new(&new_features, &new_index),
+            let (here_features, here_index) = match flip(differs.side) {
+                Which::Old => (&old_features, &old_index),
+                Which::New => (&new_features, &new_index),
             };
+            let there = matcher::Resolver::new(&features, &index, here_features);
+            let here = matcher::Resolver::new(here_features, here_index, &features);
             differs.same_change(&diff, &other, &here, &there)
         } else {
             differs
@@ -651,6 +664,23 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         }
         _ => context.listing(),
     };
+    if request.demangle {
+        add_demangled(&mut reply);
+    }
+    if request.view == View::Summary
+        && let Some(libraries) =
+            libraries_json(&old_features.header.needed, &new_features.header.needed)
+    {
+        reply["libraries"] = libraries;
+    }
+    if request.view == View::Summary
+        && let Some(versions) = one_sided_versions_json(
+            &old_features.header.import_versions,
+            &new_features.header.import_versions,
+        )
+    {
+        reply["import_versions"] = versions;
+    }
     reply["view"] = json!(request.view.as_str());
     reply["diff_id"] = json!(diff.id);
     reply["old"] = json!({ "binary_id": old.binary_id });
@@ -832,6 +862,83 @@ fn clip(text: &str) -> String {
         end -= 1;
     }
     format!("{}…", &text[..end])
+}
+
+/// How the libraries two ELF builds name as needed differ, once for the
+/// whole diff: those only one build names, and whether the order differs
+/// (the loader binds a symbol from the first library that defines it).
+/// None when the lists are the same.
+fn libraries_json(old: &[String], new: &[String]) -> Option<Value> {
+    if old == new {
+        return None;
+    }
+    let added: Vec<&String> = new.iter().filter(|name| !old.contains(name)).collect();
+    let removed: Vec<&String> = old.iter().filter(|name| !new.contains(name)).collect();
+    let common_old: Vec<&String> = old.iter().filter(|name| new.contains(name)).collect();
+    let common_new: Vec<&String> = new.iter().filter(|name| old.contains(name)).collect();
+    Some(json!({
+        "old": old,
+        "new": new,
+        "added": added,
+        "removed": removed,
+        "reordered": common_old != common_new,
+        "note": "The libraries each build names as needed (DT_NEEDED) differ. An import is keyed by its name and version, not by the library that supplies it, so a change of library is shown here once, not on each row.",
+    }))
+}
+
+/// Most imports [`one_sided_versions_json`] lists.
+const MAX_ONE_SIDED_VERSIONS: usize = 64;
+
+/// The imports one ELF build asks for at a version and the other at none,
+/// when there are any. An import with no version binds to the version
+/// the library makes the default, which neither image states, so such an
+/// import is keyed by its name alone and its rows cannot show whether the
+/// two bind to the same definition: it is listed here once instead.
+fn one_sided_versions_json(old: &[(String, String)], new: &[(String, String)]) -> Option<Value> {
+    let new_versions: HashMap<&str, &str> = new
+        .iter()
+        .map(|(name, version)| (name.as_str(), version.as_str()))
+        .collect();
+    let one_sided: Vec<Value> = old
+        .iter()
+        .filter_map(|(name, old_version)| {
+            let new_version = *new_versions.get(name.as_str())?;
+            (old_version.is_empty() != new_version.is_empty())
+                .then(|| json!({ "name": name, "old": old_version, "new": new_version }))
+        })
+        .collect();
+    if one_sided.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "count": one_sided.len(),
+        "imports": one_sided.iter().take(MAX_ONE_SIDED_VERSIONS).collect::<Vec<_>>(),
+        "note": "These imports have a symbol version in one build and none in the other (an empty version). An import with no version binds to the library's default version, which neither image states, so these imports are keyed by name alone and their rows do not show whether both bind to the same definition.",
+    }))
+}
+
+/// Beside each function's name in a reply (an object with an address and
+/// a name), the name demangled, where it demangles (see
+/// [`crate::demangle_display`]). Display only: rows are still keyed,
+/// paired and filtered by the name.
+fn add_demangled(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            if object.contains_key("address")
+                && let Some(text) = object
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .and_then(crate::demangle_display::demangle)
+            {
+                object.insert("demangled".to_owned(), json!(text));
+            }
+            for (_, field) in object.iter_mut() {
+                add_demangled(field);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(add_demangled),
+        _ => {}
+    }
 }
 
 /// A function of one build as a row: address and, when known, its name and

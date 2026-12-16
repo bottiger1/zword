@@ -416,6 +416,135 @@ fn a_switch_whose_base_register_lives_across_the_flow_compares_its_tables() {
 }
 
 #[test]
+fn demangled_names_sit_beside_the_symbol_names_and_overloads_stay_apart() {
+    let scratch = Scratch::new("bindiff-data-demangle");
+    let store = scratch.0.join("store");
+    let (base, new) = (fixture("names_base.so"), fixture("names_new.so"));
+    let mut demangled: HashMap<String, String> = HashMap::new();
+    for view in ["changed", "identical"] {
+        let answer = zword(
+            &store,
+            &[
+                "diff",
+                &base,
+                &new,
+                "--view",
+                view,
+                "--limit",
+                "256",
+                "--demangle",
+            ],
+        );
+        for row in answer["rows"].as_array().unwrap() {
+            for side in ["old", "new"] {
+                let Some(name) = row[side]["name"].as_str() else {
+                    continue;
+                };
+                match row[side]["demangled"].as_str() {
+                    Some(text) => {
+                        demangled.insert(name.to_owned(), text.to_owned());
+                    }
+                    None => assert!(!name.starts_with("_Z"), "{name}: {row}"),
+                }
+            }
+        }
+        // Without the option, no row carries the field.
+        let plain = zword(
+            &store,
+            &["diff", &base, &new, "--view", view, "--limit", "256"],
+        );
+        assert!(!plain.to_string().contains("\"demangled\""), "{plain}");
+    }
+    // ov(int) and ov(double) are two names and two texts.
+    let overloads: Vec<&String> = demangled
+        .iter()
+        .filter(|(name, _)| name.starts_with("_Z2ov"))
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(overloads.len(), 2, "{demangled:?}");
+    assert_ne!(overloads[0], overloads[1], "{demangled:?}");
+    assert!(
+        overloads.iter().all(|text| text.starts_with("ov(")),
+        "{overloads:?}"
+    );
+}
+
+#[test]
+fn an_import_is_keyed_by_the_version_both_builds_ask_for_and_a_change_of_library_is_noted_once() {
+    let scratch = Scratch::new("bindiff-data-import-version");
+    let store = scratch.0.join("store");
+    let a = fixture("ver_use_a.so");
+    let names = symbols(&a);
+    // The same library name, the imports at another version: the calls
+    // through the PLT and the reads through the GOT all change.
+    let b = fixture("ver_use_b.so");
+    let changed = rows(&store, &a, &b, "changed", &[], &names);
+    for function in ["t_call", "t_efn", "t_addr", "t_tab"] {
+        assert!(changed.contains_key(function), "{function}: {changed:?}");
+    }
+    assert!(
+        rows(&store, &a, &b, "identical", &[], &names).contains_key("t_keep"),
+        "{changed:?}"
+    );
+    assert!(zword(&store, &["diff", &a, &b])["libraries"].is_null());
+    // Another library gives the imports at the same version: the rows are
+    // the same, and the summary says once which library each build needs.
+    let other = fixture("ver_use_other.so");
+    let identical = rows(&store, &a, &other, "identical", &[], &names);
+    for function in ["t_call", "t_efn", "t_addr", "t_tab", "t_keep"] {
+        assert!(
+            identical.contains_key(function),
+            "{function}: {identical:?}"
+        );
+    }
+    let libraries = &zword(&store, &["diff", &a, &other])["libraries"];
+    assert_eq!(
+        libraries["added"],
+        serde_json::json!(["libother.so"]),
+        "{libraries}"
+    );
+    assert_eq!(
+        libraries["removed"],
+        serde_json::json!(["libver.so"]),
+        "{libraries}"
+    );
+    assert_eq!(libraries["reordered"], false, "{libraries}");
+    // The same library with no versions: a reference with none binds to
+    // the library's default version, which neither build states, so the
+    // rows are keyed by name and are the same, and the summary lists once
+    // the imports that have a version in one build only.
+    let plain = fixture("ver_use_plain.so");
+    let identical = rows(&store, &a, &plain, "identical", &[], &names);
+    for function in ["t_call", "t_efn", "t_addr", "t_tab", "t_keep"] {
+        assert!(
+            identical.contains_key(function),
+            "{function}: {identical:?}"
+        );
+    }
+    let summary = zword(&store, &["diff", &a, &plain]);
+    assert!(summary["libraries"].is_null(), "{summary}");
+    let versions = &summary["import_versions"];
+    assert_eq!(versions["count"], 3, "{versions}");
+    let mut listed: Vec<(String, String, String)> = versions["imports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|import| {
+            let field = |key: &str| import[key].as_str().unwrap().to_owned();
+            (field("name"), field("old"), field("new"))
+        })
+        .collect();
+    listed.sort();
+    let expected: Vec<(String, String, String)> = ["efn", "ext", "tab"]
+        .iter()
+        .map(|name| (name.to_string(), "VERS_A".to_owned(), String::new()))
+        .collect();
+    assert_eq!(listed, expected);
+    // Builds that both ask for versions note none.
+    assert!(zword(&store, &["diff", &a, &b])["import_versions"].is_null());
+}
+
+#[test]
 fn a_build_compared_with_itself_is_identical() {
     let scratch = Scratch::new("bindiff-data-same");
     let store = scratch.0.join("store");

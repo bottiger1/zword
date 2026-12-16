@@ -219,3 +219,19 @@ for v in 1 2; do gcc $F -DVER=$v -o named_obj_$v.so named_obj.c; done
 #   for e in base loop second byte b; do
 #     cl /nologo /O2 /GS- /LD /DEDIT_$e switch_flow.c /Fe:switch_flow_$e.dll /link /NOENTRY /NODEFAULTLIB
 #   done
+# ver_use.c: an import at a symbol version (gcc): ver_lib.c as libver.so at
+# VERS_A and at VERS_B, as libother.so at VERS_A (ext, efn and tab), and
+# as libver.so with no versions.
+F="-O2 -fPIC -shared -nostdlib -g0 -fno-stack-protector -fcf-protection=none -Wl,--build-id=none"
+mkdir -p /tmp/ver/a /tmp/ver/b /tmp/ver/o /tmp/ver/p
+echo 'VERS_A { global: ext; efn; tab; local: *; };' > /tmp/ver/a.map
+echo 'VERS_B { global: ext; efn; tab; local: *; };' > /tmp/ver/b.map
+gcc $F -Wl,-soname,libver.so -Wl,--version-script=/tmp/ver/a.map -o /tmp/ver/a/libver.so ver_lib.c
+gcc $F -Wl,-soname,libver.so -Wl,--version-script=/tmp/ver/b.map -o /tmp/ver/b/libver.so ver_lib.c
+gcc $F -Wl,-soname,libother.so -Wl,--version-script=/tmp/ver/a.map -o /tmp/ver/o/libother.so ver_lib.c
+gcc $F -Wl,-soname,libver.so -o /tmp/ver/p/libver.so ver_lib.c
+gcc $F -o ver_use_a.so ver_use.c -L/tmp/ver/a -lver
+gcc $F -o ver_use_b.so ver_use.c -L/tmp/ver/b -lver
+gcc $F -o ver_use_other.so ver_use.c -L/tmp/ver/o -lother
+gcc $F -o ver_use_plain.so ver_use.c -L/tmp/ver/p -lver
+rm -rf /tmp/ver

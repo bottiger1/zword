@@ -67,6 +67,10 @@ mimalloc = { version = "=0.1.52", optional = true, features = ["v2"] }
 axum = "0.8"
 base64 = "0.23"
 clap = { version = "4.5", features = ["derive"] }
+# Demangled names beside the symbol names of a diff's rows (the demangle
+# option, src/demangle_display.rs): Itanium C++ and MSVC. Display only, never
+# identity. Pinned exactly; no RustSec advisories against either version.
+cpp_demangle = "=0.6.0"
 ctr = "0.9"
 flate2 = "1.1"
 hkdf = "0.12"
@@ -76,6 +80,7 @@ hmac = "0.12"
 # encoder and the gas, intel, nasm and fast formatters are not used.
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "op_code_info", "instr_info", "masm"] }
 lzfse_rust = "0.2.1"
+msvc-demangler = "=0.11.0"
 object = "0.41"
 p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh", "pem", "pkcs8", "std"] }
 quick-xml = "0.41"

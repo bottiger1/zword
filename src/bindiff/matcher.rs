@@ -181,6 +181,9 @@ pub(crate) struct Resolver<'a> {
     pub imports_at: HashMap<u64, &'a str>,
     /// The library the import table names for an import slot.
     import_libraries: HashMap<u64, &'a str>,
+    /// The version an ELF image asks for an import, by name, where the
+    /// build it is compared with also asks for a version of that name.
+    import_versions: HashMap<&'a str, &'a str>,
     /// Data names the tables give, as (address, name hash, name), by
     /// address.
     data_names: Vec<(u64, u64, &'a str)>,
@@ -191,7 +194,16 @@ pub(crate) struct Resolver<'a> {
 const MAX_DATA_SPAN: u64 = 64 * 1024;
 
 impl<'a> Resolver<'a> {
-    pub fn new(features: &'a Features, index: &'a FunctionIndex) -> Self {
+    /// `other` is the build this one is compared with: see
+    /// [`Self::import_hash`].
+    pub fn new(features: &'a Features, index: &'a FunctionIndex, other: &Features) -> Self {
+        let versioned: HashSet<&str> = other
+            .header
+            .import_versions
+            .iter()
+            .filter(|(_, version)| !version.is_empty())
+            .map(|(name, _)| name.as_str())
+            .collect();
         let mut imports_at = HashMap::new();
         let mut import_libraries = HashMap::new();
         let mut data_names = Vec::new();
@@ -223,6 +235,13 @@ impl<'a> Resolver<'a> {
             index,
             imports_at,
             import_libraries,
+            import_versions: features
+                .header
+                .import_versions
+                .iter()
+                .filter(|(name, version)| !version.is_empty() && versioned.contains(name.as_str()))
+                .map(|(name, version)| (name.as_str(), version.as_str()))
+                .collect(),
             data_names,
         }
     }
@@ -342,9 +361,26 @@ impl<'a> Resolver<'a> {
     pub fn identity(&self, kind: RefKind, target: u64, width: u8) -> Identity {
         match self.target(kind, target, width) {
             Target::Function(ordinal) => Identity::Function(ordinal),
-            Target::Import(name) => Identity::Import(name_hash(name)),
+            Target::Import(name) => Identity::Import(self.import_hash(name)),
             Target::String(hash) => Identity::String(hash),
             Target::Other => Identity::Other,
+        }
+    }
+
+    /// An import by its name and, where both ELF builds ask for a version
+    /// of it, that version: `ext@VERS_1` and `ext@VERS_2` are two
+    /// functions. A reference with no version binds to the version the
+    /// library makes the default, which the image does not say, so where
+    /// one build asks for none the name alone keys it.
+    pub fn import_hash(&self, name: &str) -> u64 {
+        match self.import_versions.get(name) {
+            Some(version) => {
+                let mut hash = Hash::new(b'v');
+                hash.u64(name_hash(name));
+                hash.bytes(version.as_bytes());
+                hash.finish()
+            }
+            None => name_hash(name),
         }
     }
 }
@@ -847,7 +883,7 @@ impl KeyContext<'_, '_> {
                 (1, pair) if (self.slot_only)(pair as u32) => (1 | UNPROVEN, pair),
                 key => key,
             },
-            Target::Import(name) => (3, name_hash(name)),
+            Target::Import(name) => (3, self.resolver.import_hash(name)),
             Target::String(hash) => (4, hash),
             Target::Other => self.place(target, None, 1, level),
         }
@@ -975,7 +1011,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
             _ => resolver.import_libraries.get(&target).copied(),
         };
         let mut hash = Hash::new(b'i');
-        hash.u64(name_hash(name));
+        hash.u64(resolver.import_hash(name));
         match library {
             Some(library) => {
                 hash.byte(1);
@@ -1116,9 +1152,15 @@ impl<'a> Side<'a> {
     /// `chained` lists (part, owner) ordinals that the image's unwind
     /// tables tie together (a PE chained unwind record), which decide a
     /// part before names and jumps do.
-    pub fn new(features: &'a Features, index: &'a FunctionIndex, chained: &[(u32, u32)]) -> Self {
+    /// `other` is the features of the build this one is compared with.
+    pub fn new(
+        features: &'a Features,
+        index: &'a FunctionIndex,
+        chained: &[(u32, u32)],
+        other: &Features,
+    ) -> Self {
         let count = features.functions.len();
-        let resolver = Resolver::new(features, index);
+        let resolver = Resolver::new(features, index, other);
         let mut thunk = vec![None; count];
         let mut observed = vec![None; count];
         for (ordinal, (thunk, observed)) in thunk.iter_mut().zip(&mut observed).enumerate() {

@@ -61,6 +61,7 @@ mod dalvik_refs;
 pub mod decmpfs;
 pub mod decomp_store;
 pub mod decompile;
+pub mod demangle_display;
 pub mod demangle_msvc;
 pub mod demangle_swift;
 pub mod dex;

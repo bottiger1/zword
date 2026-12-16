@@ -98,6 +98,10 @@ pub(crate) struct DiffRequest {
     /// Defaults to false.
     #[serde(default)]
     pub names: bool,
+    /// Give each function of a row its name demangled (demangled), beside
+    /// its symbol name, where the name demangles. Defaults to false.
+    #[serde(default)]
+    pub demangle: bool,
     /// Reply shape: brief (default) or full. full adds function sizes and
     /// extents, both builds' function index and feature IDs and coverage,
     /// and the matcher's work.
@@ -158,6 +162,7 @@ impl DiffRequest {
             except_names: self.except_names.clone(),
             except_names_notes: 0,
             names: self.names,
+            demangle: self.demangle,
         })
     }
 
@@ -182,6 +187,7 @@ impl DiffRequest {
                 "except_same_change": self.except_same_change,
                 "except_names": self.except_names,
                 "names": self.names,
+                "demangle": self.demangle,
                 "detail": self.detail,
                 "budget_ms": self.budget_ms,
             },

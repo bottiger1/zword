@@ -4015,9 +4015,74 @@ impl Image {
             })
     }
 
-    /// The address ranges of the image's sections, sorted: no object lies
-    /// across the start or end of one. Empty when the section headers
-    /// cannot be read.
+    /// The version an x86-64 ELF image asks for each symbol another module
+    /// defines (`.gnu.version`, `.gnu.version_r`), by name: `ext@VERS_1`
+    /// and `ext@VERS_2` are two functions. An empty version: the image asks
+    /// for none (the library's default binds). A name asked for at two
+    /// versions is left out.
+    pub(crate) fn elf_import_versions(&self) -> Vec<(String, String)> {
+        self.read_elf_import_versions().unwrap_or_default()
+    }
+
+    fn read_elf_import_versions(&self) -> Result<Vec<(String, String)>> {
+        use object::{Object, ObjectSymbol, ObjectSymbolTable};
+        if self.info.format != "elf" || self.info.architecture != "x86_64" {
+            return Ok(Vec::new());
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object::File::Elf64(image) = object::File::parse(&bounded)? else {
+            return Ok(Vec::new());
+        };
+        let Some(symbols) = image.dynamic_symbol_table() else {
+            return Ok(Vec::new());
+        };
+        let endian = image.endian();
+        // No version sections: the image asks for no versions. Sections
+        // that do not read say nothing.
+        let Ok(versions) = image.elf_section_table().versions(endian, image.data()) else {
+            return Ok(Vec::new());
+        };
+        // By name: the version, empty for none; None once two differ.
+        let mut found: std::collections::BTreeMap<String, Option<String>> =
+            std::collections::BTreeMap::new();
+        for symbol in symbols.symbols() {
+            if !symbol.is_undefined() {
+                continue;
+            }
+            let Ok(name) = symbol.name() else { continue };
+            if name.is_empty() {
+                continue;
+            }
+            let version = versions
+                .as_ref()
+                .and_then(|versions| {
+                    let at = versions.version_index(endian, symbol.index());
+                    versions.version(at.index()).ok().flatten()
+                })
+                .and_then(|version| std::str::from_utf8(version.name()).ok())
+                .map(str::to_owned)
+                .unwrap_or_default();
+            let version = Some(version);
+            found
+                .entry(name.to_owned())
+                .and_modify(|seen| {
+                    if *seen != version {
+                        *seen = None;
+                    }
+                })
+                .or_insert(version);
+        }
+        Ok(found
+            .into_iter()
+            .filter_map(|(name, version)| Some((name, version?)))
+            .collect())
+    }
+
     /// The ranges of an ELF image's import table proper, its `.got` and
     /// `.got.plt`: a slot there stands for the import it is bound to. None
     /// when the image is no ELF image or gives no such section, so every
@@ -4044,6 +4109,9 @@ impl Image {
         (!ranges.is_empty()).then_some(ranges)
     }
 
+    /// The address ranges of the image's sections, sorted: no object lies
+    /// across the start or end of one. Empty when the section headers
+    /// cannot be read.
     pub(crate) fn section_ranges(&self) -> Vec<(u64, u64)> {
         let Ok(file) = self.file.lock() else {
             return Vec::new();

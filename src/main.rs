@@ -4940,6 +4940,10 @@ struct DiffArgs {
     /// build carry is written as a # note, not as a name.
     #[arg(long)]
     names_out: Option<PathBuf>,
+    /// Give each function of a row its name demangled (demangled), beside
+    /// its symbol name, where the name demangles.
+    #[arg(long)]
+    demangle: bool,
     #[command(flatten)]
     detail: DetailArgument,
     /// Milliseconds of preparation this call may spend before it returns
@@ -5003,6 +5007,7 @@ impl DiffArgs {
             except_names,
             except_names_notes,
             names: self.names_out.is_some(),
+            demangle: self.demangle,
         };
         if let Some(path) = &self.names_out {
             anyhow::ensure!(
