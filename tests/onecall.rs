@@ -11616,3 +11616,51 @@ fn a_tail_reached_from_two_places_is_printed_once_where_no_goto_is_needed() {
     let code = gcc("0x1310");
     assert!(repeated(&code) >= 2, "{code}");
 }
+
+/// A wide load under a returned low lane reads a vector unless its
+/// address is a constant: a packed value reloaded from the stack slot it
+/// was kept in across a call, and vector data loaded through a pointer,
+/// leave the register whole; a float made from a call's result and
+/// constants stays the float, with its clause.
+#[test]
+fn a_vector_reloaded_or_loaded_through_a_pointer_is_the_whole_register() {
+    const CLAUSE: &str = "XMM0's result read as its low float; its upper lanes are not shown";
+    let texts = |file: &str| {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/xmm_upper")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-xmm-loads-{file}"), &bytes);
+        let store = cold.store("store");
+        move |address: &str| {
+            let cold = &cold;
+            ok(&store, &["decompile", cold.path.as_str(), address])["pseudocode"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let gcc = texts("loads_gcc.so");
+    let clang = texts("loads_clang.so");
+    let cl = texts("loads_cl.dll");
+    // xl_spill, xl_loadu, xl_pool. cl keeps the product of xl_spill in a
+    // preserved register rather than a stack slot.
+    for (compiler, [spill, loadu, pool]) in [
+        ("gcc", ["0x1000", "0x1040", "0x1060"].map(&gcc)),
+        ("clang", ["0x1400", "0x1440", "0x1460"].map(&clang)),
+        ("cl", ["0x180001030", "0x180001000", "0x180001010"].map(&cl)),
+    ] {
+        for text in [&spill, &loadu] {
+            let header = text
+                .lines()
+                .find(|line| line.contains("(uint64_t r"))
+                .unwrap();
+            assert!(header.contains("/*xmm0*/"), "{compiler}: {text}");
+            assert!(!text.contains(CLAUSE), "{compiler}: {text}");
+        }
+        assert!(pool.contains("/*float*/ uint32_t"), "{compiler}: {pool}");
+        assert!(pool.contains(CLAUSE), "{compiler}: {pool}");
+    }
+}

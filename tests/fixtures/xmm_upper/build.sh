@@ -15,3 +15,11 @@ cl=${MSVC:-/root/msvc}/bin/x64
 "$cl/cl" /nologo /O2 /GS- /Brepro /c "$here/upper.c" /Foupper.obj
 "$cl/link" /nologo /DLL /NOENTRY /NODEFAULTLIB /Brepro /OUT:upper_cl.dll upper.obj
 rm -f upper.obj upper_cl.lib upper_cl.exp
+# loads.c, the wide loads (gcc 15.2, zig cc 0.17.1 and cl 19.50; clang
+# without debug information, which would hold the build's paths).
+gcc -O2 -shared -fPIC -nostdlib -o loads_gcc.so "$here/loads.c"
+zig cc -target x86_64-linux-gnu -O2 -g0 -shared -fPIC \
+    -o loads_clang.so "$here/loads.c"
+"$cl/cl" /nologo /O2 /GS- /Brepro /c "$here/loads.c" /Foloads.obj
+"$cl/link" /nologo /DLL /NOENTRY /NODEFAULTLIB /Brepro /OUT:loads_cl.dll loads.obj
+rm -f loads.obj loads_cl.lib loads_cl.exp

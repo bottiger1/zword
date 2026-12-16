@@ -27,3 +27,27 @@ made above the low lane: the text shows the register whole. `xu_narrow`
 (`cvtsd2ss` over a double) and `xu_after_call` (a product of a call's
 result) leave what scalar code left: the text shows the float with the
 assumption that its upper lanes are not shown.
+
+`loads.c` adds wide loads under a returned low lane, built with gcc 15.2,
+zig cc 0.17.1 and cl 19.50 (reproducible):
+
+| file | sha256 |
+|---|---|
+| loads_gcc.so | 95473174dd145bdff39d0c6a24095d9beef5a4955f2bab06d31b68c5be1618fe |
+| loads_clang.so | 482b14387fdee0558fa5b74a956e8e3f04ec6c79e1efac09f7efaedb8076f229 |
+| loads_cl.dll | 8f49055249219348345d0c32c47c01a1a2e806a17c979ffc5de8098a5e31afcc |
+
+| function | gcc | clang | cl |
+|---|---|---|---|
+| xl_spill | 0x1000 | 0x1400 | 0x180001030 |
+| xl_loadu | 0x1040 | 0x1440 | 0x180001000 |
+| xl_pool | 0x1060 | 0x1460 | 0x180001010 |
+
+`xl_spill` keeps a packed product in a stack slot across a call and
+`xl_loadu` loads vector data through a pointer: the lanes above the
+returned low lane are a vector's, and the text shows the register whole.
+`xl_pool` returns a float computed from a call's result and constants:
+the float, with the assumption that its upper lanes are not shown.
+
+cl keeps the product of `xl_spill` in a preserved register (`xmm6`)
+across the call rather than in a stack slot.
