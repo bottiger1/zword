@@ -6118,9 +6118,11 @@ fn sse_shuffles_print_as_their_intrinsics() {
                     "0x2820",
                     "__m128 v2 = _mm_add_ps(xmm0, _mm_movelh_ps(v1, v1));",
                 ),
+                // A float added over lanes a packed addition made: the
+                // code of a `__m128` result, shown whole.
                 (
                     "0x2820",
-                    "return /*float*/ __float_bits(_mm_cvtss_f32(v2) + _mm_cvtss_f32(v3));",
+                    "return /*xmm0*/ __insert32_into128_at0((uint128_t)v2, __float_bits(_mm_cvtss_f32(v2) + _mm_cvtss_f32(v3)));",
                 ),
             ],
         ),
@@ -11441,4 +11443,110 @@ fn a_byte_written_over_a_register_and_read_only_as_that_byte_is_that_byte() {
         "{pass}"
     );
     assert!(cl("0x1800011b0", false).contains("(rdx & 0xffffffffffffff00) | "));
+}
+
+/// A float or double return over XMM0 lanes packed code made is the
+/// register whole; over lanes scalar code left (a narrowed double, a call's
+/// result), the scalar with the assumption that says the lanes above it are
+/// not shown. No text shows the low lane alone without saying so.
+#[test]
+fn a_scalar_returned_over_lanes_packed_code_made_is_the_whole_register() {
+    const CLAUSE: &str = "XMM0's result read as its low float; its upper lanes are not shown";
+    let texts = |file: &str| {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/xmm_upper")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-xmm-upper-{file}"), &bytes);
+        let store = cold.store("store");
+        move |address: &str| {
+            let cold = &cold;
+            ok(&store, &["decompile", cold.path.as_str(), address])["pseudocode"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let gcc = texts("upper_gcc.so");
+    let clang = texts("upper_clang.so");
+    let cl = texts("upper_cl.dll");
+    // xu_merge, xu_convert, xu_merge_double, xu_lane, xu_narrow,
+    // xu_after_call, xu_store.
+    let all = [
+        (
+            "gcc",
+            [
+                "0x1000", "0x1040", "0x1050", "0x1070", "0x1080", "0x10a0", "0x1020",
+            ]
+            .map(&gcc),
+        ),
+        (
+            "clang",
+            [
+                "0x14f0", "0x1530", "0x1540", "0x1560", "0x1570", "0x1590", "0x1510",
+            ]
+            .map(&clang),
+        ),
+        (
+            "cl",
+            [
+                "0x180001050",
+                "0x180001020",
+                "0x180001070",
+                "0x180001030",
+                "0x180001090",
+                "0x180001000",
+                "0x1800010a0",
+            ]
+            .map(&cl),
+        ),
+    ];
+    for (
+        compiler,
+        [
+            merge,
+            convert,
+            merge_double,
+            lane,
+            narrow,
+            after_call,
+            store,
+        ],
+    ) in &all
+    {
+        // Packed: the register whole, the product's lanes with it.
+        for text in [merge, convert, merge_double] {
+            let header = text
+                .lines()
+                .find(|line| line.contains("(uint64_t r"))
+                .unwrap();
+            assert!(header.contains("/*xmm0*/"), "{compiler}: {text}");
+            assert!(text.contains("_mm_mul_p"), "{compiler}: {text}");
+        }
+        // Stored, and under System V possibly returned: never the low lane.
+        assert!(!store.contains("/*float*/"), "{compiler}: {store}");
+        // Scalar: the float, saying the lanes above it are not shown.
+        for text in [narrow, after_call] {
+            assert!(text.contains("/*float*/ uint32_t"), "{compiler}: {text}");
+            assert!(text.contains(CLAUSE), "{compiler}: {text}");
+        }
+        // Whatever a text shows of a lane alone, it says so.
+        for text in [
+            merge,
+            convert,
+            merge_double,
+            lane,
+            narrow,
+            after_call,
+            store,
+        ] {
+            let alone = text.contains("/*float*/") || text.contains("/*double*/");
+            assert!(
+                !alone || text.contains("/*?*/") || text.contains("its upper lane"),
+                "{compiler}: {text}"
+            );
+        }
+    }
 }

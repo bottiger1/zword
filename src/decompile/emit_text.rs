@@ -7340,11 +7340,13 @@ impl Printer<'_> {
                     .to_owned(),
             );
         }
-        // A scalar written over XMM0's low lane, the other lanes kept: the
-        // code of a `__m128d` result (`__vectorcall`, an intrinsic) is that
-        // of a `double` one.
-        if self.summary.convention == Some(crate::ir::CallConvention::MicrosoftX64)
-            && let Some(lane) = emit::low_lane_result(self.function)
+        // A scalar written over XMM0's low lane, the other lanes what
+        // scalar code left: the code of a `__m128d` result (`__vectorcall`,
+        // an intrinsic) is that of a `double` one, under either convention.
+        if matches!(
+            self.summary.convention,
+            Some(crate::ir::CallConvention::MicrosoftX64 | crate::ir::CallConvention::SysvAmd64)
+        ) && let Some(lane) = emit::low_lane_result(self.function)
         {
             parts.push(
                 match lane {

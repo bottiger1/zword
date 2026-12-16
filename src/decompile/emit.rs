@@ -1214,11 +1214,13 @@ fn read_outside(
 }
 
 /// The lane a return shows of XMM0, where it shows the low `float` or
-/// `double` of a register whose other lanes hold what the function did not
-/// clear: a scalar operation writes only the low lane (`mulsd xmm0, k`), so
-/// `double f(double)` and `__m128d f(__m128d)` (the vector's upper lane
-/// handed on) compile alike, and the text shows the scalar alone. `None`
-/// where no return shows such a lane.
+/// `double` of a register whose other lanes scalar code left
+/// ([`UpperLanes::Scalar`]): a `float` or `double` result leaves them
+/// undefined, so `double f(double)` and `__m128d f(__m128d)` (the
+/// vector's upper lane handed on, or what a call or a conversion left)
+/// compile alike, and the text shows the scalar alone. Lanes packed code
+/// made are shown whole instead (`shown_float_lane`). `None` where no
+/// return shows such a lane.
 pub(crate) fn low_lane_result(function: &Function) -> Option<super::calls::FloatLane> {
     use super::calls::FloatLane;
     function.blocks.iter().find_map(|block| {
@@ -1230,48 +1232,11 @@ pub(crate) fn low_lane_result(function: &Function) -> Option<super::calls::Float
         };
         let &(_, register) = values.iter().find(|(loc, _)| *loc == RetLoc::Vector(var))?;
         let (_, lane) = shown_float_lane(function, register)?;
-        (lane != FloatLane::Register && upper_lanes_kept(function, register)).then_some(lane)
+        let width = lane_width(lane)?;
+        (lane != FloatLane::Register
+            && upper_lanes(function, register, width) == UpperLanes::Scalar)
+            .then_some(lane)
     })
-}
-
-/// Whether the XMM register value `value` holds, on some path, a scalar
-/// written over the low lane of a register whose bits above it are not
-/// known to be zero.
-fn upper_lanes_kept(function: &Function, value: ValueId) -> bool {
-    // Whether the bits of `id` above the low `width` may be other than
-    // zero.
-    fn above(function: &Function, id: ValueId, width: u16, depth: u8) -> bool {
-        if depth > 8 {
-            return true;
-        }
-        match &function.value(id).op {
-            Op::Const(constant) => width >= 128 || constant.get() >> width != 0,
-            Op::Ext { signed: false, v } => function.value(*v).bits > width,
-            Op::Insert { lo: 0, into, v } => {
-                function.value(*v).bits > width || above(function, *into, width, depth + 1)
-            }
-            Op::Phi { inputs, .. } => inputs
-                .iter()
-                .any(|&(_, input)| input != id && above(function, input, width, depth + 1)),
-            _ => true,
-        }
-    }
-    let mut seen: Vec<ValueId> = Vec::new();
-    let mut work = vec![value];
-    while let Some(id) = work.pop() {
-        if seen.contains(&id) || seen.len() >= 64 {
-            continue;
-        }
-        seen.push(id);
-        match &function.value(id).op {
-            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
-            Op::Insert { lo: 0, into, v } if above(function, *into, function.value(*v).bits, 0) => {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 /// Whether some source of `value`, through joins, is a load
@@ -1323,13 +1288,29 @@ fn shown_float_lane(
         }
         // A lane the operations do not tell is a `float`'s, marked
         // uncertain like every shuffle's.
-        return Some(
-            super::calls::float_lane(function, value)
-                .filter(|(_, lane)| *lane != FloatLane::Register)
-                .unwrap_or((value, FloatLane::Float)),
-        );
+        let (shown, lane) = super::calls::float_lane(function, value)
+            .filter(|(_, lane)| *lane != FloatLane::Register)
+            .unwrap_or((value, FloatLane::Float));
+        // Lanes packed code moved above it: the vector
+        // (`_mm_shuffle_pd(a, b, ...)`).
+        if lane_width(lane)
+            .is_some_and(|width| upper_lanes(function, value, width) == UpperLanes::Packed)
+        {
+            return Some((value, FloatLane::Register));
+        }
+        return Some((shown, lane));
     }
-    super::calls::float_lane(function, value).or_else(|| {
+    if let Some((shown, lane)) = super::calls::float_lane(function, value) {
+        // A scalar written over lanes packed code made: the register
+        // whole, the vector that code leaves (`_mm_move_ss(a, b)`).
+        if lane_width(lane)
+            .is_some_and(|width| upper_lanes(function, value, width) == UpperLanes::Packed)
+        {
+            return Some((value, super::calls::FloatLane::Register));
+        }
+        return Some((shown, lane));
+    }
+    {
         let whole = function.value(value).bits == 128 && function.value(value).class == Class::Int;
         let vector = || {
             super::calls::packed_vector(function, value)
@@ -1340,7 +1321,184 @@ fn shown_float_lane(
         }
         let lane = conversion_return(function, value)?;
         Some((value, lane))
-    })
+    }
+}
+
+/// Where the bits of an XMM register value above its low lane come from.
+/// A `float` or `double` result leaves them undefined under both x86-64
+/// conventions, so what scalar code leaves there is what such a result
+/// looks like; what packed code leaves there is a vector's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum UpperLanes {
+    /// Zero.
+    Zero,
+    /// What scalar code leaves: an entry value, what a call left, a load
+    /// or constant (a 16-byte constant pool), the wider scalar a narrower
+    /// one was converted from or written over, a sign mask, or a packed
+    /// conversion of such lanes (MSVC converts a scalar with the packed
+    /// instruction: `cvtdq2ps xmm0, xmm0`).
+    Scalar,
+    /// What packed code leaves: a packed operation, also where lane moves
+    /// (a shuffle, an unpack) carry its lanes. Lanes moved from an entry
+    /// value, a load or a scalar are what scalar code left.
+    Packed,
+}
+
+/// [`UpperLanes`] of the bits of `value` above the low `width`, the worst
+/// a path gives.
+pub(crate) fn upper_lanes(function: &Function, value: ValueId, width: u16) -> UpperLanes {
+    fn walk(
+        function: &Function,
+        id: ValueId,
+        width: u16,
+        depth: u8,
+        seen: &mut Vec<(ValueId, u16)>,
+    ) -> UpperLanes {
+        if seen.contains(&(id, width)) {
+            return UpperLanes::Zero;
+        }
+        if depth > 12 || seen.len() >= 64 {
+            return UpperLanes::Packed;
+        }
+        seen.push((id, width));
+        let value = function.value(id);
+        if width >= value.bits {
+            return UpperLanes::Zero;
+        }
+        // An operand of a bitwise operation: a constant or a load there is
+        // a mask (`xorps xmm0, [sign]` for `-x`), no vector.
+        let operand =
+            |function: &Function, id: ValueId, seen: &mut Vec<(ValueId, u16)>| match function
+                .value(id)
+                .op
+            {
+                Op::Const(constant) if width < 128 && constant.get() >> width != 0 => {
+                    UpperLanes::Scalar
+                }
+                Op::Load { .. } => UpperLanes::Scalar,
+                _ => walk(function, id, width, depth + 1, seen),
+            };
+        match &value.op {
+            // A constant, as a load of one.
+            Op::Const(constant) => {
+                if width < 128 && constant.get() >> width != 0 {
+                    UpperLanes::Scalar
+                } else {
+                    UpperLanes::Zero
+                }
+            }
+            Op::LiveIn(_) | Op::CallResult { .. } | Op::Unknown { .. } => UpperLanes::Scalar,
+            Op::Ext { signed: false, v } => {
+                if function.value(*v).bits <= width {
+                    UpperLanes::Zero
+                } else {
+                    walk(function, *v, width, depth + 1, seen)
+                }
+            }
+            // A load, also of 16 bytes: compilers load a scalar constant
+            // with `movaps`/`movapd` from a 16-byte pool.
+            Op::Load { .. } => UpperLanes::Scalar,
+            Op::Extract { lo: 0, v } => walk(function, *v, width, depth + 1, seen),
+            // A lane taken from higher up: what that lane holds.
+            Op::Extract { v, .. } => walk(function, *v, 0, depth + 1, seen),
+            // Lanes moved up or down (a shuffle, an unpack, a broadcast):
+            // what the lanes moved hold.
+            Op::Bin(BinaryOp::ShiftLeft | BinaryOp::ShiftRight, a, count)
+                if value.bits > 64 && matches!(function.value(*count).op, Op::Const(_)) =>
+            {
+                walk(function, *a, 0, depth + 1, seen)
+            }
+            Op::Insert { lo, into, v } if *lo > 0 => walk(function, *into, width, depth + 1, seen)
+                .max(walk(function, *v, 0, depth + 1, seen)),
+            Op::Insert { lo: 0, into, v } => {
+                let bits = function.value(*v).bits;
+                if bits > width {
+                    // A scalar written wider than the lane (the double a
+                    // `cvtsd2ss` narrowed): its own bits, or a lane's of
+                    // the register it was taken from.
+                    let written = match function.value(*v).op {
+                        Op::Extract { .. } => walk(function, *v, width, depth + 1, seen),
+                        _ if bits > 64 => UpperLanes::Packed,
+                        _ => UpperLanes::Scalar,
+                    };
+                    written.max(walk(function, *into, bits, depth + 1, seen))
+                } else {
+                    walk(function, *into, width, depth + 1, seen)
+                }
+            }
+            Op::Phi { inputs, .. } => {
+                let mut worst = UpperLanes::Zero;
+                for &(_, input) in inputs.iter() {
+                    worst = worst.max(walk(function, input, width, depth + 1, seen));
+                }
+                worst
+            }
+            Op::Bin(BinaryOp::And | BinaryOp::Or | BinaryOp::Xor, a, b) => {
+                let left = operand(function, *a, seen);
+                left.max(operand(function, *b, seen))
+            }
+            Op::Result { of, index } => {
+                let Op::Intrinsic { name, args } = &function.value(*of).op else {
+                    return UpperLanes::Packed;
+                };
+                let Some(super::hir::IntrinsicDef::Effect {
+                    effect,
+                    reads,
+                    writes,
+                    ..
+                }) = function.intrinsics.get(*name as usize)
+                else {
+                    return UpperLanes::Packed;
+                };
+                let Effect::X86Float { op, bits, .. } = effect.as_ref() else {
+                    return UpperLanes::Packed;
+                };
+                let Some(&written) = writes.get(usize::from(*index)) else {
+                    return UpperLanes::Packed;
+                };
+                if op.is_packed_conversion() {
+                    // Lane by lane from its source's lanes.
+                    let source = reads
+                        .iter()
+                        .zip(args.iter())
+                        .find(|&(&var, _)| function.var_name(var).starts_with("xmm"))
+                        .map(|(_, &arg)| arg);
+                    return match source {
+                        Some(source) => walk(function, source, width.min(32), depth + 1, seen),
+                        None => UpperLanes::Packed,
+                    };
+                }
+                if op.is_packed() {
+                    return UpperLanes::Packed;
+                }
+                let kept = match reads.iter().position(|&var| var == written) {
+                    Some(at) => match args.get(at) {
+                        Some(&source) => walk(function, source, width.max(*bits), depth + 1, seen),
+                        None => UpperLanes::Packed,
+                    },
+                    None => UpperLanes::Zero,
+                };
+                if *bits > width {
+                    kept.max(UpperLanes::Scalar)
+                } else {
+                    kept
+                }
+            }
+            // A scalar or integer computation.
+            _ if value.bits <= 64 => UpperLanes::Scalar,
+            _ => UpperLanes::Packed,
+        }
+    }
+    walk(function, value, width, 0, &mut Vec::new())
+}
+
+/// The width of a scalar lane.
+fn lane_width(lane: super::calls::FloatLane) -> Option<u16> {
+    match lane {
+        super::calls::FloatLane::Float => Some(32),
+        super::calls::FloatLane::Double => Some(64),
+        super::calls::FloatLane::Register => None,
+    }
 }
 
 /// Whether `value` is a vector whose lanes above the first were moved there
@@ -1349,8 +1507,9 @@ fn shown_float_lane(
 /// Compilers emit the same instruction for a `__m128` result and for the
 /// lane a scalar takes from a vector (`_mm_cvtss_f32(_mm_shuffle_ps(v, v,
 /// 0x55))`), so a returned one is the vector only where a caller reads more
-/// than its low lane (`Function::vector_result_read`), and otherwise the
-/// low lane, uncertain.
+/// than its low lane (`Function::vector_result_read`) or where packed code
+/// made the lanes above it ([`UpperLanes::Packed`]), and otherwise the low
+/// lane, uncertain.
 pub(crate) fn shuffle_result(function: &Function, value: ValueId) -> bool {
     fn moves_lanes(function: &Function, id: ValueId, depth: u8) -> bool {
         let value = function.value(id);
