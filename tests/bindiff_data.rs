@@ -1180,12 +1180,24 @@ fn an_imported_mangled_name_is_found_and_printed_demangled() {
     let scratch = Scratch::new("bindiff-data-imported-name");
     let store = scratch.0.join("store");
     let stripped = fixture("places_O2_base_s.elf");
-    let address = symbols(&fixture("places_O2_base.elf"))
-        .into_iter()
-        .find_map(|(address, name)| (name == "t_glob").then_some(address))
-        .unwrap();
+    let names = symbols(&fixture("places_O2_base.elf"));
+    let at = |wanted: &str| {
+        names
+            .iter()
+            .find_map(|(address, name)| (name == wanted).then_some(*address))
+            .unwrap()
+    };
+    let (address, first, second) = (at("t_glob"), at("t_order"), at("t_store"));
+    // One mangled name, and one local name two functions carry (as two
+    // files' static functions do), which is stored told apart by address.
     let list = scratch.0.join("names.nm");
-    std::fs::write(&list, format!("{address:016x} T _ZN6parser9take_globEv\n")).unwrap();
+    std::fs::write(
+        &list,
+        format!(
+            "{address:016x} T _ZN6parser9take_globEv\n{first:016x} t _ZL4helpv.part.0\n{second:016x} t _ZL4helpv.part.0\n"
+        ),
+    )
+    .unwrap();
     let imported = zword(
         &store,
         &["interop-import", &stripped, list.to_str().unwrap()],
@@ -1197,6 +1209,25 @@ fn an_imported_mangled_name_is_found_and_printed_demangled() {
         .unwrap_or_else(|| panic!("{text}"));
     assert!(pseudocode.contains("parser::take_glob("), "{pseudocode}");
     assert!(!pseudocode.contains("_ZN6parser"), "{pseudocode}");
+    // find_function finds a name as pseudocode prints it, and a repeated
+    // name at each function that carries it.
+    let addresses = |query: &str| {
+        let found = zword(&store, &["find-function", &stripped, query]);
+        let matches = &found["annotated_matches"];
+        assert_eq!(matches["match"], "as_shown", "{query}: {found}");
+        let mut listed: Vec<String> = matches["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["address"].as_str().unwrap().to_owned())
+            .collect();
+        listed.sort();
+        listed
+    };
+    assert_eq!(addresses("parser::take_glob"), [format!("{address:#x}")]);
+    let mut both = vec![format!("{first:#x}"), format!("{second:#x}")];
+    both.sort();
+    assert_eq!(addresses("_ZL4helpv.part.0"), both);
 }
 
 #[test]
@@ -1322,6 +1353,57 @@ fn a_callee_that_changes_to_another_function_printed_alike_shows_as_a_changed_ca
         assert_eq!(imported["status"], "applied", "{imported}");
     }
     check(&base, &new);
+}
+
+#[test]
+fn a_residue_leaves_out_only_the_changes_made_the_same_way() {
+    let scratch = Scratch::new("bindiff-data-residue");
+    let store = scratch.0.join("store");
+    let (s, x, y) = (
+        fixture("residue_S.so"),
+        fixture("residue_X.so"),
+        fixture("residue_Y.so"),
+    );
+    // The residue: Y against the shared build S.
+    let residue = zword(&store, &["diff", &y, &s]);
+    let id = residue["diff_id"].as_str().unwrap().to_owned();
+    let changed = |extra: &[&str]| -> Vec<String> {
+        let mut args = vec!["diff", &x, &s, "--view", "changed"];
+        args.extend_from_slice(extra);
+        let reply = zword(&store, &args);
+        let mut names: Vec<String> = reply["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{reply}"))
+            .iter()
+            .map(|row| row["old"]["name"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(changed(&[]), ["f_diff", "f_only", "f_ptrs", "f_same"]);
+    // Every function that differs in the residue is left out, f_diff too,
+    // though X changes it in another way than Y does.
+    assert_eq!(changed(&["--except-changed-in", &id]), ["f_only"]);
+    // Only the changes both diffs make the same way are left out: f_ptrs
+    // reads a table whose pointers name the same functions in each build.
+    assert_eq!(
+        changed(&["--except-changed-in", &id, "--except-same-change"]),
+        ["f_diff", "f_only"]
+    );
+    let reply = zword(
+        &store,
+        &[
+            "diff",
+            &x,
+            &s,
+            "--view",
+            "changed",
+            "--except-changed-in",
+            &id,
+            "--except-same-change",
+        ],
+    );
+    assert_eq!(reply["filters"]["except_same_change"], true, "{reply}");
 }
 
 #[test]

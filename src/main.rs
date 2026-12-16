@@ -4917,6 +4917,13 @@ struct DiffArgs {
     /// diffs must share a build.
     #[arg(long)]
     except_changed_in: Option<String>,
+    /// With --except-changed-in: leave a row out only when its function
+    /// changed the same way there, its counterparts in the two diffs'
+    /// other builds having the same code (instructions, constants, and
+    /// references that name the same callees, imports, strings and named
+    /// data). A change not shown to be the same stays.
+    #[arg(long, requires = "except_changed_in")]
+    except_same_change: bool,
     /// Leave out rows whose name on either side is a line of this file
     /// (as --names-out writes; lines starting with # are notes). A name
     /// several functions of a build carry leaves none of them out; the
@@ -4988,6 +4995,7 @@ impl DiffArgs {
             detail: self.detail.detail()?,
             also_changed_in: self.also_changed_in.clone(),
             except_changed_in: self.except_changed_in.clone(),
+            except_same_change: self.except_same_change,
             except_names,
             except_names_notes,
             names: self.names_out.is_some(),

@@ -870,6 +870,78 @@ pub(crate) fn reference_keys(
     context.keys_at(identities, references, 0)
 }
 
+/// What a function's code is, keyed so that two builds compare without a
+/// pairing: its instructions with their operands, its constants, and each
+/// reference by what names it in every build alike (a callee by its
+/// observed name, an import by name, a string by content, a named place
+/// by name and offset with its initial bytes, read-only data by its
+/// bytes, and the pointers such data holds by what they name). `None`
+/// when a reference names nothing that proves it the same across builds
+/// (a callee with no name, code that starts no function, a plain place,
+/// a pointer to one of these): such code is never taken to be the same.
+pub(crate) fn code_key(resolver: &Resolver<'_>, ordinal: u32) -> Option<u64> {
+    let features = resolver.features;
+    let function = features.functions.get(ordinal as usize)?;
+    let mut hash = Hash::new(b'Q');
+    hash.u32(function.token_count);
+    hash.u32(function.constant_count);
+    hash.u32(function.reference_count);
+    for token in features.strict_of(function) {
+        hash.u32(*token);
+    }
+    for constant in features.constants_of(function) {
+        hash.u64(*constant);
+    }
+    for reference in features.references_of(function) {
+        hash.u32(reference.instruction);
+        hash.byte(reference.kind as u8);
+        hash.byte(reference.width);
+        // A place by its bytes and, for each pointer it holds, what that
+        // names in every build alike: a function by its observed name, an
+        // import, a string, a named place, or read-only bytes with no
+        // pointer.
+        let place_key = |place: &super::features::Place| {
+            let mut key = Hash::new(b'p');
+            key.u64(place.content);
+            for pointee in features.pointers_of(place) {
+                key.u64(match resolver.target(RefKind::Data, *pointee) {
+                    Target::Function(callee) => {
+                        name_hash(observed_name(resolver.index, callee as usize)?)
+                    }
+                    Target::Import(name) => name_hash(name),
+                    Target::String(content) => content,
+                    Target::Other => match resolver.place(*pointee, None, true) {
+                        PlaceKind::Named(name, _) => name,
+                        PlaceKind::ReadOnly(inner) if inner.pointer_count == 0 => inner.content,
+                        _ => return None,
+                    },
+                });
+            }
+            Some(key.finish())
+        };
+        let key = match resolver.target(reference.kind, reference.target) {
+            Target::Function(callee) => name_hash(observed_name(resolver.index, callee as usize)?),
+            Target::Import(name) => name_hash(name),
+            Target::String(content) => content,
+            Target::Other if reference.kind.is_transfer() => return None,
+            Target::Other => match resolver.place(reference.target, Some(reference.width), true) {
+                PlaceKind::ReadOnly(place) => place_key(place)?,
+                PlaceKind::Named(key, initial) => {
+                    let mut named = Hash::new(b'n');
+                    named.u64(key);
+                    if let Some(initial) = initial {
+                        named.u64(place_key(initial)?);
+                    }
+                    named.finish()
+                }
+                PlaceKind::Plain(_) => return None,
+            },
+        };
+        hash.u64(key);
+    }
+    Some(hash.finish())
+}
+
 /// The name a function shows when it comes from a symbol or export table:
 /// not inferred from bytes and not a kernelcache guess.
 /// The import a function jumps through, when it is an import thunk.

@@ -19,7 +19,7 @@ mod result;
 mod shifts;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -147,6 +147,12 @@ pub struct Request {
     /// diff_id), for example a recorded residue: our rebuild against the
     /// shipped build. The two diffs must share a build.
     pub except_changed_in: Option<String>,
+    /// With `except_changed_in`: leave a row out only when its function
+    /// changed the same way there, its counterpart in that diff's other
+    /// build having the same code as its counterpart here (see
+    /// [`matcher::code_key`]). A change shown different, or not shown the
+    /// same, stays.
+    pub except_same_change: bool,
     /// Leave out rows whose name on either side is one of these, for
     /// example names recorded from an earlier diff with `names`. `None`
     /// is no name filter; a list, even an empty one, is a filter the
@@ -174,6 +180,7 @@ impl Default for Request {
             detail: onecall::Detail::Brief,
             also_changed_in: None,
             except_changed_in: None,
+            except_same_change: false,
             except_names: None,
             except_names_notes: 0,
             names: false,
@@ -185,6 +192,8 @@ impl Default for Request {
 /// that build: by ordinal in this diff's `side`.
 struct Differs {
     side: Which,
+    /// The side of the other diff that is this diff's `side`.
+    other_side: Which,
     ordinals: HashSet<u32>,
 }
 
@@ -228,10 +237,51 @@ impl Differs {
                         Which::New => news,
                     });
                 }
-                return Some(Self { side, ordinals });
+                return Some(Self {
+                    side,
+                    other_side,
+                    ordinals,
+                });
             }
         }
         None
+    }
+
+    /// Keep only the functions that differ the same way in both diffs: the
+    /// function of the shared build is paired in each, and its two
+    /// counterparts (`here` resolves this diff's other build, `there` the
+    /// other diff's) have the same code by [`matcher::code_key`]. A change
+    /// that cannot be shown the same is not in the set.
+    fn same_change(
+        mut self,
+        this: &Diff,
+        other: &Diff,
+        here: &matcher::Resolver<'_>,
+        there: &matcher::Resolver<'_>,
+    ) -> Self {
+        let side_of = |pair: &Pair, side: Which| match side {
+            Which::Old => (pair.old, pair.new),
+            Which::New => (pair.new, pair.old),
+        };
+        let counterpart: HashMap<u32, u32> = other
+            .pairs
+            .iter()
+            .filter(|pair| !pair.identical && !pair.same_code)
+            .map(|pair| side_of(pair, self.other_side))
+            .collect();
+        let mut same = HashSet::new();
+        for pair in &this.pairs {
+            let (shared, mine) = side_of(pair, self.side);
+            if let Some(theirs) = counterpart.get(&shared)
+                && self.ordinals.contains(&shared)
+                && let Some(key) = matcher::code_key(here, mine)
+                && matcher::code_key(there, *theirs) == Some(key)
+            {
+                same.insert(shared);
+            }
+        }
+        self.ordinals = same;
+        self
     }
 
     /// Whether the function at `ordinal` of this diff's `side` differs.
@@ -289,6 +339,17 @@ fn chained(session: &Session<'_>, index: &FunctionIndex) -> Result<Vec<(u32, u32
     Ok(match session.image()? {
         Ok((snapshot, image)) => crate::quick_refs::pe_chained_parents(snapshot, image, index),
         Err(_) => Vec::new(),
+    })
+}
+
+/// The reply when a filter's other diff names a build whose function
+/// index or features are no longer in the store.
+fn missing_build(label: &str) -> Value {
+    json!({
+        "status": "unsupported",
+        "message": format!(
+            "{label} with except_same_change compares code with that diff's other build, whose function index or features are not in the store. Run that diff again."
+        ),
     })
 }
 
@@ -410,6 +471,10 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         );
     }
     ensure!(
+        !request.except_same_change || request.except_changed_in.is_some(),
+        "except_same_change refines except_changed_in, which it needs"
+    );
+    ensure!(
         request.view == View::Pair || request.function.is_none(),
         "function is only used by the pair view"
     );
@@ -517,6 +582,37 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
                     "{label}: that diff shares no build with this one, so its functions cannot be told apart here. Record its names (view changed with names) and pass them as except_names."
                 ),
             }));
+        };
+        let differs = if label == "except_changed_in" && request.except_same_change {
+            let flip = |side: Which| match side {
+                Which::Old => Which::New,
+                Which::New => Which::Old,
+            };
+            let theirs = match flip(differs.other_side) {
+                Which::Old => &other.header.old,
+                Which::New => &other.header.new,
+            };
+            let index = match crate::function_index::load(old.root, &theirs.binary_id)? {
+                crate::function_index::Stored::Ready(index)
+                    if index.index_id() == theirs.function_index_id =>
+                {
+                    index
+                }
+                _ => return Ok(missing_build(label)),
+            };
+            let Stored::Ready(features) =
+                features::load(old.root, &theirs.binary_id, &theirs.function_index_id)?
+            else {
+                return Ok(missing_build(label));
+            };
+            let there = matcher::Resolver::new(&features, &index);
+            let here = match flip(differs.side) {
+                Which::Old => matcher::Resolver::new(&old_features, &old_index),
+                Which::New => matcher::Resolver::new(&new_features, &new_index),
+            };
+            differs.same_change(&diff, &other, &here, &there)
+        } else {
+            differs
         };
         *slot = Some(differs);
     }
@@ -1056,6 +1152,9 @@ impl Context<'_> {
         }
         if let Some(id) = &self.request.except_changed_in {
             filters["except_changed_in"] = json!(id);
+            if self.request.except_same_change {
+                filters["except_same_change"] = json!(true);
+            }
         }
         if let Some(total) = total_before {
             filters["total_before_filters"] = json!(total);

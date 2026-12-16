@@ -74,6 +74,13 @@ pub(crate) struct DiffRequest {
     /// diff_id), such as a recorded residue (our source against the
     /// shipped build). The two diffs must share a build.
     pub except_changed_in: Option<String>,
+    /// With except_changed_in: leave a row out only when its function
+    /// changed the same way there, its counterparts in the two diffs'
+    /// other builds having the same code (instructions, constants, and
+    /// references that name the same callees, imports, strings and named
+    /// data). A change not shown to be the same stays.
+    #[serde(default)]
+    pub except_same_change: bool,
     /// Leave out rows whose name on either side is one of these (names a
     /// reply with names true listed, recorded from an earlier diff). A name
     /// several functions of a build carry leaves none of them out; the
@@ -143,6 +150,7 @@ impl DiffRequest {
             detail: self.detail.as_deref().unwrap_or("brief").parse()?,
             also_changed_in: self.also_changed_in.clone(),
             except_changed_in: self.except_changed_in.clone(),
+            except_same_change: self.except_same_change,
             except_names: self.except_names.clone(),
             except_names_notes: 0,
             names: self.names,
@@ -167,6 +175,7 @@ impl DiffRequest {
                 "no_names": self.no_names,
                 "also_changed_in": self.also_changed_in,
                 "except_changed_in": self.except_changed_in,
+                "except_same_change": self.except_same_change,
                 "except_names": self.except_names,
                 "names": self.names,
                 "detail": self.detail,

@@ -1417,7 +1417,26 @@ pub fn find_function(
     if set.is_empty() {
         return;
     }
+    // An exact query that names a function as it is shown: a name told
+    // apart by its address (`name@0x...`, as a repeated local name is
+    // stored) or a stored name as pseudocode prints it (an imported
+    // mangled name, demangled).
+    let mut spelled: Vec<(u64, String)> = Vec::new();
     let mut found = set.search_names(&query.text, query.contains, query.ignore_case);
+    if found.is_empty() && !query.contains {
+        spelled = set.addresses_named(&query.text);
+        if spelled.is_empty()
+            && let Ok(Ok(index)) = session.functions(0, 1)
+        {
+            spelled = set.function_names_shown_as(&query.text, |stored| {
+                crate::decompile::callees::display_name(stored, &index.header.format)
+            });
+        }
+        found = spelled
+            .iter()
+            .map(|(address, name)| (*address, name.as_str(), true))
+            .collect();
+    }
     let mut typed = crate::types::present::signature_names(
         &set,
         &query.text,
@@ -1458,7 +1477,7 @@ pub fn find_function(
     let total = found.len() + typed.len();
     let mut matches = json!({
         "total": total,
-        "match": if relaxed { "substring_fallback" } else if query.contains { "contains" } else { "exact" },
+        "match": if relaxed { "substring_fallback" } else if query.contains { "contains" } else if !spelled.is_empty() { "as_shown" } else { "exact" },
         "rows": rows,
     });
     if total > limit {

@@ -164,3 +164,7 @@ for e in base values; do
   gcc -O2 -fPIC -shared -nostdlib -g0 -Wl,--build-id=none -Wl,-z,noseparate-code -DEDIT_$e \
     -o rodata_code_$e.so rodata_code.c
 done
+# Three builds for the residue filter (except_same_change), with gcc.
+for b in S X Y; do
+  gcc -O2 -fPIC -shared -nostdlib -g0 -Wl,--build-id=none -DBUILD_$b -o residue_$b.so residue.c
+done
