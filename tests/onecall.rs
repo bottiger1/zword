@@ -11376,3 +11376,70 @@ fn a_call_float_result_handed_on_is_returned_where_the_code_shows_a_float() {
     assert!(!left.contains("/*float*/"), "{left}");
     assert!(left.contains("return rdi + rdi * 2 + 5;"), "{left}");
 }
+
+/// `tests/fixtures/byte_merge` (see its README): a byte written over what
+/// a register held, of which nothing reads more than that byte (also
+/// through a join with a wide value), is that byte; one returned or
+/// stored whole keeps the register's other bits. From gcc, clang and cl.
+/// The readable view shows a `bool` argument written as a byte alone as
+/// that byte, saying the upper bits stay.
+#[test]
+fn a_byte_written_over_a_register_and_read_only_as_that_byte_is_that_byte() {
+    const MERGE: &str = "& 0xffffffffffffff0";
+    let texts = |file: &str| {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/byte_merge")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-byte-merge-{file}"), &bytes);
+        let store = cold.store("store");
+        move |address: &str, readable: bool| {
+            // The whole fixture lives as long as the closure: its
+            // directory goes when it is dropped.
+            let cold = &cold;
+            let mut args = vec!["decompile", cold.path.as_str(), address];
+            if readable {
+                args.push("--readable");
+            }
+            ok(&store, &args)["pseudocode"].as_str().unwrap().to_owned()
+        }
+    };
+    let gcc = texts("bytes_gcc.so");
+    let clang = texts("bytes_clang.so");
+    let cl = texts("bytes_cl.dll");
+    // gcc bt_join: `mov al, 1` over a product on one path, the product on
+    // the other, only the low byte read after the join.
+    let join = gcc("0x1120", false);
+    assert!(!join.contains(MERGE), "{join}");
+    assert!(join.contains("v1 = 1;"), "{join}");
+    // clang bt_scan and bt_across: a flag written over a call's result.
+    for address in ["0x16b0", "0x1760"] {
+        let text = clang(address, false);
+        assert!(!text.contains(MERGE), "{address}: {text}");
+    }
+    // cl bt_across: a flag in SIL over RSI's entry value.
+    let across = cl("0x180001000", false);
+    assert!(!across.contains(MERGE), "{across}");
+    // Returned or stored whole: the other bits stay.
+    for (text, address) in [
+        (gcc("0x10e0", false), "gcc bt_keep"),
+        (gcc("0x1100", false), "gcc bt_store"),
+        (clang("0x1640", false), "clang bt_keep"),
+        (clang("0x1660", false), "clang bt_store"),
+        (clang("0x1590", false), "clang bt_once"),
+        (cl("0x1800010e0", false), "cl bt_keep"),
+        (cl("0x180001220", false), "cl bt_store"),
+    ] {
+        assert!(text.contains(MERGE), "{address}: {text}");
+    }
+    // cl bt_pass: `setg dl` for a bool argument through a pointer with no
+    // prototype.
+    let pass = cl("0x1800011b0", true);
+    assert!(
+        pass.contains("/*~ low byte; upper bits of rdx kept */"),
+        "{pass}"
+    );
+    assert!(cl("0x1800011b0", false).contains("(rdx & 0xffffffffffffff00) | "));
+}
