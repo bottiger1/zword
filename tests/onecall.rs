@@ -11550,3 +11550,69 @@ fn a_scalar_returned_over_lanes_packed_code_made_is_the_whole_register() {
         }
     }
 }
+
+/// A tail the layout printed twice is printed once where inverting an
+/// early exit or dropping an arm's copy needs no `goto`; it stays twice
+/// where the rest leaves or where the code itself repeats it.
+#[test]
+fn a_tail_reached_from_two_places_is_printed_once_where_no_goto_is_needed() {
+    let texts = |file: &str| {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/shared_tails")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-shared-tails-{file}"), &bytes);
+        let store = cold.store("store");
+        move |address: &str| {
+            let cold = &cold;
+            ok(&store, &["decompile", cold.path.as_str(), address])["pseudocode"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    // Lines of the body printed more than once, braces aside.
+    let repeated = |text: &str| -> usize {
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.starts_with("//") && line.trim().len() > 2)
+            .map(str::trim)
+            .collect();
+        lines
+            .iter()
+            .filter(|line| lines.iter().filter(|other| other == line).count() > 1)
+            .count()
+    };
+    let gcc = texts("tails_gcc.so");
+    let clang = texts("tails_clang.so");
+    let cl = texts("tails_cl.dll");
+    // tl_invert and tl_arm: clang and cl lay the tail out once and jump to
+    // it; it is printed once.
+    for (compiler, text) in [
+        ("clang", clang("0x17d0")),
+        ("clang", clang("0x1850")),
+        ("cl", cl("0x1800010e0")),
+        ("cl", cl("0x180001060")),
+    ] {
+        assert_eq!(repeated(&text), 0, "{compiler}: {text}");
+    }
+    let invert = clang("0x17d0");
+    assert!(invert.contains("if ((uint32_t)busy(?) == 0) {"), "{invert}");
+    // gcc writes the tail twice in the code itself: both copies stay.
+    for text in [gcc("0x1150"), gcc("0x11f0")] {
+        assert!(repeated(&text) >= 3, "{text}");
+    }
+    // jn_dot: the tail the layout printed in three places, once.
+    let dot = texts("join_gcc.so")("0x1000");
+    assert_eq!(repeated(&dot), 0, "{dot}");
+    assert!(dot.contains("} else {"), "{dot}");
+    // tl_leaves: the rest returns 5 on a path of its own.
+    let leaves = gcc("0x1270");
+    assert!(leaves.contains("return /*?*/ 5;"), "{leaves}");
+    assert!(repeated(&leaves) >= 4, "{leaves}");
+    // tl_repeated: two copies in the code itself.
+    let code = gcc("0x1310");
+    assert!(repeated(&code) >= 2, "{code}");
+}
