@@ -41,7 +41,14 @@ fn repeated_tail_copies_become_jumps_to_the_least_nested_one() {
     nodes.extend(tail_copy());
     let mut used = vec![false; 8];
     let copied = vec![false; 8];
-    let merged = merge_tails(&mut nodes, &mut used, &[false; 8], &copied, &mut Vec::new());
+    let merged = merge_tails(
+        &mut nodes,
+        &mut used,
+        &[false; 8],
+        &copied,
+        &mut Vec::new(),
+        &mut Chains::new(&|_| false),
+    );
     assert_eq!(merged, 2);
     assert!(used[5]);
     // The top-level copy is kept with its label; both arms jump to it.
@@ -83,7 +90,8 @@ fn short_tails_and_copies_that_fall_through_stay() {
             &mut used,
             &[false; 8],
             &[false; 8],
-            &mut Vec::new()
+            &mut Vec::new(),
+            &mut Chains::new(&|_| false),
         ),
         0
     );
@@ -97,7 +105,79 @@ fn short_tails_and_copies_that_fall_through_stay() {
             &mut used,
             &[false; 8],
             &[false; 8],
-            &mut Vec::new()
+            &mut Vec::new(),
+            &mut Chains::new(&|_| false),
+        ),
+        0
+    );
+}
+
+#[test]
+fn a_short_tail_printed_three_times_is_a_cleanup_chain() {
+    // Two lines, three copies apart from one another: one label, two
+    // jumps, a line saved.
+    let short = vec![Node::Label(5), effect(1), Node::Exit { block: 5 }];
+    let mut nodes = vec![
+        branch(0, 10, short.clone()),
+        effect(20),
+        branch(1, 11, short.clone()),
+        effect(21),
+    ];
+    nodes.extend(short.clone());
+    let mut used = vec![false; 8];
+    let merged = merge_tails(
+        &mut nodes,
+        &mut used,
+        &[false; 8],
+        &[false; 8],
+        &mut Vec::new(),
+        &mut Chains::new(&|_| false),
+    );
+    assert_eq!(merged, 2);
+    assert!(used[5]);
+    assert_eq!(&nodes[4..], &short[..]);
+    // A value and the exit that returns it print as one line
+    // (`return f(x);`), as does a check the text leaves out before an exit.
+    for one_line in [
+        vec![
+            Node::Label(5),
+            Node::Stmt(Stmt::Assign { var: 0, value: 1 }),
+            Node::Exit { block: 5 },
+        ],
+        vec![Node::Label(5), effect(30), Node::Exit { block: 5 }],
+    ] {
+        let mut nodes = vec![
+            branch(0, 10, one_line.clone()),
+            effect(20),
+            branch(1, 11, one_line.clone()),
+            effect(21),
+        ];
+        nodes.extend(one_line);
+        let mut used = vec![false; 8];
+        assert_eq!(
+            merge_tails(
+                &mut nodes,
+                &mut used,
+                &[false; 8],
+                &[false; 8],
+                &mut Vec::new(),
+                &mut Chains::new(&|value| value == 30),
+            ),
+            0
+        );
+    }
+    // Two copies only: each is read more easily than a jump.
+    let mut nodes = vec![branch(0, 10, short.clone()), effect(20)];
+    nodes.extend(short);
+    let mut used = vec![false; 8];
+    assert_eq!(
+        merge_tails(
+            &mut nodes,
+            &mut used,
+            &[false; 8],
+            &[false; 8],
+            &mut Vec::new(),
+            &mut Chains::new(&|_| false),
         ),
         0
     );
@@ -114,7 +194,8 @@ fn arms_printed_as_one_condition_are_not_replaced() {
             &mut used,
             &[false; 8],
             &[false; 8],
-            &mut Vec::new()
+            &mut Vec::new(),
+            &mut Chains::new(&|_| false),
         ),
         0
     );

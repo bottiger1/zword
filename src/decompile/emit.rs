@@ -346,6 +346,10 @@ pub struct Tree {
     /// Jump table bytes the switches of the tree take as the image's
     /// read-only memory, by address.
     pub image: Vec<(u64, u8)>,
+    /// Whether cleanup-chain merges or inverted tails
+    /// (`structure_merge::Chains`, `tail_inversion`) would change this
+    /// tree, made without them.
+    would_shorten: bool,
 }
 
 impl Tree {
@@ -7105,12 +7109,46 @@ fn build_inner(
     let prepared = prepare_layout(
         function, calls, convention, switches, budget, readable, cycles, declared,
     )?;
-    let layout = |extended: bool, unshared: &[bool], fired: &mut bool| {
-        build_layout(
-            function, calls, switches, &prepared, readable, structured, declared, extended,
-            unshared, fired,
-        )
+    let prepared = &prepared;
+    let layout = |shorten: bool| {
+        move |extended: bool, unshared: &[bool], fired: &mut bool| {
+            build_layout(
+                function, calls, switches, prepared, readable, structured, declared, extended,
+                unshared, fired, shorten,
+            )
+        }
     };
+    // The layout is chosen as it is without the shortening passes; they
+    // then run on the layout chosen.
+    let (plain, (extended, unshared)) = choose_layout(function, structured, layout(false))?;
+    if !plain.would_shorten {
+        return Ok(plain);
+    }
+    let Ok((tree, _)) = layout(true)(extended, &unshared, &mut false) else {
+        return Ok(plain);
+    };
+    let tree = finish(function, tree, structured);
+    // Cleanup-chain merges and inverted tails stay only where the finished
+    // text is shorter, by at least a line for each jump they add: either
+    // can keep a later pass from joining arms (`or_chains`) or folding a
+    // jump that the copies let it join or fold.
+    let lines = |tree: &Tree| i64::from(super::structure_merge::cost(&tree.nodes));
+    let added = i64::from(tree.stats.gotos) - i64::from(plain.stats.gotos);
+    if lines(&plain) - lines(&tree) >= added.max(1) {
+        Ok(tree)
+    } else {
+        Ok(plain)
+    }
+}
+
+/// The layout [`build_inner`] chooses among those `layout` makes,
+/// finished, and how to make it again: whether it is the extended layout,
+/// and the tails it leaves copied.
+fn choose_layout(
+    function: &Function,
+    structured: bool,
+    layout: impl Fn(bool, &[bool], &mut bool) -> Result<(Tree, Vec<bool>), EmitError>,
+) -> Result<(Tree, (bool, Vec<bool>)), EmitError> {
     let mut fired = false;
     let joined = layout(true, &[], &mut fired);
     let (base, extended) = if !fired && joined.is_ok() {
@@ -7126,14 +7164,14 @@ fn build_inner(
         }
     };
     let (base, copies) = base?;
-    let tree = if !structured || !copies.contains(&true) {
-        base
+    let (tree, unshared) = if !structured || !copies.contains(&true) {
+        (base, Vec::new())
     } else {
         shared_layout(base, copies, |unshared| {
             layout(extended, unshared, &mut false)
         })
     };
-    Ok(finish(function, tree, structured))
+    Ok((finish(function, tree, structured), (extended, unshared)))
 }
 
 /// The chosen layout with the forward jumps the readable-structure layer
@@ -7204,7 +7242,7 @@ fn shared_layout(
     base: Tree,
     mut unshared: Vec<bool>,
     layout: impl Fn(&[bool]) -> Result<(Tree, Vec<bool>), EmitError>,
-) -> Tree {
+) -> (Tree, Vec<bool>) {
     let lines = super::structure_merge::cost(&base.nodes);
     for _ in 0..MAX_SHARING_ROUNDS {
         let Ok((tree, _)) = layout(&unshared) else {
@@ -7221,7 +7259,7 @@ fn shared_layout(
             if tree.stats.gotos <= base.stats.gotos
                 && super::structure_merge::cost(&tree.nodes) < lines
             {
-                return tree;
+                return (tree, unshared);
             }
             break;
         }
@@ -7229,7 +7267,7 @@ fn shared_layout(
             break;
         }
     }
-    base
+    (base, Vec::new())
 }
 
 /// What every layout of one function shares: the graph, the plan of each
@@ -7295,6 +7333,7 @@ fn build_layout(
     extended: bool,
     unshared: &[bool],
     fired: &mut bool,
+    shorten: bool,
 ) -> Result<(Tree, Vec<bool>), EmitError> {
     let mut budget = prepared.budget.clone();
     let mut graph = prepared.graph.clone();
@@ -7473,6 +7512,39 @@ fn build_layout(
     let mut label_used = builder.label_used;
     let mut stats = builder.stats;
     let mut goto_causes = builder.goto_causes;
+    let silent = |value: ValueId| {
+        // A stack-cookie check, which the text leaves out (`condense`).
+        matches!(function.value(value).op, Op::Call(_))
+            && calls.of_value(value).is_some_and(|call| call.keeps_result)
+    };
+    let mut chains = super::structure_merge::Chains::new(&silent);
+    chains.enabled = shorten;
+    // Without the shortening passes, whether they would change anything:
+    // run on a copy.
+    let would_shorten = !shorten && {
+        let mut nodes = nodes.clone();
+        let mut label_used = label_used.clone();
+        let mut chains = super::structure_merge::Chains::new(&silent);
+        if structured {
+            super::structure_merge::merge_tails(
+                &mut nodes,
+                &mut label_used,
+                &builder.tail,
+                &builder.copied,
+                &mut goto_causes.clone(),
+                &mut chains,
+            );
+        }
+        let before = super::structure_merge::cost(&nodes);
+        super::tail_inversion::invert_shared_tails(
+            function,
+            &builder.plan.kind,
+            &mut nodes,
+            &label_used,
+            &silent,
+        );
+        chains.gotos > 0 || super::structure_merge::cost(&nodes) < before
+    };
     if structured {
         let merged = super::structure_merge::merge_tails(
             &mut nodes,
@@ -7480,6 +7552,7 @@ fn build_layout(
             &builder.tail,
             &builder.copied,
             &mut goto_causes,
+            &mut chains,
         );
         // A label an indirect jump may reach stays named.
         let kept = indirect_targets(function);
@@ -7487,6 +7560,15 @@ fn build_layout(
             super::structure_merge::fold_forward_jumps(&mut nodes, &mut label_used, &kept, false);
         stats.gotos = (stats.gotos + merged).saturating_sub(folded);
         stats.merged_tails += merged;
+    }
+    if shorten {
+        super::tail_inversion::invert_shared_tails(
+            function,
+            &builder.plan.kind,
+            &mut nodes,
+            &label_used,
+            &silent,
+        );
     }
     super::condense_layout::guard_clauses(function, &mut nodes, &label_used);
     let mut for_loops = Vec::new();
@@ -7553,6 +7635,7 @@ fn build_layout(
         homes: builder.plan.homes,
         variadic: builder.plan.variadic,
         stats,
+        would_shorten,
     };
     Ok((tree, tail_copies))
 }

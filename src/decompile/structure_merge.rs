@@ -13,13 +13,19 @@
 //! copy is replaced by `goto` to it. The text then holds the tail once, as
 //! Ghidra prints a shared exit, and the jump runs exactly what the copy did.
 //!
+//! A tail of at least `MIN_MERGED_COST` lines is shared where each jump
+//! saves `MIN_SAVING_PER_GOTO` lines; one printed three times or more (a
+//! cleanup chain) where it prints at least `MIN_CHAIN_COST` lines (no
+//! check the text leaves out, no value its exit returns) and sharing
+//! it saves any.
+//!
 //! A copy is not replaced when it holds a label some jump names, the
 //! landing of an indirect jump, or a `break` or `continue` that leaves it
 //! (whose meaning depends on where it stands), or when it is the arm of one
 //! of two consecutive `if`s the text prints as one `if (a || b)`.
 
 use super::emit::{Node, Stmt};
-use super::hir::BlockId;
+use super::hir::{BlockId, ValueId};
 
 /// Set on the block of the label the layout puts at the start of each
 /// copied block (`emit::Builder::duplicate_to`, `copy_region`), so that it
@@ -31,6 +37,12 @@ pub(crate) const COPY_MARK: BlockId = 1 << 31;
 /// jumps: a shorter one costs about as many lines as the `goto` and the
 /// label do.
 const MIN_MERGED_COST: u32 = 4;
+/// The same for a tail printed three times or more: a cleanup chain, which
+/// C code writes once behind a label (`goto fail;`) as often as it repeats
+/// it.
+const MIN_CHAIN_COST: u32 = 2;
+/// Copies of a tail, the kept one included, that make a cleanup chain.
+const MIN_CHAIN_COPIES: usize = 3;
 /// Jumps of the layout above which a function's tails are not merged.
 const MAX_LAYOUT_GOTOS: u32 = 16;
 /// Lines each `goto` of a merge must save: a jump the reader follows is
@@ -74,6 +86,7 @@ pub(crate) fn merge_tails(
     tail: &[bool],
     copied: &[bool],
     causes: &mut Vec<(BlockId, BlockId, super::emit::GotoCause)>,
+    chains: &mut Chains,
 ) -> u32 {
     // A copy's label: dropped where a jump of the layout names the block
     // (that label stands where the block is laid out), kept unnamed
@@ -102,9 +115,14 @@ pub(crate) fn merge_tails(
             &mut sites,
             &mut order,
         );
-        let Some((keep, replaced)) = best_group(nodes, &sites) else {
+        let Some((keep, replaced, chain)) =
+            best_group(nodes, &sites, chains.enabled.then_some(chains.silent))
+        else {
             break;
         };
+        if chain {
+            chains.gotos += replaced.len() as u32;
+        }
         let block = sites[keep].block;
         // Every other replaced copy becomes a jump to the kept one; later
         // positions in a list first, so earlier indexes stay valid.
@@ -1017,7 +1035,7 @@ fn collect(
                     && (named || !names_labels(rest, label_used))
                 {
                     let cost = cost(rest);
-                    if cost >= MIN_MERGED_COST {
+                    if cost >= MIN_CHAIN_COST {
                         sites.push(Site {
                             path: path.clone(),
                             index,
@@ -1217,8 +1235,14 @@ fn same_arm(a: &[Node], b: &[Node]) -> bool {
 }
 
 /// The site whose copies save the most lines, and the copies to replace.
-fn best_group(nodes: &[Node], sites: &[Site]) -> Option<(usize, Vec<usize>)> {
-    let mut best: Option<(i64, usize, Vec<usize>)> = None;
+/// The group of copies whose merge saves the most lines: the copy kept,
+/// those replaced, and whether only the cleanup-chain rule allows it.
+fn best_group(
+    nodes: &[Node],
+    sites: &[Site],
+    silent: Option<&Silent>,
+) -> Option<(usize, Vec<usize>, bool)> {
+    let mut best: Option<(i64, usize, Vec<usize>, bool)> = None;
     let mut grouped = vec![false; sites.len()];
     for first in 0..sites.len() {
         if grouped[first] {
@@ -1273,28 +1297,34 @@ fn best_group(nodes: &[Node], sites: &[Site]) -> Option<(usize, Vec<usize>)> {
         let label = i64::from(!sites[keep].named);
         let saving = disjoint.len() as i64 * (cost - 1) - label;
         // A new label is printed for two jumps at least: one copy is
-        // read more easily twice than jumped to once.
-        if saving <= 0
-            || (label > 0 && disjoint.len() < 2)
-            || cost < i64::from(MIN_MERGED_COST)
-            || saving < MIN_SAVING_PER_GOTO * disjoint.len() as i64
-        {
+        // read more easily twice than jumped to once. A cleanup chain is
+        // shared however short its tail, where that saves printed lines
+        // (an exit's value and a check the text leaves out are no lines).
+        let chain = silent.is_some_and(|silent| {
+            let printed = i64::from(printed_cost(&rest[1..], silent));
+            disjoint.len() + 1 >= MIN_CHAIN_COPIES
+                && printed >= i64::from(MIN_CHAIN_COST)
+                && disjoint.len() as i64 * (printed - 1) - label > 0
+        });
+        let long = cost >= i64::from(MIN_MERGED_COST)
+            && saving >= MIN_SAVING_PER_GOTO * disjoint.len() as i64;
+        if saving <= 0 || (label > 0 && disjoint.len() < 2) || !(chain || long) {
             continue;
         }
         if best
             .as_ref()
             .is_none_or(|(best_saving, ..)| saving > *best_saving)
         {
-            best = Some((saving, keep, disjoint));
+            best = Some((saving, keep, disjoint, !long));
         }
     }
-    best.map(|(_, keep, replaced)| (keep, replaced))
+    best.map(|(_, keep, replaced, chain)| (keep, replaced, chain))
 }
 
 /// Whether two node lists run the same: equal once the labels and memory
 /// joins are left out (a label only names a place; a memory join prints
 /// nothing and changes no state, it only names the memory there).
-fn same_code(a: &[Node], b: &[Node]) -> bool {
+pub(crate) fn same_code(a: &[Node], b: &[Node]) -> bool {
     let kept = |node: &&Node| !matches!(node, Node::Label(_) | Node::Stmt(Stmt::MemJoin { .. }));
     let mut a = a.iter().filter(kept);
     let mut b = b.iter().filter(kept);
@@ -1534,7 +1564,7 @@ fn for_each_list(node: &mut Node, mut visit: impl FnMut(usize, &mut Vec<Node>)) 
 
 /// Whether control never runs past the end of a node list (as
 /// `emit::never_falls_through`).
-fn never_falls_through(nodes: &[Node]) -> bool {
+pub(crate) fn never_falls_through(nodes: &[Node]) -> bool {
     let last = nodes.iter().rev().find(|node| {
         !matches!(
             node,
@@ -1580,7 +1610,7 @@ fn escapes(nodes: &[Node], loops: usize) -> bool {
 }
 
 /// Whether a list holds a label some jump names.
-fn names_labels(nodes: &[Node], label_used: &[bool]) -> bool {
+pub(crate) fn names_labels(nodes: &[Node], label_used: &[bool]) -> bool {
     nodes.iter().any(|node| match node {
         Node::Label(block) => {
             *block & COPY_MARK == 0 && label_used.get(*block as usize).copied().unwrap_or(true)
@@ -1615,6 +1645,55 @@ pub(crate) fn cost(nodes: &[Node]) -> u32 {
             _ => 1,
         })
         .sum()
+}
+
+/// Whether an effect prints nothing (a stack-cookie check the text leaves
+/// out).
+pub(crate) type Silent<'a> = dyn Fn(ValueId) -> bool + 'a;
+
+/// The cleanup-chain merges of one tree: whether they apply, what decides
+/// them, and the jumps they made.
+pub(crate) struct Chains<'a> {
+    /// Whether the cleanup-chain rule applies at all.
+    pub enabled: bool,
+    pub silent: &'a Silent<'a>,
+    pub gotos: u32,
+}
+
+impl<'a> Chains<'a> {
+    pub(crate) fn new(silent: &'a Silent<'a>) -> Self {
+        Self {
+            enabled: true,
+            silent,
+            gotos: 0,
+        }
+    }
+}
+
+/// The lines a tail prints, as far as the layout can tell: [`cost`] less
+/// the effects that print nothing, and less the statement whose value the
+/// exit after it returns (`v1 = f(x); return v1;` prints as
+/// `return f(x);`), which is counted as folded into it.
+pub(crate) fn printed_cost(nodes: &[Node], silent: &Silent) -> u32 {
+    let shown = |node: &&Node| match node {
+        Node::Label(_) | Node::Stmt(Stmt::MemJoin { .. } | Stmt::HiddenSave { .. }) => false,
+        Node::Stmt(Stmt::Effect { value, .. }) => !silent(*value),
+        _ => true,
+    };
+    let lines: Vec<&Node> = nodes.iter().filter(shown).collect();
+    let folded = match lines.as_slice() {
+        [.., Node::Stmt(statement), Node::Exit { .. }] => match statement {
+            Stmt::Assign { .. } | Stmt::Copy { .. } | Stmt::Move { .. } => 1,
+            Stmt::Effect { binds, .. } => u32::from(!binds.is_empty()),
+            _ => 0,
+        },
+        _ => 0,
+    };
+    lines
+        .iter()
+        .map(|node| cost(std::slice::from_ref(*node)))
+        .sum::<u32>()
+        .saturating_sub(folded)
 }
 
 #[cfg(test)]
