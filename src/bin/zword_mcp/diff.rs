@@ -79,8 +79,10 @@ pub(crate) struct DiffRequest {
     /// other builds having the same code: instructions, constants, and
     /// references to the same strings, imports (library and name), and
     /// callees and named data whose names are unique in each build (a
-    /// callee with the same code of its own as well). A change not shown
-    /// to be the same stays.
+    /// callee with the same code of its own as well, one level deep: what
+    /// the callee calls or reads in turn is not compared, and a change there
+    /// shows on that callee's own row). A change not shown to be the same
+    /// stays.
     #[serde(default)]
     pub except_same_change: bool,
     /// Leave out rows whose name on either side is one of these (names a

@@ -909,7 +909,9 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
     /// A function a reference names, by what proves it the same in every
     /// build: its observed name, when that names this function alone in
     /// its build, with its own instructions and constants (the code of
-    /// one name in another unit is other code). `None` otherwise.
+    /// one name in another unit is other code). `None` otherwise. One
+    /// level deep: what the callee calls or reads in turn is not compared;
+    /// a change there is the callee's own, on its own row.
     fn callee(&self, ordinal: u32) -> Option<u64> {
         let resolver = self.resolver;
         let name = observed_name(resolver.index, ordinal as usize)?;
