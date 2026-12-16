@@ -416,7 +416,10 @@ fn resembling(lines: &[String]) -> Vec<(String, String, Declared)> {
 /// The call of `line` whose name ends before `open`, its arguments past
 /// the `parameters` a prototype declares moved into a comment
 /// (`f(a, b /*~ c, d */)`). `None` where there is no call, no argument
-/// past them, or one that cannot move into a comment.
+/// past them, or one that cannot move into a comment. Nor where one past
+/// them is a value an XMM register passes (`/*double*/ v1`): System V
+/// lists those after the integer ones, so a spurious integer argument
+/// would push a real one past the count.
 fn trimmed_call(line: &str, open: usize, parameters: usize) -> Option<String> {
     if line.as_bytes().get(open) != Some(&b'(') {
         return None;
@@ -425,6 +428,12 @@ fn trimmed_call(line: &str, open: usize, parameters: usize) -> Option<String> {
     let close = closing(line, open, &ranges)?;
     let shown = arguments(line, open, close, &ranges);
     if shown.len() <= parameters || shown.iter().any(|argument| argument.is_empty()) {
+        return None;
+    }
+    if shown[parameters..]
+        .iter()
+        .any(|argument| xmm_passed(argument))
+    {
         return None;
     }
     let past: Vec<String> = shown[parameters..]
@@ -442,6 +451,23 @@ fn trimmed_call(line: &str, open: usize, parameters: usize) -> Option<String> {
         past.join(", "),
         &line[close..]
     ))
+}
+
+/// Whether a call's argument is one an XMM register passes: the text
+/// labels it `/*float*/`, `/*double*/` or with the register's name.
+fn xmm_passed(argument: &str) -> bool {
+    let Some(label) = argument
+        .trim_start()
+        .strip_prefix("/*")
+        .and_then(|rest| rest.split_once("*/"))
+        .map(|(label, _)| label)
+    else {
+        return false;
+    };
+    matches!(label, "float" | "double")
+        || label
+            .strip_prefix("xmm")
+            .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Name the callees [`resembling`] lists, `name/*~*/`, in the code of

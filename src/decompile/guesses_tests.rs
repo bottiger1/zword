@@ -322,6 +322,32 @@ fn a_named_callee_s_calls_show_at_most_its_prototype_s_arguments() {
 }
 
 #[test]
+fn a_named_callee_s_call_keeps_a_floating_point_argument_past_its_count() {
+    // System V lists XMM arguments after the integer ones: with a spurious
+    // integer argument shown, the real double would fall past the count.
+    let (text, guesses) = readable(
+        "// assumes: callees whose code resembles library code without an exact match (not \
+         named): sub_10 ~ lsx_scale (set lib, prototype: 2 parameters)\n\
+         void f(uint64_t *rdi, uint64_t rsi, uint64_t rdx) {\n\
+         \x20   sub_10(rdi, rsi, /*double*/ g_8);\n\
+         \x20   sub_10(rdi, rsi, /*xmm1*/ rdx);\n\
+         \x20   sub_10(rdi, rsi, rdx);\n\
+         }",
+    );
+    assert_eq!(guesses.count(Candidate::LibraryName), 1);
+    assert_eq!(
+        text.lines().skip(2).collect::<Vec<_>>(),
+        [
+            "void f(uint64_t *rdi, uint64_t rsi, uint64_t rdx) {",
+            "    lsx_scale/*~*/(rdi, rsi, /*double*/ g_8);",
+            "    lsx_scale/*~*/(rdi, rsi, /*xmm1*/ rdx);",
+            "    lsx_scale/*~*/(rdi, rsi /*~ rdx */);",
+            "}",
+        ]
+    );
+}
+
+#[test]
 fn an_inferred_void_return_comments_out_its_value_without_the_notes() {
     // The value's address note cannot stand inside the guess's comment:
     // it is left out. Before, the value stayed, returned from a `void`

@@ -123,7 +123,8 @@ fn full_strength(row: &crate::libsig::matcher::MatchRow) -> bool {
 /// Library names a binary's applied signatures suggest for starts no
 /// table names, without an exact match, each with the evidence text the
 /// default view prints:
-/// - a [`full_strength`] row whose name has a declared prototype:
+/// - a [`full_strength`] row whose name, and each of its aliases, has
+///   the same declared prototype ([`row_prototype`]):
 ///   `name (set S, prototype: N parameters)`, which the readable view
 ///   names (`guesses`); `prototype` gives that part for a raw name;
 /// - any other tentative row: `possibly name (set S)`, a candidate only;
@@ -137,7 +138,9 @@ fn evidence_rows<'a>(
         let mut declared = None;
         let mut text = match names.as_slice() {
             [name] if row.tentative => {
-                declared = full_strength(row).then(|| prototype(name)).flatten();
+                declared = full_strength(row)
+                    .then(|| row_prototype(name, row, prototype))
+                    .flatten();
                 if declared.is_some() {
                     c_identifier(name)
                 } else {
@@ -157,6 +160,22 @@ fn evidence_rows<'a>(
             },
         ))
     })
+}
+
+/// The `prototype:` part of [`evidence_rows`] for a row named `name`:
+/// `prototype`'s, when every alias of the row (another name for the same
+/// code) declares the same; otherwise none, since the code may be the
+/// alias's, with its count.
+fn row_prototype(
+    name: &str,
+    row: &crate::libsig::matcher::MatchRow,
+    prototype: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let declared = prototype(name)?;
+    row.aliases
+        .iter()
+        .all(|alias| prototype(alias).as_ref() == Some(&declared))
+        .then_some(declared)
 }
 
 /// The `prototype:` part of [`evidence_rows`] for a calls-level

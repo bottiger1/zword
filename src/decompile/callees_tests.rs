@@ -1184,3 +1184,41 @@ fn list_identified_routines() {
         println!("libid {id} total {}", names.identified().len());
     }
 }
+
+#[test]
+fn a_resembling_row_takes_a_prototype_only_when_its_aliases_declare_the_same() {
+    let row = |aliases: &[&str]| -> crate::libsig::matcher::MatchRow {
+        serde_json::from_value(serde_json::json!({
+            "address": "0x10", "status": "matched", "name": "lsx_fill",
+            "aliases": aliases, "confidence": "high", "score": 0,
+            "solid_bytes": 0, "length": 0,
+            "references": {"recorded": 1, "confirmed": 1, "unknown": 0},
+            "set": "lib", "version": "1", "set_id": "lib", "shown": false,
+            "tentative": true,
+        }))
+        .unwrap()
+    };
+    let prototype = |name: &str| match name {
+        "lsx_fill" | "lsx_fill_same" => Some("3 parameters".to_owned()),
+        "lsx_fill_two" => Some("2 parameters".to_owned()),
+        _ => None,
+    };
+    assert_eq!(
+        row_prototype("lsx_fill", &row(&[]), &prototype).as_deref(),
+        Some("3 parameters")
+    );
+    assert_eq!(
+        row_prototype("lsx_fill", &row(&["lsx_fill_same"]), &prototype).as_deref(),
+        Some("3 parameters")
+    );
+    // The code may be the alias's, which takes another count, or one no
+    // prototype states: none is applied.
+    assert_eq!(
+        row_prototype("lsx_fill", &row(&["lsx_fill_two"]), &prototype),
+        None
+    );
+    assert_eq!(
+        row_prototype("lsx_fill", &row(&["lsx_fill_raw"]), &prototype),
+        None
+    );
+}
