@@ -513,7 +513,7 @@ fn a_virtual_call_s_table_pointer_is_no_argument_as_a_guess() {
          \x20   return v2;\n\
          }",
     );
-    assert_eq!(guesses.count(Candidate::TablePointer), 5);
+    assert_eq!(guesses.count(Candidate::TablePointer), 4);
     assert_eq!(
         text.lines().skip(2).collect::<Vec<_>>(),
         [
@@ -523,7 +523,9 @@ fn a_virtual_call_s_table_pointer_is_no_argument_as_a_guess() {
             "    (*v1[3])(rcx, 3, 7 /*~ not passed: table pointer v1, ? */) /* arguments inferred */;",
             "    (*v1[1])(rcx /*~ not passed: table pointer v1, r8 */) /* arguments inferred */;",
             "    uint64_t *v3 = *(uint64_t **)(r8[0x21]);",
-            "    (*v3[0x13])(r8[0x21], 0xc80, r8 /*~ not passed: table pointer v3 */) /* arguments inferred */;",
+            // An object read from memory may be read again after a store
+            // or call changes it: the same text need not be the same object.
+            "    (*v3[0x13])(r8[0x21], 0xc80, r8, v3) /* arguments inferred */;",
             // Not the object the table was read from; no object before it.
             "    (*v3[4])(r8, v3) /* arguments inferred */;",
             // A call of the table itself, not through one of its slots.
@@ -539,7 +541,7 @@ fn a_virtual_call_s_table_pointer_is_no_argument_as_a_guess() {
         ]
     );
     assert!(
-        text.lines().nth(1).unwrap().contains("table pointer 5"),
+        text.lines().nth(1).unwrap().contains("table pointer 4"),
         "{text}"
     );
 }

@@ -3750,22 +3750,27 @@ fn the_readable_view_takes_a_virtual_call_s_table_pointer_as_no_argument() {
         ok(&store, &args)["pseudocode"].as_str().unwrap().to_owned()
     };
     // Slot 0, nothing after the table.
-    let run = text("0x180001050", true);
+    let run = text("0x180001090", true);
     assert!(
         run.contains("(**v1)(rcx /*~ not passed: table pointer v1 */)"),
         "{run}"
     );
     // `t->stop(o, t, k)`: R8 set for the call from RDX's entry value; the
     // table stays an argument, and the default text is the readable one.
-    let stop = text("0x180001070", true);
+    let stop = text("0x1800010b0", true);
     assert!(stop.contains("(*v1[1])(rcx, v1, rdx)"), "{stop}");
     assert!(!stop.contains("table pointer"), "{stop}");
     assert!(
-        text("0x180001070", false).contains("(*v1[1])(rcx, v1, rdx)"),
+        text("0x1800010b0", false).contains("(*v1[1])(rcx, v1, rdx)"),
         "default"
     );
     let ops_loop = text("0x180001000", true);
     assert!(!ops_loop.contains("table pointer"), "{ops_loop}");
+    // The object read again from memory after a call that may change it:
+    // the table need not be the object's it passes, so no guess.
+    let reread = text("0x180001050", true);
+    assert!(reread.contains("(**v1)(*rcx, v1)"), "{reread}");
+    assert!(!reread.contains("table pointer"), "{reread}");
 }
 
 #[test]

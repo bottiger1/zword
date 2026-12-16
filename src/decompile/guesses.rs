@@ -573,7 +573,15 @@ fn loaded_tables(lines: &[String]) -> Vec<(String, String)> {
             }
             _ => object,
         };
-        if table.is_empty() || !table.bytes().all(ident_byte) || object.contains("/*") {
+        // The object is a plain register or variable: one read from
+        // memory (`h->o`, `r8[0x21]`) may be read again after a store or
+        // call that changes it, so the same text need not be the same
+        // object.
+        let object = object.trim();
+        let plain = |name: &str| {
+            !name.is_empty() && name.bytes().all(ident_byte) && !name.as_bytes()[0].is_ascii_digit()
+        };
+        if !plain(table) || !plain(object) {
             continue;
         }
         out.push((table.to_owned(), object.trim().to_owned()));

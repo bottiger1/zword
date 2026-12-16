@@ -10,7 +10,7 @@ image is never run.
 | File | From | SHA-256 |
 |---|---|---|
 | `vtab.dll` | `vtab.c`, `zig cc -target x86_64-windows-gnu -O2 -fomit-frame-pointer`, stripped | `79c25edbda476f79cfd59268ec372da3523fa935fda6b88887f402091090667d` |
-| `ops.dll` | `ops.c`, `build_msvc.sh`: cl 19.50 `/O2 /GS- /Brepro`, link `/DLL /NOENTRY /NODEFAULTLIB /Brepro` (reproducible) | `6cf1126d34fc13571ef3abe83116770f7d4ed9c7c2fdeefa9e5ae23deea61d76` |
+| `ops.dll` | `ops.c`, `build_msvc.sh`: cl 19.50 `/O2 /GS- /Brepro`, link `/DLL /NOENTRY /NODEFAULTLIB /Brepro` (reproducible) | `2ed7657eac032bb554e519230571e978238276e654c95d2cfb9203fc2ab59a07` |
 
 | Function | Address | Code |
 |---|---|---|
@@ -26,5 +26,6 @@ call's scratch use):
 | Function | Address | Code |
 |---|---|---|
 | `op_loop` | 0x180001000 | reads the table once, then calls through it in a loop with R8 set and the object read again each time |
-| `op_run` | 0x180001050 | `mov rax, [rcx]; mov rdx, rax; call [rax]`: slot 0, nothing after the table |
-| `op_stop` | 0x180001070 | `mov r8d, edx; mov rdx, rax; call [rax + 8]`: R8 set for the call, so the table is an argument |
+| `op_reread` | 0x180001050 | reads the table through a holder, calls a hook, then passes the object read from the holder again: may not be the object the table came from, so no guess |
+| `op_run` | 0x180001090 | `mov rax, [rcx]; mov rdx, rax; call [rax]`: slot 0, nothing after the table |
+| `op_stop` | 0x1800010b0 | `mov r8d, edx; mov rdx, rax; call [rax + 8]`: R8 set for the call, so the table is an argument |

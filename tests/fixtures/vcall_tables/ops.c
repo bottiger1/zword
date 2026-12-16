@@ -38,4 +38,18 @@ EXPORT long op_loop(struct obj **v, int n) {
     return s;
 }
 
+struct holder {
+    struct obj *o;
+};
+
+void (*volatile op_hook)(void);
+
+/* The object read again from memory after a call that may change it:
+ * the table need not be the object's that the call passes. */
+EXPORT long op_reread(struct holder *h) {
+    const struct ops *t = h->o->ops;
+    op_hook();
+    return t->run(h->o, t);
+}
+
 int _fltused = 0;
