@@ -2116,6 +2116,7 @@ fn unknown_float_passthroughs(
     let mut flagged = Vec::new();
     let mut unshown = Vec::new();
     let mut integers_unshown = Vec::new();
+    let mut undecided: Vec<(super::origin::InsnIx, u8)> = Vec::new();
     for (block, position, site, call) in &sites {
         let Some(convention) = call.convention else {
             continue;
@@ -2252,11 +2253,13 @@ fn unknown_float_passthroughs(
             {
                 true
             }
+            // Every position is checked (no `any`): each undecided one is
+            // shown as `?`.
             CallConvention::MicrosoftX64 => integers
                 .iter()
                 .enumerate()
                 .take(call.args.len().min(4))
-                .any(|(index, root)| {
+                .map(|(index, root)| {
                     let Some(int) = var_of(root) else {
                         return false;
                     };
@@ -2287,13 +2290,18 @@ fn unknown_float_passthroughs(
                     };
                     // What the register holds is no evidence that the
                     // caller set it for this call (`undecided_integer`).
-                    shows(int)
+                    let found = shows(int)
                         && float_kept
                         && own_unused()
                         && undecided_integer(
                             function, site, &sites, *block, *position, int, value, index, &reaching,
-                        )
-                }),
+                        );
+                    if found {
+                        undecided.push((call.instruction, 1 << index));
+                    }
+                    found
+                })
+                .fold(false, |any, found| any | found),
             CallConvention::SysvAmd64 => {
                 let kept = var_of("xmm0").is_none_or(|xmm0| {
                     at_call(xmm0).is_none_or(|value| {
@@ -2341,6 +2349,10 @@ fn unknown_float_passthroughs(
     for call in &mut table.calls {
         call.float_unshown = unshown.contains(&call.instruction);
         call.integer_unshown = integers_unshown.contains(&call.instruction);
+        call.undecided_positions = undecided
+            .iter()
+            .filter(|(instruction, _)| *instruction == call.instruction)
+            .fold(0, |mask, (_, bit)| mask | bit);
     }
 }
 

@@ -2004,6 +2004,13 @@ pub struct RecoveredCall {
     /// (`pipeline::unknown_float_passthroughs`): the text says so.
     #[serde(skip)]
     pub(crate) integer_unshown: bool,
+    /// Microsoft x64 positions (bits 0 to 3) whose integer register the
+    /// list shows although the position may pass its XMM register
+    /// instead: the function hands on both as it received them, and
+    /// nothing says which the callee reads
+    /// (`pipeline::unknown_float_passthroughs`). The text shows `?` there.
+    #[serde(skip)]
+    pub(crate) undecided_positions: u8,
     /// A stack argument slot the caller wrote less than the whole of (a
     /// 32-bit store into a 64-bit slot) whose callee may read more than
     /// was written: the bytes above the store are whatever the slot held
@@ -5576,6 +5583,7 @@ fn describe(
         prototyped: prototype.is_some(),
         float_unshown: false,
         integer_unshown: false,
+        undecided_positions: 0,
         narrow_stack,
         stale_stack,
         low_stack,

@@ -5128,6 +5128,51 @@ fn a_part_proven_by_its_own_row_is_called_with_the_conventions_arguments() {
     assert!(text.contains("rax"), "{text}");
 }
 
+/// `tests/fixtures/float_handon` (see its README): a Microsoft x64
+/// position the function hands on as it received it, both its integer and
+/// its XMM register untouched, to a callee whose reads are not known, is
+/// shown as `?`: nothing says which register the callee reads. The
+/// function stays partial with its reason. A position the function set is
+/// shown as before.
+#[test]
+fn a_handed_on_position_that_may_pass_either_register_is_shown_as_unknown() {
+    let file = "handon.dll";
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/float_handon")
+            .join(file),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-float-handon", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    let row = |address: &str| {
+        rows.iter()
+            .find(|row| row.0 == address)
+            .unwrap_or_else(|| panic!("{file}: no {address}"))
+            .clone()
+    };
+    let pass = row("0x180001000");
+    assert_eq!(pass.1, "partial", "{}", pass.2);
+    assert!(
+        pass.2
+            .contains("may take a floating-point argument this function received"),
+        "{}",
+        pass.2
+    );
+    assert!(
+        pass.2.contains("(*g_180004008)(?, /*float*/ g_180004000)"),
+        "{}",
+        pass.2
+    );
+    assert!(!pass.2.contains("(rcx, "), "{}", pass.2);
+    let set = row("0x180001020");
+    assert!(
+        set.2.contains("(*g_180004008)(5, /*float*/ g_180004000)"),
+        "{}",
+        set.2
+    );
+}
+
 /// `tests/fixtures/tail_args` (see its README): a tail call passes what an
 /// ordinary call passes. The floating-point parameter the function hands on
 /// is the callee's argument; the stack arguments are what memory holds in

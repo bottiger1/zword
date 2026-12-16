@@ -3724,6 +3724,13 @@ impl Printer<'_> {
                 self.unknown_arguments(line, call, site_origin);
                 line.text.push_str(", ");
             }
+            // A Microsoft x64 position that may pass its XMM register
+            // instead of the integer one the list holds: which one the
+            // callee reads is not known (`RecoveredCall::undecided_positions`).
+            if arg.float.is_none() && index < 4 && call.undecided_positions & (1 << index) != 0 {
+                self.unknown_arguments(line, call, site_origin);
+                continue;
+            }
             if arg.confidence == Confidence::Low {
                 self.stats.low_confidence_arguments += 1;
                 line.text.push_str("/*?*/ ");
