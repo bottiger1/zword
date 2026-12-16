@@ -353,6 +353,42 @@ fn a_table_that_only_starts_like_an_rtti_locator_ends_as_any_other_place() {
 }
 
 #[test]
+fn a_switch_table_indexed_from_the_image_base_compares_by_where_its_cases_land() {
+    let scratch = Scratch::new("bindiff-data-switch-rva");
+    let store = scratch.0.join("store");
+    let base = fixture("switch_rva_base.dll");
+    // Each edit and the functions it changes; every other function is the
+    // same. swap and swapc swap two cases' bodies in the table only (a leaf
+    // function and one with unwind data), two sends a case of a two-level
+    // switch to another body through its table of byte indices, and shift
+    // moves every function and table.
+    let functions = ["f_sw", "f_two", "f_keep", "f_call", "f_leaf"];
+    for (edit, changes) in [
+        ("swap", &["f_sw"][..]),
+        ("two", &["f_two"][..]),
+        ("swapc", &["f_call"][..]),
+        ("shift", &[][..]),
+    ] {
+        let new = fixture(&format!("switch_rva_{edit}.dll"));
+        let changed = rows_by_name(&store, &base, &new, "changed");
+        let identical = rows_by_name(&store, &base, &new, "identical");
+        for function in functions {
+            if changes.contains(&function) {
+                assert!(
+                    changed.contains_key(function),
+                    "{edit}: {function}: {changed:?}"
+                );
+            } else {
+                assert!(
+                    identical.contains_key(function),
+                    "{edit}: {function}: {changed:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_build_compared_with_itself_is_identical() {
     let scratch = Scratch::new("bindiff-data-same");
     let store = scratch.0.join("store");

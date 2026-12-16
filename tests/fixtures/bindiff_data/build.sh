@@ -209,3 +209,8 @@ for v in 1 2; do gcc $F -DVER=$v -o named_obj_$v.so named_obj.c; done
 # Built where cl is:
 #   cl /nologo /O2 /GS- /MD /LD /EHsc /DEDIT_base rtti_rdata.cpp /Fe:rtti_rdata_base.dll
 #   cl /nologo /O2 /GS- /MD /LD /EHsc /DEDIT_next rtti_rdata.cpp /Fe:rtti_rdata_next.dll
+# switch_rva.c: switches MSVC x64 compiles to tables of offsets from the
+# image base, after each function's code (cl 19.50). Built where cl is:
+#   for e in base swap two shift swapc; do
+#     cl /nologo /O2 /GS- /LD /DEDIT_$e switch_rva.c /Fe:switch_rva_$e.dll /link /NOENTRY /NODEFAULTLIB
+#   done

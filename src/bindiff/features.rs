@@ -226,6 +226,9 @@ pub(crate) struct Decoded {
     pub flags: u32,
     /// Bytes of the extent that were decoded.
     pub bytes: u64,
+    /// Tables the code indexes from the image base (an x64 PE image's
+    /// `lea base, [__ImageBase]` then `[base + index * scale + table]`).
+    pub based_tables: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -406,6 +409,9 @@ pub(crate) struct Layout {
     /// an absolute address the code or data holds is always one of them,
     /// so a value in a field they leave alone is a number.
     relocated: Option<HashSet<u64>>,
+    /// An x64 PE image's preferred base (`__ImageBase`): code that loads
+    /// it into a register reads tables at the base plus a displacement.
+    image_base: Option<u64>,
 }
 
 impl Layout {
@@ -428,6 +434,9 @@ impl Layout {
             mapped,
             immediates_can_be_addresses,
             relocated: pe_relocated_fields(image),
+            image_base: (image.info.format == "pe" && image.info.architecture == "x86_64")
+                .then(|| image.pe64_layout().map(|layout| layout.image_base))
+                .flatten(),
         }
     }
 
@@ -762,10 +771,25 @@ fn decode_x86(
     // A local-dynamic sequence: `lea rdi, [module pair]`, the call that
     // returns the module's block, then an access at an offset into it.
     let mut dynamic = Dynamic::None;
+    // The register `lea r, [__ImageBase]` loaded, while it holds the base:
+    // to the next instruction that writes it, changes the flow, or that a
+    // branch seen so far goes to.
+    let mut based: Option<Register> = None;
+    let mut branched_to: HashSet<u64> = HashSet::new();
+    let mut info = iced_x86::InstructionInfoFactory::new();
+    // The first table indexed from the image base inside the extent: code
+    // ends before it when nothing branches past it.
+    let mut inline_table = u64::MAX;
     while decoder.can_decode() {
+        if decoder.ip() >= inline_table && after_stop && furthest < inline_table {
+            break;
+        }
         decoder.decode_out(&mut instruction);
         let after_call = std::mem::replace(&mut dynamic, Dynamic::None);
         decoded.bytes = decoder.ip() - start;
+        if branched_to.contains(&instruction.ip()) {
+            based = None;
+        }
         if instruction.is_invalid() {
             decoded.flags |= flag::INVALID;
             invalid += 1;
@@ -906,6 +930,29 @@ fn decode_x86(
                             && layout.address_in_field(displacement, field))
                         .then_some(displacement)
                     };
+                    // A table the code indexes from the image base: the
+                    // table, as data any other code indexes, not its
+                    // displacement.
+                    let table = based
+                        .filter(|register| {
+                            target.is_none()
+                                && instruction.memory_base() == *register
+                                && instruction.memory_index() != Register::None
+                                && instruction.memory_displ_size() >= 4
+                                && instruction.mnemonic() != Mnemonic::Lea
+                        })
+                        .and(layout.image_base)
+                        .and_then(|base| base.checked_add(displacement & 0xffff_ffff))
+                        .filter(|table| layout.is_mapped(*table));
+                    if let Some(table) = table {
+                        strict.byte(8);
+                        decoded.reference(RefKind::Data, table);
+                        decoded.based_tables.push(table);
+                        if inside(table) && table > instruction.ip() {
+                            inline_table = inline_table.min(table);
+                        }
+                        continue;
+                    }
                     match target {
                         Some(target) => {
                             strict.byte(1);
@@ -1071,6 +1118,30 @@ fn decode_x86(
         };
         if let Flow::Conditional(Some(target)) | Flow::Jump(Some(target)) = flow {
             furthest = furthest.max(target);
+            branched_to.insert(target);
+        }
+        if let Some(register) = based
+            && (!matches!(flow, Flow::Next)
+                || info.info(&instruction).used_registers().iter().any(|used| {
+                    used.register().full_register() == register.full_register()
+                        && matches!(
+                            used.access(),
+                            iced_x86::OpAccess::Write
+                                | iced_x86::OpAccess::CondWrite
+                                | iced_x86::OpAccess::ReadWrite
+                                | iced_x86::OpAccess::ReadCondWrite
+                        )
+                }))
+        {
+            based = None;
+        }
+        if instruction.mnemonic() == Mnemonic::Lea
+            && instruction.is_ip_rel_memory_operand()
+            && layout.image_base == Some(instruction.ip_rel_memory_address())
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op0_register().size() == 8
+        {
+            based = Some(instruction.op0_register());
         }
         after_stop = matches!(flow, Flow::Stop | Flow::Jump(_) | Flow::IndirectJump);
         decoded.instructions.push(DecodedInstruction {
@@ -2084,9 +2155,15 @@ impl ReadOnly {
 
 /// Where the entries of a jump table at `table` land in the function
 /// decoded as `decoded`: instruction ordinals, read while the entries
-/// (32-bit offsets from the table, or 64-bit addresses) land on
+/// (32-bit offsets from the table or, given `image_base`, from the image
+/// base, or 64-bit addresses) land on
 /// instructions of the function. None unless two entries do.
-fn jump_table(image: &Image, table: u64, decoded: &Decoded) -> Option<Vec<u32>> {
+fn jump_table(
+    image: &Image,
+    table: u64,
+    decoded: &Decoded,
+    image_base: Option<u64>,
+) -> Option<Vec<u32>> {
     let ordinal = |address: u64| {
         decoded
             .instructions
@@ -2111,11 +2188,26 @@ fn jump_table(image: &Image, table: u64, decoded: &Decoded) -> Option<Vec<u32>> 
         .map_while(|entry| ordinal(u64::from_le_bytes(entry.try_into().ok()?)))
         .take(MAX_TABLE_ENTRIES)
         .collect();
-    let best = if absolute.len() >= relative.len() {
-        absolute
-    } else {
-        relative
-    };
+    // 32-bit offsets from the image base, for a table the code indexes
+    // from it.
+    let based: Vec<u32> = image_base
+        .map(|base| {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map_while(|entry| {
+                    ordinal(base.checked_add(u64::from(u32::from_le_bytes(*entry)))?)
+                })
+                .take(MAX_TABLE_ENTRIES)
+                .collect()
+        })
+        .unwrap_or_default();
+    let best = [absolute, relative, based]
+        .into_iter()
+        .fold(Vec::new(), |best, next| {
+            if next.len() > best.len() { next } else { best }
+        });
     (best.len() >= 2).then_some(best)
 }
 
@@ -2316,6 +2408,12 @@ fn place_rows(
     };
     // Jump tables, in the context of the function that jumps through them.
     let mut tables_found: HashMap<u64, Vec<u32>> = HashMap::new();
+    // Tables that lie in code (an x64 PE image's switch tables, indexed
+    // from the image base after the function's code): read-only data up to
+    // the end of the function that indexes them.
+    let mut in_code: HashMap<u64, u64> = HashMap::new();
+    let image_base = (image.info.format == "pe" && image.info.architecture == "x86_64")
+        .then(|| image.base_and_tls().0);
     for row in tables.functions.chunks_exact(FUNC_BYTES) {
         if u32_at(row, 52) & flag::INDIRECT_JUMP == 0 {
             continue;
@@ -2327,21 +2425,43 @@ fn place_rows(
             .iter()
             .filter(|reference| {
                 holds_data(reference.kind)
-                    && is_place(reference.target)
                     && !tables_found.contains_key(&reference.target)
+                    && (is_place(reference.target) || image.is_executable_address(reference.target))
             })
             .map(|reference| reference.target)
             .collect();
         if candidates.is_empty() {
             continue;
         }
-        let decoded = decoder.decode(u64_at(row, 0), u64_at(row, 8));
+        let (function_start, function_end) = (u64_at(row, 0), u64_at(row, 8));
+        let decoded = decoder.decode(function_start, function_end);
+        // The extent the index gives the function: its code, then any
+        // table it holds after the code (decoding stops at such a table).
+        let extent_end = index
+            .at_entry(function_start)
+            .map_or(function_end, |function| function.end.max(function_end));
         for table in candidates {
-            if let Some(landing) = jump_table(image, table, &decoded) {
+            let based = decoded.based_tables.contains(&table);
+            let lies_in_code = !is_place(table);
+            // A table in code is one only the code indexes from the image
+            // base, inside the function's own extent.
+            if lies_in_code && !(based && function_start < table && table < extent_end) {
+                continue;
+            }
+            if let Some(landing) = jump_table(
+                image,
+                table,
+                &decoded,
+                based.then_some(image_base).flatten(),
+            ) {
                 tables_found.insert(table, landing);
+            }
+            if lies_in_code {
+                in_code.insert(table, extent_end);
             }
         }
     }
+    let is_place = |target: u64| is_place(target) || in_code.contains_key(&target);
     let relative: Vec<(u64, u64)> = {
         let mut rows = image
             .elf_relative_relocations(MAX_RELATIVE_RELOCATIONS)
@@ -2406,7 +2526,9 @@ fn place_rows(
     // to that holds a string is that string.
     let mut place = |target: u64, width: u8, pointed: bool, pointees: &mut Vec<u64>| {
         let thread_local = tls_offset(target);
-        let writable = thread_local.is_some() || read_only.end_of(target).is_none();
+        let code_table_end = in_code.get(&target).copied();
+        let writable = thread_local.is_some()
+            || (read_only.end_of(target).is_none() && code_table_end.is_none());
         let pointer_start = (pointers.len() / 8) as u32;
         let mut hash = Hash::new(b'P');
         let jump = (width == 0 && !writable && !pointed)
@@ -2457,6 +2579,7 @@ fn place_rows(
             let end = read_only
                 .end_of(target)
                 .or_else(|| data_end(target))
+                .or(code_table_end)
                 .unwrap_or(target)
                 .min(section_end(target).unwrap_or(target))
                 .min(next)
@@ -2705,6 +2828,7 @@ mod tests {
             mapped: vec![(0x40_0000, 0x80_0000)],
             immediates_can_be_addresses: true,
             relocated: None,
+            image_base: None,
         }
     }
 
