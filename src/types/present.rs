@@ -1256,8 +1256,9 @@ impl Context<'_> {
     /// aggregate of up to four elements is returned in XMM0 to XMM3, and
     /// which other classes are is not decided. System V returns one of
     /// more than 16 bytes in memory, its pointer first (before `this`),
-    /// and a smaller C++ class in memory when it is not trivially copyable
-    /// or destructible, which a class with member functions may not be.
+    /// unless it is one 32- or 64-byte vector (YMM0 or ZMM0 with AVX), and a smaller C++
+    /// class in memory when it is not trivial for the purpose of calls,
+    /// which a class reaching member functions may not be.
     fn hidden_return(&self, signature: &Signature) -> Result<Option<usize>, ()> {
         let Some(ret) = &signature.ret else {
             return Ok(None);
@@ -1310,26 +1311,101 @@ impl Context<'_> {
                     Some(_) => Ok(Some(0)),
                 }
             }
-            "sysv-x86_64" => match self.size_of(&stripped) {
-                Some(size) if size > 16 => Ok(Some(0)),
-                // The Itanium C++ ABI returns a class with a non-trivial
-                // copy constructor or destructor in memory whatever its
-                // size. A class the debug information gives member
-                // functions may have one; one with none is taken to be
-                // as C passes it.
-                Some(_)
-                    if [DefKind::Struct, DefKind::Union].into_iter().any(|kind| {
-                        self.resolvers.lookup(kind, record).is_some_and(|def| {
-                            def.member_linkage.is_some() || !def.member_addresses.is_empty()
-                        })
-                    }) =>
-                {
-                    Err(())
+            "sysv-x86_64" => {
+                let kind = match &stripped {
+                    Ty::Named { kind, .. } => *kind,
+                    _ => DefKind::Struct,
+                };
+                match self.size_of(&stripped) {
+                    // A record whose content is one 32- or 64-byte vector
+                    // comes back in YMM0 or ZMM0 with AVX or AVX-512 (which
+                    // the signature does not say), in memory without.
+                    Some(size @ (32 | 64)) if self.single_vector(&stripped, size, 0) => Err(()),
+                    Some(size) if size > 16 => Ok(Some(0)),
+                    // The Itanium C++ ABI returns a class that is not
+                    // trivial for the purpose of calls (a non-trivial copy
+                    // or move constructor or destructor, its own or one a
+                    // member, base or array element brings) in memory
+                    // whatever its size.
+                    Some(_) if self.may_be_nontrivial(kind, record, 0) => Err(()),
+                    Some(_) => Ok(None),
+                    None => Err(()),
                 }
-                Some(_) => Ok(None),
-                None => Err(()),
-            },
+            }
             _ => Ok(None),
+        }
+    }
+
+    /// Whether the class `name` may not be trivial for the purpose of
+    /// calls: it, or a class it holds as a member, base or array element,
+    /// has member functions in the debug information, or a definition that
+    /// is missing or only declared. (The DWARF reader names each different
+    /// definition of one name apart, `Name#2`, and a unit's references the
+    /// one it defines, so a name here is one definition.)
+    fn may_be_nontrivial(&self, kind: DefKind, name: &str, depth: usize) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        let Some(def) = self.resolvers.lookup(kind, name) else {
+            return true;
+        };
+        if def.declaration_only || def.member_linkage.is_some() || !def.member_addresses.is_empty()
+        {
+            return true;
+        }
+        def.fields
+            .iter()
+            .any(|field| self.holds_nontrivial(&field.ty, depth + 1))
+    }
+
+    fn holds_nontrivial(&self, ty: &Ty, depth: usize) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        match self.strip(ty) {
+            Ty::Named {
+                kind: kind @ (DefKind::Struct | DefKind::Union),
+                name,
+            } => self.may_be_nontrivial(kind, &name, depth),
+            Ty::Array { of, .. } => self.holds_nontrivial(&of, depth + 1),
+            Ty::Unknown { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Whether a type of `size` bytes may be one vector, as the System V
+    /// classification sees it (SSE then SSEUP throughout): a `__m*` type or
+    /// an array of scalars filling it, or a record whose only content is
+    /// such a type. Anything not known to be otherwise counts as one.
+    fn single_vector(&self, ty: &Ty, size: u64, depth: usize) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        if let Ty::Named { name, .. } = ty
+            && name.starts_with("__m")
+        {
+            return true;
+        }
+        let stripped = self.strip(ty);
+        if self.size_of(&stripped).is_some_and(|own| own != size) {
+            return false;
+        }
+        match &stripped {
+            Ty::Named { name, .. } if name.starts_with("__m") => true,
+            Ty::Named {
+                kind: kind @ (DefKind::Struct | DefKind::Union),
+                name,
+            } => match self.resolvers.lookup(*kind, name) {
+                None => true,
+                Some(def) if def.declaration_only => true,
+                Some(def) => def
+                    .fields
+                    .iter()
+                    .any(|field| self.single_vector(&field.ty, size, depth + 1)),
+            },
+            Ty::Array { of, .. } => matches!(self.strip(of), Ty::Base { .. } | Ty::Unknown { .. }),
+            Ty::Unknown { .. } => true,
+            _ => false,
         }
     }
 

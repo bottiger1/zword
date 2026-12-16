@@ -694,6 +694,72 @@ fn a_small_class_result_with_member_functions_names_no_system_v_parameter() {
     );
 }
 
+/// `tests/fixtures/types/dwarf/{trivial,vec,dup}_*.so` (see the README):
+/// a class that declares nothing but holds a member or base with a
+/// destructor, or a member with a copy constructor, comes back in memory
+/// (RDI); a record that is one `__m256` comes back in YMM0 with AVX; and
+/// two units' classes of one name are told apart. Where the result's
+/// place is not known no parameter is named; `seen_first` shows which
+/// register holds `p`.
+#[test]
+fn a_result_class_that_is_not_trivial_through_its_members_or_one_vector_names_no_parameter() {
+    let scratch = fixtures::Scratch::new("types-sysv-nontrivial");
+    let mut wrong = Vec::new();
+    for (file, cases) in [
+        (
+            "dwarf/trivial_gcc_O2.so",
+            &[
+                ("make_by_member", "rsi"),
+                ("make_by_base", "rsi"),
+                ("make_by_copy", "rsi"),
+                ("make_flat", "p"),
+            ][..],
+        ),
+        (
+            "dwarf/trivial_clang_O2.so",
+            &[
+                ("make_by_member", "rsi"),
+                ("make_by_base", "rsi"),
+                ("make_by_copy", "rsi"),
+                ("make_flat", "p"),
+            ][..],
+        ),
+        (
+            "dwarf/vec_gcc_O2.so",
+            &[("make_lane", "rdi"), ("make_triple", "p")][..],
+        ),
+        (
+            "dwarf/vec_clang_O2.so",
+            &[("make_lane", "rdi"), ("make_triple", "p")][..],
+        ),
+        (
+            "dwarf/dup_gcc_O2.so",
+            &[("make_twin_a", "p"), ("make_twin_b", "rsi")][..],
+        ),
+    ] {
+        let store = scratch.0.join(file.replace('/', "_"));
+        let so = fixture(file, &scratch.0.join("in"));
+        let loaded = run(&store, &["types-load", so.to_str().unwrap()]);
+        let id = loaded["binary_id"].as_str().unwrap().to_owned();
+        for &(name, held) in cases {
+            let shown = run(&store, &["decompile", &id, name]);
+            let text = shown["pseudocode"].as_str().unwrap_or_default().to_owned();
+            eprintln!("==== {file} {name}\n{text}");
+            let line = text
+                .lines()
+                .map(str::trim)
+                .find(|line| line.starts_with("seen_first = "))
+                .unwrap_or_default();
+            let named = text.contains(" p,") || text.contains(" p)");
+            let right = line.ends_with(&format!("{held};")) && (named == (held == "p"));
+            if !right {
+                wrong.push(format!("{file} {name}: {line:?} (named {named})"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// `tests/fixtures/msvc_adjust` (see its README): an override whose
 /// `this` points at a base subobject is not read through the class, and
 /// a __vectorcall homogeneous aggregate comes back in XMM registers, not

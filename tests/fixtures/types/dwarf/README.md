@@ -2,8 +2,9 @@
 
 Inputs for the tests in `src/types/dwarf.rs`. Built on Ubuntu 24.04 (WSL) with
 GCC 13.3.0, clang 18.1.3, ld.lld 18, GNU objcopy 2.42 and llvm-objcopy 18, in a
-directory holding `a.c`, `b.c`, `common.h`, `long.cpp`, `p.cpp`, `ranges.c`,
-`ret.cpp` and `scope.cpp` (all here).
+directory holding `a.c`, `b.c`, `common.h`, `dup_a.cpp`, `dup_b.cpp`,
+`long.cpp`, `p.cpp`, `ranges.c`, `ret.cpp`, `scope.cpp`, `trivial.cpp` and
+`vec.cpp` (all here).
 `--only-keep-debug` files keep the section headers and the debug sections; code
 sections are `SHT_NOBITS`. None of the debug sections is compressed.
 
@@ -44,6 +45,11 @@ use `clang-18` and `clang++-18` and add these target arguments.
 | `long_gcc_O2.so` | `g++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o long_gcc_O2.so long.cpp` |
 | `scope_gcc_O2.so` | `g++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o scope_gcc_O2.so scope.cpp` |
 | `ret_gcc_O2.so` | `g++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o ret_gcc_O2.so ret.cpp` (GCC 13.3.0 on Ubuntu 24.04 x86-64) |
+| `trivial_gcc_O2.so` | `g++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o trivial_gcc_O2.so trivial.cpp` (GCC 11.4.0 on Ubuntu 22.04 x86-64) |
+| `trivial_clang_O2.so` | `clang++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o trivial_clang_O2.so trivial.cpp` (clang 20.1.8 on Ubuntu 22.04 x86-64) |
+| `vec_gcc_O2.so` | `g++ "$map" -std=c++17 -gdwarf-5 -O2 -mavx -fPIC -shared -fvisibility=hidden -o vec_gcc_O2.so vec.cpp` (GCC 11.4.0) |
+| `vec_clang_O2.so` | `clang++ "$map" -std=c++17 -gdwarf-5 -O2 -mavx -fPIC -shared -fvisibility=hidden -o vec_clang_O2.so vec.cpp` (clang 20.1.8) |
+| `dup_gcc_O2.so` | `g++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o dup_gcc_O2.so dup_a.cpp dup_b.cpp` (GCC 11.4.0) |
 
 What each covers:
 
@@ -51,6 +57,17 @@ What each covers:
   has a non-trivial destructor and is returned in memory, its address in RDI
   (`make_held`; `Keeper::held` takes it before `this`); `Plain` is trivial
   and returned in RAX (`make_plain`, `Keeper::plain`).
+
+- `trivial_*_O2.so`: 8-byte classes that declare no member function but
+  are not trivial for the purpose of calls: `ByMember` holds a member with a
+  destructor, `ByBase` has such a base, `ByCopy` a member with a copy
+  constructor. Both compilers return them in memory, the address in RDI.
+  `Flat` is the trivial counter-case, returned in RAX.
+- `vec_*_O2.so`: 32-byte results built with AVX. `Lane` holds one `__m256`
+  and comes back in YMM0, `p` in EDI; `Triple` (three longs) comes back in
+  memory, its address in RDI.
+- `dup_gcc_O2.so`: two units define `Twin` differently. In `dup_a.cpp` it
+  is trivial (RAX); in `dup_b.cpp` it has a destructor (memory, RDI).
 
 - C fixtures: two compile units sharing `common.h` (structs, an anonymous union
   member, an anonymous struct type, bitfields, enums, typedefs, a 2-D array, a
