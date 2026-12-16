@@ -1543,6 +1543,11 @@ pub(crate) struct FeaturesHeader {
     /// which modules supply its imports.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needed: Vec<String>,
+    /// An ELF image without section headers: its executable segments.
+    /// Data read there has no place (nothing says where it ends), so a
+    /// read of it is not proven by where it lies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headerless_code: Vec<(u64, u64)>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2216,6 +2221,7 @@ pub(crate) fn build(
         import_tables: image.elf_import_table_ranges(),
         import_versions: image.elf_import_slot_versions(MAX_RELATIVE_RELOCATIONS),
         needed: image.elf_needed_libraries().unwrap_or_default(),
+        headerless_code: headerless_code(image),
     };
     nav_file::write(
         &directory.join(FILE_NAME),
@@ -2241,6 +2247,26 @@ pub(crate) fn build(
         Stored::Ready(features) => Ok(BuildOutcome::Ready(features)),
         Stored::Absent => anyhow::bail!("diff features are unreadable after they were published"),
     }
+}
+
+/// The executable segments of an ELF image without section headers; empty
+/// for any other image (see [`FeaturesHeader::headerless_code`]).
+fn headerless_code(image: &Image) -> Vec<(u64, u64)> {
+    if image.info.format != "elf" || !image.section_ranges().is_empty() {
+        return Vec::new();
+    }
+    image
+        .info
+        .segments
+        .iter()
+        .filter(|segment| segment.executable && segment.memory_size != 0)
+        .map(|segment| {
+            (
+                segment.address,
+                segment.address.saturating_add(segment.memory_size),
+            )
+        })
+        .collect()
 }
 
 /// Whether `address` holds data a running program does not write: a
@@ -3187,6 +3213,7 @@ mod tests {
             import_tables: None,
             import_versions: Vec::new(),
             needed: Vec::new(),
+            headerless_code: Vec::new(),
         };
         let mut row = vec![0_u8; FUNC_BYTES];
         row[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -3262,6 +3289,7 @@ mod tests {
             import_tables: None,
             import_versions: Vec::new(),
             needed: Vec::new(),
+            headerless_code: Vec::new(),
         };
         let file = directory.join(FILE_NAME);
         nav_file::write(

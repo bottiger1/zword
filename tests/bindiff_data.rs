@@ -605,6 +605,47 @@ fn a_call_to_an_import_and_a_call_to_the_images_own_copy_of_it_differ() {
 }
 
 #[test]
+fn data_read_from_an_image_without_section_headers_is_never_called_identical() {
+    let scratch = Scratch::new("bindiff-data-headerless");
+    let store = scratch.0.join("store");
+    let (old, new) = (fixture("headerless_1.so"), fixture("headerless_2.so"));
+    // The image gives no names; the functions by address (the same in
+    // both builds): t_float, t_table, and t_plain, which reads nothing.
+    let (t_float, t_table, t_plain) = ("0x840", "0x850", "0x670");
+    let addresses = |view: &str| -> Vec<String> {
+        let answer = zword(
+            &store,
+            &["diff", &old, &new, "--view", view, "--limit", "256"],
+        );
+        answer["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{answer}"))
+            .iter()
+            .filter_map(|row| Some(row["old"]["address"].as_str()?.to_owned()))
+            .collect()
+    };
+    // The constant and the table lie in the executable segment, and no
+    // section says where they end: their bytes are not compared, so the
+    // functions that read them may be the same code, never identical.
+    let identical = addresses("identical");
+    for function in [t_float, t_table] {
+        assert!(
+            !identical.iter().any(|at| at == function),
+            "{function}: {identical:?}"
+        );
+    }
+    let same_code = addresses("same_code");
+    let changed = addresses("changed");
+    for function in [t_float, t_table] {
+        assert!(
+            same_code.iter().chain(&changed).any(|at| at == function),
+            "{function}: {same_code:?} {changed:?}"
+        );
+    }
+    assert!(identical.iter().any(|at| at == t_plain), "{identical:?}");
+}
+
+#[test]
 fn a_build_compared_with_itself_is_identical() {
     let scratch = Scratch::new("bindiff-data-same");
     let store = scratch.0.join("store");

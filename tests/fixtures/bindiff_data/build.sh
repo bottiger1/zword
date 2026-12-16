@@ -260,3 +260,13 @@ gcc $F -Wl,-soname,libsc.so -o /tmp/sc/libsc.so static_copy_lib.c
 gcc $F -DEDIT=1 -o static_copy_1.so static_copy.c -L/tmp/sc -lsc
 gcc $F -DEDIT=2 -DCOPY -o static_copy_2.so static_copy.c static_copy_lib.c -L/tmp/sc -lsc
 rm -rf /tmp/sc
+# headerless.c: gold puts read-only data in the executable segment; the
+# section headers are then removed.
+for v in 1 2; do
+  gcc -O2 -DV=$v -fPIC -ffunction-sections -fno-stack-protector -fcf-protection=none -g0 \
+    -c -o /tmp/headerless_$v.o headerless.c
+  gcc -shared -nostdlib -fuse-ld=gold -Wl,--unresolved-symbols=ignore-all -Wl,--build-id=none \
+    -o /tmp/headerless_$v.so /tmp/headerless_$v.o
+  llvm-objcopy --strip-sections /tmp/headerless_$v.so headerless_$v.so
+  rm -f /tmp/headerless_$v.o /tmp/headerless_$v.so
+done

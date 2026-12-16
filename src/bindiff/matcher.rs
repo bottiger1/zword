@@ -902,6 +902,12 @@ impl KeyContext<'_, '_> {
                 };
                 match initial {
                     Some(initial) => (tag, at, initial),
+                    // No place holds the target: data the code reads in an
+                    // executable segment of an image without section
+                    // headers, where nothing says where it ends. Where it
+                    // lies says nothing of what it holds, so the reference
+                    // is not proven to correspond.
+                    None if self.in_headerless_code(target) => return (tag | UNPROVEN, at),
                     None => return (tag, at),
                 }
             }
@@ -921,6 +927,17 @@ impl KeyContext<'_, '_> {
             hash.u64(value);
         }
         (tag, hash.finish())
+    }
+
+    /// Whether `target` lies in an executable segment of an image without
+    /// section headers, where data has no place.
+    fn in_headerless_code(&self, target: u64) -> bool {
+        self.resolver
+            .features
+            .header
+            .headerless_code
+            .iter()
+            .any(|range| range.0 <= target && target < range.1)
     }
 
     fn pointee(&self, target: u64, level: u32) -> (u8, u64) {
