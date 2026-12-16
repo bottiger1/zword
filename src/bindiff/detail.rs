@@ -246,7 +246,7 @@ fn tokens(
     let references = &decoded.references;
     let identities: Vec<Identity> = references
         .iter()
-        .map(|reference| resolver.identity(reference.kind, reference.target))
+        .map(|reference| resolver.identity(reference.kind, reference.target, reference.width))
         .collect();
     let name_of = |ordinal: u32| {
         use_names
@@ -490,7 +490,7 @@ fn references(
 ) -> (Vec<(String, String)>, [Vec<String>; 2]) {
     let (mut calls, mut strings) = (Vec::new(), Vec::new());
     for reference in &decoded.references {
-        let target = resolver.target(reference.kind, reference.target);
+        let target = resolver.target(reference.kind, reference.target, reference.width);
         if reference.kind.is_transfer() {
             let label = match target {
                 Target::Function(ordinal) => labeller.function(is_new, ordinal, side.index),

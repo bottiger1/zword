@@ -181,3 +181,17 @@ done
 #   cl /nologo /O2 /GS- /LD /DBUILD=0 residue_imp.c la.lib /Fe:residue_imp_S.dll /link /NOENTRY /NODEFAULTLIB
 #   cl /nologo /O2 /GS- /LD /DBUILD=1 residue_imp.c la.lib /Fe:residue_imp_X.dll /link /NOENTRY /NODEFAULTLIB
 #   cl /nologo /O2 /GS- /LD /DBUILD=2 residue_imp.c lb.lib la.lib /Fe:residue_imp_Y.dll /link /NOENTRY /NODEFAULTLIB
+# A record whose slot the loader binds to a table by name (gcc): the
+# table from another module, the image's own, another table, and the
+# image's own beside a static table of the same name.
+F="-O2 -fPIC -shared -g0 -Wl,--build-id=none"
+gcc $F -o /tmp/libnamed_table.so named_table.c
+gcc $F -o named_slot_shared.so named_slot.c -L/tmp -lnamed_table
+gcc $F -o named_slot_own.so named_slot.c named_table.c
+gcc $F -DTABLE=other_table -o named_slot_other.so named_slot.c -L/tmp -lnamed_table
+gcc $F -o named_slot_dup.so named_slot.c named_table.c named_dup.c
+rm -f /tmp/libnamed_table.so
+# rtti_rdata.cpp: MSVC (cl 19.50) RTTI beside a table and unwind records.
+# Built where cl is:
+#   cl /nologo /O2 /GS- /MD /LD /EHsc /DEDIT_base rtti_rdata.cpp /Fe:rtti_rdata_base.dll
+#   cl /nologo /O2 /GS- /MD /LD /EHsc /DEDIT_next rtti_rdata.cpp /Fe:rtti_rdata_next.dll

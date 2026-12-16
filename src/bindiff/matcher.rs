@@ -280,8 +280,13 @@ impl<'a> Resolver<'a> {
         thunk_import(self.index, ordinal)
     }
 
-    /// The import, function, or string a reference names.
-    pub fn target(&self, kind: RefKind, target: u64) -> Target<'a> {
+    /// The import, function, or string a reference names. `width` is the
+    /// bytes the reference reads at the target, zero when it takes or
+    /// indexes the address or is a pointer stored in data: only a read of
+    /// an import slot names the import; an address that starts with such
+    /// a slot is a record of its own (a C++ type's information, whose
+    /// first word another module's table fills).
+    pub fn target(&self, kind: RefKind, target: u64, width: u8) -> Target<'a> {
         match kind {
             RefKind::SlotCall | RefKind::SlotJump => self
                 .imports_at
@@ -304,7 +309,9 @@ impl<'a> Resolver<'a> {
                         .is_some_and(|place| place.writable)
                 {
                     Target::String(hash)
-                } else if let Some(name) = self.imports_at.get(&target) {
+                } else if width != 0
+                    && let Some(name) = self.imports_at.get(&target)
+                {
                     Target::Import(name)
                 } else if let Some(function) = self.index.at_entry(target) {
                     Target::Function(function.ordinal as u32)
@@ -315,8 +322,8 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    pub fn identity(&self, kind: RefKind, target: u64) -> Identity {
-        match self.target(kind, target) {
+    pub fn identity(&self, kind: RefKind, target: u64, width: u8) -> Identity {
+        match self.target(kind, target, width) {
             Target::Function(ordinal) => Identity::Function(ordinal),
             Target::Import(name) => Identity::Import(name_hash(name)),
             Target::String(hash) => Identity::String(hash),
@@ -485,8 +492,8 @@ impl DataMap {
                 if l.kind != r.kind || l.instruction != r.instruction {
                     continue;
                 }
-                if old.identity(l.kind, l.target) != Identity::Other
-                    || new.identity(r.kind, r.target) != Identity::Other
+                if old.identity(l.kind, l.target, l.width) != Identity::Other
+                    || new.identity(r.kind, r.target, r.width) != Identity::Other
                 {
                     continue;
                 }
@@ -698,7 +705,10 @@ impl KeyContext<'_, '_> {
         } else {
             let identities: Vec<Identity> = references
                 .iter()
-                .map(|reference| self.resolver.identity(reference.kind, reference.target))
+                .map(|reference| {
+                    self.resolver
+                        .identity(reference.kind, reference.target, reference.width)
+                })
                 .collect();
             let keys = self.keys_at(&identities, references, level + 1);
             for (reference, key) in references.iter().zip(keys) {
@@ -815,7 +825,7 @@ impl KeyContext<'_, '_> {
     }
 
     fn pointee(&self, target: u64, level: u32) -> (u8, u64) {
-        match self.resolver.target(RefKind::Data, target) {
+        match self.resolver.target(RefKind::Data, target, 0) {
             Target::Function(ordinal) => match self.function(ordinal, level + 1) {
                 (1, pair) if (self.slot_only)(pair as u32) => (1 | UNPROVEN, pair),
                 key => key,
@@ -981,7 +991,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
         let mut key = Hash::new(b'p');
         key.u64(place.content);
         for pointee in features.pointers_of(place) {
-            key.u64(match resolver.target(RefKind::Data, *pointee) {
+            key.u64(match resolver.target(RefKind::Data, *pointee, 0) {
                 Target::Function(callee) => self.callee(callee)?,
                 Target::Import(name) => self.import(RefKind::Data, *pointee, name),
                 Target::String(content) => content,
@@ -1033,7 +1043,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
             hash.u32(reference.instruction);
             hash.byte(reference.kind as u8);
             hash.byte(reference.width);
-            let key = match resolver.target(reference.kind, reference.target) {
+            let key = match resolver.target(reference.kind, reference.target, reference.width) {
                 Target::Function(callee) => self.callee(callee)?,
                 Target::Import(name) => self.import(reference.kind, reference.target, name),
                 Target::String(content) => content,
@@ -1121,7 +1131,9 @@ impl<'a> Side<'a> {
             let mut identities = Vec::with_capacity(function.reference_count as usize);
             let (mut strings, mut imports) = (Vec::new(), Vec::new());
             for reference in features.references_of(function) {
-                let identity = side.resolver.identity(reference.kind, reference.target);
+                let identity =
+                    side.resolver
+                        .identity(reference.kind, reference.target, reference.width);
                 match identity {
                     Identity::Function(callee) if reference.kind.is_transfer() => {
                         side.callees[ordinal].push(callee);

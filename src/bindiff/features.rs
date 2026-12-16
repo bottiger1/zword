@@ -2256,8 +2256,11 @@ fn place_rows(
             })
         })
         .collect();
-    // Every place a reference, a string or a data name starts: a place
-    // ends at the next one.
+    // Every place a reference, a string or a data name starts, and every
+    // bound of an object the image's own tables describe (see
+    // `Image::data_object_bounds`): a place ends at the next one. A bound
+    // only ever ends a place sooner, at the edge of an object that lies
+    // apart from it.
     let mut starts: Vec<u64> = references
         .iter()
         .filter(|reference| holds_data(reference.kind))
@@ -2268,6 +2271,7 @@ fn place_rows(
             let name = index.name(ordinal);
             (name.kind == crate::function_index::NameKind::Data).then_some(name.address)
         }))
+        .chain(image.data_object_bounds(MAX_RELATIVE_RELOCATIONS))
         .collect();
     starts.sort_unstable();
     starts.dedup();
@@ -2345,6 +2349,23 @@ fn place_rows(
     // table reached through the GOT, an exported table's entries) holds
     // that symbol's address: what it points to is part of what it holds.
     let bound = image.elf_defined_symbol_slots(MAX_RELATIVE_RELOCATIONS);
+    // A slot the loader binds to a symbol by name, where that name alone
+    // says what the slot holds (see `Image::elf_named_slots`): it holds
+    // the name, whether this image defines the symbol or another module.
+    let named = image.elf_named_slots(MAX_RELATIVE_RELOCATIONS);
+    // An MSVC x64 RTTI complete object locator: 24 bytes, its signature 1
+    // and its last field its own address relative to the image base. A
+    // place that starts at one ends with it; without both checks a place
+    // ends as any other.
+    let pe_base = (image.info.format == "pe" && image.info.architecture == "x86_64")
+        .then(|| image.base_and_tls().0);
+    let locator_end = |target: u64| -> Option<u64> {
+        let base = pe_base?;
+        let bytes = mapped_bytes(image, target, target.checked_add(24)?);
+        let field = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        (bytes.len() == 24 && field(0) == 1 && u64::from(field(20)) == target.checked_sub(base)?)
+            .then_some(target + 24)
+    };
     let pointer_at = |slot: u64, word: &[u8]| -> Option<u64> {
         if let Some(target) = bound.get(&slot) {
             return Some(*target);
@@ -2426,11 +2447,31 @@ fn place_rows(
                 } else {
                     u64::MAX
                 });
+            let end = match (writable, locator_end(target)) {
+                (false, Some(locator)) => end.min(locator),
+                _ => end,
+            };
             let bytes = mapped_bytes(image, target, end);
             hash.u32(bytes.len() as u32);
             let mut at = 0;
             while at < bytes.len() {
                 let slot = target + at as u64;
+                if slot.is_multiple_of(8)
+                    && at + 8 <= bytes.len()
+                    && let Some(symbol) = named.get(&slot)
+                {
+                    hash.byte(b'$');
+                    hash.u32(at as u32);
+                    hash.bytes(symbol.name.as_bytes());
+                    hash.byte(0);
+                    if let Some(version) = &symbol.version {
+                        hash.bytes(version.as_bytes());
+                    }
+                    hash.byte(0);
+                    hash.u64(symbol.addend as u64);
+                    at += 8;
+                    continue;
+                }
                 if slot % 8 == 0
                     && at + 8 <= bytes.len()
                     && let Some(pointee) = pointer_at(slot, &bytes[at..at + 8])

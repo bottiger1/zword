@@ -4044,6 +4044,220 @@ impl Image {
         ranges
     }
 
+    /// Where objects the image's own tables describe start and end in its
+    /// data, sorted: for a PE image, the bounds of each data directory
+    /// (imports, exports, the exception table, debug and load
+    /// configuration records...), of each record the debug directory
+    /// names, and the start of each unwind record the x64 exception table
+    /// names; for an ELF image, the bounds of each
+    /// defined data symbol with a size. Data lies between such points;
+    /// none of it runs across one. At most `limit` points.
+    pub(crate) fn data_object_bounds(&self, limit: usize) -> Vec<u64> {
+        let mut bounds = self.read_data_object_bounds(limit).unwrap_or_default();
+        bounds.sort_unstable();
+        bounds.dedup();
+        bounds
+    }
+
+    fn read_data_object_bounds(&self, limit: usize) -> Result<Vec<u64>> {
+        use object::{ObjectSymbol, ObjectSymbolTable};
+        let mut bounds = Vec::new();
+        if !matches!(self.info.format.as_str(), "pe" | "elf") {
+            return Ok(bounds);
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        match object::File::parse(&bounded)? {
+            object::File::Pe64(image) => {
+                let endian = object::LittleEndian;
+                let base = image.nt_headers().optional_header.image_base.get(endian);
+                for (number, directory) in image.data_directories().iter().enumerate() {
+                    let (rva, size) = (
+                        u64::from(directory.virtual_address.get(endian)),
+                        u64::from(directory.size.get(endian)),
+                    );
+                    // The security directory gives a file offset, not an
+                    // address.
+                    if rva == 0 || size == 0 || number == pe::IMAGE_DIRECTORY_ENTRY_SECURITY {
+                        continue;
+                    }
+                    bounds.extend([base + rva, base + rva + size]);
+                    if number == pe::IMAGE_DIRECTORY_ENTRY_DEBUG
+                        && let Some(entries) = image
+                            .section_table()
+                            .pe_data_at(&bounded, directory.virtual_address.get(endian))
+                    {
+                        // Each entry names the record it describes.
+                        let entries = &entries[..entries.len().min(size as usize)];
+                        for entry in entries.as_chunks::<28>().0 {
+                            let length = u64::from(u32::from_le_bytes(entry[16..20].try_into()?));
+                            let at = u64::from(u32::from_le_bytes(entry[20..24].try_into()?));
+                            if at != 0 && length != 0 {
+                                bounds.extend([base + at, base + at + length]);
+                            }
+                        }
+                    }
+                    if number != pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION
+                        || self.info.architecture != "x86_64"
+                    {
+                        continue;
+                    }
+                    let Some(rows) = image
+                        .section_table()
+                        .pe_data_at(&bounded, directory.virtual_address.get(endian))
+                    else {
+                        continue;
+                    };
+                    let rows = &rows[..rows.len().min(size as usize)];
+                    for row in rows.as_chunks::<12>().0 {
+                        if bounds.len() >= limit {
+                            break;
+                        }
+                        let unwind = u32::from_le_bytes(row[8..12].try_into()?);
+                        // An odd value names another row (a chained
+                        // fragment), not an unwind record.
+                        if unwind != 0 && unwind & 1 == 0 {
+                            bounds.push(base + u64::from(unwind));
+                        }
+                    }
+                }
+            }
+            object::File::Elf64(image) => {
+                for table in [image.symbol_table(), image.dynamic_symbol_table()] {
+                    let Some(symbols) = table else { continue };
+                    for symbol in symbols.symbols() {
+                        if bounds.len() >= limit {
+                            break;
+                        }
+                        if symbol.kind() == object::SymbolKind::Data
+                            && !symbol.is_undefined()
+                            && symbol.address() != 0
+                            && symbol.size() != 0
+                        {
+                            bounds.extend([symbol.address(), symbol.address() + symbol.size()]);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(bounds)
+    }
+
+    /// The pointer slots of an x86-64 ELF image that a relocation binds to
+    /// a symbol by name (`R_X86_64_64`, `GLOB_DAT`), and the symbol: its
+    /// name, its version where the image gives one, and the addend. A
+    /// symbol another module defines names what the slot holds. One the
+    /// image defines does so only when it is no function (a function is
+    /// compared by its code) and no other symbol of the image carries its
+    /// name (two units' statics of one name are two objects). At most
+    /// `limit` slots.
+    pub(crate) fn elf_named_slots(
+        &self,
+        limit: usize,
+    ) -> std::collections::HashMap<u64, NamedSlot> {
+        self.read_elf_named_slots(limit).unwrap_or_default()
+    }
+
+    fn read_elf_named_slots(
+        &self,
+        limit: usize,
+    ) -> Result<std::collections::HashMap<u64, NamedSlot>> {
+        use object::{Object, ObjectSymbol, ObjectSymbolTable, RelocationFlags, RelocationTarget};
+        let mut slots = std::collections::HashMap::new();
+        if self.info.format != "elf" || self.info.architecture != "x86_64" {
+            return Ok(slots);
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object::File::Elf64(image) = object::File::parse(&bounded)? else {
+            return Ok(slots);
+        };
+        let (Some(relocations), Some(symbols)) =
+            (image.dynamic_relocations(), image.dynamic_symbol_table())
+        else {
+            return Ok(slots);
+        };
+        let endian = image.endian();
+        let versions = image
+            .elf_section_table()
+            .versions(endian, image.data())
+            .ok()
+            .flatten();
+        // Each name the image defines, with the addresses it names.
+        let mut defined: std::collections::HashMap<String, Vec<u64>> =
+            std::collections::HashMap::new();
+        for table in [image.symbol_table(), image.dynamic_symbol_table()] {
+            let Some(table) = table else { continue };
+            for symbol in table.symbols() {
+                if symbol.is_undefined() || symbol.kind() == object::SymbolKind::Section {
+                    continue;
+                }
+                if let Ok(name) = symbol.name()
+                    && !name.is_empty()
+                {
+                    let list = defined.entry(name.to_owned()).or_default();
+                    if !list.contains(&symbol.address()) {
+                        list.push(symbol.address());
+                    }
+                }
+            }
+        }
+        for (address, relocation) in relocations {
+            if slots.len() >= limit {
+                break;
+            }
+            let RelocationFlags::Elf { r_type } = relocation.flags() else {
+                continue;
+            };
+            if !matches!(r_type.0, 1 | 6) {
+                continue;
+            }
+            let RelocationTarget::Symbol(index) = relocation.target() else {
+                continue;
+            };
+            let Ok(symbol) = symbols.symbol_by_index(index) else {
+                continue;
+            };
+            let Ok(name) = symbol.name() else { continue };
+            if name.is_empty() {
+                continue;
+            }
+            if !symbol.is_undefined()
+                && (symbol.kind() == object::SymbolKind::Text
+                    || defined.get(name).is_none_or(|list| list.len() != 1))
+            {
+                continue;
+            }
+            let version = versions.as_ref().and_then(|versions| {
+                let at = versions.version_index(endian, index);
+                versions
+                    .version(at.index())
+                    .ok()
+                    .flatten()
+                    .and_then(|version| std::str::from_utf8(version.name()).ok())
+                    .map(str::to_owned)
+            });
+            slots.insert(
+                address,
+                NamedSlot {
+                    name: name.to_owned(),
+                    version,
+                    addend: relocation.addend(),
+                },
+            );
+        }
+        Ok(slots)
+    }
+
     /// The address ranges of an ELF image's read-only data sections that
     /// lie in an executable segment, sorted: allocated, neither writable
     /// nor executable by their section flags. A linker that puts .rodata
@@ -12189,3 +12403,12 @@ pub(crate) mod test_pe;
 
 /// An ELF vtable group symbol: `(address, size, whether it is a _ZTV)`.
 pub(crate) type VtableExtent = (u64, u64, bool);
+
+/// A pointer slot a relocation binds to a symbol by name (see
+/// [`Image::elf_named_slots`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NamedSlot {
+    pub name: String,
+    pub version: Option<String>,
+    pub addend: i64,
+}

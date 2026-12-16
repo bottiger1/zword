@@ -196,6 +196,92 @@ fn read_only_data_in_the_executable_segment_is_compared_by_what_it_holds() {
     }
 }
 
+/// The rows of one view by the old side's name, with each row's change
+/// kinds.
+fn rows_by_name(store: &Path, old: &str, new: &str, view: &str) -> HashMap<String, Vec<String>> {
+    let answer = zword(store, &["diff", old, new, "--view", view, "--limit", "256"]);
+    answer["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{answer}"))
+        .iter()
+        .filter_map(|row| {
+            let name = row["old"]["name"].as_str()?.to_owned();
+            let kinds = row["changes"]
+                .as_array()
+                .map(|kinds| {
+                    kinds
+                        .iter()
+                        .map(|kind| kind.as_str().unwrap().to_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some((name, kinds))
+        })
+        .collect()
+}
+
+#[test]
+fn an_rtti_locator_ends_with_its_own_bytes_and_a_change_beside_it_still_shows() {
+    let scratch = Scratch::new("bindiff-data-rtti");
+    let store = scratch.0.join("store");
+    let (base, next) = (
+        fixture("rtti_rdata_base.dll"),
+        fixture("rtti_rdata_next.dll"),
+    );
+    let identical = rows_by_name(&store, &base, &next, "identical");
+    let changed = rows_by_name(&store, &base, &next, "changed");
+    // t_make stores the address of a virtual table, whose word before
+    // points to a locator; past the locator's 24 bytes lie records that
+    // change (code addresses after t_frame), which t_make never reads.
+    for function in ["t_make", "t_call", "t_keep"] {
+        assert!(
+            identical.contains_key(function),
+            "{function}: changed {changed:?}"
+        );
+    }
+    // A table among the RTTI records, and one elsewhere, change: the code
+    // that reads them shows it.
+    for function in ["t_beside", "t_table"] {
+        assert!(
+            changed.get(function).is_some_and(|kinds| kinds
+                .iter()
+                .any(|kind| kind == "data" || kind == "constants")),
+            "{function}: {changed:?}"
+        );
+    }
+    assert!(changed.contains_key("t_frame"), "{changed:?}");
+}
+
+#[test]
+fn a_slot_bound_by_name_holds_that_name_wherever_the_symbol_is_defined() {
+    let scratch = Scratch::new("bindiff-data-named-slot");
+    let store = scratch.0.join("store");
+    let shared = fixture("named_slot_shared.so");
+    let names = symbols(&shared);
+    let view = |new: &str, view: &str| rows(&store, &shared, &fixture(new), view, &[], &names);
+    // The record points into named_table: another module's in one build,
+    // the image's own in the other. The loader binds both by that name.
+    assert!(
+        view("named_slot_own.so", "identical").contains_key("t_info"),
+        "{:?}",
+        view("named_slot_own.so", "changed")
+    );
+    // Another table's name is another record.
+    assert!(
+        view("named_slot_other.so", "changed").contains_key("t_info"),
+        "{:?}",
+        view("named_slot_other.so", "identical")
+    );
+    // An image that also holds a static table of that name binds the slot
+    // to one of two objects of one name: the name proves nothing, and the
+    // record compares as before, by the table it points to.
+    assert!(
+        view("named_slot_dup.so", "changed").contains_key("t_info"),
+        "{:?}",
+        view("named_slot_dup.so", "identical")
+    );
+}
+
 #[test]
 fn a_build_compared_with_itself_is_identical() {
     let scratch = Scratch::new("bindiff-data-same");
