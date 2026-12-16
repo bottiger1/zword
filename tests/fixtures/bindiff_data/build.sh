@@ -148,3 +148,8 @@ awk 'BEGIN { print "void f_tail(volatile long *g, long x) {";
 gcc -O2 -fPIC -shared -fcf-protection=none -Wl,--build-id=none /tmp/cut_short.c -o cut_short.so
 gzip -9 -n -f cut_short.so
 rm -f /tmp/cut_short.c
+# A member offset that moves only in a cold part (t_cold.cold), with gcc.
+for e in base field; do
+  gcc -O2 -fPIC -shared -nostdlib -ffunction-sections -fno-stack-protector -fcf-protection=none -g0 \
+    -Wl,--build-id=none -Wl,--unresolved-symbols=ignore-all -DEDIT_$e -o coldshift_$e.so coldshift.c
+done

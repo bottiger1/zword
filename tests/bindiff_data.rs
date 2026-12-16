@@ -1757,6 +1757,55 @@ fn one_member_added_to_a_structure_is_one_shift_over_every_reader() {
 }
 
 #[test]
+fn a_shift_inside_a_cold_part_is_the_same_shift_as_in_its_owners_code() {
+    let scratch = Scratch::new("bindiff-data-cold-shift");
+    let store = scratch.0.join("store");
+    let (base, field) = (fixture("coldshift_base.so"), fixture("coldshift_field.so"));
+    let reply = zword(&store, &["diff", &base, &field, "--view", "shifts"]);
+    let top = &reply["rows"][0];
+    assert_eq!(top["kind"], "member_offset", "{reply}");
+    assert_eq!(top["delta"], "0x8", "{reply}");
+    assert_eq!(top["pairs"], 2, "{reply}");
+    let mut examples: Vec<&str> = top["examples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|example| example["old"]["name"].as_str().unwrap())
+        .collect();
+    examples.sort();
+    assert_eq!(examples, ["t_cold.cold", "t_hot"], "{reply}");
+    // t_cold's own code is the same: it is not read, and is never called
+    // unexplained.
+    assert_eq!(reply["operand_pairs_unexplained"], 0, "{reply}");
+    assert_eq!(reply["changed_part_pairs"], 1, "{reply}");
+    // The changed list still shows one row per function.
+    let changed = zword(&store, &["diff", &base, &field, "--view", "changed"]);
+    let names: Vec<&str> = changed["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["old"]["name"].as_str().unwrap())
+        .collect();
+    assert!(!names.contains(&"t_cold.cold"), "{changed}");
+    let row = changed["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["old"]["name"] == "t_cold")
+        .unwrap_or_else(|| panic!("{changed}"));
+    for kind in ["operands", "cold_part"] {
+        assert!(
+            row["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|listed| listed == kind),
+            "{row}"
+        );
+    }
+}
+
+#[test]
 fn texts_the_decompiler_cut_are_never_equal_and_say_which_side_was_cut() {
     use std::io::Read;
     let scratch = Scratch::new("bindiff-data-cut-texts");

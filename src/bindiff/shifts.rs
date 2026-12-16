@@ -230,7 +230,6 @@ pub(crate) fn shifts(
         if left.len() != right.len() {
             continue;
         }
-        read += 1;
         let mut seen: BTreeSet<(Kind, i64)> = BTreeSet::new();
         let mut other = false;
         for (old, new) in left.iter().zip(&right) {
@@ -246,6 +245,13 @@ pub(crate) fn shifts(
                 }
             }
         }
+        // A function whose own code is the same and whose operands differ
+        // in a part of its code (read as the part's own pair): nothing to
+        // read here.
+        if seen.is_empty() && !other {
+            continue;
+        }
+        read += 1;
         if seen.is_empty() {
             unexplained.push(*at);
         } else if other {

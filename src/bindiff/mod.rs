@@ -775,12 +775,25 @@ impl Context<'_> {
             (Err(reply), _) | (_, Err(reply)) => return Ok(reply),
         };
         let diff = self.diff;
-        let pairs: Vec<(u32, &Pair)> = diff
+        let mut pairs: Vec<(u32, &Pair)> = diff
             .changed
             .iter()
             .map(|at| (*at, &diff.pairs[*at as usize]))
             .filter(|(_, pair)| self.keep_pair(pair))
             .collect();
+        let changed = pairs.len();
+        // The parts of the owners' code are read as their own pairs: a
+        // member offset or an immediate that moved in a cold part or a
+        // chained fragment is the same shift as in the owner's own code.
+        pairs.extend(
+            diff.pairs
+                .iter()
+                .enumerate()
+                .filter(|(_, pair)| {
+                    pair.part && !pair.identical && !pair.same_code && self.keep_function_pair(pair)
+                })
+                .map(|(at, pair)| (at as u32, pair)),
+        );
         let operands = pairs
             .iter()
             .filter(|(_, pair)| pair.changes & change::OPERANDS != 0)
@@ -823,7 +836,8 @@ impl Context<'_> {
             .collect();
         let mut reply = self.page(rows);
         reply["status"] = json!("complete");
-        reply["changed_pairs"] = json!(pairs.len());
+        reply["changed_pairs"] = json!(changed);
+        reply["changed_part_pairs"] = json!(pairs.len() - changed);
         reply["operand_pairs"] = json!(operands);
         reply["operand_pairs_read"] = json!(read);
         reply["operand_pairs_unexplained"] = json!(unexplained.len());
@@ -840,7 +854,7 @@ impl Context<'_> {
             reply["filters"]["changed_pairs_before_filters"] = json!(self.total_before_filters());
         }
         reply["note"] = json!(
-            "Each row is one change of an operand among changed pairs whose instructions are the same in kind and order (changes operands): a displacement from a register (member_offset, which includes an addend lea computes), the slot of a call or jump through memory (call_slot), a stack displacement (stack_offset) or an immediate (read as a signed value of its operand's width, whichever encoding gives it), moved by delta (an immediate's at that width). Every row is listed, most pairs first, paged by offset and limit. pairs counts the pairs with at least one such change; a pair can be in several rows. A member_offset or call_slot row with many pairs is usually one change to a structure or class; old_from and old_to bound the old values that moved. Pairs whose instruction counts differ are not read. operand_pairs_unexplained counts the pairs read that are in no row (unexplained_examples names some): what differs in them is a register, an operand's kind or width, a memory operand's base, index, scale, size or segment, or a branch distance, which no row describes. operand_pairs_partly_explained counts the pairs in a row that also differ in a register, an operand's kind or width or a memory operand's base, index, scale, size or segment, RIP-relative and absolute ones included (the displacement of those is a data address, not compared) (partly_explained_examples names some). A pair whose only change is a call target or the data an address reaches is classed call_targets or data, not operands, and this view does not read it."
+            "Each row is one change of an operand among changed pairs whose instructions are the same in kind and order (changes operands): a displacement from a register (member_offset, which includes an addend lea computes), the slot of a call or jump through memory (call_slot), a stack displacement (stack_offset) or an immediate (read as a signed value of its operand's width, whichever encoding gives it), moved by delta (an immediate's at that width). Every row is listed, most pairs first, paged by offset and limit. pairs counts the pairs with at least one such change; a pair can be in several rows. A member_offset or call_slot row with many pairs is usually one change to a structure or class; old_from and old_to bound the old values that moved. Pairs whose instruction counts differ are not read. The parts of a function's own code (a .cold or .part. piece, a chained unwind fragment), which the changed list shows in their owner's row, are read as their own pairs (changed_part_pairs counts them); a function whose own code is the same is not read. operand_pairs_unexplained counts the pairs read that are in no row (unexplained_examples names some): what differs in them is a register, an operand's kind or width, a memory operand's base, index, scale, size or segment, or a branch distance, which no row describes. operand_pairs_partly_explained counts the pairs in a row that also differ in a register, an operand's kind or width or a memory operand's base, index, scale, size or segment, RIP-relative and absolute ones included (the displacement of those is a data address, not compared) (partly_explained_examples names some). A pair whose only change is a call target or the data an address reaches is classed call_targets or data, not operands, and this view does not read it."
         );
         Ok(reply)
     }
@@ -894,9 +908,11 @@ impl Context<'_> {
     }
 
     fn keep_pair(&self, pair: &Pair) -> bool {
-        if pair.part {
-            return false;
-        }
+        !pair.part && self.keep_function_pair(pair)
+    }
+
+    /// [`Self::keep_pair`] for a pair of parts too (see [`Pair::part`]).
+    fn keep_function_pair(&self, pair: &Pair) -> bool {
         let range = match self.request.side.unwrap_or(Which::Old) {
             Which::Old => self.in_range(self.old_index, pair.old),
             Which::New => self.in_range(self.new_index, pair.new),
