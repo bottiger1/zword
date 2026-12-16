@@ -65,6 +65,8 @@ const MAX_VTABLE_SLOTS: usize = 4096;
 const MAX_PIECES: usize = 1_000_000;
 /// Entries of a jump table read (eight bytes each fit one mapped read).
 const MAX_TABLE_ENTRIES: usize = 512;
+/// Most chained unwind rows read after a function for its extent.
+const MAX_CHAINED_PARTS: usize = 64;
 /// Relative relocations read to find pointers in read-only data.
 const MAX_RELATIVE_RELOCATIONS: usize = 16_000_000;
 /// Token of an encoding the decoder rejects.
@@ -693,15 +695,23 @@ impl<'a> FunctionDecoder<'a> {
         }
         let bytes = std::mem::take(&mut self.buffer);
         match self.isa {
-            Isa::X86 { bits } => decode_x86(
-                &self.layout,
-                &self.slots,
-                bits,
-                start,
-                &bytes,
-                known,
-                &mut decoded,
-            ),
+            Isa::X86 { bits } => {
+                let image = self.image;
+                let read_u32 = |address: u64| {
+                    let bytes = image.read_code(address, 4).ok()?;
+                    Some(u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?))
+                };
+                decode_x86(
+                    &self.layout,
+                    &self.slots,
+                    bits,
+                    start,
+                    &bytes,
+                    known,
+                    &read_u32,
+                    &mut decoded,
+                )
+            }
             Isa::Aarch64 => decode_aarch64(&self.layout, start, &bytes, known, &mut decoded),
         }
         self.buffer = bytes;
@@ -719,6 +729,147 @@ enum Dynamic {
     Pair(u64),
     /// The instruction before called with it: `rax` holds that address.
     Returned(u64),
+}
+
+/// The bit of a 64-bit general register (`rax` to `r15`), zero for any
+/// other register.
+fn register_bit(register: Register) -> u16 {
+    let full = register.full_register();
+    let at = (full as u32).wrapping_sub(Register::RAX as u32);
+    if at < 16 && full.size() == 8 {
+        1 << at
+    } else {
+        0
+    }
+}
+
+/// Registers a Windows x64 call may change (`rax`, `rcx`, `rdx`, `r8` to
+/// `r11`); the others keep their values across it.
+const VOLATILE_REGISTERS: u16 = 0b0000_1111_0000_0111;
+
+/// Most instructions read for [`image_base_registers`].
+const MAX_BASE_FLOW_INSTRUCTIONS: usize = 1 << 16;
+
+/// The registers that hold the image base at each instruction of an x64
+/// PE function (a bit each, see [`register_bit`]), by address: those
+/// `lea r, [__ImageBase]` loaded on every path that reaches it, where no
+/// instruction on the way writes them and no call changes them. Paths
+/// follow branches, and an indirect jump through a table indexed from the
+/// base goes to the entries of that table. An instruction no path is known
+/// to reach holds none. Empty when the function never loads the base.
+fn image_base_registers(
+    bits: u32,
+    start: u64,
+    bytes: &[u8],
+    base: u64,
+    read_u32: &dyn Fn(u64) -> Option<u32>,
+) -> HashMap<u64, u16> {
+    let mut decoder = Decoder::with_ip(bits, bytes, start, DecoderOptions::NONE);
+    let mut instructions: Vec<Instruction> = Vec::new();
+    let mut loads = false;
+    while decoder.can_decode() && instructions.len() < MAX_BASE_FLOW_INSTRUCTIONS {
+        let instruction = decoder.decode();
+        loads |= instruction.mnemonic() == Mnemonic::Lea
+            && instruction.is_ip_rel_memory_operand()
+            && instruction.ip_rel_memory_address() == base;
+        instructions.push(instruction);
+    }
+    if !loads {
+        return HashMap::new();
+    }
+    let at = |address: u64| {
+        instructions
+            .binary_search_by_key(&address, Instruction::ip)
+            .ok()
+    };
+    let mut info = iced_x86::InstructionInfoFactory::new();
+    let mut entry: Vec<Option<u16>> = vec![None; instructions.len()];
+    entry[0] = Some(0);
+    let mut work = vec![0_usize];
+    while let Some(ordinal) = work.pop() {
+        let instruction = &instructions[ordinal];
+        let Some(holds) = entry[ordinal] else {
+            continue;
+        };
+        let mut out = holds;
+        for used in info.info(instruction).used_registers() {
+            if matches!(
+                used.access(),
+                iced_x86::OpAccess::Write
+                    | iced_x86::OpAccess::CondWrite
+                    | iced_x86::OpAccess::ReadWrite
+                    | iced_x86::OpAccess::ReadCondWrite
+            ) {
+                out &= !register_bit(used.register());
+            }
+        }
+        if instruction.mnemonic() == Mnemonic::Lea
+            && instruction.is_ip_rel_memory_operand()
+            && instruction.ip_rel_memory_address() == base
+            && instruction.op0_kind() == OpKind::Register
+        {
+            out |= register_bit(instruction.op0_register());
+        }
+        let next = ordinal + 1;
+        let target = || {
+            (instruction.op0_kind() == OpKind::NearBranch64)
+                .then(|| at(instruction.near_branch_target()))
+                .flatten()
+        };
+        let mut successors: Vec<usize> = Vec::new();
+        match instruction.flow_control() {
+            FlowControl::Next | FlowControl::XbeginXabortXend => successors.push(next),
+            FlowControl::Call | FlowControl::IndirectCall => {
+                out &= !VOLATILE_REGISTERS;
+                successors.push(next);
+            }
+            FlowControl::ConditionalBranch => {
+                successors.push(next);
+                successors.extend(target());
+            }
+            FlowControl::UnconditionalBranch => successors.extend(target()),
+            FlowControl::IndirectBranch => {
+                // The table the dispatch read, a few instructions back.
+                let table = instructions[ordinal.saturating_sub(4)..ordinal]
+                    .iter()
+                    .rev()
+                    .find(|load| {
+                        load.op_count() == 2
+                            && load.op1_kind() == OpKind::Memory
+                            && load.memory_index_scale() == 4
+                            && register_bit(load.memory_base()) & holds != 0
+                    })
+                    .map(|load| base.wrapping_add(load.memory_displacement64() & 0xffff_ffff));
+                // Its entries, while each lands on an instruction here.
+                if let Some(table) = table {
+                    for ordinal in 0..MAX_TABLE_ENTRIES as u64 {
+                        let landing = read_u32(table.wrapping_add(ordinal * 4))
+                            .and_then(|entry| at(base.wrapping_add(u64::from(entry))));
+                        match landing {
+                            Some(landing) => successors.push(landing),
+                            None => break,
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        for successor in successors {
+            if successor >= instructions.len() {
+                continue;
+            }
+            let merged = entry[successor].map_or(out, |before| before & out);
+            if entry[successor] != Some(merged) {
+                entry[successor] = Some(merged);
+                work.push(successor);
+            }
+        }
+    }
+    instructions
+        .iter()
+        .zip(entry)
+        .filter_map(|(instruction, holds)| Some((instruction.ip(), holds.filter(|h| *h != 0)?)))
+        .collect()
 }
 
 /// True when a function of unknown extent ends after this instruction:
@@ -752,6 +903,7 @@ fn x86_absolute_memory(instruction: &Instruction) -> bool {
         && !matches!(instruction.segment_prefix(), Register::FS | Register::GS)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_x86(
     layout: &Layout,
     slots: &Slots,
@@ -759,6 +911,7 @@ fn decode_x86(
     start: u64,
     bytes: &[u8],
     known: bool,
+    read_u32: &dyn Fn(u64) -> Option<u32>,
     decoded: &mut Decoded,
 ) {
     let end = start + bytes.len() as u64;
@@ -771,12 +924,12 @@ fn decode_x86(
     // A local-dynamic sequence: `lea rdi, [module pair]`, the call that
     // returns the module's block, then an access at an offset into it.
     let mut dynamic = Dynamic::None;
-    // The register `lea r, [__ImageBase]` loaded, while it holds the base:
-    // to the next instruction that writes it, changes the flow, or that a
-    // branch seen so far goes to.
-    let mut based: Option<Register> = None;
-    let mut branched_to: HashSet<u64> = HashSet::new();
-    let mut info = iced_x86::InstructionInfoFactory::new();
+    // The registers that hold the image base at each instruction, on
+    // every path that reaches it (see `image_base_registers`).
+    let based = layout
+        .image_base
+        .map(|base| image_base_registers(bits, start, bytes, base, read_u32))
+        .unwrap_or_default();
     // The first table indexed from the image base inside the extent: code
     // ends before it when nothing branches past it.
     let mut inline_table = u64::MAX;
@@ -787,9 +940,7 @@ fn decode_x86(
         decoder.decode_out(&mut instruction);
         let after_call = std::mem::replace(&mut dynamic, Dynamic::None);
         decoded.bytes = decoder.ip() - start;
-        if branched_to.contains(&instruction.ip()) {
-            based = None;
-        }
+        let holds_base = based.get(&instruction.ip()).copied().unwrap_or(0);
         if instruction.is_invalid() {
             decoded.flags |= flag::INVALID;
             invalid += 1;
@@ -933,15 +1084,20 @@ fn decode_x86(
                     // A table the code indexes from the image base: the
                     // table, as data any other code indexes, not its
                     // displacement.
-                    let table = based
-                        .filter(|register| {
-                            target.is_none()
-                                && instruction.memory_base() == *register
-                                && instruction.memory_index() != Register::None
-                                && instruction.memory_displ_size() >= 4
-                                && instruction.mnemonic() != Mnemonic::Lea
-                        })
-                        .and(layout.image_base)
+                    // The base is a register that holds the image base
+                    // with any index, or the index, unscaled, with a base.
+                    let (base, index) = (instruction.memory_base(), instruction.memory_index());
+                    let based_operand = (register_bit(base) & holds_base != 0
+                        && index != Register::None)
+                        || (register_bit(index) & holds_base != 0
+                            && instruction.memory_index_scale() == 1
+                            && base != Register::None);
+                    let table = (target.is_none()
+                        && based_operand
+                        && instruction.memory_displ_size() >= 4
+                        && instruction.mnemonic() != Mnemonic::Lea)
+                        .then_some(layout.image_base)
+                        .flatten()
                         .and_then(|base| base.checked_add(displacement & 0xffff_ffff))
                         .filter(|table| layout.is_mapped(*table));
                     if let Some(table) = table {
@@ -1118,30 +1274,6 @@ fn decode_x86(
         };
         if let Flow::Conditional(Some(target)) | Flow::Jump(Some(target)) = flow {
             furthest = furthest.max(target);
-            branched_to.insert(target);
-        }
-        if let Some(register) = based
-            && (!matches!(flow, Flow::Next)
-                || info.info(&instruction).used_registers().iter().any(|used| {
-                    used.register().full_register() == register.full_register()
-                        && matches!(
-                            used.access(),
-                            iced_x86::OpAccess::Write
-                                | iced_x86::OpAccess::CondWrite
-                                | iced_x86::OpAccess::ReadWrite
-                                | iced_x86::OpAccess::ReadCondWrite
-                        )
-                }))
-        {
-            based = None;
-        }
-        if instruction.mnemonic() == Mnemonic::Lea
-            && instruction.is_ip_rel_memory_operand()
-            && layout.image_base == Some(instruction.ip_rel_memory_address())
-            && instruction.op0_kind() == OpKind::Register
-            && instruction.op0_register().size() == 8
-        {
-            based = Some(instruction.op0_register());
         }
         after_stop = matches!(flow, Flow::Stop | Flow::Jump(_) | Flow::IndirectJump);
         decoded.instructions.push(DecodedInstruction {
@@ -2435,11 +2567,31 @@ fn place_rows(
         }
         let (function_start, function_end) = (u64_at(row, 0), u64_at(row, 8));
         let decoded = decoder.decode(function_start, function_end);
-        // The extent the index gives the function: its code, then any
-        // table it holds after the code (decoding stops at such a table).
+        // Up to the next function the index gives: the function's code,
+        // the parts of the same function its unwind rows chain right after
+        // it, then any table it keeps after that code, inside its extent or
+        // past its unwind data's end (decoding stops at such a table).
         let extent_end = index
             .at_entry(function_start)
-            .map_or(function_end, |function| function.end.max(function_end));
+            .map_or(function_end, |function| {
+                let owner = image
+                    .pe_x64_chained_owner(function.address)
+                    .unwrap_or(function.address);
+                let mut end = function.end.max(function_end);
+                let mut ordinal = function.ordinal + 1;
+                while ordinal < index.len() && ordinal - function.ordinal <= MAX_CHAINED_PARTS {
+                    let next = index.function(ordinal);
+                    if next.address < end || next.end <= next.address {
+                        break;
+                    }
+                    if image.pe_x64_chained_owner(next.address) != Some(owner) {
+                        return end.max(next.address);
+                    }
+                    end = next.end;
+                    ordinal += 1;
+                }
+                end
+            });
         for table in candidates {
             let based = decoded.based_tables.contains(&table);
             let lies_in_code = !is_place(table);
@@ -2841,6 +2993,7 @@ mod tests {
             start,
             bytes,
             true,
+            &|_| None,
             &mut decoded,
         );
         decoded
@@ -2956,6 +3109,7 @@ mod tests {
             0x40_1000,
             &[0x31, 0xc0, 0xc3, 0x0f, 0x0b],
             false,
+            &|_| None,
             &mut decoded,
         );
         assert_eq!(decoded.instructions.len(), 2);

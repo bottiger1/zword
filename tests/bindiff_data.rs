@@ -389,6 +389,33 @@ fn a_switch_table_indexed_from_the_image_base_compares_by_where_its_cases_land()
 }
 
 #[test]
+fn a_switch_whose_base_register_lives_across_the_flow_compares_its_tables() {
+    let scratch = Scratch::new("bindiff-data-switch-flow");
+    let store = scratch.0.join("store");
+    let base = fixture("switch_flow_base.dll");
+    // Each edit and the function whose table it changes; every other
+    // function is the same and must not differ.
+    let functions = ["f_loop", "f_two", "f_byte", "f_two2", "g0", "g1", "g2"];
+    for (edit, function) in [
+        ("loop", "f_loop"),
+        ("second", "f_two"),
+        ("byte", "f_byte"),
+        ("b", "f_two2"),
+    ] {
+        let new = fixture(&format!("switch_flow_{edit}.dll"));
+        let changed = rows_by_name(&store, &base, &new, "changed");
+        let identical = rows_by_name(&store, &base, &new, "identical");
+        assert!(changed.contains_key(function), "{edit}: {changed:?}");
+        for other in functions.iter().filter(|other| **other != function) {
+            assert!(
+                identical.contains_key(*other),
+                "{edit}: {other}: {changed:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_build_compared_with_itself_is_identical() {
     let scratch = Scratch::new("bindiff-data-same");
     let store = scratch.0.join("store");

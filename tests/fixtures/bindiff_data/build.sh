@@ -214,3 +214,8 @@ for v in 1 2; do gcc $F -DVER=$v -o named_obj_$v.so named_obj.c; done
 #   for e in base swap two shift swapc; do
 #     cl /nologo /O2 /GS- /LD /DEDIT_$e switch_rva.c /Fe:switch_rva_$e.dll /link /NOENTRY /NODEFAULTLIB
 #   done
+# switch_flow.c: switches whose image base register lives across calls,
+# indexes a byte table, or serves two switches (cl 19.50). Built where cl is:
+#   for e in base loop second byte b; do
+#     cl /nologo /O2 /GS- /LD /DEDIT_$e switch_flow.c /Fe:switch_flow_$e.dll /link /NOENTRY /NODEFAULTLIB
+#   done
