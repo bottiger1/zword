@@ -288,3 +288,65 @@ fn a_merge_over_xmm0_a_return_may_leave_as_its_result_keeps_the_callers_bits() {
     assert!(!shown.contains(MERGE), "{shown}");
     assert_eq!(check_traces("double over xmm0", &ir, &output), 6);
 }
+
+/// RBX saved; `rbx = rcx * 3` (a value the function computed, no entry
+/// value); then `if (rdx == 5) bl = 1;`, and with `both` also `else bl =
+/// 0;`; then `end`, RBX restored and a return. Without `both`, the join
+/// holds the wide product on one path and the merge on the other.
+fn over_product(both: bool, end: Vec<Effect>) -> FunctionIr {
+    let product = Value::Binary {
+        op: BinaryOp::Multiply,
+        left: Box::new(read("rcx")),
+        right: Box::new(constant(3)),
+        bits: 64,
+    };
+    let other = if both {
+        vec![set_low_byte("rbx", 0), branch(0x30, None)]
+    } else {
+        vec![branch(0x30, None)]
+    };
+    function(vec![
+        block(
+            0,
+            &[3, 0x20],
+            vec![
+                store(absolute(SAVE), read("rbx")),
+                write("rbx", product),
+                compare(read("rdx"), constant(5)),
+                branch(0x20, Some("e")),
+            ],
+        ),
+        block(3, &[0x30], other),
+        block(
+            0x20,
+            &[0x30],
+            vec![set_low_byte("rbx", 1), branch(0x30, None)],
+        ),
+        block(0x30, &[], restored(end)),
+    ])
+}
+
+const UPPER: &str = "& 0xffffffffffffff00)";
+
+#[test]
+fn a_byte_set_over_a_computed_value_and_read_only_as_that_byte_keeps_none_of_it() {
+    for both in [true, false] {
+        let ir = over_product(both, low_byte_stored());
+        let output = run(&ir, Some(side("pe", "x86_64")));
+        let shown = text(&output);
+        assert!(!shown.contains(UPPER), "{shown}");
+        assert!(shown.contains("*(uint8_t*)0x6100 = "), "{shown}");
+        assert_eq!(check_traces("byte over product", &ir, &output), 6);
+    }
+}
+
+#[test]
+fn a_byte_set_over_a_computed_value_read_whole_keeps_its_upper_bits() {
+    for both in [true, false] {
+        let ir = over_product(both, vec![store(absolute(0x5000), read("rbx"))]);
+        let output = run(&ir, Some(side("pe", "x86_64")));
+        let shown = text(&output);
+        assert!(shown.contains(UPPER), "{shown}");
+        assert_eq!(check_traces("byte over product stored", &ir, &output), 6);
+    }
+}
