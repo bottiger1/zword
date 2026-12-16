@@ -22,7 +22,7 @@
 #[macro_export]
 macro_rules! fork_revision {
     () => {
-        "fork/305"
+        "fork/307"
     };
 }
 
@@ -70,10 +70,10 @@ mod tests {
     /// computed from the revision, not pinned.
     #[test]
     fn the_revision_and_its_key_form_are_pinned() {
-        assert_eq!(super::FORK_REVISION, "fork/305");
+        assert_eq!(super::FORK_REVISION, "fork/307");
         assert_eq!(
             with_fork_revision!("function-index-v6"),
-            "function-index-v6+fork/305"
+            "function-index-v6+fork/307"
         );
         assert!(super::is_current(with_fork_revision!("x")));
         assert!(!super::is_current("x+fork/0"));
