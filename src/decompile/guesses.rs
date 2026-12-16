@@ -125,6 +125,9 @@ pub enum Candidate {
     /// No integer arguments for a System V call of floating-point ones
     /// whose integer positions are not known (`(?, /*float*/ x)`).
     NoIntegerArguments,
+    /// The integer register of a Microsoft x64 position that may pass its
+    /// XMM register instead (`?` in the default text).
+    PositionRegister,
     /// `this` of a function the class model places in a class without
     /// proving it (`classes::virtual_calls::proven_vtable_class`): a
     /// vtable holds it but something else may enter it too, or its symbol
@@ -133,7 +136,7 @@ pub enum Candidate {
 }
 
 impl Candidate {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::InferredReturn,
         Self::LikelyVoid,
         Self::ByteResult,
@@ -149,6 +152,7 @@ impl Candidate {
         Self::LibraryName,
         Self::TablePointer,
         Self::NoIntegerArguments,
+        Self::PositionRegister,
         Self::InferredThis,
     ];
 
@@ -170,6 +174,7 @@ impl Candidate {
             Self::LibraryName => "library_name",
             Self::TablePointer => "table_pointer",
             Self::NoIntegerArguments => "no_integer_arguments",
+            Self::PositionRegister => "position_register",
             Self::InferredThis => "inferred_this",
         }
     }
@@ -192,6 +197,7 @@ impl Candidate {
             Self::LibraryName => "library name",
             Self::TablePointer => "table pointer",
             Self::NoIntegerArguments => "no integer arguments",
+            Self::PositionRegister => "integer register of a position",
             Self::InferredThis => "inferred this class",
         }
     }
@@ -329,6 +335,10 @@ pub fn apply_framed_with(
         guesses.add(Candidate::LibraryName, library_names(lines));
         guesses.add(Candidate::TablePointer, table_pointers(lines, convention));
         guesses.add(Candidate::NoIntegerArguments, no_integer_arguments(lines));
+        guesses.add(
+            Candidate::PositionRegister,
+            position_registers(lines, convention),
+        );
     }
     if let Some(line) = guesses.count_line() {
         let at = declaration(lines).unwrap_or(0);
@@ -779,6 +789,117 @@ fn table_call(
             &line[close..]
         ));
     }
+}
+
+/// The readable guess that a Microsoft x64 position whose callee may read
+/// either register reads the integer one: a `?` in a call's list, not its
+/// last argument, at position `i` (of the first four) becomes the entry
+/// value of that position's integer register, with the XMM register it
+/// may be instead, `rdx/*~ or xmm1 */`. The XMM register instead,
+/// `/*xmm0*/ xmm0/*~ or rcx */`, where the function's own parameters name
+/// that position's XMM register and not its integer one, where the call
+/// passes floating point at another position, or where the function
+/// returns floating point: code that hands on a value untouched next to
+/// floating-point work most often hands on a floating-point value (every
+/// such case in the difftest corpus and fixtures does). Where the
+/// parameters name both registers, nothing. In a
+/// Microsoft x64 text a `?`
+/// before another argument is only ever such a position
+/// (`calls::RecoveredCall::undecided_positions`): the register holds the
+/// value this function received there on every path. A last `?` may
+/// also stand for further arguments and is left as it is. Runs after
+/// [`table_pointers`], whose comments hold what they moved. Returns the
+/// number of positions changed.
+fn position_registers(
+    lines: &mut [String],
+    convention: Option<crate::ir::CallConvention>,
+) -> usize {
+    use crate::ir::CallConvention;
+    if convention.or_else(|| header_convention(&lines.join("\n")))
+        != Some(CallConvention::MicrosoftX64)
+    {
+        return 0;
+    }
+    let registers = argument_registers(CallConvention::MicrosoftX64);
+    // The function's own parameters say which register of a position it
+    // received a value in: one that reads only the XMM register of a
+    // position (a floating-point parameter) hands on that register.
+    let parameters = parameter_names(lines);
+    let declares = |name: &str| parameters.iter().any(|parameter| parameter == name);
+    // A function that returns floating point hands on floating point.
+    let float_result = declaration(lines).is_some_and(|at| {
+        let line = lines[at].strip_prefix(UNCLAIMED).unwrap_or(&lines[at]);
+        line.starts_with("/*float*/ ") || line.starts_with("/*double*/ ")
+    });
+    let mut changed = 0;
+    for line in lines.iter_mut().filter(|line| !line.starts_with("//")) {
+        let ranges = code_ranges(line);
+        let bytes = line.as_bytes();
+        // The places of the `?`s to change, with their positions.
+        let mut places: Vec<(usize, usize, bool)> = Vec::new();
+        for open in 1..bytes.len() {
+            let before = bytes[open - 1];
+            if bytes[open] != b'('
+                || !in_code(&ranges, open)
+                || !(before == b')' || (ident_byte(before) && !keyword_before(line, open)))
+            {
+                continue;
+            }
+            let Some(close) = closing(line, open, &ranges) else {
+                continue;
+            };
+            let shown = arguments(line, open, close, &ranges);
+            // A call that passes floating point elsewhere in its list.
+            let floats = shown.iter().any(|argument| xmm_passed(argument));
+            for (index, argument) in shown.iter().enumerate().take(shown.len() - 1) {
+                if index < registers.len() && *argument == "?" {
+                    let at = argument.as_ptr() as usize - line.as_ptr() as usize;
+                    places.push((at, index, floats));
+                }
+            }
+        }
+        places.sort_unstable();
+        places.dedup();
+        for &(at, index, floats) in places.iter().rev() {
+            let integer = registers[index];
+            let xmm = format!("xmm{index}");
+            let float = match (declares(integer), declares(&xmm)) {
+                (true, true) => continue,
+                (false, true) => true,
+                _ => floats || float_result,
+            };
+            let shown = if float {
+                format!("/*{xmm}*/ {xmm}/*~ or {integer} */")
+            } else {
+                format!("{integer}/*~ or {xmm} */")
+            };
+            line.replace_range(at..at + 1, &shown);
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// The names of the function's own parameters, from its declaration.
+fn parameter_names(lines: &[String]) -> Vec<String> {
+    let Some(at) = declaration(lines) else {
+        return Vec::new();
+    };
+    let declared = &lines[at];
+    let (Some(open), Some(close)) = (declared.find('('), declared.rfind(')')) else {
+        return Vec::new();
+    };
+    declared[open + 1..close]
+        .split(',')
+        .filter_map(|parameter| {
+            parameter
+                .trim()
+                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .filter(|name| !name.is_empty() && *name != "void")
+                .map(str::to_owned)
+        })
+        .collect()
 }
 
 /// The System V clause of a text whose calls list floating-point arguments

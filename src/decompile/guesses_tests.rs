@@ -645,3 +645,66 @@ fn a_system_v_call_of_floats_takes_no_integer_arguments_as_a_guess() {
         assert_eq!(guesses.count(Candidate::NoIntegerArguments), 0, "{shown}");
     }
 }
+
+#[test]
+fn a_microsoft_x64_position_of_either_register_reads_the_integer_one_as_a_guess() {
+    const HEADER: &str = "// assumes: microsoft_x64 at 3 calls with inferred arguments\n";
+    let (text, guesses) = readable(&format!(
+        "{HEADER}uint64_t f(uint64_t rcx) {{\n\
+         \x20   (*p)(?, /*float*/ x);\n\
+         \x20   v1 = g(rcx, ?, ?, 4) + h(?, 2);\n\
+         \x20   (*p)(rcx, ?);\n\
+         \x20   (*q)(rcx, 1, 2, 3, ?, 5);\n\
+         \x20   return v1 ? v1 : 2;\n\
+         }}"
+    ));
+    assert_eq!(guesses.count(Candidate::PositionRegister), 4, "{text}");
+    assert_eq!(
+        text.lines().skip(2).collect::<Vec<_>>(),
+        [
+            "uint64_t f(uint64_t rcx) {",
+            // Floating point passed elsewhere in the call: the XMM register.
+            "    (*p)(/*xmm0*/ xmm0/*~ or rcx */, /*float*/ x);",
+            "    v1 = g(rcx, rdx/*~ or xmm1 */, r8/*~ or xmm2 */, 4) + h(rcx/*~ or xmm0 */, 2);",
+            // A last `?` may stand for further arguments; a fifth
+            // argument is on the stack.
+            "    (*p)(rcx, ?);",
+            "    (*q)(rcx, 1, 2, 3, ?, 5);",
+            "    return v1 ? v1 : 2;",
+            "}",
+        ]
+    );
+    // A floating-point parameter handed on: its XMM register; a position
+    // the function received both registers of: no guess.
+    let (text, guesses) = readable(&format!(
+        "{HEADER}uint64_t f(uint128_t xmm0, uint64_t rdx, uint128_t xmm1) {{\n\
+         \x20   (*p)(?, ?, 3);\n\
+         }}"
+    ));
+    assert_eq!(guesses.count(Candidate::PositionRegister), 1, "{text}");
+    assert!(
+        text.contains("(*p)(/*xmm0*/ xmm0/*~ or rcx */, ?, 3);"),
+        "{text}"
+    );
+    // A function that returns floating point: the XMM register.
+    let (text, guesses) = readable(&format!(
+        "{HEADER}/*double*/ uint64_t f(uint64_t rcx) {{\n\
+         \x20   (*p)(?, 2);\n\
+         }}"
+    ));
+    assert_eq!(guesses.count(Candidate::PositionRegister), 1, "{text}");
+    assert!(
+        text.contains("(*p)(/*xmm0*/ xmm0/*~ or rcx */, 2);"),
+        "{text}"
+    );
+    // A text that names no Microsoft x64 calls: no guess.
+    for header in [
+        "// assumes: sysv_amd64 at 1 call with inferred arguments\n",
+        "",
+    ] {
+        let (shown, guesses) = readable(&format!(
+            "{header}uint64_t f(uint64_t rcx) {{\n\x20   (*p)(?, 1);\n}}"
+        ));
+        assert_eq!(guesses.count(Candidate::PositionRegister), 0, "{shown}");
+    }
+}
