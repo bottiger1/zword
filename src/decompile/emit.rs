@@ -1336,15 +1336,18 @@ fn shown_float_lane(
 pub(crate) enum UpperLanes {
     /// Zero.
     Zero,
-    /// What scalar code leaves: an entry value, what a call left, a load
-    /// or constant (a 16-byte constant pool), the wider scalar a narrower
+    /// What scalar code leaves: an entry value, what a call left, a
+    /// constant or a load from a constant address (a 16-byte constant
+    /// pool), a scalar-wide load, the wider scalar a narrower
     /// one was converted from or written over, a sign mask, or a packed
     /// conversion of such lanes (MSVC converts a scalar with the packed
     /// instruction: `cvtdq2ps xmm0, xmm0`).
     Scalar,
     /// What packed code leaves: a packed operation, also where lane moves
-    /// (a shuffle, an unpack) carry its lanes. Lanes moved from an entry
-    /// value, a load or a scalar are what scalar code left.
+    /// (a shuffle, an unpack) or a stack slot it was stored to carry its
+    /// lanes, and vector data a wide load reads through any other address.
+    /// Lanes moved from an entry value, a pool or a scalar are what scalar
+    /// code left.
     Packed,
 }
 
@@ -1399,9 +1402,7 @@ pub(crate) fn upper_lanes(function: &Function, value: ValueId, width: u16) -> Up
                     walk(function, *v, width, depth + 1, seen)
                 }
             }
-            // A load, also of 16 bytes: compilers load a scalar constant
-            // with `movaps`/`movapd` from a 16-byte pool.
-            Op::Load { .. } => UpperLanes::Scalar,
+            Op::Load { .. } => loaded(function, id, width, depth, seen),
             Op::Extract { lo: 0, v } => walk(function, *v, width, depth + 1, seen),
             // A lane taken from higher up: what that lane holds.
             Op::Extract { v, .. } => walk(function, *v, 0, depth + 1, seen),
@@ -1493,7 +1494,134 @@ pub(crate) fn upper_lanes(function: &Function, value: ValueId, width: u16) -> Up
             _ => UpperLanes::Packed,
         }
     }
+    /// The lanes of a load wider than a scalar, where they stay in place.
+    /// Compilers load a scalar constant with `movaps`/`movapd` from a
+    /// 16-byte pool: a load from a constant address is what scalar code
+    /// left. A reload of the function's own stack slot holds what was
+    /// stored there (a vector spilled across a call), and a load through
+    /// any other address (`_mm_loadu_ps(p)`, `*(__m128 *)p`) reads a
+    /// vector. Lanes moved out of a load (`width` 0: a shuffle or
+    /// broadcast of one of its lanes) are a scalar taken from memory, as
+    /// compilers take `_mm_cvtss_f32(_mm_shuffle_ps(v, v, 0x55))`.
+    fn loaded(
+        function: &Function,
+        id: ValueId,
+        width: u16,
+        depth: u8,
+        seen: &mut Vec<(ValueId, u16)>,
+    ) -> UpperLanes {
+        let value = function.value(id);
+        let Op::Load { addr, .. } = value.op else {
+            return UpperLanes::Scalar;
+        };
+        if value.bits <= 64 || width == 0 {
+            return UpperLanes::Scalar;
+        }
+        match frame_place(function, addr) {
+            Place::Constant => UpperLanes::Scalar,
+            Place::Frame(base, offset) => {
+                let mut worst = None;
+                for store in &function.values {
+                    let Op::Store { addr: at, v, .. } = store.op else {
+                        continue;
+                    };
+                    if function.value(v).bits != value.bits
+                        || frame_place(function, at) != Place::Frame(base, offset)
+                    {
+                        continue;
+                    }
+                    let lanes = walk(function, v, width, depth + 1, seen);
+                    worst = Some(worst.map_or(lanes, |worst: UpperLanes| worst.max(lanes)));
+                }
+                // A slot this function never wrote whole: what the
+                // caller passed there.
+                worst.unwrap_or(UpperLanes::Scalar)
+            }
+            Place::Other => UpperLanes::Packed,
+        }
+    }
     walk(function, value, width, 0, &mut Vec::new())
+}
+
+/// Where an address points, for [`upper_lanes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// A constant address: the image's data.
+    Constant,
+    /// The stack pointer's entry value or a frame slot, plus an offset.
+    Frame(FrameBase, i128),
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameBase {
+    StackPointer,
+    Slot(super::hir::SlotId),
+}
+
+/// Least constant taken for an image address rather than an offset.
+const MIN_IMAGE_ADDRESS: i128 = 0x10000;
+
+/// `addr` as a constant, or as a frame base plus a constant offset. An
+/// image address indexed by a register (a table of constants) counts as a
+/// constant.
+fn frame_place(function: &Function, mut addr: ValueId) -> Place {
+    let constant = |id: ValueId| match function.value(id).op {
+        Op::Const(c) => Some(i128::from(c.get() as u64 as i64)),
+        _ => None,
+    };
+    let mut offset: i128 = 0;
+    let other = |offset: i128| {
+        if offset.abs() >= MIN_IMAGE_ADDRESS {
+            Place::Constant
+        } else {
+            Place::Other
+        }
+    };
+    for _ in 0..16 {
+        match function.value(addr).op {
+            Op::Const(_) => return Place::Constant,
+            Op::LiveIn(var) if function.var_name(var) == "rsp" => {
+                return Place::Frame(FrameBase::StackPointer, offset);
+            }
+            Op::SlotAddr(slot) => return Place::Frame(FrameBase::Slot(slot), offset),
+            Op::Bin(BinaryOp::Add, a, b) => match (constant(a), constant(b)) {
+                (_, Some(c)) => {
+                    offset = offset.wrapping_add(c);
+                    addr = a;
+                }
+                (Some(c), None) => {
+                    offset = offset.wrapping_add(c);
+                    addr = b;
+                }
+                (None, None) => {
+                    // An image address in either operand, indexed by the
+                    // other.
+                    let image = |id: ValueId| match function.value(id).op {
+                        Op::Const(_) => true,
+                        Op::Bin(BinaryOp::Add, x, y) => [x, y]
+                            .into_iter()
+                            .any(|z| constant(z).is_some_and(|c| c.abs() >= MIN_IMAGE_ADDRESS)),
+                        _ => false,
+                    };
+                    return if image(a) || image(b) {
+                        Place::Constant
+                    } else {
+                        other(offset)
+                    };
+                }
+            },
+            Op::Bin(BinaryOp::Subtract, a, b) => match constant(b) {
+                Some(c) => {
+                    offset = offset.wrapping_sub(c);
+                    addr = a;
+                }
+                None => return other(offset),
+            },
+            _ => return other(offset),
+        }
+    }
+    Place::Other
 }
 
 /// The width of a scalar lane.
