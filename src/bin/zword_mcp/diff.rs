@@ -76,9 +76,11 @@ pub(crate) struct DiffRequest {
     pub except_changed_in: Option<String>,
     /// With except_changed_in: leave a row out only when its function
     /// changed the same way there, its counterparts in the two diffs'
-    /// other builds having the same code (instructions, constants, and
-    /// references that name the same callees, imports, strings and named
-    /// data). A change not shown to be the same stays.
+    /// other builds having the same code: instructions, constants, and
+    /// references to the same strings, imports (library and name), and
+    /// callees and named data whose names are unique in each build (a
+    /// callee with the same code of its own as well). A change not shown
+    /// to be the same stays.
     #[serde(default)]
     pub except_same_change: bool,
     /// Leave out rows whose name on either side is one of these (names a

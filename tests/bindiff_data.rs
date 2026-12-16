@@ -1406,6 +1406,56 @@ fn a_residue_leaves_out_only_the_changes_made_the_same_way() {
     assert_eq!(reply["filters"]["except_same_change"], true, "{reply}");
 }
 
+/// The rows of X against S by old name: all of them (`None`), or with the
+/// residue (Y against S) left out, every change of it or (`Some(true)`)
+/// only the changes made the same way.
+fn residue_rows(prefix: &str, ext: &str, same: Option<bool>) -> Vec<String> {
+    let scratch = Scratch::new(&format!("bindiff-data-{prefix}"));
+    let store = scratch.0.join("store");
+    let [s, x, y] = ["S", "X", "Y"].map(|build| fixture(&format!("{prefix}_{build}.{ext}")));
+    let residue = zword(&store, &["diff", &y, &s]);
+    let id = residue["diff_id"].as_str().unwrap().to_owned();
+    let mut args = vec!["diff", &x, &s, "--view", "changed"];
+    if let Some(same) = same {
+        args.extend_from_slice(&["--except-changed-in", &id]);
+        if same {
+            args.push("--except-same-change");
+        }
+    }
+    let reply = zword(&store, &args);
+    let mut names: Vec<String> = reply["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"))
+        .iter()
+        .map(|row| row["old"]["name"].as_str().unwrap().to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_change_is_the_same_only_where_the_callees_and_data_it_names_are_the_same() {
+    // Static functions and tables of one name in two units: f_move and
+    // f_tbl have the same instructions in X and Y, but call or read the
+    // statics of another unit, whose code differs. f_named calls a
+    // function whose name is unique and whose code is the same.
+    assert_eq!(
+        residue_rows("residue_units", "so", None),
+        ["f_move", "f_named", "f_tbl"]
+    );
+    assert!(residue_rows("residue_units", "so", Some(false)).is_empty());
+    assert_eq!(
+        residue_rows("residue_units", "so", Some(true)),
+        ["f_move", "f_tbl"]
+    );
+    // An import of one name from another library is another callee:
+    // f_imp calls foo from la.dll in X and from lb.dll in Y; f_bar calls
+    // bar from la.dll in both.
+    assert_eq!(residue_rows("residue_imp", "dll", None), ["f_bar", "f_imp"]);
+    assert!(residue_rows("residue_imp", "dll", Some(false)).is_empty());
+    assert_eq!(residue_rows("residue_imp", "dll", Some(true)), ["f_imp"]);
+}
+
 #[test]
 fn another_diff_that_shares_a_build_keeps_or_leaves_out_rows() {
     let scratch = Scratch::new("bindiff-data-against");

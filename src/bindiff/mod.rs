@@ -150,7 +150,7 @@ pub struct Request {
     /// With `except_changed_in`: leave a row out only when its function
     /// changed the same way there, its counterpart in that diff's other
     /// build having the same code as its counterpart here (see
-    /// [`matcher::code_key`]). A change shown different, or not shown the
+    /// [`matcher::CodeKeys::key`]). A change shown different, or not shown the
     /// same, stays.
     pub except_same_change: bool,
     /// Leave out rows whose name on either side is one of these, for
@@ -250,7 +250,7 @@ impl Differs {
     /// Keep only the functions that differ the same way in both diffs: the
     /// function of the shared build is paired in each, and its two
     /// counterparts (`here` resolves this diff's other build, `there` the
-    /// other diff's) have the same code by [`matcher::code_key`]. A change
+    /// other diff's) have the same code by [`matcher::CodeKeys::key`]. A change
     /// that cannot be shown the same is not in the set.
     fn same_change(
         mut self,
@@ -269,13 +269,14 @@ impl Differs {
             .filter(|pair| !pair.identical && !pair.same_code)
             .map(|pair| side_of(pair, self.other_side))
             .collect();
+        let (here, there) = (matcher::CodeKeys::new(here), matcher::CodeKeys::new(there));
         let mut same = HashSet::new();
         for pair in &this.pairs {
             let (shared, mine) = side_of(pair, self.side);
             if let Some(theirs) = counterpart.get(&shared)
                 && self.ordinals.contains(&shared)
-                && let Some(key) = matcher::code_key(here, mine)
-                && matcher::code_key(there, *theirs) == Some(key)
+                && let Some(key) = here.key(mine)
+                && there.key(*theirs) == Some(key)
             {
                 same.insert(shared);
             }

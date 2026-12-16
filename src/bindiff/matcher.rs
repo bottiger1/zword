@@ -179,6 +179,8 @@ pub(crate) struct Resolver<'a> {
     pub index: &'a FunctionIndex,
     /// Import names by slot address.
     pub imports_at: HashMap<u64, &'a str>,
+    /// The library the import table names for an import slot.
+    import_libraries: HashMap<u64, &'a str>,
     /// Data names the tables give, as (address, name hash, name), by
     /// address.
     data_names: Vec<(u64, u64, &'a str)>,
@@ -191,11 +193,19 @@ const MAX_DATA_SPAN: u64 = 64 * 1024;
 impl<'a> Resolver<'a> {
     pub fn new(features: &'a Features, index: &'a FunctionIndex) -> Self {
         let mut imports_at = HashMap::new();
+        let mut import_libraries = HashMap::new();
         let mut data_names = Vec::new();
         for ordinal in 0..index.name_count() {
             let name = index.name(ordinal);
-            if name.kind == NameKind::Import && !name.name.is_empty() {
-                imports_at.entry(name.address).or_insert(name.name);
+            if name.kind == NameKind::Import
+                && !name.name.is_empty()
+                && let std::collections::hash_map::Entry::Vacant(slot) =
+                    imports_at.entry(name.address)
+            {
+                slot.insert(name.name);
+                if let Some(library) = name.detail {
+                    import_libraries.insert(name.address, library);
+                }
             }
             if name.kind == NameKind::Data && name.inferred_from.is_none() && !name.name.is_empty()
             {
@@ -212,6 +222,7 @@ impl<'a> Resolver<'a> {
             features,
             index,
             imports_at,
+            import_libraries,
             data_names,
         }
     }
@@ -871,75 +882,179 @@ pub(crate) fn reference_keys(
 }
 
 /// What a function's code is, keyed so that two builds compare without a
-/// pairing: its instructions with their operands, its constants, and each
-/// reference by what names it in every build alike (a callee by its
-/// observed name, an import by name, a string by content, a named place
-/// by name and offset with its initial bytes, read-only data by its
-/// bytes, and the pointers such data holds by what they name). `None`
-/// when a reference names nothing that proves it the same across builds
-/// (a callee with no name, code that starts no function, a plain place,
-/// a pointer to one of these): such code is never taken to be the same.
-pub(crate) fn code_key(resolver: &Resolver<'_>, ordinal: u32) -> Option<u64> {
-    let features = resolver.features;
-    let function = features.functions.get(ordinal as usize)?;
-    let mut hash = Hash::new(b'Q');
-    hash.u32(function.token_count);
-    hash.u32(function.constant_count);
-    hash.u32(function.reference_count);
-    for token in features.strict_of(function) {
-        hash.u32(*token);
+/// pairing (see [`CodeKeys::key`]).
+pub(crate) struct CodeKeys<'k, 'a> {
+    resolver: &'k Resolver<'a>,
+    /// The function each symbol or export name gives, `None` when it names
+    /// several (static functions of one name in two units).
+    functions_by_name: HashMap<&'a str, Option<u32>>,
+    /// How many places the tables give each data name.
+    data_name_count: HashMap<u64, u32>,
+}
+
+impl<'k, 'a> CodeKeys<'k, 'a> {
+    pub fn new(resolver: &'k Resolver<'a>) -> Self {
+        let (_, functions_by_name) = function_names(resolver);
+        let mut data_name_count: HashMap<u64, u32> = HashMap::new();
+        for (_, name, _) in &resolver.data_names {
+            *data_name_count.entry(*name).or_default() += 1;
+        }
+        Self {
+            resolver,
+            functions_by_name,
+            data_name_count,
+        }
     }
-    for constant in features.constants_of(function) {
-        hash.u64(*constant);
+
+    /// A function a reference names, by what proves it the same in every
+    /// build: its observed name, when that names this function alone in
+    /// its build, with its own instructions and constants (the code of
+    /// one name in another unit is other code). `None` otherwise.
+    fn callee(&self, ordinal: u32) -> Option<u64> {
+        let resolver = self.resolver;
+        let name = observed_name(resolver.index, ordinal as usize)?;
+        if self.functions_by_name.get(name) != Some(&Some(ordinal)) {
+            return None;
+        }
+        let features = resolver.features;
+        let function = features.functions.get(ordinal as usize)?;
+        let mut hash = Hash::new(b'c');
+        hash.u64(name_hash(name));
+        hash.u32(function.token_count);
+        for token in features.strict_of(function) {
+            hash.u32(*token);
+        }
+        hash.u32(function.constant_count);
+        for constant in features.constants_of(function) {
+            hash.u64(*constant);
+        }
+        Some(hash.finish())
     }
-    for reference in features.references_of(function) {
-        hash.u32(reference.instruction);
-        hash.byte(reference.kind as u8);
-        hash.byte(reference.width);
-        // A place by its bytes and, for each pointer it holds, what that
-        // names in every build alike: a function by its observed name, an
-        // import, a string, a named place, or read-only bytes with no
-        // pointer.
-        let place_key = |place: &super::features::Place| {
-            let mut key = Hash::new(b'p');
-            key.u64(place.content);
-            for pointee in features.pointers_of(place) {
-                key.u64(match resolver.target(RefKind::Data, *pointee) {
-                    Target::Function(callee) => {
-                        name_hash(observed_name(resolver.index, callee as usize)?)
-                    }
-                    Target::Import(name) => name_hash(name),
-                    Target::String(content) => content,
-                    Target::Other => match resolver.place(*pointee, None, true) {
-                        PlaceKind::Named(name, _) => name,
-                        PlaceKind::ReadOnly(inner) if inner.pointer_count == 0 => inner.content,
-                        _ => return None,
-                    },
-                });
+
+    /// An import by the library the import table names and its name (an
+    /// ordinal-only import is named by its ordinal): the same name from
+    /// another library is another function.
+    fn import(&self, kind: RefKind, target: u64, name: &str) -> u64 {
+        let resolver = self.resolver;
+        let library = match kind {
+            RefKind::Call | RefKind::Jump => resolver
+                .index
+                .at_entry(target)
+                .and_then(|function| resolver.index.function_name(&function))
+                .filter(|name| name.kind == NameKind::ImportThunk)
+                .and_then(|name| name.detail),
+            _ => resolver.import_libraries.get(&target).copied(),
+        };
+        let mut hash = Hash::new(b'i');
+        hash.u64(name_hash(name));
+        match library {
+            Some(library) => {
+                hash.byte(1);
+                hash.bytes(library.to_ascii_lowercase().as_bytes());
             }
-            Some(key.finish())
-        };
-        let key = match resolver.target(reference.kind, reference.target) {
-            Target::Function(callee) => name_hash(observed_name(resolver.index, callee as usize)?),
-            Target::Import(name) => name_hash(name),
-            Target::String(content) => content,
-            Target::Other if reference.kind.is_transfer() => return None,
-            Target::Other => match resolver.place(reference.target, Some(reference.width), true) {
-                PlaceKind::ReadOnly(place) => place_key(place)?,
-                PlaceKind::Named(key, initial) => {
-                    let mut named = Hash::new(b'n');
-                    named.u64(key);
-                    if let Some(initial) = initial {
-                        named.u64(place_key(initial)?);
-                    }
-                    named.finish()
-                }
-                PlaceKind::Plain(_) => return None,
-            },
-        };
-        hash.u64(key);
+            None => hash.byte(0),
+        }
+        hash.finish()
     }
-    Some(hash.finish())
+
+    /// A named place by its name, when the tables give that name to one
+    /// place alone in the build (static data of one name in two units is
+    /// two places).
+    fn data_name(&self, key: u64, target: u64) -> Option<u64> {
+        let at = self
+            .resolver
+            .data_names
+            .partition_point(|row| row.0 <= target);
+        let (_, name, _) = *self.resolver.data_names.get(at.checked_sub(1)?)?;
+        (self.data_name_count.get(&name) == Some(&1)).then_some(key)
+    }
+
+    /// A place by its bytes and, for each pointer it holds, what that
+    /// names in every build alike: a function as a callee, an import, a
+    /// string, a named place with no pointers, or read-only bytes with no
+    /// pointer.
+    fn place(&self, place: &super::features::Place) -> Option<u64> {
+        let resolver = self.resolver;
+        let features = resolver.features;
+        let mut key = Hash::new(b'p');
+        key.u64(place.content);
+        for pointee in features.pointers_of(place) {
+            key.u64(match resolver.target(RefKind::Data, *pointee) {
+                Target::Function(callee) => self.callee(callee)?,
+                Target::Import(name) => self.import(RefKind::Data, *pointee, name),
+                Target::String(content) => content,
+                Target::Other => match resolver.place(*pointee, None, true) {
+                    PlaceKind::Named(name, initial) => {
+                        let mut named = Hash::new(b'n');
+                        named.u64(self.data_name(name, *pointee)?);
+                        if let Some(initial) = initial {
+                            if initial.pointer_count != 0 {
+                                return None;
+                            }
+                            named.u64(initial.content);
+                        }
+                        named.finish()
+                    }
+                    PlaceKind::ReadOnly(inner) if inner.pointer_count == 0 => inner.content,
+                    _ => return None,
+                },
+            });
+        }
+        Some(key.finish())
+    }
+
+    /// What a function's code is: its instructions with their operands,
+    /// its constants, and each reference by what names it in every build
+    /// alike (a callee by a name it alone carries and its own code, an
+    /// import by library and name, a string by content, a named place by
+    /// a name it alone carries, its offset and its initial bytes,
+    /// read-only data by its bytes, and the pointers such data holds by
+    /// what they name). `None` when a reference names nothing that proves
+    /// it the same across builds (a callee with no name or a shared name,
+    /// code that starts no function, a plain place, a pointer to one of
+    /// these): such code is never taken to be the same.
+    pub fn key(&self, ordinal: u32) -> Option<u64> {
+        let resolver = self.resolver;
+        let features = resolver.features;
+        let function = features.functions.get(ordinal as usize)?;
+        let mut hash = Hash::new(b'Q');
+        hash.u32(function.token_count);
+        hash.u32(function.constant_count);
+        hash.u32(function.reference_count);
+        for token in features.strict_of(function) {
+            hash.u32(*token);
+        }
+        for constant in features.constants_of(function) {
+            hash.u64(*constant);
+        }
+        for reference in features.references_of(function) {
+            hash.u32(reference.instruction);
+            hash.byte(reference.kind as u8);
+            hash.byte(reference.width);
+            let key = match resolver.target(reference.kind, reference.target) {
+                Target::Function(callee) => self.callee(callee)?,
+                Target::Import(name) => self.import(reference.kind, reference.target, name),
+                Target::String(content) => content,
+                Target::Other if reference.kind.is_transfer() => return None,
+                Target::Other => {
+                    match resolver.place(reference.target, Some(reference.width), true) {
+                        PlaceKind::ReadOnly(place) => self.place(place)?,
+                        PlaceKind::Named(key, initial) => {
+                            let mut named = Hash::new(b'n');
+                            named.u64(self.data_name(key, reference.target)?);
+                            if let Some(initial) = initial {
+                                named.u64(self.place(initial)?);
+                            }
+                            named.finish()
+                        }
+                        PlaceKind::Plain(_) => return None,
+                    }
+                }
+            };
+            hash.u64(key);
+        }
+        Some(hash.finish())
+    }
 }
 
 /// The name a function shows when it comes from a symbol or export table:

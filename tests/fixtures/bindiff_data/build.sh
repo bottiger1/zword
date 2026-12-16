@@ -168,3 +168,16 @@ done
 for b in S X Y; do
   gcc -O2 -fPIC -shared -nostdlib -g0 -Wl,--build-id=none -DBUILD_$b -o residue_$b.so residue.c
 done
+# The same, over two units with statics of one name (gcc -O2).
+for b in 0 1 2; do
+  n=$(echo S X Y | cut -d' ' -f$((b + 1)))
+  gcc -O2 -fPIC -shared -nostdlib -g0 -fno-stack-protector -fcf-protection=none \
+    -Wl,--build-id=none -DBUILD=$b -o residue_units_$n.so residue_units_1.c residue_units_2.c
+done
+# The same, with MSVC: an import of one name from two libraries. Built
+# where cl is (residue_imp_lib.c gives la.dll/la.lib and lb.dll/lb.lib):
+#   cl /nologo /O2 /GS- /LD /DLIBK=3 residue_imp_lib.c /Fe:la.dll /link /NOENTRY /NODEFAULTLIB
+#   cl /nologo /O2 /GS- /LD /DLIBK=5 residue_imp_lib.c /Fe:lb.dll /link /NOENTRY /NODEFAULTLIB
+#   cl /nologo /O2 /GS- /LD /DBUILD=0 residue_imp.c la.lib /Fe:residue_imp_S.dll /link /NOENTRY /NODEFAULTLIB
+#   cl /nologo /O2 /GS- /LD /DBUILD=1 residue_imp.c la.lib /Fe:residue_imp_X.dll /link /NOENTRY /NODEFAULTLIB
+#   cl /nologo /O2 /GS- /LD /DBUILD=2 residue_imp.c lb.lib la.lib /Fe:residue_imp_Y.dll /link /NOENTRY /NODEFAULTLIB

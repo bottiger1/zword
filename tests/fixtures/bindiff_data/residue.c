@@ -2,7 +2,8 @@
  * X and Y (two builds diffed against S). f_same is the same in X and Y
  * and other in S (a difference both diffs share); f_diff is other in all
  * three (a change on top of that difference); f_only differs in X alone.
- * f_ptrs reads a read-only table of pointers, and is like f_same. */
+ * f_ptrs reads a read-only table of pointers to functions that are the
+ * same in X and Y, and is like f_same. */
 
 __attribute__((visibility("hidden"))) int g_scale = 3;
 
@@ -32,7 +33,9 @@ __attribute__((noinline)) int f_only(int a) {
 #endif
 }
 
-static int (*const table[])(int) = {f_same, f_only};
+__attribute__((noinline)) int f_keep(int a) { return a * a - g_scale; }
+
+static int (*const table[])(int) = {f_same, f_keep};
 
 __attribute__((noinline)) int f_ptrs(int a) {
 #ifdef BUILD_S
@@ -42,4 +45,4 @@ __attribute__((noinline)) int f_ptrs(int a) {
 #endif
 }
 
-int entry(int a) { return f_same(a) + f_diff(a) + f_only(a) + f_ptrs(a); }
+int entry(int a) { return f_same(a) + f_diff(a) + f_only(a) + f_ptrs(a) + f_keep(a); }
