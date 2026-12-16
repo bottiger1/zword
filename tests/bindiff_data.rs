@@ -170,6 +170,33 @@ fn a_function_that_reads_or_writes_other_data_is_never_identical() {
 }
 
 #[test]
+fn read_only_data_in_the_executable_segment_is_compared_by_what_it_holds() {
+    let scratch = Scratch::new("bindiff-data-rodata-code");
+    let store = scratch.0.join("store");
+    let (base, values) = (
+        fixture("rodata_code_base.so"),
+        fixture("rodata_code_values.so"),
+    );
+    let names = symbols(&base);
+    for extra in [&[][..], &["--no-names"][..]] {
+        let identical = rows(&store, &base, &values, "identical", extra, &names);
+        let same = rows(&store, &base, &values, "same_code", extra, &names);
+        let changed = rows(&store, &base, &values, "changed", extra, &names);
+        // A float constant and an entry of a table of masks change: the
+        // code reads them from .rodata, which shares the segment of .text.
+        for function in ["t_float", "t_table"] {
+            assert!(
+                !identical.contains_key(function) && !same.contains_key(function),
+                "{extra:?}: {function} is not changed: {changed:?}"
+            );
+            if extra.is_empty() {
+                assert!(changed.contains_key(function), "{function}: {changed:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_build_compared_with_itself_is_identical() {
     let scratch = Scratch::new("bindiff-data-same");
     let store = scratch.0.join("store");

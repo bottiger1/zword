@@ -4044,6 +4044,52 @@ impl Image {
         ranges
     }
 
+    /// The address ranges of an ELF image's read-only data sections that
+    /// lie in an executable segment, sorted: allocated, neither writable
+    /// nor executable by their section flags. A linker that puts .rodata
+    /// beside .text in one segment (gold, GNU ld before -z separate-code)
+    /// makes data that the segment alone would take for code. Empty for
+    /// other formats or when the section headers cannot be read.
+    pub(crate) fn elf_data_in_code_ranges(&self) -> Vec<(u64, u64)> {
+        if self.info.format != "elf" {
+            return Vec::new();
+        }
+        let Ok(file) = self.file.lock() else {
+            return Vec::new();
+        };
+        let Ok(clone) = file.try_clone() else {
+            return Vec::new();
+        };
+        drop(file);
+        let cache = object::read::ReadCache::new(clone);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let Ok(parsed) = object::File::parse(&bounded) else {
+            return Vec::new();
+        };
+        let mut ranges: Vec<(u64, u64)> = parsed
+            .sections()
+            .filter(|section| {
+                let SectionFlags::Elf { sh_flags, .. } = section.flags() else {
+                    return false;
+                };
+                section.address() != 0
+                    && section.size() != 0
+                    && sh_flags.contains(elf::SHF_ALLOC)
+                    && !sh_flags.contains(elf::SHF_WRITE)
+                    && !sh_flags.contains(elf::SHF_EXECINSTR)
+                    && self.is_executable_address(section.address())
+            })
+            .map(|section| {
+                (
+                    section.address(),
+                    section.address().saturating_add(section.size()),
+                )
+            })
+            .collect();
+        ranges.sort_unstable();
+        ranges
+    }
+
     pub(crate) fn pe_security_cookie(&self) -> Option<u64> {
         self.read_pe_security_cookie().ok().flatten()
     }

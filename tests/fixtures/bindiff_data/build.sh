@@ -158,3 +158,9 @@ for e in base field; do
     -o coldshift_$e.so /tmp/coldshift_$e.o /tmp/coldshift_br_$e.o
   rm -f /tmp/coldshift_$e.o /tmp/coldshift_br_$e.o
 done
+# Read-only data in the executable segment (GNU ld -z noseparate-code),
+# with gcc.
+for e in base values; do
+  gcc -O2 -fPIC -shared -nostdlib -g0 -Wl,--build-id=none -Wl,-z,noseparate-code -DEDIT_$e \
+    -o rodata_code_$e.so rodata_code.c
+done

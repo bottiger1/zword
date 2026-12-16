@@ -2025,10 +2025,14 @@ pub(crate) fn build(
 }
 
 /// Whether `address` holds data a running program does not write: a
-/// segment that is neither writable nor executable, or the part of a
-/// writable one the loader makes read-only after relocating it.
+/// segment that is neither writable nor executable, the part of a
+/// writable one the loader makes read-only after relocating it, or a
+/// read-only data section in an executable segment (see
+/// [`Image::elf_data_in_code_ranges`]).
 struct ReadOnly {
     ranges: Vec<(u64, u64)>,
+    /// The read-only data sections that lie in executable segments.
+    in_code: Vec<(u64, u64)>,
 }
 
 impl ReadOnly {
@@ -2048,8 +2052,19 @@ impl ReadOnly {
         if let Some(relro) = image.elf_relro_range() {
             ranges.push((relro.start, relro.end));
         }
+        let in_code = image.elf_data_in_code_ranges();
+        ranges.extend_from_slice(&in_code);
         ranges.sort_unstable();
-        Self { ranges }
+        Self { ranges, in_code }
+    }
+
+    /// The end of the read-only data section in an executable segment
+    /// that holds `address`.
+    fn in_code_end(&self, address: u64) -> Option<u64> {
+        self.in_code
+            .iter()
+            .find(|range| range.0 <= address && address < range.1)
+            .map(|range| range.1)
     }
 
     /// The end of the read-only range holding `address`.
@@ -2258,6 +2273,9 @@ fn place_rows(
     starts.dedup();
     // The end of the data segment holding `address`.
     let data_end = |address: u64| {
+        if let Some(end) = read_only.in_code_end(address) {
+            return Some(end);
+        }
         image
             .info
             .segments
@@ -2284,7 +2302,7 @@ fn place_rows(
             return true;
         }
         !(strings.get(&target).is_some_and(Option::is_some) && read_only.end_of(target).is_some())
-            && !image.is_executable_address(target)
+            && (!image.is_executable_address(target) || read_only.in_code_end(target).is_some())
             && data_end(target).is_some()
     };
     // Jump tables, in the context of the function that jumps through them.
