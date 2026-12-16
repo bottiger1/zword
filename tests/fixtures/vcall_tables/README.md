@@ -10,6 +10,7 @@ image is never run.
 | File | From | SHA-256 |
 |---|---|---|
 | `vtab.dll` | `vtab.c`, `zig cc -target x86_64-windows-gnu -O2 -fomit-frame-pointer`, stripped | `79c25edbda476f79cfd59268ec372da3523fa935fda6b88887f402091090667d` |
+| `ops.dll` | `ops.c`, `build_msvc.sh`: cl 19.50 `/O2 /GS- /Brepro`, link `/DLL /NOENTRY /NODEFAULTLIB /Brepro` (reproducible) | `6cf1126d34fc13571ef3abe83116770f7d4ed9c7c2fdeefa9e5ae23deea61d76` |
 
 | Function | Address | Code |
 |---|---|---|
@@ -17,3 +18,13 @@ image is never run.
 | `vt_call` | 0x180001020 | loads its parameter's table into rdx and calls through slot 0x18 |
 | `vt_field` | 0x180001040 | loads a pointer from offset 8 of its parameter into rdx and calls through it: not loaded from the object: no guess |
 | `vt_before` | 0x180001060 | the table in rdx, then sets r8d: a value set past the table keeps it an argument |
+
+`ops.dll`, C objects whose first field points at their operations table
+(the table is a real argument; the code cannot tell it from a virtual
+call's scratch use):
+
+| Function | Address | Code |
+|---|---|---|
+| `op_loop` | 0x180001000 | reads the table once, then calls through it in a loop with R8 set and the object read again each time |
+| `op_run` | 0x180001050 | `mov rax, [rcx]; mov rdx, rax; call [rax]`: slot 0, nothing after the table |
+| `op_stop` | 0x180001070 | `mov r8d, edx; mov rdx, rax; call [rax + 8]`: R8 set for the call, so the table is an argument |

@@ -282,6 +282,13 @@ pub fn finish_view(
             )
         })
         .flatten();
+    // The convention of the calls with inferred arguments, which the
+    // quiet view's `// assumes:` line no longer names.
+    let convention = view
+        .readable
+        .then(|| answer["pseudocode"].as_str())
+        .flatten()
+        .and_then(crate::decompile::guesses::header_convention);
     let named = if view.annotations && view.names {
         NamesPage::of(&answer)
     } else {
@@ -303,7 +310,11 @@ pub fn finish_view(
         }
     }
     if view.readable {
-        crate::decompile::guesses::apply_answer_framed(&mut shaped, lowest_stack_pointer);
+        crate::decompile::guesses::apply_answer_framed(
+            &mut shaped,
+            lowest_stack_pointer,
+            convention,
+        );
     }
     shaped
 }

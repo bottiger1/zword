@@ -1426,11 +1426,19 @@ fn write_read_row(
                     graph,
                 )
             });
-            let guesses = crate::decompile::guesses::apply_framed(
+            // The quiet rows' `// assumes:` line may no longer name the
+            // convention of the calls with inferred arguments.
+            let convention = lines
+                .lines
+                .iter()
+                .find(|line| line.text.starts_with("// assumes: "))
+                .and_then(|line| crate::decompile::guesses::header_convention(&line.text));
+            let guesses = crate::decompile::guesses::apply_framed_with(
                 &mut texts,
                 true,
                 &prior,
                 lowest_stack_pointer,
+                convention,
             );
             for (position, line) in texts.iter().enumerate() {
                 if position != 0 {

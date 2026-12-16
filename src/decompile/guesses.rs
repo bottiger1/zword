@@ -278,6 +278,19 @@ pub fn apply_framed(
     prior: &Guesses,
     lowest_stack_pointer: Option<i64>,
 ) -> Guesses {
+    apply_framed_with(lines, whole, prior, lowest_stack_pointer, None)
+}
+
+/// [`apply_framed`] given the convention of the function's calls with
+/// inferred arguments, for a text whose `// assumes:` line no longer names
+/// it (the quiet view's).
+pub fn apply_framed_with(
+    lines: &mut Vec<String>,
+    whole: bool,
+    prior: &Guesses,
+    lowest_stack_pointer: Option<i64>,
+    convention: Option<crate::ir::CallConvention>,
+) -> Guesses {
     let mut guesses = prior.clone();
     if whole {
         if let (Some(at), Some(lowest)) = (declaration(lines), lowest_stack_pointer) {
@@ -308,7 +321,7 @@ pub fn apply_framed(
         }
         guesses.add(Candidate::IntArgument, arguments);
         guesses.add(Candidate::LibraryName, library_names(lines));
-        guesses.add(Candidate::TablePointer, table_pointers(lines));
+        guesses.add(Candidate::TablePointer, table_pointers(lines, convention));
     }
     if let Some(line) = guesses.count_line() {
         let at = declaration(lines).unwrap_or(0);
@@ -321,12 +334,16 @@ pub fn apply_framed(
 /// layer: the guesses of the class layer come from `classes.readable`.
 /// Adds the answer's `readable` object.
 pub fn apply_answer(answer: &mut Value) {
-    apply_answer_framed(answer, None);
+    apply_answer_framed(answer, None, None);
 }
 
 /// [`apply_answer`] given the lowest value the function sets the stack
 /// pointer to ([`apply_framed`]).
-pub fn apply_answer_framed(answer: &mut Value, lowest_stack_pointer: Option<i64>) {
+pub fn apply_answer_framed(
+    answer: &mut Value,
+    lowest_stack_pointer: Option<i64>,
+    convention: Option<crate::ir::CallConvention>,
+) {
     let Some(text) = answer["pseudocode"].as_str() else {
         return;
     };
@@ -335,7 +352,7 @@ pub fn apply_answer_framed(answer: &mut Value, lowest_stack_pointer: Option<i64>
         && answer["complete_text"] != false;
     let prior = Guesses::from_json(&answer["classes"]["readable"]);
     let mut lines: Vec<String> = text.split_terminator('\n').map(str::to_owned).collect();
-    let guesses = apply_framed(&mut lines, whole, &prior, lowest_stack_pointer);
+    let guesses = apply_framed_with(&mut lines, whole, &prior, lowest_stack_pointer, convention);
     if guesses.total() > 0 {
         let mut out = String::with_capacity(text.len() + 64);
         for line in &lines {
@@ -554,41 +571,109 @@ fn loaded_tables(lines: &[String]) -> Vec<(String, String)> {
         }
         out.push((table.to_owned(), object.trim().to_owned()));
     }
-    out.retain(|(table, _)| {
-        let assigned = format!("{table} = ");
+    // Neither the table nor what the object text names is assigned again
+    // (a loop could load the table from one object and pass another).
+    let assigned = |name: &str| {
+        let assignment = format!("{name} = ");
+        lines.iter().any(|line| {
+            let ranges = code_ranges(line);
+            identifier_places(line, name, &ranges)
+                .into_iter()
+                .any(|at| line[at..].starts_with(&assignment) && !line[..at].ends_with('*'))
+        })
+    };
+    out.retain(|(table, object)| {
         let declared = lines
             .iter()
             .filter(|line| line.contains(&format!("*{table} = ")))
             .count();
+        let stored = format!("{object} = ");
         declared == 1
+            && !assigned(table)
+            && identifiers(object).iter().all(|name| !assigned(name))
             && !lines.iter().any(|line| {
                 let ranges = code_ranges(line);
-                identifier_places(line, table, &ranges)
-                    .into_iter()
-                    .any(|at| line[at..].starts_with(&assigned) && !line[..at].ends_with('*'))
+                line.match_indices(&stored).any(|(at, _)| {
+                    in_code(&ranges, at) && !line[..at].bytes().next_back().is_some_and(ident_byte)
+                })
             })
     });
     out
 }
 
+/// The identifiers of an expression's text.
+fn identifiers(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if ident_byte(bytes[at]) {
+            let start = at;
+            while at < bytes.len() && ident_byte(bytes[at]) {
+                at += 1;
+            }
+            if !bytes[start].is_ascii_digit() {
+                out.push(&text[start..at]);
+            }
+        } else {
+            at += 1;
+        }
+    }
+    out
+}
+
+/// The x86-64 convention an `// assumes:` line names for the function's
+/// calls with inferred arguments; none where it names neither, or both.
+pub fn header_convention(text: &str) -> Option<crate::ir::CallConvention> {
+    use crate::ir::CallConvention;
+    let header = text
+        .lines()
+        .find_map(|line| line.strip_prefix("// assumes: "))?;
+    let microsoft = header.contains("microsoft_x64 at ");
+    let sysv = header.contains("sysv_amd64 at ");
+    match (microsoft, sysv) {
+        (true, false) => Some(CallConvention::MicrosoftX64),
+        (false, true) => Some(CallConvention::SysvAmd64),
+        _ => None,
+    }
+}
+
+/// The integer argument registers of an x86-64 convention, in order.
+fn argument_registers(convention: crate::ir::CallConvention) -> &'static [&'static str] {
+    match convention {
+        crate::ir::CallConvention::MicrosoftX64 => &["rcx", "rdx", "r8", "r9"],
+        crate::ir::CallConvention::SysvAmd64 => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
+        _ => &[],
+    }
+}
+
 /// The readable guess that a virtual call does not pass the table its
-/// target is loaded from: in `(*T[k])(o, a, T, ...)`, with `T` loaded from
+/// target is loaded from: in `(*T[k])(o, a, T, ...)` (or `(**T)(...)`,
+/// slot 0), with `T` loaded from
 /// `o`'s first field, `T` and every argument after it move into a comment,
 /// `(*T[k])(o, a /*~ not passed: table pointer T, ... */)`, when what
-/// follows `T` is only `?` or registers the function received and hands
-/// on (a value it set past `T` makes `T` an argument). The code that
+/// follows `T` is only `?` or the entry value of each position's own
+/// register (a value the function set past `T` makes `T` an argument),
+/// by the convention of the function's calls (`convention`, or the one its
+/// `// assumes:` line names). The code that
 /// finds the target left `T` in a free argument register; a callee taking
 /// an argument there would have kept the compiler from using it. An ops
 /// table passed on purpose (`o->ops->run(o, o->ops)`) compiles to the same
 /// code, which is why the default text keeps it. Returns the number of
 /// calls changed.
-fn table_pointers(lines: &mut [String]) -> usize {
+fn table_pointers(lines: &mut [String], convention: Option<crate::ir::CallConvention>) -> usize {
+    let Some(registers) = convention
+        .or_else(|| header_convention(&lines.join("\n")))
+        .map(argument_registers)
+    else {
+        return 0;
+    };
     let tables = loaded_tables(lines);
     let mut changed = 0;
     for (table, object) in &tables {
         for line in lines.iter_mut().filter(|line| !line.starts_with("//")) {
             let mut from = 0;
-            while let Some(text) = table_call(line, table, object, &mut from) {
+            while let Some(text) = table_call(line, table, object, registers, &mut from) {
                 *line = text;
                 changed += 1;
             }
@@ -599,24 +684,40 @@ fn table_pointers(lines: &mut [String]) -> usize {
 
 /// [`table_pointers`] on the first call through `table` in `line` at or
 /// after `*from` that passes it; `*from` moves past each call looked at.
-fn table_call(line: &str, table: &str, object: &str, from: &mut usize) -> Option<String> {
+fn table_call(
+    line: &str,
+    table: &str,
+    object: &str,
+    registers: &[&str],
+    from: &mut usize,
+) -> Option<String> {
     loop {
         let ranges = code_ranges(line);
+        // `(*T[k])`, slot k, or `(**T)`, slot 0.
         let at = identifier_places(line, table, &ranges)
             .into_iter()
-            .find(|&at| at >= *from && at >= 2 && &line[at - 2..at] == "(*")?;
+            .find(|&at| {
+                at >= *from
+                    && at >= 2
+                    && (&line[at - 2..at] == "(*" || (at >= 3 && &line[at - 3..at] == "(**"))
+            })?;
         *from = at + table.len();
-        let start = at - 2;
+        let slot_zero = at >= 3 && &line[at - 3..at] == "(**";
+        let start = if slot_zero { at - 3 } else { at - 2 };
         let Some(callee_close) = closing(line, start, &ranges) else {
             continue;
         };
         let inner = &line[at + table.len()..callee_close];
-        let indexed = inner.is_empty()
-            || (inner.starts_with('[')
+        let indexed = if slot_zero {
+            inner.is_empty()
+        } else {
+            inner.len() > 2
+                && inner.starts_with('[')
                 && inner.ends_with(']')
                 && inner[1..inner.len() - 1]
                     .bytes()
-                    .all(|b| b.is_ascii_hexdigit() || b == b'x'));
+                    .all(|b| b.is_ascii_hexdigit() || b == b'x')
+        };
         let open = callee_close + 1;
         if !indexed || line.as_bytes().get(open) != Some(&b'(') {
             continue;
@@ -632,21 +733,23 @@ fn table_call(line: &str, table: &str, object: &str, from: &mut usize) -> Option
         let Some(position) = plain.iter().position(|argument| argument.trim() == table) else {
             continue;
         };
-        // After the table only what the function received, handed on, or
-        // `?`: a value it set there is an argument, and so is the table.
-        let handed_on = |argument: &str| {
-            matches!(
-                argument.trim(),
-                "?" | "rcx" | "rdx" | "r8" | "r9" | "rdi" | "rsi"
-            )
+        // After the table only `?`, or the entry value of the position's
+        // own register, handed on: a value the function set there (another
+        // register's value moved in, say) is an argument, and so is the
+        // table.
+        let handed_on = |index: usize, argument: &str| {
+            let argument = argument.trim();
+            argument == "?" || registers.get(index).is_some_and(|own| *own == argument)
         };
         if position == 0
             || !plain[..position]
                 .iter()
                 .any(|argument| argument.trim() == object)
-            || !plain[position + 1..]
+            || !plain
                 .iter()
-                .all(|argument| handed_on(argument))
+                .enumerate()
+                .skip(position + 1)
+                .all(|(index, argument)| handed_on(index, argument))
         {
             continue;
         }

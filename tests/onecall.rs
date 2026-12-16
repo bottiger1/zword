@@ -3733,6 +3733,39 @@ fn the_readable_view_takes_a_virtual_call_s_table_pointer_as_no_argument() {
     }
     let before = text("0x180001060", true);
     assert!(before.contains("(*v1[1])(rcx, v1, 5)"), "{before}");
+    // Microsoft compiler output for C operations tables (`ops.dll`).
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/vcall_tables")
+            .join("ops.dll"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-vcall-ops", &bytes);
+    let store = cold.store("store");
+    let text = |address: &str, readable: bool| {
+        let mut args = vec!["decompile", cold.path.as_str(), address];
+        if readable {
+            args.push("--readable");
+        }
+        ok(&store, &args)["pseudocode"].as_str().unwrap().to_owned()
+    };
+    // Slot 0, nothing after the table.
+    let run = text("0x180001050", true);
+    assert!(
+        run.contains("(**v1)(rcx /*~ not passed: table pointer v1 */)"),
+        "{run}"
+    );
+    // `t->stop(o, t, k)`: R8 set for the call from RDX's entry value; the
+    // table stays an argument, and the default text is the readable one.
+    let stop = text("0x180001070", true);
+    assert!(stop.contains("(*v1[1])(rcx, v1, rdx)"), "{stop}");
+    assert!(!stop.contains("table pointer"), "{stop}");
+    assert!(
+        text("0x180001070", false).contains("(*v1[1])(rcx, v1, rdx)"),
+        "default"
+    );
+    let ops_loop = text("0x180001000", true);
+    assert!(!ops_loop.contains("table pointer"), "{ops_loop}");
 }
 
 #[test]
