@@ -172,8 +172,6 @@ finding ctn3.c windows O1 cn3_pass_f return_void
 finding ctn3.c windows O2 cn3_pass_d return_void
 finding ctn3.c windows O2 cn3_pass_d2 return_void
 finding ctn3.c windows O2 cn3_pass_f return_void
-finding fltcall.c linux O1 fc_wrap return_register
-finding fltcall.c linux O2 fc_wrap return_register
 finding fltpos.c windows O0 f_between return_register
 finding fltpos.c windows O0 f_cond_call return_register
 finding fltpos.c windows O0 f_onepath return_register
@@ -185,6 +183,8 @@ finding fltpos.c windows O0 f_shift_some return_register
 finding fltpos.c windows O0 f_two return_register
 finding fltpos.c windows O1 f_between return
 finding fltpos.c windows O2 f_between return
+finding fltret.c windows O1 fr_clamp return
+finding fltret.c windows O2 fr_clamp return
 finding ordered.c linux O1 fo_not_lt_not_gt return
 finding ordered.c linux O1 fo_not_lt_not_gt_d return
 finding ordered.c linux O2 fo_not_lt_not_gt return
@@ -295,6 +295,8 @@ limit boolpos.c windows O0 f_bfb untranslatable
 limit boolpos.c windows O0 f_dib untranslatable
 limit boolpos.c windows O0 f_fb untranslatable
 limit fltcall.c linux O0 fc_wrap compile_error
+limit fltcall.c linux O1 fc_wrap compile_error
+limit fltcall.c linux O2 fc_wrap compile_error
 limit fltcall.c windows O1 fc_kept compile_error
 limit fltcall.c windows O2 fc_kept compile_error
 limit fltpos.c linux O1 f_onepath compile_error
@@ -331,6 +333,12 @@ limit fltpos.c windows O2 f_two compile_error
 limit fltpos.c windows O2 n_ptr compile_error
 limit fltpos.c windows O2 n_ptr32 compile_error
 limit fltpos.c windows O2 n_ptrf compile_error
+limit fltret.c linux O0 fr_clamp compile_error
+limit fltret.c linux O0 fr_wrap compile_error
+limit fltret.c linux O1 fr_clamp compile_error
+limit fltret.c linux O1 fr_wrap compile_error
+limit fltret.c linux O2 fr_clamp compile_error
+limit fltret.c linux O2 fr_wrap compile_error
 limit narrow.c windows O1 l_p9 untranslatable
 limit narrow.c windows O1 l_x7 untranslatable
 limit narrow.c windows O2 l_p9 untranslatable
@@ -1949,7 +1957,7 @@ outcome fltcall.c linux O1 fc_sum complete inputs=42 all-ok ce8f896109c4
 outcome fltcall.c linux O1 fc_take complete inputs=42 all-ok ce8f896109c4
 outcome fltcall.c linux O1 fc_take3 complete inputs=42 all-ok ce8f896109c4
 outcome fltcall.c linux O1 fc_two complete inputs=42 all-ok ce8f896109c4
-outcome fltcall.c linux O1 fc_wrap partial/partial/not-run inputs=28 all-ok ce8f896109c4
+outcome fltcall.c linux O1 fc_wrap complete/not-run inputs=28 all-ok ce8f896109c4
 outcome fltcall.c linux O2 fc_getf complete inputs=42 all-ok ce8f896109c4
 outcome fltcall.c linux O2 fc_getp complete inputs=42 all-ok ce8f896109c4
 outcome fltcall.c linux O2 fc_kept complete inputs=42 all-ok ce8f896109c4
@@ -1960,7 +1968,7 @@ outcome fltcall.c linux O2 fc_sum complete inputs=42 all-ok ce8f896109c4
 outcome fltcall.c linux O2 fc_take complete inputs=42 all-ok ce8f896109c4
 outcome fltcall.c linux O2 fc_take3 complete inputs=42 all-ok ce8f896109c4
 outcome fltcall.c linux O2 fc_two complete inputs=42 all-ok ce8f896109c4
-outcome fltcall.c linux O2 fc_wrap partial/partial/not-run inputs=28 all-ok ce8f896109c4
+outcome fltcall.c linux O2 fc_wrap complete/not-run inputs=28 all-ok ce8f896109c4
 outcome fltcall.c windows O0 fc_getf complete inputs=42 all-ok ce8f896109c4
 outcome fltcall.c windows O0 fc_getp complete inputs=42 all-ok ce8f896109c4
 outcome fltcall.c windows O0 fc_kept complete inputs=42 all-ok ce8f896109c4
@@ -2144,6 +2152,36 @@ outcome fltpos.c windows O2 n_direct complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c windows O2 n_ptr complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c windows O2 n_ptr32 complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c windows O2 n_ptrf complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltret.c linux O0 fr_clamp complete/not-run inputs=28 all-ok ce8f896109c4
+outcome fltret.c linux O0 fr_getf complete inputs=42 all-ok ce8f896109c4
+outcome fltret.c linux O0 fr_left complete inputs=42 all-ok ce8f896109c4
+outcome fltret.c linux O0 fr_rem complete inputs=28 all-ok ce8f896109c4
+outcome fltret.c linux O0 fr_wrap complete/not-run inputs=28 all-ok ce8f896109c4
+outcome fltret.c linux O1 fr_clamp complete/not-run inputs=28 all-ok ce8f896109c4
+outcome fltret.c linux O1 fr_getf complete inputs=42 all-ok ce8f896109c4
+outcome fltret.c linux O1 fr_left complete inputs=42 all-ok ce8f896109c4
+outcome fltret.c linux O1 fr_rem complete inputs=28 all-ok ce8f896109c4
+outcome fltret.c linux O1 fr_wrap complete/not-run inputs=28 all-ok ce8f896109c4
+outcome fltret.c linux O2 fr_clamp complete/not-run inputs=28 all-ok ce8f896109c4
+outcome fltret.c linux O2 fr_getf complete inputs=42 all-ok ce8f896109c4
+outcome fltret.c linux O2 fr_left complete inputs=42 all-ok ce8f896109c4
+outcome fltret.c linux O2 fr_rem complete inputs=28 all-ok ce8f896109c4
+outcome fltret.c linux O2 fr_wrap complete/not-run inputs=28 all-ok ce8f896109c4
+outcome fltret.c windows O0 fr_clamp complete inputs=28 all-ok ce8f896109c4
+outcome fltret.c windows O0 fr_getf complete inputs=42 all-ok ce8f896109c4
+outcome fltret.c windows O0 fr_left complete inputs=42 all-ok ce8f896109c4
+outcome fltret.c windows O0 fr_rem complete inputs=28 all-ok ce8f896109c4
+outcome fltret.c windows O0 fr_wrap complete inputs=28 all-ok ce8f896109c4
+outcome fltret.c windows O1 fr_clamp partial/partial inputs=28 return=28 0d855b062ec2
+outcome fltret.c windows O1 fr_getf complete inputs=42 all-ok ce8f896109c4
+outcome fltret.c windows O1 fr_left complete inputs=42 all-ok ce8f896109c4
+outcome fltret.c windows O1 fr_rem complete inputs=28 all-ok ce8f896109c4
+outcome fltret.c windows O1 fr_wrap complete inputs=28 all-ok ce8f896109c4
+outcome fltret.c windows O2 fr_clamp partial/partial inputs=28 return=28 0d855b062ec2
+outcome fltret.c windows O2 fr_getf complete inputs=42 all-ok ce8f896109c4
+outcome fltret.c windows O2 fr_left complete inputs=42 all-ok ce8f896109c4
+outcome fltret.c windows O2 fr_rem complete inputs=28 all-ok ce8f896109c4
+outcome fltret.c windows O2 fr_wrap complete inputs=28 all-ok ce8f896109c4
 outcome frames.c linux O0 fr_lowered complete inputs=38 all-ok ce8f896109c4
 outcome frames.c linux O0 fr_walk_down complete inputs=38 all-ok ce8f896109c4
 outcome frames.c linux O0 fr_walk_from complete inputs=38 all-ok ce8f896109c4
