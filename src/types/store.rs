@@ -428,8 +428,10 @@ pub fn def_to_json(
     if let Some(linkage) = &def.member_linkage {
         value.insert("member_linkage".into(), json!(linkage));
     }
-    if def.member_functions {
-        value.insert("member_functions".into(), json!(true));
+    // Always written for a struct or union: a record without it (written
+    // before it was kept) is read as not known to have none.
+    if matches!(def.kind, DefKind::Struct | DefKind::Union) {
+        value.insert("member_functions".into(), json!(def.member_functions));
     }
     if let Some(by_reference) = def.pass_by_reference {
         value.insert("pass_by_reference".into(), json!(by_reference));
@@ -602,8 +604,13 @@ pub fn def_from_json(kind: DefKind, name: &str, value: &Value) -> Result<TypeDef
     def.pack = value["pack"].as_u64().and_then(|n| u32::try_from(n).ok());
     def.member_linkage = value["member_linkage"].as_str().map(str::to_owned);
     def.member_addresses = member_addresses(value);
-    def.member_functions = value["member_functions"].as_bool().unwrap_or(false);
     def.pass_by_reference = value["pass_by_reference"].as_bool();
+    // A record written before these were kept says neither: whether the
+    // type declares member functions is then not known, which counts as
+    // declaring some (a C++ class result then names no parameter).
+    def.member_functions = value["member_functions"]
+        .as_bool()
+        .unwrap_or(def.pass_by_reference.is_none());
     for field in value["fields"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         def.fields.push(Field {
             name: member_name(field["name"].as_str().unwrap_or(""))?,
@@ -952,6 +959,19 @@ mod tests {
         let back = def_from_json(DefKind::Struct, "conn", &value).unwrap();
         assert_eq!(&back.fields, &def.fields);
         assert_eq!(back.size, def.size);
+        assert_eq!(value["member_functions"], false);
+        assert!(!back.member_functions);
+        // A record from before the flags were kept: not known to declare
+        // no member function. One that states how it is passed: that.
+        let mut old = value.clone();
+        old.as_object_mut().unwrap().remove("member_functions");
+        let old_back = def_from_json(DefKind::Struct, "conn", &old).unwrap();
+        assert!(old_back.member_functions);
+        assert_eq!(old_back.pass_by_reference, None);
+        old["pass_by_reference"] = json!(false);
+        let stated = def_from_json(DefKind::Struct, "conn", &old).unwrap();
+        assert!(!stated.member_functions);
+        assert_eq!(stated.pass_by_reference, Some(false));
         assert_eq!(value["fields"][1]["offset"], 8);
         assert_eq!(value["fields"][1]["size"], 8);
         // Hostile JSON gives errors, not panics.
