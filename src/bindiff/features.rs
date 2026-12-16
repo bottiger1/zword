@@ -1327,6 +1327,10 @@ pub(crate) struct FeaturesHeader {
     /// Thread-local variables by name, at their address in [`TLS_SPACE`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tls_names: Vec<(u64, String)>,
+    /// An ELF image's import table proper (`.got`, `.got.plt`), where it
+    /// gives one: an import slot outside it is a word of a record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_tables: Option<Vec<(u64, u64)>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1997,6 +2001,7 @@ pub(crate) fn build(
                     .collect()
             })
             .unwrap_or_default(),
+        import_tables: image.elf_import_table_ranges(),
     };
     nav_file::write(
         &directory.join(FILE_NAME),
@@ -2353,18 +2358,31 @@ fn place_rows(
     // says what the slot holds (see `Image::elf_named_slots`): it holds
     // the name, whether this image defines the symbol or another module.
     let named = image.elf_named_slots(MAX_RELATIVE_RELOCATIONS);
-    // An MSVC x64 RTTI complete object locator: 24 bytes, its signature 1
-    // and its last field its own address relative to the image base. A
-    // place that starts at one ends with it; without both checks a place
+    // An MSVC x64 RTTI complete object locator: 24 bytes, its signature 1,
+    // its last field its own address relative to the image base, its type
+    // descriptor and class descriptor addresses in the image, and the type
+    // descriptor's name (16 bytes in) a decorated type name, `.?A`. A
+    // place that starts at one ends with it; without every check a place
     // ends as any other.
     let pe_base = (image.info.format == "pe" && image.info.architecture == "x86_64")
         .then(|| image.base_and_tls().0);
     let locator_end = |target: u64| -> Option<u64> {
         let base = pe_base?;
         let bytes = mapped_bytes(image, target, target.checked_add(24)?);
+        if bytes.len() != 24 {
+            return None;
+        }
         let field = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-        (bytes.len() == 24 && field(0) == 1 && u64::from(field(20)) == target.checked_sub(base)?)
-            .then_some(target + 24)
+        let mapped = |at: u64, len: u64| {
+            let bytes = mapped_bytes(image, at, at.checked_add(len)?);
+            (bytes.len() as u64 == len).then_some(bytes)
+        };
+        let type_name = base.checked_add(u64::from(field(12)))?.checked_add(16)?;
+        (field(0) == 1
+            && u64::from(field(20)) == target.checked_sub(base)?
+            && mapped(type_name, 3)?.as_slice() == b".?A"
+            && mapped(base.checked_add(u64::from(field(16)))?, 4).is_some())
+        .then_some(target + 24)
     };
     let pointer_at = |slot: u64, word: &[u8]| -> Option<u64> {
         if let Some(target) = bound.get(&slot) {
@@ -2460,17 +2478,31 @@ fn place_rows(
                     && at + 8 <= bytes.len()
                     && let Some(symbol) = named.get(&slot)
                 {
-                    hash.byte(b'$');
-                    hash.u32(at as u32);
-                    hash.bytes(symbol.name.as_bytes());
-                    hash.byte(0);
-                    if let Some(version) = &symbol.version {
-                        hash.bytes(version.as_bytes());
+                    // A symbol this image defines: the name, and what the
+                    // object holds, as for any pointer; without the pointer
+                    // the slot is read as any other.
+                    let pointee = symbol
+                        .defined
+                        .then(|| pointer_at(slot, &bytes[at..at + 8]))
+                        .flatten();
+                    if !symbol.defined || pointee.is_some() {
+                        hash.byte(b'$');
+                        hash.u32(at as u32);
+                        hash.bytes(symbol.name.as_bytes());
+                        hash.byte(0);
+                        if let Some(version) = &symbol.version {
+                            hash.bytes(version.as_bytes());
+                        }
+                        hash.byte(0);
+                        hash.u64(symbol.addend as u64);
+                        hash.byte(u8::from(symbol.defined));
+                        if let Some(pointee) = pointee {
+                            pointers.extend_from_slice(&pointee.to_le_bytes());
+                            pointees.push(pointee);
+                        }
+                        at += 8;
+                        continue;
                     }
-                    hash.byte(0);
-                    hash.u64(symbol.addend as u64);
-                    at += 8;
-                    continue;
                 }
                 if slot % 8 == 0
                     && at + 8 <= bytes.len()
@@ -2863,6 +2895,7 @@ mod tests {
                 ..Coverage::default()
             },
             tls_names: Vec::new(),
+            import_tables: None,
         };
         let mut row = vec![0_u8; FUNC_BYTES];
         row[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -2935,6 +2968,7 @@ mod tests {
             architecture: "x86_64".to_owned(),
             coverage: Coverage::default(),
             tls_names: Vec::new(),
+            import_tables: None,
         };
         let file = directory.join(FILE_NAME);
         nav_file::write(

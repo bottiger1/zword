@@ -253,18 +253,20 @@ fn an_rtti_locator_ends_with_its_own_bytes_and_a_change_beside_it_still_shows() 
 }
 
 #[test]
-fn a_slot_bound_by_name_holds_that_name_wherever_the_symbol_is_defined() {
+fn a_slot_bound_by_name_holds_that_name_and_the_object_the_image_defines() {
     let scratch = Scratch::new("bindiff-data-named-slot");
     let store = scratch.0.join("store");
     let shared = fixture("named_slot_shared.so");
     let names = symbols(&shared);
     let view = |new: &str, view: &str| rows(&store, &shared, &fixture(new), view, &[], &names);
     // The record points into named_table: another module's in one build,
-    // the image's own in the other. The loader binds both by that name.
+    // the image's own in the other. The loader binds both by that name,
+    // but the image's own table is part of the image and is compared; the
+    // other module's is not there to compare with it.
     assert!(
-        view("named_slot_own.so", "identical").contains_key("t_info"),
+        view("named_slot_own.so", "changed").contains_key("t_info"),
         "{:?}",
-        view("named_slot_own.so", "changed")
+        view("named_slot_own.so", "identical")
     );
     // Another table's name is another record.
     assert!(
@@ -280,6 +282,74 @@ fn a_slot_bound_by_name_holds_that_name_wherever_the_symbol_is_defined() {
         "{:?}",
         view("named_slot_dup.so", "identical")
     );
+}
+
+#[test]
+fn an_object_the_image_defines_still_compares_behind_a_slot_bound_by_its_name() {
+    let scratch = Scratch::new("bindiff-data-named-object");
+    let store = scratch.0.join("store");
+    let (one, two) = (fixture("named_obj_1.so"), fixture("named_obj_2.so"));
+    let changed = rows_by_name(&store, &one, &two, "changed");
+    // f_ind reads g_tab through a table of pointers the loader binds by
+    // name, f_sp reads g_s through a pointer reached by its GOT slot; one
+    // word of each object differs.
+    for function in ["f_ind", "f_sp"] {
+        assert!(
+            changed
+                .get(function)
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "data")),
+            "{function}: {changed:?}"
+        );
+    }
+    assert!(
+        rows_by_name(&store, &one, &two, "identical").contains_key("f_keep"),
+        "{changed:?}"
+    );
+}
+
+#[test]
+fn the_address_of_an_import_slot_names_the_import() {
+    let scratch = Scratch::new("bindiff-data-import-slot");
+    let store = scratch.0.join("store");
+    // f_addr returns the address of foo's import slot in one build and of
+    // bar's in the other. Each build of the first pair imports only that
+    // function, so the two hold one slot at one address and the same
+    // instruction; both builds of the second pair import both.
+    for (pair, keep) in [("one", false), ("both", true)] {
+        let (old, new) = (
+            fixture(&format!("imp_slot_{pair}_1.dll")),
+            fixture(&format!("imp_slot_{pair}_2.dll")),
+        );
+        let changed = rows_by_name(&store, &old, &new, "changed");
+        assert!(
+            changed
+                .get("f_addr")
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "data")),
+            "{pair}: {changed:?}"
+        );
+        if keep {
+            assert!(
+                rows_by_name(&store, &old, &new, "identical").contains_key("f_keep"),
+                "{pair}: {changed:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_table_that_only_starts_like_an_rtti_locator_ends_as_any_other_place() {
+    let scratch = Scratch::new("bindiff-data-rtti-forged");
+    let store = scratch.0.join("store");
+    // t's word 0 is 1 and its word 5 its own address relative to the
+    // image base, but no type descriptor follows; f_t reads 64 bytes of
+    // it, and the word at offset 44 differs.
+    let changed = rows_by_name(
+        &store,
+        &fixture("rtti_forged_1.dll"),
+        &fixture("rtti_forged_2.dll"),
+        "changed",
+    );
+    assert!(changed.contains_key("f_t"), "{changed:?}");
 }
 
 #[test]

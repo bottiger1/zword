@@ -4018,6 +4018,32 @@ impl Image {
     /// The address ranges of the image's sections, sorted: no object lies
     /// across the start or end of one. Empty when the section headers
     /// cannot be read.
+    /// The ranges of an ELF image's import table proper, its `.got` and
+    /// `.got.plt`: a slot there stands for the import it is bound to. None
+    /// when the image is no ELF image or gives no such section, so every
+    /// import slot is taken for one.
+    pub(crate) fn elf_import_table_ranges(&self) -> Option<Vec<(u64, u64)>> {
+        if self.info.format != "elf" {
+            return None;
+        }
+        let file = self.file.lock().ok()?;
+        let clone = file.try_clone().ok()?;
+        let cache = object::read::ReadCache::new(clone);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let parsed = object::File::parse(&bounded).ok()?;
+        let ranges: Vec<(u64, u64)> = parsed
+            .sections()
+            .filter(|section| matches!(section.name(), Ok(".got" | ".got.plt")))
+            .map(|section| {
+                (
+                    section.address(),
+                    section.address().saturating_add(section.size()),
+                )
+            })
+            .collect();
+        (!ranges.is_empty()).then_some(ranges)
+    }
+
     pub(crate) fn section_ranges(&self) -> Vec<(u64, u64)> {
         let Ok(file) = self.file.lock() else {
             return Vec::new();
@@ -4152,10 +4178,11 @@ impl Image {
     /// a symbol by name (`R_X86_64_64`, `GLOB_DAT`), and the symbol: its
     /// name, its version where the image gives one, and the addend. A
     /// symbol another module defines names what the slot holds. One the
-    /// image defines does so only when it is no function (a function is
-    /// compared by its code) and no other symbol of the image carries its
-    /// name (two units' statics of one name are two objects). At most
-    /// `limit` slots.
+    /// image defines names the object only when it is no function (a
+    /// function is compared by its code) and no other symbol of the image
+    /// carries its name (two units' statics of one name are two objects);
+    /// what that object holds is part of the image and is compared as
+    /// well. At most `limit` slots.
     pub(crate) fn elf_named_slots(
         &self,
         limit: usize,
@@ -4252,6 +4279,7 @@ impl Image {
                     name: name.to_owned(),
                     version,
                     addend: relocation.addend(),
+                    defined: !symbol.is_undefined(),
                 },
             );
         }
@@ -12411,4 +12439,7 @@ pub(crate) struct NamedSlot {
     pub name: String,
     pub version: Option<String>,
     pub addend: i64,
+    /// The image defines the symbol: its definition is part of the image
+    /// and can change, so the name alone does not say what the slot holds.
+    pub defined: bool,
 }

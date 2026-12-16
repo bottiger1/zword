@@ -280,12 +280,29 @@ impl<'a> Resolver<'a> {
         thunk_import(self.index, ordinal)
     }
 
+    /// Whether an import slot lies in the import table proper: a PE
+    /// image's import address table, an ELF image's `.got` or `.got.plt`
+    /// (any ELF slot when the image gives neither). An ELF import slot
+    /// elsewhere is a word of a record the loader fills.
+    fn in_import_table(&self, slot: u64) -> bool {
+        self.features
+            .header
+            .import_tables
+            .as_ref()
+            .is_none_or(|ranges| {
+                ranges
+                    .iter()
+                    .any(|range| (range.0..range.1).contains(&slot))
+            })
+    }
+
     /// The import, function, or string a reference names. `width` is the
     /// bytes the reference reads at the target, zero when it takes or
-    /// indexes the address or is a pointer stored in data: only a read of
-    /// an import slot names the import; an address that starts with such
-    /// a slot is a record of its own (a C++ type's information, whose
-    /// first word another module's table fills).
+    /// indexes the address or is a pointer stored in data. A read of an
+    /// import slot names the import, and so does the address of a slot in
+    /// the import table proper; an address that only starts with a slot
+    /// the loader fills is a record of its own (a C++ type's information,
+    /// whose first word another module's table fills).
     pub fn target(&self, kind: RefKind, target: u64, width: u8) -> Target<'a> {
         match kind {
             RefKind::SlotCall | RefKind::SlotJump => self
@@ -309,8 +326,8 @@ impl<'a> Resolver<'a> {
                         .is_some_and(|place| place.writable)
                 {
                     Target::String(hash)
-                } else if width != 0
-                    && let Some(name) = self.imports_at.get(&target)
+                } else if let Some(name) = self.imports_at.get(&target)
+                    && (width != 0 || self.in_import_table(target))
                 {
                     Target::Import(name)
                 } else if let Some(function) = self.index.at_entry(target) {

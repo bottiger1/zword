@@ -191,6 +191,20 @@ gcc $F -o named_slot_own.so named_slot.c named_table.c
 gcc $F -DTABLE=other_table -o named_slot_other.so named_slot.c -L/tmp -lnamed_table
 gcc $F -o named_slot_dup.so named_slot.c named_table.c named_dup.c
 rm -f /tmp/libnamed_table.so
+# Tables the image defines, read through slots bound by name (gcc).
+F="-O2 -fPIC -shared -nostdlib -g0 -fno-stack-protector -fcf-protection=none -Wl,--build-id=none"
+for v in 1 2; do gcc $F -DVER=$v -o named_obj_$v.so named_obj.c; done
+# imp_slot.c: the address of an import slot (MSVC, cl 19.50, la.dll and
+# la.lib from residue_imp_lib.c as above). Built where cl is:
+#   cl /nologo /O2 /GS- /LD /DSLOT=1 /DONE imp_slot.c la.lib /Fe:imp_slot_one_1.dll /link /NOENTRY /NODEFAULTLIB
+#   cl /nologo /O2 /GS- /LD /DSLOT=2 /DONE imp_slot.c la.lib /Fe:imp_slot_one_2.dll /link /NOENTRY /NODEFAULTLIB
+#   cl /nologo /O2 /GS- /LD /DSLOT=1 imp_slot.c la.lib /Fe:imp_slot_both_1.dll /link /NOENTRY /NODEFAULTLIB
+#   cl /nologo /O2 /GS- /LD /DSLOT=2 imp_slot.c la.lib /Fe:imp_slot_both_2.dll /link /NOENTRY /NODEFAULTLIB
+# rtti_forged.c: a table that starts like an RTTI locator (MSVC, cl
+# 19.50). A first link with /DSELF=0 /MAP gives t's address; SELF is that
+# less the preferred load address (0x2000 with cl 19.50):
+#   cl /nologo /O2 /GS- /LD /DEDIT=1 /DSELF=0x2000 rtti_forged.c /Fe:rtti_forged_1.dll /link /NOENTRY /NODEFAULTLIB
+#   cl /nologo /O2 /GS- /LD /DEDIT=2 /DSELF=0x2000 rtti_forged.c /Fe:rtti_forged_2.dll /link /NOENTRY /NODEFAULTLIB
 # rtti_rdata.cpp: MSVC (cl 19.50) RTTI beside a table and unwind records.
 # Built where cl is:
 #   cl /nologo /O2 /GS- /MD /LD /EHsc /DEDIT_base rtti_rdata.cpp /Fe:rtti_rdata_base.dll
