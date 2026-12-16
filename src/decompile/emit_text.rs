@@ -7280,7 +7280,9 @@ impl Printer<'_> {
         if self.explicit_call_arguments
             && self.calls.calls.iter().any(|call| {
                 call.arity == Source::Heuristic
-                    && (call.args.is_empty() || call.incomplete_arguments)
+                    && (call.args.is_empty()
+                        || call.incomplete_arguments
+                        || call.undecided_positions != 0)
                     && !call.hide_arguments
             })
         {

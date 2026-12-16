@@ -2296,7 +2296,10 @@ fn unknown_float_passthroughs(
                         && undecided_integer(
                             function, site, &sites, *block, *position, int, value, index, &reaching,
                         );
-                    if found {
+                    // Shown as `?` only where the register holds the
+                    // function's own entry value on every path: a value it
+                    // wrote, on any path, keeps its expression.
+                    if found && handed_entry_value(function, site, value, int) {
                         undecided.push((call.instruction, 1 << index));
                     }
                     found
@@ -2354,6 +2357,64 @@ fn unknown_float_passthroughs(
             .filter(|(instruction, _)| *instruction == call.instruction)
             .fold(0, |mask, (_, bit)| mask | bit);
     }
+}
+
+/// Whether `value`, what integer register `int` holds at the call `site`,
+/// is the function's own entry value of `int` on every path (through
+/// joins), and not the object the call's target is loaded from (a virtual
+/// call's `this`, `call [[rcx] + 0x10]`). Only such a position may pass
+/// what the function received in either register and is shown as `?`:
+/// an earlier call's argument list says nothing of this one (a compiler
+/// keeps a register across a call it knows preserves it, and an inferred
+/// list may hold a register only live there).
+fn handed_entry_value(
+    function: &hir::Function,
+    site: &hir::CallSite,
+    value: hir::ValueId,
+    int: hir::VarId,
+) -> bool {
+    use crate::decompile::hir::{Op, Target};
+    /// Values followed back from the register's, at most.
+    const MAX_SOURCES: usize = 64;
+    let mut sources = vec![value];
+    let mut at = 0;
+    while at < sources.len() {
+        if sources.len() > MAX_SOURCES {
+            return false;
+        }
+        match &function.value(sources[at]).op {
+            Op::Phi { inputs, .. } => {
+                for &(_, input) in inputs {
+                    if !sources.contains(&input) {
+                        sources.push(input);
+                    }
+                }
+            }
+            Op::LiveIn(held) if *held == int => {}
+            _ => return false,
+        }
+        at += 1;
+    }
+    // The object the target's table is read from.
+    let Target::Indirect { value: target } = site.target else {
+        return true;
+    };
+    let Op::Load { addr, .. } = function.value(target).op else {
+        return true;
+    };
+    let base = match function.value(addr).op {
+        Op::Bin(crate::ir::BinaryOp::Add, a, b) if matches!(function.value(b).op, Op::Const(_)) => {
+            a
+        }
+        Op::Bin(crate::ir::BinaryOp::Add, a, b) if matches!(function.value(a).op, Op::Const(_)) => {
+            b
+        }
+        _ => addr,
+    };
+    let Op::Load { addr: object, .. } = function.value(base).op else {
+        return true;
+    };
+    !sources.contains(&object)
 }
 
 /// Whether `value`, what integer register `int` (argument position

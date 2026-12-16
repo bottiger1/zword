@@ -5165,6 +5165,26 @@ fn a_handed_on_position_that_may_pass_either_register_is_shown_as_unknown() {
         "{}",
         set.2
     );
+    // A value the function wrote keeps its expression, though an earlier
+    // call took the same value, or another path hands on the entry value;
+    // so does a virtual call's `this`.
+    for (address, shown) in [
+        ("0x180001050", "(*g_180004008)(5)"),
+        ("0x180001070", "(*g_180004008)(v1)"),
+        ("0x180001090", "(**(uint64_t*)(*rdx + 0x90))(rdx"),
+    ] {
+        let row = row(address);
+        assert!(row.2.contains(shown), "{address}: {}", row.2);
+        assert!(!row.2.contains("(?"), "{address}: {}", row.2);
+    }
+    // The text that shows `?` says what it may stand for.
+    let store = cold.store("decompile");
+    let answer = ok(&store, &["decompile", cold.path.as_str(), "0x180001000"]);
+    let text = answer["pseudocode"].as_str().unwrap();
+    assert!(
+        text.contains("a call shown with `(?)` may take arguments this function received"),
+        "{text}"
+    );
 }
 
 /// `tests/fixtures/tail_args` (see its README): a tail call passes what an
