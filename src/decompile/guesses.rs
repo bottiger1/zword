@@ -42,10 +42,16 @@
 //!   64-bit parameter compiles to the same code.
 //!
 //! - library name: a callee the `// assumes:` header lists as resembling
-//!   one library function ([`RESEMBLES`]: its code matched that function's,
-//!   without the proof of an exact match the default text needs to name
-//!   it) prints as that name, `name/*~*/`. A callee that resembles one of
-//!   several functions keeps its address name.
+//!   one library function with a declared prototype ([`RESEMBLES`]:
+//!   `sub_X ~ name (set S, prototype: N parameters)`, a match as strong as
+//!   one gets without the proof of an exact match the default text needs
+//!   to name it) prints as that name, `name/*~*/`. Its calls show at most
+//!   the prototype's N arguments: one past them moves into a comment,
+//!   `memset/*~*/(p, 0, n /*~ r9 */)`. Fewer shown stay as they are, and
+//!   a variadic prototype (`N parameters and more`) trims nothing. A
+//!   callee that resembles one of several functions, or that `possibly`
+//!   resembles one (a weaker match, or one with no declared prototype),
+//!   keeps its address name.
 //! - stack frame: a function that lets a frame address go keeps its frame
 //!   bytes as memory in the default text; this view declares the frame as
 //!   one structure local whose members are the objects and slots guessed
@@ -334,9 +340,37 @@ pub fn apply_answer_framed(answer: &mut Value, lowest_stack_pointer: Option<i64>
     }
 }
 
+/// What a named callee's prototype declares: its fixed parameters, and
+/// whether it takes more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Declared {
+    parameters: usize,
+    variadic: bool,
+}
+
+/// `N parameters`, `1 parameter`, either followed by ` and more`.
+fn declared(text: &str) -> Option<Declared> {
+    let (text, variadic) = match text.strip_suffix(" and more") {
+        Some(text) => (text, true),
+        None => (text, false),
+    };
+    let (count, word) = text.split_once(' ')?;
+    let parameters: usize = count.parse().ok()?;
+    let expected = if parameters == 1 {
+        "parameter"
+    } else {
+        "parameters"
+    };
+    (word == expected).then_some(Declared {
+        parameters,
+        variadic,
+    })
+}
+
 /// The callees the `// assumes:` header says resemble exactly one library
-/// function, as (address name, library name).
-fn resembling(lines: &[String]) -> Vec<(String, String)> {
+/// function with a declared prototype, as (address name, library name,
+/// prototype).
+fn resembling(lines: &[String]) -> Vec<(String, String, Declared)> {
     let Some(header) = lines
         .iter()
         .find_map(|line| line.strip_prefix("// assumes: "))
@@ -361,14 +395,17 @@ fn resembling(lines: &[String]) -> Vec<(String, String)> {
                 break;
             };
             let callee = callee.trim_start_matches(", ");
-            if callee.starts_with("sub_")
+            let prototype = tail[..close]
+                .split_once(", prototype: ")
+                .and_then(|(_, text)| declared(text));
+            if let Some(prototype) = prototype
+                && callee.starts_with("sub_")
                 && callee.bytes().all(ident_byte)
-                && !what.starts_with("one of ")
                 && !what.is_empty()
                 && what.bytes().all(ident_byte)
                 && !what.as_bytes()[0].is_ascii_digit()
             {
-                out.push((callee.to_owned(), what.to_owned()));
+                out.push((callee.to_owned(), what.to_owned(), prototype));
             }
             rest = &tail[close + 1..];
         }
@@ -376,12 +413,44 @@ fn resembling(lines: &[String]) -> Vec<(String, String)> {
     out
 }
 
+/// The call of `line` whose name ends before `open`, its arguments past
+/// the `parameters` a prototype declares moved into a comment
+/// (`f(a, b /*~ c, d */)`). `None` where there is no call, no argument
+/// past them, or one that cannot move into a comment.
+fn trimmed_call(line: &str, open: usize, parameters: usize) -> Option<String> {
+    if line.as_bytes().get(open) != Some(&b'(') {
+        return None;
+    }
+    let ranges = code_ranges(line);
+    let close = closing(line, open, &ranges)?;
+    let shown = arguments(line, open, close, &ranges);
+    if shown.len() <= parameters || shown.iter().any(|argument| argument.is_empty()) {
+        return None;
+    }
+    let past: Vec<String> = shown[parameters..]
+        .iter()
+        .map(|argument| without_notes(argument))
+        .collect();
+    if past.iter().any(|argument| !commentable(argument)) {
+        return None;
+    }
+    let kept = shown[..parameters].join(", ");
+    let space = if kept.is_empty() { "" } else { " " };
+    Some(format!(
+        "{}({kept}{space}/*~ {} */{}",
+        &line[..open],
+        past.join(", "),
+        &line[close..]
+    ))
+}
+
 /// Name the callees [`resembling`] lists, `name/*~*/`, in the code of
-/// every line but the header; a name the function already uses is left
-/// alone. Returns the number of callees named.
+/// every line but the header, their calls trimmed to the arguments the
+/// prototype declares ([`trimmed_call`]); a name the function already
+/// uses is left alone. Returns the number of callees named.
 fn library_names(lines: &mut [String]) -> usize {
     let mut named = 0;
-    for (callee, name) in resembling(lines) {
+    for (callee, name, prototype) in resembling(lines) {
         let used = lines.iter().any(|line| {
             !line.starts_with("//")
                 && !identifier_places(line, &name, &code_ranges(line)).is_empty()
@@ -393,8 +462,14 @@ fn library_names(lines: &mut [String]) -> usize {
         for line in lines.iter_mut().filter(|line| !line.starts_with("//")) {
             let places = identifier_places(line, &callee, &code_ranges(line));
             for &at in places.iter().rev() {
-                line.replace_range(at..at + callee.len(), &format!("{name}{MARKER}"));
+                let shown = format!("{name}{MARKER}");
+                line.replace_range(at..at + callee.len(), &shown);
                 found = true;
+                if !prototype.variadic
+                    && let Some(text) = trimmed_call(line, at + shown.len(), prototype.parameters)
+                {
+                    *line = text;
+                }
             }
         }
         named += usize::from(found);

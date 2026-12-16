@@ -788,14 +788,14 @@ fn exact_and_inexact_matches(name: &str, program: &str, library: &str, imports: 
     } else {
         assert!(
             text.contains(&format!("sub_{alloc}("))
-                && text.contains(&format!("sub_{alloc} ~ lsx_alloc (set {set})"))
+                && text.contains(&format!("sub_{alloc} ~ possibly lsx_alloc (set {set})"))
                 && !text.contains("lsx_alloc("),
             "{text}"
         );
+        // No prototype declares these names: candidates only, in the
+        // readable view too.
         assert!(
-            readable.contains("lsx_alloc/*~*/(")
-                && readable.contains("lsx_alloc_array/*~*/(")
-                && readable.contains("library name 2"),
+            !readable.contains("lsx_alloc/*~*/") && !readable.contains("library name"),
             "{readable}"
         );
         // The function's own answer says what it resembles.
@@ -913,14 +913,15 @@ fn library_state_is_one_place() {
         let text = zword(&store, &["decompile", &id, &main, "--quiet"]);
         let text = text["pseudocode"].as_str().unwrap();
         assert!(
-            !text.contains("lib_count(") && text.contains("~ lib_count (set mylib2)"),
+            !text.contains("lib_count(") && text.contains("~ possibly lib_count (set mylib2)"),
             "{text}"
         );
     }
 }
 
 /// A library function whose callee no applied set names is inexact:
-/// evidence in the default view, `name/*~*/` in the readable one.
+/// evidence in the default view. With no declared prototype for its name
+/// it is a candidate only, so the readable view does not name it either.
 #[test]
 fn unnamed_callee_leaves_a_match_inexact() {
     let scratch = fixtures::Scratch::new("libsig-unnamed-callee");
@@ -942,7 +943,7 @@ fn unnamed_callee_leaves_a_match_inexact() {
     let text = text["pseudocode"].as_str().unwrap();
     assert!(
         text.contains(&format!("{sub}("))
-            && text.contains(&format!("{sub} ~ lib_rnd (set mylib3)")),
+            && text.contains(&format!("{sub} ~ possibly lib_rnd (set mylib3)")),
         "{text}"
     );
     assert!(
@@ -951,7 +952,10 @@ fn unnamed_callee_leaves_a_match_inexact() {
     );
     let readable = zword(&store, &["decompile", &id, &main, "--readable"]);
     let readable = readable["pseudocode"].as_str().unwrap();
-    assert!(readable.contains("lib_rnd/*~*/("), "{readable}");
+    assert!(
+        !readable.contains("lib_rnd/*~*/") && readable.contains(&format!("{sub}(")),
+        "{readable}"
+    );
 }
 
 /// Data mixing plain bytes with pointers (a vtable, `{id, function}` rows):

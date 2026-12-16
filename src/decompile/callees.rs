@@ -107,24 +107,71 @@ fn feeding_rows(
     })
 }
 
+/// Whether a tentative row is as strong as a match gets without being
+/// exact: the only name whose code matched, of high or medium confidence,
+/// with every reference the matched code makes checked and at least one
+/// confirmed. On reference binaries with known names no such row with a
+/// declared prototype was wrong; weaker rows often were.
+fn full_strength(row: &crate::libsig::matcher::MatchRow) -> bool {
+    row.tentative
+        && row.status == "matched"
+        && matches!(row.confidence.as_str(), "high" | "medium")
+        && row.references.unknown == 0
+        && row.references.confirmed >= 1
+}
+
 /// Library names a binary's applied signatures suggest for starts no
-/// table names, without an exact match: a tentative row's name, or the
-/// candidates of an ambiguous row, each with the evidence text the
-/// default view prints.
-fn evidence_rows(
-    applied: &crate::libsig::stored::Applied,
-) -> impl Iterator<Item = (u64, String)> + '_ {
-    applied.doc.matches.iter().filter_map(|row| {
+/// table names, without an exact match, each with the evidence text the
+/// default view prints:
+/// - a [`full_strength`] row whose name has a declared prototype:
+///   `name (set S, prototype: N parameters)`, which the readable view
+///   names (`guesses`); `prototype` gives that part for a raw name;
+/// - any other tentative row: `possibly name (set S)`, a candidate only;
+/// - an ambiguous row: `one of a, b (set S)`.
+fn evidence_rows<'a>(
+    applied: &'a crate::libsig::stored::Applied,
+    prototype: &'a dyn Fn(&str) -> Option<String>,
+) -> impl Iterator<Item = (u64, String)> + 'a {
+    applied.doc.matches.iter().filter_map(move |row| {
         let (names, more, row) = crate::libsig::stored::resemblance(row)?;
+        let mut declared = None;
         let mut text = match names.as_slice() {
-            [name] if row.tentative => c_identifier(name),
+            [name] if row.tentative => {
+                declared = full_strength(row).then(|| prototype(name)).flatten();
+                if declared.is_some() {
+                    c_identifier(name)
+                } else {
+                    format!("possibly {}", c_identifier(name))
+                }
+            }
             _ => format!("one of {}", names.join(", ")),
         };
         if more > 0 {
             text.push_str(&format!(" and {more} more"));
         }
-        Some((row.address, format!("{text} (set {})", row.set)))
+        Some((
+            row.address,
+            match declared {
+                Some(declared) => format!("{text} (set {}, prototype: {declared})", row.set),
+                None => format!("{text} (set {})", row.set),
+            },
+        ))
     })
+}
+
+/// The `prototype:` part of [`evidence_rows`] for a calls-level
+/// prototype: how many parameters it declares, and `and more` when it is
+/// variadic (the readable view gives it its fixed parameters only).
+fn declared_parameters(prototype: Prototype) -> String {
+    let count = prototype.parameters;
+    let mut text = match count {
+        1 => "1 parameter".to_owned(),
+        _ => format!("{count} parameters"),
+    };
+    if prototype.variadic {
+        text.push_str(" and more");
+    }
+    text
 }
 
 /// Digest of what a binary's applied library signatures give its
@@ -212,7 +259,10 @@ fn applied_digest(applied: &crate::libsig::stored::Applied) -> Option<String> {
     let mut rows: Vec<(u64, &str)> = feeding_rows(applied)
         .map(|(address, name, _)| (address, name))
         .collect();
-    let mut evidence: Vec<(u64, String)> = evidence_rows(applied).collect();
+    // Which rows are named in the readable view; the declared count is
+    // the prototype table's, which the profile's digest covers.
+    let tier = |_: &str| Some(String::new());
+    let mut evidence: Vec<(u64, String)> = evidence_rows(applied, &tier).collect();
     evidence.sort_unstable();
     (!rows.is_empty() || !evidence.is_empty()).then(|| {
         rows.sort_unstable();
@@ -232,7 +282,7 @@ fn applied_digest(applied: &crate::libsig::stored::Applied) -> Option<String> {
             hasher.update([0]);
         }
         if !evidence.is_empty() {
-            hasher.update(b"evidence/v1\0");
+            hasher.update(b"evidence/v2\0");
             for (address, text) in &evidence {
                 hasher.update(address.to_le_bytes());
                 hasher.update(text.as_bytes());
@@ -1197,7 +1247,12 @@ impl CalleeNames {
             );
             self.signature_sets.insert(address, set.into());
         }
-        for (address, text) in evidence_rows(&applied) {
+        let prototype = |name: &str| {
+            self.database_prototype_for(None, name)
+                .map(declared_parameters)
+        };
+        let evidence: Vec<(u64, String)> = evidence_rows(&applied, &prototype).collect();
+        for (address, text) in evidence {
             if self.functions.contains_key(&address) {
                 continue;
             }

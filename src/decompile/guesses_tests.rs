@@ -250,15 +250,21 @@ fn conversions_to_int_given_to_calls_read_as_int_arguments() {
 fn callees_resembling_one_library_function_are_named_as_guesses() {
     let (text, guesses) = readable(
         "// assumes: a call shown with `(?)` may take arguments; callees whose code resembles \
-         library code without an exact match (not named): sub_10 ~ lsx_alloc (set lib), \
-         sub_20 ~ one of twin_a, twin_b (set lib), sub_30 ~ used (set lib)\n\
+         library code without an exact match (not named): sub_10 ~ lsx_alloc (set lib, \
+         prototype: 1 parameter), sub_20 ~ one of twin_a, twin_b (set lib), sub_30 ~ used (set \
+         lib, prototype: 1 parameter), sub_40 ~ possibly lsx_free (set lib), sub_50 ~ \
+         lsx_plain (set lib)\n\
          uint64_t f(void) {\n\
          \x20   uint64_t used = sub_10(4) + sub_100(1);\n\
          \x20   puts(\"sub_10\");\n\
+         \x20   sub_40(used);\n\
+         \x20   sub_50(used);\n\
          \x20   return sub_20(used) + sub_30(2) + (uint64_t)&sub_10;\n\
          }",
     );
     assert_eq!(guesses.count(Candidate::LibraryName), 1);
+    // A weaker match (`possibly`) and one with no declared prototype are
+    // candidates only: they keep their address names.
     assert_eq!(
         text.lines().skip(1).collect::<Vec<_>>(),
         [
@@ -266,6 +272,8 @@ fn callees_resembling_one_library_function_are_named_as_guesses() {
             "uint64_t f(void) {",
             "    uint64_t used = lsx_alloc/*~*/(4) + sub_100(1);",
             "    puts(\"sub_10\");",
+            "    sub_40(used);",
+            "    sub_50(used);",
             "    return sub_20(used) + sub_30(2) + (uint64_t)&lsx_alloc/*~*/;",
             "}",
         ]
@@ -273,9 +281,44 @@ fn callees_resembling_one_library_function_are_named_as_guesses() {
     // A page of a longer function makes no guesses.
     let mut page = lines(
         "// assumes: callee whose code resembles library code without an exact match (not \
-         named): sub_10 ~ lsx_alloc (set lib)\nvoid f(void) {\n    sub_10();\n}",
+         named): sub_10 ~ lsx_alloc (set lib, prototype: 1 parameter)\nvoid f(void) {\n    \
+         sub_10();\n}",
     );
     assert_eq!(apply(&mut page, false, &Guesses::default()).total(), 0);
+}
+
+#[test]
+fn a_named_callee_s_calls_show_at_most_its_prototype_s_arguments() {
+    let (text, guesses) = readable(
+        "// assumes: callees whose code resembles library code without an exact match (not \
+         named): sub_10 ~ lsx_fill (set lib, prototype: 3 parameters), sub_20 ~ lsx_print (set \
+         lib, prototype: 1 parameter and more), sub_30 ~ lsx_copy (set lib, prototype: 2 \
+         parameters)\n\
+         void f(uint64_t *rcx, uint64_t r9) {\n\
+         \x20   sub_10(rcx, 0, 0x100, r9);\n\
+         \x20   sub_10(rcx, 0, sub_40(r9));\n\
+         \x20   sub_20(\"%d\", 1, r9);\n\
+         \x20   sub_30(rcx);\n\
+         \x20   sub_30(rcx, r9, sub_40(1));\n\
+         }",
+    );
+    assert_eq!(guesses.count(Candidate::LibraryName), 3);
+    assert_eq!(
+        text.lines().skip(2).collect::<Vec<_>>(),
+        [
+            "void f(uint64_t *rcx, uint64_t r9) {",
+            // An argument past the declared three moves into a comment.
+            "    lsx_fill/*~*/(rcx, 0, 0x100 /*~ r9 */);",
+            "    lsx_fill/*~*/(rcx, 0, sub_40(r9));",
+            // A variadic prototype trims nothing.
+            "    lsx_print/*~*/(\"%d\", 1, r9);",
+            // Fewer arguments than declared stay as shown; one with a call
+            // cannot move into a comment, so the call stays whole.
+            "    lsx_copy/*~*/(rcx);",
+            "    lsx_copy/*~*/(rcx, r9, sub_40(1));",
+            "}",
+        ]
+    );
 }
 
 #[test]
