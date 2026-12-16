@@ -4145,6 +4145,34 @@ impl Image {
         ranges
     }
 
+    /// Each allocated section with its name, as (name, start, end): empty
+    /// when the image has no section headers or they do not parse.
+    pub(crate) fn named_section_ranges(&self) -> Vec<(String, u64, u64)> {
+        let Ok(file) = self.file.lock() else {
+            return Vec::new();
+        };
+        let Ok(clone) = file.try_clone() else {
+            return Vec::new();
+        };
+        let cache = object::read::ReadCache::new(clone);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let Ok(parsed) = object::File::parse(&bounded) else {
+            return Vec::new();
+        };
+        parsed
+            .sections()
+            .filter(|section| section.address() != 0 && section.size() != 0)
+            .filter_map(|section| {
+                let name = section.name().ok()?.to_owned();
+                Some((
+                    name,
+                    section.address(),
+                    section.address().saturating_add(section.size()),
+                ))
+            })
+            .collect()
+    }
+
     /// Where objects the image's own tables describe start and end in its
     /// data, sorted: for a PE image, the bounds of each data directory
     /// (imports, exports, the exception table, debug and load

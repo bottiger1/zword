@@ -1176,7 +1176,14 @@ fn discover_core(
         && (image.fileset_header_range().is_none() || state.candidates.is_empty())
     {
         for range in &ranges {
-            if !state.decoded.is_start(range.start) {
+            // An ELF segment mapped from the start of the file opens with
+            // the file's own headers (gold, or an image whose section
+            // headers are gone, maps them executable): no code starts there.
+            let elf_header = image.info.format == "elf"
+                && image
+                    .read_code(range.start, 4)
+                    .is_ok_and(|bytes| bytes.starts_with(b"\x7fELF"));
+            if !state.decoded.is_start(range.start) && !elf_header {
                 state.candidate(
                     range.start,
                     CandidateConfidence::Speculative,

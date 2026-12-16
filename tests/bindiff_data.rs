@@ -646,6 +646,29 @@ fn data_read_from_an_image_without_section_headers_is_never_called_identical() {
 }
 
 #[test]
+fn the_headers_of_an_image_mapped_executable_start_no_function() {
+    let scratch = Scratch::new("bindiff-data-headers");
+    let store = scratch.0.join("store");
+    let (old, new) = (fixture("headerless_1.so"), fixture("headerless_2.so"));
+    // The executable segment starts at the ELF header: no row is a
+    // function there, in either build.
+    for view in ["changed", "same_code", "identical", "added", "removed"] {
+        let answer = zword(
+            &store,
+            &["diff", &old, &new, "--view", view, "--limit", "256"],
+        );
+        for row in answer["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{answer}"))
+        {
+            for side in [&row["old"], &row["new"], row] {
+                assert_ne!(side["address"].as_str(), Some("0x0"), "{view}: {row}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_build_compared_with_itself_is_identical() {
     let scratch = Scratch::new("bindiff-data-same");
     let store = scratch.0.join("store");

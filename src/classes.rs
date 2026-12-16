@@ -1051,6 +1051,19 @@ fn end_tables(
 /// tables' extent: `(table address point, slot address)`.
 type ExtentUnknown = BTreeMap<u64, Vec<(u64, u64)>>;
 
+/// An ELF section of the loader's or unwinder's tables.
+fn loader_table(name: &str) -> bool {
+    name.starts_with(".rel")
+        || name.starts_with(".dyn")
+        || name.starts_with(".gnu")
+        || name.starts_with(".note")
+        || name.starts_with(".eh_frame")
+        || matches!(
+            name,
+            ".hash" | ".gcc_except_table" | ".interp" | ".symtab" | ".strtab"
+        )
+}
+
 /// The functions vtable slots hold that may be entered, or named, other
 /// than through a vtable slot. Every code byte of the image is read, not
 /// only the code the function index covers:
@@ -1059,7 +1072,8 @@ type ExtentUnknown = BTreeMap<u64, Vec<(u64, u64)>>;
 ///   decoded there (calls, jumps, addresses computed, read or written,
 ///   immediates);
 /// - other code (between and after those functions; padding, `nop` and
-///   `int3`, is no code): each 32-bit displacement that, from the end of an
+///   `int3`, is no code, nor are the loader's and the unwinder's tables and
+///   an ELF image's own headers where a segment maps them): each 32-bit displacement that, from the end of an
 ///   instruction it may belong to (`call`, `jmp`, `jcc` and `rip`-relative
 ///   operands with up to four immediate bytes after them), reaches the
 ///   function, unless it is 0 (an instruction going on to the next);
@@ -1238,33 +1252,33 @@ fn entered_elsewhere(
         .collect();
     decoded.sort_unstable();
     let mut read = 0u64;
+    // The loader's and unwinder's tables of an ELF image (the blocks
+    // already leave out those of a PE image).
+    let tables: Vec<(u64, u64)> = image
+        .info
+        .segments
+        .iter()
+        .filter(|segment| elf && segment.name.as_deref().is_some_and(loader_table))
+        .map(|segment| {
+            (
+                segment.address,
+                segment.address.saturating_add(segment.memory_size),
+            )
+        })
+        .collect();
+    // The same tables by section, where an ELF image's segments do not
+    // name them.
+    let loader_sections: Vec<(u64, u64)> = if elf {
+        image
+            .named_section_ranges()
+            .into_iter()
+            .filter(|(name, _, _)| loader_table(name))
+            .map(|(_, start, end)| (start, end))
+            .collect()
+    } else {
+        Vec::new()
+    };
     if !position_independent {
-        // The loader's and unwinder's tables of an ELF image (the blocks
-        // already leave out those of a PE image).
-        let tables: Vec<(u64, u64)> = image
-            .info
-            .segments
-            .iter()
-            .filter(|segment| {
-                elf && segment.name.as_deref().is_some_and(|name| {
-                    name.starts_with(".rel")
-                        || name.starts_with(".dyn")
-                        || name.starts_with(".gnu")
-                        || name.starts_with(".note")
-                        || name.starts_with(".eh_frame")
-                        || matches!(
-                            name,
-                            ".hash" | ".gcc_except_table" | ".interp" | ".symtab" | ".strtab"
-                        )
-                })
-            })
-            .map(|segment| {
-                (
-                    segment.address,
-                    segment.address.saturating_add(segment.memory_size),
-                )
-            })
-            .collect();
         for (start, bytes) in &data.blocks {
             if tables
                 .iter()
@@ -1320,6 +1334,27 @@ fn entered_elsewhere(
             let from = (from.max(start) - start) as usize;
             let to = (to.min(end) - start) as usize;
             other[from..to].fill(false);
+        }
+        // The loader's tables, and the ELF header with its program
+        // headers where a segment maps the start of the file: no code or
+        // data of the program refers from there.
+        for &(from, to) in tables.iter().chain(&loader_sections) {
+            if from < end && to > start {
+                let from = (from.max(start) - start) as usize;
+                let to = (to.min(end) - start) as usize;
+                other[from..to].fill(false);
+            }
+        }
+        if elf && bytes.starts_with(b"\x7fELF") && bytes.len() >= 64 {
+            let half = |at: usize| usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+            let program_headers =
+                u64::from_le_bytes(bytes[0x20..0x28].try_into().unwrap_or_default());
+            let headers_end = usize::try_from(program_headers)
+                .ok()
+                .and_then(|offset| offset.checked_add(half(0x36).checked_mul(half(0x38))?))
+                .map_or(64, |end| end.max(64))
+                .min(bytes.len());
+            other[..headers_end].fill(false);
         }
         let mut at = 0;
         while at < bytes.len() {
