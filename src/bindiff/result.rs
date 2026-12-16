@@ -35,6 +35,16 @@ pub(crate) struct SideHeader {
     /// `complete` or `partial`, as the function index says.
     pub function_index_status: String,
     pub coverage: super::features::Coverage,
+    /// Executable bytes discovery did not decode, and the file-backed
+    /// executable bytes of the image (when the index measures them): code
+    /// there that starts no function the index found is in no row.
+    #[serde(default)]
+    pub undecoded_executable_bytes: u64,
+    #[serde(default)]
+    pub executable_bytes: Option<u64>,
+    /// Executable bytes the loader's own structures account for.
+    #[serde(default)]
+    pub loader_executable_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -320,6 +330,9 @@ mod tests {
             functions,
             function_index_status: "complete".to_owned(),
             coverage: Coverage::default(),
+            undecoded_executable_bytes: 0,
+            executable_bytes: None,
+            loader_executable_bytes: 0,
         }
     }
 

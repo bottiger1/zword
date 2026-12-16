@@ -416,7 +416,39 @@ fn side_header(session: &Session<'_>, index: &FunctionIndex, features: &Features
         }
         .to_owned(),
         coverage: features.header.coverage.clone(),
+        undecoded_executable_bytes: index.header.unexplored_bytes,
+        executable_bytes: index
+            .header
+            .extent_coverage
+            .map(|coverage| coverage.file_backed_executable_bytes),
+        loader_executable_bytes: features.header.loader_executable_bytes,
     }
+}
+
+/// A warning for each build whose undecoded executable bytes, past those
+/// the loader's own structures account for (headers, symbol, string, hash,
+/// relocation and version tables, notes, unwind tables), are at least as
+/// many as the bytes it decoded: changes in code there are in no list, so
+/// few rows do not mean few changes.
+fn undecoded_warnings(old: &SideHeader, new: &SideHeader) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (label, side) in [("old", old), ("new", new)] {
+        let Some(total) = side.executable_bytes else {
+            continue;
+        };
+        let undecoded = side.undecoded_executable_bytes.min(total);
+        let decoded = total - undecoded;
+        let unaccounted = undecoded.saturating_sub(side.loader_executable_bytes);
+        if unaccounted != 0 && unaccounted >= decoded {
+            warnings.push(format!(
+                "{label}: {unaccounted} executable bytes that no loader table accounts for were \
+                 not decoded as any function, against {decoded} decoded; they may be data mapped \
+                 executable or code discovery did not reach, and changes in code there are in no \
+                 row, so the counts can understate what changed"
+            ));
+        }
+    }
+    warnings
 }
 
 fn causes(old: &SideHeader, new: &SideHeader, work_bound: bool) -> Vec<String> {
@@ -426,6 +458,15 @@ fn causes(old: &SideHeader, new: &SideHeader, work_bound: bool) -> Vec<String> {
             causes.push(format!(
                 "{label}_function_index_partial: discovery did not decode every executable byte or reached a bound; functions it missed are in neither list"
             ));
+            if side.undecoded_executable_bytes != 0 {
+                let of = side
+                    .executable_bytes
+                    .map_or_else(String::new, |total| format!(" of {total}"));
+                causes.push(format!(
+                    "{label}_undecoded_executable_bytes: {}{of}",
+                    side.undecoded_executable_bytes
+                ));
+            }
         }
         let coverage = &side.coverage;
         for (count, what) in [
@@ -688,6 +729,10 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
     }
     if !diff.header.causes.is_empty() {
         reply["partial"] = json!(diff.header.causes);
+    }
+    let warnings = undecoded_warnings(&diff.header.old, &diff.header.new);
+    if !warnings.is_empty() {
+        reply["warnings"] = json!(warnings);
     }
     reply["observed"] = json!(OBSERVED);
     reply["inferred"] = json!(INFERRED);

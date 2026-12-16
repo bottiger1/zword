@@ -1548,6 +1548,10 @@ pub(crate) struct FeaturesHeader {
     /// read of it is not proven by where it lies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headerless_code: Vec<(u64, u64)>,
+    /// Executable bytes of an ELF image the loader's own structures
+    /// account for (see `Image::elf_loader_executable_bytes`).
+    #[serde(default)]
+    pub loader_executable_bytes: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2222,6 +2226,7 @@ pub(crate) fn build(
         import_versions: image.elf_import_slot_versions(MAX_RELATIVE_RELOCATIONS),
         needed: image.elf_needed_libraries().unwrap_or_default(),
         headerless_code: headerless_code(image),
+        loader_executable_bytes: image.elf_loader_executable_bytes(),
     };
     nav_file::write(
         &directory.join(FILE_NAME),
@@ -3214,6 +3219,7 @@ mod tests {
             import_versions: Vec::new(),
             needed: Vec::new(),
             headerless_code: Vec::new(),
+            loader_executable_bytes: 0,
         };
         let mut row = vec![0_u8; FUNC_BYTES];
         row[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -3290,6 +3296,7 @@ mod tests {
             import_versions: Vec::new(),
             needed: Vec::new(),
             headerless_code: Vec::new(),
+            loader_executable_bytes: 0,
         };
         let file = directory.join(FILE_NAME);
         nav_file::write(

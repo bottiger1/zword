@@ -1267,10 +1267,11 @@ fn entered_elsewhere(
         })
         .collect();
     // The same tables by section, where an ELF image's segments do not
-    // name them.
+    // name them: sections that hold no instructions, as GNU C can give
+    // code a section of such a name.
     let loader_sections: Vec<(u64, u64)> = if elf {
         image
-            .named_section_ranges()
+            .named_data_section_ranges()
             .into_iter()
             .filter(|(name, _, _)| loader_table(name))
             .map(|(_, start, end)| (start, end))
@@ -1352,6 +1353,9 @@ fn entered_elsewhere(
             let headers_end = usize::try_from(program_headers)
                 .ok()
                 .and_then(|offset| offset.checked_add(half(0x36).checked_mul(half(0x38))?))
+                // Headers past the first page are not where a loader
+                // looks: only the ELF header is skipped then.
+                .filter(|&end| end <= 4096)
                 .map_or(64, |end| end.max(64))
                 .min(bytes.len());
             other[..headers_end].fill(false);

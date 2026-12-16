@@ -669,6 +669,64 @@ fn the_headers_of_an_image_mapped_executable_start_no_function() {
 }
 
 #[test]
+fn an_image_without_section_headers_finds_its_functions_from_the_dynamic_symbols() {
+    let scratch = Scratch::new("bindiff-data-headerless-lld");
+    let store = scratch.0.join("store");
+    let (old, new) = (
+        fixture("headerless_lld_1.so"),
+        fixture("headerless_lld_2.so"),
+    );
+    // lld maps the code from the file's start, with no unwind index and no
+    // entry: only the dynamic symbol table says where functions start.
+    // Every exported function but t_plain changes.
+    let listed = |view: &str| -> Vec<String> {
+        let answer = zword(
+            &store,
+            &["diff", &old, &new, "--view", view, "--limit", "256"],
+        );
+        answer["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{answer}"))
+            .iter()
+            .filter_map(|row| row["old"]["address"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let changed: Vec<String> = [listed("changed"), listed("same_code")].concat();
+    for address in [
+        "0x830", "0x850", "0x870", "0x890", "0x8b0", "0x900", "0x950", "0x9a0", "0x9b0", "0x9c0",
+        "0x9e0", "0x9f0",
+    ] {
+        assert!(
+            changed.iter().any(|row| row == address),
+            "{address}: {changed:?}"
+        );
+    }
+    assert!(listed("identical").iter().any(|row| row == "0x820"));
+    assert!(!changed.iter().any(|row| row == "0x0"), "{changed:?}");
+    // gold's images of the same source keep .eh_frame_hdr, so all that is
+    // left undecoded there is read-only data and padding: no warning.
+    let (gold_old, gold_new) = (fixture("headerless_1.so"), fixture("headerless_2.so"));
+    let summary = zword(&store, &["diff", &gold_old, &gold_new]);
+    assert!(summary["warnings"].is_null(), "{summary}");
+    // The same images with every symbol local: nothing finds the code, and
+    // the diff says so instead of reporting nothing changed.
+    let (old, new) = (
+        fixture("headerless_local_1.so"),
+        fixture("headerless_local_2.so"),
+    );
+    let summary = zword(&store, &["diff", &old, &new]);
+    let warnings = summary["warnings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{summary}"));
+    assert!(
+        warnings.iter().any(|warning| warning
+            .as_str()
+            .is_some_and(|text| text.starts_with("old: ") && text.contains("not decoded"))),
+        "{summary}"
+    );
+}
+
+#[test]
 fn a_build_compared_with_itself_is_identical() {
     let scratch = Scratch::new("bindiff-data-same");
     let store = scratch.0.join("store");

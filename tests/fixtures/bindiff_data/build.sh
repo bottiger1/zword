@@ -270,3 +270,20 @@ for v in 1 2; do
   llvm-objcopy --strip-sections /tmp/headerless_$v.so headerless_$v.so
   rm -f /tmp/headerless_$v.o /tmp/headerless_$v.so
 done
+# The same source linked by lld with --no-rosegment and no --eh-frame-hdr,
+# section headers removed: only the dynamic symbol table says where the
+# functions start. headerless_local_*: the same, with every symbol made
+# local by a version script, so nothing does.
+echo '{ local: *; };' > /tmp/headerless_local.map
+for v in 1 2; do
+  gcc -O2 -DV=$v -fPIC -fno-stack-protector -fcf-protection=none -g0 \
+    -c -o /tmp/headerless_$v.o headerless.c
+  ld.lld -shared -Bsymbolic --no-rosegment --unresolved-symbols=ignore-all --build-id=none \
+    -o /tmp/headerless_lld_$v.so /tmp/headerless_$v.o
+  llvm-objcopy --strip-sections /tmp/headerless_lld_$v.so headerless_lld_$v.so
+  ld.lld -shared -Bsymbolic --no-rosegment --unresolved-symbols=ignore-all --build-id=none \
+    --version-script=/tmp/headerless_local.map -o /tmp/headerless_local_$v.so /tmp/headerless_$v.o
+  llvm-objcopy --strip-sections /tmp/headerless_local_$v.so headerless_local_$v.so
+  rm -f /tmp/headerless_$v.o /tmp/headerless_lld_$v.so /tmp/headerless_local_$v.so
+done
+rm -f /tmp/headerless_local.map

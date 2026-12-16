@@ -2317,7 +2317,366 @@ impl Image {
     /// from the image. The section and LOAD mapping must agree before a symbol
     /// can seed traversal.
     pub(crate) fn function_symbols(&self, limit: usize) -> Result<FunctionSymbols> {
+        if self.info.format == "elf" && !self.elf_metadata.linked_sections {
+            // A dynamic section that does not read gives no seeds, as an
+            // image without one does.
+            return Ok(self.elf_dynamic_function_symbols(limit).unwrap_or_default());
+        }
         self.elf_function_symbols(limit, None)
+    }
+
+    /// The functions an ELF64 image without section headers defines in its
+    /// dynamic symbol table, found through `PT_DYNAMIC`: `DT_SYMTAB`, with
+    /// its row count from `DT_HASH` or `DT_GNU_HASH`, and names from
+    /// `DT_STRTAB`. Each defined `STT_FUNC` symbol whose value lies in an
+    /// executable segment is a function start. Empty when the dynamic
+    /// section gives no symbol table or count.
+    fn elf_dynamic_function_symbols(&self, limit: usize) -> Result<FunctionSymbols> {
+        const MAX_SYMBOL_ROWS: u64 = 250_000;
+        const MAX_NAME_BYTES: usize = 256;
+        const SYMBOL_BYTES: u64 = 24;
+        let mut result = FunctionSymbols::default();
+        let Some((dynamic, endian)) = self.elf_dynamic_bytes()? else {
+            return Ok(result);
+        };
+        let mut tags: BTreeMap<u64, u64> = BTreeMap::new();
+        for row in dynamic.as_chunks::<16>().0 {
+            let tag = u64_at(row, 0, endian)?;
+            if tag == 0 {
+                break;
+            }
+            if matches!(tag, 4 | 5 | 6 | 10 | 11 | 0x6fff_fef5) {
+                tags.entry(tag).or_insert(u64_at(row, 8, endian)?);
+            }
+        }
+        let (Some(&symbols), Some(&strings), Some(&string_size)) =
+            (tags.get(&6), tags.get(&5), tags.get(&10))
+        else {
+            return Ok(result);
+        };
+        if tags.get(&11).is_some_and(|&size| size != SYMBOL_BYTES) {
+            bail!("ELF dynamic symbol rows are not 24 bytes");
+        }
+        let count = if let Some(&hash) = tags.get(&4) {
+            u64::from(u32_at(&self.read_elf_metadata(hash, 8)?, 4, endian)?)
+        } else if let Some(&hash) = tags.get(&0x6fff_fef5) {
+            self.elf_gnu_hash_symbol_count(hash, endian)?
+        } else {
+            return Ok(result);
+        };
+        if count > MAX_SYMBOL_ROWS {
+            result.truncated = true;
+        }
+        let count = count.min(MAX_SYMBOL_ROWS);
+        if count == 0 {
+            return Ok(result);
+        }
+        let rows = self.read_elf_metadata(symbols, count * SYMBOL_BYTES)?;
+        let names = self.read_elf_metadata(strings, string_size)?;
+        for row in rows.as_chunks::<24>().0 {
+            let (info, section) = (row[4], u16_at(row, 6, endian)?);
+            let (address, size) = (u64_at(row, 8, endian)?, u64_at(row, 16, endian)?);
+            // Defined functions only (not an import, not an IFUNC resolver).
+            if info & 0xf != 2 || section == 0 || address == 0 {
+                continue;
+            }
+            let in_code = self.info.segments.iter().any(|segment| {
+                segment.executable
+                    && address >= segment.address
+                    && address < segment.address.saturating_add(segment.file_size)
+            });
+            if !in_code || result.entries.contains_key(&address) {
+                if !in_code {
+                    result.invalid_extent = true;
+                }
+                continue;
+            }
+            if result.entries.len() == limit {
+                result.truncated = true;
+                break;
+            }
+            let name = usize::try_from(u32_at(row, 0, endian)?)
+                .ok()
+                .and_then(|at| names.get(at..))
+                .and_then(|tail| tail.split(|&byte| byte == 0).next())
+                .and_then(|name| std::str::from_utf8(name).ok())
+                .filter(|name| {
+                    !name.is_empty()
+                        && name.len() <= MAX_NAME_BYTES
+                        && !name.chars().any(char::is_control)
+                });
+            result.entries.insert(
+                address,
+                FunctionSymbol {
+                    address,
+                    size: (size != 0).then_some(size),
+                    name: name.map(str::to_owned),
+                    dynamic: true,
+                },
+            );
+        }
+        Ok(result)
+    }
+
+    /// How many file-backed executable bytes of an ELF64 image the loader's
+    /// own structures account for: the ELF and program headers where a
+    /// segment maps them, the `PT_NOTE`, `PT_GNU_EH_FRAME` and `PT_DYNAMIC`
+    /// segments, the tables the dynamic section points at (symbols,
+    /// strings, hashes, relocations, versions), and `.eh_frame` where its
+    /// header locates it. 0 for any other image. Structures that do not
+    /// read are left out (they count as unaccounted).
+    pub(crate) fn elf_loader_executable_bytes(&self) -> u64 {
+        if self.info.format != "elf" {
+            return 0;
+        }
+        let ranges = self.elf_loader_ranges();
+        let code: Vec<(u64, u64)> = self
+            .info
+            .segments
+            .iter()
+            .filter(|segment| segment.executable)
+            .map(|segment| {
+                (
+                    segment.address,
+                    segment.address.saturating_add(segment.file_size),
+                )
+            })
+            .collect();
+        let mut pieces: Vec<(u64, u64)> = ranges
+            .iter()
+            .flat_map(|&(start, end)| {
+                code.iter().filter_map(move |&(from, to)| {
+                    let (start, end) = (start.max(from), end.min(to));
+                    (start < end).then_some((start, end))
+                })
+            })
+            .collect();
+        pieces.sort_unstable();
+        let (mut total, mut reached) = (0u64, 0u64);
+        for (start, end) in pieces {
+            let start = start.max(reached);
+            if start < end {
+                total += end - start;
+                reached = end;
+            }
+        }
+        total
+    }
+
+    fn elf_loader_ranges(&self) -> Vec<(u64, u64)> {
+        const MAX_PROGRAM_HEADERS: u64 = 256;
+        let mut ranges = Vec::new();
+        // The headers, where a segment maps the start of the file.
+        let Some(first) = self
+            .info
+            .segments
+            .iter()
+            .find(|segment| segment.file_offset == 0 && segment.file_size >= 64)
+        else {
+            return ranges;
+        };
+        let Ok(header) = self.read_elf_metadata(first.address, 64) else {
+            return ranges;
+        };
+        if !header.starts_with(b"\x7fELF") || header[4] != 2 {
+            return ranges;
+        }
+        let endian = header[5];
+        let field16 = |at: usize| u16_at(&header, at, endian).map(u64::from).unwrap_or(0);
+        let program_headers = u64_at(&header, 0x20, endian).unwrap_or(0);
+        let (entry_size, count) = (field16(0x36), field16(0x38));
+        ranges.push((first.address, first.address + 64));
+        if entry_size == 56 && count <= MAX_PROGRAM_HEADERS && program_headers < first.file_size {
+            let at = first.address + program_headers;
+            ranges.push((at, at + entry_size * count));
+            if let Ok(rows) = self.read_elf_metadata(at, entry_size * count) {
+                for row in rows.as_chunks::<56>().0 {
+                    let kind = u32_at(row, 0, endian).unwrap_or(0);
+                    let address = u64_at(row, 16, endian).unwrap_or(0);
+                    let size = u64_at(row, 32, endian).unwrap_or(0);
+                    // PT_DYNAMIC, PT_NOTE, PT_GNU_EH_FRAME.
+                    if matches!(kind, 2 | 4 | 0x6474_e550) && size != 0 {
+                        ranges.push((address, address.saturating_add(size)));
+                    }
+                    if kind == 0x6474_e550
+                        && let Some(frames) = self.elf_eh_frame_range(address, endian)
+                    {
+                        ranges.push(frames);
+                    }
+                }
+            }
+        }
+        if let Ok(tables) = self.elf_dynamic_table_ranges() {
+            ranges.extend(tables);
+        }
+        ranges
+    }
+
+    /// The tables the dynamic section points at, as address ranges.
+    fn elf_dynamic_table_ranges(&self) -> Result<Vec<(u64, u64)>> {
+        const MAX_VERSION_ENTRIES: usize = 4096;
+        let mut ranges = Vec::new();
+        let Some((dynamic, endian)) = self.elf_dynamic_bytes()? else {
+            return Ok(ranges);
+        };
+        let mut tags: BTreeMap<u64, u64> = BTreeMap::new();
+        for row in dynamic.as_chunks::<16>().0 {
+            let tag = u64_at(row, 0, endian)?;
+            if tag == 0 {
+                break;
+            }
+            tags.entry(tag).or_insert(u64_at(row, 8, endian)?);
+        }
+        let tag = |key: u64| tags.get(&key).copied();
+        // DT_STRTAB/DT_STRSZ, DT_RELA/DT_RELASZ, DT_REL/DT_RELSZ,
+        // DT_JMPREL/DT_PLTRELSZ, DT_RELR/DT_RELRSZ.
+        for (start, size) in [(5, 10), (7, 8), (17, 18), (23, 2), (36, 35)] {
+            if let (Some(start), Some(size)) = (tag(start), tag(size)) {
+                ranges.push((start, start.saturating_add(size)));
+            }
+        }
+        let count = if let Some(hash) = tag(4) {
+            let words = self.read_elf_metadata(hash, 8)?;
+            let (buckets, chains) = (
+                u64::from(u32_at(&words, 0, endian)?),
+                u64::from(u32_at(&words, 4, endian)?),
+            );
+            ranges.push((hash, hash.saturating_add((2 + buckets + chains) * 4)));
+            Some(chains)
+        } else {
+            None
+        };
+        let count = match (count, tag(0x6fff_fef5)) {
+            (count, Some(hash)) => {
+                let symbols = self.elf_gnu_hash_symbol_count(hash, endian)?;
+                let header = self.read_elf_metadata(hash, 16)?;
+                let buckets = u64::from(u32_at(&header, 0, endian)?);
+                let offset = u64::from(u32_at(&header, 4, endian)?);
+                let bloom = u64::from(u32_at(&header, 8, endian)?);
+                let end = hash + 16 + bloom * 8 + buckets * 4 + symbols.saturating_sub(offset) * 4;
+                ranges.push((hash, end));
+                Some(count.unwrap_or(symbols))
+            }
+            (count, None) => count,
+        };
+        if let Some(count) = count {
+            if let Some(symbols) = tag(6) {
+                ranges.push((
+                    symbols,
+                    symbols.saturating_add(count * tag(11).unwrap_or(24)),
+                ));
+            }
+            if let Some(versions) = tag(0x6fff_fff0) {
+                ranges.push((versions, versions.saturating_add(count * 2)));
+            }
+        }
+        // DT_VERNEED (entries 16 bytes, aux 16) and DT_VERDEF (20, aux 8),
+        // each a chain of entries with their own aux chains.
+        for (start, number, entry, aux, aux_next) in [
+            (0x6fff_fffe_u64, 0x6fff_ffff_u64, 16u64, 16u64, 12usize),
+            (0x6fff_fffc, 0x6fff_fffd, 20, 8, 4),
+        ] {
+            let (Some(start), Some(number)) = (tag(start), tag(number)) else {
+                continue;
+            };
+            let (aux_at, next_at) = if entry == 16 { (8, 12) } else { (12, 16) };
+            let count_at = if entry == 16 { 2 } else { 6 };
+            let mut at = start;
+            let mut end = start;
+            for _ in 0..number.min(MAX_VERSION_ENTRIES as u64) {
+                let row = self.read_elf_metadata(at, entry)?;
+                end = end.max(at + entry);
+                let mut aux_address = at + u64::from(u32_at(&row, aux_at, endian)?);
+                for _ in 0..u16_at(&row, count_at, endian)?.min(MAX_VERSION_ENTRIES as u16) {
+                    let aux_row = self.read_elf_metadata(aux_address, aux)?;
+                    end = end.max(aux_address + aux);
+                    let next = u64::from(u32_at(&aux_row, aux_next, endian)?);
+                    if next == 0 {
+                        break;
+                    }
+                    aux_address += next;
+                }
+                let next = u64::from(u32_at(&row, next_at, endian)?);
+                if next == 0 {
+                    break;
+                }
+                at += next;
+            }
+            ranges.push((start, end));
+        }
+        Ok(ranges)
+    }
+
+    /// `.eh_frame`, located by the `eh_frame_ptr` of the header at
+    /// `header` (encoded pc-relative or absolute, 4 or 8 bytes) and walked
+    /// to its zero terminator, or to the header itself when a record ends
+    /// exactly there (an image linked without the runtime's `crtend.o` has
+    /// no terminator, and linkers place the header right after the frames).
+    fn elf_eh_frame_range(&self, header: u64, endian: u8) -> Option<(u64, u64)> {
+        const MAX_RECORDS: usize = 1 << 20;
+        let bytes = self.read_elf_metadata(header, 12).ok()?;
+        let encoding = bytes[1];
+        let pointer = match encoding & 0x0f {
+            0x0b => i64::from(u32_at(&bytes, 4, endian).ok()? as i32) as u64,
+            0x03 => u64::from(u32_at(&bytes, 4, endian).ok()?),
+            0x04 | 0x0c => u64_at(&bytes, 4, endian).ok()?,
+            _ => return None,
+        };
+        let start = match encoding & 0x70 {
+            0x10 => (header + 4).wrapping_add(pointer),
+            0x00 => pointer,
+            _ => return None,
+        };
+        let mut at = start;
+        for _ in 0..MAX_RECORDS {
+            if at == header && at > start {
+                return Some((start, at));
+            }
+            let length = u64::from(u32_at(&self.read_elf_metadata(at, 4).ok()?, 0, endian).ok()?);
+            if length == 0 {
+                return Some((start, at + 4));
+            }
+            if length == 0xffff_ffff {
+                return None;
+            }
+            at = at.checked_add(4 + length)?;
+        }
+        None
+    }
+
+    /// The number of dynamic symbols a `DT_GNU_HASH` table at `address`
+    /// covers: past the highest bucket's chain end.
+    fn elf_gnu_hash_symbol_count(&self, address: u64, endian: u8) -> Result<u64> {
+        const MAX_BUCKETS: u64 = 1 << 20;
+        const MAX_CHAIN: u64 = 1 << 20;
+        let header = self.read_elf_metadata(address, 16)?;
+        let buckets = u64::from(u32_at(&header, 0, endian)?);
+        let offset = u64::from(u32_at(&header, 4, endian)?);
+        let bloom = u64::from(u32_at(&header, 8, endian)?);
+        if buckets == 0 || buckets > MAX_BUCKETS || bloom > MAX_BUCKETS {
+            bail!("invalid ELF GNU hash table");
+        }
+        let at = address + 16 + bloom * 8;
+        let bucket_bytes = self.read_elf_metadata(at, buckets * 4)?;
+        let mut last = 0u64;
+        for index in 0..buckets as usize {
+            last = last.max(u64::from(u32_at(&bucket_bytes, index * 4, endian)?));
+        }
+        if last < offset {
+            return Ok(offset);
+        }
+        let chains = at + buckets * 4;
+        let mut symbol = last;
+        loop {
+            if symbol - last > MAX_CHAIN {
+                bail!("ELF GNU hash chain too long");
+            }
+            let word = self.read_elf_metadata(chains + (symbol - offset) * 4, 4)?;
+            if u32_at(&word, 0, endian)? & 1 != 0 {
+                return Ok(symbol + 1);
+            }
+            symbol += 1;
+        }
     }
 
     /// The addresses of up to `limit` functions an ELF image defines in its
@@ -4145,9 +4504,10 @@ impl Image {
         ranges
     }
 
-    /// Each allocated section with its name, as (name, start, end): empty
-    /// when the image has no section headers or they do not parse.
-    pub(crate) fn named_section_ranges(&self) -> Vec<(String, u64, u64)> {
+    /// Each allocated section that holds no instructions (no
+    /// `SHF_EXECINSTR`), with its name, as (name, start, end): empty when
+    /// the image has no section headers or they do not parse.
+    pub(crate) fn named_data_section_ranges(&self) -> Vec<(String, u64, u64)> {
         let Ok(file) = self.file.lock() else {
             return Vec::new();
         };
@@ -4162,6 +4522,12 @@ impl Image {
         parsed
             .sections()
             .filter(|section| section.address() != 0 && section.size() != 0)
+            .filter(|section| {
+                let SectionFlags::Elf { sh_flags, .. } = section.flags() else {
+                    return false;
+                };
+                !sh_flags.contains(elf::SHF_EXECINSTR)
+            })
             .filter_map(|section| {
                 let name = section.name().ok()?.to_owned();
                 Some((
