@@ -586,3 +586,60 @@ fn a_table_assigned_again_is_no_table_pointer_guess() {
         assert!(text.contains("(*v1[2])(rcx, v1)"), "{text}");
     }
 }
+
+#[test]
+fn a_system_v_call_of_floats_takes_no_integer_arguments_as_a_guess() {
+    const HEADER: &str = "// assumes: a call of a function with no known prototype may also \
+                          take integer arguments this function received; floating-point \
+                          arguments are listed after integer arguments; their positions are \
+                          not known\n";
+    let guessed = |body: &str| {
+        readable(&format!(
+            "{HEADER}/*float*/ uint32_t f(uint128_t xmm0, uint128_t xmm1) {{\n{body}\n}}"
+        ))
+    };
+    let (text, guesses) = guessed(
+        "    local_c = xmm1;\n\
+         \x20   (*p)(?, /*float*/ __float_bits(a), /*xmm0*/ xmm0);\n\
+         \x20   return /*float*/ (uint32_t)v1;",
+    );
+    assert_eq!(guesses.count(Candidate::NoIntegerArguments), 1, "{text}");
+    assert!(
+        text.contains(
+            "(*p)(/*~ no integer arguments */ /*float*/ __float_bits(a), /*xmm0*/ xmm0);"
+        ),
+        "{text}"
+    );
+    for body in [
+        // An integer the function set is listed before the `?`; one after
+        // it, or nothing but it: left as it is.
+        "    (*p)(v1, ?, /*float*/ 1.0f);",
+        "    (*p)(?, rcx, /*float*/ 1.0f);",
+        "    (*p)(?);",
+        // A call before it may leave the registers unknown, or a loop may
+        // reach it again: no guess.
+        "    g();\n    (*p)(?, /*float*/ 1.0f);",
+        "    v1 = (uint32_t)(*q)(?);\n    (*p)(?, /*float*/ 1.0f);",
+        "    do {\n        (*p)(?, /*float*/ 1.0f);\n    } while (v1 != 0);",
+        "    if (v1 != 0) g();\n    (*p)(?, /*float*/ 1.0f);",
+    ] {
+        let (text, guesses) = guessed(body);
+        assert_eq!(guesses.count(Candidate::NoIntegerArguments), 0, "{text}");
+    }
+    // Code after `if (` is not a call before it.
+    let (text, guesses) = guessed("    if (v1 != 0) v2 = 1;\n    (*p)(?, /*float*/ 1.0f);");
+    assert_eq!(guesses.count(Candidate::NoIntegerArguments), 1, "{text}");
+    // A function with an integer parameter, or a text without the System V
+    // clause (a Microsoft x64 `?` stands for a position): no guess.
+    for text in [
+        format!(
+            "{HEADER}uint64_t f(uint64_t rdi, uint128_t xmm0) {{\n\x20   (*p)(?, /*float*/ x);\n}}"
+        ),
+        "// assumes: a call of a function with no known prototype may also take integer arguments \
+         this function received\nuint64_t f(uint128_t xmm0) {\n\x20   (*p)(?, /*float*/ x);\n}"
+            .to_owned(),
+    ] {
+        let (shown, guesses) = readable(&text);
+        assert_eq!(guesses.count(Candidate::NoIntegerArguments), 0, "{shown}");
+    }
+}

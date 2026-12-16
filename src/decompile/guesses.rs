@@ -122,6 +122,9 @@ pub enum Candidate {
     /// A virtual call's table pointer, left in an argument register by
     /// the code that finds the target, taken as no argument.
     TablePointer,
+    /// No integer arguments for a System V call of floating-point ones
+    /// whose integer positions are not known (`(?, /*float*/ x)`).
+    NoIntegerArguments,
     /// `this` of a function the class model places in a class without
     /// proving it (`classes::virtual_calls::proven_vtable_class`): a
     /// vtable holds it but something else may enter it too, or its symbol
@@ -130,7 +133,7 @@ pub enum Candidate {
 }
 
 impl Candidate {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::InferredReturn,
         Self::LikelyVoid,
         Self::ByteResult,
@@ -145,6 +148,7 @@ impl Candidate {
         Self::StackFrame,
         Self::LibraryName,
         Self::TablePointer,
+        Self::NoIntegerArguments,
         Self::InferredThis,
     ];
 
@@ -165,6 +169,7 @@ impl Candidate {
             Self::StackFrame => "stack_frame",
             Self::LibraryName => "library_name",
             Self::TablePointer => "table_pointer",
+            Self::NoIntegerArguments => "no_integer_arguments",
             Self::InferredThis => "inferred_this",
         }
     }
@@ -186,6 +191,7 @@ impl Candidate {
             Self::StackFrame => "stack frame",
             Self::LibraryName => "library name",
             Self::TablePointer => "table pointer",
+            Self::NoIntegerArguments => "no integer arguments",
             Self::InferredThis => "inferred this class",
         }
     }
@@ -322,6 +328,7 @@ pub fn apply_framed_with(
         guesses.add(Candidate::IntArgument, arguments);
         guesses.add(Candidate::LibraryName, library_names(lines));
         guesses.add(Candidate::TablePointer, table_pointers(lines, convention));
+        guesses.add(Candidate::NoIntegerArguments, no_integer_arguments(lines));
     }
     if let Some(line) = guesses.count_line() {
         let at = declaration(lines).unwrap_or(0);
@@ -764,6 +771,109 @@ fn table_call(
             &line[close..]
         ));
     }
+}
+
+/// The System V clause of a text whose calls list floating-point arguments
+/// after the integer ones (`emit_text`).
+const FLOATS_LISTED_LAST: &str =
+    "floating-point arguments are listed after integer arguments; their positions are not known";
+
+/// The clause of a text whose call of a function with no known prototype
+/// may take integer arguments the function received.
+const MAY_TAKE_INTEGERS: &str = "a call of a function with no known prototype may also take integer arguments this function received";
+
+/// The readable guess that a System V call of floating-point arguments
+/// takes no integer ones: `f(?, /*float*/ x)`, the `?` standing for
+/// integer registers still holding what the function received, becomes
+/// `f(/*~ no integer arguments */ /*float*/ x)`, in a function that itself
+/// takes only floating-point parameters, and only at its first call,
+/// before any loop. A callee reading an integer register there would read
+/// what this function's caller left in it, which this function never
+/// read. Returns the number of calls changed.
+fn no_integer_arguments(lines: &mut [String]) -> usize {
+    let Some(header) = lines
+        .iter()
+        .find_map(|line| line.strip_prefix("// assumes: "))
+    else {
+        return 0;
+    };
+    if !header.contains(FLOATS_LISTED_LAST) || !header.contains(MAY_TAKE_INTEGERS) {
+        return 0;
+    }
+    let Some(at) = declaration(lines) else {
+        return 0;
+    };
+    // Every parameter of the function's own is an XMM register.
+    let declared = &lines[at];
+    let (Some(open), Some(close)) = (declared.find('('), declared.rfind(')')) else {
+        return 0;
+    };
+    let floats_only = declared[open + 1..close]
+        .split(',')
+        .map(str::trim)
+        .filter(|param| !param.is_empty() && *param != "void")
+        .all(|param| {
+            param
+                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .and_then(|name| name.strip_prefix("xmm"))
+                .is_some_and(|number| {
+                    !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+                })
+        });
+    if !floats_only {
+        return 0;
+    }
+    // Only the function's first call, before any loop or label: with no
+    // call before it on any path, every integer argument register holds
+    // its entry value or a value the function set, and one it set (on
+    // any path) is listed (`calls::Held::Set`), so a leading `?` means
+    // the function wrote none of them.
+    for line in lines[at + 1..].iter_mut() {
+        let text = line.trim_start();
+        if ["while", "for (", "do", "} while", "goto ", "switch"]
+            .iter()
+            .any(|word| text.starts_with(word))
+            || (text.ends_with(':') && !text.starts_with("//"))
+        {
+            return 0;
+        }
+        let ranges = code_ranges(line);
+        let bytes = line.as_bytes();
+        let Some(open) = (1..bytes.len()).find(|&at| {
+            bytes[at] == b'(' && in_code(&ranges, at) && {
+                let before = bytes[at - 1];
+                before == b')' || (ident_byte(before) && !keyword_before(line, at))
+            }
+        }) else {
+            continue;
+        };
+        if !line[open..].starts_with("(?, ") {
+            return 0;
+        }
+        let Some(close) = closing(line, open, &ranges) else {
+            return 0;
+        };
+        let shown = arguments(line, open, close, &ranges);
+        if shown.len() < 2 || shown[1..].iter().any(|argument| !xmm_passed(argument)) {
+            return 0;
+        }
+        line.replace_range(open + 1..open + 4, "/*~ no integer arguments */ ");
+        return 1;
+    }
+    0
+}
+
+/// Whether the identifier that ends at `at` is a keyword (`if (`, `while
+/// (`), not a called name.
+fn keyword_before(line: &str, at: usize) -> bool {
+    let start = line[..at]
+        .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .map_or(0, |found| found + 1);
+    matches!(
+        &line[start..at],
+        "if" | "while" | "for" | "switch" | "return" | "sizeof"
+    )
 }
 
 /// The mark of a declaration that claims no return type (`return_type`).
