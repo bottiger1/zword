@@ -1280,6 +1280,19 @@ fn msvc_fh3_catch_funclets_give_their_continuations() {
             );
         }
     }
+    // The rethrowing catch keeps the proof of its throw (the import's name
+    // among them) as evidence; a function with no rethrow has none.
+    let throw_name = crate::analysis::hex(b"_CxxThrowException\0");
+    for (entry, proved) in [(0x1_8000_1200u64, true), (0x1_8000_1020, false)] {
+        let graph = crate::analysis::analyze_function(&image, entry, limits).expect("analysis");
+        let named = graph
+            .exception_cleanup
+            .iter()
+            .flat_map(|cleanup| &cleanup.evidence.pe_scope_table)
+            .flat_map(|scope| &scope.witnesses)
+            .any(|witness| witness.bytes == throw_name);
+        assert_eq!(named, proved, "0x{entry:x}");
+    }
     // The catch by reference names its type and the reference.
     let graph = crate::analysis::analyze_function(&image, 0x1_8000_1070, limits).expect("analysis");
     let clauses: Vec<_> = graph

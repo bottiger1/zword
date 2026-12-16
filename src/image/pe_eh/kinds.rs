@@ -1578,9 +1578,9 @@ fn decode_with(
                     read_table,
                     |rva| funclet_code(reader, index, rva),
                     |call| {
-                        imports.is_some_and(|imports| {
-                            throw_call(reader, index, imports, call, &mut Vec::new()).is_some()
-                        })
+                        let mut proof = Vec::new();
+                        throw_call(reader, index, imports?, call, &mut proof)?;
+                        Some(proof)
                     },
                     |rva| info.is_some_and(|info| family_info(reader, index, rva) == Some(info)),
                     budget,

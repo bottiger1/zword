@@ -523,8 +523,8 @@ impl Fh3Data {
     /// which no table records), and each try block's guarded ranges inside
     /// `owner` (RVAs) from the IP-to-state map.
     ///
-    /// `funclet` gives a catch funclet's code, `throws` whether a call a
-    /// funclet ends in is a proved throw, and `in_family` whether an RVA
+    /// `funclet` gives a catch funclet's code, `throws` the witnesses that
+    /// prove a call a funclet ends in throws (None if unproved), and `in_family` whether an RVA
     /// lies in another function whose handler data names this FuncInfo
     /// (the parent, or a catch funclet whose nested catch continues in it).
     /// A continuation there belongs to that function. At most
@@ -536,7 +536,7 @@ impl Fh3Data {
         owner: Range<u64>,
         read_data: impl Fn(u64, u64) -> Option<(u64, &'a [u8])>,
         funclet: impl Fn(u64) -> Option<FuncletCode<'a>>,
-        throws: impl Fn(Target) -> bool,
+        throws: impl Fn(Target) -> Option<Vec<ScopeEvidence>>,
         in_family: impl Fn(u64) -> bool,
         witness_budget: usize,
     ) {
@@ -553,17 +553,22 @@ impl Fh3Data {
         let mut walked: BTreeMap<u64, Result<(FuncletExits, u64, &'a [u8]), &'static str>> =
             BTreeMap::new();
         for handler in &self.handlers {
-            let exits = walked.entry(handler.catch_rva).or_insert_with(|| {
-                let code = funclet(handler.catch_rva)
-                    .filter(|code| code.rva == handler.catch_rva)
-                    .ok_or("FH3 catch funclet has no exact read-only unwind row")?;
-                let exits = funclet_exits(code.bytes, code.rva)?;
-                if !exits.terminal_calls.iter().all(|&call| throws(call)) {
-                    return Err("FH3 catch funclet ends in a call that is not proved to throw");
-                }
-                witnesses.extend(code.witnesses);
-                Ok((exits, code.file_offset, code.bytes))
-            });
+            let exits =
+                walked.entry(handler.catch_rva).or_insert_with(|| {
+                    let code = funclet(handler.catch_rva)
+                        .filter(|code| code.rva == handler.catch_rva)
+                        .ok_or("FH3 catch funclet has no exact read-only unwind row")?;
+                    let exits = funclet_exits(code.bytes, code.rva)?;
+                    let mut proofs = Vec::new();
+                    for &call in &exits.terminal_calls {
+                        proofs.extend(throws(call).ok_or(
+                            "FH3 catch funclet ends in a call that is not proved to throw",
+                        )?);
+                    }
+                    witnesses.extend(code.witnesses);
+                    witnesses.extend(proofs);
+                    Ok((exits, code.file_offset, code.bytes))
+                });
             let (exits, file_offset, code) = match exits {
                 Ok((exits, file_offset, code)) => (&*exits, *file_offset, *code),
                 Err(error) => {
@@ -1361,7 +1366,7 @@ mod tests {
         let is_code = |rva: u64| rva == 0x2000 || rva == 0x2080;
         let decode = |owner: Range<u64>, family: &dyn Fn(u64) -> bool| {
             let mut parsed = parse_general(POINTER, BASE, read, is_code).unwrap();
-            parsed.decode_continuations(BASE, owner, read, funclet, |_| false, family, 128);
+            parsed.decode_continuations(BASE, owner, read, funclet, |_| None, family, 128);
             parsed
         };
         // The parent: the outer catch's continuation and its guarded range;
@@ -1417,7 +1422,7 @@ mod tests {
             0x1000..0x1100,
             read,
             funclet,
-            |_| false,
+            |_| None,
             |rva| (0x2000..0x2040).contains(&rva),
             2,
         );
@@ -1438,7 +1443,7 @@ mod tests {
             0x1000..0x1100,
             read_backwards,
             funclet,
-            |_| false,
+            |_| None,
             |_| true,
             128,
         );
@@ -1475,6 +1480,12 @@ mod tests {
                 witnesses: Vec::new(),
             })
         };
+        // The proof of the throw is kept with the owner's evidence.
+        let proof = ScopeEvidence {
+            address: BASE + 0x3000,
+            file_offset: 0x2000,
+            bytes: vec![0x5a; 8],
+        };
         for (throws, decoded) in [(true, true), (false, false)] {
             let mut parsed = parse_general(POINTER, BASE, read, |rva| rva == 0x1ff0).unwrap();
             parsed.decode_continuations(
@@ -1482,12 +1493,20 @@ mod tests {
                 0x1000..0x1100,
                 read,
                 funclet,
-                |call| throws && call == Target::Direct(0x1e06),
+                |call| (throws && call == Target::Direct(0x1e06)).then(|| vec![proof.clone()]),
                 |_| false,
                 128,
             );
             assert_eq!(parsed.continuations_decoded, decoded);
             assert!(parsed.catch_continuations.is_empty());
+            assert_eq!(
+                parsed
+                    .witnesses
+                    .iter()
+                    .any(|w| w.address == proof.address && w.bytes == proof.bytes),
+                decoded,
+                "the throw proof is a witness exactly when it holds"
+            );
         }
     }
 }
