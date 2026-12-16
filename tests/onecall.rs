@@ -3691,6 +3691,50 @@ fn a_store_that_may_write_the_return_address_leaves_the_function_partial() {
     }
 }
 
+/// `tests/fixtures/vcall_tables` (see its README): the default text passes
+/// a virtual call's table pointer, as C code passing an ops table does;
+/// the readable view takes it as no argument, marked.
+#[test]
+fn the_readable_view_takes_a_virtual_call_s_table_pointer_as_no_argument() {
+    let file = "vtab.dll";
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/vcall_tables")
+            .join(file),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-vcall-tables", &bytes);
+    let store = cold.store("store");
+    let text = |address: &str, readable: bool| {
+        let mut args = vec!["decompile", cold.path.as_str(), address];
+        if readable {
+            args.push("--readable");
+        }
+        ok(&store, &args)["pseudocode"].as_str().unwrap().to_owned()
+    };
+    let plain = text("0x180001020", false);
+    assert!(plain.contains("(*v1[3])(rcx, v1)"), "{plain}");
+    assert!(!plain.contains("/*~"), "{plain}");
+    let guessed = text("0x180001020", true);
+    assert!(
+        guessed.contains("(*v1[3])(rcx /*~ not passed: table pointer v1 */)"),
+        "{guessed}"
+    );
+    assert!(guessed.contains("(table pointer 1)"), "{guessed}");
+    let tail = text("0x180001000", true);
+    assert!(
+        tail.contains("(g_180004000, 3, 7 /*~ not passed: table pointer v1"),
+        "{tail}"
+    );
+    // Loaded from a field, and a value set past the table: no guess.
+    for address in ["0x180001040", "0x180001060"] {
+        let guessed = text(address, true);
+        assert!(!guessed.contains("table pointer"), "{address}: {guessed}");
+    }
+    let before = text("0x180001060", true);
+    assert!(before.contains("(*v1[1])(rcx, v1, 5)"), "{before}");
+}
+
 #[test]
 fn the_readable_view_marks_its_guesses_and_leaves_the_default_text_alone() {
     for (file, [differ, precise, release, counted]) in [

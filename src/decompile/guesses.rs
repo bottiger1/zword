@@ -119,6 +119,9 @@ pub enum Candidate {
     StackFrame,
     /// A callee named by the one library function its code resembles.
     LibraryName,
+    /// A virtual call's table pointer, left in an argument register by
+    /// the code that finds the target, taken as no argument.
+    TablePointer,
     /// `this` of a function the class model places in a class without
     /// proving it (`classes::virtual_calls::proven_vtable_class`): a
     /// vtable holds it but something else may enter it too, or its symbol
@@ -127,7 +130,7 @@ pub enum Candidate {
 }
 
 impl Candidate {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::InferredReturn,
         Self::LikelyVoid,
         Self::ByteResult,
@@ -141,6 +144,7 @@ impl Candidate {
         Self::VirtualTarget,
         Self::StackFrame,
         Self::LibraryName,
+        Self::TablePointer,
         Self::InferredThis,
     ];
 
@@ -160,6 +164,7 @@ impl Candidate {
             Self::VirtualTarget => "virtual_target",
             Self::StackFrame => "stack_frame",
             Self::LibraryName => "library_name",
+            Self::TablePointer => "table_pointer",
             Self::InferredThis => "inferred_this",
         }
     }
@@ -180,6 +185,7 @@ impl Candidate {
             Self::VirtualTarget => "virtual call target",
             Self::StackFrame => "stack frame",
             Self::LibraryName => "library name",
+            Self::TablePointer => "table pointer",
             Self::InferredThis => "inferred this class",
         }
     }
@@ -302,6 +308,7 @@ pub fn apply_framed(
         }
         guesses.add(Candidate::IntArgument, arguments);
         guesses.add(Candidate::LibraryName, library_names(lines));
+        guesses.add(Candidate::TablePointer, table_pointers(lines));
     }
     if let Some(line) = guesses.count_line() {
         let at = declaration(lines).unwrap_or(0);
@@ -515,6 +522,145 @@ fn library_names(lines: &mut [String]) -> usize {
         named += usize::from(found);
     }
     named
+}
+
+/// The tables the function loads from an object, `uint64_t *T =
+/// *(uint64_t **)E;`, as (T, E): each declared once and never assigned
+/// again.
+fn loaded_tables(lines: &[String]) -> Vec<(String, String)> {
+    const LOAD: &str = " = *(uint64_t **)";
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in lines.iter().filter(|line| !line.starts_with("//")) {
+        let Some(rest) = line.trim_start().strip_prefix("uint64_t *") else {
+            continue;
+        };
+        let Some((table, object)) = rest.split_once(LOAD) else {
+            continue;
+        };
+        let Some(object) = object.strip_suffix(';') else {
+            continue;
+        };
+        let object = match object
+            .strip_prefix('(')
+            .and_then(|inner| inner.strip_suffix(')'))
+        {
+            Some(inner) if closing(object, 0, &code_ranges(object)) == Some(object.len() - 1) => {
+                inner
+            }
+            _ => object,
+        };
+        if table.is_empty() || !table.bytes().all(ident_byte) || object.contains("/*") {
+            continue;
+        }
+        out.push((table.to_owned(), object.trim().to_owned()));
+    }
+    out.retain(|(table, _)| {
+        let assigned = format!("{table} = ");
+        let declared = lines
+            .iter()
+            .filter(|line| line.contains(&format!("*{table} = ")))
+            .count();
+        declared == 1
+            && !lines.iter().any(|line| {
+                let ranges = code_ranges(line);
+                identifier_places(line, table, &ranges)
+                    .into_iter()
+                    .any(|at| line[at..].starts_with(&assigned) && !line[..at].ends_with('*'))
+            })
+    });
+    out
+}
+
+/// The readable guess that a virtual call does not pass the table its
+/// target is loaded from: in `(*T[k])(o, a, T, ...)`, with `T` loaded from
+/// `o`'s first field, `T` and every argument after it move into a comment,
+/// `(*T[k])(o, a /*~ not passed: table pointer T, ... */)`, when what
+/// follows `T` is only `?` or registers the function received and hands
+/// on (a value it set past `T` makes `T` an argument). The code that
+/// finds the target left `T` in a free argument register; a callee taking
+/// an argument there would have kept the compiler from using it. An ops
+/// table passed on purpose (`o->ops->run(o, o->ops)`) compiles to the same
+/// code, which is why the default text keeps it. Returns the number of
+/// calls changed.
+fn table_pointers(lines: &mut [String]) -> usize {
+    let tables = loaded_tables(lines);
+    let mut changed = 0;
+    for (table, object) in &tables {
+        for line in lines.iter_mut().filter(|line| !line.starts_with("//")) {
+            let mut from = 0;
+            while let Some(text) = table_call(line, table, object, &mut from) {
+                *line = text;
+                changed += 1;
+            }
+        }
+    }
+    changed
+}
+
+/// [`table_pointers`] on the first call through `table` in `line` at or
+/// after `*from` that passes it; `*from` moves past each call looked at.
+fn table_call(line: &str, table: &str, object: &str, from: &mut usize) -> Option<String> {
+    loop {
+        let ranges = code_ranges(line);
+        let at = identifier_places(line, table, &ranges)
+            .into_iter()
+            .find(|&at| at >= *from && at >= 2 && &line[at - 2..at] == "(*")?;
+        *from = at + table.len();
+        let start = at - 2;
+        let Some(callee_close) = closing(line, start, &ranges) else {
+            continue;
+        };
+        let inner = &line[at + table.len()..callee_close];
+        let indexed = inner.is_empty()
+            || (inner.starts_with('[')
+                && inner.ends_with(']')
+                && inner[1..inner.len() - 1]
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b'x'));
+        let open = callee_close + 1;
+        if !indexed || line.as_bytes().get(open) != Some(&b'(') {
+            continue;
+        }
+        let Some(close) = closing(line, open, &ranges) else {
+            continue;
+        };
+        let shown = arguments(line, open, close, &ranges);
+        let plain: Vec<String> = shown
+            .iter()
+            .map(|argument| without_notes(argument))
+            .collect();
+        let Some(position) = plain.iter().position(|argument| argument.trim() == table) else {
+            continue;
+        };
+        // After the table only what the function received, handed on, or
+        // `?`: a value it set there is an argument, and so is the table.
+        let handed_on = |argument: &str| {
+            matches!(
+                argument.trim(),
+                "?" | "rcx" | "rdx" | "r8" | "r9" | "rdi" | "rsi"
+            )
+        };
+        if position == 0
+            || !plain[..position]
+                .iter()
+                .any(|argument| argument.trim() == object)
+            || !plain[position + 1..]
+                .iter()
+                .all(|argument| handed_on(argument))
+        {
+            continue;
+        }
+        let kept = shown[..position].join(", ");
+        let past = plain[position + 1..]
+            .iter()
+            .map(|argument| format!(", {}", argument.trim()))
+            .collect::<String>();
+        return Some(format!(
+            "{}({kept} /*~ not passed: table pointer {table}{past} */{}",
+            &line[..open],
+            &line[close..]
+        ));
+    }
 }
 
 /// The mark of a declaration that claims no return type (`return_type`).

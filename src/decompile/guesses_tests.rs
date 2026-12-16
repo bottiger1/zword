@@ -493,3 +493,58 @@ fn returns_of_more_than_a_byte_are_no_byte_result() {
         assert_eq!(guesses.total(), 0);
     }
 }
+
+#[test]
+fn a_virtual_call_s_table_pointer_is_no_argument_as_a_guess() {
+    let (text, guesses) = readable(
+        "uint64_t f(uint64_t *rcx, uint64_t rdx, uint64_t *r8) {\n\
+         \x20   uint64_t *v1 = *(uint64_t **)rcx;\n\
+         \x20   uint64_t v2 = (*v1[2])(rcx, v1) /* arguments inferred */;\n\
+         \x20   (*v1[3])(rcx, 3, 7, v1, ?) /* arguments inferred */;\n\
+         \x20   (*v1[1])(rcx, /*?*/ v1, rdx) /* arguments inferred */;\n\
+         \x20   uint64_t *v3 = *(uint64_t **)(r8[0x21]);\n\
+         \x20   (*v3[0x13])(r8[0x21], 0xc80, r8, v3) /* arguments inferred */;\n\
+         \x20   (*v3[4])(r8, v3) /* arguments inferred */;\n\
+         \x20   (*v1)(v1) /* arguments inferred */;\n\
+         \x20   (*v1[1])(rcx, v1, 5) /* arguments inferred */;\n\
+         \x20   return v2;\n\
+         }",
+    );
+    assert_eq!(guesses.count(Candidate::TablePointer), 4);
+    assert_eq!(
+        text.lines().skip(1).collect::<Vec<_>>(),
+        [
+            "uint64_t f(uint64_t *rcx, uint64_t rdx, uint64_t *r8) {",
+            "    uint64_t *v1 = *(uint64_t **)rcx;",
+            "    uint64_t v2 = (*v1[2])(rcx /*~ not passed: table pointer v1 */) /* arguments inferred */;",
+            "    (*v1[3])(rcx, 3, 7 /*~ not passed: table pointer v1, ? */) /* arguments inferred */;",
+            "    (*v1[1])(rcx /*~ not passed: table pointer v1, rdx */) /* arguments inferred */;",
+            "    uint64_t *v3 = *(uint64_t **)(r8[0x21]);",
+            "    (*v3[0x13])(r8[0x21], 0xc80, r8 /*~ not passed: table pointer v3 */) /* arguments inferred */;",
+            // Not the object the table was read from; no object before it.
+            "    (*v3[4])(r8, v3) /* arguments inferred */;",
+            "    (*v1)(v1) /* arguments inferred */;",
+            // A value the function set after the table: it is an argument.
+            "    (*v1[1])(rcx, v1, 5) /* arguments inferred */;",
+            "    return v2;",
+            "}",
+        ]
+    );
+    assert!(
+        text.lines().next().unwrap().contains("table pointer 4"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_table_assigned_again_is_no_table_pointer_guess() {
+    let (text, guesses) = readable(
+        "uint64_t f(uint64_t *rcx) {\n\
+         \x20   uint64_t *v1 = *(uint64_t **)rcx;\n\
+         \x20   v1 = rcx;\n\
+         \x20   return (*v1[2])(rcx, v1) /* arguments inferred */;\n\
+         }",
+    );
+    assert_eq!(guesses.count(Candidate::TablePointer), 0);
+    assert!(text.contains("(*v1[2])(rcx, v1)"), "{text}");
+}
