@@ -901,7 +901,9 @@ def call_arguments(proto, target, args, notes):
 
 def sysv_float_icalls(body):
     """`zr_icall`s with arguments marked floating-point (`T1FM_double v`)
-    become `t1_sysv_ficall`, which passes those in XMM registers."""
+    become `t1_sysv_ficall`, which passes those in XMM registers: each
+    word is the register's bits (`T1FM_float 360.0f`), not the value
+    converted to an integer."""
     out, at = [], 0
     for m in re.finditer(r"\bzr_icall\(", body):
         if m.start() < at:
@@ -922,7 +924,7 @@ def sysv_float_icalls(body):
         out.append(body[at:m.start()])
         out.append(f"t1_sysv_ficall({parts[0].strip()}, {len(ints)}, "
                    f"(zr_u64[]){{0{''.join(', ' + w for w in ints)}}}, {len(floats)}, "
-                   f"(zr_u64[]){{0{''.join(', (zr_u64)(' + w + ')' for w in floats)}}})")
+                   f"(zr_u64[]){{0{''.join(', (zr_u64)T1_BITS(' + MARK.sub('', w) + ')' for w in floats)}}})")
         at = close + 1
     out.append(body[at:])
     return "".join(out)
