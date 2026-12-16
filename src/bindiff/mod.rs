@@ -664,9 +664,7 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         }
         _ => context.listing(),
     };
-    if request.demangle {
-        add_demangled(&mut reply);
-    }
+    finish_names(&mut reply, request.demangle);
     if request.view == View::Summary
         && let Some(libraries) =
             libraries_json(&old_features.header.needed, &new_features.header.needed)
@@ -854,10 +852,14 @@ struct Context<'a> {
 }
 
 fn clip(text: &str) -> String {
-    if text.len() <= MAX_NAME_BYTES {
+    clip_to(text, MAX_NAME_BYTES)
+}
+
+fn clip_to(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
         return text.to_owned();
     }
-    let mut end = MAX_NAME_BYTES;
+    let mut end = limit;
     while !text.is_char_boundary(end) {
         end -= 1;
     }
@@ -889,54 +891,77 @@ fn libraries_json(old: &[String], new: &[String]) -> Option<Value> {
 /// Most imports [`one_sided_versions_json`] lists.
 const MAX_ONE_SIDED_VERSIONS: usize = 64;
 
-/// The imports one ELF build asks for at a version and the other at none,
-/// when there are any. An import with no version binds to the version
-/// the library makes the default, which neither image states, so such an
-/// import is keyed by its name alone and its rows cannot show whether the
-/// two bind to the same definition: it is listed here once instead.
-fn one_sided_versions_json(old: &[(String, String)], new: &[(String, String)]) -> Option<Value> {
-    let new_versions: HashMap<&str, &str> = new
+/// The imports keyed by name alone although some entry asks for a
+/// version: a name one entry of either build asks for with no version and
+/// another with one. An import with no version binds to the version the
+/// library makes the default, which neither image states, so the rows
+/// cannot show whether the two bind to the same definition: each such name
+/// is listed here once, with the versions each build asks for (empty for
+/// none). None when there is none.
+fn one_sided_versions_json(
+    old: &[(u64, String, String)],
+    new: &[(u64, String, String)],
+) -> Option<Value> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut versions: BTreeMap<&str, [BTreeSet<&str>; 2]> = BTreeMap::new();
+    for (side, entries) in [old, new].into_iter().enumerate() {
+        for (_, name, version) in entries {
+            versions.entry(name.as_str()).or_default()[side].insert(version.as_str());
+        }
+    }
+    let listed: Vec<Value> = versions
         .iter()
-        .map(|(name, version)| (name.as_str(), version.as_str()))
-        .collect();
-    let one_sided: Vec<Value> = old
-        .iter()
-        .filter_map(|(name, old_version)| {
-            let new_version = *new_versions.get(name.as_str())?;
-            (old_version.is_empty() != new_version.is_empty())
-                .then(|| json!({ "name": name, "old": old_version, "new": new_version }))
+        .filter(|(_, sides)| {
+            let all = || sides.iter().flatten();
+            all().any(|version| version.is_empty()) && all().any(|version| !version.is_empty())
         })
+        .map(|(name, [old, new])| json!({ "name": name, "old": old, "new": new }))
         .collect();
-    if one_sided.is_empty() {
+    if listed.is_empty() {
         return None;
     }
     Some(json!({
-        "count": one_sided.len(),
-        "imports": one_sided.iter().take(MAX_ONE_SIDED_VERSIONS).collect::<Vec<_>>(),
-        "note": "These imports have a symbol version in one build and none in the other (an empty version). An import with no version binds to the library's default version, which neither image states, so these imports are keyed by name alone and their rows do not show whether both bind to the same definition.",
+        "count": listed.len(),
+        "imports": listed.iter().take(MAX_ONE_SIDED_VERSIONS).collect::<Vec<_>>(),
+        "note": "Some entries of these imports ask for a symbol version and some for none (an empty version), in one build or across the two. An import with no version binds to the library's default version, which neither image states, so these imports are keyed by name alone and their rows do not show whether both builds bind to the same definition.",
     }))
 }
 
+/// The key under which a row keeps a name longer than [`MAX_NAME_BYTES`]
+/// in full until [`finish_names`] takes it out.
+const FULL_NAME: &str = "name_full";
+
+/// Longest demangled text a row gives; a longer one is cut like a name.
+const MAX_DEMANGLED_BYTES: usize = 1024;
+
 /// Beside each function's name in a reply (an object with an address and
-/// a name), the name demangled, where it demangles (see
-/// [`crate::demangle_display`]). Display only: rows are still keyed,
-/// paired and filtered by the name.
-fn add_demangled(value: &mut Value) {
+/// a name), when `demangle` is set, the name demangled from the name in
+/// full where it demangles (see [`crate::demangle_display`]), its text cut
+/// to [`MAX_DEMANGLED_BYTES`]. Display only: rows are still keyed, paired
+/// and filtered by the name. The full names kept for this leave the reply
+/// either way.
+fn finish_names(value: &mut Value, demangle: bool) {
     match value {
         Value::Object(object) => {
-            if object.contains_key("address")
-                && let Some(text) = object
-                    .get("name")
+            let full = object.remove(FULL_NAME);
+            if demangle
+                && object.contains_key("address")
+                && let Some(text) = full
+                    .as_ref()
+                    .or_else(|| object.get("name"))
                     .and_then(Value::as_str)
                     .and_then(crate::demangle_display::demangle)
             {
+                let text = clip_to(&text, MAX_DEMANGLED_BYTES);
                 object.insert("demangled".to_owned(), json!(text));
             }
             for (_, field) in object.iter_mut() {
-                add_demangled(field);
+                finish_names(field, demangle);
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(add_demangled),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| finish_names(item, demangle)),
         _ => {}
     }
 }
@@ -948,6 +973,9 @@ fn function_ref(index: &FunctionIndex, ordinal: u32, full: bool) -> Value {
     let mut row = json!({ "address": hex(function.address) });
     if let Some(name) = index.function_name(&function) {
         row["name"] = json!(clip(name.name));
+        if name.name.len() > MAX_NAME_BYTES {
+            row[FULL_NAME] = json!(name.name);
+        }
         if observed_name(index, ordinal as usize).is_none()
             && name.kind != crate::function_index::NameKind::ImportThunk
         {

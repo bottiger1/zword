@@ -492,9 +492,15 @@ fn references(
     for reference in &decoded.references {
         let target = resolver.target(reference.kind, reference.target, reference.width);
         if reference.kind.is_transfer() {
+            // An import at a version is named with it: `ext@VERS_1`.
+            let import =
+                |name: &str| match resolver.import_version(reference.kind, reference.target) {
+                    Some(version) => format!("{name}@{version}"),
+                    None => name.to_owned(),
+                };
             let label = match target {
                 Target::Function(ordinal) => labeller.function(is_new, ordinal, side.index),
-                Target::Import(name) => name.to_owned(),
+                Target::Import(name) => import(name),
                 _ => format!("{} (no function or import)", hex(reference.target)),
             };
             let key = match target {
@@ -502,7 +508,7 @@ fn references(
                     Some(pair) => format!("pair {pair}"),
                     None => format!("unmatched {is_new} {ordinal}"),
                 },
-                Target::Import(name) => format!("import {name}"),
+                Target::Import(name) => format!("import {}", import(name)),
                 _ => format!("address {is_new} {}", reference.target),
             };
             calls.push((key, label));

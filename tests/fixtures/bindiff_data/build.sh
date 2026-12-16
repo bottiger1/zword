@@ -235,3 +235,10 @@ gcc $F -o ver_use_b.so ver_use.c -L/tmp/ver/b -lver
 gcc $F -o ver_use_other.so ver_use.c -L/tmp/ver/o -lother
 gcc $F -o ver_use_plain.so ver_use.c -L/tmp/ver/p -lver
 rm -rf /tmp/ver
+# ver_two.c: one image importing ext at two versions, against
+# ver_two_lib.c built as libvt.so with ext at VERS_OLD and VERS_NEW.
+mkdir -p /tmp/vt
+printf 'VERS_OLD { global: ext; ext2; local: *; };\nVERS_NEW { global: ext; } VERS_OLD;\n' > /tmp/vt/v.map
+gcc $F -Wl,--version-script=/tmp/vt/v.map -Wl,-soname,libvt.so -o /tmp/vt/libvt.so ver_two_lib.c
+for e in 1 2 3; do gcc $F -DEDIT=$e -o ver_two_$e.so ver_two.c -L/tmp/vt -lvt; done
+rm -rf /tmp/vt

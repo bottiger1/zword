@@ -4015,19 +4015,23 @@ impl Image {
             })
     }
 
-    /// The version an x86-64 ELF image asks for each symbol another module
-    /// defines (`.gnu.version`, `.gnu.version_r`), by name: `ext@VERS_1`
-    /// and `ext@VERS_2` are two functions. An empty version: the image asks
-    /// for none (the library's default binds). A name asked for at two
-    /// versions is left out.
-    pub(crate) fn elf_import_versions(&self) -> Vec<(String, String)> {
-        self.read_elf_import_versions().unwrap_or_default()
+    /// The import slots of an x86-64 ELF image (`GLOB_DAT`, `JUMP_SLOT`,
+    /// `R_X86_64_64` bound to a symbol another module defines), each with
+    /// the symbol's name and the version this entry asks for
+    /// (`.gnu.version`, `.gnu.version_r`): `ext@VERS_1` and `ext@VERS_2`
+    /// are two functions, and one image may ask for both. An empty
+    /// version: the entry asks for none (the library's default binds).
+    /// Empty when the tables do not read. At most `limit` slots.
+    pub(crate) fn elf_import_slot_versions(&self, limit: usize) -> Vec<(u64, String, String)> {
+        self.read_elf_import_slot_versions(limit)
+            .unwrap_or_default()
     }
 
-    fn read_elf_import_versions(&self) -> Result<Vec<(String, String)>> {
-        use object::{Object, ObjectSymbol, ObjectSymbolTable};
+    fn read_elf_import_slot_versions(&self, limit: usize) -> Result<Vec<(u64, String, String)>> {
+        use object::{Object, ObjectSymbol, ObjectSymbolTable, RelocationFlags, RelocationTarget};
+        let mut slots = Vec::new();
         if self.info.format != "elf" || self.info.architecture != "x86_64" {
-            return Ok(Vec::new());
+            return Ok(slots);
         }
         let file = self
             .file
@@ -4036,21 +4040,35 @@ impl Image {
         let cache = object::read::ReadCache::new(file.try_clone()?);
         let bounded = BoundedObjectRead::new(&cache, None);
         let object::File::Elf64(image) = object::File::parse(&bounded)? else {
-            return Ok(Vec::new());
+            return Ok(slots);
         };
-        let Some(symbols) = image.dynamic_symbol_table() else {
-            return Ok(Vec::new());
+        let (Some(relocations), Some(symbols)) =
+            (image.dynamic_relocations(), image.dynamic_symbol_table())
+        else {
+            return Ok(slots);
         };
         let endian = image.endian();
-        // No version sections: the image asks for no versions. Sections
-        // that do not read say nothing.
+        // No version sections: no entry asks for a version. Sections that
+        // do not read say nothing.
         let Ok(versions) = image.elf_section_table().versions(endian, image.data()) else {
-            return Ok(Vec::new());
+            return Ok(slots);
         };
-        // By name: the version, empty for none; None once two differ.
-        let mut found: std::collections::BTreeMap<String, Option<String>> =
-            std::collections::BTreeMap::new();
-        for symbol in symbols.symbols() {
+        for (address, relocation) in relocations {
+            if slots.len() >= limit {
+                break;
+            }
+            let RelocationFlags::Elf { r_type } = relocation.flags() else {
+                continue;
+            };
+            if !matches!(r_type.0, 1 | 6 | 7) {
+                continue;
+            }
+            let RelocationTarget::Symbol(index) = relocation.target() else {
+                continue;
+            };
+            let Ok(symbol) = symbols.symbol_by_index(index) else {
+                continue;
+            };
             if !symbol.is_undefined() {
                 continue;
             }
@@ -4061,26 +4079,15 @@ impl Image {
             let version = versions
                 .as_ref()
                 .and_then(|versions| {
-                    let at = versions.version_index(endian, symbol.index());
+                    let at = versions.version_index(endian, index);
                     versions.version(at.index()).ok().flatten()
                 })
                 .and_then(|version| std::str::from_utf8(version.name()).ok())
                 .map(str::to_owned)
                 .unwrap_or_default();
-            let version = Some(version);
-            found
-                .entry(name.to_owned())
-                .and_modify(|seen| {
-                    if *seen != version {
-                        *seen = None;
-                    }
-                })
-                .or_insert(version);
+            slots.push((address, name.to_owned(), version));
         }
-        Ok(found
-            .into_iter()
-            .filter_map(|(name, version)| Some((name, version?)))
-            .collect())
+        Ok(slots)
     }
 
     /// The ranges of an ELF image's import table proper, its `.got` and

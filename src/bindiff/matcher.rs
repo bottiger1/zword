@@ -181,9 +181,10 @@ pub(crate) struct Resolver<'a> {
     pub imports_at: HashMap<u64, &'a str>,
     /// The library the import table names for an import slot.
     import_libraries: HashMap<u64, &'a str>,
-    /// The version an ELF image asks for an import, by name, where the
-    /// build it is compared with also asks for a version of that name.
-    import_versions: HashMap<&'a str, &'a str>,
+    /// The version an ELF import slot's entry asks for, by slot, where no
+    /// entry of that name in either build asks for none (see
+    /// [`Self::import_hash`]).
+    import_versions: HashMap<u64, &'a str>,
     /// Data names the tables give, as (address, name hash, name), by
     /// address.
     data_names: Vec<(u64, u64, &'a str)>,
@@ -197,12 +198,12 @@ impl<'a> Resolver<'a> {
     /// `other` is the build this one is compared with: see
     /// [`Self::import_hash`].
     pub fn new(features: &'a Features, index: &'a FunctionIndex, other: &Features) -> Self {
-        let versioned: HashSet<&str> = other
-            .header
-            .import_versions
-            .iter()
-            .filter(|(_, version)| !version.is_empty())
-            .map(|(name, _)| name.as_str())
+        // Names some entry of either build imports with no version.
+        let unversioned: HashSet<&str> = [&features.header, &other.header]
+            .into_iter()
+            .flat_map(|header| &header.import_versions)
+            .filter(|(_, _, version)| version.is_empty())
+            .map(|(_, name, _)| name.as_str())
             .collect();
         let mut imports_at = HashMap::new();
         let mut import_libraries = HashMap::new();
@@ -239,8 +240,10 @@ impl<'a> Resolver<'a> {
                 .header
                 .import_versions
                 .iter()
-                .filter(|(name, version)| !version.is_empty() && versioned.contains(name.as_str()))
-                .map(|(name, version)| (name.as_str(), version.as_str()))
+                .filter(|(_, name, version)| {
+                    !version.is_empty() && !unversioned.contains(name.as_str())
+                })
+                .map(|(slot, _, version)| (*slot, version.as_str()))
                 .collect(),
             data_names,
         }
@@ -361,19 +364,46 @@ impl<'a> Resolver<'a> {
     pub fn identity(&self, kind: RefKind, target: u64, width: u8) -> Identity {
         match self.target(kind, target, width) {
             Target::Function(ordinal) => Identity::Function(ordinal),
-            Target::Import(name) => Identity::Import(self.import_hash(name)),
+            Target::Import(name) => Identity::Import(self.import_hash(name, kind, target)),
             Target::String(hash) => Identity::String(hash),
             Target::Other => Identity::Other,
         }
     }
 
-    /// An import by its name and, where both ELF builds ask for a version
-    /// of it, that version: `ext@VERS_1` and `ext@VERS_2` are two
-    /// functions. A reference with no version binds to the version the
-    /// library makes the default, which the image does not say, so where
-    /// one build asks for none the name alone keys it.
-    pub fn import_hash(&self, name: &str) -> u64 {
-        match self.import_versions.get(name) {
+    /// The import slot a reference to an import goes through: the slot
+    /// itself, or for a call or jump to an import thunk, the slot the
+    /// thunk jumps through.
+    fn import_slot(&self, kind: RefKind, target: u64) -> Option<u64> {
+        match kind {
+            RefKind::Call | RefKind::Jump => {
+                let function = self.index.at_entry(target)?;
+                let function = self.features.functions.get(function.ordinal)?;
+                self.features
+                    .references_of(function)
+                    .iter()
+                    .find(|reference| reference.kind == RefKind::SlotJump)
+                    .map(|reference| reference.target)
+            }
+            _ => Some(target),
+        }
+    }
+
+    /// The version the import slot of a reference (see `target`) asks
+    /// for, where it keys the import.
+    pub fn import_version(&self, kind: RefKind, target: u64) -> Option<&'a str> {
+        let slot = self.import_slot(kind, target)?;
+        self.import_versions.get(&slot).copied()
+    }
+
+    /// An import by its name and the version its own slot's entry asks
+    /// for: `ext@VERS_1` and `ext@VERS_2` are two functions, even in one
+    /// image. A reference with no version binds to the version the library
+    /// makes the default, which the image does not say, so a name some
+    /// entry of either build asks for with no version is keyed by the name
+    /// alone (the diff's summary lists it). `kind` and `target` are the
+    /// reference's.
+    pub fn import_hash(&self, name: &str, kind: RefKind, target: u64) -> u64 {
+        match self.import_version(kind, target) {
             Some(version) => {
                 let mut hash = Hash::new(b'v');
                 hash.u64(name_hash(name));
@@ -883,7 +913,7 @@ impl KeyContext<'_, '_> {
                 (1, pair) if (self.slot_only)(pair as u32) => (1 | UNPROVEN, pair),
                 key => key,
             },
-            Target::Import(name) => (3, self.resolver.import_hash(name)),
+            Target::Import(name) => (3, self.resolver.import_hash(name, RefKind::Data, target)),
             Target::String(hash) => (4, hash),
             Target::Other => self.place(target, None, 1, level),
         }
@@ -1011,7 +1041,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
             _ => resolver.import_libraries.get(&target).copied(),
         };
         let mut hash = Hash::new(b'i');
-        hash.u64(resolver.import_hash(name));
+        hash.u64(resolver.import_hash(name, kind, target));
         match library {
             Some(library) => {
                 hash.byte(1);

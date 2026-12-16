@@ -1534,10 +1534,11 @@ pub(crate) struct FeaturesHeader {
     /// gives one: an import slot outside it is a word of a record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_tables: Option<Vec<(u64, u64)>>,
-    /// The version an ELF image asks for each import, by name, empty where
-    /// it asks for none (see `Image::elf_import_versions`).
+    /// An ELF image's import slots with the import's name and the version
+    /// the slot's entry asks for, empty where it asks for none (see
+    /// `Image::elf_import_slot_versions`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub import_versions: Vec<(String, String)>,
+    pub import_versions: Vec<(u64, String, String)>,
     /// The libraries an ELF image names as needed (`DT_NEEDED`), in order:
     /// which modules supply its imports.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2213,7 +2214,7 @@ pub(crate) fn build(
             })
             .unwrap_or_default(),
         import_tables: image.elf_import_table_ranges(),
-        import_versions: image.elf_import_versions(),
+        import_versions: image.elf_import_slot_versions(MAX_RELATIVE_RELOCATIONS),
         needed: image.elf_needed_libraries().unwrap_or_default(),
     };
     nav_file::write(

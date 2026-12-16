@@ -69,8 +69,22 @@ fn itanium(name: &str) -> Option<String> {
     Some(out.0)
 }
 
+/// Stack for the MSVC demangler, which recurses as deep as a name nests
+/// and has no depth limit of its own: enough for any name of at most
+/// [`MAX_INPUT_BYTES`].
+const MSVC_STACK_BYTES: usize = 256 * 1024 * 1024;
+
 fn msvc(name: &str) -> Option<String> {
-    let text = msvc_demangler::demangle(name, msvc_demangler::DemangleFlags::llvm()).ok()?;
+    // On a thread of its own, with a stack no name that is read can
+    // exhaust; the stack is reserved, and only the pages used are touched.
+    let name = name.to_owned();
+    let text = std::thread::Builder::new()
+        .stack_size(MSVC_STACK_BYTES)
+        .spawn(move || msvc_demangler::demangle(&name, msvc_demangler::DemangleFlags::llvm()).ok())
+        .ok()?
+        .join()
+        .ok()
+        .flatten()?;
     (text.len() <= MAX_OUTPUT_BYTES).then_some(text)
 }
 
@@ -97,6 +111,11 @@ mod tests {
             demangle("?f@@YAHH@Z").as_deref(),
             Some("int __cdecl f(int)")
         );
+        // A name far longer than a row shows demangles in full.
+        let long = format!("_ZN300{}3fooEi", "a".repeat(300));
+        assert!(long.len() > 256);
+        let text = demangle(&long).unwrap();
+        assert!(text.ends_with("::foo(int)"), "{text}");
         assert_eq!(demangle("plain_c_name"), None);
         assert_eq!(demangle("main"), None);
     }
@@ -123,6 +142,14 @@ mod tests {
             demangle(&format!("_Z{}", "a".repeat(MAX_INPUT_BYTES))),
             None
         );
+        // MSVC names nested as deep as the input allows: no depth limit in
+        // the demangler, so no stack it may exhaust.
+        for unit in ["P6AX", "PAV?$a@", "?$b@"] {
+            let deep = format!("?f@@YAX{}@Z", unit.repeat(MAX_INPUT_BYTES / unit.len() - 4));
+            assert!(deep.len() <= MAX_INPUT_BYTES);
+            let text = demangle(&deep);
+            assert!(text.is_none_or(|text| !text.is_empty()), "{unit}");
+        }
         // Malformed MSVC names.
         for name in [
             "?",

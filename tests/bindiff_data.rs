@@ -525,23 +525,45 @@ fn an_import_is_keyed_by_the_version_both_builds_ask_for_and_a_change_of_library
     assert!(summary["libraries"].is_null(), "{summary}");
     let versions = &summary["import_versions"];
     assert_eq!(versions["count"], 3, "{versions}");
-    let mut listed: Vec<(String, String, String)> = versions["imports"]
+    let mut listed: Vec<String> = versions["imports"]
         .as_array()
         .unwrap()
         .iter()
         .map(|import| {
-            let field = |key: &str| import[key].as_str().unwrap().to_owned();
-            (field("name"), field("old"), field("new"))
+            assert_eq!(import["old"], serde_json::json!(["VERS_A"]), "{import}");
+            assert_eq!(import["new"], serde_json::json!([""]), "{import}");
+            import["name"].as_str().unwrap().to_owned()
         })
         .collect();
     listed.sort();
-    let expected: Vec<(String, String, String)> = ["efn", "ext", "tab"]
-        .iter()
-        .map(|name| (name.to_string(), "VERS_A".to_owned(), String::new()))
-        .collect();
-    assert_eq!(listed, expected);
+    assert_eq!(listed, ["efn", "ext", "tab"]);
     // Builds that both ask for versions note none.
     assert!(zword(&store, &["diff", &a, &b])["import_versions"].is_null());
+}
+
+#[test]
+fn one_image_importing_a_name_at_two_versions_keys_each_call_by_its_own() {
+    let scratch = Scratch::new("bindiff-data-import-two-versions");
+    let store = scratch.0.join("store");
+    let one = fixture("ver_two_1.so");
+    let names = symbols(&one);
+    // Build 1 calls ext at the new version from f and at the old from g;
+    // build 2 calls the old from both, build 3 the new from both. Each
+    // call is keyed by the version of the entry it goes through.
+    for (other, moved, kept) in [("ver_two_2.so", "f", "g"), ("ver_two_3.so", "g", "f")] {
+        let other = fixture(other);
+        let changed = rows(&store, &one, &other, "changed", &[], &names);
+        assert!(changed.contains_key(moved), "{other}: {changed:?}");
+        let identical = rows(&store, &one, &other, "identical", &[], &names);
+        for function in [kept, "k"] {
+            assert!(
+                identical.contains_key(function),
+                "{other}: {function}: {identical:?}"
+            );
+        }
+        // Every entry asks for a version: nothing is keyed by name alone.
+        assert!(zword(&store, &["diff", &one, &other])["import_versions"].is_null());
+    }
 }
 
 #[test]
