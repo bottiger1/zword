@@ -708,3 +708,37 @@ fn a_microsoft_x64_position_of_either_register_reads_the_integer_one_as_a_guess(
         assert_eq!(guesses.count(Candidate::PositionRegister), 0, "{shown}");
     }
 }
+
+#[test]
+fn a_call_argument_with_only_its_low_byte_written_is_that_byte_as_a_guess() {
+    let (text, guesses) = readable(
+        "uint64_t f(uint64_t rcx, uint64_t rdx, uint64_t r9) {\n\
+         \x20   sub_1000(&local_18, (rdx & 0xffffffffffffff00) | 1) /* arguments inferred */;\n\
+         \x20   v1 = (uint32_t)sub_2000(rcx, (r9 & 0xffffffffffffff00) | (rcx[0xb2] == 0)) /* arguments inferred */;\n\
+         \x20   sub_3000(rcx, (rdx & 0xffffffffffffff00) | 1);\n\
+         \x20   sub_4000((sub_5000() & 0xffffffffffffff00) | 1) /* arguments inferred */;\n\
+         \x20   v2 = (rdx & 0xffffffffffffff00) | 1;\n\
+         \x20   if ((rdx & 0xffffffffffffff00) | 1) v2 = 0;\n\
+         \x20   return ((*g_1)(rcx, (rdx & 0xffffffffffffff00) | (*rcx > rdx), ?)); /* tail call */\n\
+         }",
+    );
+    assert_eq!(guesses.count(Candidate::ByteArgument), 3, "{text}");
+    assert_eq!(
+        text.lines().skip(1).collect::<Vec<_>>(),
+        [
+            "uint64_t f(uint64_t rcx, uint64_t rdx, uint64_t r9) {",
+            "    sub_1000(&local_18, 1 /*~ low byte; upper bits of rdx kept */) /* arguments inferred */;",
+            "    v1 = (uint32_t)sub_2000(rcx, (rcx[0xb2] == 0) /*~ low byte; upper bits of r9 kept */) /* arguments inferred */;",
+            // A callee with a prototype: the parameter's width is known.
+            "    sub_3000(rcx, (rdx & 0xffffffffffffff00) | 1);",
+            // Upper bits a call computes: its effect stays.
+            "    sub_4000((sub_5000() & 0xffffffffffffff00) | 1) /* arguments inferred */;",
+            // No call argument.
+            "    v2 = (rdx & 0xffffffffffffff00) | 1;",
+            "    if ((rdx & 0xffffffffffffff00) | 1) v2 = 0;",
+            // Arguments not known (`?`): no prototype either.
+            "    return ((*g_1)(rcx, (*rcx > rdx) /*~ low byte; upper bits of rdx kept */, ?)); /* tail call */",
+            "}",
+        ]
+    );
+}

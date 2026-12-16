@@ -128,6 +128,9 @@ pub enum Candidate {
     /// The integer register of a Microsoft x64 position that may pass its
     /// XMM register instead (`?` in the default text).
     PositionRegister,
+    /// A call argument with only its low byte written, taken as that byte
+    /// (a `bool` or `char` parameter).
+    ByteArgument,
     /// `this` of a function the class model places in a class without
     /// proving it (`classes::virtual_calls::proven_vtable_class`): a
     /// vtable holds it but something else may enter it too, or its symbol
@@ -136,7 +139,7 @@ pub enum Candidate {
 }
 
 impl Candidate {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::InferredReturn,
         Self::LikelyVoid,
         Self::ByteResult,
@@ -153,6 +156,7 @@ impl Candidate {
         Self::TablePointer,
         Self::NoIntegerArguments,
         Self::PositionRegister,
+        Self::ByteArgument,
         Self::InferredThis,
     ];
 
@@ -175,6 +179,7 @@ impl Candidate {
             Self::TablePointer => "table_pointer",
             Self::NoIntegerArguments => "no_integer_arguments",
             Self::PositionRegister => "position_register",
+            Self::ByteArgument => "byte_argument",
             Self::InferredThis => "inferred_this",
         }
     }
@@ -198,6 +203,7 @@ impl Candidate {
             Self::TablePointer => "table pointer",
             Self::NoIntegerArguments => "no integer arguments",
             Self::PositionRegister => "integer register of a position",
+            Self::ByteArgument => "byte argument",
             Self::InferredThis => "inferred this class",
         }
     }
@@ -334,6 +340,7 @@ pub fn apply_framed_with(
         guesses.add(Candidate::IntArgument, arguments);
         guesses.add(Candidate::LibraryName, library_names(lines));
         guesses.add(Candidate::TablePointer, table_pointers(lines, convention));
+        guesses.add(Candidate::ByteArgument, byte_arguments(lines));
         guesses.add(Candidate::NoIntegerArguments, no_integer_arguments(lines));
         guesses.add(
             Candidate::PositionRegister,
@@ -1706,6 +1713,77 @@ fn byte_merge(expression: &str) -> Option<(&str, &str)> {
     let upper = expression[1..close].strip_suffix(" & 0xffffffffffffff00")?;
     let low = expression[close + 1..].strip_prefix(" | ")?;
     (!upper.is_empty() && !low.is_empty()).then_some((upper, low))
+}
+
+/// The marker of a call whose arguments are inferred: the callee has no
+/// known prototype (`emit_text`).
+const INFERRED: &str = " /* arguments inferred */";
+
+/// The readable guess that a call argument with only its low byte written,
+/// `(upper & 0xffffffffffffff00) | low` (`mov r9b, 1`, `setcc dl`), is that
+/// byte: `low /*~ low byte; upper bits of upper kept */`. Only at a call
+/// whose arguments are inferred or not known (`?`): no prototype gives
+/// the parameter's width, and only where `upper` has no effect of its own to drop. A
+/// compiler writes only the low byte of a `bool` or `char` argument, and
+/// both x86-64 conventions leave the bits above it undefined; the callee
+/// may still see them, which the comment says. Returns the number of
+/// arguments changed.
+fn byte_arguments(lines: &mut [String]) -> usize {
+    let mut changed = 0;
+    for line in lines.iter_mut().filter(|line| !line.starts_with("//")) {
+        let ranges = code_ranges(line);
+        let bytes = line.as_bytes();
+        // The ranges of the arguments to change, with what replaces them.
+        let mut places: Vec<(Range<usize>, String)> = Vec::new();
+        for open in 1..bytes.len() {
+            let before = bytes[open - 1];
+            if bytes[open] != b'('
+                || !in_code(&ranges, open)
+                || !(before == b')' || ident_byte(before))
+            {
+                continue;
+            }
+            let Some(close) = closing(line, open, &ranges) else {
+                continue;
+            };
+            // A call whose arguments are inferred, or not known (a `?`
+            // among them): no prototype. `if (`, `while (` and the like are
+            // neither.
+            let shown = arguments(line, open, close, &ranges);
+            if !line[close + 1..].starts_with(INFERRED) && !shown.contains(&"?") {
+                continue;
+            }
+            for argument in shown {
+                let Some((upper, low)) = byte_merge(argument) else {
+                    continue;
+                };
+                if !commentable(upper) {
+                    continue;
+                }
+                let at = argument.as_ptr() as usize - line.as_ptr() as usize;
+                places.push((
+                    at..at + argument.len(),
+                    format!("{low} /*~ low byte; upper bits of {upper} kept */"),
+                ));
+            }
+        }
+        // Outermost first; a place inside one already taken is left.
+        places.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
+        let mut kept: Vec<(Range<usize>, String)> = Vec::new();
+        for place in places {
+            if kept
+                .last()
+                .is_none_or(|(last, _)| place.0.start >= last.end)
+            {
+                kept.push(place);
+            }
+        }
+        for (range, text) in kept.into_iter().rev() {
+            line.replace_range(range, &text);
+            changed += 1;
+        }
+    }
+    changed
 }
 
 /// The byte-result guess on the whole function `lines`: 1 when made.
