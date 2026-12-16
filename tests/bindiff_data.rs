@@ -567,6 +567,44 @@ fn one_image_importing_a_name_at_two_versions_keys_each_call_by_its_own() {
 }
 
 #[test]
+fn a_call_with_no_version_leaves_the_versioned_calls_of_that_name_keyed_by_version() {
+    let scratch = Scratch::new("bindiff-data-import-mixed-versions");
+    let store = scratch.0.join("store");
+    let (one, two) = (fixture("ver_mix_1.so"), fixture("ver_mix_2.so"));
+    let names = symbols(&one);
+    // f and g swap the two versions of ext they call; build 2 also calls
+    // ext with no version, from h. That call is keyed by name, and the
+    // swap still shows.
+    let changed = rows(&store, &one, &two, "changed", &[], &names);
+    for function in ["f", "g"] {
+        assert!(changed.contains_key(function), "{function}: {changed:?}");
+    }
+    let summary = zword(&store, &["diff", &one, &two]);
+    let listed = &summary["import_versions"]["imports"];
+    assert_eq!(listed[0]["name"], "ext", "{summary}");
+    assert_eq!(
+        listed[0]["new"],
+        serde_json::json!(["", "VERS_NEW", "VERS_OLD"]),
+        "{summary}"
+    );
+}
+
+#[test]
+fn a_call_to_an_import_and_a_call_to_the_images_own_copy_of_it_differ() {
+    let scratch = Scratch::new("bindiff-data-static-copy");
+    let store = scratch.0.join("store");
+    let (one, two) = (fixture("static_copy_1.so"), fixture("static_copy_2.so"));
+    let names = symbols(&one);
+    // f calls ext_copy through the import in build 1 and the image's own
+    // ext_copy in build 2: other code runs, whatever the name says. g calls
+    // the same import in both.
+    let changed = rows(&store, &one, &two, "changed", &[], &names);
+    assert!(changed.contains_key("f"), "{changed:?}");
+    let identical = rows(&store, &one, &two, "identical", &[], &names);
+    assert!(identical.contains_key("g"), "{identical:?}");
+}
+
+#[test]
 fn a_build_compared_with_itself_is_identical() {
     let scratch = Scratch::new("bindiff-data-same");
     let store = scratch.0.join("store");

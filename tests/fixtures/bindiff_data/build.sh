@@ -242,3 +242,21 @@ printf 'VERS_OLD { global: ext; ext2; local: *; };\nVERS_NEW { global: ext; } VE
 gcc $F -Wl,--version-script=/tmp/vt/v.map -Wl,-soname,libvt.so -o /tmp/vt/libvt.so ver_two_lib.c
 for e in 1 2 3; do gcc $F -DEDIT=$e -o ver_two_$e.so ver_two.c -L/tmp/vt -lvt; done
 rm -rf /tmp/vt
+# ver_mix.c: calls pinned to two versions of ext (ver_mix_lib.c as libvm.so,
+# with no default version), and a plain call bound to ver_plain_lib.c's ext
+# (libvp.so, no versions) in the second build.
+mkdir -p /tmp/vm
+printf 'VERS_OLD { global: ext; local: *; };\nVERS_NEW { global: ext; } VERS_OLD;\n' > /tmp/vm/v.map
+gcc $F -Wl,--version-script=/tmp/vm/v.map -Wl,-soname,libvm.so -o /tmp/vm/libvm.so ver_mix_lib.c
+gcc $F -Wl,-soname,libvp.so -o /tmp/vm/libvp.so ver_plain_lib.c
+gcc $F -DEDIT=1 -o ver_mix_1.so ver_mix.c -L/tmp/vm -lvm
+gcc $F -DEDIT=2 -Wl,--no-as-needed -o ver_mix_2.so ver_mix.c -L/tmp/vm -lvm -lvp
+rm -rf /tmp/vm
+# static_copy.c: f calls ext_copy from static_copy_lib.c (libsc.so) in
+# build 1 and the image's own copy (static_copy_lib.c with -DCOPY) in
+# build 2; g calls ext_other in both.
+mkdir -p /tmp/sc
+gcc $F -Wl,-soname,libsc.so -o /tmp/sc/libsc.so static_copy_lib.c
+gcc $F -DEDIT=1 -o static_copy_1.so static_copy.c -L/tmp/sc -lsc
+gcc $F -DEDIT=2 -DCOPY -o static_copy_2.so static_copy.c static_copy_lib.c -L/tmp/sc -lsc
+rm -rf /tmp/sc

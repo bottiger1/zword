@@ -181,13 +181,24 @@ pub(crate) struct Resolver<'a> {
     pub imports_at: HashMap<u64, &'a str>,
     /// The library the import table names for an import slot.
     import_libraries: HashMap<u64, &'a str>,
-    /// The version an ELF import slot's entry asks for, by slot, where no
-    /// entry of that name in either build asks for none (see
+    /// The version an ELF import slot's entry asks for, by slot, where
+    /// some entry of that name in each build asks for a version (see
     /// [`Self::import_hash`]).
     import_versions: HashMap<u64, &'a str>,
     /// Data names the tables give, as (address, name hash, name), by
     /// address.
     data_names: Vec<(u64, u64, &'a str)>,
+}
+
+/// The names some ELF import entry of a build asks for at a version.
+fn versioned_imports(features: &Features) -> HashSet<&str> {
+    features
+        .header
+        .import_versions
+        .iter()
+        .filter(|(_, _, version)| !version.is_empty())
+        .map(|(_, name, _)| name.as_str())
+        .collect()
 }
 
 /// Furthest a reference may lie past a data name and still be read as an
@@ -198,12 +209,11 @@ impl<'a> Resolver<'a> {
     /// `other` is the build this one is compared with: see
     /// [`Self::import_hash`].
     pub fn new(features: &'a Features, index: &'a FunctionIndex, other: &Features) -> Self {
-        // Names some entry of either build imports with no version.
-        let unversioned: HashSet<&str> = [&features.header, &other.header]
+        // Names some entry of each build imports at a version.
+        let other_versioned = versioned_imports(other);
+        let versioned_both: HashSet<&str> = versioned_imports(features)
             .into_iter()
-            .flat_map(|header| &header.import_versions)
-            .filter(|(_, _, version)| version.is_empty())
-            .map(|(_, name, _)| name.as_str())
+            .filter(|name| other_versioned.contains(name))
             .collect();
         let mut imports_at = HashMap::new();
         let mut import_libraries = HashMap::new();
@@ -241,7 +251,7 @@ impl<'a> Resolver<'a> {
                 .import_versions
                 .iter()
                 .filter(|(_, name, version)| {
-                    !version.is_empty() && !unversioned.contains(name.as_str())
+                    !version.is_empty() && versioned_both.contains(name.as_str())
                 })
                 .map(|(slot, _, version)| (*slot, version.as_str()))
                 .collect(),
@@ -398,10 +408,10 @@ impl<'a> Resolver<'a> {
     /// An import by its name and the version its own slot's entry asks
     /// for: `ext@VERS_1` and `ext@VERS_2` are two functions, even in one
     /// image. A reference with no version binds to the version the library
-    /// makes the default, which the image does not say, so a name some
-    /// entry of either build asks for with no version is keyed by the name
-    /// alone (the diff's summary lists it). `kind` and `target` are the
-    /// reference's.
+    /// makes the default, which the image does not say, so an entry with
+    /// no version is keyed by the name alone, and so is every entry of a
+    /// name the other build imports at no version only (the diff's summary
+    /// lists both). `kind` and `target` are the reference's.
     pub fn import_hash(&self, name: &str, kind: RefKind, target: u64) -> u64 {
         match self.import_version(kind, target) {
             Some(version) => {
@@ -716,6 +726,12 @@ pub(crate) const UNPROVEN: u8 = 0x80;
 /// as a constant, not as a data reference.
 pub(crate) const READ_ONLY_VALUE: u8 = 12;
 
+/// The tag of a function of the image with no pair, keyed by its name: never
+/// the key of an import of that name (tag 3), as a call into the image's
+/// own copy of a function runs other code than a call through the import
+/// (a runtime linked statically in one build and dynamically in the other).
+const LOCAL_NAME: u8 = 7;
+
 /// How one build's references are keyed for comparison with the other's.
 pub(crate) struct KeyContext<'k, 'a> {
     pub resolver: &'k Resolver<'a>,
@@ -770,7 +786,7 @@ impl KeyContext<'_, '_> {
                     );
                     (2 | UNPROVEN, key)
                 },
-                |name| (3, name),
+                |name| (LOCAL_NAME, name),
             ),
         }
     }
@@ -958,8 +974,8 @@ pub(crate) struct Side<'a> {
 }
 
 /// What a reference names, as two builds compare it: a matched function by
-/// its pair; an unmatched one by its observed name, when names are used,
-/// so that it is the import of that name; an import by name; a string by
+/// its pair; an unmatched one by its observed name, when names are used
+/// (never the key of an import of that name); an import by name; a string by
 /// content; read-only data by what it holds; a named place by its name and
 /// offset; any other place by where the pairing maps it (see [`DataMap`]).
 /// A direct call or jump to code that starts no function is keyed by the

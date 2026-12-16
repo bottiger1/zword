@@ -891,13 +891,14 @@ fn libraries_json(old: &[String], new: &[String]) -> Option<Value> {
 /// Most imports [`one_sided_versions_json`] lists.
 const MAX_ONE_SIDED_VERSIONS: usize = 64;
 
-/// The imports keyed by name alone although some entry asks for a
-/// version: a name one entry of either build asks for with no version and
-/// another with one. An import with no version binds to the version the
-/// library makes the default, which neither image states, so the rows
-/// cannot show whether the two bind to the same definition: each such name
-/// is listed here once, with the versions each build asks for (empty for
-/// none). None when there is none.
+/// The imports some of whose entries are keyed by name alone although
+/// another asks for a version: a name one entry of either build asks for
+/// with no version and another with one. An import with no version binds
+/// to the version the library makes the default, which neither image
+/// states, so the rows cannot show whether such an entry binds to the
+/// same definition as a versioned one: each such name is listed here once,
+/// with the versions each build asks for (empty for none). None when there
+/// is none.
 fn one_sided_versions_json(
     old: &[(u64, String, String)],
     new: &[(u64, String, String)],
@@ -923,7 +924,7 @@ fn one_sided_versions_json(
     Some(json!({
         "count": listed.len(),
         "imports": listed.iter().take(MAX_ONE_SIDED_VERSIONS).collect::<Vec<_>>(),
-        "note": "Some entries of these imports ask for a symbol version and some for none (an empty version), in one build or across the two. An import with no version binds to the library's default version, which neither image states, so these imports are keyed by name alone and their rows do not show whether both builds bind to the same definition.",
+        "note": "Some entries of these imports ask for a symbol version and some for none (an empty version), in one build or across the two. An import with no version binds to the library's default version, which neither image states, so their entries with no version are keyed by name alone (all their entries, where one build asks for the name at no version only), and those rows do not show whether both builds bind to the same definition.",
     }))
 }
 
