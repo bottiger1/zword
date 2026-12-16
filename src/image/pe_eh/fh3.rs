@@ -57,6 +57,9 @@ fn word(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes.try_into().expect("checked four-byte span"))
 }
 
+/// A catch funclet walked once: its exits, file offset and code.
+type Walked<'a> = Result<(FuncletExits, u64, &'a [u8]), &'static str>;
+
 fn words<const N: usize>(bytes: &[u8]) -> [u32; N] {
     std::array::from_fn(|index| word(&bytes[index * 4..(index + 1) * 4]))
 }
@@ -550,8 +553,7 @@ impl Fh3Data {
             }
         };
         let mut continuations = Vec::new();
-        let mut walked: BTreeMap<u64, Result<(FuncletExits, u64, &'a [u8]), &'static str>> =
-            BTreeMap::new();
+        let mut walked: BTreeMap<u64, Walked<'a>> = BTreeMap::new();
         for handler in &self.handlers {
             let exits =
                 walked.entry(handler.catch_rva).or_insert_with(|| {
@@ -672,7 +674,12 @@ impl Fh3Data {
             return Err(why);
         }
         table_evidence(read_data, base, rva.into(), size, why, witnesses)?;
-        let rows: Vec<[u32; 2]> = map.chunks_exact(8).map(words::<2>).collect();
+        let rows: Vec<[u32; 2]> = map
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|row| words::<2>(row))
+            .collect();
         let mut out = Vec::new();
         for (index, &[ip, state]) in rows.iter().enumerate() {
             let next = rows.get(index + 1).map(|row| u64::from(row[0]));
@@ -1379,7 +1386,8 @@ mod tests {
         };
         assert_eq!(row.target, BASE + 0x1030);
         assert_eq!(row.catch_function, BASE + 0x2000);
-        assert_eq!(row.protected_ranges, [BASE + 0x1010..BASE + 0x1020]);
+        assert_eq!(row.protected_ranges.len(), 1);
+        assert_eq!(row.protected_ranges[0], BASE + 0x1010..BASE + 0x1020);
         assert_eq!(row.type_descriptor, Some(BASE + u64::from(TYPE)));
         assert_eq!(row.qualifiers, 8);
         assert_eq!(row.evidence.address, BASE + 0x2000);
@@ -1406,7 +1414,8 @@ mod tests {
             (row.target, row.catch_function, row.type_descriptor),
             (BASE + 0x2020, BASE + 0x2080, None)
         );
-        assert_eq!(row.protected_ranges, [BASE + 0x2010..BASE + 0x2018]);
+        assert_eq!(row.protected_ranges.len(), 1);
+        assert_eq!(row.protected_ranges[0], BASE + 0x2010..BASE + 0x2018);
         // A continuation in no function of this FuncInfo stays undecoded.
         let alone = decode(0x1000..0x1100, &|_| false);
         assert!(!alone.continuations_decoded);
