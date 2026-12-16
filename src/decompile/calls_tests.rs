@@ -3658,9 +3658,10 @@ fn a_jump_to_an_unknown_destination_may_take_what_the_function_received() {
         ))
     };
     // f(a, b, c, d) { return g(a, b + 1, c, d); } through a pointer: R8
-    // and R9 still hold what f received.
+    // and R9 still hold what f received. f does not read RCX, nor touch
+    // XMM0: g may take either as its first argument.
     let printed = jump(vec![write("rdx", add(read("rdx"), constant(1)))]);
-    assert!(printed.contains("(rcx, rdx + 1, ?)"), "{printed}");
+    assert!(printed.contains("(?, rdx + 1, ?)"), "{printed}");
     assert!(printed.contains(CLAUSE), "{printed}");
     // Every register position set: the stack arguments f received go on
     // with them.

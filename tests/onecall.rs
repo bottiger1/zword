@@ -5154,12 +5154,6 @@ fn a_handed_on_position_that_may_pass_either_register_is_shown_as_unknown() {
     let pass = row("0x180001000");
     assert_eq!(pass.1, "partial", "{}", pass.2);
     assert!(
-        pass.2
-            .contains("may take a floating-point argument this function received"),
-        "{}",
-        pass.2
-    );
-    assert!(
         pass.2.contains("(*g_180004008)(?, /*float*/ g_180004000)"),
         "{}",
         pass.2
@@ -6598,13 +6592,15 @@ fn win64_stack_arguments_the_callee_loads_are_not_marked() {
     );
     // A call through a pointer has no callee to ask: by the convention it
     // reads no more of a 32-bit stack argument than the 32 bits written.
+    // RCX still holds what the function received and XMM0 is untouched:
+    // the callee may take either first.
     let through = text("0x1400010e0");
     assert!(
         !through.contains("stack argument of a call is not rendered"),
         "{through}"
     );
     assert!(
-        through.contains("(rcx, 1, 2, 3, /*?*/ /*low 32*/ 4)"),
+        through.contains("(?, 1, 2, 3, /*?*/ /*low 32*/ 4)"),
         "{through}"
     );
 }
