@@ -214,6 +214,42 @@ pub(crate) struct Resolver<'a> {
     /// slot (an `IRELATIVE` relocation, or a slot bound to an indirect
     /// function the image defines).
     irelative: HashMap<u64, u64>,
+    /// The hashes of data names the tables of either build give to more
+    /// than one place (static data of one name in two units): such a name
+    /// tells none of its places from another, so it keys none of them.
+    shared_data_names: HashSet<u64>,
+}
+
+/// The data names the tables of one build give, as (address, name hash,
+/// name), by address, one per address.
+fn data_name_rows<'a>(
+    features: &'a Features,
+    index: &'a FunctionIndex,
+) -> Vec<(u64, u64, &'a str)> {
+    let mut data_names = Vec::new();
+    for ordinal in 0..index.name_count() {
+        let name = index.name(ordinal);
+        if name.kind == NameKind::Data && name.inferred_from.is_none() && !name.name.is_empty() {
+            data_names.push((name.address, name_hash(name.name), name.name));
+        }
+    }
+    // Thread-local variables, where the decoder places them.
+    for (address, name) in &features.header.tls_names {
+        data_names.push((*address, name_hash(name), name.as_str()));
+    }
+    data_names.sort_unstable();
+    data_names.dedup_by_key(|row| row.0);
+    data_names
+}
+
+/// The hashes of the names `rows` gives to more than one place.
+fn shared_names(rows: &[(u64, u64, &str)], shared: &mut HashSet<u64>) {
+    let mut seen = HashSet::new();
+    for (_, name, _) in rows {
+        if !seen.insert(*name) {
+            shared.insert(*name);
+        }
+    }
 }
 
 /// The names some ELF import entry of a build asks for at a version.
@@ -232,9 +268,14 @@ fn versioned_imports(features: &Features) -> HashSet<&str> {
 const MAX_DATA_SPAN: u64 = 64 * 1024;
 
 impl<'a> Resolver<'a> {
-    /// `other` is the build this one is compared with: see
-    /// [`Self::import_hash`].
-    pub fn new(features: &'a Features, index: &'a FunctionIndex, other: &Features) -> Self {
+    /// `other` and `other_index` are the build this one is compared
+    /// with: see [`Self::import_hash`] and [`Self::data_name_key`].
+    pub fn new(
+        features: &'a Features,
+        index: &'a FunctionIndex,
+        other: &Features,
+        other_index: &FunctionIndex,
+    ) -> Self {
         // Names some entry of each build imports at a version.
         let other_versioned = versioned_imports(other);
         let versioned_both: HashSet<&str> = versioned_imports(features)
@@ -243,7 +284,6 @@ impl<'a> Resolver<'a> {
             .collect();
         let mut imports_at = HashMap::new();
         let mut import_libraries = HashMap::new();
-        let mut data_names = Vec::new();
         for ordinal in 0..index.name_count() {
             let name = index.name(ordinal);
             if name.kind == NameKind::Import
@@ -256,17 +296,11 @@ impl<'a> Resolver<'a> {
                     import_libraries.insert(name.address, library);
                 }
             }
-            if name.kind == NameKind::Data && name.inferred_from.is_none() && !name.name.is_empty()
-            {
-                data_names.push((name.address, name_hash(name.name), name.name));
-            }
         }
-        // Thread-local variables, where the decoder places them.
-        for (address, name) in &features.header.tls_names {
-            data_names.push((*address, name_hash(name), name.as_str()));
-        }
-        data_names.sort_unstable();
-        data_names.dedup_by_key(|row| row.0);
+        let data_names = data_name_rows(features, index);
+        let mut shared_data_names = HashSet::new();
+        shared_names(&data_names, &mut shared_data_names);
+        shared_names(&data_name_rows(other, other_index), &mut shared_data_names);
         Self {
             features,
             index,
@@ -283,6 +317,7 @@ impl<'a> Resolver<'a> {
                 .collect(),
             data_names,
             irelative: features.header.irelative.iter().copied().collect(),
+            shared_data_names,
         }
     }
 
@@ -309,11 +344,12 @@ impl<'a> Resolver<'a> {
     }
 
     /// A data reference as the name the tables give the place at or
-    /// before it, and the offset into that place.
+    /// before it, and the offset into that place. `None` for a name either
+    /// build gives to more than one place.
     pub fn data_name_key(&self, target: u64) -> Option<u64> {
         let at = self.data_names.partition_point(|row| row.0 <= target);
         let (address, name, _) = *self.data_names.get(at.checked_sub(1)?)?;
-        (target - address < MAX_DATA_SPAN).then(|| {
+        (target - address < MAX_DATA_SPAN && !self.shared_data_names.contains(&name)).then(|| {
             let mut hash = Hash::new(b'D');
             hash.u64(name);
             hash.u64(target - address);
@@ -1194,6 +1230,10 @@ pub(crate) struct Side<'a> {
     ifunc: Vec<Option<u32>>,
     /// Per function: an observed name, if the tables give one.
     observed: Vec<Option<&'a str>>,
+    /// The hashes of observed names either build gives to more than one
+    /// function (static functions of one name in two units): such a name
+    /// tells none of them from another.
+    shared_names: HashSet<u64>,
     /// Per function: the identity of each reference, in reference order.
     identities: Vec<Vec<Identity>>,
     callees: Vec<Vec<u32>>,
@@ -1448,15 +1488,16 @@ impl<'a> Side<'a> {
     /// tables tie together (a PE chained unwind record, or an x86-64 ELF
     /// cold part whose unwind entry starts in the frame of the one function
     /// that enters it), which decide a part before names do.
-    /// `other` is the features of the build this one is compared with.
+    /// `other` and `other_index` are the build this one is compared with.
     pub fn new(
         features: &'a Features,
         index: &'a FunctionIndex,
         chained: &[(u32, u32)],
         other: &Features,
+        other_index: &FunctionIndex,
     ) -> Self {
         let count = features.functions.len();
-        let resolver = Resolver::new(features, index, other);
+        let resolver = Resolver::new(features, index, other, other_index);
         // A PE function with an exception directory row of its own that
         // is not chained has its own unwind record: it is never a part.
         let own_unwind: Vec<bool> = (0..count)
@@ -1470,12 +1511,24 @@ impl<'a> Side<'a> {
         let observed = (0..count)
             .map(|ordinal| observed_name(index, ordinal))
             .collect();
+        let mut shared_names = HashSet::new();
+        for (index, count) in [(index, count), (other_index, other.functions.len())] {
+            let mut seen = HashSet::new();
+            for ordinal in 0..count {
+                if let Some(name) = observed_name(index, ordinal)
+                    && !seen.insert(name_hash(name))
+                {
+                    shared_names.insert(name_hash(name));
+                }
+            }
+        }
         let mut side = Self {
             features,
             resolver,
             thunk: Vec::new(),
             ifunc: Vec::new(),
             observed,
+            shared_names,
             identities: Vec::with_capacity(count),
             callees: vec![Vec::new(); count],
             callers: vec![Vec::new(); count],
@@ -1670,11 +1723,13 @@ impl<'a> Side<'a> {
     }
 
     /// The import name hash an unmatched function stands for when names
-    /// are used: its observed name.
+    /// are used: its observed name, when neither build gives it to
+    /// another function.
     fn name_key(&self, ordinal: u32, use_names: bool) -> Option<u64> {
         use_names
             .then(|| self.observed[ordinal as usize].map(name_hash))
             .flatten()
+            .filter(|name| !self.shared_names.contains(name))
     }
 
     /// The comparison keys of a function's references.

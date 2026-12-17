@@ -252,6 +252,13 @@ gcc $F -Wl,-soname,libvp.so -o /tmp/vm/libvp.so ver_plain_lib.c
 gcc $F -DEDIT=1 -o ver_mix_1.so ver_mix.c -L/tmp/vm -lvm
 gcc $F -DEDIT=2 -Wl,--no-as-needed -o ver_mix_2.so ver_mix.c -L/tmp/vm -lvm -lvp
 rm -rf /tmp/vm
+# unit_twin_a.c and unit_twin_b.c: a static helper and static state of
+# one name in two units; build 2 moves use() to the other unit and swaps
+# the link order.
+gcc -O2 -fPIC -shared -nostdlib -g0 -fno-stack-protector -fcf-protection=none -Wl,--build-id=none \
+  -DEDIT=1 -o unit_twin_1.so unit_twin_a.c unit_twin_b.c
+gcc -O2 -fPIC -shared -nostdlib -g0 -fno-stack-protector -fcf-protection=none -Wl,--build-id=none \
+  -DEDIT=2 -o unit_twin_2.so unit_twin_b.c unit_twin_a.c
 # static_copy.c: f calls ext_copy from static_copy_lib.c (libsc.so) in
 # build 1 and the image's own copy (static_copy_lib.c with -DCOPY) in
 # build 2; g calls ext_other in both.

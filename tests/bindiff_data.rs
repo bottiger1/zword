@@ -2583,6 +2583,25 @@ fn residue_rows(prefix: &str, ext: &str, same: Option<bool>) -> Vec<String> {
 }
 
 #[test]
+fn a_data_name_of_two_places_proves_neither() {
+    // Two units each hold a static helper and the static state it writes,
+    // under the same names. Build 2 moves use() to the other unit, so it
+    // calls the other helper and writes the other state: use is not
+    // identical, with names or without.
+    let scratch = Scratch::new("bindiff-data-unit-twin");
+    let store = scratch.0.join("store");
+    let (one, two) = (fixture("unit_twin_1.so"), fixture("unit_twin_2.so"));
+    let names = symbols(&one);
+    for extra in [&[][..], &["--no-names"][..]] {
+        let identical = rows(&store, &one, &two, "identical", extra, &names);
+        assert!(
+            !identical.contains_key("use"),
+            "{extra:?}: use identical: {identical:?}"
+        );
+    }
+}
+
+#[test]
 fn a_change_is_the_same_only_where_the_callees_and_data_it_names_are_the_same() {
     // Static functions and tables of one name in two units: f_move and
     // f_tbl have the same instructions in X and Y, but call or read the

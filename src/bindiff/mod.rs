@@ -596,12 +596,14 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
                 &old_index,
                 &chained(old, &old_index)?,
                 &new_features,
+                &new_index,
             );
             let new_side = matcher::Side::new(
                 &new_features,
                 &new_index,
                 &chained(new, &new_index)?,
                 &old_features,
+                &old_index,
             );
             let outcome = matcher::run(&old_side, &new_side, request.use_names);
             let header = result::Header {
@@ -687,8 +689,8 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
                 Which::Old => (&old_features, &old_index),
                 Which::New => (&new_features, &new_index),
             };
-            let there = matcher::Resolver::new(&features, &index, here_features);
-            let here = matcher::Resolver::new(here_features, here_index, &features);
+            let there = matcher::Resolver::new(&features, &index, here_features, here_index);
+            let here = matcher::Resolver::new(here_features, here_index, &features, &index);
             differs.same_change(&diff, &other, &here, &there)
         } else {
             differs
