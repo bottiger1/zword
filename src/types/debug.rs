@@ -540,12 +540,18 @@ fn convert(
     // The functions identical code folding left at one address: their
     // signatures are told apart by how they pass their values.
     let mut at: HashMap<u64, Vec<Option<Vec<String>>>> = HashMap::new();
+    // And the types they return.
+    let mut returns: HashMap<u64, Vec<Ty>> = HashMap::new();
     for function in functions {
         at.entry(function.low).or_default().push(passing_classes(
             &function.signature,
             abi,
             &resolver,
         ));
+        returns
+            .entry(function.low)
+            .or_default()
+            .push(function.signature.ret());
     }
     for function in functions {
         if import.truncated {
@@ -576,6 +582,12 @@ fn convert(
                 .any(|other| other.is_none() || *other != classes[0])
             {
                 value["folded_passing_differs"] = json!(true);
+            }
+            if returns
+                .get(&function.low)
+                .is_some_and(|all| all.iter().any(|ret| *ret != all[0]))
+            {
+                value["folded_return_differs"] = json!(true);
             }
         }
         if let Some(params) = value["params"].as_array_mut() {

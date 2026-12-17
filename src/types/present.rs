@@ -710,10 +710,13 @@ pub(crate) fn apply(
     }
     let mut edits = Vec::with_capacity(lines.len());
     let mut header_done = false;
+    // Only the return type of the stored header replaced.
+    let mut return_shown = false;
     let mut header_line = None;
     for line in lines {
         let mut line_edits = Vec::new();
         if !header_done
+            && !return_shown
             && let Some((name, sig, _)) = &signature
             && let Some(edit) = context.header(line, name.as_deref(), sig)
         {
@@ -724,6 +727,22 @@ pub(crate) fn apply(
             context.integer_result = context.integer_result(sig);
             line_edits.push(edit);
         } else {
+            // The stored parameters stay; the return type the signature
+            // gives may still replace the stored one.
+            // Only a prototype a user declared or the matched debug
+            // information gives: another tool's export is not checked
+            // against the code.
+            if !header_done
+                && !return_shown
+                && let Some((_, sig, source)) = &signature
+                && matches!(source.as_str(), store::DECLARED | store::DEBUG_INFO)
+                && let Some(edit) = context.return_type(line, sig)
+            {
+                return_shown = true;
+                context.bool_result = context.bool_result(sig);
+                context.integer_result = context.integer_result(sig);
+                line_edits.push(edit);
+            }
             context.line(line, &mut line_edits);
             context.float_return(&line.text, &mut line_edits);
             context.bool_return(&line.text, &mut line_edits);
@@ -734,7 +753,7 @@ pub(crate) fn apply(
     // enum the function states: the enumerator of exactly that value.
     let returned = signature
         .as_ref()
-        .filter(|_| header_done)
+        .filter(|_| header_done || return_shown)
         .and_then(|(_, sig, _)| sig.ret.as_ref())
         .and_then(|ret| context.enum_of_type(ret));
     context.enumerators(lines, &mut edits, returned.as_ref());
@@ -2404,6 +2423,106 @@ impl EnumValues {
 /// The enum a switch selects on and the bytes it reads of the value.
 type Selector = (EnumValues, Option<u64>);
 
+/// The integer literals `code` returns as the whole value: `return 3;`,
+/// through integer casts (`return (uint64_t)(uint32_t)7;`), or as either
+/// operand of a conditional that is the whole value
+/// (`return (uint32_t)(c ? 7 : 9);`), with the bytes of the narrowest
+/// cast on the way (None: none).
+fn returned_literals(code: &str) -> Vec<(usize, usize, Option<u64>)> {
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = code.as_bytes();
+    let mut out = Vec::new();
+    let mut search = 0;
+    while let Some(found) = code[search..].find("return ") {
+        let keyword = search + found;
+        search = keyword + "return ".len();
+        if keyword > 0 && word(bytes[keyword - 1]) {
+            continue;
+        }
+        let Some(semi) = code[search..].find(';').map(|at| search + at) else {
+            break;
+        };
+        let mut at = search;
+        let mut width: Option<u64> = None;
+        // Integer casts.
+        while let Some(close) = code[at..semi]
+            .strip_prefix('(')
+            .and_then(|rest| rest.find(')'))
+        {
+            let spelled = &code[at + 1..at + 1 + close];
+            let Some(size) = cast_size(spelled).filter(|_| spelled.contains("int")) else {
+                break;
+            };
+            width = Some(width.map_or(size, |width: u64| width.min(size)));
+            at += close + 2;
+        }
+        let (mut from, mut to) = (at, semi);
+        // Parentheses around the whole value.
+        if bytes.get(from) == Some(&b'(') && bytes.get(to - 1) == Some(&b')') {
+            let mut depth = 0usize;
+            let mut whole = true;
+            for (index, &byte) in bytes[from..to].iter().enumerate() {
+                match byte {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 && from + index + 1 != to {
+                            whole = false;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if whole {
+                from += 1;
+                to -= 1;
+            }
+        }
+        let trimmed = |from: usize, to: usize| {
+            let text = &code[from..to];
+            let lead = text.len() - text.trim_start().len();
+            (from + lead, from + text.trim_end().len())
+        };
+        let mut operands = Vec::new();
+        // A conditional: one `?` and one `:` outside parentheses.
+        let mut depth = 0usize;
+        let mut question = None;
+        let mut colon = None;
+        let mut nested = false;
+        for (index, &byte) in bytes[from..to].iter().enumerate() {
+            match byte {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = depth.saturating_sub(1),
+                b'?' if depth == 0 => {
+                    nested |= question.is_some();
+                    question = Some(from + index);
+                }
+                b':' if depth == 0 => {
+                    nested |= colon.is_some();
+                    colon = Some(from + index);
+                }
+                _ => {}
+            }
+        }
+        match (question, colon) {
+            (None, None) => operands.push(trimmed(from, to)),
+            (Some(question), Some(colon)) if !nested && question < colon => {
+                operands.push(trimmed(question + 1, colon));
+                operands.push(trimmed(colon + 1, to));
+            }
+            _ => {}
+        }
+        for (start, end) in operands {
+            if start < end && literal_value(&code[start..end]).is_some() {
+                out.push((start, end, width));
+            }
+        }
+        search = semi;
+    }
+    out
+}
+
 /// The value of an integer literal as the text prints it (`7`, `0x1f`).
 fn literal_value(text: &str) -> Option<u64> {
     match text.strip_prefix("0x") {
@@ -2528,6 +2647,11 @@ impl Context<'_> {
                     (start, start + usize::from(token.len))
                 })
                 .collect();
+            let returned_spans = if returned.is_some() {
+                returned_literals(code)
+            } else {
+                Vec::new()
+            };
             let bytes = code.as_bytes();
             let mut literals = Vec::new();
             let mut at = 0;
@@ -2588,12 +2712,13 @@ impl Context<'_> {
                                 && !left.ends_with(">=")
                         })
                         .and_then(|(values, width, _)| values.name(value, width))
-                } else if before
-                    .strip_suffix("return")
-                    .is_some_and(|left| !left.ends_with(|c: char| c.is_alphanumeric() || c == '_'))
-                    && after.starts_with(';')
+                } else if let Some(values) = returned
+                    && let Some(&(_, _, width)) = returned_spans
+                        .iter()
+                        .find(|(from, to, _)| *from == start && *to == end)
                 {
-                    returned.and_then(|values| values.name(value, Some(values.size)))
+                    let width = width.map_or(values.size, |width| width.min(values.size));
+                    values.name(value, Some(width))
                 } else {
                     None
                 };
@@ -2655,6 +2780,100 @@ impl Context<'_> {
     /// `float` or `double` register, or the body never reads it; and no
     /// other function identical code folding left at the address passes
     /// its values otherwise. None where it may not.
+    /// The edit that shows the return type `sig` gives in place of the
+    /// stored header's, where the stored parameters stay ([`Self::header`]
+    /// declined): an integer, `bool`, enum or pointer the function returns
+    /// in RAX under an x86-64 convention, where the stored header returns
+    /// an integer at least as wide (what the code is seen to leave in RAX),
+    /// not marked unknown, and no function identical code folding merged
+    /// with this one returns another type. The parameters are another
+    /// question: which registers the function reads.
+    fn return_type(&mut self, line: &SourceLine, sig: &Signature) -> Option<LineEdit> {
+        if !matches!(self.abi.name, "sysv-x86_64" | "win64")
+            || line.text.trim_start().starts_with("//")
+            || !line.text.trim_end().ends_with(") {")
+            || self.hidden_return(sig) != Ok(None)
+        {
+            return None;
+        }
+        let function = line.tokens.iter().find(|token| {
+            token.kind == TokenKind::Function
+                && token.entity
+                    == Some(EntityRef::Address {
+                        address: self.entry,
+                    })
+        })?;
+        let name_at = function.start as usize;
+        if line.text[..name_at].contains('(') {
+            return None;
+        }
+        let folded = self
+            .set
+            .get(store::SIGNATURE, &annotations::address_key(self.entry))
+            .is_some_and(|entry| store::unpack(&entry.value)["folded_return_differs"] == true);
+        if folded {
+            return None;
+        }
+        let ret = sig.ret.as_ref()?;
+        let stripped = self.strip(ret);
+        let bytes = match &stripped {
+            Ty::Base {
+                encoding: Encoding::Float | Encoding::Other,
+                ..
+            } => return None,
+            Ty::Base { .. }
+            | Ty::Pointer { .. }
+            | Ty::Named {
+                kind: DefKind::Enum,
+                ..
+            } => self.size_of(&stripped)?,
+            _ => return None,
+        };
+        let start = line.text.len() - line.text.trim_start().len();
+        // A member function's name may follow its class (`Cls::`, of
+        // plain identifiers only): the return type ends before it.
+        let head = &line.text[start..name_at];
+        let name_at = match head.strip_suffix("::") {
+            Some(qualified) => {
+                let from = qualified.rfind(' ')? + 1;
+                let qualifier = &qualified[from..];
+                if qualifier.is_empty()
+                    || !qualifier
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+                {
+                    return None;
+                }
+                start + from
+            }
+            None => name_at,
+        };
+        // `uint64_t `, `uint32_t /*~*/ ` (inferred, not contradicted).
+        let stored = line.text[start..name_at].trim_end();
+        let stored = stored.strip_suffix(" /*~*/").unwrap_or(stored);
+        let stored_bytes = cast_size(stored).filter(|_| stored.contains("int"))?;
+        if bytes == 0 || bytes > stored_bytes {
+            return None;
+        }
+        let rendered = c::render(ret, "");
+        if rendered.contains(['(', '[']) {
+            return None;
+        }
+        self.note_type(ret);
+        let text = if rendered.ends_with('*') {
+            rendered
+        } else {
+            format!("{rendered} ")
+        };
+        Some(LineEdit {
+            start,
+            end: name_at,
+            was: line.text[start..name_at].to_owned(),
+            text,
+            kind: "return_type",
+        })
+    }
+
     fn dropped(&self, stored: &[&str], sig: &Signature) -> Option<Vec<String>> {
         let placed = self.parameter_registers(sig);
         if placed.len() != sig.params.len() {
@@ -5546,6 +5765,7 @@ mod tests {
             if folded.contains(entry_key) {
                 value["folded"] = json!(2);
                 value["folded_passing_differs"] = json!(true);
+                value["folded_return_differs"] = json!(true);
             }
             set.insert_for_tests(store::SIGNATURE, entry_key, entry(value));
         }
@@ -5861,17 +6081,24 @@ mod tests {
         );
         assert_eq!(shown[1], "    v1 = sub_3900(a, rdx, /*r8*/ r9, r8);");
         // Otherwise the header keeps its count and is renamed by
-        // register.
+        // register; the return type is the prototype's unless a function
+        // folded with this one returns another.
         for (entry, name, read, folded) in [
             (0x3100, "one", "r8 + 1", &[][..]),
             (0x3200, "uno", "*(uint64_t*)r8", &[][..]),
             (0x3300, "ein", "r8", &["0x3300"][..]),
         ] {
             let shown = run(entry, read, folded);
+            let returned = if folded.is_empty() {
+                "unsigned long long "
+            } else {
+                "uint64_t "
+            };
             let kept: Vec<String> = body(entry, read)
                 .iter()
                 .map(|line| {
-                    line.replace(&format!("sub_{entry:x}"), name)
+                    line.replace("uint64_t sub_", &format!("{returned}sub_"))
+                        .replace(&format!("sub_{entry:x}"), name)
                         .replace("rcx", "a")
                 })
                 .collect();
@@ -5987,6 +6214,100 @@ mod tests {
             )
             .unwrap();
             assert_eq!(edited(texts, &applied), *expected, "{texts:?}");
+        }
+    }
+
+    /// Where the stored parameters stay (a register the prototype lacks is
+    /// read, not passed on), the return type the signature gives still
+    /// replaces the stored one, and the constants the function returns,
+    /// alone or as either operand of a conditional, print as enumerators.
+    /// It does not where the stored header returns fewer bytes, returns
+    /// nothing or something unknown, or a function folded with this one
+    /// returns another type.
+    #[test]
+    fn the_return_type_is_shown_where_the_stored_parameters_stay() {
+        let prototypes: &[(&str, &str)] = &[
+            ("0x2200", "enum mode pick(long k)"),
+            ("0x2300", "char *name(long k)"),
+        ];
+        let texts = |head: &str| {
+            vec![
+                head.to_owned(),
+                "    if (rcx == 0) return 4;".to_owned(),
+                "    return (uint64_t)(uint32_t)(rdx + rcx != 0 ? 1 : 6);".to_owned(),
+                "}".to_owned(),
+            ]
+        };
+        let run = |entry: u64, head: &str, folded: &[&str]| {
+            let texts = texts(head);
+            let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+            folded_texts(Abi::WIN64, prototypes, folded, entry, &[], &texts)
+        };
+        let shown = run(
+            0x2200,
+            "uint64_t sub_2200(uint64_t rcx, uint64_t rdx) {",
+            &[],
+        );
+        assert_eq!(
+            shown,
+            [
+                "enum mode pick(uint64_t k, uint64_t rdx) {",
+                "    if (k == 0) return M_WAIT;",
+                "    return (uint64_t)(uint32_t)(rdx + k != 0 ? M_ON : (enum mode)6);",
+                "}",
+            ],
+            "{shown:?}"
+        );
+        // An inferred integer is no contradiction.
+        let shown = run(
+            0x2200,
+            "uint64_t /*~*/ sub_2200(uint64_t rcx, uint64_t rdx) {",
+            &[],
+        );
+        assert!(shown[0].starts_with("enum mode pick("), "{shown:?}");
+        let shown = run(
+            0x2300,
+            "uint64_t sub_2300(uint64_t rcx, uint64_t rdx) {",
+            &[],
+        );
+        assert!(shown[0].starts_with("char *name("), "{shown:?}");
+        // A member function's class stays after the return type.
+        let shown = run(
+            0x2200,
+            "uint64_t Cls::sub_2200(uint64_t rcx, uint64_t rdx) {",
+            &[],
+        );
+        assert!(shown[0].starts_with("enum mode Cls::"), "{shown:?}");
+        for (entry, head, folded) in [
+            (
+                0x2200,
+                "uint64_t Tpl<int, 2>::sub_2200(uint64_t rcx, uint64_t rdx) {",
+                &[][..],
+            ),
+            (
+                0x2300,
+                "uint32_t sub_2300(uint64_t rcx, uint64_t rdx) {",
+                &[][..],
+            ),
+            (0x2200, "void sub_2200(uint64_t rcx, uint64_t rdx) {", &[]),
+            (
+                0x2200,
+                "/*?*/ void sub_2200(uint64_t rcx, uint64_t rdx) {",
+                &[],
+            ),
+            (
+                0x2200,
+                "uint64_t sub_2200(uint64_t rcx, uint64_t rdx) {",
+                &["0x2200"],
+            ),
+        ] {
+            let shown = run(entry, head, folded);
+            assert!(
+                shown[0].starts_with(head.split_once("sub_").unwrap().0),
+                "{head}: {shown:?}"
+            );
+            assert!(shown[1].ends_with("return 4;"), "{head}: {shown:?}");
+            assert!(shown[2].contains("? 1 : 6"), "{head}: {shown:?}");
         }
     }
 
@@ -6737,9 +7058,10 @@ mod tests {
         let set = set();
         let header = "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {";
         assert_eq!(shown(&set, header), "long handle(struct conn *c, int n) {");
-        // A count that differs keeps the header and renames by register.
+        // A count that differs keeps the parameters and renames them by
+        // register; the return type is the prototype's.
         let other = "uint64_t sub_1000(uint64_t rdi) {";
-        assert_eq!(shown(&set, other), "uint64_t handle(uint64_t c) {");
+        assert_eq!(shown(&set, other), "long handle(uint64_t c) {");
     }
 
     #[test]
