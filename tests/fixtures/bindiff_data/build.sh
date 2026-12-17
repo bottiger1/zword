@@ -229,6 +229,18 @@ for v in 1 2; do gcc $F -DVER=$v -o named_obj_$v.so named_obj.c; done
 #   for e in base hi; do
 #     cl /nologo /O2 /GS- /MD /LD /DK=0xDF30 /DEDIT_$e pk_text.cpp /Fe:pk_text_$e.dll
 #   done
+# text_tail.c: read-only tables whose first bytes read as text, read by
+# index (cl 19.50, gcc 13.3, clang 16). packed_text.c: a packed structure
+# of two characters and a pointer, in programs without base relocations.
+# Built where cl, gcc and clang are:
+#   for e in base next; do
+#     cl /nologo /O2 /GS- /MD /LD /DEDIT_$e text_tail.c /Fe:text_tail_$e.dll
+#     gcc -O2 -fPIC -shared -DEDIT_$e text_tail.c -o text_tail_gcc_$e.so
+#     clang-16 -O2 -fPIC -shared -DEDIT_$e text_tail.c -o text_tail_clang_$e.so
+#     cl /nologo /O2 /GS- /MD /DEDIT_$e packed_text.c /Fe:packed_text_$e.exe /link /FIXED
+#     gcc -O2 -no-pie -fno-pie -fno-stack-protector -fcf-protection=none \
+#       -DEDIT_$e packed_text.c -o packed_text_gcc_$e
+#   done
 # switch_rva.c: switches MSVC x64 compiles to tables of offsets from the
 # image base, after each function's code (cl 19.50). Built where cl is:
 #   for e in base swap two shift swapc; do

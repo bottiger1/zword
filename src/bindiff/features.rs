@@ -10,7 +10,11 @@
 //! built from. A build that runs out of budget saves what it has between
 //! batches and continues on the next call.
 
-use std::{collections::HashMap, path::Path, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    time::Instant,
+};
 
 use anyhow::{Context, Result, ensure};
 use iced_x86::{
@@ -624,8 +628,8 @@ fn short_strings(
 /// address the image holds: they lie where an ELF image keeps the
 /// pointers its loader relocates (`PT_GNU_RELRO`), a base relocation
 /// patches any of them (aligned or not), or, where the image lists no
-/// base relocations, an aligned 4- or 8-byte word they overlap holds a
-/// mapped address.
+/// base relocations, a 4- or 8-byte word they overlap holds a mapped
+/// address, at any offset: a packed structure keeps a pointer at any.
 fn may_hold_address(
     image: &Image,
     layout: &Layout,
@@ -643,7 +647,7 @@ fn may_hold_address(
         return overlaps;
     }
     [4u64, 8].into_iter().any(|width| {
-        let mut slot = address & !(width - 1);
+        let mut slot = address.saturating_sub(width - 1);
         while slot < end {
             let bytes = mapped_bytes(image, slot, slot.saturating_add(width));
             if bytes.len() as u64 == width {
@@ -653,7 +657,7 @@ fn may_hold_address(
                     return true;
                 }
             }
-            slot = slot.saturating_add(width);
+            slot = slot.saturating_add(1);
         }
         false
     })
@@ -2392,6 +2396,14 @@ pub(crate) fn build(
         &[&tables.references, &piece_references],
         &mut targets,
     );
+    whole_texts(
+        image,
+        &decoder.layout,
+        index,
+        &tables,
+        &piece_references,
+        &mut targets,
+    );
     let strings = string_rows(&targets, false);
     coverage.strings = strings.len() / STRING_BYTES;
     let (places, pointers, vtables, vtable_slots, table_landings) = place_rows(
@@ -2715,6 +2727,258 @@ fn initial_bytes_end(target: u64, bytes: &[u8], holds: impl Fn(u64, &[u8]) -> bo
     end
 }
 
+/// The data addresses code takes (a reference of no access width).
+fn taken_addresses(references: &[Reference]) -> HashSet<u64> {
+    references
+        .iter()
+        .filter(|reference| reference.kind == RefKind::Data && reference.width == 0)
+        .map(|reference| reference.target)
+        .collect()
+}
+
+/// The references of the functions' and the pieces' rows.
+fn reference_rows(tables: &Tables, piece_references: &[u8]) -> Vec<Reference> {
+    tables
+        .references
+        .chunks_exact(REF_BYTES)
+        .chain(piece_references.chunks_exact(REF_BYTES))
+        .filter_map(|row| {
+            Some(Reference {
+                target: u64_at(row, 0),
+                instruction: u32_at(row, 8),
+                kind: RefKind::from_u32(u32_at(row, 12) & 0xff)?,
+                width: (u32_at(row, 12) >> 8) as u8,
+            })
+        })
+        .collect()
+}
+
+/// Every place a reference, a string or a data name starts, and every
+/// bound of a section or of an object the image's own tables describe
+/// (see `Image::data_object_bounds`), in order: a place ends at the next
+/// one. A bound only ever ends a place sooner, at the edge of an object
+/// that lies apart from it.
+fn place_starts(
+    image: &Image,
+    index: &FunctionIndex,
+    references: &[Reference],
+    strings: &HashMap<u64, Option<u64>>,
+) -> Vec<u64> {
+    let mut starts: Vec<u64> = references
+        .iter()
+        .filter(|reference| holds_data(reference.kind))
+        .map(|reference| reference.target)
+        .chain(strings.keys().copied())
+        .chain(
+            image
+                .section_ranges()
+                .iter()
+                .flat_map(|range| [range.0, range.1]),
+        )
+        .chain((0..index.name_count()).filter_map(|ordinal| {
+            let name = index.name(ordinal);
+            (name.kind == crate::function_index::NameKind::Data).then_some(name.address)
+        }))
+        .chain(image.data_object_bounds(MAX_RELATIVE_RELOCATIONS))
+        .collect();
+    starts.sort_unstable();
+    starts.dedup();
+    starts
+}
+
+/// The number of bytes from the end of the text at `address` (its
+/// terminator included) up to the next place start, the end of its
+/// read-only range where no start follows, when every one of them is
+/// zero: then the text is all the place holds, and code that reads the
+/// place as a table of any width reads it, its terminator and zeros.
+/// Otherwise (bytes that are not zero follow, as they do where a table
+/// of small numbers begins with bytes that read as text) the text is not
+/// the place, which compares as any other does. A place start inside the
+/// text (a string another's tail shares) leaves no bytes after it.
+fn text_tail(
+    image: &Image,
+    layout: &Layout,
+    starts: &[u64],
+    taken: &HashSet<u64>,
+    address: u64,
+    text: &str,
+) -> Option<u64> {
+    let length = text.len() as u64;
+    let narrow = image
+        .read_mapped_prefix(address, text.len() + 1)
+        .ok()
+        .is_some_and(|read| {
+            read.bytes.len() == text.len() + 1
+                && read.bytes[..text.len()] == *text.as_bytes()
+                && read.bytes[text.len()] == 0
+        });
+    let end = address.checked_add(if narrow {
+        length + 1
+    } else {
+        2 * text.chars().count() as u64 + 2
+    })?;
+    let next = match starts.get(starts.partition_point(|start| *start <= address)) {
+        Some(next) => *next,
+        None => ReadOnly::new(image).end_of(address)?,
+    };
+    // An MSVC virtual table's place starts at its slots, where code takes
+    // its address; the word before them, which a base relocation patches
+    // to point to the class's complete object locator, is the table's
+    // too, and its place compares it by what that locator says (see
+    // `place_rows`): its first slot, patched too, points into code.
+    let word = |slot: u64| -> Option<u64> {
+        let relocated = layout.relocated.as_ref()?;
+        (relocated.get(&slot) == Some(&8)).then_some(())?;
+        let bytes: [u8; 8] = mapped_bytes(image, slot, slot.checked_add(8)?)
+            .try_into()
+            .ok()?;
+        Some(u64::from_le_bytes(bytes))
+    };
+    let next = match next.checked_sub(8) {
+        Some(slot)
+            if slot >= end
+                && next.is_multiple_of(8)
+                && image.info.format == "pe"
+                && image.info.architecture == "x86_64"
+                && taken.contains(&next)
+                && word(next).is_some_and(|slot| image.is_executable_address(slot))
+                && word(slot).is_some_and(|locator| {
+                    locator_material(image, image.base_and_tls().0, locator).is_some()
+                }) =>
+        {
+            slot
+        }
+        _ => next,
+    };
+    if next <= end {
+        return Some(0);
+    }
+    let tail = next - end;
+    let tail_bytes = usize::try_from(tail).ok()?;
+    if tail_bytes > crate::image::MAX_MAPPED_BYTE_READ {
+        return None;
+    }
+    let read = image.read_mapped_prefix(end, tail_bytes).ok()?;
+    (read.bytes.len() == tail_bytes && read.bytes.iter().all(|byte| *byte == 0)).then_some(tail)
+}
+
+/// A string's key: its text and the zeros after it up to the next place
+/// (see [`text_tail`]).
+fn text_key(text: &str, tail: u64) -> u64 {
+    let mut hash = Hash::new(b'T');
+    hash.bytes(text.as_bytes());
+    hash.u64(tail);
+    hash.finish().max(1)
+}
+
+/// Keeps as strings only the targets whose text is all their place holds
+/// (see [`text_tail`]), keyed by that text and the zeros after it; the
+/// rest are places.
+fn whole_texts(
+    image: &Image,
+    layout: &Layout,
+    index: &FunctionIndex,
+    tables: &Tables,
+    piece_references: &[u8],
+    targets: &mut HashMap<u64, Option<u64>>,
+) {
+    let references = reference_rows(tables, piece_references);
+    let starts = place_starts(image, index, &references, targets);
+    let taken = taken_addresses(&references);
+    for (address, key) in targets.iter_mut() {
+        if key.is_none() {
+            continue;
+        }
+        *key = string_at(image, *address)
+            .or_else(|| short_string_at(image, *address))
+            .and_then(|text| {
+                Some(text_key(
+                    &text,
+                    text_tail(image, layout, &starts, &taken, *address, &text)?,
+                ))
+            });
+    }
+}
+
+/// `count` little-endian 32-bit words at `at`, when all are mapped.
+fn pe_words(image: &Image, at: u64, count: u64) -> Option<Vec<u32>> {
+    let bytes = mapped_bytes(image, at, at.checked_add(count * 4)?);
+    (bytes.len() as u64 == count * 4).then(|| {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect()
+    })
+}
+
+/// An MSVC type descriptor's decorated name, 16 bytes in, with its NUL.
+fn type_name(image: &Image, descriptor: u64) -> Option<Vec<u8>> {
+    let start = descriptor.checked_add(16)?;
+    let name = mapped_bytes(image, start, start.saturating_add(MAX_STRING_BYTES as u64));
+    let end = name.iter().position(|byte| *byte == 0)?;
+    (end >= 2 && name[0] == b'.' && name[..end].iter().all(u8::is_ascii_graphic))
+        .then(|| name[..=end].to_vec())
+}
+
+/// What an MSVC x64 complete object locator at `target` says, in an
+/// image whose base is `base`: where the subobject lies in the complete
+/// object (its offset and constructor displacement), the type's
+/// decorated name, and its class hierarchy (attributes, then each base
+/// class's name, contained bases, displacements and attributes). Its own
+/// fields are addresses relative to the image base, which move with the
+/// data; what they lead to does not.
+fn locator_material(image: &Image, base: u64, target: u64) -> Option<Vec<u8>> {
+    locator_end(image, base, target)?;
+    let locator = pe_words(image, target, 6)?;
+    let mut material = Vec::new();
+    material.extend_from_slice(&locator[1].to_le_bytes());
+    material.extend_from_slice(&locator[2].to_le_bytes());
+    material.extend_from_slice(&type_name(image, base.checked_add(u64::from(locator[3]))?)?);
+    let hierarchy = pe_words(image, base.checked_add(u64::from(locator[4]))?, 4)?;
+    let count = hierarchy[2];
+    if !(1..=MAX_BASE_CLASSES).contains(&count) {
+        return None;
+    }
+    for field in &hierarchy[..3] {
+        material.extend_from_slice(&field.to_le_bytes());
+    }
+    let array = base.checked_add(u64::from(hierarchy[3]))?;
+    for rva in pe_words(image, array, u64::from(count))? {
+        // pTypeDescriptor, numContainedBases, the member displacement
+        // (mdisp, pdisp, vdisp), attributes, pClassDescriptor.
+        let class = pe_words(image, base.checked_add(u64::from(rva))?, 7)?;
+        material.extend_from_slice(&type_name(image, base.checked_add(u64::from(class[0]))?)?);
+        for field in &class[1..6] {
+            material.extend_from_slice(&field.to_le_bytes());
+        }
+    }
+    Some(material)
+}
+
+/// Where an MSVC x64 complete object locator at `target` ends, in an
+/// image whose base is `base`: its signature is 1, its last field is its
+/// own address relative to the image base, its type descriptor's name
+/// starts `.?A` and its class hierarchy lies in the image.
+fn locator_end(image: &Image, base: u64, target: u64) -> Option<u64> {
+    let bytes = mapped_bytes(image, target, target.checked_add(24)?);
+    if bytes.len() != 24 {
+        return None;
+    }
+    let field = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let mapped = |at: u64, len: u64| {
+        let bytes = mapped_bytes(image, at, at.checked_add(len)?);
+        (bytes.len() as u64 == len).then_some(bytes)
+    };
+    let type_name = base.checked_add(u64::from(field(12)))?.checked_add(16)?;
+    (field(0) == 1
+        && u64::from(field(20)) == target.checked_sub(base)?
+        && mapped(type_name, 3)?.as_slice() == b".?A"
+        && mapped(base.checked_add(u64::from(field(16)))?, 4).is_some())
+    .then_some(target + 24)
+}
+
 /// The sections [`place_rows`] gives: places, their pointers, virtual
 /// tables, their slots and table landings.
 type PlaceSections = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
@@ -2757,38 +3021,9 @@ fn place_rows(
             .min()
             .or(Some(address))
     };
-    let references: Vec<Reference> = tables
-        .references
-        .chunks_exact(REF_BYTES)
-        .chain(piece_references.chunks_exact(REF_BYTES))
-        .filter_map(|row| {
-            Some(Reference {
-                target: u64_at(row, 0),
-                instruction: u32_at(row, 8),
-                kind: RefKind::from_u32(u32_at(row, 12) & 0xff)?,
-                width: (u32_at(row, 12) >> 8) as u8,
-            })
-        })
-        .collect();
-    // Every place a reference, a string or a data name starts, and every
-    // bound of an object the image's own tables describe (see
-    // `Image::data_object_bounds`): a place ends at the next one. A bound
-    // only ever ends a place sooner, at the edge of an object that lies
-    // apart from it.
-    let mut starts: Vec<u64> = references
-        .iter()
-        .filter(|reference| holds_data(reference.kind))
-        .map(|reference| reference.target)
-        .chain(strings.keys().copied())
-        .chain(sections.iter().flat_map(|range| [range.0, range.1]))
-        .chain((0..index.name_count()).filter_map(|ordinal| {
-            let name = index.name(ordinal);
-            (name.kind == crate::function_index::NameKind::Data).then_some(name.address)
-        }))
-        .chain(image.data_object_bounds(MAX_RELATIVE_RELOCATIONS))
-        .collect();
-    starts.sort_unstable();
-    starts.dedup();
+    let references = reference_rows(tables, piece_references);
+    let starts = place_starts(image, index, &references, strings);
+    let taken = taken_addresses(&references);
     // The end of the data segment holding `address`.
     let data_end = |address: u64| {
         if let Some(end) = read_only.in_code_end(address) {
@@ -3033,24 +3268,7 @@ fn place_rows(
     // ends as any other.
     let pe_base = (image.info.format == "pe" && image.info.architecture == "x86_64")
         .then(|| image.base_and_tls().0);
-    let locator_end = |target: u64| -> Option<u64> {
-        let base = pe_base?;
-        let bytes = mapped_bytes(image, target, target.checked_add(24)?);
-        if bytes.len() != 24 {
-            return None;
-        }
-        let field = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-        let mapped = |at: u64, len: u64| {
-            let bytes = mapped_bytes(image, at, at.checked_add(len)?);
-            (bytes.len() as u64 == len).then_some(bytes)
-        };
-        let type_name = base.checked_add(u64::from(field(12)))?.checked_add(16)?;
-        (field(0) == 1
-            && u64::from(field(20)) == target.checked_sub(base)?
-            && mapped(type_name, 3)?.as_slice() == b".?A"
-            && mapped(base.checked_add(u64::from(field(16)))?, 4).is_some())
-        .then_some(target + 24)
-    };
+    let locator_end = |target: u64| locator_end(image, pe_base?, target);
     // An MSVC x64 throw information record (what `_CxxThrowException`
     // takes): its attributes, then the image-relative addresses of the
     // destructor to run, of a forward-compatibility handler and of the
@@ -3140,59 +3358,8 @@ fn place_rows(
     // image that lists its base relocations says which words hold
     // addresses; without them nothing here is recognized.
     let relocations_listed = pe_base.is_some() && decoder.layout.relocated.is_some();
-    let pe_words = |at: u64, count: u64| -> Option<Vec<u32>> {
-        let bytes = mapped_bytes(image, at, at.checked_add(count * 4)?);
-        (bytes.len() as u64 == count * 4).then(|| {
-            bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|word| u32::from_le_bytes(*word))
-                .collect()
-        })
-    };
-    // A type descriptor's decorated name, 16 bytes in, with its NUL.
-    let type_name = |descriptor: u64| -> Option<Vec<u8>> {
-        let start = descriptor.checked_add(16)?;
-        let name = mapped_bytes(image, start, start.saturating_add(MAX_STRING_BYTES as u64));
-        let end = name.iter().position(|byte| *byte == 0)?;
-        (end >= 2 && name[0] == b'.' && name[..end].iter().all(u8::is_ascii_graphic))
-            .then(|| name[..=end].to_vec())
-    };
-    // What a complete object locator says: where the subobject lies in
-    // the complete object (its offset and constructor displacement), the
-    // type's decorated name, and its class hierarchy (attributes, then
-    // each base class's name, contained bases, displacements and
-    // attributes). Its own fields are addresses relative to the image
-    // base, which move with the data; what they lead to does not.
-    let locator_material = |target: u64| -> Option<Vec<u8>> {
-        let base = pe_base?;
-        locator_end(target)?;
-        let locator = pe_words(target, 6)?;
-        let mut material = Vec::new();
-        material.extend_from_slice(&locator[1].to_le_bytes());
-        material.extend_from_slice(&locator[2].to_le_bytes());
-        material.extend_from_slice(&type_name(base.checked_add(u64::from(locator[3]))?)?);
-        let hierarchy = pe_words(base.checked_add(u64::from(locator[4]))?, 4)?;
-        let count = hierarchy[2];
-        if !(1..=MAX_BASE_CLASSES).contains(&count) {
-            return None;
-        }
-        for field in &hierarchy[..3] {
-            material.extend_from_slice(&field.to_le_bytes());
-        }
-        let array = base.checked_add(u64::from(hierarchy[3]))?;
-        for rva in pe_words(array, u64::from(count))? {
-            // pTypeDescriptor, numContainedBases, the member displacement
-            // (mdisp, pdisp, vdisp), attributes, pClassDescriptor.
-            let class = pe_words(base.checked_add(u64::from(rva))?, 7)?;
-            material.extend_from_slice(&type_name(base.checked_add(u64::from(class[0]))?)?);
-            for field in &class[1..6] {
-                material.extend_from_slice(&field.to_le_bytes());
-            }
-        }
-        Some(material)
-    };
+    let type_name = |descriptor: u64| type_name(image, descriptor);
+    let locator_material = |target: u64| locator_material(image, pe_base?, target);
     // A virtual table: the slot before it holds the address of a complete
     // object locator, and its slots, each patched by a base relocation,
     // point into code up to the first that does not (the next table's
@@ -3265,7 +3432,13 @@ fn place_rows(
             .flatten();
         let text = (pointed && thread_local.is_none())
             .then(|| string_at(image, target))
-            .flatten();
+            .flatten()
+            .and_then(|text| {
+                Some((
+                    text_tail(image, &decoder.layout, &starts, &taken, target, &text)?,
+                    text,
+                ))
+            });
         let mut whole = true;
         let mut sized = false;
         let mut open = 0u64;
@@ -3332,10 +3505,10 @@ fn place_rows(
             hash.bytes(&name);
             pointers.extend_from_slice(&table.to_le_bytes());
             pointees.push(table);
-        } else if let Some(text) = text {
+        } else if let Some((tail, text)) = text {
             is_text = true;
             hash.byte(b'S');
-            hash.u64(string_hash(&text));
+            hash.u64(text_key(&text, tail));
         } else if let Some((material, functions)) =
             (!writable).then(|| throw_info(target)).flatten()
         {

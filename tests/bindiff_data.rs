@@ -411,6 +411,48 @@ fn a_pointer_at_an_odd_offset_whose_low_bytes_read_as_text_is_not_text() {
 }
 
 #[test]
+fn a_table_that_begins_with_bytes_that_read_as_text_is_not_text() {
+    let scratch = Scratch::new("bindiff-data-text-tail");
+    let store = scratch.0.join("store");
+    // Each table's first bytes read as text and a NUL in both builds;
+    // what changes lies after the NUL (a later element, or the element
+    // after a table whose first element alone reads as text and whose
+    // other element was zero). Code reads each as a table: by index from
+    // the address it takes, or in the function it passes the address to.
+    for (old, new) in [
+        ("text_tail_base.dll", "text_tail_next.dll"),
+        ("text_tail_gcc_base.so", "text_tail_gcc_next.so"),
+        ("text_tail_clang_base.so", "text_tail_clang_next.so"),
+    ] {
+        let identical = rows_by_name(&store, &fixture(old), &fixture(new), "identical");
+        for function in ["tt_a", "tt_b", "tt_c", "tt_get", "tt_pick"] {
+            assert!(
+                !identical.contains_key(function),
+                "{old}: {function}: {identical:?}"
+            );
+        }
+        // Strings that end where their places do are still text.
+        assert!(identical.contains_key("tt_name"), "{old}: {identical:?}");
+    }
+}
+
+#[test]
+fn a_pointer_after_text_in_an_image_without_relocations_is_not_text() {
+    let scratch = Scratch::new("bindiff-data-packed-fixed");
+    let store = scratch.0.join("store");
+    // A packed read-only structure holds two characters and a pointer
+    // whose low byte is zero, at offset 2, in programs the image lists no
+    // base relocations for; only the pointer's second byte changes.
+    for (old, new) in [
+        ("packed_text_base.exe", "packed_text_next.exe"),
+        ("packed_text_gcc_base", "packed_text_gcc_next"),
+    ] {
+        let identical = rows_by_name(&store, &fixture(old), &fixture(new), "identical");
+        assert!(!identical.contains_key("pt_get"), "{old}: {identical:?}");
+    }
+}
+
+#[test]
 fn a_table_that_only_starts_like_an_rtti_locator_ends_as_any_other_place() {
     let scratch = Scratch::new("bindiff-data-rtti-forged");
     let store = scratch.0.join("store");
