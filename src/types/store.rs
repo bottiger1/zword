@@ -189,6 +189,28 @@ pub fn provenance(set: &AnnotationSet, value: &Value) -> &'static str {
     }
 }
 
+/// Whether the entry `value` (unpacked) comes from a debug file that keeps
+/// one name for the functions identical code folding merged (a PDB): its
+/// prototype is not known to be the only function's at its address. The
+/// set's record of the file says so; entries written before carry the
+/// flag themselves. An entry from a debug file the set no longer records
+/// (its record removed alone) may be a PDB's: a fold is not known to be
+/// seen.
+pub fn folds_unseen(set: &AnnotationSet, value: &Value) -> bool {
+    if value["folds_unseen"] == true {
+        return true;
+    }
+    if value["source"] != DEBUG_INFO {
+        return false;
+    }
+    let reference = value["debug_file"].as_str().unwrap_or_default();
+    let mut files = set
+        .prefixed(DEBUG_FILE, reference)
+        .filter(|(key, _)| reference.len() == 16 && key.len() == 64)
+        .peekable();
+    files.peek().is_none() || files.any(|(_, file)| file.value["folds_unseen"] == true)
+}
+
 /// Whether `value` names, by its 16-digit reference, a debug file the set
 /// records (keyed by the file's whole SHA-256).
 fn records_debug_file(set: &AnnotationSet, value: &Value) -> bool {
@@ -1217,6 +1239,39 @@ mod tests {
         for name in ["f", "isra", "f.llvm.123", "f.0", "parts.f", "f.coldness"] {
             assert!(!clone_symbol(name), "{name}");
         }
+    }
+
+    /// A PDB's record in the set says, once for all its entries, that a
+    /// fold is not seen; an entry written before says so itself.
+    #[test]
+    fn an_unseen_fold_is_read_from_the_debug_file_record() {
+        let mut set = AnnotationSet::default();
+        let pdb = "0123456789abcdef".repeat(4);
+        let elf = "fedcba9876543210".repeat(4);
+        set.insert_for_tests(
+            DEBUG_FILE,
+            &pdb,
+            entry(json!({"sha256": pdb, "format": "pdb", "folds_unseen": true})),
+        );
+        set.insert_for_tests(
+            DEBUG_FILE,
+            &elf,
+            entry(json!({"sha256": elf, "format": "dwarf"})),
+        );
+        let from = |file: &str| json!({"source": "debug_info", "debug_file": debug_ref(file)});
+        assert!(folds_unseen(&set, &from(&pdb)));
+        assert!(!folds_unseen(&set, &from(&elf)));
+        // An entry stated otherwise than by a debug file: nothing is said.
+        assert!(!folds_unseen(&set, &json!({"source": "declared"})));
+        assert!(!folds_unseen(&set, &json!({"source": "imported"})));
+        // From a file the set no longer records, or names none: it may
+        // be a PDB's.
+        assert!(folds_unseen(&set, &from(&"0".repeat(64))));
+        assert!(folds_unseen(&set, &json!({"source": "debug_info"})));
+        // An entry an earlier import flagged itself.
+        let legacy =
+            json!({"source": "debug_info", "debug_file": debug_ref(&elf), "folds_unseen": true});
+        assert!(folds_unseen(&set, &legacy));
     }
 
     /// STO-M2: the source label an entry states is reported from a closed

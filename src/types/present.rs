@@ -1608,7 +1608,7 @@ impl Context<'_> {
         // pairs the names with other slots), the PDB's parameters are not
         // known to be the registers they would name: the header keeps
         // register names.
-        if value["folds_unseen"] == true {
+        if store::folds_unseen(self.set, &value) {
             let listed = value["params"].as_array();
             for (register, index) in self.parameter_registers(&signature) {
                 if let Some(at) = listed
@@ -3310,7 +3310,7 @@ impl Context<'_> {
         if self
             .set
             .get(store::SIGNATURE, &annotations::address_key(callee))
-            .is_some_and(|entry| store::unpack(&entry.value)["folds_unseen"] == true)
+            .is_some_and(|entry| store::folds_unseen(self.set, &store::unpack(&entry.value)))
         {
             self.unseen_folds.borrow_mut().insert(callee);
         }

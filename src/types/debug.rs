@@ -612,11 +612,6 @@ fn convert(
         {
             value["clone"] = json!(true);
         }
-        // A PDB keeps one name for the functions identical code folding
-        // merged: a fold is not seen.
-        if info.format == "pdb" {
-            value["folds_unseen"] = json!(true);
-        }
         if function.params_unpaired {
             value["params_unpaired"] = json!(true);
         }
@@ -1017,7 +1012,7 @@ pub fn load_debug_info_with_display(
     // The stored record names the file, not where it lay on this host (E2):
     // the SHA-256 identifies it, and the operator supplies the path again
     // to read it again. The reply below still shows the path given.
-    let file_entry = json!({
+    let mut file_entry = json!({
         "path": stored_file_name(&path_shown),
         "size": size,
         "sha256": sha256,
@@ -1076,6 +1071,12 @@ pub fn load_debug_info_with_display(
         answer["types_only"] = json!(
             "Only type definitions were imported: no signature, variable or global, since those name addresses of the build the file describes."
         );
+    }
+    // A PDB keeps one name for the functions identical code folding
+    // merged: a fold is not seen. Said once, of the file, for every entry
+    // it gives (store::folds_unseen).
+    if info.format == "pdb" {
+        file_entry["folds_unseen"] = json!(true);
     }
     if (request.force || request.types_only) && identity_check["result"] == "forced" {
         answer["forced"] = json!(if request.types_only {
@@ -1303,6 +1304,60 @@ mod section_budget_tests {
             rows.iter()
                 .all(|(_, value)| value["forced"].is_null() && value["layout"] == "observed")
         );
+    }
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::*;
+    use crate::types::model::{Abi, Function, Signature, Ty};
+
+    /// A PDB's signatures do not each say that a fold is not seen: the
+    /// file's record says it once (store::folds_unseen).
+    #[test]
+    fn a_pdb_signature_leaves_the_unseen_fold_to_its_file_record() {
+        let function = Function {
+            name: "f".into(),
+            linkage_name: None,
+            low: 0x1000,
+            high: Some(0x1010),
+            signature: Signature {
+                ret: Some(Ty::Void),
+                ..Default::default()
+            },
+            params: Vec::new(),
+            locals: Vec::new(),
+            external: true,
+            clone: false,
+            params_unpaired: false,
+        };
+        let info = DebugInfo {
+            format: "pdb",
+            functions: vec![function],
+            ..Default::default()
+        };
+        let set = annotations::AnnotationSet::default();
+        let import = convert(
+            &info,
+            &Abi::WIN64,
+            &"c".repeat(16),
+            &set,
+            false,
+            false,
+            false,
+        );
+        let signatures: Vec<Value> = import
+            .edits
+            .iter()
+            .filter_map(|edit| match edit {
+                Edit::Set { kind, value, .. } if kind == store::SIGNATURE => {
+                    Some(store::unpack(value).into_owned())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(signatures.len(), 1);
+        assert!(signatures[0]["folds_unseen"].is_null(), "{}", signatures[0]);
     }
 }
 
