@@ -241,6 +241,18 @@ for v in 1 2; do gcc $F -DVER=$v -o named_obj_$v.so named_obj.c; done
 #     gcc -O2 -no-pie -fno-pie -fno-stack-protector -fcf-protection=none \
 #       -DEDIT_$e packed_text.c -o packed_text_gcc_$e
 #   done
+# text_index.c and text_vt.cpp: each built from two units of one source
+# (cl 19.50). Built where cl is:
+#   for e in base next; do
+#     cl /nologo /O2 /GS- /MD /c /DEDIT_$e text_index.c /Fo:ti_a.obj
+#     cl /nologo /O2 /GS- /MD /c /DEDIT_$e /DTEXT_INDEX_TABLE text_index.c /Fo:ti_b.obj
+#     link /nologo /DLL ti_a.obj ti_b.obj /OUT:text_index_$e.dll
+#   done
+#   for e in base shift; do
+#     cl /nologo /O2 /GS- /MD /c /DEDIT_$e text_vt.cpp /Fo:text_vt_a.obj
+#     cl /nologo /O2 /GS- /MD /c /DEDIT_$e /DTEXT_VT_TABLE text_vt.cpp /Fo:text_vt_b.obj
+#     link /nologo /DLL text_vt_a.obj text_vt_b.obj /OUT:text_vt_$e.dll
+#   done
 # switch_rva.c: switches MSVC x64 compiles to tables of offsets from the
 # image base, after each function's code (cl 19.50). Built where cl is:
 #   for e in base swap two shift swapc; do

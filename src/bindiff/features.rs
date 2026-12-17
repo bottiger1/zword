@@ -2392,14 +2392,7 @@ pub(crate) fn build(
         &[&tables.references, &piece_references],
         &mut targets,
     );
-    whole_texts(
-        image,
-        &decoder.layout,
-        index,
-        &tables,
-        &piece_references,
-        &mut targets,
-    );
+    whole_texts(image, &decoder.layout, index, &mut targets);
     let strings = string_rows(&targets, false);
     coverage.strings = strings.len() / STRING_BYTES;
     let (places, pointers, vtables, vtable_slots, table_landings) = place_rows(
@@ -2773,8 +2766,54 @@ fn place_starts(
     starts
 }
 
+/// Where the image proves an object starts or ends, for the zeros after
+/// text (see [`text_tail`]): the bounds of its sections, its data names,
+/// and the bounds of the objects its own tables describe (see
+/// `Image::data_object_bounds`), but for a name or bound strictly inside
+/// an object of a size the image gives (an alias or a label within it).
+/// A reference, of any width, says where code or data reads, which may
+/// be inside an object: never where one starts.
+fn object_bounds(image: &Image, index: &FunctionIndex) -> Vec<u64> {
+    let objects = image.data_objects(MAX_RELATIVE_RELOCATIONS);
+    let mut reach = Vec::with_capacity(objects.len());
+    let mut furthest = 0;
+    for object in &objects {
+        furthest = furthest.max(object.1);
+        reach.push(furthest);
+    }
+    let inside = |address: u64| {
+        let before = objects.partition_point(|object| object.0 < address);
+        before > 0 && reach[before - 1] > address
+    };
+    let mut bounds: Vec<u64> = (0..index.name_count())
+        .filter_map(|ordinal| {
+            let name = index.name(ordinal);
+            (name.kind == crate::function_index::NameKind::Data).then_some(name.address)
+        })
+        .chain(image.data_object_bounds(MAX_RELATIVE_RELOCATIONS))
+        .filter(|address| !inside(*address))
+        .chain(
+            image
+                .section_ranges()
+                .iter()
+                .flat_map(|range| [range.0, range.1]),
+        )
+        .collect();
+    bounds.sort_unstable();
+    bounds.dedup();
+    bounds
+}
+
+/// The first of `bounds` (sorted) after `address`.
+fn next_after(bounds: &[u64], address: u64) -> Option<u64> {
+    bounds
+        .get(bounds.partition_point(|bound| *bound <= address))
+        .copied()
+}
+
 /// The number of bytes from the end of the text at `address` (its
-/// terminator included) up to the next place start, the end of its
+/// terminator included) up to `next`, where an object starts (see
+/// [`whole_texts`]), or the end of its
 /// read-only range where no start follows, when every one of them is
 /// zero: then the text is all the place holds, and code that reads the
 /// place as a table of any width reads it, its terminator and zeros.
@@ -2785,7 +2824,7 @@ fn place_starts(
 fn text_tail(
     image: &Image,
     layout: &Layout,
-    starts: &[u64],
+    next: Option<u64>,
     address: u64,
     text: &str,
 ) -> Option<u64> {
@@ -2803,24 +2842,25 @@ fn text_tail(
     } else {
         2 * text.chars().count() as u64 + 2
     })?;
-    let next = match starts.get(starts.partition_point(|start| *start <= address)) {
-        Some(next) => *next,
+    let next = match next {
+        Some(next) => next,
         None => ReadOnly::new(image).end_of(address)?,
     };
     if next <= end {
         return Some(0);
     }
     let tail = next - end;
-    let tail_bytes = usize::try_from(tail).ok()?;
-    if tail_bytes > crate::image::MAX_MAPPED_BYTE_READ {
-        return None;
-    }
-    let read = image.read_mapped_prefix(end, tail_bytes).ok()?;
-    if read.bytes.len() != tail_bytes {
+    // The first byte that is not zero, read at most so far: zeros all the
+    // way to a bound further on are not read, and do not make text whole.
+    let length = usize::try_from(tail)
+        .unwrap_or(usize::MAX)
+        .min(crate::image::MAX_MAPPED_BYTE_READ);
+    let read = image.read_mapped_prefix(end, length).ok()?;
+    if read.bytes.len() != length {
         return None;
     }
     let Some(first) = read.bytes.iter().position(|byte| *byte != 0) else {
-        return Some(tail);
+        return (length as u64 == tail).then_some(tail);
     };
     // The zeros may end at an MSVC virtual table: the word before its
     // slots, which a base relocation patches to point to the class's
@@ -2864,24 +2904,35 @@ fn whole_texts(
     image: &Image,
     layout: &Layout,
     index: &FunctionIndex,
-    tables: &Tables,
-    piece_references: &[u8],
     targets: &mut HashMap<u64, Option<u64>>,
 ) {
-    let references = reference_rows(tables, piece_references);
-    let starts = place_starts(image, index, &references, targets);
-    for (address, key) in targets.iter_mut() {
-        if key.is_none() {
-            continue;
+    let bounds = object_bounds(image, index);
+    let mut texts: Vec<(u64, String)> = targets
+        .iter()
+        .filter(|(_, key)| key.is_some())
+        .filter_map(|(address, _)| {
+            string_at(image, *address)
+                .or_else(|| short_string_at(image, *address))
+                .map(|text| (*address, text))
+        })
+        .collect();
+    for key in targets.values_mut() {
+        *key = None;
+    }
+    // From the highest address down, so that the text after each is
+    // settled first: its zeros end at a bound or at text that is whole
+    // itself, never at one that rests on what comes before it.
+    texts.sort_unstable_by_key(|text| std::cmp::Reverse(text.0));
+    let mut whole: Vec<u64> = Vec::new();
+    for (address, text) in texts {
+        let next = match (next_after(&bounds, address), whole.last()) {
+            (Some(bound), Some(text)) => Some(bound.min(*text)),
+            (bound, text) => bound.or(text.copied()),
+        };
+        if let Some(tail) = text_tail(image, layout, next, address, &text) {
+            targets.insert(address, Some(text_key(&text, tail)));
+            whole.push(address);
         }
-        *key = string_at(image, *address)
-            .or_else(|| short_string_at(image, *address))
-            .and_then(|text| {
-                Some(text_key(
-                    &text,
-                    text_tail(image, layout, &starts, *address, &text)?,
-                ))
-            });
     }
 }
 
@@ -3008,6 +3059,19 @@ fn place_rows(
     };
     let references = reference_rows(tables, piece_references);
     let starts = place_starts(image, index, &references, strings);
+    // Where text that only data points to may end (see `whole_texts`).
+    let text_ends: Vec<u64> = {
+        let mut ends = object_bounds(image, index);
+        ends.extend(
+            strings
+                .iter()
+                .filter(|(_, key)| key.is_some())
+                .map(|(address, _)| *address),
+        );
+        ends.sort_unstable();
+        ends.dedup();
+        ends
+    };
     // The end of the data segment holding `address`.
     let data_end = |address: u64| {
         if let Some(end) = read_only.in_code_end(address) {
@@ -3419,7 +3483,13 @@ fn place_rows(
             .flatten()
             .and_then(|text| {
                 Some((
-                    text_tail(image, &decoder.layout, &starts, target, &text)?,
+                    text_tail(
+                        image,
+                        &decoder.layout,
+                        next_after(&text_ends, target),
+                        target,
+                        &text,
+                    )?,
                     text,
                 ))
             });

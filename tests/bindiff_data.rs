@@ -431,9 +431,52 @@ fn a_table_that_begins_with_bytes_that_read_as_text_is_not_text() {
                 "{old}: {function}: {identical:?}"
             );
         }
-        // Strings that end where their places do are still text.
-        assert!(identical.contains_key("tt_name"), "{old}: {identical:?}");
+        // The strings tt_name returns lie before a table nothing proves
+        // apart from them, so they are not known to be all their place
+        // holds: whatever their row says, they never show as changed.
+        let changed = rows_by_name(&store, &fixture(old), &fixture(new), "changed");
+        assert!(!changed.contains_key("tt_name"), "{old}: {changed:?}");
     }
+}
+
+#[test]
+fn a_table_read_at_a_fixed_index_too_is_not_text() {
+    let scratch = Scratch::new("bindiff-data-text-index");
+    let store = scratch.0.join("store");
+    // Each table's first element reads as a character and three NULs, its
+    // second is zero, and its last changes. ti_get, ti_get_lea and
+    // ti_get_ptr read them by index from their addresses. Code or data
+    // reaches each at its third element too (ti_two loads it alone,
+    // ti_rest takes its address, the pointer ti_at holds it), which says
+    // where something reads, not where the table ends.
+    let identical = rows_by_name(
+        &store,
+        &fixture("text_index_base.dll"),
+        &fixture("text_index_next.dll"),
+        "identical",
+    );
+    for function in ["ti_get", "ti_get_lea", "ti_get_ptr"] {
+        assert!(
+            !identical.contains_key(function),
+            "{function}: {identical:?}"
+        );
+    }
+}
+
+#[test]
+fn text_before_a_virtual_table_only_data_takes_is_text() {
+    let scratch = Scratch::new("bindiff-data-text-vtable");
+    let store = scratch.0.join("store");
+    // tv_name's text is followed by zeros and then the virtual table of a
+    // class whose one object the compiler initializes as a constant, so
+    // only that object takes the table's address. Data before them grows.
+    let identical = rows_by_name(
+        &store,
+        &fixture("text_vt_base.dll"),
+        &fixture("text_vt_shift.dll"),
+        "identical",
+    );
+    assert!(identical.contains_key("tv_name"), "{identical:?}");
 }
 
 #[test]
@@ -1285,15 +1328,23 @@ fn text_whose_address_is_taken_compares_up_to_its_terminator_and_says_so() {
         let row = |rows: &[Value], name: &str| {
             rows.iter().find(|row| row["old"]["name"] == name).cloned()
         };
+        // The pool of text ends at f_pick's table, which nothing proves
+        // apart from it: where the text is not known to be all its place
+        // holds, the row is the same code at most.
+        let same_code = view("same_code");
         for name in ["f_short", "f_long"] {
-            let found = row(&identical, name).unwrap_or_else(|| panic!("{name}: {identical:?}"));
-            assert_eq!(found["assumes"], serde_json::json!([TERMINATOR]), "{found}");
+            match row(&identical, name) {
+                Some(found) => {
+                    assert_eq!(found["assumes"], serde_json::json!([TERMINATOR]), "{found}")
+                }
+                None => assert!(row(&same_code, name).is_some(), "{name}: {same_code:?}"),
+            }
         }
         let changed = view("changed");
         assert!(row(&changed, "f_word").is_some(), "{changed:?}");
         if row(&changed, "f_pick").is_none() {
             let found = row(&identical, "f_pick")
-                .or_else(|| row(&view("same_code"), "f_pick"))
+                .or_else(|| row(&same_code, "f_pick"))
                 .unwrap_or_else(|| panic!("f_pick: no row"));
             assert_eq!(found["assumes"], serde_json::json!([TERMINATOR]), "{found}");
         }
