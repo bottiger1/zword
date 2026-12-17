@@ -591,7 +591,7 @@ pub(crate) fn code(
             .enumerate()
             // As in the matcher: a slot pairing casts no vote on data.
             .filter(|(_, pair)| pair.basis != super::matcher::basis::VTABLE_SLOT)
-            .map(|(at, pair)| (at as u32, pair.old, pair.new)),
+            .map(|(at, pair)| (at as u32, pair.old, pair.new, pair.basis)),
         use_names,
     );
     let slot_only = |pair: u32| {

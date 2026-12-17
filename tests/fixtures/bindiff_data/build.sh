@@ -311,6 +311,12 @@ for e in 1 2; do
   zig cc -target x86_64-linux-none -O2 -fno-inline -fPIE -pie -nostdlib -ffreestanding -g0 -fno-sanitize=all \
     -Wl,--build-id=none -DEDIT=$e -o callee_twins_$e.elf callee_twins.c
 done
+# twin_fields.c: twin writers whose pairs alone say where a field went
+# (zig cc -O2).
+for e in 1 2; do
+  zig cc -target x86_64-linux-none -O2 -fno-inline -fPIE -pie -nostdlib -ffreestanding -g0 -fno-sanitize=all \
+    -Wl,--build-id=none -DEDIT=$e -o twin_fields_$e.elf twin_fields.c
+done
 # plt_pair.c: import stubs of the same bytes that jump through the slots
 # of other imports (gcc, with plt_pair_lib.c as libpltp.so).
 F="-O2 -fPIC -shared -nostdlib -g0 -fno-stack-protector -fcf-protection=none -Wl,--build-id=none"

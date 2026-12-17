@@ -1696,6 +1696,26 @@ fn a_call_through_a_pair_its_caller_made_is_not_proven() {
 }
 
 #[test]
+fn pairs_the_callers_choose_among_twins_do_not_map_data_alone() {
+    // Without names, wb_set and wc_set have the same code, and so do
+    // wb_add and wc_add: f_sel's calls alone pair the b writers of build 1
+    // with the c writers of build 2, and those two pairs are the only ones
+    // that say b became c. Their votes do not prove it, so neither pair
+    // is identical.
+    let scratch = Scratch::new("bindiff-data-twin-fields");
+    let store = scratch.0.join("store");
+    let (old, new) = (fixture("twin_fields_1.elf"), fixture("twin_fields_2.elf"));
+    let names = symbols(&old);
+    let identical = rows(&store, &old, &new, "identical", &["--no-names"], &names);
+    for function in ["wb_set", "wb_add"] {
+        assert!(
+            !identical.contains_key(function),
+            "{function} is identical: {identical:?}"
+        );
+    }
+}
+
+#[test]
 fn readers_that_switch_to_another_zero_global_do_not_blame_its_writers() {
     let scratch = Scratch::new("bindiff-data-maj");
     let store = scratch.0.join("store");

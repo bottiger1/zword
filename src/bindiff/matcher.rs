@@ -641,6 +641,45 @@ fn function_names<'a>(
 /// Most names read for [`with_aliases`].
 const MAX_ALIAS_NAMES: usize = 1 << 22;
 
+/// The pairs whose own code proves nothing of the data they read: a pair
+/// by structure (not by name, import or exact code) of code that has a
+/// twin, another function of the same instructions, in either build. Such
+/// a pair is the callers' choice among the twins, so the data the code
+/// reads maps only as far as that choice goes: its votes alone anchor no
+/// place.
+fn twinned_pairs(
+    old: &Resolver<'_>,
+    new: &Resolver<'_>,
+    pairs: &[(u32, u32, u32, u8)],
+) -> HashSet<u32> {
+    let structural = |pair_basis: u8| {
+        !matches!(
+            pair_basis,
+            basis::NAME | basis::IMPORT_THUNK | basis::EXACT_CODE
+        )
+    };
+    if !pairs.iter().any(|pair| structural(pair.3)) {
+        return HashSet::new();
+    }
+    let counts = |features: &Features| {
+        let mut counts: HashMap<u64, u32> = HashMap::new();
+        for ordinal in 0..features.functions.len() as u32 {
+            *counts.entry(code_hash(features, ordinal)).or_default() += 1;
+        }
+        counts
+    };
+    let (old_counts, new_counts) = (counts(old.features), counts(new.features));
+    pairs
+        .iter()
+        .filter(|(_, o, n, pair_basis)| {
+            structural(*pair_basis)
+                && (old_counts[&code_hash(old.features, *o)] > 1
+                    || new_counts[&code_hash(new.features, *n)] > 1)
+        })
+        .map(|(at, ..)| *at)
+        .collect()
+}
+
 /// The pairs, and for each one whose function has a name the other build
 /// gives to another function, that function with the same pair index:
 /// what one body does under each of its names.
@@ -680,15 +719,18 @@ fn with_aliases(
 }
 
 impl DataMap {
-    /// `pairs` gives (pair index, old ordinal, new ordinal).
+    /// `pairs` gives (pair index, old ordinal, new ordinal, basis).
     pub fn build(
         old: &Resolver<'_>,
         new: &Resolver<'_>,
-        pairs: impl Iterator<Item = (u32, u32, u32)>,
+        pairs: impl Iterator<Item = (u32, u32, u32, u8)>,
         use_names: bool,
     ) -> Self {
         let mut votes: HashMap<u64, Vec<(u64, u32)>> = HashMap::new();
-        let pairs: Vec<(u32, u32, u32)> = pairs.collect();
+        let pairs: Vec<(u32, u32, u32, u8)> = pairs.collect();
+        let twinned = twinned_pairs(old, new, &pairs);
+        let pairs: Vec<(u32, u32, u32)> =
+            pairs.into_iter().map(|(at, o, n, _)| (at, o, n)).collect();
         let pairs = if use_names {
             with_aliases(old, new, pairs)
         } else {
@@ -733,13 +775,17 @@ impl DataMap {
                 }
             }
         }
-        Self::from_votes(votes)
+        Self::from_votes(votes, &twinned)
     }
 
-    fn from_votes(votes: HashMap<u64, Vec<(u64, u32)>>) -> Self {
+    /// `twinned` lists the pairs whose votes anchor no place by
+    /// themselves (see [`twinned_pairs`]).
+    fn from_votes(votes: HashMap<u64, Vec<(u64, u32)>>, twinned: &HashSet<u32>) -> Self {
         let mut voted = HashMap::new();
         let mut conflicted = HashSet::new();
-        let mut voters: HashMap<u64, usize> = HashMap::new();
+        // Each place's voting pairs, and whether one of them is proven
+        // apart from its callers.
+        let mut voters: HashMap<u64, (usize, bool)> = HashMap::new();
         for (place, list) in &votes {
             let target = list[0].0;
             if list.iter().any(|(other, _)| *other != target) {
@@ -750,7 +796,8 @@ impl DataMap {
             let mut pairs: Vec<u32> = list.iter().map(|(_, pair)| *pair).collect();
             pairs.sort_unstable();
             pairs.dedup();
-            voters.insert(*place, pairs.len());
+            let proven = pairs.iter().any(|pair| !twinned.contains(pair));
+            voters.insert(*place, (pairs.len(), proven));
         }
         // One-to-one: places voted onto one target, or onto each other.
         let mut by_target: HashMap<u64, Vec<u64>> = HashMap::new();
@@ -768,7 +815,11 @@ impl DataMap {
         voted.retain(|place, _| !conflicted.contains(place));
         let anchors: BTreeMap<u64, u64> = voted
             .iter()
-            .filter(|(place, _)| voters.get(*place).copied().unwrap_or(0) >= 2)
+            .filter(|(place, _)| {
+                voters
+                    .get(*place)
+                    .is_some_and(|(count, proven)| *count >= 2 && *proven)
+            })
             .map(|(place, target)| (*place, *target))
             .collect();
         let targets = anchors
@@ -2548,7 +2599,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             // A slot pairing says which function a slot holds, not which
             // data that function reads: it casts no vote.
             .filter(|(_, pair)| pair.basis != basis::VTABLE_SLOT)
-            .map(|(at, pair)| (at as u32, pair.old, pair.new)),
+            .map(|(at, pair)| (at as u32, pair.old, pair.new, pair.basis)),
         use_names,
     );
     let (old_deep, new_deep) = (DeepKeys::default(), DeepKeys::default());
@@ -2798,7 +2849,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             // A slot pairing says which function a slot holds, not which
             // data that function reads: it casts no vote.
             .filter(|(_, pair)| pair.basis != basis::VTABLE_SLOT)
-            .map(|(at, pair)| (at as u32, pair.old, pair.new)),
+            .map(|(at, pair)| (at as u32, pair.old, pair.new, pair.basis)),
         use_names,
     );
     let slot_pairs: Vec<bool> = pairs
@@ -3258,7 +3309,7 @@ mod tests {
         for (old, new, pair) in votes {
             list.entry(*old).or_default().push((*new, *pair));
         }
-        DataMap::from_votes(list)
+        DataMap::from_votes(list, &Default::default())
     }
 
     #[test]
