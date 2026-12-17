@@ -303,6 +303,11 @@ struct Context<'a> {
     extension_assumed: std::cell::Cell<bool>,
     /// The variables the text declares with an integer type only.
     integer_vars: HashSet<String>,
+    /// The XMM registers of `float` or `double` parameters the stored
+    /// header does not declare (the text reads them as the caller left
+    /// them), once the header shows the prototype; true where a read
+    /// still shows the register.
+    caller_left_floats: HashMap<String, bool>,
 }
 
 /// The bytes of the integer the stored header of a function returns
@@ -543,6 +548,7 @@ pub(crate) fn apply(
         integer_result: None,
         extension_assumed: std::cell::Cell::new(false),
         integer_vars: integer_vars(lines.iter().map(|line| line.text.as_str())),
+        caller_left_floats: HashMap::new(),
         return_bytes: return_bytes(
             if function.is_empty() { lines } else { function }
                 .iter()
@@ -687,6 +693,22 @@ pub(crate) fn apply(
         }
         edits.push(line_edits);
     }
+    // A `float` or `double` parameter every read of which shows it is no
+    // register the caller left: the `// assumes:` line no longer says so.
+    let bound: Vec<&str> = context
+        .caller_left_floats
+        .iter()
+        .filter(|(_, kept)| !**kept)
+        .map(|(register, _)| register.as_str())
+        .collect();
+    if !bound.is_empty()
+        && let Some(index) = lines
+            .iter()
+            .position(|line| line.text.starts_with("// assumes: "))
+        && let Some(edit) = unassume(&lines[index].text, &bound)
+    {
+        edits[index].push(edit);
+    }
     // The assumption a narrow parameter's name rests on, on the
     // `// assumes:` line, or after the header where there is none.
     if context.extension_assumed.get() {
@@ -790,6 +812,99 @@ pub(crate) fn apply(
         });
     }
     Some(Applied { edits, summary })
+}
+
+/// The arguments at the top level of the call whose callee's name ends at
+/// `after` in `text`, as spans of `text`; None where no complete argument
+/// list follows.
+fn call_arguments(text: &str, after: usize) -> Option<Vec<(usize, usize)>> {
+    if !text[after..].starts_with('(') {
+        return None;
+    }
+    let mut spans = Vec::new();
+    let mut depth = 0usize;
+    let mut from = after + 1;
+    for (offset, c) in text[after..].char_indices() {
+        let at = after + offset;
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    spans.push((from, at));
+                    return Some(spans);
+                }
+            }
+            ',' if depth == 1 => {
+                spans.push((from, at));
+                from = at + 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The edit that drops the registers `bound` from the clause of the
+/// `// assumes:` line `text` that lists the registers read as the caller
+/// left them (`xmm2, rbx read as the caller left them; no parameter
+/// carries them`), the whole clause where none is left, the line's text
+/// where it was the only one; None where the clause names none of them.
+fn unassume(text: &str, bound: &[&str]) -> Option<LineEdit> {
+    const PREFIX: &str = "// assumes: ";
+    let read = text.find(" read as the caller left ")?;
+    let start = text[..read]
+        .rfind("; ")
+        .map_or(PREFIX.len(), |at| at + 2)
+        .max(PREFIX.len());
+    let end = [
+        "them; no parameter carries them",
+        "it; no parameter carries it",
+    ]
+    .iter()
+    .find_map(|tail| {
+        let from = read + " read as the caller left ".len();
+        text[from..].starts_with(tail).then(|| from + tail.len())
+    })?;
+    let names: Vec<&str> = text[start..read].split(", ").collect();
+    let kept: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| !bound.contains(name))
+        .collect();
+    if kept.len() == names.len() {
+        return None;
+    }
+    let edit = |start: usize, end: usize, new: String| LineEdit {
+        start,
+        end,
+        text: new,
+        kind: "assumption",
+        was: text[start..end].to_owned(),
+    };
+    if kept.is_empty() {
+        // With the separator after the clause, or else the one before it.
+        return Some(if text[end..].starts_with("; ") {
+            edit(start, end + 2, String::new())
+        } else if start > PREFIX.len() {
+            edit(start - 2, end, String::new())
+        } else {
+            edit(0, text.len(), String::new())
+        });
+    }
+    let them = if kept.len() > 1 || ["flags", "nzcv"].contains(&kept[0]) {
+        "them"
+    } else {
+        "it"
+    };
+    Some(edit(
+        start,
+        end,
+        format!(
+            "{} read as the caller left {them}; no parameter carries {them}",
+            kept.join(", ")
+        ),
+    ))
 }
 
 /// Functions [`propagation_report`] looks at.
@@ -1692,6 +1807,33 @@ impl Context<'_> {
             self.stored_params
                 .insert(name.to_owned(), spelled.to_owned());
         }
+        // A `float` or `double` parameter the stored header does not
+        // declare: the text reads its register as the caller left it, all
+        // 128 bits.
+        let undeclared: Vec<&'static str> = self
+            .typed_params
+            .iter()
+            .copied()
+            .filter(|register| {
+                register.starts_with("xmm")
+                    && !self.stored_params.contains_key(*register)
+                    && self.vars.get(*register).is_some_and(|var| {
+                        matches!(
+                            self.strip(&var.ty),
+                            Ty::Base {
+                                encoding: Encoding::Float,
+                                size: 4 | 8,
+                                ..
+                            }
+                        )
+                    })
+            })
+            .collect();
+        for register in undeclared {
+            self.caller_left_floats.insert(register.to_owned(), false);
+            self.stored_params
+                .insert(register.to_owned(), "uint128_t".to_owned());
+        }
         Some(LineEdit {
             start,
             end,
@@ -1707,6 +1849,9 @@ impl Context<'_> {
         tokens.sort_by_key(|token| token.start);
         let mut covered = 0usize;
         let mut arguments = Vec::new();
+        // The `float` or `double` parameters passed on whole as an argument
+        // of the same type, by their place in the text.
+        let mut forwarded = HashSet::new();
         for (index, token) in tokens.iter().enumerate() {
             let start = token.start as usize;
             if start < covered {
@@ -1764,6 +1909,45 @@ impl Context<'_> {
                         was: text[start..end].to_owned(),
                     });
                     covered = end;
+                }
+                continue;
+            }
+            if matches!(token.kind, TokenKind::Param | TokenKind::Global)
+                && forwarded.contains(&start)
+            {
+                if token.kind == TokenKind::Global
+                    && edits.last().is_some_and(|last| last.end > start)
+                {
+                    self.caller_left_floats.insert(original.to_owned(), true);
+                    continue;
+                }
+                let end = start + original.len();
+                covered = end;
+                edits.push(LineEdit {
+                    start,
+                    end,
+                    text: self.display(original),
+                    kind: "parameter",
+                    was: original.to_owned(),
+                });
+                continue;
+            }
+            // A `float` or `double` parameter the stored header does not
+            // declare, once the header shows the prototype: by its name
+            // where the code reads the scalar alone.
+            if token.kind == TokenKind::Global && self.caller_left_floats.contains_key(original) {
+                let shown = self.display(original);
+                let edit = self
+                    .float_use(text, start, original, &shown)
+                    .filter(|edit| edits.last().is_none_or(|last| last.end <= edit.start));
+                match edit {
+                    Some(edit) if edit.kind == "parameter" => {
+                        covered = edit.end;
+                        edits.push(edit);
+                    }
+                    _ => {
+                        self.caller_left_floats.insert(original.to_owned(), true);
+                    }
                 }
                 continue;
             }
@@ -1846,6 +2030,12 @@ impl Context<'_> {
                             &signature,
                             &mut arguments,
                         );
+                        self.float_arguments(
+                            text,
+                            start + original.len(),
+                            &signature,
+                            &mut forwarded,
+                        );
                     }
                 }
                 _ => {}
@@ -1916,36 +2106,12 @@ impl Context<'_> {
                 break;
             }
         }
-        if bools.is_empty() || !text[after..].starts_with('(') {
+        if bools.is_empty() {
             return;
         }
-        // The arguments at the call's top level.
-        let mut spans = Vec::new();
-        let mut depth = 0usize;
-        let mut from = after + 1;
-        let mut close = None;
-        for (offset, c) in text[after..].char_indices() {
-            let at = after + offset;
-            match c {
-                '(' | '[' => depth += 1,
-                ')' | ']' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        spans.push((from, at));
-                        close = Some(at);
-                        break;
-                    }
-                }
-                ',' if depth == 1 => {
-                    spans.push((from, at));
-                    from = at + 1;
-                }
-                _ => {}
-            }
-        }
-        if close.is_none() {
+        let Some(spans) = call_arguments(text, after) else {
             return;
-        }
+        };
         // System V: the integer arguments come first; one after a
         // floating-point argument is no integer parameter's.
         let floats = |(from, to): &(usize, usize)| {
@@ -1997,6 +2163,67 @@ impl Context<'_> {
 }
 
 impl Context<'_> {
+    /// The places in `text` of the `float` or `double` parameters a call
+    /// passes on whole (`f(/*xmm3*/ xmm2)`, the register itself) as an
+    /// argument the callee's prototype declares with the same type, which
+    /// the callee reads for that scalar alone: the parameter's name says
+    /// all the callee reads of it. `after` is the end of the callee's name.
+    /// The register an argument arrives in is the one its note names
+    /// (`/*xmm3*/`), else its own.
+    fn float_arguments(
+        &self,
+        text: &str,
+        after: usize,
+        signature: &Signature,
+        out: &mut HashSet<usize>,
+    ) {
+        if !matches!(self.abi.name, "sysv-x86_64" | "win64") {
+            return;
+        }
+        let Some(spans) = call_arguments(text, after) else {
+            return;
+        };
+        let scalar = |ty: &Ty| match self.strip(ty) {
+            Ty::Base {
+                encoding: Encoding::Float,
+                size: size @ (4 | 8),
+                ..
+            } => Some(size),
+            _ => None,
+        };
+        let received = self.parameter_registers(signature);
+        for (from, to) in spans {
+            let argument = text[from..to].trim();
+            let (arrives, value) = match argument.strip_prefix("/*") {
+                Some(rest) => match rest.split_once("*/ ") {
+                    Some((note, value)) => (note, value),
+                    None => continue,
+                },
+                None => (argument, argument),
+            };
+            if !arrives.starts_with("xmm")
+                || !self.typed_params.contains(&value)
+                || !value.starts_with("xmm")
+                || !(self.stored_params.contains_key(value)
+                    || self.caller_left_floats.contains_key(value))
+            {
+                continue;
+            }
+            let Some(own) = self.vars.get(value).and_then(|var| scalar(&var.ty)) else {
+                continue;
+            };
+            let Some(&(_, index)) = received.iter().find(|(register, _)| *register == arrives)
+            else {
+                continue;
+            };
+            if signature.params.get(index).and_then(|(_, ty)| scalar(ty)) == Some(own) {
+                out.insert(
+                    to - (text[from..to].len() - text[from..to].trim_end().len()) - value.len(),
+                );
+            }
+        }
+    }
+
     /// The edit that shows the typed pointer parameter `ident` at `start`
     /// of `text` as `shown` cast back to the type the stored text declares
     /// it with, where the text computes with it ([`pointer_use`]) and that
@@ -2316,6 +2543,26 @@ impl Context<'_> {
             });
         }
         let size = if bits == "__float_bits" { 4 } else { 8 };
+        // The low lane read as the scalar through the vector type of its
+        // width, from a register the stored text declares otherwise:
+        // `_mm_cvtss_f32((__m128)xmm0)`.
+        let through = if size == 4 {
+            "_mm_cvtss_f32((__m128)"
+        } else {
+            "_mm_cvtsd_f64((__m128d)"
+        };
+        if !spelled.starts_with("__m128")
+            && text[..start].ends_with(through)
+            && text[end..].starts_with(')')
+        {
+            return Some(LineEdit {
+                start: start - through.len(),
+                end: end + 1,
+                text: shown.to_owned(),
+                kind: "parameter",
+                was: text[start - through.len()..end + 1].to_owned(),
+            });
+        }
         // The register itself, where the code reads more than the scalar:
         // the lanes above it are the caller's, which the name would say
         // nothing of. The header no longer declares it, so a register the
@@ -4688,6 +4935,251 @@ mod tests {
             .unwrap();
             assert_eq!(edited(texts, &applied), expected, "{texts:?}");
         }
+    }
+
+    /// Every line of `texts` (the function at `address`) under the
+    /// signatures `prototypes` of `abi`, where the body reads the
+    /// registers `caller_left` as the caller left them (the stored header
+    /// declares none of them); an `// assumes:` line is one token, as the
+    /// pipeline gives it.
+    fn caller_left_texts(
+        abi: Abi,
+        prototypes: &[(&str, &str)],
+        address: u64,
+        caller_left: &[&str],
+        texts: &[&str],
+    ) -> Vec<String> {
+        let mut set = set();
+        if abi.name != Abi::SYSV_X86_64.name {
+            set.insert_for_tests(
+                store::CONFIG,
+                store::CONFIG_KEY,
+                entry(store::config_value(&abi, Platform::Windows, "pe", "x86_64")),
+            );
+        }
+        for (entry_key, prototype) in prototypes {
+            let (name, sig) = c::parse_prototype(
+                prototype,
+                &abi,
+                &crate::types::store::SetResolver::new(&set),
+            )
+            .unwrap();
+            set.insert_for_tests(
+                store::SIGNATURE,
+                entry_key,
+                entry(store::signature_to_json(Some(&name), &sig, store::DECLARED)),
+            );
+        }
+        let lines: Vec<SourceLine> = texts
+            .iter()
+            .map(|text| {
+                let mut line = crate::types::flow::tests::stored(text, None);
+                if text.starts_with("// assumes: ") {
+                    line.tokens = vec![token(0, text.len() as u16, TokenKind::Punct, None)];
+                } else if !text.ends_with(") {") {
+                    for token in &mut line.tokens {
+                        let at = token.start as usize;
+                        if caller_left.contains(&&text[at..at + usize::from(token.len)]) {
+                            token.kind = TokenKind::Global;
+                        }
+                    }
+                }
+                line
+            })
+            .collect();
+        let applied = apply(
+            &set,
+            &"a".repeat(64),
+            address,
+            &"b".repeat(64),
+            &lines,
+            &[],
+            &lines,
+            None,
+            None,
+        )
+        .unwrap();
+        texts
+            .iter()
+            .zip(&applied.edits)
+            .map(|(text, edits)| {
+                let mut out = String::new();
+                let mut last = 0;
+                for edit in edits {
+                    out.push_str(&text[last..edit.start]);
+                    out.push_str(&edit.text);
+                    last = edit.end;
+                }
+                out.push_str(&text[last..]);
+                out
+            })
+            .collect()
+    }
+
+    /// A `float` or `double` parameter the stored header does not declare
+    /// (Microsoft x64: the XMM register of its position, which the stored
+    /// header gave an integer register) is shown by its name once the
+    /// header shows the prototype, where the code reads the scalar alone:
+    /// the low lane, or the register passed on whole to a callee whose
+    /// prototype declares that argument with the same type. Where a read
+    /// still shows the register, the `// assumes:` line still lists it.
+    #[test]
+    fn a_float_parameter_the_stored_header_misses_is_named_on_win64() {
+        let prototypes: &[(&str, &str)] = &[
+            (
+                "0x2800",
+                "unsigned long long mix(unsigned long long a, unsigned long long b, float s, long long *q)",
+            ),
+            (
+                "0x2900",
+                "unsigned long long take(unsigned long long a, unsigned long long b, unsigned long long c, float f)",
+            ),
+            (
+                "0x2a00",
+                "unsigned long long taked(unsigned long long a, unsigned long long b, unsigned long long c, double d)",
+            ),
+            (
+                "0x2b00",
+                "unsigned long long mix2(unsigned long long a, unsigned long long b, float s, long long *q)",
+            ),
+        ];
+        let named = caller_left_texts(
+            Abi::WIN64,
+            prototypes,
+            0x2800,
+            &["xmm2"],
+            &[
+                "// assumes: rbx, xmm2 read as the caller left them; no parameter carries them",
+                "uint64_t sub_2800(uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {",
+                "    v1 = v3 * _mm_cvtss_f32((__m128)xmm2);",
+                "    v2 = sub_2900(rcx, rdx, r8, /*xmm3*/ xmm2);",
+                "    return v1 + v2;",
+                "}",
+            ],
+        );
+        assert_eq!(
+            named[0],
+            "// assumes: rbx read as the caller left it; no parameter carries it"
+        );
+        assert_eq!(
+            named[2..],
+            [
+                "    v1 = v3 * s;",
+                "    v2 = take(a, b, r8, /*xmm3*/ s);",
+                "    return v1 + v2;",
+                "}",
+            ]
+        );
+        // The whole register stored, passed as a double or to a callee
+        // whose prototype is not known: the lanes above the scalar are
+        // the caller's.
+        let kept = caller_left_texts(
+            Abi::WIN64,
+            prototypes,
+            0x2b00,
+            &["xmm2"],
+            &[
+                "// assumes: xmm2 read as the caller left it; no parameter carries it",
+                "uint64_t sub_2b00(uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {",
+                "    v4 = xmm2;",
+                "    v1 = v3 * _mm_cvtss_f32((__m128)xmm2);",
+                "    v2 = sub_2a00(rcx, rdx, r8, /*xmm3*/ xmm2);",
+                "    return v1 + v2 + sub_2c00(/*xmm0*/ xmm2);",
+                "}",
+            ],
+        );
+        assert_eq!(
+            kept[0],
+            "// assumes: xmm2 read as the caller left it; no parameter carries it"
+        );
+        assert_eq!(
+            kept[2..],
+            [
+                "    v4 = xmm2;",
+                "    v1 = v3 * s;",
+                "    v2 = taked(a, b, r8, /*xmm3*/ xmm2);",
+                "    return v1 + v2 + sub_2c00(/*xmm0*/ xmm2);",
+                "}",
+            ]
+        );
+    }
+
+    /// System V counts the floating-point parameters apart: the second
+    /// parameter, the first `float`, is XMM0, the third, a `double`, XMM1.
+    /// A read of a register as a scalar of another width keeps it.
+    #[test]
+    fn a_float_parameter_the_stored_header_misses_is_named_on_sysv() {
+        let prototypes: &[(&str, &str)] = &[
+            ("0x2e00", "long sv(long a, float f, double d)"),
+            ("0x2f00", "long sv2(long a, float f, double d)"),
+        ];
+        let named = caller_left_texts(
+            Abi::SYSV_X86_64,
+            prototypes,
+            0x2e00,
+            &["xmm0", "xmm1"],
+            &[
+                "// assumes: xmm1, xmm0 read as the caller left them; no parameter carries them",
+                "uint64_t sub_2e00(uint64_t rdi, uint64_t rsi, uint64_t rdx) {",
+                "    v1 = _mm_cvtsd_f64((__m128d)xmm1);",
+                "    v2 = _mm_cvtss_f32((__m128)xmm0);",
+                "}",
+            ],
+        );
+        assert_eq!(named[0], "");
+        assert_eq!(named[2..], ["    v1 = d;", "    v2 = f;", "}"]);
+        let kept = caller_left_texts(
+            Abi::SYSV_X86_64,
+            prototypes,
+            0x2f00,
+            &["xmm1", "xmm2"],
+            &[
+                "// assumes: default MXCSR; xmm1, xmm2 read as the caller left them; no parameter carries them",
+                "uint64_t sub_2f00(uint64_t rdi, uint64_t rsi, uint64_t rdx) {",
+                "    v1 = _mm_cvtss_f32((__m128)xmm1);",
+                "    v2 = _mm_cvtss_f32((__m128)xmm2);",
+                "}",
+            ],
+        );
+        assert_eq!(
+            kept[0],
+            "// assumes: default MXCSR; xmm1, xmm2 read as the caller left them; no parameter carries them"
+        );
+        assert_eq!(
+            kept[2..],
+            [
+                "    v1 = _mm_cvtss_f32((__m128)xmm1);",
+                "    v2 = _mm_cvtss_f32((__m128)xmm2);",
+                "}",
+            ]
+        );
+    }
+
+    /// A `float` parameter the stored header declares as its whole
+    /// register (`uint128_t xmm2`) read for its low lane through the
+    /// vector type is shown by its name; read for a `double`, it is not.
+    #[test]
+    fn a_float_parameter_read_through_its_vector_type_is_named() {
+        typed_texts(
+            Abi::WIN64,
+            &[("0x2d00", "long push(long a, long b, float f)")],
+            &[(
+                0x2d00,
+                &[
+                    "uint64_t sub_2d00(uint64_t rcx, uint64_t rdx, uint128_t xmm2) {",
+                    "    v1 = v3 * _mm_cvtss_f32((__m128)xmm2);",
+                    "    v2 = _mm_cvtsd_f64((__m128d)xmm2);",
+                    "    return v1;",
+                    "}",
+                ],
+                &[
+                    "    v1 = v3 * f;",
+                    "    v2 = _mm_cvtsd_f64((__m128d)xmm2);",
+                    "    return v1;",
+                    "}",
+                ],
+            )],
+        );
     }
 
     /// The texts of `cases` under the signatures `prototypes` of `abi`.
