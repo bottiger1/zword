@@ -33,6 +33,24 @@ with an unwind entry that starts in `ch_owner`'s frame; `ch_other` holds
 the bytes of a `jmp rel32` into `ch_late` inside the 64-bit immediate of
 its first instruction. EDIT changes only `ch_late`.
 
+`sanjt.S` assembles as `two.S` does, base and `-DEDIT`, to
+`sanjt_*.so`: `sj_disp` and `sj_disp3` check the index against their
+table's size and jump through the table, one entry of which is `sj_cold`
+(`sj_cold3`), a block with an unwind entry that starts in its function's
+frame; `sj_disp2` jumps through its table, one entry of which is
+`sj_cold2`, with no check. Nothing else enters any of the blocks.
+`sj_san` starts with a jump over six bytes of data, the first two of which
+read as a `jbe` into `sj_cold`. `sj_mid` jumps into the middle of its
+block `sj_cold4`, where code jumps back to the block's start. EDIT changes
+only the four blocks.
+
+`sa_san.cc` (clang 16, `-O2 -fPIC -fsanitize=function`) and `sa_jt.c`
+(gcc 13.3, `-O2 -fPIC`, base and `-DEDIT`) link, in that order, to
+`sanf_*.so`: clang 16 starts the cold function `sa_c` with a jump over
+its signature, whose first two bytes read as a `jbe` into
+`sa_disp.cold`, the part gcc moves `sa_disp`'s rare switch cases to and
+which only `sa_disp`'s jump table enters. EDIT changes one rare case.
+
 The `*_gcc_*.so` builds are the `*_gcc_*_n.so` builds stripped of the
 symbol table: the same layout, with only the exported functions named.
 Each output is reproducible.
@@ -59,6 +77,14 @@ Each output is reproducible.
 | chain_gcc_edit.so | 9240d41a59b883719064e0f42d33691fc6b45a21c7f1bf42eb79db6ef91f18d2 |
 | chain_gcc_base_n.so | 80244b05f0cc802f3fc9f43af10ae08172dfbe4a2f101ff01e2b2b3089a13879 |
 | chain_gcc_edit_n.so | 4614299e7d74825afe904f10b94dcba8a3e99befdd83b74ee7cf149140325261 |
+| sanjt_base.so | 1dc3a3979cf33818b9809abf252a863144887f655016ff234331aed55fb90e52 |
+| sanjt_edit.so | f923d47282ecd48f81e0d7e8749f0fde0253bd5b305aae280d953d0e1236dc50 |
+| sanjt_base_n.so | 22f313b5c2f7a8efcf946c1dd9a537af9a1a1b78470a0daa56f48aed6d272672 |
+| sanjt_edit_n.so | f9a07721098bf8d02596557bd82d6c1dc39b4913bd256ead0a7838a9e9ad9158 |
+| sanf_base.so | 8b9cec3d6dcffd9c9778c8592ac73fa10fd9f7f9a2b42c78d619885a0f61f1d6 |
+| sanf_edit.so | 4e1f3b7e023a6bae158544e57135b60abc878146fe30105ea1df9e9aa49569a1 |
+| sanf_base_n.so | 7d7750c3c2c505cb073360213013f49eaa24de2852e0f08e96db27d2c22a536b |
+| sanf_edit_n.so | 6458bb3b2374ad62fbf05d868ca4c08c9288584a5f6a4f176b1f66e7d83b5268 |
 
 Addresses (base):
 

@@ -2984,3 +2984,98 @@ fn a_part_entered_from_another_part_belongs_to_that_part_s_function_and_bytes_in
         );
     }
 }
+
+#[test]
+fn a_part_only_a_jump_table_enters_is_its_function_s_only_when_the_table_is_proven() {
+    let scratch = Scratch::new("bindiff-tail-wrap-sanjt");
+    let store = scratch.0.join("store");
+    // sj_cold3 is entered only through sj_disp3's table, which a range
+    // check bounds: it is sj_disp3's. sj_cold2 is entered only through
+    // sj_disp2's table, which nothing bounds: it stays a row of its own.
+    // sj_cold is entered only through sj_disp's bounded table, but sj_san
+    // jumps over two bytes that read as a jump into sj_cold: what those
+    // bytes are is not known, so sj_cold has no owner and stays a row of
+    // its own, and sj_san, whose bytes may enter it, is not proven the
+    // same. sj_mid alone enters sj_cold4, in the middle, where code that
+    // no decoding from the part's start reaches jumps back within the
+    // part: it is sj_mid's. The edit changes only the four blocks.
+    let names = symbols(&tail_wrap("sanjt_base_n.so"));
+    let cold_part = vec!["cold_part".to_string()];
+    for stem in ["sanjt", "sanjt_n"] {
+        let suffix = if stem == "sanjt" { "" } else { "_n" };
+        let old = tail_wrap(&format!("sanjt_base{suffix}.so"));
+        let new = tail_wrap(&format!("sanjt_edit{suffix}.so"));
+        let changed = rows(&store, &old, &new, "changed", &[], &names);
+        let kinds = changed
+            .get("sj_disp3")
+            .unwrap_or_else(|| panic!("{stem}: sj_disp3 is not changed: {changed:?}"));
+        assert!(
+            kinds.iter().any(|kind| kind == "cold_part"),
+            "{stem}: sj_disp3: {kinds:?}"
+        );
+        let kinds = changed
+            .get("sj_mid")
+            .unwrap_or_else(|| panic!("{stem}: sj_mid is not changed: {changed:?}"));
+        assert!(
+            kinds.iter().any(|kind| kind == "cold_part"),
+            "{stem}: sj_mid: {kinds:?}"
+        );
+        assert!(
+            changed.contains_key("sj_cold")
+                && changed.contains_key("sj_cold2")
+                && !changed.contains_key("sj_cold3")
+                && !changed.contains_key("sj_cold4")
+                && !changed.contains_key("sj_disp")
+                && !changed.contains_key("sj_disp2"),
+            "{stem}: {changed:?}"
+        );
+        assert_eq!(
+            changed.get("sj_san"),
+            Some(&cold_part),
+            "{stem}: {changed:?}"
+        );
+        let identical = rows(&store, &old, &new, "identical", &[], &names);
+        assert!(
+            identical.contains_key("sj_disp") && identical.contains_key("sj_disp2"),
+            "{stem}: {identical:?}"
+        );
+        let summary = zword(&store, &["diff", &old, &new, "--view", "summary"]);
+        assert_eq!(
+            summary["counts"]["parts"].as_u64(),
+            Some(2),
+            "{stem}: {summary}"
+        );
+    }
+}
+
+#[test]
+fn bytes_a_sanitizer_puts_before_a_function_s_code_make_a_part_no_one_s() {
+    let scratch = Scratch::new("bindiff-tail-wrap-sanf");
+    let store = scratch.0.join("store");
+    // clang 16 starts sa_c with a jump over its signature, whose bytes
+    // read as a jump into sa_disp.cold; only sa_disp's jump table enters
+    // that part. What the bytes are is not known, so the part has no
+    // owner: it stays a row of its own, and sa_c, whose bytes may enter
+    // it, is not proven the same. The edit changes a case in the part.
+    let names = symbols(&tail_wrap("sanf_base_n.so"));
+    let cold_part = vec!["cold_part".to_string()];
+    for stem in ["sanf", "sanf_n"] {
+        let suffix = if stem == "sanf" { "" } else { "_n" };
+        let old = tail_wrap(&format!("sanf_base{suffix}.so"));
+        let new = tail_wrap(&format!("sanf_edit{suffix}.so"));
+        let changed = rows(&store, &old, &new, "changed", &[], &names);
+        assert!(
+            changed.contains_key("sa_disp.cold") && !changed.contains_key("sa_disp"),
+            "{stem}: {changed:?}"
+        );
+        assert_eq!(changed.get("sa_c"), Some(&cold_part), "{stem}: {changed:?}");
+        let identical = rows(&store, &old, &new, "identical", &[], &names);
+        assert!(identical.contains_key("sa_disp"), "{stem}: {identical:?}");
+        let summary = zword(&store, &["diff", &old, &new, "--view", "summary"]);
+        assert_eq!(
+            summary["counts"]["parts"].as_u64(),
+            Some(0),
+            "{stem}: {summary}"
+        );
+    }
+}

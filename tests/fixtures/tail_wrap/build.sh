@@ -5,7 +5,8 @@
 # Microsoft compiler under Wine (x86-64 PE). Checked with gcc 13.3 and
 # cl 19.50; MSVC defaults to /root/msvc. two.S assembles with gcc and
 # GNU as 2.42 the same two ways (two_gcc_*.so and two_gcc_*_n.so), and
-# chain.S likewise. plt_tail.c builds with gcc and clang 16 (CLANG,
+# chain.S and sanjt.S likewise; sa_san.cc builds with clang 16 and sa_jt.c
+# with gcc, linked in that order. plt_tail.c builds with gcc and clang 16 (CLANG,
 # default clang-16), stripped.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -34,7 +35,21 @@ for e in base edit; do
     gcc -shared -nostdlib -Wl,--build-id=none -o chain_gcc_${e}_n.so chain_$e.o
     rm -f chain_$e.s chain_$e.o
     strip --strip-all -o chain_gcc_$e.so chain_gcc_${e}_n.so
+    gcc -E -P $def "$here/sanjt.S" > sanjt_$e.s
+    as -o sanjt_$e.o sanjt_$e.s
+    gcc -shared -nostdlib -Wl,--build-id=none -o sanjt_${e}_n.so sanjt_$e.o
+    rm -f sanjt_$e.s sanjt_$e.o
+    strip --strip-all -o sanjt_$e.so sanjt_${e}_n.so
 done
+"${CLANG:-clang-16}" -O2 -fPIC -fsanitize=function -c "$here/sa_san.cc" -o sa_san.o
+for e in base edit; do
+    def=; [ $e = edit ] && def=-DEDIT
+    gcc -O2 -fPIC $def -c "$here/sa_jt.c" -o sa_jt_$e.o
+    gcc -shared -nostdlib -Wl,--build-id=none -o sanf_${e}_n.so sa_san.o sa_jt_$e.o
+    rm -f sa_jt_$e.o
+    strip --strip-all -o sanf_$e.so sanf_${e}_n.so
+done
+rm -f sa_san.o
 for cc in gcc "${CLANG:-clang-16}"; do
     t=${cc%%-*}
     for e in base E1 E2; do

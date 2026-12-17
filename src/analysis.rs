@@ -1357,6 +1357,68 @@ pub fn analyze_function(image: &Image, entry: u64, limits: Limits) -> Result<Fun
     analyze_function_with_profile(image, entry, limits, AnalysisProfile::Current, None)
 }
 
+/// Each jump table the refinement of the x86-64 code at `entry` recovers
+/// from the bytes alone (no assumption in its evidence): the address of its
+/// indirect jump and the targets of its entries. The graph is refined
+/// without the evidence read from the image's cold parts (landing pads, and
+/// jumps into a part taken as tail calls), which
+/// [`crate::elf_cold_parts::owners`] computes from these tables. A table
+/// is kept, as always, only when the graph it completes yields it again
+/// with the same rows.
+pub(crate) fn assumption_free_switch_targets(
+    image: &Image,
+    entry: u64,
+    limits: Limits,
+) -> Vec<(u64, Vec<u64>)> {
+    let isa = InstructionSet::X86;
+    let Ok(graph) = traverse_for_refinement(
+        image,
+        entry,
+        limits,
+        isa,
+        &[],
+        &BTreeMap::new(),
+        None,
+        false,
+        None,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(graph) = refine(
+        image,
+        entry,
+        limits,
+        isa,
+        None,
+        graph,
+        NoReturnRules::new(true),
+        false,
+        None,
+        false,
+        false,
+    ) else {
+        return Vec::new();
+    };
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter_map(|record| {
+            let evidence = record.jump_table.as_ref()?;
+            evidence.assumptions.is_empty().then(|| {
+                (
+                    record.address,
+                    evidence
+                        .entries
+                        .iter()
+                        .map(|entry| entry.target_address)
+                        .collect(),
+                )
+            })
+        })
+        .collect()
+}
+
 /// How much of the analysis runs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AnalysisProfile {
@@ -1797,6 +1859,7 @@ fn analyze_function_as(
                 defer_x86_text,
                 early_stack_failure,
                 elf_eh,
+                true,
             )
         };
         // The Intel Mach-O sweep can discard most of the preliminary
@@ -2619,6 +2682,7 @@ fn refine(
     defer_x86_text: bool,
     early_stack_failure: Option<&BTreeMap<u64, u64>>,
     elf_eh: bool,
+    tails: bool,
 ) -> Result<FunctionGraph> {
     let analyze = |tables: &[crate::jump_table::Dispatch], noreturn: &BTreeMap<u64, String>| {
         traverse_for_refinement(
@@ -2741,7 +2805,11 @@ fn refine(
         tables.clear();
         graph = analyze(&tables, &noreturn)?;
     }
-    let tail = tail_jumps(image, &graph, isa);
+    let tail = if tails {
+        tail_jumps(image, &graph, isa)
+    } else {
+        Vec::new()
+    };
     if !tail.is_empty() {
         noreturn.extend(tail);
         graph = analyze(&tables, &noreturn)?;
