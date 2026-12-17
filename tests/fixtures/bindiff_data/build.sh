@@ -468,3 +468,14 @@ for e in 1 2 3; do
 done
 # The same with no symbol table: the table has no size.
 for e in 2 3; do strip -o data_tail_s$e.so data_tail_$e.so; done
+# unit_fin.c: six units in one image, built with gcc: the base (1) and
+# unit 2 with an array before its object (2).
+for e in 1 2; do
+  for u in 1 2 3 4 5 6; do
+    gcc -O2 -fPIC -nostdlib -g0 -fno-stack-protector -fcf-protection=none \
+      -DUNIT=$u -DPAD=$((e == 2)) -c -o $O/uq_${e}_$u.o unit_fin.c
+  done
+  gcc -shared -nostdlib -Wl,--build-id=none -o unit_fin_gcc_$e.so \
+    $O/uq_${e}_1.o $O/uq_${e}_2.o $O/uq_${e}_3.o \
+    $O/uq_${e}_4.o $O/uq_${e}_5.o $O/uq_${e}_6.o
+done

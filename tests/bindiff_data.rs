@@ -2652,6 +2652,56 @@ fn a_copy_of_one_function_in_many_units_is_keyed_by_what_it_reads_not_where_it_l
 }
 
 #[test]
+fn rival_copies_told_apart_only_by_where_their_objects_lie_pair_by_it() {
+    // Six units each have an initializer that passes on the unit's own
+    // copy of a function freeing the unit's own object (`lea <copy>; jmp
+    // <shared>`), with the initializers together and the copies after
+    // them. Without names, the initializers are rivals of one code, and
+    // so are the copies, which no pair names yet when the initializers
+    // are chosen among: where the mapping puts the object each copy
+    // reads is all that tells them apart. Unit 2 gaining an array moves
+    // the objects after it. Each initializer pairs with its own.
+    let file = |build: u32| fixture(&format!("unit_fin_gcc_{build}.so"));
+    let (old_names, new_names) = (symbols(&file(1)), symbols(&file(2)));
+    let scratch = Scratch::new("bindiff-data-unit-fin");
+    let store = scratch.0.join("store");
+    let mut pairs = Vec::new();
+    for view in ["identical", "same_code", "changed"] {
+        let answer = zword(
+            &store,
+            &[
+                "diff",
+                &file(1),
+                &file(2),
+                "--no-names",
+                "--view",
+                view,
+                "--limit",
+                "256",
+            ],
+        );
+        let address = |side: &Value| {
+            u64::from_str_radix(side["address"].as_str()?.trim_start_matches("0x"), 16).ok()
+        };
+        for row in answer["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{answer}"))
+        {
+            if let (Some(old), Some(new)) = (address(&row["old"]), address(&row["new"])) {
+                pairs.push((old_names.get(&old).cloned(), new_names.get(&new).cloned()));
+            }
+        }
+    }
+    for unit in 1..=6 {
+        let name = Some(format!("uf_init_{unit}"));
+        assert!(
+            pairs.contains(&(name.clone(), name)),
+            "uf_init_{unit}: {pairs:?}"
+        );
+    }
+}
+
+#[test]
 fn zeros_a_section_holds_in_its_file_read_as_the_zeros_past_it() {
     // Eight units each have an object of one name that the unit's
     // dynamic initializer builds. The objects start in the zeros the
