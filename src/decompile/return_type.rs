@@ -599,6 +599,14 @@ pub(crate) fn classify(
             && !(answer.float_handed_on && super::return_uses::writes_float_result(ir))
     });
     let reads = answer.and_then(|answer| answer.reads.as_ref());
+    // `void` is inferred only where nothing says RAX holds a result: no
+    // caller reads RAX after the call, and no instruction writes RAX for a
+    // return alone (`return_uses::writes_dedicated_result`), which a
+    // compiler removes from a function that returns nothing. Either one,
+    // with the text showing no value in RAX (a value some path leaves in
+    // RAX and another does not, or one the IR does not model), leaves the
+    // type unknown, not guessed.
+    let rax_set = super::return_uses::writes_dedicated_result(ir);
     let (status, ty, callers) = if unread {
         let registers = if shown { "RAX, RDX or XMM0" } else { "XMM0" };
         // The loader ignores what the functions of its lifecycle arrays
@@ -611,16 +619,25 @@ pub(crate) fn classify(
             ),
             _ => format!("no caller reads {registers}"),
         };
-        (ReturnTypeStatus::Inferred, Some("void"), callers)
+        if rax_set {
+            (ReturnTypeStatus::Unknown, None, callers)
+        } else {
+            (ReturnTypeStatus::Inferred, Some("void"), callers)
+        }
     } else if let Some(reads) = reads {
         let (int_read, float_read) = (!reads.integer.is_empty(), !reads.float.is_empty());
         match (int_read, float_read) {
             // RAX shows nothing: only XMM0 may be the result, and no
             // caller reads it or hands it on.
-            (_, false) if !shown && reads.handed_on.is_empty() => (
+            (false, false) if !shown && !rax_set && reads.handed_on.is_empty() => (
                 ReturnTypeStatus::Inferred,
                 Some("void"),
                 "no caller reads XMM0".to_owned(),
+            ),
+            (true, _) if !shown => (
+                ReturnTypeStatus::Unknown,
+                None,
+                sites(reads.integer.len(), "RAX"),
             ),
             (true, false) if shown => (
                 ReturnTypeStatus::Inferred,
@@ -672,6 +689,9 @@ pub(crate) fn classify(
         Double::No if hidden && ty.is_none() => {
             "RAX holds a value the text does not show".to_owned()
         }
+        Double::No if rax_set && !shown && ty.is_none() => {
+            "RAX, written for a return on some path".to_owned()
+        }
         Double::No => String::new(),
         Double::Argument if !shown => match ty {
             Some("double") => "its first double argument unchanged".to_owned(),
@@ -703,7 +723,7 @@ pub(crate) fn classify(
     // shows as what it is (`uint64_t`, the convention's register); one
     // left unknown is marked under the return-types layer
     // (`Claim::marked_if_unknown`).
-    if double == Double::No && !unread && !hidden && pair.is_none() {
+    if double == Double::No && !unread && !hidden && !(rax_set && !shown) && pair.is_none() {
         return Some(Claim {
             stored,
             line: None,

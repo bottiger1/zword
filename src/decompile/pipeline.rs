@@ -3523,6 +3523,7 @@ fn win64_float_returns(
     callees: &dyn CalleeSource,
 ) {
     const NAMED: usize = 3;
+    let rax_written = std::cell::OnceCell::new();
     // A function already partial for a floating-point return it does not
     // show says so at that return.
     if function
@@ -3692,7 +3693,10 @@ fn win64_float_returns(
         } else if values.iter().any(|&(loc, value)| {
             matches!(loc, hir::RetLoc::Integer(var)
                 if summary::returned_value(function, var, value))
-        }) {
+        }) || *rax_written.get_or_init(|| super::return_uses::writes_dedicated_result(ir))
+        {
+            // RAX written for a return alone is a result where some path
+            // leaves another value there too (`return_type::classify`).
             "RAX".to_owned()
         } else {
             "void".to_owned()

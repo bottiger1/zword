@@ -3034,6 +3034,12 @@ fn return_types_the_code_leaves_open_are_not_proven() {
                 "RAX holds a value the text does not show",
             )],
         ),
+        // A path that runs on with RDX as a call left it shows no value,
+        // but RAX is written for the return and both callers read it.
+        (
+            "buy.dll",
+            &[("0x180001000", "unknown", "2 call sites read RAX")],
+        ),
     ];
     for (file, functions) in cases {
         let cold = Cold::new(
@@ -3067,6 +3073,21 @@ fn return_types_the_code_leaves_open_are_not_proven() {
             }
         }
     }
+    // `--readable` makes no guess of a type left unknown: a node its
+    // callers read is never guessed `void` (`void /*~*/`); the header
+    // keeps the unverified mark (`/*?*/`) that a type left unknown has.
+    let cold = Cold::new(
+        "onecall-return-type-proofs-buy-readable",
+        &fs::read(fixtures.join("buy.dll")).unwrap(),
+    );
+    let found = cold.cold("decompile", &["0x180001000", "--readable", "--quiet"]);
+    let text = found["pseudocode"].as_str().unwrap();
+    assert!(
+        !text.contains("/*~*/")
+            && text.contains("// return type: unknown (")
+            && text.contains("\n/*?*/ void sub_180001000("),
+        "{text}"
+    );
     // A result 0 after a call that may leave a double, proven where the
     // image shows no clearing of call-used registers, states what it
     // assumes; a plain `return 0` before the epilogue does not.

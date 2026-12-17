@@ -26,6 +26,7 @@ cp "$here/jmp.c" . && msvc /LD jmp.c /link /noentry /nodefaultlib && cp jmp.dll 
 gcc $L -Wno-return-type -o "$out/noret_gcc.so" "$here/noret.c"
 gcc $F -o "$out/inf_gcc.so" "$here/inf.c"
 cp "$here/ctor.cpp" . && msvc /EHsc /MD /LD ctor.cpp && cp ctor.dll "$out/"
+cp "$here/buy.cpp" . && msvc /EHsc /MD /LD buy.cpp && cp buy.dll "$out/"
 cp "$here/pick.c" "$here/stored.c" . && msvc /LD pick.c /link /noentry /nodefaultlib \
     && msvc /LD stored.c /link /noentry /nodefaultlib pick.lib && cp stored.dll "$out/"
 cp "$here/wrap.c" . && msvc /MD /LD wrap.c && cp wrap.dll "$out/"

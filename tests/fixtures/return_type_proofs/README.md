@@ -27,6 +27,7 @@ proven return type, except the counter-cases at the end.
 | `adjacent.dll` | `vi` | two stores, then `jmp` to the very next address, where the linker placed the leaf `zz_geti` (no `int3` between) | the leaf sets RAX for its own return |
 | `tail.dll` | `vc`, `vd` | `cmp; mov; jg zz_geti; ret`, and stores then `jmp zz_getj` to the very next address | the unnamed leaves, past each function's own code and entered only by its jump, set RAX for their own returns |
 | `hidden_elf.so` (assembled) | `make` | `mov rcx, rdi; ...; call blend; mov rax, rcx; ret` | a result returned in memory, its pointer kept in RCX across a leaf the IR does not summarize: the text shows no value, yet RAX holds one |
+| `buy.dll` (cl `/EHsc /MD /LD`) | 0x180001000 (`bn_buy`) | `call bn_alloc; mov rdx, rax; test rax, rax; jne L; call bn_fail; nop; L: ...; mov rax, rdx; ret` | the failure path runs on with RDX as `bn_fail` left it (only the caller's `__assume(0)` says it does not return), so the text shows no value; yet RAX is written for the return, and both inserts read it: never `void` |
 
 Counter-cases, proven: `k_comp` in `keep_gcc.so` (a double computed for
 the return and kept across `tick`), `l_half` in `flt.dll` (the same under
