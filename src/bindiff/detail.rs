@@ -12,7 +12,10 @@ use serde_json::{Value, json};
 use crate::{function_index::FunctionIndex, image::Image, onecall::hex};
 
 use super::{
-    features::{Decoded, Features, FunctionDecoder, Hash, Isa, Layout, mapped_bytes, string_at},
+    features::{
+        Decoded, Features, FunctionDecoder, Hash, Isa, Layout, mapped_bytes, short_string_at,
+        string_at,
+    },
     matcher::{
         DataMap, DeepKeys, Identity, KeyContext, QUALIFIERS, READ_ONLY_VALUE, Resolver, Target,
         UNPROVEN, combined_tokens, dice, name_hash, observed_name, reference_keys, thunk_import,
@@ -519,6 +522,7 @@ fn references(
             calls.push((key, label));
         } else if let Target::String(_) = target
             && let Some(text) = string_at(side.image, reference.target)
+                .or_else(|| short_string_at(side.image, reference.target))
         {
             strings.push(text);
         }

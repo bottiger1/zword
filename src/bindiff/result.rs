@@ -13,7 +13,7 @@ use crate::{
     store::store_directory,
 };
 
-use super::matcher::{MAX_GROUP_MEMBERS, Outcome, Pair};
+use super::matcher::{self, MAX_GROUP_MEMBERS, Outcome, Pair};
 
 pub(crate) const DIFF_PROFILE: &str = crate::with_fork_revision!("diff-v6");
 const MAGIC: &[u8; 8] = b"ZWDIFF01";
@@ -184,8 +184,11 @@ pub(crate) fn write(root: &Path, id: &str, header: Header, outcome: Outcome) -> 
             }) | u8::from(pair.enters_changed) << 6
                 | u8::from(pair.part) << 7,
             pair.changes,
-            // Sources, and bit 7 for a pair that rests on an assumption.
-            pair.sources | u8::from(pair.assumes) << 7,
+            // Sources, and bits 7 and 6 for a pair that rests on the
+            // symbol size and the text terminator assumptions.
+            pair.sources
+                | u8::from(pair.assumes & matcher::ASSUMED != 0) << 7
+                | u8::from(pair.assumes & matcher::TERMINATED != 0) << 6,
         ]);
         rows.extend_from_slice(&pair.confidence.to_le_bytes());
         rows.extend_from_slice(&pair.similarity.to_le_bytes());
@@ -283,8 +286,16 @@ fn open(loaded: &nav_file::Loaded, id: &str) -> Result<Opened> {
             part: row[9] & 0x80 != 0,
             enters_changed: row[9] & 0x40 != 0,
             changes: row[10],
-            sources: row[11] & 0x7f,
-            assumes: row[11] & 0x80 != 0,
+            sources: row[11] & 0x3f,
+            assumes: if row[11] & 0x80 != 0 {
+                matcher::ASSUMED
+            } else {
+                0
+            } | if row[11] & 0x40 != 0 {
+                matcher::TERMINATED
+            } else {
+                0
+            },
             confidence: u16_at(row, 12),
             similarity: u16_at(row, 14),
         })
@@ -370,7 +381,7 @@ mod tests {
             sources: 0,
             part: false,
             enters_changed: false,
-            assumes: false,
+            assumes: 0,
         }
     }
 

@@ -549,6 +549,100 @@ pub(crate) fn string_at(image: &Image, address: u64) -> Option<String> {
     None
 }
 
+/// Text of 1 to 3 printable ASCII characters and a NUL at `address`: a
+/// string too short for [`string_at`] to tell from other bytes, taken as
+/// one only where every reference takes its address (see
+/// `short_strings`).
+pub(crate) fn short_string_at(image: &Image, address: u64) -> Option<String> {
+    let bytes = image
+        .read_mapped_prefix(address, MIN_STRING_CHARS)
+        .ok()?
+        .bytes;
+    let end = bytes.iter().position(|byte| *byte == 0)?;
+    (end >= 1 && bytes[..end].iter().all(|byte| (0x20..0x7f).contains(byte)))
+        .then(|| String::from_utf8_lossy(&bytes[..end]).into_owned())
+}
+
+/// Data targets that read as no string but hold 1 to 3 characters of
+/// text and a NUL, where code only ever takes their address (`lea`) and
+/// never reads a value of some width there: strings, as `string_at`'s
+/// are. Read-only bytes alone (a place in writable data is keyed by where
+/// it lies), never code, and never bytes that may hold an address (see
+/// [`may_hold_address`]): an address whose low bytes happen to read as a
+/// character and a NUL is a pointer, not text.
+fn short_strings(
+    image: &Image,
+    layout: &Layout,
+    references: &[&[u8]],
+    targets: &mut HashMap<u64, Option<u64>>,
+) {
+    let read_only = ReadOnly::new(image);
+    let relro = image.elf_relro_range();
+    let mut taken: HashMap<u64, bool> = HashMap::new();
+    for row in references
+        .iter()
+        .flat_map(|rows| (0..rows.len() / REF_BYTES).map(|at| &rows[at * REF_BYTES..][..REF_BYTES]))
+    {
+        if RefKind::from_u32(u32_at(row, 12) & 0xff) != Some(RefKind::Data) {
+            continue;
+        }
+        let only_taken = taken.entry(u64_at(row, 0)).or_insert(true);
+        *only_taken &= (u32_at(row, 12) >> 8) as u8 == 0;
+    }
+    for (address, only_taken) in taken {
+        if only_taken
+            && targets.get(&address) == Some(&None)
+            && read_only.end_of(address).is_some()
+            && !image.is_executable_address(address)
+            && let Some(text) = short_string_at(image, address)
+            && !may_hold_address(
+                image,
+                layout,
+                relro.as_ref(),
+                address,
+                text.len() as u64 + 1,
+            )
+        {
+            targets.insert(address, Some(string_hash(&text).max(1)));
+        }
+    }
+}
+
+/// Whether the `length` bytes at `address` may be, or be part of, an
+/// address the image holds: they lie where an ELF image keeps the
+/// pointers its loader relocates (`PT_GNU_RELRO`), or a 4- or 8-byte word
+/// they overlap holds a mapped address in a field that is patched by a
+/// base relocation (or in any field, where the image lists none).
+fn may_hold_address(
+    image: &Image,
+    layout: &Layout,
+    relro: Option<&std::ops::Range<u64>>,
+    address: u64,
+    length: u64,
+) -> bool {
+    let Some(end) = address.checked_add(length) else {
+        return true;
+    };
+    if relro.is_some_and(|relro| relro.start < end && address < relro.end) {
+        return true;
+    }
+    [4u64, 8].into_iter().any(|width| {
+        let mut slot = address & !(width - 1);
+        while slot < end {
+            let bytes = mapped_bytes(image, slot, slot.saturating_add(width));
+            if bytes.len() as u64 == width {
+                let mut word = [0u8; 8];
+                word[..width as usize].copy_from_slice(&bytes);
+                if layout.address_in_field(u64::from_le_bytes(word), Some(slot)) {
+                    return true;
+                }
+            }
+            slot = slot.saturating_add(width);
+        }
+        false
+    })
+}
+
 pub(crate) fn string_hash(text: &str) -> u64 {
     let mut hash = Hash::new(b'T');
     hash.bytes(text.as_bytes());
@@ -1696,6 +1790,9 @@ pub(crate) struct Place {
     /// `content`, and two places whose open extents differ are not proven
     /// to hold the same (see `KeyContext::place`). Zero otherwise.
     pub open: u64,
+    /// The content is text up to its NUL: whole on the assumption that
+    /// code reads text only up to its terminator.
+    pub text: bool,
 }
 
 impl Features {
@@ -1897,6 +1994,7 @@ fn open(loaded: nav_file::Loaded, binary_id: &str, function_index_id: &str) -> R
             writable: u32_at(row, 24) & 2 != 0,
             whole: u32_at(row, 24) & 4 != 0,
             sized: u32_at(row, 24) & 8 != 0,
+            text: u32_at(row, 24) & 16 != 0,
             width: u32_at(row, 28) as u8,
             open: u64_at(row, 32),
         })
@@ -2239,6 +2337,12 @@ pub(crate) fn build(
         }
     }
     let (pieces, piece_references) = piece_rows(image, &mut decoder, &tables, &mut targets);
+    short_strings(
+        image,
+        &decoder.layout,
+        &[&tables.references, &piece_references],
+        &mut targets,
+    );
     let strings = string_rows(&targets, false);
     coverage.strings = strings.len() / STRING_BYTES;
     let (places, pointers, vtables, vtable_slots) = place_rows(
@@ -3079,6 +3183,7 @@ fn place_rows(
         let mut whole = true;
         let mut sized = false;
         let mut open = 0u64;
+        let mut is_text = false;
         if let Some((offset, tls)) = thread_local {
             // Each thread's copy starts as the template: its initial bytes
             // (`.tdata`), then zeros (`.tbss`), up to the next place.
@@ -3142,6 +3247,7 @@ fn place_rows(
             pointers.extend_from_slice(&table.to_le_bytes());
             pointees.push(table);
         } else if let Some(text) = text {
+            is_text = true;
             hash.byte(b'S');
             hash.u64(string_hash(&text));
         } else if let Some((material, functions)) =
@@ -3269,7 +3375,8 @@ fn place_rows(
         let flags = u32::from(jump.is_some())
             | u32::from(writable) << 1
             | u32::from(whole) << 2
-            | u32::from(sized) << 3;
+            | u32::from(sized) << 3
+            | u32::from(is_text) << 4;
         row.extend_from_slice(&flags.to_le_bytes());
         row.extend_from_slice(&u32::from(width).to_le_bytes());
         row.extend_from_slice(&open.to_le_bytes());

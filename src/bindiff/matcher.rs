@@ -146,9 +146,10 @@ pub(crate) struct Pair {
     /// reaches read that way too): the pair is not proven the same, though
     /// its own code and parts are (`may_enter_changed_part`).
     pub enters_changed: bool,
-    /// The pair is identical or the same code on the assumption that code
-    /// reads an object within its data symbol's size (see [`ASSUMED`]).
-    pub assumes: bool,
+    /// The assumptions the pair is identical or the same code on, as the
+    /// key qualifiers that carry them ([`ASSUMED`], [`TERMINATED`]); zero
+    /// for none.
+    pub assumes: u8,
 }
 
 #[derive(Debug, Default)]
@@ -962,11 +963,34 @@ pub(crate) const UNPROVEN: u8 = 0x80;
 /// assumption, which the pair then states.
 pub(crate) const ASSUMED: u8 = 0x40;
 
+/// Set on the tag of a reference key that is, or whose place points to,
+/// text compared up to its NUL: an equal key holds on the assumption that
+/// code reads text only up to its terminator, which the pair then states.
+pub(crate) const TERMINATED: u8 = 0x20;
+
+/// The qualifiers that carry an assumption.
+pub(crate) const ASSUMPTIONS: u8 = ASSUMED | TERMINATED;
+
 /// The tag bits that qualify a key rather than say what it names.
-pub(crate) const QUALIFIERS: u8 = UNPROVEN | ASSUMED;
+pub(crate) const QUALIFIERS: u8 = UNPROVEN | ASSUMPTIONS;
 
 /// The assumption a pair rests on when a key carries [`ASSUMED`].
 pub(crate) const SYMBOL_SIZE_ASSUMPTION: &str = "objects are read within their symbol size";
+
+/// The assumption a pair rests on when a key carries [`TERMINATED`].
+pub(crate) const TERMINATOR_ASSUMPTION: &str = "text is read up to its terminator";
+
+/// The assumptions the qualifiers `bits` carry, each once.
+pub(crate) fn assumptions(bits: u8) -> Vec<&'static str> {
+    [
+        (ASSUMED, SYMBOL_SIZE_ASSUMPTION),
+        (TERMINATED, TERMINATOR_ASSUMPTION),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| bits & bit != 0)
+    .map(|(_, text)| text)
+    .collect()
+}
 
 /// The tag of a read-only place that holds no pointer: a constant the code
 /// reads from memory (a float, a mask, a table of numbers), which compares
@@ -1237,7 +1261,7 @@ impl KeyContext<'_, '_> {
             .map(|(identity, reference)| match *identity {
                 Identity::Function(ordinal) => self.function(ordinal, level),
                 Identity::Import(name) => (3, name),
-                Identity::String(text) => (4, text),
+                Identity::String(text) => (4 | TERMINATED, text),
                 Identity::Other if matches!(reference.kind, RefKind::Call | RefKind::Jump) => {
                     let next = code.len() as u64;
                     let order = *code.entry(reference.target).or_insert(next);
@@ -1321,7 +1345,9 @@ impl KeyContext<'_, '_> {
                 }
             }
         };
-        let mut tag = if initial.sized { tag | ASSUMED } else { tag };
+        let mut tag = tag
+            | if initial.sized { ASSUMED } else { 0 }
+            | if initial.text { TERMINATED } else { 0 };
         let mut hash = Hash::new(b'R');
         hash.u64(key);
         hash.u64(initial.content);
@@ -1356,7 +1382,7 @@ impl KeyContext<'_, '_> {
                 key => key,
             },
             Target::Import(name) => (3, self.resolver.import_hash(name, RefKind::Data, target)),
-            Target::String(hash) => (4, hash),
+            Target::String(hash) => (4 | TERMINATED, hash),
             Target::Other => self.place(target, None, 1, level),
         }
     }
@@ -1434,9 +1460,9 @@ pub(crate) struct CodeKeys<'k, 'a> {
     functions_by_name: HashMap<&'a str, Option<u32>>,
     /// How many places the tables give each data name.
     data_name_count: HashMap<u64, u32>,
-    /// Whether the last [`CodeKeys::key`] compared a place whole only by
-    /// its data symbol's size (see [`SYMBOL_SIZE_ASSUMPTION`]).
-    assumed: std::cell::Cell<bool>,
+    /// The assumptions the last [`CodeKeys::key`] rests on, as key
+    /// qualifiers (see [`assumptions`]).
+    assumed: std::cell::Cell<u8>,
 }
 
 impl<'k, 'a> CodeKeys<'k, 'a> {
@@ -1450,13 +1476,13 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
             resolver,
             functions_by_name,
             data_name_count,
-            assumed: std::cell::Cell::new(false),
+            assumed: std::cell::Cell::new(0),
         }
     }
 
-    /// Whether the last [`CodeKeys::key`] rests on the assumption that
-    /// code reads an object within its data symbol's size.
-    pub fn assumed(&self) -> bool {
+    /// The assumptions the last [`CodeKeys::key`] rests on, as key
+    /// qualifiers (see [`assumptions`]).
+    pub fn assumed(&self) -> u8 {
         self.assumed.get()
     }
 
@@ -1517,12 +1543,18 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
         (self.data_name_count.get(&name) == Some(&1)).then_some(key)
     }
 
+    /// Note the assumptions comparing `place` whole rests on.
+    fn assume(&self, place: &super::features::Place) {
+        let bits = if place.sized { ASSUMED } else { 0 } | if place.text { TERMINATED } else { 0 };
+        self.assumed.set(self.assumed.get() | bits);
+    }
+
     /// A place by its bytes and, for each pointer it holds, what that
     /// names in every build alike: a function as a callee, an import, a
     /// string, a named place with no pointers, or read-only bytes with no
     /// pointer.
     fn place(&self, place: &super::features::Place) -> Option<u64> {
-        self.assumed.set(self.assumed.get() | place.sized);
+        self.assume(place);
         let resolver = self.resolver;
         let features = resolver.features;
         let mut key = Hash::new(b'p');
@@ -1534,7 +1566,10 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
             key.u64(match resolver.target(RefKind::Data, *pointee, 0) {
                 Target::Function(callee) => self.callee(callee)?,
                 Target::Import(name) => self.import(RefKind::Data, *pointee, name),
-                Target::String(content) => content,
+                Target::String(content) => {
+                    self.assumed.set(self.assumed.get() | TERMINATED);
+                    content
+                }
                 Target::Other => match resolver.place(*pointee, None, true) {
                     PlaceKind::Named(name, initial) => {
                         let mut named = Hash::new(b'n');
@@ -1549,7 +1584,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
                         named.finish()
                     }
                     PlaceKind::ReadOnly(inner) if inner.pointer_count == 0 && inner.whole => {
-                        self.assumed.set(self.assumed.get() | inner.sized);
+                        self.assume(inner);
                         inner.content
                     }
                     _ => return None,
@@ -1570,7 +1605,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
     /// code that starts no function, a plain place, a pointer to one of
     /// these): such code is never taken to be the same.
     pub fn key(&self, ordinal: u32) -> Option<u64> {
-        self.assumed.set(false);
+        self.assumed.set(0);
         let resolver = self.resolver;
         let features = resolver.features;
         let function = features.functions.get(ordinal as usize)?;
@@ -1591,7 +1626,10 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
             let key = match resolver.target(reference.kind, reference.target, reference.width) {
                 Target::Function(callee) => self.callee(callee)?,
                 Target::Import(name) => self.import(reference.kind, reference.target, name),
-                Target::String(content) => content,
+                Target::String(content) => {
+                    self.assumed.set(self.assumed.get() | TERMINATED);
+                    content
+                }
                 Target::Other if reference.kind.is_transfer() => return None,
                 Target::Other => {
                     match resolver.place(reference.target, Some(reference.width), true) {
@@ -2132,7 +2170,7 @@ impl Matching<'_, '_> {
             sources,
             part: false,
             enters_changed: false,
-            assumes: false,
+            assumes: 0,
         });
     }
 
@@ -3248,7 +3286,7 @@ fn compare_parts(
             let mut unproven_bits = 0;
             // A part or code held elsewhere the same on the assumption of
             // `Pair::assumes`: so is this pair.
-            let mut assumes = false;
+            let mut assumes = 0;
             // Code it runs in the middle of another function: the keys
             // put it at the same offset of the paired function; that pair
             // must not differ, or this one may run changed code.
@@ -3323,8 +3361,8 @@ fn compare_parts(
                 pair.unproven = unproven_bits;
                 moved = true;
             }
-            if !differs && assumes && !pair.assumes && (pair.identical || pair.same_code) {
-                pair.assumes = true;
+            if !differs && assumes & !pair.assumes != 0 && (pair.identical || pair.same_code) {
+                pair.assumes |= assumes;
                 moved = true;
             }
         }
@@ -3433,13 +3471,13 @@ fn classify(
                 match kind {
                     change::CALL_TARGETS => reference.kind.is_transfer() && !part(),
                     change::PART => reference.kind.is_transfer() && part(),
-                    change::STRINGS => !reference.kind.is_transfer() && key.0 == 4,
+                    change::STRINGS => !reference.kind.is_transfer() && key.0 & !QUALIFIERS == 4,
                     change::CONSTANTS => {
                         !reference.kind.is_transfer() && key.0 & !QUALIFIERS == READ_ONLY_VALUE
                     }
                     _ => {
                         !reference.kind.is_transfer()
-                            && key.0 != 4
+                            && key.0 & !QUALIFIERS != 4
                             && key.0 & !QUALIFIERS != READ_ONLY_VALUE
                     }
                 }
@@ -3476,7 +3514,7 @@ fn classify(
                 change::CALL_TARGETS => {
                     reference.kind.is_transfer() && !to_part(side, ordinal, reference, **identity)
                 }
-                _ => !reference.kind.is_transfer() && key.0 == 4,
+                _ => !reference.kind.is_transfer() && key.0 & !QUALIFIERS == 4,
             })
             .map(|((_, key), _)| *key)
             .collect::<Vec<_>>()
@@ -3490,7 +3528,7 @@ fn classify(
         changes |= change::CONSTANTS;
     }
     pair.identical = left == right && changes & !change::SIZE == 0;
-    pair.assumes = false;
+    pair.assumes = 0;
     if pair.identical {
         // The same code, but a reference names what the mapping does not
         // place: the references are not proven to correspond.
@@ -3513,7 +3551,7 @@ fn classify(
         pair.assumes = old_keys
             .iter()
             .chain(&new_keys)
-            .any(|key| key.0 & ASSUMED != 0);
+            .fold(0, |bits, key| bits | key.0 & ASSUMPTIONS);
         if bits != 0 {
             pair.identical = false;
             pair.same_code = true;

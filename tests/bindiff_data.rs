@@ -1186,6 +1186,72 @@ fn a_switch_table_is_the_same_only_through_every_entry_its_range_check_admits() 
 }
 
 #[test]
+fn text_whose_address_is_taken_compares_up_to_its_terminator_and_says_so() {
+    // f_short and f_long pass the same text in both builds, "ok" and
+    // "hello"; f_word passes other text in the edit; f_pick indexes four
+    // bytes that start as one character of text, and the edit changes a
+    // byte after its NUL. Text is compared up to its NUL, which is all
+    // of it only if code reads no further: each row resting on text says
+    // so, f_pick's too, whose change past the NUL is not seen.
+    const TERMINATOR: &str = "text is read up to its terminator";
+    for suffix in ["", "_n"] {
+        let scratch = Scratch::new(&format!("bindiff-data-short-text{suffix}"));
+        let store = scratch.0.join("store");
+        let (one, two) = (
+            fixture(&format!("short_text_base{suffix}.so")),
+            fixture(&format!("short_text_edit{suffix}.so")),
+        );
+        let view = |view: &str| -> Vec<Value> {
+            let answer = zword(
+                &store,
+                &["diff", &one, &two, "--view", view, "--limit", "256"],
+            );
+            answer["rows"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{answer}"))
+                .clone()
+        };
+        let identical = view("identical");
+        let row = |rows: &[Value], name: &str| {
+            rows.iter().find(|row| row["old"]["name"] == name).cloned()
+        };
+        for name in ["f_short", "f_long"] {
+            let found = row(&identical, name).unwrap_or_else(|| panic!("{name}: {identical:?}"));
+            assert_eq!(found["assumes"], serde_json::json!([TERMINATOR]), "{found}");
+        }
+        let changed = view("changed");
+        assert!(row(&changed, "f_word").is_some(), "{changed:?}");
+        if row(&changed, "f_pick").is_none() {
+            let found = row(&identical, "f_pick")
+                .or_else(|| row(&view("same_code"), "f_pick"))
+                .unwrap_or_else(|| panic!("f_pick: no row"));
+            assert_eq!(found["assumes"], serde_json::json!([TERMINATOR]), "{found}");
+        }
+    }
+}
+
+#[test]
+fn an_address_whose_low_bytes_read_as_text_is_a_pointer_not_text() {
+    // pt_take only takes the address of pt_table, a read-only table that
+    // holds pt_target's address with no relocation to say so (a
+    // position-dependent executable). In the base pt_target lies at
+    // 0x410050, whose bytes read as "P" and a NUL; in the edit it lies at
+    // 0x410080. Only pt_target moved: pt_take's table points to the same
+    // function, and no text changed.
+    let scratch = Scratch::new("bindiff-data-ptr-text");
+    let store = scratch.0.join("store");
+    let (old, new) = (fixture("ptr_text_base.elf"), fixture("ptr_text_edit.elf"));
+    let names = symbols(&old);
+    let changed = rows(&store, &old, &new, "changed", &[], &names);
+    assert!(!changed.contains_key("pt_take"), "{changed:?}");
+    let identical = rows(&store, &old, &new, "identical", &[], &names);
+    assert!(
+        identical.contains_key("pt_take") && identical.contains_key("pt_target"),
+        "{identical:?}"
+    );
+}
+
+#[test]
 fn a_symbol_s_size_bounds_no_object_of_a_linker_set_and_is_a_stated_assumption() {
     // rule_val walks the linker set "rules" from its start, where the
     // first rule's symbol is one rule's size; the edit changes the second
@@ -3836,9 +3902,8 @@ fn a_part_one_build_folds_and_the_other_leaves_alone_is_compared_by_its_code() {
     // builds, and the part's own row pairs with the folded part as
     // unchanged (a part pair, which the lists leave to its owner, where
     // both builds fold it). Only ig_run's blocks change. The part passes
-    // "neg", three characters, which read as no string: a place nothing
-    // bounds, so ig_owner (and the part's own row) is the same code, not
-    // identical.
+    // "neg", three characters of text whose address alone is taken: ig_owner
+    // is identical on the assumption that text is read up to its NUL.
     let names = symbols(&tail_wrap("igoto_base_n.so"));
     for stem in ["igoto", "igoto_n"] {
         let suffix = if stem == "igoto" { "" } else { "_n" };
@@ -3851,8 +3916,13 @@ fn a_part_one_build_folds_and_the_other_leaves_alone_is_compared_by_its_code() {
                 && changed.contains_key("ig_run.cold"),
             "{stem}: {changed:?}"
         );
+        let identical = rows(&store, &old, &new, "identical", &[], &names);
+        assert!(identical.contains_key("ig_owner"), "{stem}: {identical:?}");
         let same = rows(&store, &old, &new, "same_code", &[], &names);
-        assert!(same.contains_key("ig_owner"), "{stem}: {same:?}");
+        assert!(
+            !same.contains_key("ig_owner") && !same.contains_key("ig_owner.cold"),
+            "{stem}: {same:?}"
+        );
     }
 }
 
@@ -3863,7 +3933,8 @@ fn a_part_one_build_folds_passes_its_stated_assumption_to_its_owner() {
     // As above, ig_owner.cold is a row of its own in the base build and
     // folds into ig_owner in the edit. It now also indexes ig_w, a table
     // in .rodata whose extent only its symbol's size gives: the part is
-    // the same on that assumption, and so is ig_owner, whose row says so.
+    // the same on that assumption, and so is ig_owner, whose row says so
+    // (beside the assumption the text it passes is read up to its NUL).
     let answer = zword(
         &store,
         &[
@@ -3885,7 +3956,10 @@ fn a_part_one_build_folds_passes_its_stated_assumption_to_its_owner() {
         .unwrap_or_else(|| panic!("{answer}"));
     assert_eq!(
         owner["assumes"],
-        serde_json::json!(["objects are read within their symbol size"]),
+        serde_json::json!([
+            "objects are read within their symbol size",
+            "text is read up to its terminator"
+        ]),
         "{owner}"
     );
 }

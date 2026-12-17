@@ -488,3 +488,15 @@ for e in 1 2; do
     $O/uq_${e}_1.o $O/uq_${e}_2.o $O/uq_${e}_3.o \
     $O/uq_${e}_4.o $O/uq_${e}_5.o $O/uq_${e}_6.o
 done
+# short_text.c: text the code takes the address of, stripped and not.
+for e in base edit; do
+  def=; [ $e = edit ] && def=-DEDIT
+  gcc $F $def -o short_text_${e}_n.so short_text.c
+  strip --strip-all -o short_text_$e.so short_text_${e}_n.so
+done
+# ptr_text.c: a position-dependent executable whose read-only table of
+# function pointers reads, in the base, as a character and a NUL; the
+# edit only moves the function it points to.
+P="-O2 -fno-pic -no-pie -static -nostdlib -g0 -fno-stack-protector -fcf-protection=none -Wl,--build-id=none -Wl,-e,pt_take"
+gcc $P -Wl,--section-start=.pt_fn=0x410050 -o ptr_text_base.elf ptr_text.c
+gcc $P -Wl,--section-start=.pt_fn=0x410080 -o ptr_text_edit.elf ptr_text.c
