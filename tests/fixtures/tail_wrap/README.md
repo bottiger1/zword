@@ -51,6 +51,13 @@ its signature, whose first two bytes read as a `jbe` into
 `sa_disp.cold`, the part gcc moves `sa_disp`'s rare switch cases to and
 which only `sa_disp`'s jump table enters. EDIT changes one rare case.
 
+`igoto.c` (gcc 13.3, `-O2 -fPIC -shared`, its default CET on) builds
+`igoto_*.so`: `ig_run` dispatches with a computed goto, and gcc moves its
+rare op blocks to `ig_run.cold`, right after `ig_owner.cold`. Only the
+goto enters them. In the base build, bytes of their `mov $KEY,%edi` read
+as a short jump into `ig_owner.cold`. EDIT changes KEY to bytes that read
+as no jump. `ig_owner` and its part are the same bytes in both builds.
+
 The `*_gcc_*.so` builds are the `*_gcc_*_n.so` builds stripped of the
 symbol table: the same layout, with only the exported functions named.
 Each output is reproducible.
@@ -85,6 +92,10 @@ Each output is reproducible.
 | sanf_edit.so | 4e1f3b7e023a6bae158544e57135b60abc878146fe30105ea1df9e9aa49569a1 |
 | sanf_base_n.so | 7d7750c3c2c505cb073360213013f49eaa24de2852e0f08e96db27d2c22a536b |
 | sanf_edit_n.so | 6458bb3b2374ad62fbf05d868ca4c08c9288584a5f6a4f176b1f66e7d83b5268 |
+| igoto_base.so | 645aef37b8c7b94ebb9bb6266b05651774226ed6202db159361a225bd68204e2 |
+| igoto_edit.so | 1a1f43efcdb688eedbe768ec92d6e6f6856bcc35d6a2721e31443f22bd62072e |
+| igoto_base_n.so | fa82e2ae01ae2b04a41bf49257bb35bf7db9f85a1f26ee6e15dff86457a7dcee |
+| igoto_edit_n.so | cb9dbb9e856509d6e72f03e428b218b4023b0f5fd3d119fc27f278f30663dfd7 |
 
 Addresses (base):
 

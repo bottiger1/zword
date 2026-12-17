@@ -138,6 +138,11 @@ pub(crate) struct Pair {
     /// what differs in it is the owner pair's `cold_part`, so the lists
     /// show the owner alone.
     pub part: bool,
+    /// The function's code jumps or calls into the middle of another
+    /// function whose pair differs (see [`Side::within`]; bytes no decoding
+    /// reaches read that way too): the pair is not proven the same, though
+    /// its own code and parts are (`may_enter_changed_part`).
+    pub enters_changed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1635,6 +1640,7 @@ impl Matching<'_, '_> {
             changes: 0,
             sources,
             part: false,
+            enters_changed: false,
         });
     }
 
@@ -2496,25 +2502,30 @@ fn compare_parts(
                 continue;
             }
             let mut differs = false;
+            let mut enters_changed = false;
             let mut kinds = 0;
             let mut unproven_bits = 0;
             // Code it runs in the middle of another function: the keys
             // put it at the same offset of the paired function; that pair
-            // must not differ.
+            // must not differ, or this one may run changed code.
             for holder in &old.within[o as usize] {
                 if let Some(index) = old_pair[*holder as usize] {
                     let holder_pair = &pairs[index as usize];
                     if !(holder_pair.identical || holder_pair.same_code) {
-                        differs = true;
+                        enters_changed = true;
                     } else if holder_pair.same_code {
                         unproven_bits |= holder_pair.unproven | unproven::CALLS;
                     }
                 }
             }
+            // A part of one side's function that the other side leaves a
+            // row of its own (its owner not proven there) is still the
+            // function's code: its pair says whether it differs.
             for part in &old.parts[o as usize] {
                 if let Some(index) = old_pair[*part as usize] {
                     let part_pair = &pairs[index as usize];
-                    if new.part_of[part_pair.new as usize] != Some(n) {
+                    let counterpart = new.part_of[part_pair.new as usize];
+                    if counterpart.is_some_and(|owner| owner != n) {
                         differs = true;
                     } else if !(part_pair.identical || part_pair.same_code) {
                         differs = true;
@@ -2525,10 +2536,23 @@ fn compare_parts(
                 }
             }
             for part in &new.parts[n as usize] {
-                if let Some(index) = new_pair[*part as usize]
-                    && old.part_of[pairs[index as usize].old as usize] != Some(o)
-                {
-                    differs = true;
+                if let Some(index) = new_pair[*part as usize] {
+                    let part_pair = &pairs[index as usize];
+                    match old.part_of[part_pair.old as usize] {
+                        Some(owner) if owner != o => differs = true,
+                        Some(_) => {}
+                        // Its own row in the old build: compared here,
+                        // as the old loop compares a part the new build
+                        // leaves alone.
+                        None if !(part_pair.identical || part_pair.same_code) => {
+                            differs = true;
+                            kinds |= part_pair.changes;
+                        }
+                        None if part_pair.same_code => {
+                            unproven_bits |= part_pair.unproven | unproven::CALLS;
+                        }
+                        None => {}
+                    }
                 }
             }
             let pair = &mut pairs[at];
@@ -2539,7 +2563,14 @@ fn compare_parts(
                 pair.unproven = 0;
                 pair.similarity = pair.similarity.min(999);
                 moved = true;
-            } else if !differs && unproven_bits != 0 && pair.identical {
+            } else if !differs && enters_changed && !pair.enters_changed {
+                pair.enters_changed = true;
+                pair.identical = false;
+                pair.same_code = false;
+                pair.unproven = 0;
+                pair.similarity = pair.similarity.min(999);
+                moved = true;
+            } else if !differs && !enters_changed && unproven_bits != 0 && pair.identical {
                 pair.identical = false;
                 pair.same_code = true;
                 pair.unproven = unproven_bits;
@@ -2610,6 +2641,30 @@ fn classify(
     } else if old.features.strict_of(of) != new.features.strict_of(nf) {
         changes |= change::OPERANDS;
     }
+    // The parts of either side's function, by pair: a transfer to one is
+    // to the function's own code on both sides, though one side may leave
+    // the part a row of its own (its owner not proven there).
+    let own_parts: Vec<u32> = old.parts[pair.old as usize]
+        .iter()
+        .filter_map(|part| old_of(*part))
+        .chain(
+            new.parts[pair.new as usize]
+                .iter()
+                .filter_map(|part| new_of(*part)),
+        )
+        .collect();
+    let to_part = |side: &Side<'_>, ordinal: u32, reference: &Reference, identity: Identity| {
+        let pair_of = |callee: u32| {
+            if std::ptr::eq(side, old) {
+                old_of(callee)
+            } else {
+                new_of(callee)
+            }
+        };
+        side.goes_to_part(ordinal, reference, identity)
+            || matches!(identity, Identity::Function(callee)
+                if pair_of(callee).is_some_and(|at| own_parts.contains(&at)))
+    };
     // Calls and strings compare as sets; other data and parts of the
     // function's own code in reference order.
     let select = |side: &Side<'_>, ordinal: u32, keys: &[(u8, u64)], kind: u8| {
@@ -2621,7 +2676,7 @@ fn classify(
             .zip(keys)
             .zip(side.identities(ordinal))
             .filter(|((reference, key), identity)| {
-                let part = || side.goes_to_part(ordinal, reference, **identity);
+                let part = || to_part(side, ordinal, reference, **identity);
                 match kind {
                     change::CALL_TARGETS => reference.kind.is_transfer() && !part(),
                     change::PART => reference.kind.is_transfer() && part(),
@@ -2666,8 +2721,7 @@ fn classify(
             .zip(side.identities(ordinal))
             .filter(|((reference, key), identity)| match kind {
                 change::CALL_TARGETS => {
-                    reference.kind.is_transfer()
-                        && !side.goes_to_part(ordinal, reference, **identity)
+                    reference.kind.is_transfer() && !to_part(side, ordinal, reference, **identity)
                 }
                 _ => !reference.kind.is_transfer() && key.0 == 4,
             })

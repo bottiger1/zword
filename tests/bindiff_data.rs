@@ -1068,15 +1068,16 @@ fn a_function_whose_cold_part_changes_is_changed() {
         let names = symbols(&old);
         // Stripped, t_cold.cold follows t_cold and the index gives it to
         // t_cold's extent: its own instructions change. t_coldb's block
-        // falls in u_rare's extent: code it runs in another function.
+        // falls in u_rare's extent: code it jumps into in another function,
+        // which the pairing does not show it reaches.
         for (edit, function, stripped, kind) in [
             ("cold", "t_cold", "", "cold_part"),
             ("coldb", "t_coldb", "", "cold_part"),
             ("cold", "t_cold", "_s", "instructions"),
-            ("coldb", "t_coldb", "_s", "cold_part"),
+            ("coldb", "t_coldb", "_s", "may_enter_changed_part"),
             // Only an immediate of the bare block changes.
             ("coldi", "t_coldb", "", "cold_part"),
-            ("coldi", "t_coldb", "_s", "cold_part"),
+            ("coldi", "t_coldb", "_s", "may_enter_changed_part"),
         ] {
             let old = fixture(&format!("places_{optimisation}_base{stripped}.elf"));
             let new = fixture(&format!("places_{optimisation}_{edit}{stripped}.elf"));
@@ -3000,7 +3001,7 @@ fn a_part_only_a_jump_table_enters_is_its_function_s_only_when_the_table_is_prov
     // no decoding from the part's start reaches jumps back within the
     // part: it is sj_mid's. The edit changes only the four blocks.
     let names = symbols(&tail_wrap("sanjt_base_n.so"));
-    let cold_part = vec!["cold_part".to_string()];
+    let may_enter = vec!["may_enter_changed_part".to_string()];
     for stem in ["sanjt", "sanjt_n"] {
         let suffix = if stem == "sanjt" { "" } else { "_n" };
         let old = tail_wrap(&format!("sanjt_base{suffix}.so"));
@@ -3031,7 +3032,7 @@ fn a_part_only_a_jump_table_enters_is_its_function_s_only_when_the_table_is_prov
         );
         assert_eq!(
             changed.get("sj_san"),
-            Some(&cold_part),
+            Some(&may_enter),
             "{stem}: {changed:?}"
         );
         let identical = rows(&store, &old, &new, "identical", &[], &names);
@@ -3049,6 +3050,40 @@ fn a_part_only_a_jump_table_enters_is_its_function_s_only_when_the_table_is_prov
 }
 
 #[test]
+fn a_part_one_build_folds_and_the_other_leaves_alone_is_compared_by_its_code() {
+    let scratch = Scratch::new("bindiff-tail-wrap-igoto");
+    let store = scratch.0.join("store");
+    // ig_run's rare blocks, which only its computed goto enters, sit in
+    // ig_run.cold right after ig_owner.cold. In the base build, bytes of
+    // those blocks read as a jump into ig_owner.cold, so that part has no
+    // owner there and is a row of its own; in the edit they do not, and it
+    // folds into ig_owner. ig_owner and its part are the same code in both
+    // builds: the pair is identical, and the part's own row pairs with
+    // the folded part as unchanged (a part pair, which the lists leave to
+    // its owner, where both builds fold it). Only ig_run's blocks change.
+    let names = symbols(&tail_wrap("igoto_base_n.so"));
+    for stem in ["igoto", "igoto_n"] {
+        let suffix = if stem == "igoto" { "" } else { "_n" };
+        let old = tail_wrap(&format!("igoto_base{suffix}.so"));
+        let new = tail_wrap(&format!("igoto_edit{suffix}.so"));
+        let changed = rows(&store, &old, &new, "changed", &[], &names);
+        assert!(
+            !changed.contains_key("ig_owner")
+                && !changed.contains_key("ig_owner.cold")
+                && changed.contains_key("ig_run.cold"),
+            "{stem}: {changed:?}"
+        );
+        let identical = rows(&store, &old, &new, "identical", &[], &names);
+        assert!(identical.contains_key("ig_owner"), "{stem}: {identical:?}");
+        let same = rows(&store, &old, &new, "same_code", &[], &names);
+        assert!(
+            !same.contains_key("ig_owner") && !same.contains_key("ig_owner.cold"),
+            "{stem}: {same:?}"
+        );
+    }
+}
+
+#[test]
 fn bytes_a_sanitizer_puts_before_a_function_s_code_make_a_part_no_one_s() {
     let scratch = Scratch::new("bindiff-tail-wrap-sanf");
     let store = scratch.0.join("store");
@@ -3058,7 +3093,7 @@ fn bytes_a_sanitizer_puts_before_a_function_s_code_make_a_part_no_one_s() {
     // owner: it stays a row of its own, and sa_c, whose bytes may enter
     // it, is not proven the same. The edit changes a case in the part.
     let names = symbols(&tail_wrap("sanf_base_n.so"));
-    let cold_part = vec!["cold_part".to_string()];
+    let may_enter = vec!["may_enter_changed_part".to_string()];
     for stem in ["sanf", "sanf_n"] {
         let suffix = if stem == "sanf" { "" } else { "_n" };
         let old = tail_wrap(&format!("sanf_base{suffix}.so"));
@@ -3068,7 +3103,7 @@ fn bytes_a_sanitizer_puts_before_a_function_s_code_make_a_part_no_one_s() {
             changed.contains_key("sa_disp.cold") && !changed.contains_key("sa_disp"),
             "{stem}: {changed:?}"
         );
-        assert_eq!(changed.get("sa_c"), Some(&cold_part), "{stem}: {changed:?}");
+        assert_eq!(changed.get("sa_c"), Some(&may_enter), "{stem}: {changed:?}");
         let identical = rows(&store, &old, &new, "identical", &[], &names);
         assert!(identical.contains_key("sa_disp"), "{stem}: {identical:?}");
         let summary = zword(&store, &["diff", &old, &new, "--view", "summary"]);

@@ -1170,7 +1170,10 @@ impl Context<'_> {
             "basis": basis::name(pair.basis),
             "confidence": pair.confidence,
         });
-        let changes = change::names(pair.changes);
+        let mut changes = change::names(pair.changes);
+        if pair.enters_changed {
+            changes.push("may_enter_changed_part");
+        }
         if !changes.is_empty() {
             row["changes"] = json!(changes);
         }

@@ -174,12 +174,15 @@ pub(crate) fn write(root: &Path, id: &str, header: Header, outcome: Outcome) -> 
         rows.extend_from_slice(&[
             pair.basis,
             // Class: 0 changed, 1 identical, 2 same code (with the
-            // unproven kinds from bit 2), and bit 7 for a part pair.
+            // unproven kinds from bit 2), bit 6 for a pair whose code may
+            // enter another function's changed code, and bit 7 for a part
+            // pair.
             (if pair.same_code {
                 2 | pair.unproven << 2
             } else {
                 u8::from(pair.identical)
-            }) | u8::from(pair.part) << 7,
+            }) | u8::from(pair.enters_changed) << 6
+                | u8::from(pair.part) << 7,
             pair.changes,
             pair.sources,
         ]);
@@ -275,8 +278,9 @@ fn open(loaded: &nav_file::Loaded, id: &str) -> Result<Opened> {
             basis: row[8],
             identical: row[9] & 3 == 1,
             same_code: row[9] & 3 == 2,
-            unproven: (row[9] & 0x7f) >> 2,
+            unproven: (row[9] >> 2) & 0xf,
             part: row[9] & 0x80 != 0,
+            enters_changed: row[9] & 0x40 != 0,
             changes: row[10],
             sources: row[11],
             confidence: u16_at(row, 12),
@@ -363,6 +367,7 @@ mod tests {
             changes: 0,
             sources: 0,
             part: false,
+            enters_changed: false,
         }
     }
 
