@@ -191,6 +191,7 @@ mod at {
     pub const LOWER_BOUND: u16 = 0x22;
     pub const UPPER_BOUND: u16 = 0x2f;
     pub const ABSTRACT_ORIGIN: u16 = 0x31;
+    pub const ARTIFICIAL: u16 = 0x34;
     pub const CALLING_CONVENTION: u16 = 0x36;
     pub const COUNT: u16 = 0x37;
     pub const DATA_MEMBER_LOCATION: u16 = 0x38;
@@ -1324,6 +1325,8 @@ struct RawFunc {
     locals: Vec<RawVar>,
     frame_base: FrameBase,
     vars_cut: bool,
+    /// A concrete instance of an abstract origin, or artificial.
+    clone: bool,
 }
 
 enum Bits {
@@ -2305,6 +2308,8 @@ impl<'a, 'l> Ctx<'a, 'l> {
                         let cc = find(attrs, at::CALLING_CONVENTION)
                             .and_then(const_u)
                             .and_then(calling_convention);
+                        let clone = ref_of(attrs, at::ABSTRACT_ORIGIN).is_some()
+                            || has_flag(attrs, at::ARTIFICIAL);
                         self.funcs.push(RawFunc {
                             name,
                             linkage,
@@ -2319,6 +2324,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                             locals: Vec::new(),
                             frame_base: frame_base(&self.rd, attrs),
                             vars_cut: false,
+                            clone,
                         });
                         frame.func = Some(self.funcs.len() - 1);
                         frame.direct = true;
@@ -2997,6 +3003,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 params,
                 locals,
                 external: f.external || ci.external,
+                clone: f.clone,
             });
             out_funcs_hits.push(self.decl_hits.split_off(mark));
         }

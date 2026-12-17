@@ -270,6 +270,15 @@ struct Context<'a> {
     /// The image's own definitions the page's calls through a PLT stub or
     /// GOT slot reach, by the address the call names.
     bound_callees: HashMap<u64, u64>,
+    /// The functions the page names by a symbol of a compiler's copy of a
+    /// function (`f.isra.0`): their prototype is the source function's.
+    clones: HashSet<u64>,
+    /// How many parameters each callee's own text declares: the
+    /// registers it reads.
+    callee_reads: HashMap<u64, usize>,
+    /// The callees an argument or result enumerator was named from whose
+    /// prototype a PDB gives (one name per address, folds not seen).
+    unseen_folds: std::cell::RefCell<BTreeSet<u64>>,
     /// The bytes of each field the struct-types layer's definitions name
     /// (`field_10`); `None` when two structures give one name two widths.
     struct_fields: HashMap<String, Option<(u64, bool)>>,
@@ -607,6 +616,29 @@ pub(crate) fn apply(
             .is_some(),
         member_lookups_cut: 0,
         bound_callees: HashMap::new(),
+        clones: lines
+            .iter()
+            .flat_map(|line| {
+                line.tokens.iter().filter_map(|token| {
+                    let at = token.start as usize;
+                    match (token.kind, token.entity) {
+                        (
+                            TokenKind::Function | TokenKind::Import,
+                            Some(EntityRef::Address { address }),
+                        ) if line
+                            .text
+                            .get(at..at + usize::from(token.len))
+                            .is_some_and(store::clone_symbol) =>
+                        {
+                            Some(address)
+                        }
+                        _ => None,
+                    }
+                })
+            })
+            .collect(),
+        callee_reads: HashMap::new(),
+        unseen_folds: std::cell::RefCell::new(BTreeSet::new()),
         struct_fields: struct_fields(
             definitions
                 .iter()
@@ -761,8 +793,39 @@ pub(crate) fn apply(
                     && !context.bound_callees.contains_key(&address)
                     && flow::Stated::signature(&context, address).is_none()
                     && let Some(definition) = neighbours.bound(address)
+                    && line
+                        .text
+                        .get(token.start as usize..token.start as usize + usize::from(token.len))
+                        .is_some_and(|symbol| context.names_definition(symbol, definition))
                 {
                     context.bound_callees.insert(address, definition);
+                }
+            }
+        }
+        // What each callee whose prototype the set states reads.
+        for line in lines {
+            for token in &line.tokens {
+                if let (
+                    TokenKind::Function | TokenKind::Import,
+                    Some(EntityRef::Address { address }),
+                ) = (token.kind, token.entity)
+                {
+                    let callee = context
+                        .bound_callees
+                        .get(&address)
+                        .copied()
+                        .unwrap_or(address);
+                    if callee != entry
+                        && !context.callee_reads.contains_key(&callee)
+                        && context
+                            .set
+                            .get(store::SIGNATURE, &annotations::address_key(callee))
+                            .is_some()
+                        && let Some(text) = neighbours.text(callee)
+                        && text.body.declared
+                    {
+                        context.callee_reads.insert(callee, text.body.params.len());
+                    }
                 }
             }
         }
@@ -929,6 +992,12 @@ pub(crate) fn apply(
         clauses.push(format!(
             "{} returns the enum its prototype gives",
             results.join(", ")
+        ));
+    }
+    for callee in context.unseen_folds.borrow().iter() {
+        clauses.push(format!(
+            "the callee at 0x{callee:x} is the function its PDB names \
+             (identical-code folding may merge others)"
         ));
     }
     let header_line = header_line.or_else(|| {
@@ -1495,6 +1564,12 @@ impl Context<'_> {
             .set
             .get(store::SIGNATURE, &annotations::address_key(self.entry))?;
         let value = store::unpack(&entry.value);
+        // A compiler's copy of a function takes its values otherwise than
+        // the source function's prototype (its debug entry may list one
+        // parameter once for each piece the copy takes).
+        if value["clone"] == true || self.clones.contains(&self.entry) {
+            return None;
+        }
         let signature = store::signature_from_json(&value).ok()?;
         let source = store::provenance(self.set, &entry.value).to_owned();
         let name = entry.value["name"].as_str().map(str::to_owned);
@@ -2001,6 +2076,24 @@ impl Context<'_> {
             .get(ident)
             .and_then(|var| var.name.clone())
             .unwrap_or_else(|| ident.to_owned())
+    }
+
+    /// Whether the debug information of the definition at `definition`
+    /// names the function `symbol` (the symbol a call through the PLT
+    /// names, `@` and a version after it allowed). A linker that folds
+    /// identical code binds the symbols of every function it merged to
+    /// one definition, whose debug information names one of them.
+    fn names_definition(&self, symbol: &str, definition: u64) -> bool {
+        let symbol = symbol.split('@').next().unwrap_or(symbol);
+        self.set
+            .get(store::SIGNATURE, &annotations::address_key(definition))
+            .is_some_and(|entry| {
+                let value = &entry.value;
+                [&value["name"], &value["linkage_name"]]
+                    .iter()
+                    .filter_map(|name| name.as_str())
+                    .any(|name| name == symbol || crate::ident::display(name) == symbol)
+            })
     }
 
     fn function_name(&self, address: u64) -> Option<String> {
@@ -3008,6 +3101,7 @@ impl Context<'_> {
                 if let Some((name, from)) = name.filter(|(name, _)| !taken.contains(name)) {
                     if let Some(callee) = from {
                         self.result_enums.borrow_mut().insert(callee);
+                        self.note_unseen_fold(callee);
                     }
                     found.push((start, end, name));
                 }
@@ -3158,6 +3252,19 @@ impl Context<'_> {
             text,
             kind: "return_type",
         })
+    }
+
+    /// Notes that an enumerator was named from the prototype of `callee`
+    /// that a PDB gives, which keeps one function's name for code identical
+    /// code folding may have merged.
+    fn note_unseen_fold(&self, callee: u64) {
+        if self
+            .set
+            .get(store::SIGNATURE, &annotations::address_key(callee))
+            .is_some_and(|entry| store::unpack(&entry.value)["folds_unseen"] == true)
+        {
+            self.unseen_folds.borrow_mut().insert(callee);
+        }
     }
 
     fn dropped(&self, stored: &[&str], sig: &Signature) -> Option<Vec<String>> {
@@ -3356,7 +3463,19 @@ impl Context<'_> {
             return;
         }
         let close = spans.last().map_or(after + 1, |&(_, to)| to);
+        // The callee's own text reading more registers than its prototype
+        // has parameters says the prototype is not how the code takes its
+        // values (a compiler's copy, an attribute the prototype omits).
+        let reads = self.callee_reads.get(&callee).copied();
+        if !signature.variadic && reads.is_some_and(|reads| reads > params.len()) {
+            return;
+        }
         if spans.len() > params.len() && !signature.variadic {
+            // An argument goes only where the callee's own text shows it
+            // does not read it.
+            if reads.is_none() {
+                return;
+            }
             let extra = &spans[params.len()..];
             if !extra
                 .iter()
@@ -3430,6 +3549,7 @@ impl Context<'_> {
                                     && !bytes.get(at + name.len()).is_some_and(|&b| word(b))
                             })
                     }) {
+                        self.note_unseen_fold(callee);
                         out.push(LineEdit {
                             start: at,
                             end,
@@ -4666,10 +4786,20 @@ impl flow::Stated for Context<'_> {
     }
 
     fn signature(&self, entry: u64) -> Option<Signature> {
+        let callee = entry != self.entry;
         let entry = self
             .set
-            .get(store::SIGNATURE, &annotations::address_key(entry))?;
-        store::signature_from_json(&store::unpack(&entry.value)).ok()
+            .get(store::SIGNATURE, &annotations::address_key(entry))
+            .filter(|_| !(callee && self.clones.contains(&entry)))?;
+        let value = store::unpack(&entry.value);
+        // Another function's prototype is not applied where it belongs to
+        // the source function of a compiler's copy, or where functions
+        // identical code folding merged give their parameters other
+        // types.
+        if callee && (value["clone"] == true || value["folded_params_differ"] == true) {
+            return None;
+        }
+        store::signature_from_json(&value).ok()
     }
 
     fn param(&self, signature: &Signature, index: usize, count: usize) -> Option<Ty> {
@@ -6269,6 +6399,29 @@ mod tests {
         caller_left: &[&str],
         texts: &[&str],
     ) -> Vec<String> {
+        let flags: Vec<(&str, &str)> = folded
+            .iter()
+            .flat_map(|key| {
+                [
+                    (*key, "folded_passing_differs"),
+                    (*key, "folded_return_differs"),
+                ]
+            })
+            .collect();
+        flagged_texts(abi, prototypes, &flags, address, caller_left, texts, None)
+    }
+
+    /// [`folded_texts`] with the flags `flags` (entry, member) set on the
+    /// stored signatures and the other functions' texts `world` gives.
+    fn flagged_texts(
+        abi: Abi,
+        prototypes: &[(&str, &str)],
+        flags: &[(&str, &str)],
+        address: u64,
+        caller_left: &[&str],
+        texts: &[&str],
+        world: Option<&dyn flow::World>,
+    ) -> Vec<String> {
         let mut set = set();
         if abi.name != Abi::SYSV_X86_64.name {
             set.insert_for_tests(
@@ -6285,10 +6438,9 @@ mod tests {
             )
             .unwrap();
             let mut value = store::signature_to_json(Some(&name), &sig, store::DECLARED);
-            if folded.contains(entry_key) {
+            for (_, flag) in flags.iter().filter(|(key, _)| key == entry_key) {
                 value["folded"] = json!(2);
-                value["folded_passing_differs"] = json!(true);
-                value["folded_return_differs"] = json!(true);
+                value[*flag] = json!(true);
             }
             set.insert_for_tests(store::SIGNATURE, entry_key, entry(value));
         }
@@ -6317,7 +6469,7 @@ mod tests {
             &lines,
             &[],
             &lines,
-            None,
+            world,
             None,
         )
         .unwrap();
@@ -6781,7 +6933,17 @@ mod tests {
             "    return 0;",
             "}",
         ];
-        let shown = folded_texts(Abi::WIN64, prototypes, &[], 0x5000, &[], &texts);
+        // The callee's own text reads one register.
+        let reads_one = callee_headers(&[(0x6000, "uint64_t sub_6000(uint64_t rcx) {")]);
+        let shown = flagged_texts(
+            Abi::WIN64,
+            prototypes,
+            &[],
+            0x5000,
+            &[],
+            &texts,
+            Some(&reads_one),
+        );
         let expected = [
             "uint64_t sub_5000(uint64_t rcx, uint64_t rdx) { // assumes: a callee's prototype \
              lists every parameter it reads; get returns the enum its prototype gives",
@@ -6811,7 +6973,16 @@ mod tests {
             "    sub_6400(rdi, xmm0);",
             "}",
         ];
-        let shown = folded_texts(Abi::SYSV_X86_64, prototypes, &[], 0x5000, &[], &texts);
+        let reads_one = callee_headers(&[(0x6000, "uint64_t sub_6000(uint64_t rdi) {")]);
+        let shown = flagged_texts(
+            Abi::SYSV_X86_64,
+            prototypes,
+            &[],
+            0x5000,
+            &[],
+            &texts,
+            Some(&reads_one),
+        );
         assert_eq!(shown[1], "    one(rdi);", "{shown:#?}");
         assert_eq!(shown[2], "    fl(rdi, xmm0);", "{shown:#?}");
         // Folded with a function that passes its values otherwise.
@@ -6824,6 +6995,135 @@ mod tests {
             &texts[..2],
         );
         assert_eq!(shown[1], "    one(rdi, rsi);", "{shown:#?}");
+    }
+
+    /// The texts of other functions: their headers, by entry.
+    fn callee_headers(headers: &[(u64, &str)]) -> Texts {
+        let stored = crate::types::flow::tests::stored;
+        Texts(std::sync::Mutex::new(
+            headers
+                .iter()
+                .map(|&(entry, header)| {
+                    let lines = [stored(header, None), stored("}", None)];
+                    (entry, Arc::new(flow::Body::read(&lines, entry, 8)))
+                })
+                .collect(),
+        ))
+    }
+
+    /// A callee's prototype shapes no call where the callee's own text
+    /// reads more registers than the prototype has parameters (a
+    /// compiler's copy that takes a structure's fields), or where its text
+    /// is not known and the call passes more; nor where the prototype is
+    /// the source function's of a compiler's copy, or functions identical
+    /// code folding merged give their parameters other types. An
+    /// enumerator named from a PDB's prototype says which function the
+    /// PDB names at the callee's address.
+    #[test]
+    fn prototypes_of_copies_and_folds_shape_no_call() {
+        let prototypes: &[(&str, &str)] = &[
+            ("0x6000", "long one(long a)"),
+            (
+                "0x6300",
+                "void set(enum mode m, int n, int a, int b, int c, int d)",
+            ),
+            ("0x6500", "enum mode get(long k)"),
+        ];
+        let texts = [
+            "uint64_t sub_5000(uint64_t rcx, uint64_t rdx) {",
+            "    uint32_t v1;",
+            "    uint64_t v2;",
+            "    sub_6000(rcx, rdx);",
+            "    sub_6300(1, v2, 2, 3, 4, 5);",
+            "    v1 = sub_6500(rcx);",
+            "    if (v1 == 4) return 1;",
+            "    return 0;",
+            "}",
+        ];
+        let run = |flags: &[(&str, &str)], world: Option<&dyn flow::World>| {
+            flagged_texts(Abi::WIN64, prototypes, flags, 0x5000, &[], &texts, world)
+        };
+        // The callee reads both registers: the call stays.
+        let reads_two =
+            callee_headers(&[(0x6000, "uint64_t sub_6000(uint64_t rcx, uint64_t rdx) {")]);
+        let shown = run(&[], Some(&reads_two));
+        assert_eq!(shown[3], "    one(rcx, rdx);", "{shown:#?}");
+        assert!(!shown[0].contains("lists every parameter"), "{shown:#?}");
+        // Not known what it reads: the call stays.
+        let shown = run(&[], None);
+        assert_eq!(shown[3], "    one(rcx, rdx);", "{shown:#?}");
+        // Known to read one: the other goes.
+        let reads_one = callee_headers(&[(0x6000, "uint64_t sub_6000(uint64_t rcx) {")]);
+        let shown = run(&[], Some(&reads_one));
+        assert_eq!(shown[3], "    one((long)rcx);", "{shown:#?}");
+        assert_eq!(
+            shown[4], "    set(M_ON, (int)v2, 2, 3, 4, 5);",
+            "{shown:#?}"
+        );
+        assert!(!shown[0].contains("PDB"), "{shown:#?}");
+        // A compiler's copy, or folded functions whose parameters differ:
+        // no enumerator, no conversion, no result enum.
+        for flag in ["clone", "folded_params_differ"] {
+            let shown = run(&[("0x6300", flag), ("0x6500", flag)], None);
+            assert_eq!(
+                shown[4], "    set(1, v2, 2, 3, 4, 5);",
+                "{flag}: {shown:#?}"
+            );
+            assert_eq!(shown[6], "    if (v1 == 4) return 1;", "{flag}: {shown:#?}");
+        }
+        // Functions folded at one address that pass the same types still
+        // name the enumerator.
+        let shown = run(&[("0x6300", "folded_return_differs")], None);
+        assert_eq!(
+            shown[4], "    set(M_ON, (int)v2, 2, 3, 4, 5);",
+            "{shown:#?}"
+        );
+        // A PDB's prototypes: the assumption is stated, for an argument's
+        // enumerator and a result's.
+        let shown = run(
+            &[("0x6300", "folds_unseen"), ("0x6500", "folds_unseen")],
+            None,
+        );
+        assert_eq!(
+            shown[4], "    set(M_ON, (int)v2, 2, 3, 4, 5);",
+            "{shown:#?}"
+        );
+        assert_eq!(shown[6], "    if (v1 == M_WAIT) return 1;", "{shown:#?}");
+        for callee in ["0x6300", "0x6500"] {
+            assert!(
+                shown[0].contains(&format!(
+                    "the callee at {callee} is the function its PDB names \
+                     (identical-code folding may merge others)"
+                )),
+                "{shown:#?}"
+            );
+        }
+        // A compiler's copy shows its own header as the code has it.
+        let own = [
+            "uint64_t sub_6000(uint64_t rcx, uint64_t rdx) {",
+            "    return rcx + rdx;",
+            "}",
+        ];
+        let shown = flagged_texts(
+            Abi::WIN64,
+            prototypes,
+            &[("0x6000", "clone")],
+            0x6000,
+            &[],
+            &own,
+            None,
+        );
+        assert_eq!(
+            shown,
+            [
+                "uint64_t one(uint64_t rcx, uint64_t rdx) {",
+                "    return rcx + rdx;",
+                "}"
+            ],
+            "{shown:#?}"
+        );
+        let shown = flagged_texts(Abi::WIN64, prototypes, &[], 0x6000, &[], &own, None);
+        assert!(shown[0].starts_with("long one("), "{shown:#?}");
     }
 
     /// Where the stored parameters stay (a register the prototype lacks is
@@ -7122,18 +7422,27 @@ mod tests {
                         "}",
                     ],
                 ),
-                // A pure extra argument after a narrowed one is dropped;
-                // the `)` closing the narrowing cast stays.
-                (
-                    0x2600,
-                    &[
-                        "uint64_t sub_2600(uint64_t rcx, uint64_t rdx, uint64_t r8) {",
-                        "    return sub_2300(rcx ^ 1, r8) + 1;",
-                        "}",
-                    ],
-                    &["    return q_b((uint8_t)(rcx ^ 1)) + 1;", "}"],
-                ),
             ],
+        );
+        // A pure extra argument after a narrowed one is dropped where the
+        // callee's own text reads one register; the `)` closing the
+        // narrowing cast stays.
+        typed_texts_in(
+            Abi::WIN64,
+            &[("0x2300", "long q_b(_Bool b)")],
+            &[(
+                0x2600,
+                &[
+                    "uint64_t sub_2600(uint64_t rcx, uint64_t rdx, uint64_t r8) {",
+                    "    return sub_2300(rcx ^ 1, r8) + 1;",
+                    "}",
+                ],
+                &["    return q_b((uint8_t)(rcx ^ 1)) + 1;", "}"],
+            )],
+            Some(&callee_headers(&[(
+                0x2300,
+                "uint64_t sub_2300(uint64_t rcx) {",
+            )])),
         );
     }
 

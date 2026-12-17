@@ -542,7 +542,13 @@ fn convert(
     let mut at: HashMap<u64, Vec<Option<Vec<String>>>> = HashMap::new();
     // And the types they return.
     let mut returns: HashMap<u64, Vec<Ty>> = HashMap::new();
+    // And the types of their parameters.
+    let mut parameters: HashMap<u64, Vec<(Vec<&Ty>, bool)>> = HashMap::new();
     for function in functions {
+        parameters.entry(function.low).or_default().push((
+            function.signature.params.iter().map(|(_, ty)| ty).collect(),
+            function.signature.variadic,
+        ));
         at.entry(function.low).or_default().push(passing_classes(
             &function.signature,
             abi,
@@ -589,6 +595,27 @@ fn convert(
             {
                 value["folded_return_differs"] = json!(true);
             }
+            if parameters
+                .get(&function.low)
+                .is_some_and(|all| all.iter().any(|params| *params != all[0]))
+            {
+                value["folded_params_differ"] = json!(true);
+            }
+        }
+        // A copy the compiler made of a source function: the prototype is
+        // the source function's.
+        if function.clone
+            || function
+                .linkage_name
+                .as_deref()
+                .is_some_and(store::clone_symbol)
+        {
+            value["clone"] = json!(true);
+        }
+        // A PDB keeps one name for the functions identical code folding
+        // merged: a fold is not seen.
+        if info.format == "pdb" {
+            value["folds_unseen"] = json!(true);
         }
         if let Some(params) = value["params"].as_array_mut() {
             for (row, param) in params.iter_mut().zip(&function.params) {

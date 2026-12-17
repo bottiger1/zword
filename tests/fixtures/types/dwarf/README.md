@@ -3,7 +3,7 @@
 Inputs for the tests in `src/types/dwarf.rs`. Built on Ubuntu 24.04 (WSL) with
 GCC 13.3.0, clang 18.1.3, ld.lld 18, GNU objcopy 2.42 and llvm-objcopy 18, in a
 directory holding `a.c`, `anon_a.cpp`, `anon_b.cpp`, `b.c`, `calls.cpp`,
-`common.h`, `dup_a.cpp`, `dup_b.cpp`, `long.cpp`, `fp16.c`, `p.cpp`, `ranges.c`, `ret.cpp`, `scope.cpp`, `tombs.c`, `trivial.cpp` and
+`common.h`, `copies.c`, `dup_a.cpp`, `dup_b.cpp`, `long.cpp`, `fp16.c`, `p.cpp`, `ranges.c`, `ret.cpp`, `scope.cpp`, `tombs.c`, `trivial.cpp` and
 `vec.cpp` (all here).
 `--only-keep-debug` files keep the section headers and the debug sections; code
 sections are `SHT_NOBITS`. None of the debug sections is compressed.
@@ -56,9 +56,18 @@ use `clang-18` and `clang++-18` and add these target arguments.
 | `fp16_gcc_O2.so` | `gcc "$map" -gdwarf-5 -O2 -fPIC -shared -o fp16_gcc_O2.so fp16.c` (GCC 13.3.0 on Ubuntu 24.04 x86-64) |
 | `fp16_clang_O2.so` | `clang "$map" -gdwarf-5 -O2 -fPIC -shared -o fp16_clang_O2.so fp16.c` (clang 20.1.8 on Ubuntu 22.04 x86-64) |
 | `tombs_gcc_O2_gc.so` | `gcc "$map" -gdwarf-5 -O2 -fPIC -ffunction-sections -fdata-sections -c -o tombs.o tombs.c`, then `ld.lld -shared --gc-sections -o tombs_gcc_O2_gc.so tombs.o` (GCC 11.4.0, ld.lld 20.1.8 on Ubuntu 22.04 x86-64) |
+| `copies_gcc_O2.so` | `gcc "$map" -gdwarf-5 -O2 -fPIC -shared -o copies_gcc_O2.so copies.c` (GCC 11.4.0 on Ubuntu 22.04 x86-64) |
+| `copies_gcc_O2_icf.so` | `gcc "$map" -gdwarf-5 -O2 -fPIC -ffunction-sections -c -o copies.o copies.c`, then `ld.lld -shared --icf=all -o copies_gcc_O2_icf.so copies.o` (GCC 11.4.0, ld.lld 20.1.8 on Ubuntu 22.04 x86-64) |
 
 What each covers:
 
+- `copies_gcc_O2.so`: GCC's IPA-SRA copy `split.isra.0` takes the two
+  fields of `struct pair` in EDI and ESI. The copy's DWARF entry (an
+  abstract origin's concrete instance) still lists the pointer `p`.
+- `copies_gcc_O2_icf.so`: `tint(enum hue)` and `tone(enum tone)` have the
+  same code. `--icf=all` leaves one copy, and both symbols give its address.
+  `tint`'s DWARF entry gives the address too, but ld.lld 20 cuts `tone`'s
+  entry to address 0. `use_both` calls `tone(1)` and `tint(2)` through the PLT.
 - `fp16_{gcc,clang}_O2.so`: System V float parameters after a `_Float16`
   (in XMM0, so the floats after it start at XMM1), and an integer after a
   `float _Complex` (in XMM0; the `long` is in RDI).

@@ -2040,6 +2040,7 @@ impl<'a> Ctx<'a> {
                             params: Vec::new(),
                             locals: Vec::new(),
                             external,
+                            clone: false,
                         },
                         sig_known,
                         frame_flags: None,

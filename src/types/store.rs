@@ -133,6 +133,17 @@ pub fn joined_enum<'v>(
     Some(std::borrow::Cow::Owned(joined))
 }
 
+/// Whether `symbol` names a copy a compiler made of a function (GCC's
+/// `.isra.N`, `.constprop.N`, `.part.N` and `.cold`, LLVM's
+/// `.specialized.N`): its parameters and result may differ from the
+/// source function's prototype.
+pub fn clone_symbol(symbol: &str) -> bool {
+    symbol
+        .split('.')
+        .skip(1)
+        .any(|part| matches!(part, "isra" | "constprop" | "part" | "cold" | "specialized"))
+}
+
 pub const DECLARED: &str = "declared";
 pub const DEBUG_INFO: &str = "debug_info";
 /// Stated by another tool (a Ghidra or IDA export), read by an interchange
@@ -1187,6 +1198,24 @@ mod tests {
         for name in ["std::map<int, char *>", "unsigned long long", "operator()"] {
             assert!(def_from_json(DefKind::Struct, name, &json!({})).is_ok());
             assert!(ty_from_json(&json!(format!("struct {name}"))).is_ok());
+        }
+    }
+
+    #[test]
+    fn compiler_copies_are_told_by_their_symbol() {
+        for copy in [
+            "f.isra.0",
+            "f.constprop.3",
+            "f.part.1",
+            "f.cold",
+            "f.isra.0.cold",
+            "_Z1fv.constprop.0.isra.0",
+            "f.specialized.2",
+        ] {
+            assert!(clone_symbol(copy), "{copy}");
+        }
+        for name in ["f", "isra", "f.llvm.123", "f.0", "parts.f", "f.coldness"] {
+            assert!(!clone_symbol(name), "{name}");
         }
     }
 

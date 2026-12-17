@@ -392,6 +392,11 @@ pub struct Function {
     pub locals: Vec<Variable>,
     /// The function is external (visible outside its unit).
     pub external: bool,
+    /// The entry describes a copy the compiler made of a source function
+    /// (a DWARF entry that is an abstract origin's concrete instance or is
+    /// artificial): the copy may take its values otherwise than the
+    /// prototype says.
+    pub clone: bool,
 }
 
 /// A global variable at a fixed address.

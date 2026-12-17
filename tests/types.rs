@@ -1051,3 +1051,81 @@ fn an_enum_longer_than_one_entry_is_stored_whole() {
     let parts = run(&store, &["types", &id, "--kind", "enum_part"]);
     assert_eq!(parts["rows"].as_array().map(Vec::len), Some(0), "{parts}");
 }
+
+/// `copies_gcc_O2.so` and `copies_gcc_O2_icf.so` (`tests/fixtures/types/dwarf`,
+/// from `copies.c`): a prototype is not applied to calls of a compiler's
+/// copy of the function that takes its values otherwise, nor to calls of
+/// functions folded at one address whose parameters have other types.
+#[test]
+fn copies_and_folded_callees_keep_their_arguments() {
+    let text_of = |so: &str| {
+        let scratch = fixtures::Scratch::new("types-copies");
+        let so_path = fixture(&format!("dwarf/{so}"), &scratch.0.join("in"));
+        let store = scratch.0.join("store");
+        let loaded = run(&store, &["types-load", so_path.to_str().unwrap()]);
+        let id = loaded["binary_id"].as_str().unwrap().to_owned();
+        let so = so.to_owned();
+        move |name: &str| -> String {
+            let shown = run(&store, &["decompile", &id, name]);
+            let text = shown["pseudocode"].as_str().unwrap_or_default().to_owned();
+            eprintln!("==== {so} {name}\n{text}");
+            let _ = &scratch;
+            text
+        }
+    };
+    let plain = text_of("copies_gcc_O2.so");
+    // The copy reads ESI too: no argument goes.
+    let split = plain("use_split");
+    assert!(split.contains("rsi"), "{split}");
+    assert!(!split.contains("split(rdi)"), "{split}");
+    assert!(!split.contains("lists every parameter"), "{split}");
+    // Counter-case: unfolded, each call names its own enum.
+    let both = plain("use_both");
+    assert!(both.contains("tone(TONE_UNO)"), "{both}");
+    assert!(both.contains("tint(HUE_TWO)"), "{both}");
+    // Folded: ld.lld binds `tone` to the copy whose debug information
+    // names `tint` (its own entry's address is cut to 0). The call through
+    // `tone` names no enumerator of `tint`'s enum; the call through
+    // `tint` still names its own.
+    let folded = text_of("copies_gcc_O2_icf.so");
+    let both = folded("use_both");
+    assert!(both.contains("tone(1)"), "{both}");
+    assert!(
+        !both.contains("TONE_") && !both.contains("tone(HUE"),
+        "{both}"
+    );
+}
+
+/// `msvc_fold` (from `fold.c`): a PDB's two procedures at one address
+/// whose parameters have other enums name neither; an enumerator named
+/// from a PDB's prototype says which function the PDB names there.
+#[test]
+fn a_pdb_prototype_names_an_enumerator_only_with_its_assumption() {
+    let scratch = fixtures::Scratch::new("types-msvc-fold");
+    let store = scratch.0.join("store");
+    let dll = fixture("../msvc_fold/fold.dll", &scratch.0.join("in"));
+    let pdb = fixture("../msvc_fold/fold.pdb", &scratch.0.join("in"));
+    let loaded = run(
+        &store,
+        &["types-load", dll.to_str().unwrap(), pdb.to_str().unwrap()],
+    );
+    assert_eq!(loaded["status"], "applied", "{loaded}");
+    let id = loaded["binary_id"].as_str().unwrap().to_owned();
+    let text = |name: &str| -> String {
+        let shown = run(&store, &["decompile", &id, name]);
+        let text = shown["pseudocode"].as_str().unwrap_or_default().to_owned();
+        eprintln!("==== {name}\n{text}");
+        text
+    };
+    let both = text("use_both");
+    assert!(!both.contains("HUE_") && !both.contains("TONE_"), "{both}");
+    let shade = text("use_shade");
+    assert!(shade.contains("shade(HUE_ONE)"), "{shade}");
+    assert!(
+        shade.contains(
+            "the callee at 0x180001000 is the function its PDB names \
+             (identical-code folding may merge others)"
+        ),
+        "{shade}"
+    );
+}

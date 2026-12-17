@@ -165,6 +165,8 @@ pub(crate) enum Returned {
 pub(crate) struct Body {
     /// The declaration's parameters, in order.
     pub params: Vec<String>,
+    /// Whether the declaration was read: `params` are all it lists.
+    pub declared: bool,
     pub decls: HashMap<String, Decl>,
     pub structs: LocalStructs,
     pub vars: BTreeMap<String, Evidence>,
@@ -365,6 +367,7 @@ impl Body {
         for line in lines.iter().take(MAX_LINES) {
             if !header && let Some(ends) = fields::parameter_ends(line, entry) {
                 header = true;
+                body.declared = true;
                 body.header(line, &ends, pointer_bytes);
                 continue;
             }
