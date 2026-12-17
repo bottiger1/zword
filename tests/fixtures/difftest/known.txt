@@ -176,6 +176,8 @@ finding fltpos.c windows O0 f_two return_register
 finding fltpos.c windows O1 f_between return
 finding fltpos.c windows O2 f_between return
 finding pairs.c linux O0 r_u128 return_pair_missing
+finding ptresult.c windows O1 f_sel return
+finding ptresult.c windows O2 f_sel return
 finding repro.c linux O1 rp_identity return_void
 finding repro.c linux O2 rp_identity return_void
 finding repro.c windows O1 rp_identity return_void
@@ -281,9 +283,6 @@ limit atomicuse.c windows O2 b_set16 stop_every_input
 limit boolargs.c windows O0 b_ldb compile_error
 limit boolargs.c windows O1 b_ldb compile_error
 limit boolargs.c windows O2 b_ldb compile_error
-limit boolpos.c windows O0 f_bfb untranslatable
-limit boolpos.c windows O0 f_dib untranslatable
-limit boolpos.c windows O0 f_fb untranslatable
 limit fltcall.c linux O0 fc_wrap compile_error
 limit fltcall.c linux O1 fc_wrap compile_error
 limit fltcall.c linux O2 fc_wrap compile_error
@@ -331,10 +330,6 @@ limit fltret.c linux O2 fr_clamp compile_error
 limit fltret.c linux O2 fr_wrap compile_error
 limit fltret.c windows O1 fr_clamp compile_error
 limit fltret.c windows O2 fr_clamp compile_error
-limit narrow.c windows O1 l_p9 untranslatable
-limit narrow.c windows O1 l_x7 untranslatable
-limit narrow.c windows O2 l_p9 untranslatable
-limit narrow.c windows O2 l_x7 untranslatable
 limit narrowpass.c linux O0 s_i8 compile_error
 limit narrowpass.c linux O0 s_u16 compile_error
 limit narrowpass.c linux O1 s_i8 compile_error
@@ -367,8 +362,6 @@ limit pairs.c linux O1 r_cond untranslatable
 limit pairs.c linux O1 r_tail untranslatable
 limit pairs.c linux O2 r_cond untranslatable
 limit pairs.c linux O2 r_tail untranslatable
-limit ptresult.c windows O1 f_sel untranslatable
-limit ptresult.c windows O2 f_sel untranslatable
 limit repro.c linux O0 rp_cmpistri stop_every_input
 limit repro.c linux O0 rp_lddqu stop_every_input
 limit repro.c linux O0 rp_maskmov stop_every_input
@@ -1602,10 +1595,10 @@ outcome boolpos.c linux sO2 q_bfb complete inputs=28 all-ok ce8f896109c4
 outcome boolpos.c linux sO2 q_dib complete inputs=42 all-ok ce8f896109c4
 outcome boolpos.c linux sO2 q_fb complete inputs=28 all-ok ce8f896109c4
 outcome boolpos.c windows O0 f_and2 complete inputs=16 all-ok ce8f896109c4
-outcome boolpos.c windows O0 f_bfb complete/not-run inputs=28 all-ok ce8f896109c4
+outcome boolpos.c windows O0 f_bfb complete inputs=28 all-ok ce8f896109c4
 outcome boolpos.c windows O0 f_cmp partial/partial inputs=42 all-ok ce8f896109c4
-outcome boolpos.c windows O0 f_dib partial/partial/not-run inputs=42 all-ok ce8f896109c4
-outcome boolpos.c windows O0 f_fb partial/partial/not-run inputs=28 all-ok ce8f896109c4
+outcome boolpos.c windows O0 f_dib partial/partial inputs=42 all-ok ce8f896109c4
+outcome boolpos.c windows O0 f_fb partial/partial inputs=28 all-ok ce8f896109c4
 outcome boolpos.c windows O0 f_fb2 partial/partial inputs=28 all-ok ce8f896109c4
 outcome boolpos.c windows O0 f_pass complete inputs=16 all-ok ce8f896109c4
 outcome boolpos.c windows O0 q_b complete inputs=16 all-ok ce8f896109c4
@@ -2519,9 +2512,9 @@ outcome narrow.c windows O0 w_i8 complete inputs=30 all-ok ce8f896109c4
 outcome narrow.c windows O0 w_u16 complete inputs=42 all-ok ce8f896109c4
 outcome narrow.c windows O1 l_d2 complete inputs=28 all-ok ce8f896109c4
 outcome narrow.c windows O1 l_hi complete inputs=28 all-ok ce8f896109c4
-outcome narrow.c windows O1 l_p9 complete/not-run inputs=28 emulator_stopped=2 62a869268ed8
+outcome narrow.c windows O1 l_p9 complete inputs=28 emulator_stopped=2 62a869268ed8
 outcome narrow.c windows O1 l_w4 complete inputs=42 all-ok ce8f896109c4
-outcome narrow.c windows O1 l_x7 complete/not-run inputs=28 emulator_stopped=2 62a869268ed8
+outcome narrow.c windows O1 l_x7 complete inputs=28 emulator_stopped=2 62a869268ed8
 outcome narrow.c windows O1 n_bool complete inputs=28 all-ok ce8f896109c4
 outcome narrow.c windows O1 n_i32 complete inputs=38 all-ok ce8f896109c4
 outcome narrow.c windows O1 n_i8 complete inputs=30 all-ok ce8f896109c4
@@ -2535,9 +2528,9 @@ outcome narrow.c windows O1 w_i8 complete inputs=30 all-ok ce8f896109c4
 outcome narrow.c windows O1 w_u16 complete inputs=42 all-ok ce8f896109c4
 outcome narrow.c windows O2 l_d2 complete inputs=28 all-ok ce8f896109c4
 outcome narrow.c windows O2 l_hi complete inputs=28 all-ok ce8f896109c4
-outcome narrow.c windows O2 l_p9 complete/not-run inputs=28 emulator_stopped=2 62a869268ed8
+outcome narrow.c windows O2 l_p9 complete inputs=28 emulator_stopped=2 62a869268ed8
 outcome narrow.c windows O2 l_w4 complete inputs=42 all-ok ce8f896109c4
-outcome narrow.c windows O2 l_x7 complete/not-run inputs=28 emulator_stopped=2 62a869268ed8
+outcome narrow.c windows O2 l_x7 complete inputs=28 emulator_stopped=2 62a869268ed8
 outcome narrow.c windows O2 n_bool complete inputs=28 all-ok ce8f896109c4
 outcome narrow.c windows O2 n_i32 complete inputs=38 all-ok ce8f896109c4
 outcome narrow.c windows O2 n_i8 complete inputs=30 all-ok ce8f896109c4
@@ -3299,7 +3292,7 @@ outcome ptresult.c windows O1 f_ovf2 complete inputs=42 emulator_stopped=2 62a86
 outcome ptresult.c windows O1 f_pass complete inputs=42 all-ok ce8f896109c4
 outcome ptresult.c windows O1 f_pass2 complete inputs=42 all-ok ce8f896109c4
 outcome ptresult.c windows O1 f_reas complete inputs=42 all-ok ce8f896109c4
-outcome ptresult.c windows O1 f_sel partial/partial/not-run inputs=42 all-ok ce8f896109c4
+outcome ptresult.c windows O1 f_sel partial/partial inputs=42 return=42 4a2795f8ce3a
 outcome ptresult.c windows O1 f_spill complete inputs=28 all-ok ce8f896109c4
 outcome ptresult.c windows O1 g_fbits2 complete inputs=28 all-ok ce8f896109c4
 outcome ptresult.c windows O1 g_pass complete inputs=42 all-ok ce8f896109c4
@@ -3322,7 +3315,7 @@ outcome ptresult.c windows O2 f_ovf2 complete inputs=42 emulator_stopped=2 62a86
 outcome ptresult.c windows O2 f_pass complete inputs=42 all-ok ce8f896109c4
 outcome ptresult.c windows O2 f_pass2 complete inputs=42 all-ok ce8f896109c4
 outcome ptresult.c windows O2 f_reas complete inputs=42 all-ok ce8f896109c4
-outcome ptresult.c windows O2 f_sel partial/partial/not-run inputs=42 all-ok ce8f896109c4
+outcome ptresult.c windows O2 f_sel partial/partial inputs=42 return=42 4a2795f8ce3a
 outcome ptresult.c windows O2 f_spill complete inputs=28 all-ok ce8f896109c4
 outcome ptresult.c windows O2 g_fbits2 complete inputs=28 all-ok ce8f896109c4
 outcome ptresult.c windows O2 g_pass complete inputs=42 all-ok ce8f896109c4

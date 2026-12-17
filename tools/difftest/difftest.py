@@ -707,7 +707,14 @@ def wrapper(proto, target, header, index, renames, forwards=False):
     for off, v in sorted(stack.items()):
         lines.append(f"    *(uint64_t *)({STK_ENTRY:#x}ULL + {off:#x}) = {v};")
     args = []
-    for decl in [d for d in zt.split_args(plist) if d.strip() and d.strip() != "void"]:
+    decls = [d for d in zt.split_args(plist) if d.strip() and d.strip() != "void"]
+    # A header that lists the source's parameters, one for one, under the
+    # prototype's names (a typed signature whose count differs from the
+    # header it replaces, so no register pairs with each name): each is
+    # where the convention passes it. Not with a result returned through
+    # a hidden pointer, which `places` does not count.
+    placed = places(proto, target) if len(decls) == len(proto.params) and proto.ret.kind != "s" else None
+    for i, decl in enumerate(decls):
         ctype, pname = ctype_of_param(decl)
         pname = renames.get(pname, pname)
         m = re.match(r"stack_([0-9a-f]+)$", pname)
@@ -717,6 +724,12 @@ def wrapper(proto, target, header, index, renames, forwards=False):
             bits = pname
         elif m:
             bits = f"(uint128_t)*(uint64_t *)({STK_ENTRY:#x}ULL + 0x{m.group(1)})"
+        elif placed is not None and placed[i][0] == "gpr":
+            bits = f"(uint128_t){placed[i][1]}"
+        elif placed is not None and placed[i][0] == "xmm":
+            bits = f"xmm{placed[i][1]}"
+        elif placed is not None:
+            bits = f"(uint128_t)*(uint64_t *)({STK_ENTRY:#x}ULL + {placed[i][1]:#x})"
         else:
             raise Limit(f"parameter {pname} is not a register or stack slot")
         args.append(value_from_bits(ctype, bits))

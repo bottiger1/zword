@@ -20,7 +20,10 @@ use sha2::{Digest, Sha256};
 use super::{
     c::{self, Resolver},
     dwarf, layout,
-    model::{Abi, DebugIdentity, DebugInfo, DebugLimits, DefKind, Location, TypeDef},
+    model::{
+        Abi, DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Location, Signature, Ty,
+        TypeDef,
+    },
     pdb,
     store::{self},
     tools::{self, Target},
@@ -379,6 +382,57 @@ impl Resolver for DebugResolver<'_> {
     }
 }
 
+/// How a value of `ty` is passed or returned, for comparing signatures
+/// that share an address: a `float` or `double`, an integer, pointer or
+/// enum of up to eight bytes, nothing (`void`), or another type of its
+/// size (an aggregate, a wider scalar), None where that is not known.
+fn passing_class(ty: &Ty, abi: &Abi, resolver: &dyn Resolver, depth: usize) -> Option<String> {
+    if depth > 16 {
+        return None;
+    }
+    Some(match ty {
+        Ty::Void => "void".to_owned(),
+        Ty::Base {
+            encoding: Encoding::Float,
+            size: size @ (4 | 8),
+            ..
+        } => format!("float{size}"),
+        Ty::Base { encoding, size, .. } if *encoding != Encoding::Float && *size <= 8 => {
+            "integer".to_owned()
+        }
+        Ty::Pointer { .. }
+        | Ty::Named {
+            kind: DefKind::Enum,
+            ..
+        } => "integer".to_owned(),
+        Ty::Qualified { ty, .. } => return passing_class(ty, abi, resolver, depth + 1),
+        Ty::Named {
+            kind: DefKind::Typedef,
+            name,
+        } => {
+            let target = resolver.lookup(DefKind::Typedef, name)?.target?;
+            return passing_class(&target, abi, resolver, depth + 1);
+        }
+        other => format!("other{}", layout::size_align(other, abi, resolver)?.0),
+    })
+}
+
+/// The passing classes of a signature's result and parameters, in order,
+/// with whether it takes more ([`passing_class`]); None where one is not
+/// known.
+fn passing_classes(
+    signature: &Signature,
+    abi: &Abi,
+    resolver: &dyn Resolver,
+) -> Option<Vec<String>> {
+    let mut classes = vec![passing_class(&signature.ret(), abi, resolver, 0)?];
+    for (_, ty) in &signature.params {
+        classes.push(passing_class(ty, abi, resolver, 0)?);
+    }
+    classes.push(signature.variadic.to_string());
+    Some(classes)
+}
+
 fn location_json(location: &Location) -> Value {
     match location {
         Location::Register { name } => json!({"register": name}),
@@ -475,6 +529,16 @@ fn convert(
     } else {
         (&info.functions[..], &info.globals[..])
     };
+    // The functions identical code folding left at one address: their
+    // signatures are told apart by how they pass their values.
+    let mut at: HashMap<u64, Vec<Option<Vec<String>>>> = HashMap::new();
+    for function in functions {
+        at.entry(function.low).or_default().push(passing_classes(
+            &function.signature,
+            abi,
+            &resolver,
+        ));
+    }
     for function in functions {
         if import.truncated {
             break;
@@ -494,6 +558,17 @@ fn convert(
         }
         if let Some(high) = function.high {
             value["end"] = json!(format!("0x{high:x}"));
+        }
+        // Another function's debug information at the same address (one
+        // identical code folding merged with it).
+        if let Some(classes) = at.get(&function.low).filter(|all| all.len() > 1) {
+            value["folded"] = json!(classes.len());
+            if classes
+                .iter()
+                .any(|other| other.is_none() || *other != classes[0])
+            {
+                value["folded_passing_differs"] = json!(true);
+            }
         }
         if let Some(params) = value["params"].as_array_mut() {
             for (row, param) in params.iter_mut().zip(&function.params) {

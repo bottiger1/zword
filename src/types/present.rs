@@ -308,6 +308,16 @@ struct Context<'a> {
     /// them), once the header shows the prototype; true where a read
     /// still shows the register.
     caller_left_floats: HashMap<String, bool>,
+    /// For each register or stack slot the body reads as a parameter,
+    /// whether every read passes it on whole as an argument of a direct
+    /// call ([`whole_argument`]).
+    forwarded_only: HashMap<String, bool>,
+    /// The body's reads of values the caller left that no parameter of
+    /// the stored header carries, by name.
+    caller_left_reads: HashSet<String>,
+    /// The parameters of the stored header the prototype does not have,
+    /// once the header shows it: read as the caller left them.
+    dropped_params: Vec<String>,
 }
 
 /// The bytes of the integer the stored header of a function returns
@@ -549,6 +559,9 @@ pub(crate) fn apply(
         extension_assumed: std::cell::Cell::new(false),
         integer_vars: integer_vars(lines.iter().map(|line| line.text.as_str())),
         caller_left_floats: HashMap::new(),
+        forwarded_only: HashMap::new(),
+        caller_left_reads: HashSet::new(),
+        dropped_params: Vec::new(),
         return_bytes: return_bytes(
             if function.is_empty() { lines } else { function }
                 .iter()
@@ -671,6 +684,30 @@ pub(crate) fn apply(
             }
         }
     }
+    for line in lines {
+        if line.text.ends_with(") {") || line.text.starts_with("//") {
+            continue;
+        }
+        for (index, token) in line.tokens.iter().enumerate() {
+            let at = token.start as usize;
+            let Some(name) = line.text.get(at..at + usize::from(token.len)) else {
+                continue;
+            };
+            match token.kind {
+                TokenKind::Param => {
+                    let whole = whole_argument(line, index);
+                    *context
+                        .forwarded_only
+                        .entry(name.to_owned())
+                        .or_insert(true) &= whole;
+                }
+                TokenKind::Global => {
+                    context.caller_left_reads.insert(name.to_owned());
+                }
+                _ => {}
+            }
+        }
+    }
     let mut edits = Vec::with_capacity(lines.len());
     let mut header_done = false;
     let mut header_line = None;
@@ -701,11 +738,59 @@ pub(crate) fn apply(
         .filter(|(_, kept)| !**kept)
         .map(|(register, _)| register.as_str())
         .collect();
-    if !bound.is_empty()
-        && let Some(index) = lines
-            .iter()
-            .position(|line| line.text.starts_with("// assumes: "))
-        && let Some(edit) = unassume(&lines[index].text, &bound)
+    // A parameter of the stored header the prototype does not have is a
+    // value the caller left, which the prototype from where the signature
+    // comes says.
+    let mut dropped = context.dropped_params.clone();
+    dropped.retain(|name| context.forwarded_only.contains_key(name));
+    let assumes = lines
+        .iter()
+        .position(|line| line.text.starts_with("// assumes: "));
+    // Whether the header line now ends with an `// assumes:` comment.
+    let mut header_assumes = false;
+    if let Some((_, _, source)) = signature.as_ref().filter(|_| !dropped.is_empty()) {
+        let from = if source == store::DEBUG_INFO {
+            "debug information"
+        } else {
+            "the declaration"
+        };
+        let says = format!("the prototype {from} gives lists every parameter");
+        match assumes {
+            Some(index) => {
+                if let Some(edit) = reassume(&lines[index].text, &bound, &dropped) {
+                    edits[index].push(edit);
+                }
+                let end = lines[index].text.trim_end().len();
+                edits[index].push(LineEdit {
+                    start: end,
+                    end,
+                    text: format!("; {says}"),
+                    kind: "assumption",
+                    was: String::new(),
+                });
+            }
+            None => {
+                if let Some(index) = header_line {
+                    let names: Vec<&str> = dropped.iter().map(String::as_str).collect();
+                    let them = if names.len() > 1 { "them" } else { "it" };
+                    let end = lines[index].text.trim_end().len();
+                    edits[index].push(LineEdit {
+                        start: end,
+                        end,
+                        text: format!(
+                            " // assumes: {} read as the caller left {them}; no parameter carries {them}; {says}",
+                            names.join(", ")
+                        ),
+                        kind: "assumption",
+                        was: String::new(),
+                    });
+                    header_assumes = true;
+                }
+            }
+        }
+    } else if !bound.is_empty()
+        && let Some(index) = assumes
+        && let Some(edit) = reassume(&lines[index].text, &bound, &[])
     {
         edits[index].push(edit);
     }
@@ -718,7 +803,14 @@ pub(crate) fn apply(
         if let Some((index, text)) = assumes
             .map(|index| (index, format!("; {EXTENDED_ARGUMENTS}")))
             .or_else(|| {
-                header_line.map(|index| (index, format!(" // assumes: {EXTENDED_ARGUMENTS}")))
+                header_line.map(|index| {
+                    let opening = if header_assumes {
+                        "; "
+                    } else {
+                        " // assumes: "
+                    };
+                    (index, format!("{opening}{EXTENDED_ARGUMENTS}"))
+                })
             })
         {
             let end = lines[index].text.trim_end().len();
@@ -845,14 +937,84 @@ fn call_arguments(text: &str, after: usize) -> Option<Vec<(usize, usize)>> {
     None
 }
 
-/// The edit that drops the registers `bound` from the clause of the
-/// `// assumes:` line `text` that lists the registers read as the caller
-/// left them (`xmm2, rbx read as the caller left them; no parameter
-/// carries them`), the whole clause where none is left, the line's text
-/// where it was the only one; None where the clause names none of them.
-fn unassume(text: &str, bound: &[&str]) -> Option<LineEdit> {
+/// Whether the token at `index` of `line` is a whole argument of a
+/// direct call (`f(a, /*r8*/ r9)`): between the call's parentheses or
+/// commas at its top level, after at most one note.
+fn whole_argument(line: &SourceLine, index: usize) -> bool {
+    let text = line.text.as_str();
+    let token = &line.tokens[index];
+    let start = token.start as usize;
+    let end = start + usize::from(token.len);
+    let mut before = text[..start].trim_end();
+    if let Some(open) = before.strip_suffix("*/").and_then(|rest| rest.rfind("/*")) {
+        before = text[..open].trim_end();
+    }
+    if !(before.ends_with('(') || before.ends_with(','))
+        || !text
+            .get(end..)
+            .is_some_and(|after| after.trim_start().starts_with([',', ')']))
+    {
+        return false;
+    }
+    // The parenthesis the argument list opens with.
+    let mut depth = 0usize;
+    let mut open = None;
+    for (at, c) in text[..start].char_indices().rev() {
+        match c {
+            ')' | ']' => depth += 1,
+            '(' | '[' if depth > 0 => depth -= 1,
+            '(' => {
+                open = Some(at);
+                break;
+            }
+            '[' => return false,
+            _ => {}
+        }
+    }
+    let Some(open) = open else {
+        return false;
+    };
+    line.tokens.iter().any(|callee| {
+        matches!(callee.kind, TokenKind::Function | TokenKind::Import)
+            && callee.start as usize + usize::from(callee.len) == open
+    })
+}
+
+/// The edit of the clause of the `// assumes:` line `text` that lists the
+/// registers read as the caller left them (`xmm2, rbx read as the caller
+/// left them; no parameter carries them`): without the registers `bound`,
+/// with `added`; the whole clause where none is left, the line's text
+/// where it was the only one; a clause added at the end where there is
+/// none. None where nothing changes.
+fn reassume(text: &str, bound: &[&str], added: &[String]) -> Option<LineEdit> {
     const PREFIX: &str = "// assumes: ";
-    let read = text.find(" read as the caller left ")?;
+    const READ: &str = " read as the caller left ";
+    let edit = |start: usize, end: usize, new: String| LineEdit {
+        start,
+        end,
+        text: new,
+        kind: "assumption",
+        was: text[start..end].to_owned(),
+    };
+    let clause = |names: &[&str]| {
+        let them = if names.len() > 1 || ["flags", "nzcv"].contains(&names[0]) {
+            "them"
+        } else {
+            "it"
+        };
+        format!(
+            "{}{READ}{them}; no parameter carries {them}",
+            names.join(", ")
+        )
+    };
+    let Some(read) = text.find(READ) else {
+        let added: Vec<&str> = added.iter().map(String::as_str).collect();
+        if added.is_empty() {
+            return None;
+        }
+        let end = text.trim_end().len();
+        return Some(edit(end, end, format!("; {}", clause(&added))));
+    };
     let start = text[..read]
         .rfind("; ")
         .map_or(PREFIX.len(), |at| at + 2)
@@ -863,25 +1025,23 @@ fn unassume(text: &str, bound: &[&str]) -> Option<LineEdit> {
     ]
     .iter()
     .find_map(|tail| {
-        let from = read + " read as the caller left ".len();
+        let from = read + READ.len();
         text[from..].starts_with(tail).then(|| from + tail.len())
     })?;
     let names: Vec<&str> = text[start..read].split(", ").collect();
-    let kept: Vec<&str> = names
+    let mut kept: Vec<&str> = names
         .iter()
         .copied()
         .filter(|name| !bound.contains(name))
         .collect();
-    if kept.len() == names.len() {
+    for name in added {
+        if !kept.contains(&name.as_str()) {
+            kept.push(name);
+        }
+    }
+    if kept == names {
         return None;
     }
-    let edit = |start: usize, end: usize, new: String| LineEdit {
-        start,
-        end,
-        text: new,
-        kind: "assumption",
-        was: text[start..end].to_owned(),
-    };
     if kept.is_empty() {
         // With the separator after the clause, or else the one before it.
         return Some(if text[end..].starts_with("; ") {
@@ -892,19 +1052,7 @@ fn unassume(text: &str, bound: &[&str]) -> Option<LineEdit> {
             edit(0, text.len(), String::new())
         });
     }
-    let them = if kept.len() > 1 || ["flags", "nzcv"].contains(&kept[0]) {
-        "them"
-    } else {
-        "it"
-    };
-    Some(edit(
-        start,
-        end,
-        format!(
-            "{} read as the caller left {them}; no parameter carries {them}",
-            kept.join(", ")
-        ),
-    ))
+    Some(edit(start, end, clause(&kept)))
 }
 
 /// Functions [`propagation_report`] looks at.
@@ -1752,14 +1900,28 @@ impl Context<'_> {
         if line.text.trim_start().starts_with("//") || (function.start as usize) > end {
             return None;
         }
-        if params != sig.params.len() && !(params == 0 && sig.params.is_empty()) {
-            return None;
-        }
         // The stored header lists a hidden result pointer as one of its
         // parameters: the counts agreeing would pair the wrong ones.
         if self.hidden_return(sig) != Ok(None) {
             return None;
         }
+        let stored: Vec<&str> = line
+            .tokens
+            .iter()
+            .filter(|token| token.kind == TokenKind::Param)
+            .filter_map(|token| {
+                let at = token.start as usize;
+                line.text.get(at..at + usize::from(token.len))
+            })
+            .collect();
+        let dropped = self.dropped(&stored, sig);
+        if params != sig.params.len()
+            && !(params == 0 && sig.params.is_empty())
+            && dropped.is_none()
+        {
+            return None;
+        }
+        self.dropped_params = dropped.unwrap_or_default();
         let original = line
             .text
             .get(function.start as usize..function.start as usize + usize::from(function.len))?;
@@ -2163,6 +2325,52 @@ impl Context<'_> {
 }
 
 impl Context<'_> {
+    /// The parameters of the stored header (`stored`, by register or
+    /// stack slot) the prototype `sig` does not have, where the header may
+    /// show the prototype though the counts differ: every parameter of the
+    /// prototype has its place; the body passes each dropped one on whole
+    /// as an argument of a direct call and reads it nowhere else (the
+    /// stored text's arity of a call takes what the registers hold); a
+    /// place of the prototype the stored header does not declare is a
+    /// `float` or `double` register, or the body never reads it; and no
+    /// other function identical code folding left at the address passes
+    /// its values otherwise. None where it may not.
+    fn dropped(&self, stored: &[&str], sig: &Signature) -> Option<Vec<String>> {
+        let placed = self.parameter_registers(sig);
+        if placed.len() != sig.params.len() {
+            return None;
+        }
+        let folded = self
+            .set
+            .get(store::SIGNATURE, &annotations::address_key(self.entry))
+            .is_some_and(|entry| store::unpack(&entry.value)["folded_passing_differs"] == true);
+        let dropped: Vec<String> = stored
+            .iter()
+            .filter(|name| !placed.iter().any(|(register, _)| register == *name))
+            .map(|name| (*name).to_owned())
+            .collect();
+        if folded && !dropped.is_empty() {
+            return None;
+        }
+        let forwarded = dropped
+            .iter()
+            .all(|name| self.forwarded_only.get(name).is_none_or(|whole| *whole));
+        let undeclared = placed.iter().all(|(register, index)| {
+            stored.contains(register)
+                || !self.caller_left_reads.contains(*register)
+                || (register.starts_with("xmm")
+                    && matches!(
+                        self.strip(&sig.params[*index].1),
+                        Ty::Base {
+                            encoding: Encoding::Float,
+                            size: 4 | 8,
+                            ..
+                        }
+                    ))
+        });
+        (forwarded && undeclared && !dropped.is_empty()).then_some(dropped)
+    }
+
     /// The places in `text` of the `float` or `double` parameters a call
     /// passes on whole (`f(/*xmm3*/ xmm2)`, the register itself) as an
     /// argument the callee's prototype declares with the same type, which
@@ -4949,6 +5157,20 @@ mod tests {
         caller_left: &[&str],
         texts: &[&str],
     ) -> Vec<String> {
+        folded_texts(abi, prototypes, &[], address, caller_left, texts)
+    }
+
+    /// [`caller_left_texts`], where debug information gives the functions
+    /// at `folded` (entry keys) as folded with others that pass their
+    /// values otherwise.
+    fn folded_texts(
+        abi: Abi,
+        prototypes: &[(&str, &str)],
+        folded: &[&str],
+        address: u64,
+        caller_left: &[&str],
+        texts: &[&str],
+    ) -> Vec<String> {
         let mut set = set();
         if abi.name != Abi::SYSV_X86_64.name {
             set.insert_for_tests(
@@ -4964,11 +5186,12 @@ mod tests {
                 &crate::types::store::SetResolver::new(&set),
             )
             .unwrap();
-            set.insert_for_tests(
-                store::SIGNATURE,
-                entry_key,
-                entry(store::signature_to_json(Some(&name), &sig, store::DECLARED)),
-            );
+            let mut value = store::signature_to_json(Some(&name), &sig, store::DECLARED);
+            if folded.contains(entry_key) {
+                value["folded"] = json!(2);
+                value["folded_passing_differs"] = json!(true);
+            }
+            set.insert_for_tests(store::SIGNATURE, entry_key, entry(value));
         }
         let lines: Vec<SourceLine> = texts
             .iter()
@@ -5057,9 +5280,12 @@ mod tests {
                 "}",
             ],
         );
+        // R8 is no parameter: the third is a `float`. The body passes it
+        // on whole, as the caller left it.
         assert_eq!(
             named[0],
-            "// assumes: rbx read as the caller left it; no parameter carries it"
+            "// assumes: rbx, r8 read as the caller left them; no parameter carries them; \
+             the prototype the declaration gives lists every parameter"
         );
         assert_eq!(
             named[2..],
@@ -5090,7 +5316,8 @@ mod tests {
         );
         assert_eq!(
             kept[0],
-            "// assumes: xmm2 read as the caller left it; no parameter carries it"
+            "// assumes: xmm2, r8 read as the caller left them; no parameter carries them; \
+             the prototype the declaration gives lists every parameter"
         );
         assert_eq!(
             kept[2..],
@@ -5153,6 +5380,79 @@ mod tests {
                 "}",
             ]
         );
+    }
+
+    /// The prototype replaces a stored header with more parameters where
+    /// the body passes each extra one on whole to a direct call and reads
+    /// it nowhere else: those are the registers the caller left, which the
+    /// `// assumes:` line says, with the prototype it rests on. An extra
+    /// one computed with, a memory address made of one, or another
+    /// function folded at the address that passes its values otherwise
+    /// keeps the stored header.
+    #[test]
+    fn a_prototype_with_fewer_parameters_replaces_the_header_where_the_rest_are_forwarded() {
+        let prototypes: &[(&str, &str)] = &[
+            ("0x3000", "unsigned long long only(unsigned long long a)"),
+            ("0x3100", "unsigned long long one(unsigned long long a)"),
+            ("0x3200", "unsigned long long uno(unsigned long long a)"),
+            ("0x3300", "unsigned long long ein(unsigned long long a)"),
+        ];
+        let body = |entry: u64, read: &str| {
+            vec![
+                format!(
+                    "uint64_t sub_{entry:x}(uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {{"
+                ),
+                format!("    v1 = sub_3900(rcx, rdx, /*r8*/ r9, {read});"),
+                "    return v1 + 1;".to_owned(),
+                "}".to_owned(),
+            ]
+        };
+        let run = |entry: u64, read: &str, folded: &[&str]| {
+            let texts = body(entry, read);
+            let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+            folded_texts(Abi::WIN64, prototypes, folded, entry, &[], &texts)
+        };
+        let shown = run(0x3000, "r8", &[]);
+        assert!(
+            shown[0].starts_with("unsigned long long only(unsigned long long a) {")
+                && shown[0].ends_with(
+                    " // assumes: rdx, r8, r9 read as the caller left them; no parameter \
+                     carries them; the prototype the declaration gives lists every parameter"
+                ),
+            "{shown:?}"
+        );
+        assert_eq!(shown[1], "    v1 = sub_3900(a, rdx, /*r8*/ r9, r8);");
+        // Otherwise the header keeps its count and is renamed by
+        // register.
+        for (entry, name, read, folded) in [
+            (0x3100, "one", "r8 + 1", &[][..]),
+            (0x3200, "uno", "*(uint64_t*)r8", &[][..]),
+            (0x3300, "ein", "r8", &["0x3300"][..]),
+        ] {
+            let shown = run(entry, read, folded);
+            let kept: Vec<String> = body(entry, read)
+                .iter()
+                .map(|line| {
+                    line.replace(&format!("sub_{entry:x}"), name)
+                        .replace("rcx", "a")
+                })
+                .collect();
+            assert_eq!(shown, kept, "{read} {folded:?}");
+        }
+        // Where an `// assumes:` line is, the clause is on it.
+        let texts = [
+            "// assumes: rbx read as the caller left it; no parameter carries it",
+            "uint64_t sub_3000(uint64_t rcx, uint64_t rdx) {",
+            "    return sub_3900(rcx, rdx);",
+            "}",
+        ];
+        let shown = folded_texts(Abi::WIN64, prototypes, &[], 0x3000, &["rbx"], &texts);
+        assert_eq!(
+            shown[0],
+            "// assumes: rbx, rdx read as the caller left them; no parameter carries them; \
+             the prototype the declaration gives lists every parameter"
+        );
+        assert_eq!(shown[2], "    return sub_3900(a, rdx);");
     }
 
     /// A `float` parameter the stored header declares as its whole
@@ -5364,14 +5664,15 @@ mod tests {
                 ),
                 // An inferred argument list longer than the prototype: by
                 // position; the header, which keeps its own list, is no call.
+                // (R8 is not passed on whole: the header keeps its count.)
                 (
                     0x2500,
                     &[
                         "uint64_t sub_2500(uint64_t rcx, uint64_t rdx, uint64_t r8) {",
-                        "    return sub_2100(rcx & 1, 2, r8) + 1;",
+                        "    return sub_2100(rcx & 1, 2, r8 ^ 1) + 1;",
                         "}",
                     ],
-                    &["    return callee((uint8_t)(a & 1), 2, r8) + 1;", "}"],
+                    &["    return callee((uint8_t)(a & 1), 2, r8 ^ 1) + 1;", "}"],
                 ),
             ],
         );
