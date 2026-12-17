@@ -90,3 +90,28 @@ lane. The text shows the register whole. `xv_negate` (a sign mask) and
 `xv_twice` a register with a vector's lanes above its argument, and they
 pass through to its result, but a `float` parameter's upper lanes are
 unspecified under both conventions and no C code reads them.
+
+`masks.c` (gcc 13.3 with `-mssse3`, cl 19.50 with `/Oi`):
+
+| file | sha256 |
+|---|---|
+| masks_gcc.so | 583da87cb2ac3d5cbe04fc24dfc411c492176b2b990c98bc931009392d62f4c1 |
+| masks_cl.dll | d4626fd86214f4496c456684480987efe5e859a8f02c0b4b8dd56260d92ef386 |
+
+| function | gcc | cl |
+|---|---|---|
+| xm_or1 | 0x1000 | 0x180001030 |
+| xm_xor2 | 0x1020 | 0x180001060 |
+| xm_and_q | 0x1050 | 0x180001000 |
+| xm_q | 0x1070 | 0x180001050 |
+| xm_lpi | 0x1090 | 0x180001020 |
+| xs_neg | 0x10b0 | 0x180001090 |
+| xs_negd | 0x10d0 | 0x1800010a0 |
+| xs_fabs | 0x10f0 | 0x180001080 |
+
+`xm_and_q`, `xm_q` and `xm_lpi` load 64 bits (`movq`, `movlps`) under a
+float lane: the half above it is a second float. `xm_or1` and `xm_xor2`
+set or flip lanes with 1.0f and 2.0f in every lane (cl loads them from a
+16-byte pool; gcc broadcasts them). The text shows the register whole.
+The `xs_` functions return scalars made with a sign-bit or absolute mask
+(or none) and stay a `float` or `double`.

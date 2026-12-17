@@ -31,3 +31,9 @@ zig cc -target x86_64-linux-gnu -O2 -g0 -shared -fPIC \
 "$cl/cl" /nologo /O2 /GS- /Brepro /c "$here/vectors.c" /Fovectors.obj
 "$cl/link" /nologo /DLL /NOENTRY /NODEFAULTLIB /Brepro /OUT:vectors_cl.dll vectors.obj
 rm -f vectors.obj vectors_cl.lib vectors_cl.exp
+# masks.c, 64-bit loads and repeated constants under a float lane (gcc
+# 13.3 and cl 19.50; /Oi makes fabsf the instruction).
+gcc -O2 -mssse3 -shared -fPIC -nostdlib -o masks_gcc.so "$here/masks.c"
+"$cl/cl" /nologo /O2 /Oi /GS- /Brepro /c "$here/masks.c" /Fomasks.obj
+"$cl/link" /nologo /DLL /NOENTRY /NODEFAULTLIB /Brepro /OUT:masks_cl.dll masks.obj
+rm -f masks.obj masks_cl.lib masks_cl.exp

@@ -11851,3 +11851,82 @@ fn lanes_not_proven_scalar_show_the_whole_register() {
         assert!(!text.contains(CLAUSE), "{text}");
     }
 }
+
+/// `tests/fixtures/xmm_upper/masks.c` (gcc and cl): a 64-bit load under
+/// a float lane holds a second float above it, and an `or` or `xor` with
+/// a constant repeated in every lane that is not the sign bit puts data
+/// there. Each returns the vector its source builds, so the register is
+/// shown whole. A negation or an absolute value by a sign mask keeps its
+/// scalar.
+#[test]
+fn half_loads_and_repeated_constants_under_a_float_are_the_whole_register() {
+    const LOW: &str = "upper lanes are not shown";
+    let texts = |file: &str| {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/xmm_upper")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-xmm-masks-{file}"), &bytes);
+        let store = cold.store("store");
+        move |address: &str| {
+            let cold = &cold;
+            ok(&store, &["decompile", cold.path.as_str(), address])["pseudocode"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let header = |text: &str| -> String {
+        text.lines()
+            .find(|line| {
+                (line.contains(" xm_") || line.contains(" xs_")) && line.trim_end().ends_with('{')
+            })
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let gcc = texts("masks_gcc.so");
+    let cl = texts("masks_cl.dll");
+    // xm_and_q, xm_q, xm_lpi (gcc builds the repeated constants with a
+    // broadcast, already whole); then xs_negd and xs_fabs.
+    // cl: xm_and_q, xm_lpi, xm_or1, xm_q, xm_xor2; then xs_fabs, xs_neg
+    // and xs_negd.
+    for (compiler, text, vectors, scalars) in [
+        (
+            "gcc",
+            &gcc as &dyn Fn(&str) -> String,
+            &["0x1050", "0x1070", "0x1090"][..],
+            &["0x10d0", "0x10f0"][..],
+        ),
+        (
+            "cl",
+            &cl,
+            &[
+                "0x180001000",
+                "0x180001020",
+                "0x180001030",
+                "0x180001050",
+                "0x180001060",
+            ][..],
+            &["0x180001080", "0x180001090", "0x1800010a0"][..],
+        ),
+    ] {
+        for &address in vectors {
+            let text = text(address);
+            assert!(
+                header(&text).contains("/*xmm0*/"),
+                "{compiler} {address}: {text}"
+            );
+            assert!(!text.contains(LOW), "{compiler} {address}: {text}");
+        }
+        for &address in scalars {
+            let text = text(address);
+            let header = header(&text);
+            assert!(
+                header.contains("/*float*/ uint32_t") || header.contains("/*double*/ uint64_t"),
+                "{compiler} {address}: {text}"
+            );
+        }
+    }
+}
