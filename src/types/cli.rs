@@ -205,8 +205,9 @@ pub fn load(session: &Session<'_>, args: &LoadArgs) -> Result<Value> {
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct RemoveArgs {
-    /// struct, union, enum, typedef (with --name); signature, global (with
-    /// --address); variable (with --address and --variable).
+    /// struct, union, enum, typedef (with --name; an enum with its parts);
+    /// enum_part (with --name as its key, "N:enum"); signature, global
+    /// (with --address); variable (with --address and --variable).
     #[arg(long)]
     pub kind: Option<String>,
     #[arg(long)]

@@ -42,7 +42,32 @@ pub const KINDS: [&str; 10] = [
 ];
 
 /// Parts one enum's enumerators may be split into.
-const MAX_ENUM_PARTS: u64 = 64;
+pub const MAX_ENUM_PARTS: u64 = 64;
+
+/// The keys of the stored parts of enum `name` (see [`split_enum`]) from
+/// part `from` on: whatever is in the set, whether its entry still
+/// counts them or not.
+pub fn enum_part_keys(set: &AnnotationSet, name: &str, from: u64) -> Vec<String> {
+    (from.max(1)..=MAX_ENUM_PARTS)
+        .map(|part| enum_part_key(name, part))
+        .filter(|key| set.get(ENUM_PART, key).is_some())
+        .collect()
+}
+
+/// The SHA-256 (hex) of a whole enumerator list as serialized: the entry
+/// and every part of a split enum carry it, so parts of another split of
+/// the same file (another version's part size or member cap) are not
+/// joined to the entry.
+fn enumerators_hash(enumerators: &[Value]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(enumerators).ok()?;
+    Some(
+        Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
 
 /// The key of part `part` (from 1) of the enumerators of enum `name`.
 pub fn enum_part_key(name: &str, part: u64) -> String {
@@ -76,16 +101,19 @@ pub fn split_enum(name: &str, value: &mut Value, part_bytes: usize) -> Option<Ve
         return None;
     }
     let count = enumerators.len();
+    let hash = enumerators_hash(enumerators)?;
     let mut chunks = chunks.into_iter();
     value["enumerators"] = Value::Array(chunks.next()?);
     value["enumerator_parts"] = json!(parts);
     value["enumerator_count"] = json!(count);
+    value["enumerators_hash"] = json!(hash);
     Some(
         chunks
             .map(|chunk| {
                 json!({
                     "source": value["source"],
                     "debug_file": value["debug_file"],
+                    "enumerators_hash": hash,
                     "enumerators": chunk,
                 })
             })
@@ -95,8 +123,9 @@ pub fn split_enum(name: &str, value: &mut Value, part_bytes: usize) -> Option<Ve
 
 /// The enum entry `value` of `name` with the enumerators of its parts
 /// (see [`split_enum`]) joined in: every part present, from the same
-/// source and debug file, and the count the entry gives. An entry without
-/// parts is returned as it is. None where a part is missing or disagrees.
+/// source, debug file and split (the hash of the whole list), and the
+/// count and hash the entry gives. An entry without parts is returned as
+/// it is. None where a part is missing or disagrees.
 pub fn joined_enum<'v>(
     set: &AnnotationSet,
     name: &str,
@@ -118,7 +147,10 @@ pub fn joined_enum<'v>(
     for part in 1..=parts {
         let entry = set.get(ENUM_PART, &enum_part_key(name, part))?;
         let part = unpack(&entry.value);
-        if part["source"] != joined["source"] || part["debug_file"] != joined["debug_file"] {
+        if part["source"] != joined["source"]
+            || part["debug_file"] != joined["debug_file"]
+            || part["enumerators_hash"] != joined["enumerators_hash"]
+        {
             return None;
         }
         enumerators.extend(part["enumerators"].as_array()?.iter().cloned());
@@ -126,9 +158,16 @@ pub fn joined_enum<'v>(
     if u64::try_from(enumerators.len()).ok()? != count {
         return None;
     }
+    // An entry written before the hash was kept has none.
+    if let Some(hash) = joined["enumerators_hash"].as_str()
+        && enumerators_hash(&enumerators).as_deref() != Some(hash)
+    {
+        return None;
+    }
     let map = joined.as_object_mut()?;
     map.remove("enumerator_parts");
     map.remove("enumerator_count");
+    map.remove("enumerators_hash");
     map.insert("enumerators".into(), Value::Array(enumerators));
     Some(std::borrow::Cow::Owned(joined))
 }
@@ -581,6 +620,9 @@ pub fn def_to_json(
     if let Some(pack) = def.pack {
         value.insert("pack".into(), json!(pack));
     }
+    if def.members_cut {
+        value.insert("members_cut".into(), json!(true));
+    }
     match def.kind {
         DefKind::Struct | DefKind::Union => {
             let fields: Vec<Value> = def
@@ -739,6 +781,7 @@ pub fn def_from_json(kind: DefKind, name: &str, value: &Value) -> Result<TypeDef
     def.member_linkage = value["member_linkage"].as_str().map(str::to_owned);
     def.member_addresses = member_addresses(value);
     def.pass_by_reference = value["pass_by_reference"].as_bool();
+    def.members_cut = value["members_cut"] == true;
     // A record written before these were kept says neither: whether the
     // type declares member functions is then not known, which counts as
     // declaring some (a C++ class result then names no parameter).
@@ -1412,5 +1455,110 @@ mod tests {
         let mut small = whole.clone();
         assert!(split_enum("wide", &mut small, 1 << 20).is_none());
         assert_eq!(small, whole);
+    }
+
+    /// The entry and every part carry the hash of the whole list: parts of
+    /// another split, or a part whose enumerators changed while the count
+    /// stayed, are not joined; an entry written without the hash (and its
+    /// parts) still is.
+    #[test]
+    fn a_split_enum_joins_only_the_parts_of_its_own_list() {
+        let mut def = TypeDef::new(DefKind::Enum, "wide");
+        def.size = Some(4);
+        for n in 0..600 {
+            def.enumerators
+                .push((format!("wide_constant_{n:04}"), i64::from(n) * 2));
+        }
+        let mut value = def_to_json(&def, DEBUG_INFO, &Abi::WIN64, &c::NoTypes, Some("feed"));
+        let parts = split_enum("wide", &mut value, 4096).unwrap();
+        let hash = value["enumerators_hash"].as_str().unwrap().to_owned();
+        assert_eq!(hash.len(), 64);
+        assert!(
+            parts
+                .iter()
+                .all(|part| part["enumerators_hash"] == hash.as_str())
+        );
+        let read = |head: &Value, parts: &[Value]| {
+            let mut set = AnnotationSet::default();
+            set.insert_for_tests(ENUM, "wide", entry(pack(head.clone())));
+            for (n, part) in parts.iter().enumerate() {
+                let key = enum_part_key("wide", n as u64 + 1);
+                set.insert_for_tests(ENUM_PART, &key, entry(pack(part.clone())));
+            }
+            SetResolver::new(&set).lookup(DefKind::Enum, "wide")
+        };
+        assert_eq!(read(&value, &parts).unwrap().enumerators, def.enumerators);
+        // A constant of a part named or valued otherwise, same count and
+        // same file: not joined.
+        let mut renamed = parts.clone();
+        renamed[1]["enumerators"][0][0] = json!("wide_other");
+        assert!(read(&value, &renamed).is_none());
+        let mut revalued = parts.clone();
+        revalued[0]["enumerators"][3][1] = json!(7);
+        assert!(read(&value, &revalued).is_none());
+        // A part of another split of the list (another hash).
+        let mut other = parts.clone();
+        other[2]["enumerators_hash"] = json!("00");
+        assert!(read(&value, &other).is_none());
+        // Written before the hash: read as before.
+        let mut old_head = value.clone();
+        old_head.as_object_mut().unwrap().remove("enumerators_hash");
+        let old_parts: Vec<Value> = parts
+            .iter()
+            .map(|part| {
+                let mut part = part.clone();
+                part.as_object_mut().unwrap().remove("enumerators_hash");
+                part
+            })
+            .collect();
+        assert_eq!(
+            read(&old_head, &old_parts).unwrap().enumerators,
+            def.enumerators
+        );
+        // A part with the hash under an entry without it: not joined.
+        assert!(read(&old_head, &parts).is_none());
+    }
+
+    /// The stored parts of an enum, whether its entry counts them or not.
+    #[test]
+    fn the_parts_of_an_enum_are_found_by_name() {
+        let mut set = AnnotationSet::default();
+        for key in ["1:wide", "2:wide", "5:wide", "1:wider", "1:w"] {
+            set.insert_for_tests(ENUM_PART, key, entry(json!({})));
+        }
+        assert_eq!(
+            enum_part_keys(&set, "wide", 1),
+            ["1:wide", "2:wide", "5:wide"]
+        );
+        assert_eq!(enum_part_keys(&set, "wide", 2), ["2:wide", "5:wide"]);
+        assert_eq!(
+            enum_part_keys(&set, "wide", 0),
+            ["1:wide", "2:wide", "5:wide"]
+        );
+        assert!(enum_part_keys(&set, "wide", 6).is_empty());
+        assert!(enum_part_keys(&set, "none", 1).is_empty());
+    }
+
+    /// A definition the reader cut says so in its entry, and reads back so.
+    #[test]
+    fn a_cut_definition_says_so_in_its_entry() {
+        let mut def = TypeDef::new(DefKind::Enum, "cut");
+        def.size = Some(4);
+        def.enumerators.push(("cut_a".to_owned(), 1));
+        let whole = def_to_json(&def, DEBUG_INFO, &Abi::WIN64, &c::NoTypes, None);
+        assert!(whole.get("members_cut").is_none());
+        assert!(
+            !def_from_json(DefKind::Enum, "cut", &whole)
+                .unwrap()
+                .members_cut
+        );
+        def.members_cut = true;
+        let cut = def_to_json(&def, DEBUG_INFO, &Abi::WIN64, &c::NoTypes, None);
+        assert_eq!(cut["members_cut"], true);
+        assert!(
+            def_from_json(DefKind::Enum, "cut", &cut)
+                .unwrap()
+                .members_cut
+        );
     }
 }

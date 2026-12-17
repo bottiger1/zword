@@ -408,6 +408,10 @@ fn row(
         "by": entry.by.as_str(),
         "revision": entry.revision,
     });
+    // The reader kept only the first members: the rest are missing.
+    if value["members_cut"] == true {
+        out["members_cut"] = json!(true);
+    }
     // An enum whose enumerators are split reads them through the set.
     let def = store::def_kind_of(kind).and_then(|def_kind| {
         if value["enumerator_parts"].is_null() {
@@ -948,7 +952,8 @@ fn used_types(signature: &Signature) -> Vec<(DefKind, String)> {
 /// What a `remove_types` call removes.
 #[derive(Debug, Clone, Default)]
 pub struct Remove {
-    /// struct, union, enum, typedef with `name`; signature, variable,
+    /// struct, union, enum, typedef with `name` (an enum with its parts);
+    /// enum_part with `name` as its key, "N:enum"; signature, variable,
     /// global with `address`.
     pub kind: Option<String>,
     pub name: Option<String>,
@@ -990,7 +995,10 @@ pub fn remove(session: &Session<'_>, request: &Remove, writer: &Writer) -> Resul
         let kind = listing_kind(request.kind.as_deref().ok_or_else(|| {
             anyhow::anyhow!("give kind with name or address, or debug_file, or all_debug_info")
         })?)?;
-        let key = if store::def_kind_of(kind).is_some() || kind == store::DEBUG_FILE {
+        let key = if store::def_kind_of(kind).is_some()
+            || kind == store::DEBUG_FILE
+            || kind == store::ENUM_PART
+        {
             request
                 .name
                 .clone()
@@ -1008,6 +1016,13 @@ pub fn remove(session: &Session<'_>, request: &Remove, writer: &Writer) -> Resul
                 _ => address_key(address),
             }
         };
+        // An enum goes with its parts, also ones its entry no longer
+        // counts.
+        if kind == store::ENUM {
+            for part in store::enum_part_keys(&set, &key, 1) {
+                edits.push(Edit::remove(store::ENUM_PART, part));
+            }
+        }
         edits.push(Edit::remove(kind, key));
     }
     if edits.is_empty() {

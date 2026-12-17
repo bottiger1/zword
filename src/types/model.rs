@@ -322,6 +322,9 @@ pub struct TypeDef {
     /// `DW_AT_calling_convention` on the type): `Some(true)` by reference
     /// (not trivial for the purpose of calls), `Some(false)` by value.
     pub pass_by_reference: Option<bool>,
+    /// The reader kept only the first [`MAX_MEMBERS`] members or
+    /// enumerators: the rest are missing, not absent.
+    pub members_cut: bool,
 }
 
 /// Addresses of member function definitions kept per type.
@@ -344,6 +347,7 @@ impl TypeDef {
             member_addresses: Vec::new(),
             member_functions: false,
             pass_by_reference: None,
+            members_cut: false,
         }
     }
 }

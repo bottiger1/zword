@@ -723,6 +723,8 @@ fn convert(
         } else {
             Vec::new()
         };
+        let written = import.dropped_count == dropped;
+        let count = parts.len() as u64;
         for (part, value) in (1u64..).zip(parts) {
             if !import.push(
                 store::ENUM_PART,
@@ -730,6 +732,13 @@ fn convert(
                 value,
             ) {
                 break;
+            }
+        }
+        // The parts of an earlier, longer enum of the name past this
+        // one's: no entry counts them any more.
+        if def.kind == DefKind::Enum && written {
+            for key in store::enum_part_keys(set, &def.name, count + 1) {
+                import.edits.push(Edit::remove(store::ENUM_PART, key));
             }
         }
     }

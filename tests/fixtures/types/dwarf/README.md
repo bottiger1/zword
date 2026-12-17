@@ -3,7 +3,7 @@
 Inputs for the tests in `src/types/dwarf.rs`. Built on Ubuntu 24.04 (WSL) with
 GCC 13.3.0, clang 18.1.3, ld.lld 18, GNU objcopy 2.42 and llvm-objcopy 18, in a
 directory holding `a.c`, `anon_a.cpp`, `anon_b.cpp`, `b.c`, `calls.cpp`,
-`common.h`, `copies.c`, `dup_a.cpp`, `dup_b.cpp`, `long.cpp`, `fp16.c`, `p.cpp`, `ranges.c`, `nocall.c`, `ret.cpp`, `scope.cpp`, `tombs.c`, `trivial.cpp` and
+`common.h`, `copies.c`, `dup_a.cpp`, `dup_b.cpp`, `long.cpp`, `fp16.c`, `p.cpp`, `ranges.c`, `nocall.c`, `ret.cpp`, `scope.cpp`, `tombs.c`, `trivial.cpp`, `cut.c` (written by `cut.py`), `cut_short.c` and
 `vec.cpp` (all here).
 `--only-keep-debug` files keep the section headers and the debug sections; code
 sections are `SHT_NOBITS`. None of the debug sections is compressed.
@@ -59,6 +59,8 @@ use `clang-18` and `clang++-18` and add these target arguments.
 | `copies_gcc_O2.so` | `gcc "$map" -gdwarf-5 -O2 -fPIC -shared -o copies_gcc_O2.so copies.c` (GCC 11.4.0 on Ubuntu 22.04 x86-64) |
 | `copies_gcc_O2_icf.so` | `gcc "$map" -gdwarf-5 -O2 -fPIC -ffunction-sections -c -o copies.o copies.c`, then `ld.lld -shared --icf=all -o copies_gcc_O2_icf.so copies.o` (GCC 11.4.0, ld.lld 20.1.8 on Ubuntu 22.04 x86-64) |
 | `nocall_clang_O2.so` | `clang "$map" -gdwarf-5 -O2 -fPIC -shared -o nocall_clang_O2.so nocall.c` (clang 20.1.8 on Ubuntu 22.04 x86-64) |
+| `cut_gcc_O2.so` | `python3 cut.py`, then `gcc "$map" -gdwarf-5 -O2 -fPIC -shared -o cut_gcc_O2.so cut.c` (GCC 11.4.0 on Ubuntu 22.04 x86-64) |
+| `cut_short_gcc_O2.so` | `gcc "$map" -gdwarf-5 -O2 -fPIC -shared -o cut_short_gcc_O2.so cut_short.c` (same) |
 
 What each covers:
 
@@ -135,6 +137,10 @@ What each covers:
 - `tombs.c`: `--gc-sections` removes the hidden, unreferenced `unused_scale`
   and `unused_level`. Their DWARF entries stay, with `DW_AT_low_pc` 0 and
   `DW_OP_addr 0x0`; `kept_sum` is at 0x1380 and `kept_level` at 0x3448.
+- `cut.py`: writes `cut.c`, whose `long_enum` has 4,100 constants
+  (`long_enum_NNNN` = NNNN * 3), past the reader's 4,096-member cap, and
+  `long_weigh`, which compares with `long_enum_4099` (0x3009), a constant
+  the cut leaves out. `cut_short.c` has a `long_enum` of two constants.
 
 The facts the tests assert (sizes, offsets, bit positions, frame offsets,
 registers, low/high pc) were read from `llvm-dwarfdump --debug-info` (and

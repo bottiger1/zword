@@ -5788,6 +5788,7 @@ mod tests {
                 member_addresses: Vec::new(),
                 member_functions: false,
                 pass_by_reference: None,
+                members_cut: false,
             };
             let value = store::def_to_json(&def, store::DECLARED, &abi, &c::NoTypes, None);
             set.insert_for_tests(store::def_kind_name(def.kind), name, entry(value));

@@ -2898,6 +2898,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
             td.member_linkage = rd.member_linkage;
             td.member_functions = rd.member_functions;
             td.pass_by_reference = rd.pass_by_reference;
+            td.members_cut = rd.cut;
             td.member_addresses = addresses.remove(&index).unwrap_or_default();
             if rd.kind == DefKind::Typedef || rd.kind == DefKind::Enum {
                 if rd.target.is_some() || rd.kind == DefKind::Typedef {
@@ -4344,6 +4345,22 @@ mod tests {
         assert!(func(&d, "skip").clone);
         assert_eq!(func(&d, "skip").params.len(), 3);
         assert!(!func(&d, "use_skip").clone);
+    }
+
+    #[test]
+    fn a_definition_past_the_member_cap_is_marked_cut() {
+        // cut_gcc_O2.so: long_enum has 4,100 constants.
+        let d = load("cut_gcc_O2.so");
+        let long = ty(&d, DefKind::Enum, "long_enum");
+        assert_eq!(long.enumerators.len(), MAX_MEMBERS);
+        assert!(long.members_cut);
+        assert_eq!(
+            long.enumerators[4095],
+            ("long_enum_4095".to_owned(), 4095 * 3)
+        );
+        let short = ty(&load("cut_short_gcc_O2.so"), DefKind::Enum, "long_enum");
+        assert_eq!(short.enumerators.len(), 2);
+        assert!(!short.members_cut);
     }
 
     #[test]

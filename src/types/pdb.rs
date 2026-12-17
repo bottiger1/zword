@@ -3002,6 +3002,7 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
         } else {
             (Vec::new(), false)
         };
+        td.members_cut = cut;
         if cut {
             ctx.info.truncated = true;
             ctx.info.problem(format!(

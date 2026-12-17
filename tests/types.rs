@@ -276,6 +276,85 @@ fn debug_entries_of_removed_code_and_data_store_nothing() {
     );
 }
 
+/// `cut_gcc_O2.so` (from `cut.py`): an enum of 4,100 constants, past the
+/// reader's member cap. Its entry says it was cut. A part is removed by its
+/// key, the enum with all its parts, and a shorter enum of the name
+/// imported over it leaves none of the longer one's parts.
+#[test]
+fn a_cut_enum_says_so_and_its_parts_leave_with_it() {
+    let scratch = fixtures::Scratch::new("types-cut-enum");
+    let store = scratch.0.join("store");
+    let so = fixture("dwarf/cut_gcc_O2.so", &scratch.0.join("in"));
+    let short = fixture("dwarf/cut_short_gcc_O2.so", &scratch.0.join("in"));
+    let load = || {
+        let loaded = run(&store, &["types-load", so.to_str().unwrap()]);
+        assert_eq!(loaded["status"], "partial", "{loaded}");
+        loaded["binary_id"].as_str().unwrap().to_owned()
+    };
+    let id = load();
+    let parts = || {
+        run(&store, &["types", &id, "--kind", "enum_part"])["rows"]
+            .as_array()
+            .map_or(0, Vec::len)
+    };
+    let listed = run(&store, &["types", &id, "--name", "long_enum", "--full"]);
+    let row = &listed["rows"][0];
+    assert_eq!(row["members_cut"], true, "{:.400}", row.to_string());
+    let enumerators = row["definition"]["enumerators"].as_array().unwrap();
+    assert_eq!(enumerators.len(), 4096);
+    let total = parts();
+    assert!(total >= 2, "{total}");
+    // One part by its key: the enum is no longer read.
+    let removed = run(
+        &store,
+        &[
+            "types-remove",
+            &id,
+            "--kind",
+            "enum_part",
+            "--name",
+            "1:long_enum",
+        ],
+    );
+    assert_eq!(removed["removed"], 1, "{removed}");
+    assert_eq!(parts(), total - 1);
+    let listed = run(&store, &["types", &id, "--name", "long_enum", "--full"]);
+    assert!(
+        listed["rows"][0].get("definition").is_none(),
+        "{listed:.400}"
+    );
+    // The enum with its parts, also the ones its entry no longer reads.
+    let removed = run(
+        &store,
+        &["types-remove", &id, "--kind", "enum", "--name", "long_enum"],
+    );
+    assert_eq!(removed["removed"], total, "{removed}");
+    assert_eq!(parts(), 0);
+    // A shorter enum of the name over the long one.
+    load();
+    assert_eq!(parts(), total);
+    let loaded = run(
+        &store,
+        &[
+            "types-load",
+            &id,
+            short.to_str().unwrap(),
+            "--force",
+            "--replace",
+        ],
+    );
+    assert_eq!(loaded["status"], "applied", "{loaded}");
+    assert_eq!(parts(), 0);
+    let listed = run(&store, &["types", &id, "--name", "long_enum", "--full"]);
+    let row = &listed["rows"][0];
+    assert!(row.get("members_cut").is_none(), "{row}");
+    assert_eq!(
+        row["definition"]["enumerators"],
+        serde_json::json!([["long_enum_short_a", 1], ["long_enum_short_b", 2]]),
+        "{row}"
+    );
+}
+
 #[test]
 fn types_only_import_takes_the_types_of_another_build_and_no_addresses() {
     let scratch = fixtures::Scratch::new("types-only");
@@ -1019,6 +1098,8 @@ fn an_enum_longer_than_one_entry_is_stored_whole() {
     let listed = run(&store, &["types", &id, "--name", "Signal", "--full"]);
     let row = &listed["rows"][0];
     assert_eq!(row["kind"], "enum", "{listed}");
+    // Under the member cap: whole, not cut.
+    assert!(row.get("members_cut").is_none(), "{listed:.300}");
     let enumerators = row["definition"]["enumerators"]
         .as_array()
         .cloned()
