@@ -6493,7 +6493,20 @@ mod tests {
             let mut value = store::signature_to_json(Some(&name), &sig, store::DECLARED);
             for (_, flag) in flags.iter().filter(|(key, _)| key == entry_key) {
                 value["folded"] = json!(2);
-                value[*flag] = json!(true);
+                if *flag == "pdb_record_without_flag" {
+                    // From a PDB whose record a store written before the
+                    // folds_unseen flag holds: neither says it.
+                    let sha = "0123456789abcdef".repeat(4);
+                    value["source"] = json!(store::DEBUG_INFO);
+                    value["debug_file"] = json!(store::debug_ref(&sha));
+                    set.insert_for_tests(
+                        store::DEBUG_FILE,
+                        &sha,
+                        entry(json!({"sha256": sha, "format": "pdb"})),
+                    );
+                } else {
+                    value[*flag] = json!(true);
+                }
             }
             set.insert_for_tests(store::SIGNATURE, entry_key, entry(value));
         }
@@ -7148,24 +7161,27 @@ mod tests {
             "{shown:#?}"
         );
         // A PDB's prototypes: the assumption is stated, for an argument's
-        // enumerator and a result's.
-        let shown = run(
-            &[("0x6300", "folds_unseen"), ("0x6500", "folds_unseen")],
-            None,
-        );
-        assert_eq!(
-            shown[4], "    set(M_ON, (int)v2, 2, 3, 4, 5);",
-            "{shown:#?}"
-        );
-        assert_eq!(shown[6], "    if (v1 == M_WAIT) return 1;", "{shown:#?}");
-        for callee in ["0x6300", "0x6500"] {
-            assert!(
-                shown[0].contains(&format!(
-                    "the callee at {callee} is the function its PDB names \
-                     (identical-code folding may merge others)"
-                )),
-                "{shown:#?}"
+        // enumerator and a result's. Also where a store written before the
+        // flag existed holds the PDB's record without it.
+        for flag in ["folds_unseen", "pdb_record_without_flag"] {
+            let shown = run(&[("0x6300", flag), ("0x6500", flag)], None);
+            assert_eq!(
+                shown[4], "    set(M_ON, (int)v2, 2, 3, 4, 5);",
+                "{flag}: {shown:#?}"
             );
+            assert_eq!(
+                shown[6], "    if (v1 == M_WAIT) return 1;",
+                "{flag}: {shown:#?}"
+            );
+            for callee in ["0x6300", "0x6500"] {
+                assert!(
+                    shown[0].contains(&format!(
+                        "the callee at {callee} is the function its PDB names \
+                         (identical-code folding may merge others)"
+                    )),
+                    "{flag}: {shown:#?}"
+                );
+            }
         }
         // A compiler's copy shows its own header as the code has it.
         let own = [

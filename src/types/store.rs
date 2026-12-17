@@ -192,10 +192,11 @@ pub fn provenance(set: &AnnotationSet, value: &Value) -> &'static str {
 /// Whether the entry `value` (unpacked) comes from a debug file that keeps
 /// one name for the functions identical code folding merged (a PDB): its
 /// prototype is not known to be the only function's at its address. The
-/// set's record of the file says so; entries written before carry the
-/// flag themselves. An entry from a debug file the set no longer records
-/// (its record removed alone) may be a PDB's: a fold is not known to be
-/// seen.
+/// set's record of the file says so, and a PDB's record says so unless it
+/// states otherwise (a record written before the flag existed has none);
+/// entries written before carry the flag themselves. An entry from a debug
+/// file the set no longer records (its record removed alone) may be a
+/// PDB's: a fold is not known to be seen.
 pub fn folds_unseen(set: &AnnotationSet, value: &Value) -> bool {
     if value["folds_unseen"] == true {
         return true;
@@ -208,7 +209,11 @@ pub fn folds_unseen(set: &AnnotationSet, value: &Value) -> bool {
         .prefixed(DEBUG_FILE, reference)
         .filter(|(key, _)| reference.len() == 16 && key.len() == 64)
         .peekable();
-    files.peek().is_none() || files.any(|(_, file)| file.value["folds_unseen"] == true)
+    files.peek().is_none()
+        || files.any(|(_, file)| {
+            file.value["folds_unseen"] == true
+                || (file.value["format"] == "pdb" && file.value["folds_unseen"] != false)
+        })
 }
 
 /// Whether `value` names, by its 16-digit reference, a debug file the set
@@ -1261,6 +1266,23 @@ mod tests {
         let from = |file: &str| json!({"source": "debug_info", "debug_file": debug_ref(file)});
         assert!(folds_unseen(&set, &from(&pdb)));
         assert!(!folds_unseen(&set, &from(&elf)));
+        // A PDB's record written before the flag (no folds_unseen field,
+        // no flag on its entries): a fold is not seen. Only a record that
+        // says false says otherwise.
+        let older = "00112233445566778899aabbccddeeff".repeat(2);
+        set.insert_for_tests(
+            DEBUG_FILE,
+            &older,
+            entry(json!({"sha256": older, "format": "pdb"})),
+        );
+        assert!(folds_unseen(&set, &from(&older)));
+        let stated = "ffeeddccbbaa99887766554433221100".repeat(2);
+        set.insert_for_tests(
+            DEBUG_FILE,
+            &stated,
+            entry(json!({"sha256": stated, "format": "pdb", "folds_unseen": false})),
+        );
+        assert!(!folds_unseen(&set, &from(&stated)));
         // An entry stated otherwise than by a debug file: nothing is said.
         assert!(!folds_unseen(&set, &json!({"source": "declared"})));
         assert!(!folds_unseen(&set, &json!({"source": "imported"})));
