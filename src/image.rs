@@ -5715,6 +5715,77 @@ impl Image {
         crate::discovery::elf_plt::read_stub_sections(&mut *file)
     }
 
+    /// The slots of an x86-64 ELF image that an indirect function's
+    /// resolver fills, each with the resolver's address: an `IRELATIVE`
+    /// relocation's (its addend), or a slot bound to an `STT_GNU_IFUNC`
+    /// symbol the image defines (its value). At most `limit`; empty when
+    /// the tables do not read.
+    pub(crate) fn elf_irelative_slots(&self, limit: usize) -> Vec<(u64, u64)> {
+        self.read_elf_irelative_slots(limit).unwrap_or_default()
+    }
+
+    fn read_elf_irelative_slots(&self, limit: usize) -> Result<Vec<(u64, u64)>> {
+        use object::{Object, ObjectSymbol, ObjectSymbolTable, RelocationFlags, RelocationTarget};
+        let mut slots = Vec::new();
+        if self.info.format != "elf" || self.info.architecture != "x86_64" {
+            return Ok(slots);
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object::File::Elf64(image) = object::File::parse(&bounded)? else {
+            return Ok(slots);
+        };
+        // The dynamic relocations, .rela.dyn and .rela.plt alike: linkers
+        // put IRELATIVE rows in either.
+        let Some(relocations) = image.dynamic_relocations() else {
+            return Ok(slots);
+        };
+        let symbols = image.dynamic_symbol_table();
+        for (address, relocation) in relocations {
+            if slots.len() >= limit {
+                break;
+            }
+            let RelocationFlags::Elf { r_type } = relocation.flags() else {
+                continue;
+            };
+            let r_type = u64::from(r_type.0);
+            if r_type == R_X86_64_IRELATIVE {
+                if let Ok(resolver) = u64::try_from(relocation.addend()) {
+                    slots.push((address, resolver));
+                }
+                continue;
+            }
+            // GLOB_DAT, JUMP_SLOT, or R_X86_64_64 with no addend, of an
+            // indirect function this image defines (STT_GNU_IFUNC, as
+            // clang makes a local ifunc): the symbol's value is its
+            // resolver.
+            if !matches!(r_type, 1 | 6 | 7) || (r_type == 1 && relocation.addend() != 0) {
+                continue;
+            }
+            let (RelocationTarget::Symbol(index), Some(symbols)) =
+                (relocation.target(), symbols.as_ref())
+            else {
+                continue;
+            };
+            let Ok(symbol) = symbols.symbol_by_index(index) else {
+                continue;
+            };
+            if !symbol.is_undefined()
+                && symbol.address() != 0
+                && symbol.elf_symbol().st_type().0 == STT_GNU_IFUNC
+            {
+                slots.push((address, symbol.address()));
+            }
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        Ok(slots)
+    }
+
     /// The lazy-binding entries of an x86-64 ELF image's PLT sections that
     /// stand apart from the import stubs (beside `.plt.sec`, and in an
     /// IBT PLT): `[endbr64] push N; [bnd] jmp` to the section's first
@@ -5722,7 +5793,9 @@ impl Image {
     /// binds when that is proven: row N of `DT_JMPREL` is a `JUMP_SLOT`
     /// relocation of a slot that binds a named symbol, and the slot's word
     /// in the file, what calls jump through until the loader binds the
-    /// import, is the entry's address. None otherwise.
+    /// import, is the entry's address; or row N is an `IRELATIVE`
+    /// relocation, whose slot an indirect function's resolver fills. None
+    /// otherwise.
     pub(crate) fn elf_lazy_plt_entries(&self) -> Vec<(u64, Option<u64>)> {
         const RELA_BYTES: u64 = 24;
         let mut found = Vec::new();
@@ -5758,6 +5831,10 @@ impl Image {
                 .ok()?;
             let slot = u64_at(&row, 0, 1).ok()?;
             let info = u64_at(&row, 8, 1).ok()?;
+            // An IRELATIVE row binds no import: its slot is the resolver's.
+            if info & 0xffff_ffff == R_X86_64_IRELATIVE {
+                return Some(slot);
+            }
             let bound = slots.get(&slot)?;
             let initial = u64_at(&self.read_elf_metadata(slot, 8).ok()?, 0, 1).ok()?;
             (info & 0xffff_ffff == 7 && bound.name.is_some() && initial == entry).then_some(slot)
@@ -11621,6 +11698,14 @@ fn u32_at(data: &[u8], offset: usize, endian: u8) -> Result<u32> {
         u32::from_be_bytes(bytes)
     })
 }
+
+/// The relocation type of an x86-64 slot an indirect function's resolver
+/// fills.
+const R_X86_64_IRELATIVE: u64 = 37;
+
+/// The ELF symbol type of an indirect function, whose value is its
+/// resolver.
+const STT_GNU_IFUNC: u8 = 10;
 
 /// The relocation index an x86-64 lazy PLT entry at `address` pushes:
 /// `[endbr64] push imm32; [bnd] jmp rel32` to `header`.

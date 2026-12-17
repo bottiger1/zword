@@ -34,6 +34,8 @@ pub(crate) mod basis {
     pub const STRUCTURE: u8 = 3;
     /// The same slot of the virtual tables of one class.
     pub const VTABLE_SLOT: u8 = 4;
+    /// Stubs of indirect functions whose resolvers are paired.
+    pub const IFUNC_RESOLVER: u8 = 5;
 
     pub fn name(basis: u8) -> &'static str {
         match basis {
@@ -41,6 +43,7 @@ pub(crate) mod basis {
             IMPORT_THUNK => "import_thunk",
             EXACT_CODE => "exact_code",
             VTABLE_SLOT => "vtable_slot",
+            IFUNC_RESOLVER => "ifunc_resolver",
             _ => "structure",
         }
     }
@@ -178,6 +181,10 @@ pub(crate) enum Identity {
 /// The thunk key of a lazy PLT entry whose import is not proven.
 const UNBOUND_THUNK: u64 = u64::MAX;
 
+/// The resolver of an indirect function's stub whose slot's resolver
+/// starts no function: the stub pairs with nothing.
+const NO_RESOLVER: u32 = u32::MAX;
+
 /// What tells thunks of one import apart (see [`Side::thunk_class`]):
 /// their code's hash and length, and whether the import tables name them.
 type ThunkClass = (u64, u64, bool);
@@ -203,6 +210,10 @@ pub(crate) struct Resolver<'a> {
     /// Data names the tables give, as (address, name hash, name), by
     /// address.
     data_names: Vec<(u64, u64, &'a str)>,
+    /// The resolver whose result fills an indirect function's slot, by
+    /// slot (an `IRELATIVE` relocation, or a slot bound to an indirect
+    /// function the image defines).
+    irelative: HashMap<u64, u64>,
 }
 
 /// The names some ELF import entry of a build asks for at a version.
@@ -271,7 +282,30 @@ impl<'a> Resolver<'a> {
                 .map(|(slot, _, version)| (*slot, version.as_str()))
                 .collect(),
             data_names,
+            irelative: features.header.irelative.iter().copied().collect(),
         }
+    }
+
+    /// The resolver function whose result fills an indirect function's
+    /// slot: a call or jump through the slot, or a read of it, goes where
+    /// that resolver says. The function is the image's own, so the two
+    /// builds compare it by its pair.
+    pub fn ifunc_resolver(&self, slot: u64) -> Option<u32> {
+        let resolver = self.irelative.get(&slot)?;
+        Some(self.index.at_entry(*resolver)?.ordinal as u32)
+    }
+
+    /// The indirect function's slot a function's first jump goes
+    /// through, at its first instruction or after an `endbr64`: the
+    /// function is that indirect function's stub, whatever name a table
+    /// gives it.
+    pub fn ifunc_slot(&self, ordinal: usize) -> Option<u64> {
+        let function = self.features.functions.get(ordinal)?;
+        let first = self.features.references_of(function).first()?;
+        (first.kind == RefKind::SlotJump
+            && first.instruction <= 1
+            && self.irelative.contains_key(&first.target))
+        .then_some(first.target)
     }
 
     /// A data reference as the name the tables give the place at or
@@ -352,14 +386,26 @@ impl<'a> Resolver<'a> {
     /// whose first word another module's table fills).
     pub fn target(&self, kind: RefKind, target: u64, width: u8) -> Target<'a> {
         match kind {
-            RefKind::SlotCall | RefKind::SlotJump => self
-                .imports_at
-                .get(&target)
-                .map_or(Target::Other, |name| Target::Import(name)),
+            RefKind::SlotCall | RefKind::SlotJump => {
+                if let Some(resolver) = self.ifunc_resolver(target) {
+                    Target::Function(resolver)
+                } else {
+                    self.imports_at
+                        .get(&target)
+                        .map_or(Target::Other, |name| Target::Import(name))
+                }
+            }
+            // A call or jump to an indirect function's stub goes where
+            // the stub's resolver says, as a jump through its slot does.
             RefKind::Call | RefKind::Jump => match self.index.at_entry(target) {
-                Some(function) => match self.thunk(function.ordinal) {
-                    Some(name) => Target::Import(name),
-                    None => Target::Function(function.ordinal as u32),
+                Some(function) => match self.ifunc_slot(function.ordinal) {
+                    Some(slot) => self
+                        .ifunc_resolver(slot)
+                        .map_or(Target::Function(function.ordinal as u32), Target::Function),
+                    None => match self.thunk(function.ordinal) {
+                        Some(name) => Target::Import(name),
+                        None => Target::Function(function.ordinal as u32),
+                    },
                 },
                 None => Target::Other,
             },
@@ -373,6 +419,8 @@ impl<'a> Resolver<'a> {
                         .is_some_and(|place| place.writable)
                 {
                     Target::String(hash)
+                } else if let Some(resolver) = self.ifunc_resolver(target).filter(|_| width == 8) {
+                    Target::Function(resolver)
                 } else if let Some(name) = self.imports_at.get(&target)
                     && (width != 0 || self.in_import_table(target))
                 {
@@ -1140,6 +1188,10 @@ pub(crate) struct Side<'a> {
     /// Per function: the import an import thunk or a lazy PLT entry binds
     /// (see [`Side::thunk_key`]).
     thunk: Vec<Option<u64>>,
+    /// Per function: the resolver an indirect function's stub stands for
+    /// (see [`Side::ifunc_stub`]), [`NO_RESOLVER`] when it starts no
+    /// function.
+    ifunc: Vec<Option<u32>>,
     /// Per function: an observed name, if the tables give one.
     observed: Vec<Option<&'a str>>,
     /// Per function: the identity of each reference, in reference order.
@@ -1422,6 +1474,7 @@ impl<'a> Side<'a> {
             features,
             resolver,
             thunk: Vec::new(),
+            ifunc: Vec::new(),
             observed,
             identities: Vec::with_capacity(count),
             callees: vec![Vec::new(); count],
@@ -1437,6 +1490,9 @@ impl<'a> Side<'a> {
             signatures: Vec::with_capacity(count),
         };
         let lazy: HashMap<u64, Option<u64>> = features.header.lazy_plt.iter().copied().collect();
+        side.ifunc = (0..count)
+            .map(|ordinal| side.ifunc_stub(ordinal, &lazy))
+            .collect();
         side.thunk = (0..count)
             .map(|ordinal| side.thunk_key(ordinal, &lazy))
             .collect();
@@ -1664,6 +1720,9 @@ impl<'a> Side<'a> {
     /// slot it binds where that is proven, and otherwise by
     /// [`UNBOUND_THUNK`], which pairs with nothing.
     fn thunk_key(&self, ordinal: usize, lazy: &HashMap<u64, Option<u64>>) -> Option<u64> {
+        if self.ifunc[ordinal].is_some() {
+            return None;
+        }
         let address = self.features.functions[ordinal].address;
         if let Some(name) = self.resolver.thunk(ordinal) {
             return Some(self.resolver.import_hash(name, RefKind::Jump, address));
@@ -1697,6 +1756,25 @@ impl<'a> Side<'a> {
         }
     }
 
+    /// The resolver an indirect function's stub stands for: a function
+    /// whose first jump goes through a slot the resolver fills (see
+    /// [`Resolver::ifunc_slot`]), or a lazy PLT entry that pushes the
+    /// index of such a slot's relocation. Its bytes are
+    /// those of every other stub, and the slot's resolver is known by its
+    /// address alone, so it pairs only with the stub of the resolver's
+    /// pair (see [`pair_ifunc_stubs`]).
+    fn ifunc_stub(&self, ordinal: usize, lazy: &HashMap<u64, Option<u64>>) -> Option<u32> {
+        let address = self.features.functions[ordinal].address;
+        let slot = match lazy.get(&address) {
+            Some(slot) => (*slot)?,
+            None => self.resolver.ifunc_slot(ordinal)?,
+        };
+        self.resolver
+            .irelative
+            .contains_key(&slot)
+            .then(|| self.resolver.ifunc_resolver(slot).unwrap_or(NO_RESOLVER))
+    }
+
     /// Whether code and structure may pair the function. An import thunk
     /// pairs only by the import its slot binds (stage 1): two thunks hold
     /// the same few instructions whatever import they jump through, so
@@ -1706,6 +1784,7 @@ impl<'a> Side<'a> {
         function.flags & (flag::UNREADABLE | flag::SKIPPED) == 0
             && function.token_count != 0
             && self.thunk[ordinal].is_none()
+            && self.ifunc[ordinal].is_none()
     }
 }
 
@@ -1752,6 +1831,17 @@ impl Matching<'_, '_> {
         let thunks = (self.old.thunk[old as usize], self.new.thunk[new as usize]);
         if thunks.0 != thunks.1 || thunks.0 == Some(UNBOUND_THUNK) {
             return;
+        }
+        // An indirect function's stub pairs only with the stub of its
+        // resolver's pair.
+        match (self.old.ifunc[old as usize], self.new.ifunc[new as usize]) {
+            (None, None) => {}
+            (Some(left), Some(right))
+                if left != NO_RESOLVER
+                    && right != NO_RESOLVER
+                    && self.old_pair[left as usize].is_some()
+                    && self.old_pair[left as usize] == self.new_pair[right as usize] => {}
+            _ => return,
         }
         let at = self.pairs.len() as u32;
         self.old_pair[old as usize] = Some(at);
@@ -2012,6 +2102,51 @@ fn pair_thunks(
         news.retain(|ordinal| !paired.iter().any(|pair| pair.1 == *ordinal));
         found.extend(paired);
     }
+}
+
+/// Pairs the stubs of indirect functions whose resolvers are paired:
+/// the stubs of one resolver go where it says, so they pair with the
+/// stubs of its pair as thunks of one import do (see [`pair_thunks`]).
+/// Returns how many pairs it made.
+fn pair_ifunc_stubs(matching: &mut Matching<'_, '_>) -> usize {
+    let stubs = |side: &Side<'_>, pairs: &[Option<u32>]| {
+        let mut by_resolver: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for (ordinal, resolver) in side.ifunc.iter().enumerate() {
+            if let Some(resolver) = resolver.filter(|resolver| *resolver != NO_RESOLVER)
+                && pairs[ordinal].is_none()
+            {
+                by_resolver
+                    .entry(resolver)
+                    .or_default()
+                    .push(ordinal as u32);
+            }
+        }
+        by_resolver
+    };
+    let (olds, news) = (
+        stubs(matching.old, &matching.old_pair),
+        stubs(matching.new, &matching.new_pair),
+    );
+    let mut found = Vec::new();
+    for (resolver, old_stubs) in &olds {
+        let Some(pair) = matching.old_pair[*resolver as usize] else {
+            continue;
+        };
+        let pair = &matching.pairs[pair as usize];
+        if let Some(new_stubs) = news.get(&pair.new) {
+            pair_thunks(matching.old, matching.new, old_stubs, new_stubs, &mut found);
+        }
+    }
+    let mut made = 0;
+    for (old, new) in found {
+        let resolver = matching.old.ifunc[old as usize].unwrap_or(NO_RESOLVER);
+        let confidence = matching.old_pair[resolver as usize]
+            .map_or(0, |pair| matching.pairs[pair as usize].confidence);
+        let before = matching.pairs.len();
+        matching.accept(old, new, basis::IFUNC_RESOLVER, confidence, 0);
+        made += matching.pairs.len() - before;
+    }
+    made
 }
 
 fn stage_key(side: &Side<'_>, stage: u8, ordinal: usize) -> Option<u64> {
@@ -2279,10 +2414,12 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
                 accepted += 1;
             }
         }
-        if accepted == 0 && pair_vtable_slots(&mut matching) == 0 {
+        if accepted + pair_ifunc_stubs(&mut matching) == 0 && pair_vtable_slots(&mut matching) == 0
+        {
             break;
         }
     }
+    pair_ifunc_stubs(&mut matching);
     // Leftovers: tied candidates form groups; the rest are added or removed.
     let mut ties: Vec<(u32, u32)> = Vec::new();
     // The score and sources of each tie, for a tie that turns out to have
@@ -2353,7 +2490,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         use_names,
     );
     let (old_deep, new_deep) = (DeepKeys::default(), DeepKeys::default());
-    let doubtful: Vec<(u32, u32)> = matching
+    let mut doubtful: Vec<(u32, u32)> = matching
         .pairs
         .iter()
         .filter(|pair| {
@@ -2408,6 +2545,18 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         })
         .map(|pair| (pair.old, pair.new))
         .collect();
+    // The stubs of a resolver no longer paired are no longer paired either.
+    let stubs_of_doubtful: Vec<(u32, u32)> = matching
+        .pairs
+        .iter()
+        .filter(|pair| {
+            let resolver = matching.old.ifunc[pair.old as usize].unwrap_or(NO_RESOLVER);
+            resolver != NO_RESOLVER && doubtful.iter().any(|(o, _)| *o == resolver)
+        })
+        .map(|pair| (pair.old, pair.new))
+        .collect();
+    let stub_count = stubs_of_doubtful.len();
+    doubtful.extend(stubs_of_doubtful);
     if !doubtful.is_empty() {
         for (o, n) in &doubtful {
             matching.old_pair[*o as usize] = None;
@@ -2427,8 +2576,9 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             matching.old_pair[pair.old as usize] = Some(at as u32);
             matching.new_pair[pair.new as usize] = Some(at as u32);
         }
-        for (o, _) in &doubtful {
-            for (_, n) in &doubtful {
+        let structural = &doubtful[..doubtful.len() - stub_count];
+        for (o, _) in structural {
+            for (_, n) in structural {
                 if old_hashes[*o as usize] == new_hashes[*n as usize] {
                     ties.push((*o, *n));
                 }
@@ -2566,6 +2716,8 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         }
         outcome.groups.push((olds, news));
     }
+    // The stubs of resolvers the twins and ties above paired.
+    pair_ifunc_stubs(&mut matching);
     outcome.removed = (0..old.len() as u32)
         .filter(|o| matching.old_pair[*o as usize].is_none() && !in_group_old[*o as usize])
         .collect();

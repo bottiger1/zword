@@ -342,6 +342,19 @@ for e in 1 2; do
   strip -o thunk_wrap_$e.so /tmp/pltw/thunk_wrap_$e.so
 done
 rm -rf /tmp/pltw
+# ifunc_swap.c: stubs of indirect functions whose resolvers swap (EDIT=2)
+# or stay (EDIT=3), with gcc and ld.bfd's IBT PLT (.plt.sec), gcc and
+# gold, clang 16 and ld.bfd, and clang 16 and ld.lld.
+FS="-O2 -fPIC -shared -nostdlib -g0 -fno-stack-protector -Wl,--build-id=none"
+mkdir -p /tmp/plti
+for e in 1 2 3; do
+  gcc $FS -fcf-protection=full -DEDIT=$e -o ifunc_swap_bfd_$e.so ifunc_swap.c
+  gcc $FS -fcf-protection=none -fuse-ld=gold -DEDIT=$e -o ifunc_swap_gold_$e.so ifunc_swap.c
+  clang-16 $FS -fcf-protection=none -DEDIT=$e -o ifunc_swap_clang_$e.so ifunc_swap.c
+  clang-16 ${FS/-shared/} -fcf-protection=none -c -DEDIT=$e -o /tmp/plti/ifunc_swap.o ifunc_swap.c
+  zig ld.lld -shared -o ifunc_swap_lld_$e.so /tmp/plti/ifunc_swap.o
+done
+rm -rf /tmp/plti
 # The same with MSVC import thunks (cl 19.50). Built where cl is:
 #   cl /nologo /O2 /GS- /LD plt_pair_lib.c /Fe:ppl.dll /link /NOENTRY /NODEFAULTLIB
 #   cl /nologo /O2 /GS- /LD /DEDIT=1 plt_pair.c ppl.lib /Fe:plt_pair_1.dll /link /NOENTRY /NODEFAULTLIB

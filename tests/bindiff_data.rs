@@ -985,6 +985,51 @@ fn thunks_of_one_import_pair_with_each_other() {
 }
 
 #[test]
+fn an_ifunc_stub_pairs_only_with_the_stub_of_its_resolvers_pair() {
+    // ia and ib call the stubs of two local indirect functions. Build 2
+    // swaps their resolvers: the stubs keep their place and bytes, but ia
+    // now runs what ib did. Without names, the resolvers pair by their
+    // code, so each stub pairs with the stub of the same resolver and
+    // neither caller is identical. With names, the indirect functions'
+    // own symbols may pair y_i with y_i: ia then calls the same function,
+    // which is not identical. Build 3 changes ic only: the stubs pair with the
+    // stubs of the same resolvers, and the callers stay identical.
+    for linker in ["bfd", "gold", "clang", "lld"] {
+        let scratch = Scratch::new(&format!("bindiff-data-ifunc-{linker}"));
+        let store = scratch.0.join("store");
+        let build = |edit: u32| fixture(&format!("ifunc_swap_{linker}_{edit}.so"));
+        let (one, two, three) = (build(1), build(2), build(3));
+        let names = symbols(&one);
+        let identical = rows(&store, &one, &two, "identical", &["--no-names"], &names);
+        for caller in ["ia", "ib"] {
+            assert!(
+                !identical.contains_key(caller),
+                "{linker} --no-names: {caller} identical: {identical:?}"
+            );
+        }
+        let identical = rows(&store, &one, &two, "identical", &[], &names);
+        for (caller, callee) in [("ia", ["y_i", "res_i"]), ("ib", ["y_j", "res_j"])] {
+            assert!(
+                !identical.contains_key(caller)
+                    || !callee.iter().any(|name| identical.contains_key(*name)),
+                "{linker}: {caller} and what it calls identical: {identical:?}"
+            );
+        }
+        let identical = rows(&store, &one, &three, "identical", &[], &names);
+        for caller in ["ia", "ib"] {
+            assert!(
+                identical.contains_key(caller),
+                "{linker}: {caller} not identical: {identical:?}"
+            );
+        }
+        for view in ["removed", "added"] {
+            let rows = plt_rows(&store, &one, &three, view);
+            assert!(rows.is_empty(), "{linker} {view}: {rows:?}");
+        }
+    }
+}
+
+#[test]
 fn an_import_of_another_dll_is_another_import() {
     // The same source and imports, linked against plt_pair_lib.c built as
     // ppl.dll (build 1) and as ppm.dll (build 3): the thunks hold the same
