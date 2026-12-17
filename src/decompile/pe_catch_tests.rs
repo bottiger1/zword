@@ -1374,6 +1374,22 @@ fn a_statically_linked_fh3_handler_is_identified_by_its_code() {
     };
     let image = crate::image::Image::open(&path).expect("open image");
     check(&image, true);
+    // An FH3 catch funclet returns the continuation's address, which is
+    // read from its code: the note assumes no FH4 index.
+    let graph = crate::analysis::analyze_function(&image, 0x1_8000_1030, limits).expect("analysis");
+    let notes: Vec<String> = sections(&graph)
+        .into_iter()
+        .flat_map(|section| section.notes)
+        .collect();
+    let notes = notes.join("\n");
+    assert!(
+        notes.contains(
+            "// inferred: when the catch funclet returns, the runtime resumes this function at \
+             the address it returns, here, in its own frame"
+        ),
+        "{notes}"
+    );
+    assert!(!notes.contains("an index into"), "{notes}");
     // `sub rsp, 0x40` in the handler's prologue becomes `sub rsp, 0x48`.
     let mut bytes = std::fs::read(&path).expect("read fixture");
     assert_eq!(

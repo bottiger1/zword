@@ -37,7 +37,8 @@
 //! the continuation address. Inferred: that the runtime resumes there in
 //! this function's frame. For FH4 that rests on one assumption the text
 //! states and nothing here checks: the funclet returns an index into its
-//! record's continuation addresses, not another address.
+//! record's continuation addresses, not another address. An FH3 funclet
+//! returns the address itself, which is decoded from its code.
 //!
 //! A C scope record whose filter is a function, not the constant 1, keeps
 //! the function partial with a reason that names the filter: the filter
@@ -1031,9 +1032,14 @@ fn notes(cleanup: &ExceptionCleanup, address: u64) -> Vec<String> {
         ));
     }
     if !catches.is_empty() {
-        notes.push(
-            "// inferred: when the catch funclet returns, the runtime resumes this function here, in its own frame; assumed and not checked: the funclet returns an index into the record's continuation addresses, not another address".to_owned(),
-        );
+        // An FH4 funclet returns an index into its record's continuation
+        // addresses, which nothing here reads; an FH3 funclet returns the
+        // address itself, which its `lea rax` before each return gives.
+        notes.push(if scope.kind == "fh3_catch" {
+            "// inferred: when the catch funclet returns, the runtime resumes this function at the address it returns, here, in its own frame".to_owned()
+        } else {
+            "// inferred: when the catch funclet returns, the runtime resumes this function here, in its own frame; assumed and not checked: the funclet returns an index into the record's continuation addresses, not another address".to_owned()
+        });
     }
     if !rows.is_empty() {
         notes.push(match scope.kind.as_str() {
