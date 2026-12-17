@@ -35,6 +35,7 @@ use crate::{
 };
 
 pub(crate) mod input;
+mod loader_writes;
 mod pe_eh;
 pub(crate) use pe_eh::NOT_INDEXED as PE_EXCEPTION_DIRECTORY_NOT_INDEXED;
 pub(crate) mod pe_hybrid;

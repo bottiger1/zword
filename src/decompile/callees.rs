@@ -476,6 +476,9 @@ pub struct CalleeNames {
     /// The image's log-format string sections (Mach-O `__oslogstring`),
     /// for the readable-structure layer's literals only.
     log_strings: StringSections,
+    /// What the loader writes into the image, for `read_only_bytes`; none
+    /// read, nothing is read-only.
+    loader_writes: Option<LoaderWrites>,
     /// Data objects symbol tables name, by address.
     data: HashMap<u64, Box<str>>,
     /// The cache view of a dyld image, and the targets outside the image
@@ -698,6 +701,37 @@ pub struct StringSections {
     /// strings (Mach-O `__cstring`, ELF merged-string sections): any byte
     /// of one starts a string, a tail the linker shares included.
     pure: Vec<(u64, u64)>,
+}
+
+/// The bytes the loader writes into an image: its relocations and the
+/// ranges `Image::loader_writes` gives.
+pub(crate) struct LoaderWrites {
+    relocations: crate::data_refs::Loader,
+    /// Sorted by start.
+    ranges: Vec<std::ops::Range<u64>>,
+}
+
+impl std::fmt::Debug for LoaderWrites {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LoaderWrites")
+            .field("relocations", &self.relocations.model)
+            .field("ranges", &self.ranges.len())
+            .finish()
+    }
+}
+
+impl LoaderWrites {
+    /// Whether the loader may write a byte of `[address, address + len)`.
+    fn may_write(&self, address: u64, len: usize) -> bool {
+        let end = address.saturating_add(len as u64);
+        self.relocations.may_write(address, len)
+            || self
+                .ranges
+                .iter()
+                .take_while(|range| range.start < end)
+                .any(|range| address < range.end)
+    }
 }
 
 /// Bytes of a section that deciding on the string at one address can read:
@@ -1373,6 +1407,10 @@ impl CalleeNames {
         names.objc_classes = classes;
         names.strings = strings;
         names.log_strings = log_strings;
+        names.loader_writes = match tables {
+            Some(tables) if image.go_call_index().is_none() => loader_writes(image, tables),
+            _ => None,
+        };
         names.dyld = image.dyld_cache_view().cloned().map(DyldView);
         names.entry_signature = entry_signature(image);
         names.runtime_starts = runtime_starts(image);
@@ -2358,6 +2396,13 @@ impl super::literals::LiteralSource for CalleeNames {
     }
 
     fn read_only_bytes(&self, address: u64, len: usize) -> Option<Vec<u8>> {
+        if self
+            .loader_writes
+            .as_ref()
+            .is_none_or(|writes| writes.may_write(address, len))
+        {
+            return None;
+        }
         let window = self.strings.window(address, len)?;
         (window.bytes.len() == len).then_some(window.bytes)
     }
@@ -3063,6 +3108,24 @@ struct Builder {
 enum CalleeTables<'a> {
     Stored(&'a Path, &'a Path),
     Compact(&'a Arc<[u8]>),
+}
+
+/// What the loader writes into `image` (`LoaderWrites`); `None` when that
+/// is not known in full.
+fn loader_writes(image: &Image, tables: CalleeTables<'_>) -> Option<LoaderWrites> {
+    let mut source = match tables {
+        CalleeTables::Stored(root, snapshot) => match nav_format::open_analysis(root, snapshot) {
+            Ok(nav_format::Opened::Image(source, _)) => source,
+            _ => return None,
+        },
+        CalleeTables::Compact(bytes) => Source::from_owned(Arc::clone(bytes)),
+    };
+    let ranges = image.loader_writes()?;
+    let relocations = crate::data_refs::relocations(image, Some(&mut source));
+    Some(LoaderWrites {
+        relocations,
+        ranges,
+    })
 }
 
 impl Builder {
@@ -4345,6 +4408,7 @@ impl Builder {
             reads: None,
             strings: StringSections::default(),
             log_strings: StringSections::default(),
+            loader_writes: None,
             dyld: None,
             dyld_resolved: Mutex::default(),
             data: self

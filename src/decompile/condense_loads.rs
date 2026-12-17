@@ -52,10 +52,10 @@
 use super::calls::CallTable;
 use super::condense_alias::Aliasing;
 use super::emit::{Kind, VarInfo, printed_operands, terminator_operands, writes_memory};
-use super::hir::{Class, Function, Op, Target, Terminator, ValueId};
+use super::hir::{Class, Function, IntrinsicDef, Op, Target, Terminator, ValueId, ValueOp};
 use super::limits::{Budget, LimitHit};
 use super::switch::Switches;
-use crate::ir::BinaryOp;
+use crate::ir::{BinaryOp, X86FloatOp};
 
 /// Readers a reread load may have.
 const MAX_READERS: usize = 3;
@@ -358,6 +358,160 @@ pub(crate) fn rematerialize(
         var_of[id as usize] = NONE;
     }
     Ok(())
+}
+
+/// Mark loads of read-only image data that only floating-point
+/// operations read to be printed at each reader, as the literal they read
+/// (`x * 0.75f /* 0x180002020 */`), instead of through a variable assigned
+/// where the load stands (`uint32_t v1 = g_180002020;` and
+/// `__float_from_bits(v1)`).
+///
+/// The bytes are in no part of the image the loader writes, the pages are
+/// mapped read-only, and the function stores to none of them
+/// (`literals::read_only_loads`): the text states that read-only image data
+/// is not modified at run time, and under that a read gives the same value
+/// wherever it is evaluated, whatever memory is written in between. Only a
+/// finite value of a scalar `float` or `double` read as a lane of its own
+/// width by every reader is printed so, the literal being that type's:
+/// a value also read as integer bits keeps its variable.
+///
+/// Gives the loads, sorted.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_only_floats(
+    function: &Function,
+    calls: &CallTable,
+    switches: &Switches,
+    kind: &mut [Kind],
+    var_of: &mut [u32],
+    vars: &[VarInfo],
+    budget: &mut Budget,
+) -> Result<Vec<ValueId>, LimitHit> {
+    if function.read_only.is_empty() {
+        return Ok(Vec::new());
+    }
+    let count = function.values.len();
+    // Candidates: finite scalar lanes with a variable of their own.
+    let mut qualifies = vec![false; count];
+    let mut any = false;
+    for (&id, &constant) in &function.read_only {
+        budget.spend(1)?;
+        let slot = id as usize;
+        let value = function.value(id);
+        let Op::Load { addr, .. } = value.op else {
+            continue;
+        };
+        let finite = match value.bits {
+            32 => (constant as u32 >> 23) & 0xff != 0xff,
+            64 => (constant as u64 >> 52) & 0x7ff != 0x7ff,
+            _ => false,
+        };
+        let var = var_of[slot];
+        if !finite
+            || value.class != Class::Int
+            || kind[slot] != Kind::Var
+            || var == NONE
+            || vars.get(var as usize).is_none_or(|info| info.web)
+            || kind.get(addr as usize) != Some(&Kind::Leaf)
+            || !matches!(function.value(addr).op, Op::Const(_))
+        {
+            continue;
+        }
+        qualifies[slot] = true;
+        any = true;
+    }
+    if !any {
+        return Ok(Vec::new());
+    }
+    // Every reader must read the candidate as a lane of its width.
+    let mut read = vec![false; count];
+    let mut operands = Vec::new();
+    for (index, block) in function.blocks.iter().enumerate() {
+        budget.spend(1 + (block.phis.len() + block.body.len()) as u64)?;
+        for &id in block.phis.iter().chain(&block.body) {
+            let reader_kind = kind[id as usize];
+            match reader_kind {
+                Kind::Skip | Kind::Leaf | Kind::Mem => continue,
+                Kind::Phi => {
+                    if let Op::Phi { inputs, .. } = &function.value(id).op {
+                        for &(_, input) in inputs.iter() {
+                            qualifies[input as usize] = false;
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            printed_operands(function, calls, id, &mut operands);
+            for &operand in &operands {
+                let slot = operand as usize;
+                if !qualifies[slot] {
+                    continue;
+                }
+                if reader_kind == Kind::Trivial
+                    || !reads_lane(function, id, operand, function.value(operand).bits)
+                {
+                    qualifies[slot] = false;
+                } else {
+                    read[slot] = true;
+                }
+            }
+        }
+        match switches.get(&(index as u32)) {
+            Some(switch) => {
+                operands.clear();
+                operands.push(switch.sel);
+            }
+            None => terminator_operands(function, calls, index as u32, &mut operands),
+        }
+        for &operand in &operands {
+            qualifies[operand as usize] = false;
+        }
+    }
+    let mut marked = Vec::new();
+    for &id in function.read_only.keys() {
+        let slot = id as usize;
+        if qualifies[slot] && read[slot] {
+            kind[slot] = Kind::Trivial;
+            var_of[slot] = NONE;
+            marked.push(id);
+        }
+    }
+    Ok(marked)
+}
+
+/// Whether `reader` is a scalar SSE operation that reads `operand` only
+/// as a lane of `bits`, which the text prints as a `float` (32) or
+/// `double` (64) operand.
+fn reads_lane(function: &Function, reader: ValueId, operand: ValueId, bits: u16) -> bool {
+    let Op::Intrinsic { name, args } = &function.value(reader).op else {
+        return false;
+    };
+    let Some(IntrinsicDef::Value {
+        op:
+            ValueOp::X86Float {
+                op,
+                bits: lane_bits,
+                ..
+            },
+    }) = function.intrinsics.get(*name as usize)
+    else {
+        return false;
+    };
+    let (from, operands) = match op {
+        X86FloatOp::Add
+        | X86FloatOp::Subtract
+        | X86FloatOp::Multiply
+        | X86FloatOp::Divide
+        | X86FloatOp::Minimum
+        | X86FloatOp::Maximum
+        | X86FloatOp::CompareOrdered
+        | X86FloatOp::CompareUnordered => (*lane_bits, 2),
+        X86FloatOp::SquareRoot | X86FloatOp::RoundToIntegral { .. } => (*lane_bits, 1),
+        X86FloatOp::Widen => (32, 1),
+        X86FloatOp::Narrow => (64, 1),
+        _ => return false,
+    };
+    matches!(bits, 32 | 64) && from == bits && args.len() == operands && args.contains(&operand)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

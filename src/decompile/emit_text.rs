@@ -307,6 +307,11 @@ type AssumedPart = (String, Option<FrameAssumption>);
 /// read as clear at entry (`Function::direction_assumed`).
 pub(crate) const DIRECTION_CLEAR: &str = "df is clear at entry, as the convention requires";
 
+/// The clause of the `// assumes:` line of a text that prints what a load
+/// of read-only image data reads as a literal (`Function::read_only`,
+/// `Tree::constant_loads`).
+pub(crate) const READ_ONLY_DATA: &str = "read-only image data is not modified at run time";
+
 /// The names of the stack pointer, which a text reads for addresses in the
 /// frame of the function it shows (`settle_assumptions`).
 const STACK_POINTERS: [&str; 3] = ["rsp", "esp", "sp"];
@@ -935,6 +940,9 @@ struct Printer<'a> {
     float_vars: Vec<Option<u16>>,
     /// The next operand is read as a lane: a lane prints as itself.
     float_ok: bool,
+    /// Some operand printed as the literal a load of read-only image data
+    /// reads (`Function::read_only`), which the `// assumes:` line states.
+    read_only_literal: bool,
     /// A truncating conversion to a signed integer printed right after a
     /// cast to that same signed type (`signed_operand`): the cast is the
     /// conversion, so it prints its float operand alone.
@@ -1822,6 +1830,7 @@ impl Printer<'_> {
             if load != id {
                 self.cite(line, id);
             }
+            self.read_only_literal = true;
             self.cite(line, addr);
             let value = self.function.value(load);
             self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
@@ -8080,6 +8089,9 @@ impl Printer<'_> {
                 "{name} is the stack pointer this code is entered with"
             ));
         }
+        if self.read_only_literal || !self.tree.constant_loads.is_empty() {
+            clauses.push(READ_ONLY_DATA.to_owned());
+        }
         let read = (!clauses.is_empty()).then(|| clauses.join("; "));
         let Some((at, parts)) = self.assumes.take() else {
             if let Some(read) = read {
@@ -9065,6 +9077,7 @@ fn emit_with(
                 Vec::new()
             },
             float_ok: false,
+            read_only_literal: false,
             bare_signed: None,
             integer128: false,
             deref_float: None,

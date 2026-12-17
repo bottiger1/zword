@@ -182,6 +182,23 @@ impl Loader {
         }
     }
 
+    /// Whether a relocation the image declares may write a byte of
+    /// `[address, address + len)`: a word of up to 8 bytes whose slot
+    /// starts in it or in the 7 bytes before it. Always where the
+    /// relocations are not read in full, or are not read at all for a
+    /// fixed-address ELF executable with a dynamic table, which may still
+    /// carry text relocations.
+    pub(crate) fn may_write(&self, address: u64, len: usize) -> bool {
+        let known = match self.filter {
+            Filter::Required => true,
+            Filter::NotApplicable => self.model != "elf_fixed_address",
+            Filter::Incomplete => false,
+        };
+        !known
+            || (address.saturating_sub(7)..address.saturating_add(len as u64))
+                .any(|slot| self.loaded(slot, 0).relocation.is_some())
+    }
+
     /// Whether a word with this relocation state can be a pointer.
     fn pointer_allowed(&self, loaded: &Loaded) -> bool {
         loaded.relocation.is_some() || self.filter != Filter::Required
@@ -628,6 +645,19 @@ pub fn scan(
     scan
 }
 
+/// The image's relocations of words of every width, read in full to tell
+/// which bytes of the file the loader leaves as they are
+/// (`Loader::may_write`).
+pub(crate) fn relocations(image: &Image, source: Option<&mut nav_format::Source>) -> Loader {
+    let loader = read_loader(image, source, 0, &|| false);
+    // A fixed-address ELF executable without a dynamic table is loaded by
+    // no dynamic linker: nothing relocates it.
+    if loader.model == "elf_fixed_address" && matches!(image.elf_dynamic_bytes(), Ok(None)) {
+        return Loader::new("elf_static", Filter::Required);
+    }
+    loader
+}
+
 fn read_loader(
     image: &Image,
     source: Option<&mut nav_format::Source>,
@@ -955,7 +985,7 @@ fn pe_loader(
                     continue;
                 }
             };
-            if slot_width == width {
+            if width == 0 || slot_width == width {
                 loader
                     .pe
                     .push(image_base + page + u64::from(entry & 0x0fff));

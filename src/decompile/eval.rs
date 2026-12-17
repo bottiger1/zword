@@ -810,6 +810,11 @@ impl Machine {
         self
     }
 
+    /// Whether every one of the `bytes` bytes at `address` is image memory.
+    fn image_covers(&self, address: u64, bytes: u64) -> bool {
+        bytes > 0 && (0..bytes).all(|index| self.image_byte(address.wrapping_add(index)).is_some())
+    }
+
     fn image_byte(&self, address: u64) -> Option<u8> {
         self.image
             .binary_search_by_key(&address, |&(at, _)| at)
@@ -4297,7 +4302,14 @@ impl HirRun<'_> {
                 // of its bytes reads what it read where it stands.
                 // A load whose address is unknown reads poison wherever it
                 // stands, so it only needs every store since to be plain.
-                let unchanged = match self.get(*mem)? {
+                // A load of read-only image memory (a jump table, a
+                // constant the text prints as a literal) reads it wherever
+                // it stands; a store to those bytes still shows in what it
+                // reads.
+                let unchanged = address.is_some_and(|address| {
+                    self.machine
+                        .image_covers(address as u64, u64::from(bits.div_ceil(8)))
+                }) || match self.get(*mem)? {
                     V::Mem(version) => self.machine.unchanged_since(
                         version,
                         address.map(|address| (address as u64, u64::from(bits.div_ceil(8)))),

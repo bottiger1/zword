@@ -451,6 +451,7 @@ impl Printer<'_> {
             && let Some(constant) = function.read_only.get(&id).copied()
             && let Some(text) = exact_float_literal(constant, bits)
         {
+            self.read_only_literal = true;
             self.cite(line, addr);
             self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
             if let Some(address) = self.constant(addr) {

@@ -92,6 +92,19 @@ pub(crate) fn read_only_loads(function: &mut Function, callees: &dyn CalleeSourc
     let Some(source) = callees.constant_literals() else {
         return;
     };
+    // The constant addresses the function itself stores to: a load of
+    // bytes one of them writes is no read of the image's data, whatever
+    // the page protection says.
+    let stored: Vec<(u64, u64)> = function
+        .blocks
+        .iter()
+        .flat_map(|block| block.body.iter().copied())
+        .filter_map(|id| match function.value(id).op {
+            Op::Store { addr, v, .. } => candidate(function, addr)
+                .map(|address| (address, u64::from(function.value(v).bits.div_ceil(8)))),
+            _ => None,
+        })
+        .collect();
     let mut found = std::collections::BTreeMap::new();
     let mut asked = 0;
     'blocks: for block in &function.blocks {
@@ -114,6 +127,11 @@ pub(crate) fn read_only_loads(function: &mut Function, callees: &dyn CalleeSourc
             }
             asked += 1;
             let len = usize::from(value.bits / 8);
+            if stored.iter().any(|&(start, width)| {
+                start < address.saturating_add(len as u64) && address < start.saturating_add(width)
+            }) {
+                continue;
+            }
             let Some(bytes) = source.read_only_bytes(address, len) else {
                 continue;
             };

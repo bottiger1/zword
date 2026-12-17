@@ -4225,15 +4225,15 @@ fn variables_read_only_as_one_vector_type_are_declared_with_it() {
     let text = &row.2;
     for expected in [
         "    __m128d v44;",
-        "    __m128d v89;",
+        "    __m128d v84;",
         "        v44 = _mm_setzero_pd();",
-        "v89 = (__m128d)v93;",
-        "if (_mm_cvtsd_f64(v89) != 0.0) {",
+        "v84 = (__m128d)v88;",
+        "if (_mm_cvtsd_f64(v84) != 0.0) {",
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
     assert!(!text.contains("(__m128d)0;"), "{text}");
-    assert!(!text.contains("_mm_cvtsd_f64((__m128d)v89)"), "{text}");
+    assert!(!text.contains("_mm_cvtsd_f64((__m128d)v84)"), "{text}");
 }
 
 /// Whether `text` claims no return type (`/*?*/` before its declaration)
@@ -4534,6 +4534,49 @@ fn float_idioms_print_as_the_c_they_compile_from() {
                 "{file} {address}: {text}"
             );
         }
+    }
+}
+
+/// `tests/fixtures/rodata_consts` (see its README): a constant read-only
+/// image data holds prints as its value where it is read, also one a
+/// register keeps across stores, with the assumption that says so; data
+/// the loader writes (an import address table slot, a slot a base
+/// relocation covers), writable data and data the function itself stores
+/// to never do.
+#[test]
+fn read_only_constants_fold_where_nothing_writes_them() {
+    let file = "consts.dll";
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/rodata_consts")
+            .join(file),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-rodata-consts", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    const ASSUMED: &str = "read-only image data is not modified at run time";
+    for (address, literal) in [
+        ("0x1800010a0", "1.25f /* 0x180002034 */"),
+        ("0x180001000", "0.375 /* 0x180002038 */"),
+    ] {
+        let text = complete_row(&rows, file, address);
+        assert!(text.contains(literal), "{address}: {text}");
+        assert!(text.contains(ASSUMED), "{address}: {text}");
+        assert!(!text.contains("__float_from_bits"), "{address}: {text}");
+        assert!(!text.contains("__double_from_bits"), "{address}: {text}");
+    }
+    for (address, slot) in [
+        ("0x180001060", "0x180002000"),
+        ("0x1800010e0", "0x180002028"),
+        ("0x180001030", "0x180003000"),
+        ("0x180001080", "0x180002030"),
+    ] {
+        let text = complete_row(&rows, file, address);
+        assert!(
+            !text.contains(&format!("/* {slot} */")),
+            "{address}: {text}"
+        );
+        assert!(!text.contains(ASSUMED), "{address}: {text}");
     }
 }
 

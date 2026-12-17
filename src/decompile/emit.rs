@@ -344,8 +344,12 @@ pub struct Tree {
     /// (`loop_forms::counted`), which runs the same statements either way.
     pub for_loops: Vec<BlockId>,
     /// Jump table bytes the switches of the tree take as the image's
-    /// read-only memory, by address.
+    /// read-only memory, and the bytes of `constant_loads`, by address.
     pub image: Vec<(u64, u8)>,
+    /// Loads of read-only image data printed at each reader as the literal
+    /// they read (`condense_loads::read_only_floats`), sorted: the text
+    /// states that read-only image data is not modified at run time.
+    pub constant_loads: Vec<ValueId>,
     /// Whether cleanup-chain merges or inverted tails
     /// (`structure_merge::Chains`, `tail_inversion`) would change this
     /// tree, made without them.
@@ -2325,6 +2329,9 @@ struct Plan {
     bounded_through_calls: bool,
     homes: super::home_space::Homes,
     variadic: super::home_space::VariadicSpills,
+    /// Loads of read-only image data printed at each reader as the literal
+    /// they read (`condense_loads::read_only_floats`), sorted.
+    constant_loads: Vec<ValueId>,
 }
 
 /// The operand of a byte swap of a whole value (`Value::ByteSwap` with one
@@ -3776,6 +3783,15 @@ fn plan(
         aliasing,
         budget,
     )?;
+    let constant_loads = super::condense_loads::read_only_floats(
+        function,
+        calls,
+        switches,
+        &mut kind,
+        &mut var_of,
+        &vars,
+        budget,
+    )?;
     Ok(Plan {
         kind,
         var_of,
@@ -3787,6 +3803,7 @@ fn plan(
         bounded_through_calls,
         homes,
         variadic,
+        constant_loads,
     })
 }
 
@@ -4447,8 +4464,11 @@ impl Builder<'_> {
             Kind::Trivial => {
                 reads.size += 3;
                 // A load printed at each reader (`condense_loads`): a tree
-                // that reads it is written out before memory changes.
-                if matches!(self.function.value(operand).op, Op::Load { .. }) {
+                // that reads it is written out before memory changes. A
+                // load of read-only image data reads the same after.
+                if matches!(self.function.value(operand).op, Op::Load { .. })
+                    && self.plan.constant_loads.binary_search(&operand).is_err()
+                {
                     reads.loads.push(operand);
                 }
             }
@@ -7744,6 +7764,23 @@ fn build_layout(
         .values()
         .flat_map(|switch| switch.image.iter().copied())
         .collect();
+    // The bytes the loads printed as literals read, which no run may see
+    // otherwise.
+    for &load in &builder.plan.constant_loads {
+        let value = function.value(load);
+        if let Op::Load { addr, .. } = value.op
+            && let Op::Const(address) = function.value(addr).op
+            && let Some(&constant) = function.read_only.get(&load)
+        {
+            let address = address.get() as u64;
+            image.extend(
+                constant.to_le_bytes()[..usize::from(value.bits / 8)]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &byte)| (address.wrapping_add(index as u64), byte)),
+            );
+        }
+    }
     image.sort_unstable();
     image.dedup();
     let tree = Tree {
@@ -7762,6 +7799,7 @@ fn build_layout(
         for_loops,
         homes: builder.plan.homes,
         variadic: builder.plan.variadic,
+        constant_loads: builder.plan.constant_loads,
         stats,
         would_shorten,
     };
