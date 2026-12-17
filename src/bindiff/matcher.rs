@@ -1761,8 +1761,14 @@ impl<'a> Side<'a> {
         side.ifunc = (0..count)
             .map(|ordinal| side.ifunc_stub(ordinal, &lazy))
             .collect();
+        let defined: HashMap<u64, (&str, &str)> = features
+            .header
+            .defined_jump_slots
+            .iter()
+            .map(|(slot, name, version)| (*slot, (name.as_str(), version.as_str())))
+            .collect();
         side.thunk = (0..count)
-            .map(|ordinal| side.thunk_key(ordinal, &lazy))
+            .map(|ordinal| side.thunk_key(ordinal, &lazy, &defined))
             .collect();
         for ordinal in 0..count {
             let function = &features.functions[ordinal];
@@ -2071,9 +2077,15 @@ impl<'a> Side<'a> {
     /// table names (`x@V1` and `x@V2` are two imports, and so are `x` of
     /// two libraries, whatever the thunks' bytes). A lazy-binding PLT entry
     /// stands apart (beside `.plt.sec`): it is keyed by the import of the
-    /// slot it binds where that is proven, and otherwise by
-    /// [`UNBOUND_THUNK`], which pairs with nothing.
-    fn thunk_key(&self, ordinal: usize, lazy: &HashMap<u64, Option<u64>>) -> Option<u64> {
+    /// slot it binds where that is proven (or the function the image
+    /// defines that the slot binds), and otherwise by [`UNBOUND_THUNK`],
+    /// which pairs with nothing.
+    fn thunk_key(
+        &self,
+        ordinal: usize,
+        lazy: &HashMap<u64, Option<u64>>,
+        defined: &HashMap<u64, (&str, &str)>,
+    ) -> Option<u64> {
         if self.ifunc[ordinal].is_some() {
             return None;
         }
@@ -2082,8 +2094,17 @@ impl<'a> Side<'a> {
             return Some(self.resolver.import_hash(name, RefKind::Jump, address));
         }
         let slot = (*lazy.get(&address)?).and_then(|slot| {
-            let name = self.resolver.imports_at.get(&slot)?;
-            Some(self.resolver.import_hash(name, RefKind::Data, slot))
+            if let Some(name) = self.resolver.imports_at.get(&slot) {
+                return Some(self.resolver.import_hash(name, RefKind::Data, slot));
+            }
+            // A slot bound to a function the image defines itself (which
+            // another module may interpose): that function, by name and
+            // version.
+            let (name, version) = defined.get(&slot)?;
+            let mut hash = Hash::new(b'D');
+            hash.u64(name_hash(name));
+            hash.bytes(version.as_bytes());
+            Some(hash.finish())
         });
         Some(slot.map_or(UNBOUND_THUNK, |key| {
             let mut hash = Hash::new(b'l');

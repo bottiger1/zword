@@ -1115,9 +1115,12 @@ fn a_lazy_plt_entry_pairs_only_with_the_entry_of_the_same_import() {
     // N of .rela.plt, whose slot holds the entry's address until the
     // loader binds it. g calls x_b in build 1 and x_c in build 2; f calls
     // x_a in both. The entries, by address, and the imports they bind
-    // (from the fixtures' .rela.plt and .got.plt):
+    // (from the fixtures' .rela.plt and .got.plt). In plt_def_ibt the
+    // functions are the library's own exports (d_a, d_b, d_c), which its
+    // calls reach through the PLT since another module may interpose them:
+    // each entry binds the slot of one of them, as an import's entry does.
     type Entries = [(u64, &'static str); 2];
-    let cases: [(&str, Entries, Entries); 2] = [
+    let cases: [(&str, Entries, Entries); 3] = [
         (
             "plt_pair_ibt",
             [(0x1010, "x_a"), (0x1020, "x_b")],
@@ -1128,8 +1131,17 @@ fn a_lazy_plt_entry_pairs_only_with_the_entry_of_the_same_import() {
             [(0x1450, "x_a"), (0x1460, "x_b")],
             [(0x1450, "x_a"), (0x1460, "x_c")],
         ),
+        (
+            "plt_def_ibt",
+            [(0x1010, "d_b"), (0x1020, "d_a")],
+            [(0x1010, "d_c"), (0x1020, "d_a")],
+        ),
     ];
     for (stem, old_entries, new_entries) in cases {
+        let (a, b, c) = match stem {
+            "plt_def_ibt" => ("d_a", "d_b", "d_c"),
+            _ => ("x_a", "x_b", "x_c"),
+        };
         let scratch = Scratch::new(&format!("bindiff-data-{stem}"));
         let store = scratch.0.join("store");
         let (one, two) = (
@@ -1160,22 +1172,21 @@ fn a_lazy_plt_entry_pairs_only_with_the_entry_of_the_same_import() {
         assert!(
             pairs
                 .iter()
-                .any(|(_, old, _, new)| *old == at(&old_entries, "x_a")
-                    && *new == at(&new_entries, "x_a")),
+                .any(|(_, old, _, new)| *old == at(&old_entries, a) && *new == at(&new_entries, a)),
             "{stem}: {pairs:?}"
         );
         let removed = plt_rows(&store, &one, &two, "removed");
         assert!(
             removed
                 .iter()
-                .any(|(_, old, _, _)| *old == at(&old_entries, "x_b")),
+                .any(|(_, old, _, _)| *old == at(&old_entries, b)),
             "{stem}: {removed:?}"
         );
         let added = plt_rows(&store, &one, &two, "added");
         assert!(
             added
                 .iter()
-                .any(|(_, _, _, new)| *new == at(&new_entries, "x_c")),
+                .any(|(_, _, _, new)| *new == at(&new_entries, c)),
             "{stem}: {added:?}"
         );
     }

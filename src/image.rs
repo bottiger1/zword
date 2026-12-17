@@ -4450,6 +4450,80 @@ impl Image {
         Ok(slots)
     }
 
+    /// The `JUMP_SLOT` slots of an x86-64 ELF image bound to a symbol the
+    /// image defines itself (a function other modules may interpose, which
+    /// its own calls reach through the PLT), each with the symbol's name
+    /// and its version (`.gnu.version`, `.gnu.version_d`), empty where it
+    /// has none. Empty when the tables do not read. At most `limit` slots.
+    pub(crate) fn elf_defined_jump_slots(&self, limit: usize) -> Vec<(u64, String, String)> {
+        self.read_elf_defined_jump_slots(limit).unwrap_or_default()
+    }
+
+    fn read_elf_defined_jump_slots(&self, limit: usize) -> Result<Vec<(u64, String, String)>> {
+        use object::{Object, ObjectSymbol, ObjectSymbolTable, RelocationFlags, RelocationTarget};
+        let mut slots = Vec::new();
+        if self.info.format != "elf" || self.info.architecture != "x86_64" {
+            return Ok(slots);
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object::File::Elf64(image) = object::File::parse(&bounded)? else {
+            return Ok(slots);
+        };
+        let (Some(relocations), Some(symbols)) =
+            (image.dynamic_relocations(), image.dynamic_symbol_table())
+        else {
+            return Ok(slots);
+        };
+        let endian = image.endian();
+        // Version sections that do not read leave every version empty.
+        let versions = image
+            .elf_section_table()
+            .versions(endian, image.data())
+            .ok()
+            .flatten();
+        for (address, relocation) in relocations {
+            if slots.len() >= limit {
+                break;
+            }
+            let RelocationFlags::Elf { r_type } = relocation.flags() else {
+                continue;
+            };
+            let RelocationTarget::Symbol(index) = relocation.target() else {
+                continue;
+            };
+            // R_X86_64_JUMP_SLOT.
+            if r_type.0 != 7 {
+                continue;
+            }
+            let Ok(symbol) = symbols.symbol_by_index(index) else {
+                continue;
+            };
+            if symbol.is_undefined() {
+                continue;
+            }
+            let Ok(name) = symbol.name() else { continue };
+            if name.is_empty() {
+                continue;
+            }
+            let version = versions
+                .as_ref()
+                .and_then(|versions| {
+                    let at = versions.version_index(endian, index);
+                    versions.version(at.index()).ok().flatten()
+                })
+                .and_then(|version| std::str::from_utf8(version.name()).ok())
+                .map(str::to_owned)
+                .unwrap_or_default();
+            slots.push((address, name.to_owned(), version));
+        }
+        Ok(slots)
+    }
+
     /// The executable sections of an ELF image, sorted, each with whether
     /// the linker writes its code (the import stubs of `.plt`, `.plt.sec`,
     /// `.plt.got`, `.plt.bnd` and `.iplt`) rather than a compiler. None

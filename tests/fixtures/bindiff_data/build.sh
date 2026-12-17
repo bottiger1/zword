@@ -404,6 +404,10 @@ for e in 1 2; do
   zig ld.lld -shared -o plt_pair_lld_$e.so /tmp/pltp/plt_pair_$e.o -L/tmp/pltp -lpltp
 done
 rm -rf /tmp/pltp
+# plt_def.c: the same with lazy entries of the library's own exports.
+for e in 1 2; do
+  gcc $FI -shared -Wl,--build-id=none -DEDIT=$e -o plt_def_ibt_$e.so plt_def.c
+done
 # plt_ver.c: stubs of one import name at two versions (ld.lld, with
 # plt_ver_lib.c as libpltv.so).
 mkdir -p /tmp/pltv
