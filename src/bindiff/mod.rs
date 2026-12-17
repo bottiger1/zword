@@ -1037,6 +1037,32 @@ fn finish_names(value: &mut Value, demangle: bool) {
     }
 }
 
+/// Of the identical and same-code rows, how many rest on each stated
+/// assumption (their `assumes`): `{assumption: {"identical": n,
+/// "same_code": m}}`, with only the assumptions some row rests on. A
+/// part's pair is folded into its owner's row and counted under `parts`,
+/// so it is left out here too.
+fn assumed_counts(diff: &Diff) -> Value {
+    let mut counts = serde_json::Map::new();
+    for pair in &diff.pairs {
+        if pair.part || pair.assumes == 0 || !(pair.identical || pair.same_code) {
+            continue;
+        }
+        let class = if pair.identical {
+            "identical"
+        } else {
+            "same_code"
+        };
+        for assumption in matcher::assumptions(pair.assumes) {
+            let tally = counts
+                .entry(assumption)
+                .or_insert_with(|| json!({"identical": 0, "same_code": 0}));
+            tally[class] = json!(tally[class].as_u64().unwrap_or(0) + 1);
+        }
+    }
+    Value::Object(counts)
+}
+
 /// A function of one build as a row: address and, when known, its name and
 /// whether the name is inferred.
 fn function_ref(index: &FunctionIndex, ordinal: u32, full: bool) -> Value {
@@ -1489,6 +1515,7 @@ impl Context<'_> {
                     .collect();
                 let mut summary = json!({
                     "counts": diff.header.counts,
+                    "assumed_counts": assumed_counts(diff),
                     "most_changed": top,
                     "next": "view changed pages every changed pair, least similar first; view same_code pages pairs whose code is the same but whose references (calls or data) are not proven to correspond, so each needs a look; view pair with a function gives the blocks, calls, strings, constants, data and pseudocode lines that differ",
                 });
@@ -1583,6 +1610,7 @@ impl Context<'_> {
         reply["status"] = json!("complete");
         if self.request.view != View::Summary {
             reply["counts"] = json!(diff.header.counts);
+            reply["assumed_counts"] = assumed_counts(diff);
         }
         if self.filtered() {
             let total = (self.request.view != View::Summary).then(|| self.total_before_filters());

@@ -1490,6 +1490,102 @@ fn a_symbol_s_size_bounds_no_object_of_a_linker_set_and_is_a_stated_assumption()
                         "{set} {compiler}: {weight}"
                     );
                 }
+                // The counts tally the identical rows that rest on each
+                // assumption, so a reader of the counts alone sees them.
+                let resting = |assumption: &str| {
+                    rows.iter()
+                        .filter(|row| {
+                            row["assumes"]
+                                .as_array()
+                                .is_some_and(|all| all.iter().any(|one| one == assumption))
+                        })
+                        .count()
+                };
+                let summary = zword(&store, &["diff", &one, &two, "--view", "summary"]);
+                for assumption in [
+                    "objects are read within their symbol size",
+                    "text is read up to its terminator",
+                ] {
+                    let expected = resting(assumption);
+                    assert_eq!(
+                        summary["assumed_counts"][assumption]["identical"]
+                            .as_u64()
+                            .unwrap_or(0),
+                        expected as u64,
+                        "{set} {compiler}{suffix}: {summary}"
+                    );
+                    assert_eq!(
+                        answer["assumed_counts"], summary["assumed_counts"],
+                        "{set} {compiler}{suffix}"
+                    );
+                }
+                if suffix == "_n" {
+                    assert!(
+                        summary["assumed_counts"]["objects are read within their symbol size"]
+                            ["identical"]
+                            .as_u64()
+                            .is_some_and(|count| count >= 1),
+                        "{set} {compiler}: {summary}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_assumption_counts_tally_rows_and_leave_out_parts_folded_into_them() {
+    // ct_up and ct_down keep their rare paths in .cold parts that read
+    // tables only their symbols' sizes bound; the edit changes ct_other
+    // alone. A part's pair is folded into its owner's row, so the tally of
+    // each class counts exactly the rows of that class resting on each
+    // assumption, not the parts' pairs too.
+    for suffix in ["", "_n"] {
+        let scratch = Scratch::new(&format!("bindiff-data-cold-tally{suffix}"));
+        let store = scratch.0.join("store");
+        let (one, two) = (
+            fixture(&format!("cold_tally_base{suffix}.so")),
+            fixture(&format!("cold_tally_edit{suffix}.so")),
+        );
+        let summary = zword(&store, &["diff", &one, &two, "--view", "summary"]);
+        if suffix == "_n" {
+            assert!(
+                summary["counts"]["parts"]
+                    .as_u64()
+                    .is_some_and(|parts| parts >= 2),
+                "{summary}"
+            );
+        }
+        for class in ["identical", "same_code"] {
+            let answer = zword(
+                &store,
+                &["diff", &one, &two, "--view", class, "--limit", "256"],
+            );
+            let rows = answer["rows"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{answer}"));
+            for assumption in [
+                "objects are read within their symbol size",
+                "text is read up to its terminator",
+            ] {
+                let resting = rows
+                    .iter()
+                    .filter(|row| {
+                        row["assumes"]
+                            .as_array()
+                            .is_some_and(|all| all.iter().any(|one| one == assumption))
+                    })
+                    .count();
+                assert_eq!(
+                    summary["assumed_counts"][assumption][class]
+                        .as_u64()
+                        .unwrap_or(0),
+                    resting as u64,
+                    "{class} {assumption}{suffix}: {summary} {answer}"
+                );
+                if suffix == "_n" && class == "identical" && assumption.starts_with("objects") {
+                    assert!(resting >= 2, "{answer}");
+                }
             }
         }
     }

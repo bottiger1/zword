@@ -558,3 +558,10 @@ for e in 1 2; do
   gcc $F -DEDIT=$e -o cold_switch_${e}_n.so cold_switch.c
   strip --strip-all -o cold_switch_$e.so cold_switch_${e}_n.so
 done
+# cold_tally.c: rare paths in .cold parts that read tables of a symbol's
+# size; the edit changes another function only (stripped and not).
+for e in base edit; do
+  def=; [ $e = edit ] && def=-DEDIT
+  gcc $F $def -o cold_tally_${e}_n.so cold_tally.c
+  strip --strip-all -o cold_tally_$e.so cold_tally_${e}_n.so
+done
