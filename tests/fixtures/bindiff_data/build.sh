@@ -577,3 +577,10 @@ for e in base edit; do
   gcc $F $def -o cold_tally_${e}_n.so cold_tally.c
   strip --strip-all -o cold_tally_$e.so cold_tally_${e}_n.so
 done
+# cold_plt.c: the same switch after a cold function sized so that the part
+# starts where the lazy .plt entry's `push $0` bytes, read as an operand
+# relative to the instruction, would name it.
+for e in 1 2; do
+  gcc $F -DTEN=7 -DSEVEN=4 -DEDIT=$e -o cold_plt_${e}_n.so cold_plt.c
+  strip --strip-all -o cold_plt_$e.so cold_plt_${e}_n.so
+done

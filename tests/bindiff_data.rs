@@ -4462,3 +4462,33 @@ fn a_part_only_its_switch_table_enters_shows_its_change_on_the_switch() {
         );
     }
 }
+
+#[test]
+fn bytes_of_linker_stubs_take_no_part_s_start_as_an_address() {
+    // As above, with cs_pick.cold where the lazy .plt entry's `push $0`
+    // (68 00 00 00 00), read as an operand relative to the instruction,
+    // would name it. Stub bytes name only import slots: the part is still
+    // cs_pick's.
+    let names = symbols(&fixture("cold_plt_1_n.so"));
+    for suffix in ["", "_n"] {
+        let scratch = Scratch::new(&format!("bindiff-data-cold-plt{suffix}"));
+        let store = scratch.0.join("store");
+        let (one, two) = (
+            fixture(&format!("cold_plt_1{suffix}.so")),
+            fixture(&format!("cold_plt_2{suffix}.so")),
+        );
+        let changed = rows(&store, &one, &two, "changed", &[], &names);
+        assert!(
+            changed
+                .get("cs_pick")
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "cold_part"))
+                && !changed.contains_key("cs_pick.cold"),
+            "{suffix}: {changed:?}"
+        );
+        let identical = rows(&store, &one, &two, "identical", &[], &names);
+        assert!(
+            !identical.contains_key("cs_pick") && !identical.contains_key("cs_pick.cold"),
+            "{suffix}: {identical:?}"
+        );
+    }
+}
