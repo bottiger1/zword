@@ -1665,10 +1665,13 @@ pub(crate) struct Place {
     /// The content covers the whole of what the referring code may read:
     /// the bytes it accesses, a string, a jump table, or, for an address
     /// taken or indexed, an object whose extent is known (a data symbol's
-    /// size, an RTTI locator, the entries a switch's range check admits). Otherwise the bytes run to the
-    /// next place, which may lie inside the same object, and equal
-    /// content proves nothing of the rest.
+    /// size, an RTTI locator, the entries a switch's range check admits).
+    /// Otherwise the bytes run to the next place, which may lie inside the
+    /// same object, and equal content proves nothing of the rest.
     pub whole: bool,
+    /// The extent is a data symbol's size alone: the content is whole on
+    /// the assumption that code reads an object within its symbol's size.
+    pub sized: bool,
 }
 
 impl Features {
@@ -1869,6 +1872,7 @@ fn open(loaded: nav_file::Loaded, binary_id: &str, function_index_id: &str) -> R
             jump_table: u32_at(row, 24) & 1 != 0,
             writable: u32_at(row, 24) & 2 != 0,
             whole: u32_at(row, 24) & 4 != 0,
+            sized: u32_at(row, 24) & 8 != 0,
             width: u32_at(row, 28) as u8,
         })
         .collect();
@@ -2605,8 +2609,12 @@ fn place_rows(
             && (!image.is_executable_address(target) || read_only.in_code_end(target).is_some())
             && data_end(target).is_some()
     };
-    // Jump tables, in the context of the function that jumps through them.
-    let mut tables_found: HashMap<u64, Vec<u32>> = HashMap::new();
+    // Jump tables, in the context of the function that jumps through them:
+    // where each entry lands, and whether those are all the entries (the
+    // ones a switch the analysis proves from its bytes admits, each landing
+    // in the function). Entries read while they land in the function are
+    // not known to be all of the table.
+    let mut tables_found: HashMap<u64, (Vec<u32>, bool)> = HashMap::new();
     // Tables that lie in code (an x64 PE image's switch tables, indexed
     // from the image base after the function's code): read-only data up to
     // the end of the function that indexes them.
@@ -2638,6 +2646,9 @@ fn place_rows(
         }
         let (function_start, function_end) = (u64_at(row, 0), u64_at(row, 8));
         let decoded = decoder.decode(function_start, function_end);
+        // The entries of each table a switch proven from its bytes reads,
+        // by index: the whole table, as its range check admits.
+        let mut proven_entries: HashMap<u64, Vec<(u32, u64)>> = HashMap::new();
         if let Ok(graph) = crate::analysis::analyze_function(image, function_start, SWITCH_LIMITS) {
             for evidence in graph
                 .blocks
@@ -2646,6 +2657,13 @@ fn place_rows(
                 .filter_map(|instruction| instruction.jump_table.as_ref())
                 .filter(|evidence| evidence.assumptions.is_empty())
             {
+                let entries = proven_entries.entry(evidence.table_address).or_default();
+                entries.extend(
+                    evidence
+                        .entries
+                        .iter()
+                        .map(|entry| (entry.index, entry.target_address)),
+                );
                 let tables = evidence
                     .entries
                     .iter()
@@ -2702,13 +2720,34 @@ fn place_rows(
             if lies_in_code && !(based && function_start < table && table < extent_end) {
                 continue;
             }
-            if let Some(landing) = jump_table(
+            let ordinal = |address: u64| {
+                decoded
+                    .instructions
+                    .binary_search_by_key(&address, |instruction| instruction.address)
+                    .ok()
+                    .map(|at| at as u32)
+            };
+            let proven = proven_entries.get_mut(&table).and_then(|entries| {
+                entries.sort_unstable();
+                entries.dedup();
+                entries
+                    .iter()
+                    .enumerate()
+                    .map(|(at, (index, target))| {
+                        (*index as usize == at).then(|| ordinal(*target)).flatten()
+                    })
+                    .collect::<Option<Vec<u32>>>()
+                    .filter(|landing| !landing.is_empty())
+            });
+            if let Some(landing) = proven {
+                tables_found.insert(table, (landing, true));
+            } else if let Some(landing) = jump_table(
                 image,
                 table,
                 &decoded,
                 based.then_some(image_base).flatten(),
             ) {
-                tables_found.insert(table, landing);
+                tables_found.insert(table, (landing, false));
             }
             if lies_in_code {
                 in_code.insert(table, extent_end);
@@ -2865,6 +2904,7 @@ fn place_rows(
             .then(|| string_at(image, target))
             .flatten();
         let mut whole = true;
+        let mut sized = false;
         if let Some((offset, tls)) = thread_local {
             // Each thread's copy starts as the template: its initial bytes
             // (`.tdata`), then zeros (`.tbss`), up to the next place.
@@ -2891,11 +2931,12 @@ fn place_rows(
             for byte in bytes {
                 hash.byte(byte);
             }
-        } else if let Some(landing) = jump {
+        } else if let Some((landing, all)) = jump {
             hash.byte(b'J');
             for ordinal in landing {
                 hash.u32(*ordinal);
             }
+            whole = *all;
         } else if let Some(text) = text {
             hash.byte(b'S');
             hash.u64(string_hash(&text));
@@ -2910,8 +2951,12 @@ fn place_rows(
                 pointees.push(function);
             }
         } else {
+            // A table a proven switch reads ends where its range check
+            // says; otherwise a data symbol's size, taken as the object's
+            // extent on the stated assumption (see `Place::sized`).
+            let proven = proven_tables.get(&target).copied();
             let object = (width == 0)
-                .then(|| object_end(target).or_else(|| proven_tables.get(&target).copied()))
+                .then(|| proven.or_else(|| object_end(target)))
                 .flatten();
             let next = object.unwrap_or_else(|| {
                 starts
@@ -2931,17 +2976,15 @@ fn place_rows(
                 } else {
                     u64::MAX
                 });
-            let (end, whole_end) = match (writable, locator_end(target)) {
-                (false, Some(locator)) => (end.min(locator), Some(locator)),
-                _ => (
-                    end,
-                    match width {
-                        0 => object,
-                        width => Some(target.saturating_add(u64::from(width))),
-                    },
-                ),
+            let (end, whole_end, by_symbol) = match (writable, locator_end(target)) {
+                (false, Some(locator)) => (end.min(locator), Some(locator), false),
+                _ => match width {
+                    0 => (end, object, proven.is_none()),
+                    width => (end, Some(target.saturating_add(u64::from(width))), false),
+                },
             };
             whole = whole_end == Some(end);
+            sized = whole && by_symbol;
             let bytes = mapped_bytes(image, target, end);
             hash.u32(bytes.len() as u32);
             let mut at = 0;
@@ -2997,7 +3040,10 @@ fn place_rows(
         row.extend_from_slice(&hash.finish().to_le_bytes());
         row.extend_from_slice(&pointer_start.to_le_bytes());
         row.extend_from_slice(&((pointers.len() / 8) as u32 - pointer_start).to_le_bytes());
-        let flags = u32::from(jump.is_some()) | u32::from(writable) << 1 | u32::from(whole) << 2;
+        let flags = u32::from(jump.is_some())
+            | u32::from(writable) << 1
+            | u32::from(whole) << 2
+            | u32::from(sized) << 3;
         row.extend_from_slice(&flags.to_le_bytes());
         row.extend_from_slice(&u32::from(width).to_le_bytes());
         row

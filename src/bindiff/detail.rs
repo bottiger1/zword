@@ -14,8 +14,8 @@ use crate::{function_index::FunctionIndex, image::Image, onecall::hex};
 use super::{
     features::{Decoded, Features, FunctionDecoder, Hash, Isa, Layout, mapped_bytes, string_at},
     matcher::{
-        DataMap, DeepKeys, Identity, KeyContext, READ_ONLY_VALUE, Resolver, Target, UNPROVEN,
-        combined_tokens, dice, name_hash, observed_name, reference_keys, thunk_import,
+        DataMap, DeepKeys, Identity, KeyContext, QUALIFIERS, READ_ONLY_VALUE, Resolver, Target,
+        UNPROVEN, combined_tokens, dice, name_hash, observed_name, reference_keys, thunk_import,
     },
     result::Diff,
 };
@@ -295,7 +295,7 @@ fn data_places(
     }
     let mut out = Vec::new();
     for (reference, key) in decoded.references.iter().zip(keys) {
-        if reference.kind.is_transfer() || !tags.contains(&(key.0 & !UNPROVEN)) {
+        if reference.kind.is_transfer() || !tags.contains(&(key.0 & !QUALIFIERS)) {
             continue;
         }
         match counts.get_mut(key) {
@@ -325,7 +325,7 @@ fn differing_places(decoded: &Decoded, keys: &[(u8, u64)], other: &[(u8, u64)]) 
     }
     let mut out = HashSet::new();
     for (reference, key) in decoded.references.iter().zip(keys) {
-        if reference.kind.is_transfer() || !PLACE_TAGS.contains(&(key.0 & !UNPROVEN)) {
+        if reference.kind.is_transfer() || !PLACE_TAGS.contains(&(key.0 & !QUALIFIERS)) {
             continue;
         }
         match counts.get_mut(key) {

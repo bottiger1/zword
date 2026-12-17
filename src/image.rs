@@ -4579,8 +4579,16 @@ impl Image {
 
     /// The data objects an ELF image's symbol tables give a size, as
     /// (start, end), sorted: the whole of what code that takes an object's
-    /// address may read there. Empty for other formats, which say no
+    /// address may read there, on the assumption that code reads an object
+    /// within its symbol's size. Empty for other formats, which say no
     /// object's size. At most `limit` objects.
+    ///
+    /// A symbol in a section that may be a linker set bounds nothing: the
+    /// GNU linker gathers every input section named as a C identifier into
+    /// one output section and gives code its `__start_`/`__stop_` bounds,
+    /// so code reads such a section across its symbols. Left out are
+    /// symbols in a section whose name is a C identifier, in a section a
+    /// `__start_` or `__stop_` symbol points into, or in no known section.
     pub(crate) fn data_objects(&self, limit: usize) -> Vec<(u64, u64)> {
         let mut objects = self.read_data_objects(limit).unwrap_or_default();
         objects.sort_unstable();
@@ -4589,7 +4597,7 @@ impl Image {
     }
 
     fn read_data_objects(&self, limit: usize) -> Result<Vec<(u64, u64)>> {
-        use object::{ObjectSymbol, ObjectSymbolTable};
+        use object::{Object, ObjectSection, ObjectSymbol, ObjectSymbolTable};
         let mut objects = Vec::new();
         if self.info.format != "elf" {
             return Ok(objects);
@@ -4601,8 +4609,57 @@ impl Image {
         let cache = object::read::ReadCache::new(file.try_clone()?);
         let bounded = BoundedObjectRead::new(&cache, None);
         if let object::File::Elf64(image) = object::File::parse(&bounded)? {
-            for table in [image.symbol_table(), image.dynamic_symbol_table()] {
-                let Some(symbols) = table else { continue };
+            let tables = [image.symbol_table(), image.dynamic_symbol_table()];
+            let sections: Vec<(object::SectionIndex, u64, u64, bool)> = image
+                .sections()
+                .filter(|section| section.address() != 0)
+                .map(|section| {
+                    let identifier = section.name().is_ok_and(|name| {
+                        let mut bytes = name.bytes();
+                        bytes
+                            .next()
+                            .is_some_and(|first| first == b'_' || first.is_ascii_alphabetic())
+                            && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
+                    });
+                    let start = section.address();
+                    (
+                        section.index(),
+                        start,
+                        start.saturating_add(section.size()),
+                        identifier,
+                    )
+                })
+                .collect();
+            // Sections a linker set's bounds point into: a `__start_`
+            // symbol at or past a section's start and before its end, a
+            // `__stop_` symbol past its start and at or before its end.
+            let mut bounded_sets: Vec<object::SectionIndex> = Vec::new();
+            for symbols in tables.iter().flatten() {
+                for symbol in symbols.symbols() {
+                    let Ok(name) = symbol.name() else { continue };
+                    let at = symbol.address();
+                    let inside: fn(u64, u64, u64) -> bool = if name.starts_with("__start_") {
+                        |at, start, end| start <= at && at < end
+                    } else if name.starts_with("__stop_") {
+                        |at, start, end| start < at && at <= end
+                    } else {
+                        continue;
+                    };
+                    bounded_sets.extend(
+                        sections
+                            .iter()
+                            .filter(|section| inside(at, section.1, section.2))
+                            .map(|section| section.0),
+                    );
+                }
+            }
+            let bounds_objects = |index: object::SectionIndex| {
+                sections
+                    .iter()
+                    .any(|section| section.0 == index && !section.3)
+                    && !bounded_sets.contains(&index)
+            };
+            for symbols in tables.iter().flatten() {
                 for symbol in symbols.symbols() {
                     if objects.len() >= limit {
                         break;
@@ -4611,6 +4668,7 @@ impl Image {
                         && !symbol.is_undefined()
                         && symbol.address() != 0
                         && symbol.size() != 0
+                        && symbol.section_index().is_some_and(bounds_objects)
                     {
                         objects.push((symbol.address(), symbol.address() + symbol.size()));
                     }

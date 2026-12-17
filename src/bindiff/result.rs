@@ -184,7 +184,8 @@ pub(crate) fn write(root: &Path, id: &str, header: Header, outcome: Outcome) -> 
             }) | u8::from(pair.enters_changed) << 6
                 | u8::from(pair.part) << 7,
             pair.changes,
-            pair.sources,
+            // Sources, and bit 7 for a pair that rests on an assumption.
+            pair.sources | u8::from(pair.assumes) << 7,
         ]);
         rows.extend_from_slice(&pair.confidence.to_le_bytes());
         rows.extend_from_slice(&pair.similarity.to_le_bytes());
@@ -282,7 +283,8 @@ fn open(loaded: &nav_file::Loaded, id: &str) -> Result<Opened> {
             part: row[9] & 0x80 != 0,
             enters_changed: row[9] & 0x40 != 0,
             changes: row[10],
-            sources: row[11],
+            sources: row[11] & 0x7f,
+            assumes: row[11] & 0x80 != 0,
             confidence: u16_at(row, 12),
             similarity: u16_at(row, 14),
         })
@@ -368,6 +370,7 @@ mod tests {
             sources: 0,
             part: false,
             enters_changed: false,
+            assumes: false,
         }
     }
 

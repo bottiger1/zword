@@ -199,6 +199,10 @@ struct Differs {
     /// The side of the other diff that is this diff's `side`.
     other_side: Which,
     ordinals: HashSet<u32>,
+    /// A function is in the set as changed the same way only on the
+    /// assumption that code reads an object within its data symbol's size
+    /// (see [`matcher::SYMBOL_SIZE_ASSUMPTION`]).
+    assumes: bool,
 }
 
 impl Differs {
@@ -245,6 +249,7 @@ impl Differs {
                     side,
                     other_side,
                     ordinals,
+                    assumes: false,
                 });
             }
         }
@@ -283,6 +288,7 @@ impl Differs {
                 && there.key(*theirs) == Some(key)
             {
                 same.insert(shared);
+                self.assumes |= here.assumed() || there.assumed();
             }
         }
         self.ordinals = same;
@@ -1180,6 +1186,9 @@ impl Context<'_> {
         if pair.same_code {
             row["unproven"] = json!(unproven::names(pair.unproven));
         }
+        if pair.assumes && (pair.identical || pair.same_code) {
+            row["assumes"] = json!([matcher::SYMBOL_SIZE_ASSUMPTION]);
+        }
         if pair.basis == basis::STRUCTURE {
             row["evidence"] = json!(source::names(pair.sources));
         }
@@ -1357,6 +1366,14 @@ impl Context<'_> {
             filters["except_changed_in"] = json!(id);
             if self.request.except_same_change {
                 filters["except_same_change"] = json!(true);
+                if self
+                    .against
+                    .except
+                    .as_ref()
+                    .is_some_and(|differs| differs.assumes)
+                {
+                    filters["assumes"] = json!([matcher::SYMBOL_SIZE_ASSUMPTION]);
+                }
             }
         }
         if let Some(total) = total_before {

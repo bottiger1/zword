@@ -143,6 +143,9 @@ pub(crate) struct Pair {
     /// reaches read that way too): the pair is not proven the same, though
     /// its own code and parts are (`may_enter_changed_part`).
     pub enters_changed: bool,
+    /// The pair is identical or the same code on the assumption that code
+    /// reads an object within its data symbol's size (see [`ASSUMED`]).
+    pub assumes: bool,
 }
 
 #[derive(Debug, Default)]
@@ -726,6 +729,18 @@ impl DataMap {
 /// same, not that the references correspond.
 pub(crate) const UNPROVEN: u8 = 0x80;
 
+/// Set on the tag of a reference key whose place compares as a whole
+/// object only on the assumption that code reads an object within its
+/// data symbol's size (see `Place::sized`): an equal key holds on that
+/// assumption, which the pair then states.
+pub(crate) const ASSUMED: u8 = 0x40;
+
+/// The tag bits that qualify a key rather than say what it names.
+pub(crate) const QUALIFIERS: u8 = UNPROVEN | ASSUMED;
+
+/// The assumption a pair rests on when a key carries [`ASSUMED`].
+pub(crate) const SYMBOL_SIZE_ASSUMPTION: &str = "objects are read within their symbol size";
+
 /// The tag of a read-only place that holds no pointer: a constant the code
 /// reads from memory (a float, a mask, a table of numbers), which compares
 /// as a constant, not as a data reference.
@@ -949,7 +964,7 @@ impl KeyContext<'_, '_> {
             let mut hash = Hash::new(b'O');
             hash.u64(key);
             hash.u64(target - features.functions[ordinal as usize].address);
-            return (10 | (tag & UNPROVEN), hash.finish());
+            return (10 | (tag & QUALIFIERS), hash.finish());
         }
         if let Some(piece) = features.piece_at(target) {
             let key = self.deep(
@@ -1032,7 +1047,7 @@ impl KeyContext<'_, '_> {
                 }
             }
         };
-        let mut tag = tag;
+        let mut tag = if initial.sized { tag | ASSUMED } else { tag };
         let mut hash = Hash::new(b'R');
         hash.u64(key);
         hash.u64(initial.content);
@@ -1042,7 +1057,7 @@ impl KeyContext<'_, '_> {
             } else {
                 (0, 0)
             };
-            tag |= pointee_tag & UNPROVEN;
+            tag |= pointee_tag & QUALIFIERS;
             hash.byte(pointee_tag);
             hash.u64(value);
         }
@@ -1136,6 +1151,9 @@ pub(crate) struct CodeKeys<'k, 'a> {
     functions_by_name: HashMap<&'a str, Option<u32>>,
     /// How many places the tables give each data name.
     data_name_count: HashMap<u64, u32>,
+    /// Whether the last [`CodeKeys::key`] compared a place whole only by
+    /// its data symbol's size (see [`SYMBOL_SIZE_ASSUMPTION`]).
+    assumed: std::cell::Cell<bool>,
 }
 
 impl<'k, 'a> CodeKeys<'k, 'a> {
@@ -1149,7 +1167,14 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
             resolver,
             functions_by_name,
             data_name_count,
+            assumed: std::cell::Cell::new(false),
         }
+    }
+
+    /// Whether the last [`CodeKeys::key`] rests on the assumption that
+    /// code reads an object within its data symbol's size.
+    pub fn assumed(&self) -> bool {
+        self.assumed.get()
     }
 
     /// A function a reference names, by what proves it the same in every
@@ -1222,6 +1247,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
     /// string, a named place with no pointers, or read-only bytes with no
     /// pointer.
     fn place(&self, place: &super::features::Place) -> Option<u64> {
+        self.assumed.set(self.assumed.get() | place.sized);
         let resolver = self.resolver;
         let features = resolver.features;
         let mut key = Hash::new(b'p');
@@ -1244,6 +1270,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
                         named.finish()
                     }
                     PlaceKind::ReadOnly(inner) if inner.pointer_count == 0 && inner.whole => {
+                        self.assumed.set(self.assumed.get() | inner.sized);
                         inner.content
                     }
                     _ => return None,
@@ -1264,6 +1291,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
     /// code that starts no function, a plain place, a pointer to one of
     /// these): such code is never taken to be the same.
     pub fn key(&self, ordinal: u32) -> Option<u64> {
+        self.assumed.set(false);
         let resolver = self.resolver;
         let features = resolver.features;
         let function = features.functions.get(ordinal as usize)?;
@@ -1658,6 +1686,7 @@ impl Matching<'_, '_> {
             sources,
             part: false,
             enters_changed: false,
+            assumes: false,
         });
     }
 
@@ -2567,6 +2596,9 @@ fn compare_parts(
             let mut enters_changed = false;
             let mut kinds = 0;
             let mut unproven_bits = 0;
+            // A part or code held elsewhere the same on the assumption of
+            // `Pair::assumes`: so is this pair.
+            let mut assumes = false;
             // Code it runs in the middle of another function: the keys
             // put it at the same offset of the paired function; that pair
             // must not differ, or this one may run changed code.
@@ -2578,6 +2610,7 @@ fn compare_parts(
                     } else if holder_pair.same_code {
                         unproven_bits |= holder_pair.unproven | unproven::CALLS;
                     }
+                    assumes |= holder_pair.assumes;
                 }
             }
             // A part of one side's function that the other side leaves a
@@ -2595,11 +2628,13 @@ fn compare_parts(
                     } else if part_pair.same_code {
                         unproven_bits |= part_pair.unproven | unproven::CALLS;
                     }
+                    assumes |= part_pair.assumes;
                 }
             }
             for part in &new.parts[n as usize] {
                 if let Some(index) = new_pair[*part as usize] {
                     let part_pair = &pairs[index as usize];
+                    assumes |= part_pair.assumes;
                     match old.part_of[part_pair.old as usize] {
                         Some(owner) if owner != o => differs = true,
                         Some(_) => {}
@@ -2636,6 +2671,10 @@ fn compare_parts(
                 pair.identical = false;
                 pair.same_code = true;
                 pair.unproven = unproven_bits;
+                moved = true;
+            }
+            if !differs && assumes && !pair.assumes && (pair.identical || pair.same_code) {
+                pair.assumes = true;
                 moved = true;
             }
         }
@@ -2746,12 +2785,12 @@ fn classify(
                     change::PART => reference.kind.is_transfer() && part(),
                     change::STRINGS => !reference.kind.is_transfer() && key.0 == 4,
                     change::CONSTANTS => {
-                        !reference.kind.is_transfer() && key.0 & !UNPROVEN == READ_ONLY_VALUE
+                        !reference.kind.is_transfer() && key.0 & !QUALIFIERS == READ_ONLY_VALUE
                     }
                     _ => {
                         !reference.kind.is_transfer()
                             && key.0 != 4
-                            && key.0 & !UNPROVEN != READ_ONLY_VALUE
+                            && key.0 & !QUALIFIERS != READ_ONLY_VALUE
                     }
                 }
             })
@@ -2801,6 +2840,7 @@ fn classify(
         changes |= change::CONSTANTS;
     }
     pair.identical = left == right && changes & !change::SIZE == 0;
+    pair.assumes = false;
     if pair.identical {
         // The same code, but a reference names what the mapping does not
         // place: the references are not proven to correspond.
@@ -2820,6 +2860,10 @@ fn classify(
                     })
             };
         let bits = unproven_kinds(old, of, &old_keys) | unproven_kinds(new, nf, &new_keys);
+        pair.assumes = old_keys
+            .iter()
+            .chain(&new_keys)
+            .any(|key| key.0 & ASSUMED != 0);
         if bits != 0 {
             pair.identical = false;
             pair.same_code = true;

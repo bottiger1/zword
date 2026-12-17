@@ -431,8 +431,9 @@ fn a_switch_whose_base_register_lives_across_the_flow_compares_its_tables() {
             // register lives across the calls of a loop and a table of
             // byte indices picks the case), so nothing bounds that table
             // of indices: unchanged, f_byte is the same code, not proven
-            // identical.
-            let view = if *other == "f_byte" {
+            // identical. Nor f_loop's: the entries read while they land in
+            // the function are not shown to be all its table holds.
+            let view = if *other == "f_byte" || *other == "f_loop" {
                 &same_code
             } else {
                 &identical
@@ -773,6 +774,59 @@ fn a_table_the_code_indexes_is_the_same_only_when_all_of_it_is() {
             identical.iter().any(|name| name == "t_third"),
             "{ext}: {identical:?}"
         );
+    }
+}
+
+#[test]
+fn a_switch_table_is_the_same_only_through_every_entry_its_range_check_admits() {
+    // wide_sw's range check admits 580 entries, and the builds differ only
+    // in two of them past the 512th; narrow_sw's small switch is the same.
+    for compiler in ["gcc", "clang"] {
+        let scratch = Scratch::new(&format!("bindiff-data-wide-{compiler}"));
+        let store = scratch.0.join("store");
+        let (one, two) = (
+            fixture(&format!("wide_{compiler}_base.so")),
+            fixture(&format!("wide_{compiler}_edit.so")),
+        );
+        let identical = rows_by_name(&store, &one, &two, "identical");
+        assert!(
+            !identical.contains_key("wide_sw") && identical.contains_key("narrow_sw"),
+            "{compiler}: {identical:?}"
+        );
+    }
+}
+
+#[test]
+fn a_symbol_s_size_bounds_no_object_of_a_linker_set_and_is_a_stated_assumption() {
+    // rule_val walks the linker set "rules" from its start, where the
+    // first rule's symbol is one rule's size; the edit changes the second
+    // rule. rule_weight indexes a table only its symbol's size bounds.
+    for compiler in ["gcc", "clang"] {
+        for suffix in ["", "_n"] {
+            let scratch = Scratch::new(&format!("bindiff-data-rules-{compiler}{suffix}"));
+            let store = scratch.0.join("store");
+            let (one, two) = (
+                fixture(&format!("rules_{compiler}_base{suffix}.so")),
+                fixture(&format!("rules_{compiler}_edit{suffix}.so")),
+            );
+            let answer = zword(
+                &store,
+                &["diff", &one, &two, "--view", "identical", "--limit", "256"],
+            );
+            let rows = answer["rows"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{answer}"));
+            let row = |name: &str| rows.iter().find(|row| row["old"]["name"] == name);
+            assert!(row("rule_val").is_none(), "{compiler}{suffix}: {answer}");
+            if suffix == "_n" {
+                let weight = row("rule_weight").unwrap_or_else(|| panic!("{answer}"));
+                assert_eq!(
+                    weight["assumes"],
+                    serde_json::json!(["objects are read within their symbol size"]),
+                    "{compiler}: {weight}"
+                );
+            }
+        }
     }
 }
 
@@ -2122,7 +2176,8 @@ fn a_residue_leaves_out_only_the_changes_made_the_same_way() {
     // though X changes it in another way than Y does.
     assert_eq!(changed(&["--except-changed-in", &id]), ["f_only"]);
     // Only the changes both diffs make the same way are left out: f_ptrs
-    // reads a table whose pointers name the same functions in each build.
+    // reads a table whose pointers name the same functions in each build,
+    // the table as long as its symbol says, which the reply states.
     assert_eq!(
         changed(&["--except-changed-in", &id, "--except-same-change"]),
         ["f_diff", "f_only"]
@@ -2141,6 +2196,11 @@ fn a_residue_leaves_out_only_the_changes_made_the_same_way() {
         ],
     );
     assert_eq!(reply["filters"]["except_same_change"], true, "{reply}");
+    assert_eq!(
+        reply["filters"]["assumes"],
+        serde_json::json!(["objects are read within their symbol size"]),
+        "{reply}"
+    );
 }
 
 /// The rows of X against S by old name: all of them (`None`), or with the

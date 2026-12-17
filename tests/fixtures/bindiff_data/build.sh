@@ -310,3 +310,17 @@ F="-O2 -fPIC -shared -nostdlib -g0 -fno-stack-protector -fcf-protection=none -Wl
 for e in 1 2; do gcc $F -DEDIT=$e -o lut_$e.so lut_a.c lut_b.c; done
 #   cl /nologo /O2 /GS- /LD /DEDIT=1 lut_a.c lut_b.c /Fe:lut_1.dll /link /NOENTRY /NODEFAULTLIB
 #   cl /nologo /O2 /GS- /LD /DEDIT=2 lut_a.c lut_b.c /Fe:lut_2.dll /link /NOENTRY /NODEFAULTLIB
+# wide_sw.c: a switch whose table runs past 512 entries, changed only past
+# the 512th; rules_a.c and rules_b.c: a linker set walked from its start,
+# whose first object's symbol is one entry's size (stripped and not). With
+# gcc and clang 16 (CLANG).
+CLANG=${CLANG:-clang-16}
+for c in gcc $CLANG; do
+  t=gcc; [ $c = gcc ] || t=clang
+  for e in base edit; do
+    def=; [ $e = edit ] && def=-DEDIT
+    $c $F $def -o wide_${t}_$e.so wide_sw.c
+    $c $F $def -o rules_${t}_${e}_n.so rules_a.c rules_b.c
+    strip --strip-all -o rules_${t}_$e.so rules_${t}_${e}_n.so
+  done
+done
