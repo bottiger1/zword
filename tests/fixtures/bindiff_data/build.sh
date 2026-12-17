@@ -209,6 +209,15 @@ for v in 1 2; do gcc $F -DVER=$v -o named_obj_$v.so named_obj.c; done
 # Built where cl is:
 #   cl /nologo /O2 /GS- /MD /LD /EHsc /DEDIT_base rtti_rdata.cpp /Fe:rtti_rdata_base.dll
 #   cl /nologo /O2 /GS- /MD /LD /EHsc /DEDIT_next rtti_rdata.cpp /Fe:rtti_rdata_next.dll
+# vt_rdata.cpp: MSVC (cl 19.50) virtual tables with RTTI, without it
+# (/GR-), and without base relocations (/FIXED). Built where cl is:
+#   for e in base shift slot order; do
+#     cl /nologo /O2 /GS- /MD /LD /DEDIT_$e vt_rdata.cpp /Fe:vt_$e.dll
+#   done
+#   for e in base shift; do
+#     cl /nologo /O2 /GS- /MD /LD /GR- /DEDIT_$e vt_rdata.cpp /Fe:vt_nort_$e.dll
+#     cl /nologo /O2 /GS- /MD /LD /DEDIT_$e vt_rdata.cpp /Fe:vt_fixed_$e.dll /link /FIXED
+#   done
 # switch_rva.c: switches MSVC x64 compiles to tables of offsets from the
 # image base, after each function's code (cl 19.50). Built where cl is:
 #   for e in base swap two shift swapc; do

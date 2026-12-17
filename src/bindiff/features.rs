@@ -61,6 +61,8 @@ const PIECE_BYTES: usize = 24;
 const VTABLE_BYTES: usize = 32;
 /// Slots of one virtual table read.
 const MAX_VTABLE_SLOTS: usize = 4096;
+/// The most base classes an MSVC class hierarchy descriptor is read with.
+const MAX_BASE_CLASSES: u32 = 4096;
 /// Pieces of code outside every function decoded (see [`Piece`]).
 const MAX_PIECES: usize = 1_000_000;
 /// Entries of a jump table read (eight bytes each fit one mapped read).
@@ -1681,7 +1683,8 @@ pub(crate) struct Place {
     /// The content covers the whole of what the referring code may read:
     /// the bytes it accesses, a string, a jump table, or, for an address
     /// taken or indexed, an object whose extent is known (a data symbol's
-    /// size, an RTTI locator, the entries a switch's range check admits).
+    /// size, an RTTI locator or type descriptor, an MSVC virtual table
+    /// with its locator, the entries a switch's range check admits).
     /// Otherwise the bytes run to the next place, which may lie inside the
     /// same object, and equal content proves nothing of the rest.
     pub whole: bool,
@@ -2948,6 +2951,109 @@ fn place_rows(
             .address_in_field(value, Some(slot))
             .then_some(value)
     };
+    // MSVC x64 RTTI, read by what it says rather than where it lies, so
+    // that it compares the same when the data around it moves. Only an
+    // image that lists its base relocations says which words hold
+    // addresses; without them nothing here is recognized.
+    let relocations_listed = pe_base.is_some() && decoder.layout.relocated.is_some();
+    let pe_words = |at: u64, count: u64| -> Option<Vec<u32>> {
+        let bytes = mapped_bytes(image, at, at.checked_add(count * 4)?);
+        (bytes.len() as u64 == count * 4).then(|| {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| u32::from_le_bytes(*word))
+                .collect()
+        })
+    };
+    // A type descriptor's decorated name, 16 bytes in, with its NUL.
+    let type_name = |descriptor: u64| -> Option<Vec<u8>> {
+        let start = descriptor.checked_add(16)?;
+        let name = mapped_bytes(image, start, start.saturating_add(MAX_STRING_BYTES as u64));
+        let end = name.iter().position(|byte| *byte == 0)?;
+        (end >= 2 && name[0] == b'.' && name[..end].iter().all(u8::is_ascii_graphic))
+            .then(|| name[..=end].to_vec())
+    };
+    // What a complete object locator says: where the subobject lies in
+    // the complete object (its offset and constructor displacement), the
+    // type's decorated name, and its class hierarchy (attributes, then
+    // each base class's name, contained bases, displacements and
+    // attributes). Its own fields are addresses relative to the image
+    // base, which move with the data; what they lead to does not.
+    let locator_material = |target: u64| -> Option<Vec<u8>> {
+        let base = pe_base?;
+        locator_end(target)?;
+        let locator = pe_words(target, 6)?;
+        let mut material = Vec::new();
+        material.extend_from_slice(&locator[1].to_le_bytes());
+        material.extend_from_slice(&locator[2].to_le_bytes());
+        material.extend_from_slice(&type_name(base.checked_add(u64::from(locator[3]))?)?);
+        let hierarchy = pe_words(base.checked_add(u64::from(locator[4]))?, 4)?;
+        let count = hierarchy[2];
+        if !(1..=MAX_BASE_CLASSES).contains(&count) {
+            return None;
+        }
+        for field in &hierarchy[..3] {
+            material.extend_from_slice(&field.to_le_bytes());
+        }
+        let array = base.checked_add(u64::from(hierarchy[3]))?;
+        for rva in pe_words(array, u64::from(count))? {
+            // pTypeDescriptor, numContainedBases, the member displacement
+            // (mdisp, pdisp, vdisp), attributes, pClassDescriptor.
+            let class = pe_words(base.checked_add(u64::from(rva))?, 7)?;
+            material.extend_from_slice(&type_name(base.checked_add(u64::from(class[0]))?)?);
+            for field in &class[1..6] {
+                material.extend_from_slice(&field.to_le_bytes());
+            }
+        }
+        Some(material)
+    };
+    // A virtual table: the slot before it holds the address of a complete
+    // object locator, and its slots, each patched by a base relocation,
+    // point into code up to the first that does not (the next table's
+    // locator slot). The locator and every slot are what it holds.
+    let virtual_table = |target: u64| -> Option<(u64, Vec<u64>)> {
+        if !relocations_listed || !target.is_multiple_of(8) {
+            return None;
+        }
+        let word = |slot: u64| -> Option<u64> {
+            let bytes = mapped_bytes(image, slot, slot.checked_add(8)?);
+            (bytes.len() == 8)
+                .then(|| pointer_at(slot, &bytes))
+                .flatten()
+        };
+        let locator = word(target.checked_sub(8)?)?;
+        locator_material(locator)?;
+        let end = section_end(target)?;
+        let mut functions = Vec::new();
+        for at in (target..end.saturating_sub(7))
+            .step_by(8)
+            .take(MAX_VTABLE_SLOTS)
+        {
+            match word(at) {
+                Some(function) if image.is_executable_address(function) => functions.push(function),
+                _ => break,
+            }
+        }
+        (!functions.is_empty()).then_some((locator, functions))
+    };
+    // A type descriptor: the address of type_info's virtual table (one as
+    // above), a word the runtime fills (zero in the image), then the
+    // decorated name. Its extent ends with the name.
+    let type_descriptor = |target: u64| -> Option<(u64, Vec<u8>)> {
+        if !relocations_listed || !target.is_multiple_of(8) {
+            return None;
+        }
+        let name = type_name(target)?;
+        let bytes = mapped_bytes(image, target, target.checked_add(16)?);
+        if bytes.len() != 16 || bytes[8..].iter().any(|byte| *byte != 0) {
+            return None;
+        }
+        let table = pointer_at(target, &bytes[..8])?;
+        virtual_table(table)?;
+        Some((table, name))
+    };
     let mut pointers: Vec<u8> = Vec::new();
     let mut rows: Vec<(u64, u8, Vec<u8>)> = Vec::new();
     // What the pointers stored in places point to.
@@ -3009,6 +3115,32 @@ fn place_rows(
                 pointees.push(*start);
             }
             whole = *all;
+        } else if let Some((locator, functions)) =
+            (width == 0 && !writable && thread_local.is_none())
+                .then(|| virtual_table(target))
+                .flatten()
+        {
+            hash.byte(b'V');
+            hash.u32(functions.len() as u32);
+            for pointee in std::iter::once(locator).chain(functions) {
+                pointers.extend_from_slice(&pointee.to_le_bytes());
+                pointees.push(pointee);
+            }
+        } else if let Some(material) = (width == 0 && !writable && thread_local.is_none())
+            .then(|| locator_material(target))
+            .flatten()
+        {
+            hash.byte(b'L');
+            hash.u32(material.len() as u32);
+            hash.bytes(&material);
+        } else if let Some((table, name)) = (width == 0 && thread_local.is_none())
+            .then(|| type_descriptor(target))
+            .flatten()
+        {
+            hash.byte(b'D');
+            hash.bytes(&name);
+            pointers.extend_from_slice(&table.to_le_bytes());
+            pointees.push(table);
         } else if let Some(text) = text {
             hash.byte(b'S');
             hash.u64(string_hash(&text));

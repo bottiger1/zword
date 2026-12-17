@@ -238,13 +238,12 @@ fn an_rtti_locator_ends_with_its_own_bytes_and_a_change_beside_it_still_shows() 
     // t_make stores the address of a virtual table, whose word before
     // points to a locator; past the locator's 24 bytes lie records that
     // change (code addresses after t_frame), which t_make never reads, so
-    // it is not changed. Nor is it identical: the image gives no size for
-    // the table whose address it stores, and code given that address may
-    // read any of its slots, so equal bytes up to the next place prove
-    // nothing of the rest. It is the same code.
+    // it is not changed. The table runs from there through the slots the
+    // base relocations patch to point into code, and each slot points to
+    // a function paired the same: t_make is identical.
     assert!(
-        same_code.contains_key("t_make"),
-        "t_make: changed {changed:?} identical {identical:?}"
+        identical.contains_key("t_make"),
+        "t_make: changed {changed:?} same_code {same_code:?}"
     );
     // t_keep reads its table at an index it masks to 0..7. The image
     // gives the table no size, and an extent is taken only from a size or
@@ -353,6 +352,34 @@ fn the_address_of_an_import_slot_names_the_import() {
             );
         }
     }
+}
+
+#[test]
+fn a_virtual_table_compares_by_its_slots_and_its_locator_s_content_not_where_they_lie() {
+    let scratch = Scratch::new("bindiff-data-vt");
+    let store = scratch.0.join("store");
+    // vt_make stores the address of Shape's virtual table. Its row by the
+    // edit (see vt_rdata.cpp): the class of vt_make.
+    let make = |old: &str, new: &str| -> &'static str {
+        let (old, new) = (fixture(old), fixture(new));
+        ["identical", "same_code", "changed"]
+            .into_iter()
+            .find(|view| rows_by_name(&store, &old, &new, view).contains_key("vt_make"))
+            .unwrap_or("none")
+    };
+    // Read-only data before the tables grows: the tables, the locators
+    // and what they point to all move. The locator's fields are addresses
+    // relative to the image base, so its bytes differ; what they lead to
+    // (the type's name, its offsets, its bases) does not, nor do the slots.
+    assert_eq!(make("vt_base.dll", "vt_shift.dll"), "identical");
+    // A slot more, or two slots swapped: other code is reached.
+    assert_eq!(make("vt_base.dll", "vt_slot.dll"), "changed");
+    assert_eq!(make("vt_base.dll", "vt_order.dll"), "changed");
+    // Without RTTI no locator says where a table starts; without base
+    // relocations no word is known to hold an address. Neither table has
+    // an extent, and equal bytes up to the next place prove nothing.
+    assert_eq!(make("vt_nort_base.dll", "vt_nort_shift.dll"), "same_code");
+    assert_eq!(make("vt_fixed_base.dll", "vt_fixed_shift.dll"), "same_code");
 }
 
 #[test]
@@ -671,14 +698,24 @@ fn rivals_that_do_the_same_are_paired_and_a_call_to_one_compares_by_what_it_does
         );
     }
     // Build 3 has the first helper throw another type of the same shape:
-    // neither it nor its caller is the same as before.
+    // the type's name tells the helpers apart, so the first pairs with its
+    // own and is changed. g_check_first's code is the same and its call
+    // compares through that pair, whose row shows the change: it is
+    // identical.
     let three = fixture("throwers_3.dll");
     let mut same = pairs(&three, "identical");
     same.extend(pairs(&three, "same_code"));
+    assert!(!same.iter().any(|(_, old, _)| old == first), "{same:?}");
     assert!(
-        !same
+        pairs(&three, "changed")
             .iter()
-            .any(|(name, old, _)| name == "g_check_first" || old == first),
+            .any(|(_, old, new)| old == first && new == first),
+        "{same:?}"
+    );
+    assert!(
+        pairs(&three, "identical")
+            .iter()
+            .any(|(name, _, _)| name == "g_check_first"),
         "{same:?}"
     );
 }
