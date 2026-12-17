@@ -727,6 +727,297 @@ fn a_call_into_rivals_that_all_do_the_same_runs_the_same_code() {
 }
 
 #[test]
+fn an_import_thunk_pairs_only_with_a_thunk_of_the_same_import() {
+    // g calls x_b in build 1 and x_c in build 2; the stub or thunk each
+    // calls holds the same bytes at the same place, but jumps through the
+    // slot of another import. f calls x_a in both.
+    for (ext, a, b, c) in [
+        ("so", "x_a@plt", "x_b@plt", "x_c@plt"),
+        ("dll", "x_a", "x_b", "x_c"),
+    ] {
+        let scratch = Scratch::new(&format!("bindiff-data-plt-pair-{ext}"));
+        let store = scratch.0.join("store");
+        let (one, two) = (
+            fixture(&format!("plt_pair_1.{ext}")),
+            fixture(&format!("plt_pair_2.{ext}")),
+        );
+        let names = |view: &str| -> Vec<(String, String)> {
+            let answer = zword(
+                &store,
+                &["diff", &one, &two, "--view", view, "--limit", "256"],
+            );
+            answer["rows"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{answer}"))
+                .iter()
+                .map(|row| {
+                    let name = |side: &str| {
+                        row[side]["name"]
+                            .as_str()
+                            .or(row["name"].as_str())
+                            .unwrap_or_default()
+                            .to_owned()
+                    };
+                    (name("old"), name("new"))
+                })
+                .collect()
+        };
+        let mut pairs = names("identical");
+        pairs.extend(names("changed"));
+        pairs.extend(names("same_code"));
+        for (old, new) in &pairs {
+            assert!(
+                (old == b) == (new == b) && (old == c) == (new == c),
+                "{ext}: {old} paired with {new}: {pairs:?}"
+            );
+        }
+        assert!(
+            pairs.iter().any(|(old, new)| old == a && new == a),
+            "{ext}: {pairs:?}"
+        );
+        assert!(
+            names("changed").iter().any(|(old, _)| old == "g"),
+            "{ext}: {pairs:?}"
+        );
+        let removed = names("removed");
+        assert!(
+            removed.iter().any(|(old, _)| old == b),
+            "{ext}: {removed:?}"
+        );
+        let added = names("added");
+        assert!(added.iter().any(|(_, new)| new == c), "{ext}: {added:?}");
+    }
+}
+
+/// Every row of `view` as (old name, old address, new name, new address),
+/// absent sides empty and zero.
+fn plt_rows(store: &Path, one: &str, two: &str, view: &str) -> Vec<(String, u64, String, u64)> {
+    let answer = zword(store, &["diff", one, two, "--view", view, "--limit", "256"]);
+    answer["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{answer}"))
+        .iter()
+        .map(|row| {
+            let side = |side: &str| {
+                let name = row[side]["name"]
+                    .as_str()
+                    .or(row["name"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let address = row[side]["address"]
+                    .as_str()
+                    .or(row["address"].as_str())
+                    .and_then(|text| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok())
+                    .unwrap_or_default();
+                (name, address)
+            };
+            let (old, new) = (side("old"), side("new"));
+            (old.0, old.1, new.0, new.1)
+        })
+        .collect()
+}
+
+/// The pairs of the identical, changed and same-code views.
+fn plt_pairs(store: &Path, one: &str, two: &str) -> Vec<(String, u64, String, u64)> {
+    let mut pairs = plt_rows(store, one, two, "identical");
+    pairs.extend(plt_rows(store, one, two, "changed"));
+    pairs.extend(plt_rows(store, one, two, "same_code"));
+    pairs
+}
+
+#[test]
+fn a_lazy_plt_entry_pairs_only_with_the_entry_of_the_same_import() {
+    // Beside .plt.sec (ld.bfd, objects built for IBT) and in ld.lld's IBT
+    // PLT, the lazy-binding entries (push N, jump to the header) stand
+    // apart from the stubs and have no name. Each binds the import of row
+    // N of .rela.plt, whose slot holds the entry's address until the
+    // loader binds it. g calls x_b in build 1 and x_c in build 2; f calls
+    // x_a in both. The entries, by address, and the imports they bind
+    // (from the fixtures' .rela.plt and .got.plt):
+    type Entries = [(u64, &'static str); 2];
+    let cases: [(&str, Entries, Entries); 2] = [
+        (
+            "plt_pair_ibt",
+            [(0x1010, "x_a"), (0x1020, "x_b")],
+            [(0x1010, "x_c"), (0x1020, "x_a")],
+        ),
+        (
+            "plt_pair_lld",
+            [(0x1450, "x_a"), (0x1460, "x_b")],
+            [(0x1450, "x_a"), (0x1460, "x_c")],
+        ),
+    ];
+    for (stem, old_entries, new_entries) in cases {
+        let scratch = Scratch::new(&format!("bindiff-data-{stem}"));
+        let store = scratch.0.join("store");
+        let (one, two) = (
+            fixture(&format!("{stem}_1.so")),
+            fixture(&format!("{stem}_2.so")),
+        );
+        let import = |entries: &Entries, address: u64| {
+            entries
+                .iter()
+                .find(|(at, _)| *at == address)
+                .map(|(_, import)| *import)
+        };
+        let pairs = plt_pairs(&store, &one, &two);
+        for (_, old, _, new) in &pairs {
+            let (left, right) = (import(&old_entries, *old), import(&new_entries, *new));
+            assert!(
+                left == right,
+                "{stem}: {old:#x} ({left:?}) paired with {new:#x} ({right:?}): {pairs:?}"
+            );
+        }
+        let at = |entries: &Entries, name: &str| {
+            entries
+                .iter()
+                .find(|(_, import)| *import == name)
+                .map(|(at, _)| *at)
+                .unwrap()
+        };
+        assert!(
+            pairs
+                .iter()
+                .any(|(_, old, _, new)| *old == at(&old_entries, "x_a")
+                    && *new == at(&new_entries, "x_a")),
+            "{stem}: {pairs:?}"
+        );
+        let removed = plt_rows(&store, &one, &two, "removed");
+        assert!(
+            removed
+                .iter()
+                .any(|(_, old, _, _)| *old == at(&old_entries, "x_b")),
+            "{stem}: {removed:?}"
+        );
+        let added = plt_rows(&store, &one, &two, "added");
+        assert!(
+            added
+                .iter()
+                .any(|(_, _, _, new)| *new == at(&new_entries, "x_c")),
+            "{stem}: {added:?}"
+        );
+    }
+}
+
+#[test]
+fn a_stub_of_one_name_at_another_version_is_another_import() {
+    // f calls x_v@V1 in builds 1 and 3 and x_v@V2 in build 2; build 3's g
+    // calls x_v@V2 too. Every stub is named x_v@plt. The stubs, by
+    // address (from the fixtures' .rela.plt): build 1 0x1350 (V1), build 2
+    // 0x1350 (V2), build 3 0x1400 (V1) and 0x1410 (V2).
+    let scratch = Scratch::new("bindiff-data-plt-ver");
+    let store = scratch.0.join("store");
+    let (one, two, three) = (
+        fixture("plt_ver_1.so"),
+        fixture("plt_ver_2.so"),
+        fixture("plt_ver_3.so"),
+    );
+    let pairs = plt_pairs(&store, &one, &two);
+    assert!(
+        !pairs.iter().any(|(old, ..)| old == "x_v@plt"),
+        "1-2: {pairs:?}"
+    );
+    let removed = plt_rows(&store, &one, &two, "removed");
+    assert!(
+        removed.iter().any(|(old, ..)| old == "x_v@plt"),
+        "1-2: {removed:?}"
+    );
+    let added = plt_rows(&store, &one, &two, "added");
+    assert!(
+        added.iter().any(|(_, _, new, _)| new == "x_v@plt"),
+        "1-2: {added:?}"
+    );
+    let changed = plt_rows(&store, &one, &two, "changed");
+    assert!(
+        changed.iter().any(|(old, ..)| old == "f"),
+        "1-2: {changed:?}"
+    );
+    let identical = plt_rows(&store, &one, &three, "identical");
+    let stubs: Vec<_> = plt_pairs(&store, &one, &three)
+        .into_iter()
+        .filter(|(old, ..)| old == "x_v@plt")
+        .collect();
+    assert_eq!(
+        stubs,
+        vec![("x_v@plt".to_owned(), 0x1350, "x_v@plt".to_owned(), 0x1400)],
+        "1-3"
+    );
+    assert!(
+        identical
+            .iter()
+            .any(|(old, at, ..)| old == "x_v@plt" && *at == 0x1350)
+            && identical.iter().any(|(old, ..)| old == "f"),
+        "1-3: {identical:?}"
+    );
+    let added = plt_rows(&store, &one, &three, "added");
+    assert!(
+        added
+            .iter()
+            .any(|(_, _, new, at)| new == "x_v@plt" && *at == 0x1410),
+        "1-3: {added:?}"
+    );
+}
+
+#[test]
+fn thunks_of_one_import_pair_with_each_other() {
+    // w is one jump through x_a's slot (an MSVC dllimport tail call, a gcc
+    // -fno-plt wrapper in a stripped object), beside the linker's thunk
+    // or stub that c calls x_a through: two thunks of one import on each
+    // side. Only c differs between the builds; no thunk is added or
+    // removed, and every thunk pairs as identical.
+    for stem in ["thunk_wrap_%.dll", "thunk_wrap_%.so"] {
+        let scratch = Scratch::new("bindiff-data-thunk-wrap");
+        let store = scratch.0.join("store");
+        let (one, two) = (
+            fixture(&stem.replace('%', "1")),
+            fixture(&stem.replace('%', "2")),
+        );
+        for view in ["removed", "added"] {
+            let rows = plt_rows(&store, &one, &two, view);
+            assert!(rows.is_empty(), "{stem} {view}: {rows:?}");
+        }
+        let changed = plt_rows(&store, &one, &two, "changed");
+        assert!(
+            changed.len() == 1 && changed[0].0 == "c",
+            "{stem}: {changed:?}"
+        );
+    }
+}
+
+#[test]
+fn an_import_of_another_dll_is_another_import() {
+    // The same source and imports, linked against plt_pair_lib.c built as
+    // ppl.dll (build 1) and as ppm.dll (build 3): the thunks hold the same
+    // bytes, but jump to functions of another DLL, and f and g call them.
+    let scratch = Scratch::new("bindiff-data-plt-dll");
+    let store = scratch.0.join("store");
+    let (one, three) = (fixture("plt_pair_1.dll"), fixture("plt_pair_3.dll"));
+    let pairs = plt_pairs(&store, &one, &three);
+    for thunk in ["x_a", "x_b"] {
+        assert!(
+            !pairs.iter().any(|(old, ..)| old == thunk),
+            "{thunk}: {pairs:?}"
+        );
+    }
+    let changed = plt_rows(&store, &one, &three, "changed");
+    for caller in ["f", "g"] {
+        assert!(
+            changed.iter().any(|(old, ..)| old == caller),
+            "{caller}: {changed:?}"
+        );
+    }
+    let removed = plt_rows(&store, &one, &three, "removed");
+    let added = plt_rows(&store, &one, &three, "added");
+    for thunk in ["x_a", "x_b"] {
+        assert!(
+            removed.iter().any(|(old, ..)| old == thunk)
+                && added.iter().any(|(_, _, new, _)| new == thunk),
+            "{thunk}: {removed:?} {added:?}"
+        );
+    }
+}
+
+#[test]
 fn a_table_the_code_indexes_is_the_same_only_when_all_of_it_is() {
     // t_index and t_sum index t_tab (t_sum from the image base under
     // MSVC), t_third reads t_tab[3] alone, and build 2 changes t_tab[5]:

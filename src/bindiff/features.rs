@@ -1548,6 +1548,11 @@ pub(crate) struct FeaturesHeader {
     /// `Image::elf_import_slot_versions`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub import_versions: Vec<(u64, String, String)>,
+    /// The lazy-binding PLT entries of an x86-64 ELF image that stand apart
+    /// from its import stubs, with the import slot each binds where that is
+    /// proven (see `Image::elf_lazy_plt_entries`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lazy_plt: Vec<(u64, Option<u64>)>,
     /// The libraries an ELF image names as needed (`DT_NEEDED`), in order:
     /// which modules supply its imports.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2245,6 +2250,7 @@ pub(crate) fn build(
             .unwrap_or_default(),
         import_tables: image.elf_import_table_ranges(),
         import_versions: image.elf_import_slot_versions(MAX_RELATIVE_RELOCATIONS),
+        lazy_plt: image.elf_lazy_plt_entries(),
         needed: image.elf_needed_libraries().unwrap_or_default(),
         headerless_code: headerless_code(image),
         loader_executable_bytes: image.elf_loader_executable_bytes(),
@@ -3440,6 +3446,7 @@ mod tests {
             tls_names: Vec::new(),
             import_tables: None,
             import_versions: Vec::new(),
+            lazy_plt: Vec::new(),
             needed: Vec::new(),
             headerless_code: Vec::new(),
             loader_executable_bytes: 0,
@@ -3517,6 +3524,7 @@ mod tests {
             tls_names: Vec::new(),
             import_tables: None,
             import_versions: Vec::new(),
+            lazy_plt: Vec::new(),
             needed: Vec::new(),
             headerless_code: Vec::new(),
             loader_executable_bytes: 0,

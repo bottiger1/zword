@@ -175,6 +175,13 @@ pub(crate) enum Identity {
     Other,
 }
 
+/// The thunk key of a lazy PLT entry whose import is not proven.
+const UNBOUND_THUNK: u64 = u64::MAX;
+
+/// What tells thunks of one import apart (see [`Side::thunk_class`]):
+/// their code's hash and length, and whether the import tables name them.
+type ThunkClass = (u64, u64, bool);
+
 pub(crate) fn name_hash(text: &str) -> u64 {
     let mut hash = Hash::new(b'N');
     hash.bytes(text.as_bytes());
@@ -419,9 +426,11 @@ impl<'a> Resolver<'a> {
     /// makes the default, which the image does not say, so an entry with
     /// no version is keyed by the name alone, and so is every entry of a
     /// name the other build imports at no version only (the diff's summary
-    /// lists both). `kind` and `target` are the reference's.
+    /// lists both). A PE image's import is keyed by its DLL too: `x` of
+    /// another DLL is another function. `kind` and `target` are the
+    /// reference's.
     pub fn import_hash(&self, name: &str, kind: RefKind, target: u64) -> u64 {
-        match self.import_version(kind, target) {
+        let named = match self.import_version(kind, target) {
             Some(version) => {
                 let mut hash = Hash::new(b'v');
                 hash.u64(name_hash(name));
@@ -429,6 +438,33 @@ impl<'a> Resolver<'a> {
                 hash.finish()
             }
             None => name_hash(name),
+        };
+        match self
+            .import_library(kind, target)
+            .filter(|_| self.features.header.format == "pe")
+        {
+            Some(library) => {
+                let mut hash = Hash::new(b'd');
+                hash.u64(named);
+                hash.bytes(library.to_ascii_lowercase().as_bytes());
+                hash.finish()
+            }
+            None => named,
+        }
+    }
+
+    /// The library the import table names for the import a reference
+    /// goes through: for a call or jump, that of the import thunk it goes
+    /// to.
+    fn import_library(&self, kind: RefKind, target: u64) -> Option<&'a str> {
+        match kind {
+            RefKind::Call | RefKind::Jump => self
+                .index
+                .at_entry(target)
+                .and_then(|function| self.index.function_name(&function))
+                .filter(|name| name.kind == NameKind::ImportThunk)
+                .and_then(|name| name.detail),
+            _ => self.import_libraries.get(&target).copied(),
         }
     }
 }
@@ -1101,7 +1137,8 @@ pub(crate) enum Target<'a> {
 pub(crate) struct Side<'a> {
     pub features: &'a Features,
     pub resolver: Resolver<'a>,
-    /// Per function: the import name hash of an import thunk.
+    /// Per function: the import an import thunk or a lazy PLT entry binds
+    /// (see [`Side::thunk_key`]).
     thunk: Vec<Option<u64>>,
     /// Per function: an observed name, if the tables give one.
     observed: Vec<Option<&'a str>>,
@@ -1209,15 +1246,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
     /// another library is another function.
     fn import(&self, kind: RefKind, target: u64, name: &str) -> u64 {
         let resolver = self.resolver;
-        let library = match kind {
-            RefKind::Call | RefKind::Jump => resolver
-                .index
-                .at_entry(target)
-                .and_then(|function| resolver.index.function_name(&function))
-                .filter(|name| name.kind == NameKind::ImportThunk)
-                .and_then(|name| name.detail),
-            _ => resolver.import_libraries.get(&target).copied(),
-        };
+        let library = resolver.import_library(kind, target);
         let mut hash = Hash::new(b'i');
         hash.u64(resolver.import_hash(name, kind, target));
         match library {
@@ -1386,16 +1415,13 @@ impl<'a> Side<'a> {
                     && !function.has_evidence(evidence::FRAGMENT)
             })
             .collect();
-        let mut thunk = vec![None; count];
-        let mut observed = vec![None; count];
-        for (ordinal, (thunk, observed)) in thunk.iter_mut().zip(&mut observed).enumerate() {
-            *thunk = resolver.thunk(ordinal).map(name_hash);
-            *observed = observed_name(index, ordinal);
-        }
+        let observed = (0..count)
+            .map(|ordinal| observed_name(index, ordinal))
+            .collect();
         let mut side = Self {
             features,
             resolver,
-            thunk,
+            thunk: Vec::new(),
             observed,
             identities: Vec::with_capacity(count),
             callees: vec![Vec::new(); count],
@@ -1410,6 +1436,10 @@ impl<'a> Side<'a> {
             constants: Vec::with_capacity(count),
             signatures: Vec::with_capacity(count),
         };
+        let lazy: HashMap<u64, Option<u64>> = features.header.lazy_plt.iter().copied().collect();
+        side.thunk = (0..count)
+            .map(|ordinal| side.thunk_key(ordinal, &lazy))
+            .collect();
         for ordinal in 0..count {
             let function = &features.functions[ordinal];
             let mut identities = Vec::with_capacity(function.reference_count as usize);
@@ -1626,9 +1656,56 @@ impl<'a> Side<'a> {
         )
     }
 
+    /// What an import thunk stands for: the import its slot binds, by name,
+    /// the version its slot's entry asks for and the library the import
+    /// table names (`x@V1` and `x@V2` are two imports, and so are `x` of
+    /// two libraries, whatever the thunks' bytes). A lazy-binding PLT entry
+    /// stands apart (beside `.plt.sec`): it is keyed by the import of the
+    /// slot it binds where that is proven, and otherwise by
+    /// [`UNBOUND_THUNK`], which pairs with nothing.
+    fn thunk_key(&self, ordinal: usize, lazy: &HashMap<u64, Option<u64>>) -> Option<u64> {
+        let address = self.features.functions[ordinal].address;
+        if let Some(name) = self.resolver.thunk(ordinal) {
+            return Some(self.resolver.import_hash(name, RefKind::Jump, address));
+        }
+        let slot = (*lazy.get(&address)?).and_then(|slot| {
+            let name = self.resolver.imports_at.get(&slot)?;
+            Some(self.resolver.import_hash(name, RefKind::Data, slot))
+        });
+        Some(slot.map_or(UNBOUND_THUNK, |key| {
+            let mut hash = Hash::new(b'l');
+            hash.u64(key);
+            hash.finish()
+        }))
+    }
+
+    /// How thunks of one import tell apart, coarsest last: their code
+    /// (the instructions and the length), then their kind (a thunk the
+    /// import tables name, or a function whose one jump goes through the
+    /// slot, such as a compiled wrapper), then nothing.
+    fn thunk_class(&self, ordinal: usize, level: usize) -> ThunkClass {
+        let function = &self.features.functions[ordinal];
+        let named = self
+            .resolver
+            .index
+            .function_name(&self.resolver.index.function(ordinal))
+            .is_some_and(|name| name.kind == NameKind::ImportThunk);
+        match level {
+            0 => (function.strict_hash, function.end - function.address, named),
+            1 => (0, 0, named),
+            _ => (0, 0, false),
+        }
+    }
+
+    /// Whether code and structure may pair the function. An import thunk
+    /// pairs only by the import its slot binds (stage 1): two thunks hold
+    /// the same few instructions whatever import they jump through, so
+    /// their code says nothing of which import that is.
     fn usable(&self, ordinal: usize) -> bool {
         let function = &self.features.functions[ordinal];
-        function.flags & (flag::UNREADABLE | flag::SKIPPED) == 0 && function.token_count != 0
+        function.flags & (flag::UNREADABLE | flag::SKIPPED) == 0
+            && function.token_count != 0
+            && self.thunk[ordinal].is_none()
     }
 }
 
@@ -1670,6 +1747,12 @@ struct Matching<'s, 'a> {
 
 impl Matching<'_, '_> {
     fn accept(&mut self, old: u32, new: u32, basis: u8, confidence: u16, sources: u8) {
+        // An import thunk pairs only with a thunk of the same import, and
+        // a lazy PLT entry of no proven import with nothing.
+        let thunks = (self.old.thunk[old as usize], self.new.thunk[new as usize]);
+        if thunks.0 != thunks.1 || thunks.0 == Some(UNBOUND_THUNK) {
+            return;
+        }
         let at = self.pairs.len() as u32;
         self.old_pair[old as usize] = Some(at);
         self.new_pair[new as usize] = Some(at);
@@ -1887,6 +1970,50 @@ fn pair_vtable_slots(matching: &mut Matching<'_, '_>) -> usize {
     accepted
 }
 
+/// Pairs thunks of one import where either build holds several. They
+/// are interchangeable: each jumps through the same import, so whichever
+/// pairs with whichever, the row they make is true. A class of
+/// [`Side::thunk_class`] with one thunk on each side pairs them, finest
+/// class first; then, within a kind and at last among all, the thunks
+/// left pair in address order where both sides hold as many. Any left
+/// over are added or removed.
+fn pair_thunks(
+    old: &Side<'_>,
+    new: &Side<'_>,
+    olds: &[u32],
+    news: &[u32],
+    found: &mut Vec<(u32, u32)>,
+) {
+    let by_address = |side: &Side<'_>, list: &[u32]| {
+        let mut list = list.to_vec();
+        list.sort_by_key(|ordinal| side.features.functions[*ordinal as usize].address);
+        list
+    };
+    let (mut olds, mut news) = (by_address(old, olds), by_address(new, news));
+    // (level, whether a class pairs in order rather than only when unique)
+    for (level, in_order) in [(0, false), (1, false), (1, true), (2, true)] {
+        let mut classes: BTreeMap<ThunkClass, (Vec<u32>, Vec<u32>)> = BTreeMap::new();
+        for ordinal in &olds {
+            let class = old.thunk_class(*ordinal as usize, level);
+            classes.entry(class).or_default().0.push(*ordinal);
+        }
+        for ordinal in &news {
+            let class = new.thunk_class(*ordinal as usize, level);
+            classes.entry(class).or_default().1.push(*ordinal);
+        }
+        let mut paired = Vec::new();
+        for (in_old, in_new) in classes.values() {
+            let unique = in_old.len() == 1 && in_new.len() == 1;
+            if unique || (in_order && in_old.len() == in_new.len()) {
+                paired.extend(in_old.iter().copied().zip(in_new.iter().copied()));
+            }
+        }
+        olds.retain(|ordinal| !paired.iter().any(|pair| pair.0 == *ordinal));
+        news.retain(|ordinal| !paired.iter().any(|pair| pair.1 == *ordinal));
+        found.extend(paired);
+    }
+}
+
 fn stage_key(side: &Side<'_>, stage: u8, ordinal: usize) -> Option<u64> {
     match stage {
         basis::NAME => side.observed[ordinal].map(name_hash),
@@ -1944,13 +2071,25 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         }
         let old_keys = unique(old, &|ordinal| stage_key(old, stage_basis, ordinal));
         let new_keys = unique(new, &|ordinal| stage_key(new, stage_basis, ordinal));
-        let mut found: Vec<(u32, u32)> = old_keys
-            .iter()
-            .filter_map(|(key, olds)| {
-                let news = new_keys.get(key)?;
-                (olds.len() == 1 && news.len() == 1).then(|| (olds[0], news[0]))
-            })
-            .collect();
+        let mut found: Vec<(u32, u32)> = Vec::new();
+        for (key, olds) in &old_keys {
+            let Some(news) = new_keys.get(key) else {
+                continue;
+            };
+            if olds.len() == 1 && news.len() == 1 {
+                found.push((olds[0], news[0]));
+            } else if stage_basis == basis::IMPORT_THUNK && *key != UNBOUND_THUNK {
+                // Thunks a name already paired are not among those left.
+                let free = |list: &[u32], pairs: &[Option<u32>]| -> Vec<u32> {
+                    let list = list.iter().copied();
+                    list.filter(|ordinal| pairs[*ordinal as usize].is_none())
+                        .collect()
+                };
+                let olds = free(olds, &matching.old_pair);
+                let news = free(news, &matching.new_pair);
+                pair_thunks(old, new, &olds, &news, &mut found);
+            }
+        }
         found.sort_unstable();
         for (o, n) in found {
             if matching.old_pair[o as usize].is_none() && matching.new_pair[n as usize].is_none() {

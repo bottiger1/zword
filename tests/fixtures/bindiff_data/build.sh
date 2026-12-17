@@ -304,6 +304,57 @@ for e in 1 2; do
   zig cc -target x86_64-linux-none -O2 -fno-inline -fPIE -pie -nostdlib -ffreestanding -g0 -fno-sanitize=all \
     -Wl,--build-id=none -DEDIT=$e -o callee_twins_$e.elf callee_twins.c
 done
+# plt_pair.c: import stubs of the same bytes that jump through the slots
+# of other imports (gcc, with plt_pair_lib.c as libpltp.so).
+F="-O2 -fPIC -shared -nostdlib -g0 -fno-stack-protector -fcf-protection=none -Wl,--build-id=none"
+mkdir -p /tmp/pltp
+gcc $F -Wl,-soname,libpltp.so -o /tmp/pltp/libpltp.so plt_pair_lib.c
+for e in 1 2; do gcc $F -DEDIT=$e -o plt_pair_$e.so plt_pair.c -L/tmp/pltp -lpltp; done
+rm -rf /tmp/pltp
+# The same where the lazy-binding entries stand apart from the stubs:
+# ld.bfd's .plt.sec for objects built for IBT, and ld.lld's IBT PLT.
+FI="-O2 -fPIC -nostdlib -g0 -fno-stack-protector -fcf-protection=full"
+mkdir -p /tmp/pltp
+gcc $FI -shared -Wl,--build-id=none -Wl,-soname,libpltp.so -o /tmp/pltp/libpltp.so plt_pair_lib.c
+for e in 1 2; do
+  gcc $FI -shared -Wl,--build-id=none -DEDIT=$e -o plt_pair_ibt_$e.so plt_pair.c -L/tmp/pltp -lpltp
+  gcc $FI -c -DEDIT=$e -o /tmp/pltp/plt_pair_$e.o plt_pair.c
+  zig ld.lld -shared -o plt_pair_lld_$e.so /tmp/pltp/plt_pair_$e.o -L/tmp/pltp -lpltp
+done
+rm -rf /tmp/pltp
+# plt_ver.c: stubs of one import name at two versions (ld.lld, with
+# plt_ver_lib.c as libpltv.so).
+mkdir -p /tmp/pltv
+gcc $F -Wl,-soname,libpltv.so -Wl,--version-script=plt_ver_lib.map -o /tmp/pltv/libpltv.so plt_ver_lib.c
+for e in 1 2 3; do
+  gcc ${F/-shared/} -c -DEDIT=$e -o /tmp/pltv/plt_ver_$e.o plt_ver.c
+  zig ld.lld -shared -o plt_ver_$e.so /tmp/pltv/plt_ver_$e.o -L/tmp/pltv -lpltv
+done
+rm -rf /tmp/pltv
+# thunk_wrap.c: a function that is one jump through an import slot beside
+# the stub of the same import (gcc -fno-plt wrapper, stripped).
+mkdir -p /tmp/pltw
+gcc $F -Wl,-soname,libpltp.so -o /tmp/pltw/libpltp.so plt_pair_lib.c
+for e in 1 2; do
+  gcc ${F/-shared/} -fno-plt -c -DPART=1 -DEDIT=$e -o /tmp/pltw/w1.o thunk_wrap.c
+  gcc ${F/-shared/} -c -DPART=2 -DEDIT=$e -o /tmp/pltw/w2.o thunk_wrap.c
+  gcc $F -o /tmp/pltw/thunk_wrap_$e.so /tmp/pltw/w1.o /tmp/pltw/w2.o -L/tmp/pltw -lpltp
+  strip -o thunk_wrap_$e.so /tmp/pltw/thunk_wrap_$e.so
+done
+rm -rf /tmp/pltw
+# The same with MSVC import thunks (cl 19.50). Built where cl is:
+#   cl /nologo /O2 /GS- /LD plt_pair_lib.c /Fe:ppl.dll /link /NOENTRY /NODEFAULTLIB
+#   cl /nologo /O2 /GS- /LD /DEDIT=1 plt_pair.c ppl.lib /Fe:plt_pair_1.dll /link /NOENTRY /NODEFAULTLIB
+#   cl /nologo /O2 /GS- /LD /DEDIT=2 plt_pair.c ppl.lib /Fe:plt_pair_2.dll /link /NOENTRY /NODEFAULTLIB
+# and against the same exports from another library (ppm.dll):
+#   cl /nologo /O2 /GS- /LD plt_pair_lib.c /Fe:ppm.dll /link /NOENTRY /NODEFAULTLIB
+#   cl /nologo /O2 /GS- /LD /DEDIT=1 plt_pair.c ppm.lib /Fe:plt_pair_3.dll /link /NOENTRY /NODEFAULTLIB
+# thunk_wrap.c with MSVC (a dllimport tail call beside the linker's thunk):
+#   for e in 1 2; do
+#     cl /nologo /O2 /GS- /c /DPART=1 /DEDIT=$e thunk_wrap.c /Fo:w1.obj
+#     cl /nologo /O2 /GS- /c /DPART=2 /DEDIT=$e thunk_wrap.c /Fo:w2.obj
+#     link /nologo /DLL /NOENTRY /NODEFAULTLIB w1.obj w2.obj ppl.lib /OUT:thunk_wrap_$e.dll
+#   done
 # lut_a.c and lut_b.c: a read-only table that code indexes while other
 # code reads one entry inside it (gcc, then MSVC, cl 19.50, where cl is).
 F="-O2 -fPIC -shared -nostdlib -g0 -fno-stack-protector -fcf-protection=none -Wl,--build-id=none"

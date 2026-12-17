@@ -5715,6 +5715,77 @@ impl Image {
         crate::discovery::elf_plt::read_stub_sections(&mut *file)
     }
 
+    /// The lazy-binding entries of an x86-64 ELF image's PLT sections that
+    /// stand apart from the import stubs (beside `.plt.sec`, and in an
+    /// IBT PLT): `[endbr64] push N; [bnd] jmp` to the section's first
+    /// entry, the lazy-binding header. Each comes with the import slot it
+    /// binds when that is proven: row N of `DT_JMPREL` is a `JUMP_SLOT`
+    /// relocation of a slot that binds a named symbol, and the slot's word
+    /// in the file, what calls jump through until the loader binds the
+    /// import, is the entry's address. None otherwise.
+    pub(crate) fn elf_lazy_plt_entries(&self) -> Vec<(u64, Option<u64>)> {
+        const RELA_BYTES: u64 = 24;
+        let mut found = Vec::new();
+        if !self.elf_metadata.little_endian_elf64 {
+            return found;
+        }
+        let Ok(sections) = self.elf_stub_sections() else {
+            return found;
+        };
+        // DT_JMPREL, DT_PLTRELSZ, and DT_PLTREL saying RELA.
+        let jump_relocations =
+            self.elf_dynamic_bytes()
+                .ok()
+                .flatten()
+                .and_then(|(dynamic, endian)| {
+                    let mut tags = BTreeMap::new();
+                    for row in dynamic.as_chunks::<16>().0 {
+                        tags.entry(u64_at(row, 0, endian).ok()?)
+                            .or_insert(u64_at(row, 8, endian).ok()?);
+                    }
+                    (tags.get(&20) == Some(&7)).then_some(())?;
+                    Some((*tags.get(&23)?, *tags.get(&2)?))
+                });
+        let slots = self.import_slots();
+        let bind = |index: u64, entry: u64| -> Option<u64> {
+            let (table, size) = jump_relocations?;
+            let offset = index.checked_mul(RELA_BYTES)?;
+            if offset.checked_add(RELA_BYTES)? > size {
+                return None;
+            }
+            let row = self
+                .read_elf_metadata(table.checked_add(offset)?, RELA_BYTES)
+                .ok()?;
+            let slot = u64_at(&row, 0, 1).ok()?;
+            let info = u64_at(&row, 8, 1).ok()?;
+            let bound = slots.get(&slot)?;
+            let initial = u64_at(&self.read_elf_metadata(slot, 8).ok()?, 0, 1).ok()?;
+            (info & 0xffff_ffff == 7 && bound.name.is_some() && initial == entry).then_some(slot)
+        };
+        for section in sections.iter().filter(|section| section.stride == 16) {
+            const READ_BYTES: u64 = 4096;
+            let mut read_at = 0;
+            while read_at < section.size {
+                let length = (section.size - read_at).min(READ_BYTES);
+                let Ok(bytes) = self.read_mapped_bytes(section.address + read_at, length as usize)
+                else {
+                    break;
+                };
+                for (at, entry) in bytes.bytes.as_chunks::<16>().0.iter().enumerate() {
+                    let address = section.address + read_at + at as u64 * 16;
+                    if address == section.address {
+                        continue;
+                    }
+                    if let Some(index) = lazy_plt_index(address, entry, section.address) {
+                        found.push((address, bind(index, address)));
+                    }
+                }
+                read_at += length;
+            }
+        }
+        found
+    }
+
     pub(crate) fn elf_dynamic_bytes(&self) -> Result<Option<(Vec<u8>, u8)>> {
         let region = match self.elf_metadata.dynamic_regions.as_slice() {
             [] => return Ok(None),
@@ -11549,6 +11620,29 @@ fn u32_at(data: &[u8], offset: usize, endian: u8) -> Result<u32> {
     } else {
         u32::from_be_bytes(bytes)
     })
+}
+
+/// The relocation index an x86-64 lazy PLT entry at `address` pushes:
+/// `[endbr64] push imm32; [bnd] jmp rel32` to `header`.
+fn lazy_plt_index(address: u64, entry: &[u8], header: u64) -> Option<u64> {
+    let mut at = 0;
+    if entry.starts_with(&[0xf3, 0x0f, 0x1e, 0xfa]) {
+        at = 4;
+    }
+    if *entry.get(at)? != 0x68 {
+        return None;
+    }
+    let index = u32::from_le_bytes(entry.get(at + 1..at + 5)?.try_into().ok()?);
+    at += 5;
+    if *entry.get(at)? == 0xf2 {
+        at += 1;
+    }
+    if *entry.get(at)? != 0xe9 {
+        return None;
+    }
+    let displacement = i32::from_le_bytes(entry.get(at + 1..at + 5)?.try_into().ok()?);
+    let next = address.checked_add(at as u64 + 5)?;
+    (next.checked_add_signed(i64::from(displacement))? == header).then_some(u64::from(index))
 }
 
 fn u64_at(data: &[u8], offset: usize, endian: u8) -> Result<u64> {
