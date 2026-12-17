@@ -95,6 +95,10 @@ fn admit_section(
 const MAX_IMPORT_BYTES: usize = 56 * 1024 * 1024;
 /// Value bytes of one entry before it is slimmed.
 const SLIM_VALUE_BYTES: usize = annotations::MAX_VALUE_BYTES - 1024;
+/// Serialized bytes of one part of a long enum's enumerators: half an
+/// entry, which leaves room for the entry's other members and for the
+/// quoting packing adds.
+const ENUM_PART_BYTES: usize = SLIM_VALUE_BYTES / 2;
 /// Problems shown in a reply.
 const MAX_SHOWN_PROBLEMS: usize = 32;
 
@@ -332,15 +336,19 @@ struct Import {
 
 impl Import {
     fn push(&mut self, kind: &'static str, key: String, value: Value) -> bool {
-        let mut value = value;
-        let mut size = serde_json::to_vec(&value).map_or(usize::MAX, |b| b.len());
+        // Measured as stored: packing quotes the inner text again.
+        let measure = |value: &Value| serde_json::to_vec(value).map_or(usize::MAX, |b| b.len());
+        let mut value = store::pack(value);
+        let mut size = measure(&value);
         if size > SLIM_VALUE_BYTES {
             // Drop the readable parts first: the C text and listed locals.
-            if let Some(object) = value.as_object_mut() {
+            let mut unpacked = store::unpack(&value).into_owned();
+            if let Some(object) = unpacked.as_object_mut() {
                 object.remove("decl");
                 object.remove("locals");
             }
-            size = serde_json::to_vec(&value).map_or(usize::MAX, |b| b.len());
+            value = store::pack(unpacked);
+            size = measure(&value);
             self.slimmed += 1;
         }
         if size > SLIM_VALUE_BYTES {
@@ -360,7 +368,7 @@ impl Import {
         }
         self.bytes += size + key.len() + 64;
         *self.counts.entry(kind).or_default() += 1;
-        self.edits.push(Edit::set(kind, key, store::pack(value)));
+        self.edits.push(Edit::set(kind, key, value));
         true
     }
 }
@@ -652,8 +660,34 @@ fn convert(
         let mut value =
             store::def_to_json(def, store::DEBUG_INFO, abi, &resolver, Some(debug_file));
         mark(&mut value);
+        // An enum of thousands of constants: its enumerators past what
+        // one entry holds go in parts.
+        let parts = if def.kind == DefKind::Enum
+            && serde_json::to_vec(&store::pack(value.clone())).map_or(usize::MAX, |b| b.len())
+                > SLIM_VALUE_BYTES
+        {
+            store::split_enum(&def.name, &mut value, ENUM_PART_BYTES).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let dropped = import.dropped_count;
         if !import.push(kind, def.name.clone(), value) {
             break;
+        }
+        // Parts only with their enum's entry.
+        let parts = if import.dropped_count == dropped {
+            parts
+        } else {
+            Vec::new()
+        };
+        for (part, value) in (1u64..).zip(parts) {
+            if !import.push(
+                store::ENUM_PART,
+                store::enum_part_key(&def.name, part),
+                value,
+            ) {
+                break;
+            }
         }
     }
     import
@@ -915,8 +949,10 @@ pub fn load_debug_info_with_display(
         request.types_only,
     );
     let mut problems: Vec<String> = extra_problems;
-    problems.extend(info.problems.iter().cloned());
+    // Entries not stored come first: they are cut from the shown list
+    // last.
     problems.extend(import.dropped.iter().cloned());
+    problems.extend(info.problems.iter().cloned());
     problems.truncate(MAX_SHOWN_PROBLEMS);
     let partial =
         info.is_partial() || import.truncated || import.dropped_count > 0 || !problems.is_empty();

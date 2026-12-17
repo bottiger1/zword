@@ -29,13 +29,109 @@ pub const VARIABLE: &str = "type.variable";
 pub const GLOBAL: &str = "type.global";
 pub const DEBUG_FILE: &str = "type.debug_file";
 pub const CONFIG: &str = "type.config";
+/// The enumerators of an enum past what its own entry holds: an enum of
+/// thousands of constants does not fit one annotation value. Keys are
+/// [`enum_part_key`]; the enum's entry says how many parts there are.
+pub const ENUM_PART: &str = "type.enum_part";
 /// The one key of [`CONFIG`].
 pub const CONFIG_KEY: &str = "abi";
 
 /// Every kind this track writes.
-pub const KINDS: [&str; 9] = [
-    STRUCT, UNION, ENUM, TYPEDEF, SIGNATURE, VARIABLE, GLOBAL, DEBUG_FILE, CONFIG,
+pub const KINDS: [&str; 10] = [
+    STRUCT, UNION, ENUM, TYPEDEF, SIGNATURE, VARIABLE, GLOBAL, DEBUG_FILE, CONFIG, ENUM_PART,
 ];
+
+/// Parts one enum's enumerators may be split into.
+const MAX_ENUM_PARTS: u64 = 64;
+
+/// The key of part `part` (from 1) of the enumerators of enum `name`.
+pub fn enum_part_key(name: &str, part: u64) -> String {
+    format!("{part}:{name}")
+}
+
+/// Splits the enumerators of the enum entry `value` (unpacked) named
+/// `name` into parts of at most `part_bytes` serialized bytes each: the
+/// entry keeps the first, says how many parts follow and how many
+/// enumerators there are in all, and the parts carry the entry's source
+/// and debug file. None where the enumerators fit one part, or where the
+/// parts would be too many or a part's key too long.
+pub fn split_enum(name: &str, value: &mut Value, part_bytes: usize) -> Option<Vec<Value>> {
+    let enumerators = value.get("enumerators")?.as_array()?;
+    let mut chunks: Vec<Vec<Value>> = vec![Vec::new()];
+    let mut bytes = 0usize;
+    for enumerator in enumerators {
+        let size = serde_json::to_vec(enumerator).map_or(usize::MAX, |b| b.len()) + 1;
+        if bytes + size > part_bytes && !chunks.last().is_some_and(Vec::is_empty) {
+            chunks.push(Vec::new());
+            bytes = 0;
+        }
+        bytes += size;
+        chunks.last_mut()?.push(enumerator.clone());
+    }
+    let parts = u64::try_from(chunks.len() - 1).ok()?;
+    if parts == 0
+        || parts > MAX_ENUM_PARTS
+        || enum_part_key(name, parts).len() > crate::annotations::MAX_KEY_BYTES
+    {
+        return None;
+    }
+    let count = enumerators.len();
+    let mut chunks = chunks.into_iter();
+    value["enumerators"] = Value::Array(chunks.next()?);
+    value["enumerator_parts"] = json!(parts);
+    value["enumerator_count"] = json!(count);
+    Some(
+        chunks
+            .map(|chunk| {
+                json!({
+                    "source": value["source"],
+                    "debug_file": value["debug_file"],
+                    "enumerators": chunk,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The enum entry `value` of `name` with the enumerators of its parts
+/// (see [`split_enum`]) joined in: every part present, from the same
+/// source and debug file, and the count the entry gives. An entry without
+/// parts is returned as it is. None where a part is missing or disagrees.
+pub fn joined_enum<'v>(
+    set: &AnnotationSet,
+    name: &str,
+    value: &'v Value,
+) -> Option<std::borrow::Cow<'v, Value>> {
+    let head = unpack(value);
+    let Some(parts) = head
+        .get("enumerator_parts")
+        .filter(|parts| !parts.is_null())
+    else {
+        return Some(std::borrow::Cow::Borrowed(value));
+    };
+    let parts = parts
+        .as_u64()
+        .filter(|parts| (1..=MAX_ENUM_PARTS).contains(parts))?;
+    let count = head["enumerator_count"].as_u64()?;
+    let mut joined = head.into_owned();
+    let mut enumerators = joined["enumerators"].as_array()?.clone();
+    for part in 1..=parts {
+        let entry = set.get(ENUM_PART, &enum_part_key(name, part))?;
+        let part = unpack(&entry.value);
+        if part["source"] != joined["source"] || part["debug_file"] != joined["debug_file"] {
+            return None;
+        }
+        enumerators.extend(part["enumerators"].as_array()?.iter().cloned());
+    }
+    if u64::try_from(enumerators.len()).ok()? != count {
+        return None;
+    }
+    let map = joined.as_object_mut()?;
+    map.remove("enumerator_parts");
+    map.remove("enumerator_count");
+    map.insert("enumerators".into(), Value::Array(enumerators));
+    Some(std::borrow::Cow::Owned(joined))
+}
 
 pub const DECLARED: &str = "declared";
 pub const DEBUG_INFO: &str = "debug_info";
@@ -622,6 +718,11 @@ pub fn def_from_json(kind: DefKind, name: &str, value: &Value) -> Result<TypeDef
             },
         });
     }
+    // Part of the enumerators only: they are read joined
+    // ([`joined_enum`]).
+    if !value["enumerator_parts"].is_null() {
+        return Err("the enumerators are split across entries".to_owned());
+    }
     for enumerator in value["enumerators"]
         .as_array()
         .map(Vec::as_slice)
@@ -811,10 +912,14 @@ impl Resolver for SetResolver<'_> {
         if let Some(found) = self.memo.borrow().get(&key) {
             return found.clone();
         }
-        let found = self
-            .set
-            .get(def_kind_name(kind), name)
-            .and_then(|entry| def_from_json(kind, name, &entry.value).ok());
+        let found = self.set.get(def_kind_name(kind), name).and_then(|entry| {
+            if kind == DefKind::Enum {
+                let value = joined_enum(self.set, name, &entry.value)?;
+                def_from_json(kind, name, &value).ok()
+            } else {
+                def_from_json(kind, name, &entry.value).ok()
+            }
+        });
         let mut memo = self.memo.borrow_mut();
         if memo.len() >= MAX_MEMO {
             memo.clear();
@@ -1123,5 +1228,83 @@ mod tests {
         assert_eq!(source("imported").as_deref(), Some("imported"));
         assert_eq!(source("real").as_deref(), Some("debug_info"));
         assert_eq!(source("missing"), None);
+    }
+
+    /// An enum too long for one entry is stored as its entry and parts,
+    /// and is read only whole.
+    #[test]
+    fn a_long_enum_is_read_back_whole_from_its_parts_or_not_at_all() {
+        let mut def = TypeDef::new(DefKind::Enum, "wide");
+        def.size = Some(4);
+        for n in 0..600 {
+            def.enumerators
+                .push((format!("wide_constant_{n:04}"), i64::from(n) - 3));
+        }
+        let mut value = def_to_json(&def, DEBUG_INFO, &Abi::WIN64, &c::NoTypes, Some("feed"));
+        let whole = value.clone();
+        let parts = split_enum("wide", &mut value, 4096).unwrap();
+        assert!(parts.len() >= 3, "{}", parts.len());
+        assert_eq!(value["enumerator_parts"], parts.len());
+        assert_eq!(value["enumerator_count"], 600);
+        // The entry alone is never read as the whole enum.
+        assert!(def_from_json(DefKind::Enum, "wide", &value).is_err());
+        let build = |parts: &[Value], skip: Option<usize>| {
+            let mut set = AnnotationSet::default();
+            set.insert_for_tests(ENUM, "wide", entry(pack(value.clone())));
+            for (n, part) in parts.iter().enumerate() {
+                if Some(n) != skip {
+                    let key = enum_part_key("wide", n as u64 + 1);
+                    set.insert_for_tests(ENUM_PART, &key, entry(pack(part.clone())));
+                }
+            }
+            set
+        };
+        let set = build(&parts, None);
+        let read = SetResolver::new(&set)
+            .lookup(DefKind::Enum, "wide")
+            .unwrap();
+        assert_eq!(read.enumerators, def.enumerators);
+        assert_eq!(
+            def_from_json(DefKind::Enum, "wide", &whole)
+                .unwrap()
+                .enumerators,
+            def.enumerators
+        );
+        // A missing part, a part from another file, or a count that does
+        // not add up: no enum, not a short one.
+        let set = build(&parts, Some(1));
+        assert!(
+            SetResolver::new(&set)
+                .lookup(DefKind::Enum, "wide")
+                .is_none()
+        );
+        let mut other = parts.clone();
+        other[0]["debug_file"] = json!("beef");
+        let set = build(&other, None);
+        assert!(
+            SetResolver::new(&set)
+                .lookup(DefKind::Enum, "wide")
+                .is_none()
+        );
+        let mut short = parts.clone();
+        short[0]["enumerators"].as_array_mut().unwrap().pop();
+        let set = build(&short, None);
+        assert!(
+            SetResolver::new(&set)
+                .lookup(DefKind::Enum, "wide")
+                .is_none()
+        );
+        // A struct of the same name does not take the enum's parts.
+        let mut set = build(&parts, None);
+        set.insert_for_tests(STRUCT, "wide", entry(value.clone()));
+        assert!(
+            SetResolver::new(&set)
+                .lookup(DefKind::Struct, "wide")
+                .is_none()
+        );
+        // Enumerators that fit one part are not split.
+        let mut small = whole.clone();
+        assert!(split_enum("wide", &mut small, 1 << 20).is_none());
+        assert_eq!(small, whole);
     }
 }

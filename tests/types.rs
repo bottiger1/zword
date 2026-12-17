@@ -975,3 +975,54 @@ fn a_pdb_member_signature_names_this_and_then_the_declared_parameters() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
+
+/// `msvc_wide_enum` (from `wide.c`): an enum of 2,049 constants, whose
+/// field list MSVC chains with `LF_INDEX`, is more than one store entry
+/// holds. It is stored whole, read back whole, and removed with its file.
+#[test]
+fn an_enum_longer_than_one_entry_is_stored_whole() {
+    let scratch = fixtures::Scratch::new("types-wide-enum");
+    let store = scratch.0.join("store");
+    let dll = fixture("../msvc_wide_enum/wide.dll", &scratch.0.join("in"));
+    let pdb = fixture("../msvc_wide_enum/wide.pdb", &scratch.0.join("in"));
+    let loaded = run(
+        &store,
+        &["types-load", dll.to_str().unwrap(), pdb.to_str().unwrap()],
+    );
+    assert_eq!(loaded["status"], "applied", "{loaded}");
+    let id = loaded["binary_id"].as_str().unwrap().to_owned();
+    let listed = run(&store, &["types", &id, "--name", "Signal", "--full"]);
+    let row = &listed["rows"][0];
+    assert_eq!(row["kind"], "enum", "{listed}");
+    let enumerators = row["definition"]["enumerators"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(enumerators.len(), 2049, "{:.300}", row.to_string());
+    for (n, enumerator) in enumerators.iter().enumerate() {
+        let name = if n == 2048 {
+            "signal_last".to_owned()
+        } else {
+            format!("signal_level_with_a_long_name_{n:04o}")
+        };
+        assert_eq!(enumerator, &serde_json::json!([name, n]), "{n}");
+    }
+    // A short enum stays one entry.
+    let small = run(&store, &["types", &id, "--name", "Small"]);
+    assert!(
+        small["rows"][0]["decl"]
+            .as_str()
+            .is_some_and(|decl| decl.contains("small_on")),
+        "{small}"
+    );
+    let shown = run(&store, &["decompile", &id, "signal_pick"]);
+    let text = shown["pseudocode"].as_str().unwrap_or_default();
+    eprintln!("{text}");
+    assert!(text.contains("enum Signal"), "{text}");
+    // The parts go with the file.
+    let file = loaded["debug_file"]["sha256"].as_str().unwrap();
+    let removed = run(&store, &["types-remove", &id, "--debug-file", file]);
+    assert_eq!(removed["status"], "applied", "{removed}");
+    let parts = run(&store, &["types", &id, "--kind", "enum_part"]);
+    assert_eq!(parts["rows"].as_array().map(Vec::len), Some(0), "{parts}");
+}

@@ -374,6 +374,7 @@ fn listing_kind(kind: &str) -> Result<&'static str> {
         "variable" => store::VARIABLE,
         "global" => store::GLOBAL,
         "debug_file" => store::DEBUG_FILE,
+        "enum_part" => store::ENUM_PART,
         other => {
             if let Some(kind) = store::KINDS.iter().find(|kind| **kind == other) {
                 kind
@@ -407,9 +408,15 @@ fn row(
         "by": entry.by.as_str(),
         "revision": entry.revision,
     });
-    if let Some(def_kind) = store::def_kind_of(kind)
-        && let Ok(def) = store::def_from_json(def_kind, key, value)
-    {
+    // An enum whose enumerators are split reads them through the set.
+    let def = store::def_kind_of(kind).and_then(|def_kind| {
+        if value["enumerator_parts"].is_null() {
+            store::def_from_json(def_kind, key, value).ok()
+        } else {
+            resolver.lookup(def_kind, key)
+        }
+    });
+    if let Some(def) = def {
         if detail == Detail::Full {
             let layout = layout_json(&def, abi, resolver, value["source"].as_str().unwrap_or(""));
             out["definition"] = layout;
@@ -488,10 +495,11 @@ pub fn list(root: &Path, binary_id: &str, listing: &Listing) -> Result<Value> {
     let query = listing.query.as_ref().map(|query| query.to_lowercase());
     let kinds: Vec<&str> = match &listing.kind {
         Some(kind) => vec![listing_kind(kind)?],
+        // An enum's parts are listed as the enum.
         None => store::KINDS
             .iter()
             .copied()
-            .filter(|kind| *kind != store::CONFIG)
+            .filter(|kind| *kind != store::CONFIG && *kind != store::ENUM_PART)
             .collect(),
     };
     if listing.builtin {
