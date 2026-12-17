@@ -440,6 +440,38 @@ fn a_table_that_begins_with_bytes_that_read_as_text_is_not_text() {
 }
 
 #[test]
+fn rows_of_an_array_of_fixed_width_strings_are_not_whole_text() {
+    let scratch = Scratch::new("bindiff-data-text-rows");
+    let store = scratch.0.join("store");
+    // tr_rows and tr_short are arrays of fixed-width strings: each row is
+    // text, a NUL and zeros, back to back with the next, and code takes
+    // the rows by address as well as by index. The third row of each
+    // changes. A row's text ends no other's: tr_name and tr_pick read
+    // every row, so they are never identical; the rows that changed show
+    // as changed where code takes them.
+    for (old, new) in [
+        ("text_rows_base.dll", "text_rows_mid.dll"),
+        ("text_rows_gcc_base.so", "text_rows_gcc_mid.so"),
+    ] {
+        let (old, new) = (fixture(old), fixture(new));
+        let identical = rows_by_name(&store, &old, &new, "identical");
+        for function in ["tr_name", "tr_pick"] {
+            assert!(
+                !identical.contains_key(function),
+                "{old}: {function}: {identical:?}"
+            );
+        }
+        let changed = rows_by_name(&store, &old, &new, "changed");
+        for function in ["tr_two", "tr_s2"] {
+            assert!(
+                changed.contains_key(function),
+                "{old}: {function}: {changed:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn text_proven_whole_in_one_build_alone_is_unproven_not_changed() {
     let scratch = Scratch::new("bindiff-data-text-proof");
     let store = scratch.0.join("store");
@@ -824,10 +856,32 @@ fn rivals_that_do_the_same_are_paired_and_a_call_to_one_compares_by_what_it_does
             })
             .collect()
     };
+    // A caller whose call compares through its helper's pair: identical,
+    // or the same code for its data alone. g_check_first's message lies
+    // back to back with g_check_second's, which nothing proves apart from
+    // it, so its text is not proven whole.
+    let call_proven = |new: &str, caller: &str| {
+        if pairs(new, "identical")
+            .iter()
+            .any(|(name, _, _)| name == caller)
+        {
+            return true;
+        }
+        let answer = zword(
+            &store,
+            &["diff", &one, new, "--view", "same_code", "--limit", "256"],
+        );
+        answer["rows"].as_array().is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row["old"]["name"] == caller && row["unproven"] == serde_json::json!(["data"])
+            })
+        })
+    };
     // Build 2 moves the data while the code stays the same: each helper
-    // pairs with its own, and the callers are identical. (The helpers
-    // themselves are not shown identical: the copy constructors their
-    // throw information names are rivals that set other tables.)
+    // pairs with its own, and the callers' calls compare through them.
+    // (The helpers themselves are not shown identical: the copy
+    // constructors their throw information names are rivals that set
+    // other tables.)
     let two = fixture("throwers_2.dll");
     let identical = pairs(&two, "identical");
     let mut paired = identical.clone();
@@ -842,16 +896,12 @@ fn rivals_that_do_the_same_are_paired_and_a_call_to_one_compares_by_what_it_does
         );
     }
     for caller in ["g_check_first", "g_check_second"] {
-        assert!(
-            identical.iter().any(|(name, _, _)| name == caller),
-            "{caller}: {identical:?}"
-        );
+        assert!(call_proven(&two, caller), "{caller}: {identical:?}");
     }
     // Build 3 has the first helper throw another type of the same shape:
     // the type's name tells the helpers apart, so the first pairs with its
     // own and is changed. g_check_first's code is the same and its call
-    // compares through that pair, whose row shows the change: it is
-    // identical.
+    // compares through that pair, whose row shows the change.
     let three = fixture("throwers_3.dll");
     let mut same = pairs(&three, "identical");
     same.extend(pairs(&three, "same_code"));
@@ -862,12 +912,7 @@ fn rivals_that_do_the_same_are_paired_and_a_call_to_one_compares_by_what_it_does
             .any(|(_, old, new)| old == first && new == first),
         "{same:?}"
     );
-    assert!(
-        pairs(&three, "identical")
-            .iter()
-            .any(|(name, _, _)| name == "g_check_first"),
-        "{same:?}"
-    );
+    assert!(call_proven(&three, "g_check_first"), "{same:?}");
 }
 
 #[test]

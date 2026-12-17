@@ -2913,7 +2913,7 @@ fn whole_texts(
     targets: &mut HashMap<u64, Option<u64>>,
 ) -> HashMap<u64, u64> {
     let bounds = object_bounds(image, index);
-    let mut texts: Vec<(u64, String)> = targets
+    let texts: Vec<(u64, String)> = targets
         .iter()
         .filter(|(_, key)| key.is_some())
         .filter_map(|(address, _)| {
@@ -2925,20 +2925,14 @@ fn whole_texts(
     for key in targets.values_mut() {
         *key = None;
     }
-    // From the highest address down, so that the text after each is
-    // settled first: its zeros end at a bound or at text that is whole
-    // itself, never at one that rests on what comes before it.
-    texts.sort_unstable_by_key(|text| std::cmp::Reverse(text.0));
-    let mut whole: Vec<u64> = Vec::new();
+    // The zeros after text end only at a bound: never at other text, for
+    // texts back to back are as much the rows of one array of fixed-width
+    // strings, read by index, as strings of their own.
     let mut unproven = HashMap::new();
     for (address, text) in texts {
-        let next = match (next_after(&bounds, address), whole.last()) {
-            (Some(bound), Some(text)) => Some(bound.min(*text)),
-            (bound, text) => bound.or(text.copied()),
-        };
+        let next = next_after(&bounds, address);
         if text_tail(image, layout, next, address, &text).is_some() {
             targets.insert(address, Some(text_key(&text)));
-            whole.push(address);
         } else {
             unproven.insert(address, text_key(&text));
         }
@@ -3071,18 +3065,7 @@ fn place_rows(
     let references = reference_rows(tables, piece_references);
     let starts = place_starts(image, index, &references, strings);
     // Where text that only data points to may end (see `whole_texts`).
-    let text_ends: Vec<u64> = {
-        let mut ends = object_bounds(image, index);
-        ends.extend(
-            strings
-                .iter()
-                .filter(|(_, key)| key.is_some())
-                .map(|(address, _)| *address),
-        );
-        ends.sort_unstable();
-        ends.dedup();
-        ends
-    };
+    let text_ends = object_bounds(image, index);
     // The end of the data segment holding `address`.
     let data_end = |address: u64| {
         if let Some(end) = read_only.in_code_end(address) {

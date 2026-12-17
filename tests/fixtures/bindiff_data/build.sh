@@ -248,6 +248,12 @@ for v in 1 2; do gcc $F -DVER=$v -o named_obj_$v.so named_obj.c; done
 #     gcc -O2 -fPIC -shared -fno-toplevel-reorder -s -DEDIT_$e text_proof.c -o text_proof_gcc_$e.so
 #     clang-16 -O2 -fPIC -shared -s -DEDIT_$e text_proof.c -o text_proof_clang_$e.so
 #   done
+# text_rows.c: arrays of fixed-width strings read by index, with MSVC
+# and gcc 13 (symbol table stripped):
+#   for e in base mid; do
+#     cl /nologo /O2 /GS- /MD /LD /DEDIT_$e text_rows.c /Fe:text_rows_$e.dll
+#     gcc -O2 -fPIC -shared -s -DEDIT_$e text_rows.c -o text_rows_gcc_$e.so
+#   done
 # text_index.c and text_vt.cpp: each built from two units of one source
 # (cl 19.50). Built where cl is:
 #   for e in base next; do
