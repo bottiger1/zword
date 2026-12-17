@@ -266,6 +266,18 @@ for v in 1 2; do gcc $F -DVER=$v -o named_obj_$v.so named_obj.c; done
 #     cl /nologo /O2 /GS- /MD /c /DEDIT_$e /DTEXT_VT_TABLE text_vt.cpp /Fo:text_vt_b.obj
 #     link /nologo /DLL text_vt_a.obj text_vt_b.obj /OUT:text_vt_$e.dll
 #   done
+# vt_slot.cpp: MSVC (cl 19.50) virtual functions of the same code, which
+# pair only by their callers. Built where cl is:
+#   for e in base shift; do
+#     cl /nologo /O2 /GS- /MD /LD /DEDIT_$e vt_slot.cpp /Fe:vt_slot_$e.dll
+#   done
+# vt_slot_elf.cpp: the same with gcc 13 (Itanium tables), stripped.
+for e in base shift; do
+  g++ -O2 -fPIC -shared -fvisibility=hidden -g0 -Wl,--build-id=none -DEDIT_$e \
+    -o vt_slot_gcc_${e}_n.so vt_slot_elf.cpp
+  strip --strip-all -o vt_slot_gcc_$e.so vt_slot_gcc_${e}_n.so
+  rm -f vt_slot_gcc_${e}_n.so
+done
 # switch_rva.c: switches MSVC x64 compiles to tables of offsets from the
 # image base, after each function's code (cl 19.50). Built where cl is:
 #   for e in base swap two shift swapc; do

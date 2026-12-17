@@ -55,6 +55,9 @@ pub(crate) mod source {
     pub const CALLER: u8 = 2;
     pub const GAP: u8 = 4;
     pub const SIGNATURE: u8 = 8;
+    /// The pair holds the same slot of the one virtual table of one class
+    /// in each build (see `confirm_vtable_slots`): evidence from data.
+    pub const SLOT: u8 = 16;
 
     pub fn names(bits: u8) -> Vec<&'static str> {
         [
@@ -62,6 +65,7 @@ pub(crate) mod source {
             (CALLER, "caller_of_matched_pair"),
             (GAP, "address_gap_between_matches"),
             (SIGNATURE, "equal_signature"),
+            (SLOT, "same_slot_of_class"),
         ]
         .iter()
         .filter(|(bit, _)| bits & bit != 0)
@@ -2506,6 +2510,67 @@ fn pair_ifunc_stubs(matching: &mut Matching<'_, '_>) -> usize {
     made
 }
 
+/// Marks the pairs the virtual tables of one class confirm: where each
+/// build has exactly one table of the class (its type information's
+/// content and the offset to the top), both have as many slots, and every
+/// slot's two functions are paired with each other (or neither slot holds
+/// a function of the image), each of those pairs holds the same slot of
+/// the same class in both builds. That is evidence from data, not from
+/// callers: the slot says which virtual function the code is, whatever
+/// the callers do. It pairs nothing and proves no code the same.
+fn confirm_vtable_slots(matching: &mut Matching<'_, '_>) {
+    let (old, new) = (matching.old, matching.new);
+    let classes = |side: &Side<'_>| {
+        let mut map: BTreeMap<(u64, i64), Vec<usize>> = BTreeMap::new();
+        for (at, vtable) in side.features.vtables.iter().enumerate() {
+            map.entry((vtable.class, vtable.offset_to_top))
+                .or_default()
+                .push(at);
+        }
+        map
+    };
+    let function_at = |side: &Side<'_>, address: u64| {
+        let function = side.resolver.index.at_entry(address)?;
+        side.resolver
+            .thunk(function.ordinal)
+            .is_none()
+            .then_some(function.ordinal as u32)
+    };
+    let old_classes = classes(old);
+    let new_classes = classes(new);
+    let mut confirmed: Vec<u32> = Vec::new();
+    for (key, olds) in &old_classes {
+        let Some(news) = new_classes.get(key) else {
+            continue;
+        };
+        let ([o], [n]) = (olds.as_slice(), news.as_slice()) else {
+            continue;
+        };
+        let left = old.features.slots_of(&old.features.vtables[*o]);
+        let right = new.features.slots_of(&new.features.vtables[*n]);
+        if left.len() != right.len() {
+            continue;
+        }
+        let mut pairs = Vec::with_capacity(left.len());
+        let agrees = left.iter().zip(right).all(|(l, r)| {
+            match (function_at(old, *l), function_at(new, *r)) {
+                (Some(l), Some(r)) => matching.old_pair[l as usize]
+                    .filter(|at| matching.pairs[*at as usize].new == r)
+                    .map(|at| pairs.push(at))
+                    .is_some(),
+                (None, None) => true,
+                _ => false,
+            }
+        });
+        if agrees {
+            confirmed.extend(pairs);
+        }
+    }
+    for at in confirmed {
+        matching.pairs[at as usize].sources |= source::SLOT;
+    }
+}
+
 fn stage_key(side: &Side<'_>, stage: u8, ordinal: usize) -> Option<u64> {
     match stage {
         basis::NAME => side.observed[ordinal].map(name_hash),
@@ -3087,6 +3152,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         .filter(|n| matching.new_pair[*n as usize].is_none() && !in_group_new[*n as usize])
         .collect();
     outcome.scores = matching.scores;
+    confirm_vtable_slots(&mut matching);
     // Classification.
     let mut pairs = std::mem::take(&mut matching.pairs);
     let map = DataMap::build(
@@ -3220,6 +3286,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
 /// proven: the callers' calls are what made it.
 pub(crate) fn rests_on_callers(pair: &Pair) -> bool {
     pair.same_code
+        && pair.sources & source::SLOT == 0
         && !matches!(
             pair.basis,
             basis::NAME | basis::IMPORT_THUNK | basis::EXACT_CODE

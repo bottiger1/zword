@@ -3732,7 +3732,34 @@ fn place_rows(
     }
     rows.sort_unstable_by_key(|row| (row.0, row.1));
     let places = rows.into_iter().flat_map(|row| row.2).collect();
-    let (vtables, slots) = vtable_rows(image, &targets, &bound, &pointer_at);
+    let (mut vtables, mut slots) = vtable_rows(image, &targets, &bound, &pointer_at);
+    // MSVC virtual tables (see `virtual_table`), whose class is what the
+    // locator says: the subobject's place in the complete object, the
+    // type's decorated name and its class hierarchy. Each slot is a
+    // function of the image.
+    for (target, _) in targets.iter().filter(|(_, width)| *width == 0) {
+        let Some((locator, functions)) = virtual_table(*target) else {
+            continue;
+        };
+        let (Some(material), Some(offset)) = (
+            locator_material(locator),
+            pe_words(image, locator, 2).map(|words| words[1]),
+        ) else {
+            continue;
+        };
+        let mut class = Hash::new(b'M');
+        class.u32(material.len() as u32);
+        class.bytes(&material);
+        let slot_start = (slots.len() / 8) as u32;
+        for function in &functions {
+            slots.extend_from_slice(&function.to_le_bytes());
+        }
+        vtables.extend_from_slice(&target.to_le_bytes());
+        vtables.extend_from_slice(&class.finish().to_le_bytes());
+        vtables.extend_from_slice(&(-i64::from(offset)).to_le_bytes());
+        vtables.extend_from_slice(&slot_start.to_le_bytes());
+        vtables.extend_from_slice(&(functions.len() as u32).to_le_bytes());
+    }
     table_landings.sort_unstable();
     table_landings.dedup();
     let landings = table_landings

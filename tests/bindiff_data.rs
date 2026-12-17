@@ -398,6 +398,56 @@ fn a_virtual_table_ends_where_the_table_after_it_starts() {
 }
 
 #[test]
+fn a_function_in_the_same_slot_of_its_class_rests_on_data_not_on_its_callers() {
+    // Shape::f and Ring::f have the same code over two read-only tables
+    // whose extent nothing gives, so neither pairs by its exact code and
+    // each is the same code at best; they pair by their callers. Each is
+    // the first slot of its class's virtual table in both builds, which
+    // says which function it is whatever its callers do: vt_direct and
+    // vt_ring, which call them, read nothing that moved but where. Under
+    // MSVC so do vt_make and vt_ring_make, which store the tables; gcc's
+    // (Itanium) tables are marked alike.
+    for (base, shift, identical_names) in [
+        (
+            "vt_slot_base.dll",
+            "vt_slot_shift.dll",
+            &["vt_direct", "vt_ring", "vt_make", "vt_ring_make"][..],
+        ),
+        (
+            "vt_slot_gcc_base.so",
+            "vt_slot_gcc_shift.so",
+            &["vt_direct", "vt_ring"][..],
+        ),
+    ] {
+        let scratch = Scratch::new(&format!("bindiff-data-vt-slot-{base}"));
+        let store = scratch.0.join("store");
+        let (old, new) = (fixture(base), fixture(shift));
+        let identical = rows_by_name(&store, &old, &new, "identical");
+        for name in identical_names {
+            assert!(
+                identical.contains_key(*name),
+                "{base} {name}: {identical:?}"
+            );
+        }
+        let answer = zword(
+            &store,
+            &["diff", &old, &new, "--view", "same_code", "--limit", "256"],
+        );
+        let slots: Vec<&Value> = answer["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{answer}"))
+            .iter()
+            .filter(|row| {
+                row["evidence"]
+                    .as_array()
+                    .is_some_and(|all| all.iter().any(|one| one == "same_slot_of_class"))
+            })
+            .collect();
+        assert_eq!(slots.len(), 2, "{base}: {answer}");
+    }
+}
+
+#[test]
 fn a_pointer_at_an_odd_offset_whose_low_bytes_read_as_text_is_not_text() {
     let scratch = Scratch::new("bindiff-data-packed-pointer");
     let store = scratch.0.join("store");
