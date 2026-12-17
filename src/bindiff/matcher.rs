@@ -2064,8 +2064,9 @@ fn pair_vtable_slots(matching: &mut Matching<'_, '_>) -> usize {
 /// are interchangeable: each jumps through the same import, so whichever
 /// pairs with whichever, the row they make is true. A class of
 /// [`Side::thunk_class`] with one thunk on each side pairs them, finest
-/// class first; then, within a kind and at last among all, the thunks
-/// left pair in address order where both sides hold as many. Any left
+/// class first; then the thunks left of one kind pair in address order,
+/// as many as the side with fewer holds, and at last those left among all
+/// kinds pair in address order where both sides hold as many. Any left
 /// over are added or removed.
 fn pair_thunks(
     old: &Side<'_>,
@@ -2080,8 +2081,14 @@ fn pair_thunks(
         list
     };
     let (mut olds, mut news) = (by_address(old, olds), by_address(new, news));
-    // (level, whether a class pairs in order rather than only when unique)
-    for (level, in_order) in [(0, false), (1, false), (1, true), (2, true)] {
+    // (level, whether a class pairs in order rather than only when unique,
+    // whether in order with unequal counts too)
+    for (level, in_order, unequal) in [
+        (0, false, false),
+        (1, false, false),
+        (1, true, true),
+        (2, true, false),
+    ] {
         let mut classes: BTreeMap<ThunkClass, (Vec<u32>, Vec<u32>)> = BTreeMap::new();
         for ordinal in &olds {
             let class = old.thunk_class(*ordinal as usize, level);
@@ -2094,7 +2101,7 @@ fn pair_thunks(
         let mut paired = Vec::new();
         for (in_old, in_new) in classes.values() {
             let unique = in_old.len() == 1 && in_new.len() == 1;
-            if unique || (in_order && in_old.len() == in_new.len()) {
+            if unique || (in_order && (unequal || in_old.len() == in_new.len())) {
                 paired.extend(in_old.iter().copied().zip(in_new.iter().copied()));
             }
         }

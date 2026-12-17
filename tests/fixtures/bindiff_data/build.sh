@@ -332,10 +332,11 @@ for e in 1 2 3; do
 done
 rm -rf /tmp/pltv
 # thunk_wrap.c: a function that is one jump through an import slot beside
-# the stub of the same import (gcc -fno-plt wrapper, stripped).
+# the stub of the same import (gcc -fno-plt wrapper, stripped); EDIT=3
+# adds a second such wrapper.
 mkdir -p /tmp/pltw
 gcc $F -Wl,-soname,libpltp.so -o /tmp/pltw/libpltp.so plt_pair_lib.c
-for e in 1 2; do
+for e in 1 2 3; do
   gcc ${F/-shared/} -fno-plt -c -DPART=1 -DEDIT=$e -o /tmp/pltw/w1.o thunk_wrap.c
   gcc ${F/-shared/} -c -DPART=2 -DEDIT=$e -o /tmp/pltw/w2.o thunk_wrap.c
   gcc $F -o /tmp/pltw/thunk_wrap_$e.so /tmp/pltw/w1.o /tmp/pltw/w2.o -L/tmp/pltw -lpltp
@@ -362,7 +363,8 @@ rm -rf /tmp/plti
 # and against the same exports from another library (ppm.dll):
 #   cl /nologo /O2 /GS- /LD plt_pair_lib.c /Fe:ppm.dll /link /NOENTRY /NODEFAULTLIB
 #   cl /nologo /O2 /GS- /LD /DEDIT=1 plt_pair.c ppm.lib /Fe:plt_pair_3.dll /link /NOENTRY /NODEFAULTLIB
-# thunk_wrap.c with MSVC (a dllimport tail call beside the linker's thunk):
+# thunk_wrap.c with MSVC (a dllimport tail call beside the linker's thunk;
+# no EDIT=3, as /OPT:ICF folds w2 into w):
 #   for e in 1 2; do
 #     cl /nologo /O2 /GS- /c /DPART=1 /DEDIT=$e thunk_wrap.c /Fo:w1.obj
 #     cl /nologo /O2 /GS- /c /DPART=2 /DEDIT=$e thunk_wrap.c /Fo:w2.obj

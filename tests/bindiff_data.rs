@@ -985,6 +985,22 @@ fn thunks_of_one_import_pair_with_each_other() {
 }
 
 #[test]
+fn thunks_of_one_import_in_unequal_numbers_pair_as_many_as_they_can() {
+    // Build 3 adds w2, a second wrapper of x_a with w's bytes, in a
+    // stripped object: the old wrapper pairs with one of the new, and only
+    // the other is added.
+    let scratch = Scratch::new("bindiff-data-thunk-wrap-unequal");
+    let store = scratch.0.join("store");
+    let (one, three) = (fixture("thunk_wrap_1.so"), fixture("thunk_wrap_3.so"));
+    let removed = plt_rows(&store, &one, &three, "removed");
+    assert!(removed.is_empty(), "removed: {removed:?}");
+    let added = plt_rows(&store, &one, &three, "added");
+    assert_eq!(added.len(), 1, "added: {added:?}");
+    let changed = plt_rows(&store, &one, &three, "changed");
+    assert!(changed.is_empty(), "changed: {changed:?}");
+}
+
+#[test]
 fn an_ifunc_stub_pairs_only_with_the_stub_of_its_resolvers_pair() {
     // ia and ib call the stubs of two local indirect functions. Build 2
     // swaps their resolvers: the stubs keep their place and bytes, but ia
