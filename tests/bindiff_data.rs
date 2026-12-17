@@ -3975,7 +3975,7 @@ fn bytes_a_sanitizer_puts_before_a_function_s_code_make_a_part_no_one_s() {
     // it, is not proven the same. The edit changes a case in the part.
     // sa_disp's table, which its range check bounds, has entries in the
     // middle of sa_disp.cold, a function of its own: no extent is proven,
-    // and sa_disp is the same code, not identical.
+    // and since that part changes, sa_disp may run changed code.
     let names = symbols(&tail_wrap("sanf_base_n.so"));
     let may_enter = vec!["may_enter_changed_part".to_string()];
     for stem in ["sanf", "sanf_n"] {
@@ -3983,13 +3983,13 @@ fn bytes_a_sanitizer_puts_before_a_function_s_code_make_a_part_no_one_s() {
         let old = tail_wrap(&format!("sanf_base{suffix}.so"));
         let new = tail_wrap(&format!("sanf_edit{suffix}.so"));
         let changed = rows(&store, &old, &new, "changed", &[], &names);
-        assert!(
-            changed.contains_key("sa_disp.cold") && !changed.contains_key("sa_disp"),
+        assert!(changed.contains_key("sa_disp.cold"), "{stem}: {changed:?}");
+        assert_eq!(changed.get("sa_c"), Some(&may_enter), "{stem}: {changed:?}");
+        assert_eq!(
+            changed.get("sa_disp"),
+            Some(&may_enter),
             "{stem}: {changed:?}"
         );
-        assert_eq!(changed.get("sa_c"), Some(&may_enter), "{stem}: {changed:?}");
-        let same = rows(&store, &old, &new, "same_code", &[], &names);
-        assert!(same.contains_key("sa_disp"), "{stem}: {same:?}");
         let summary = zword(&store, &["diff", &old, &new, "--view", "summary"]);
         assert_eq!(
             summary["counts"]["parts"].as_u64(),

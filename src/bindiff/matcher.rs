@@ -1426,6 +1426,12 @@ pub(crate) struct Side<'a> {
     /// Per function: the other functions it jumps or calls into the
     /// middle of (the code it runs there is theirs), its parent aside.
     within: Vec<Vec<u32>>,
+    /// Per function: the other functions a jump table of its with no
+    /// proven extent lands in the middle of, as the analysis recovers it,
+    /// its parts aside.
+    /// Its keys say nothing of that code (the table is not proven), so it
+    /// is only checked for a change there (see [`compare_parts`]).
+    lands_in: Vec<Vec<u32>>,
     sorted_strict: Vec<Vec<u32>>,
     sorted_loose: Vec<Vec<u32>>,
     strings: Vec<Vec<u64>>,
@@ -1731,6 +1737,7 @@ impl<'a> Side<'a> {
             part_of: vec![None; count],
             parts: vec![Vec::new(); count],
             within: vec![Vec::new(); count],
+            lands_in: vec![Vec::new(); count],
             sorted_strict: Vec::with_capacity(count),
             sorted_loose: Vec::with_capacity(count),
             strings: Vec::with_capacity(count),
@@ -1890,6 +1897,19 @@ impl<'a> Side<'a> {
             within.sort_unstable();
             within.dedup();
             self.within[ordinal] = within;
+            let mut lands_in: Vec<u32> = self
+                .features
+                .landings_of(function)
+                .filter_map(|target| self.features.function_holding(target))
+                .filter(|holder| {
+                    *holder as usize != ordinal
+                        && self.part_of[ordinal] != Some(*holder)
+                        && self.part_of[*holder as usize] != Some(ordinal as u32)
+                })
+                .collect();
+            lands_in.sort_unstable();
+            lands_in.dedup();
+            self.lands_in[ordinal] = lands_in;
         }
     }
 
@@ -3277,6 +3297,8 @@ fn compare_parts(
             if old.parts[o as usize].is_empty()
                 && new.parts[n as usize].is_empty()
                 && old.within[o as usize].is_empty()
+                && old.lands_in[o as usize].is_empty()
+                && new.lands_in[n as usize].is_empty()
             {
                 continue;
             }
@@ -3300,6 +3322,25 @@ fn compare_parts(
                     }
                     assumes |= holder_pair.assumes;
                 }
+            }
+            // Code a jump table with no proven extent lands in,
+            // in the middle of another function: the pair is already not
+            // proven the same for its table, and may run changed code if
+            // that function's pair differs.
+            let differs_at = |pair: Option<u32>| {
+                pair.is_some_and(|index| {
+                    let holder_pair = &pairs[index as usize];
+                    !(holder_pair.identical || holder_pair.same_code)
+                })
+            };
+            if old.lands_in[o as usize]
+                .iter()
+                .any(|holder| differs_at(old_pair[*holder as usize]))
+                || new.lands_in[n as usize]
+                    .iter()
+                    .any(|holder| differs_at(new_pair[*holder as usize]))
+            {
+                enters_changed = true;
             }
             // A part of one side's function that the other side leaves a
             // row of its own (its owner not proven there) is still the

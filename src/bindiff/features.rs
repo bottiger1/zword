@@ -1723,6 +1723,13 @@ pub(crate) struct Features {
     /// Itanium virtual tables the functions refer to.
     pub vtables: Vec<VTable>,
     pub vtable_slots: Vec<u64>,
+    /// Where a jump table with no proven extent sends control outside the
+    /// function that jumps through it, other than to a function's start, as
+    /// a switch the analysis recovers reads it (on whatever it assumes: a
+    /// landing only ever makes a row less certain): (function address,
+    /// landing), sorted. See
+    /// [`Features::landings_of`].
+    pub table_landings: Vec<(u64, u64)>,
 }
 
 /// An Itanium virtual table: the address an object's pointer holds (past
@@ -1848,6 +1855,17 @@ impl Features {
         &self.piece_references[piece.reference_start as usize..][..piece.reference_count as usize]
     }
 
+    /// Where `function`'s jump tables with no proven extent land outside
+    /// it (see [`Features::table_landings`]).
+    pub fn landings_of(&self, function: &Function) -> impl Iterator<Item = u64> + '_ {
+        let address = function.address;
+        let start = self.table_landings.partition_point(|row| row.0 < address);
+        self.table_landings[start..]
+            .iter()
+            .take_while(move |row| row.0 == address)
+            .map(|row| row.1)
+    }
+
     /// The function whose extent holds `address`, past its entry.
     pub fn function_holding(&self, address: u64) -> Option<u32> {
         let at = self
@@ -1897,7 +1915,8 @@ fn open(loaded: nav_file::Loaded, binary_id: &str, function_index_id: &str) -> R
             && loaded.section(9).len() % PIECE_BYTES == 0
             && loaded.section(10).len() % REF_BYTES == 0
             && loaded.section(11).len() % VTABLE_BYTES == 0
-            && loaded.section(12).len() % 8 == 0,
+            && loaded.section(12).len() % 8 == 0
+            && loaded.section(13).len().is_multiple_of(16),
         "diff feature tables do not match their header"
     );
     let strict = u32s(loaded.section(2));
@@ -1933,6 +1952,19 @@ fn open(loaded: nav_file::Loaded, binary_id: &str, function_index_id: &str) -> R
         .chunks_exact(8)
         .map(|chunk| u64_at(chunk, 0))
         .collect();
+    let landing_rows = loaded.section(13);
+    let table_landings: Vec<(u64, u64)> = (0..landing_rows.len() / 16)
+        .map(|at| {
+            (
+                u64_at(landing_rows, at * 16),
+                u64_at(landing_rows, at * 16 + 8),
+            )
+        })
+        .collect();
+    ensure!(
+        table_landings.is_sorted(),
+        "diff features table landings are out of order"
+    );
     let vtables: Vec<VTable> = loaded
         .section(11)
         .chunks_exact(VTABLE_BYTES)
@@ -2070,6 +2102,7 @@ fn open(loaded: nav_file::Loaded, binary_id: &str, function_index_id: &str) -> R
         piece_references,
         vtables,
         vtable_slots,
+        table_landings,
     })
 }
 
@@ -2345,7 +2378,7 @@ pub(crate) fn build(
     );
     let strings = string_rows(&targets, false);
     coverage.strings = strings.len() / STRING_BYTES;
-    let (places, pointers, vtables, vtable_slots) = place_rows(
+    let (places, pointers, vtables, vtable_slots, table_landings) = place_rows(
         image,
         index,
         &mut decoder,
@@ -2394,6 +2427,7 @@ pub(crate) fn build(
             &piece_references,
             &vtables,
             &vtable_slots,
+            &table_landings,
         ],
     )?;
     let _ = std::fs::remove_file(directory.join(PARTIAL_NAME));
@@ -2665,6 +2699,10 @@ fn initial_bytes_end(target: u64, bytes: &[u8], holds: impl Fn(u64, &[u8]) -> bo
     end
 }
 
+/// The sections [`place_rows`] gives: places, their pointers, virtual
+/// tables, their slots and table landings.
+type PlaceSections = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+
 /// The place table and its pointers: every data target of a function
 /// that is not a string, with what it holds.
 fn place_rows(
@@ -2674,7 +2712,7 @@ fn place_rows(
     tables: &Tables,
     piece_references: &[u8],
     strings: &HashMap<u64, Option<u64>>,
-) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+) -> PlaceSections {
     let read_only = ReadOnly::new(image);
     let sections = image.section_ranges();
     // Objects of a known extent, and where the one that starts at an
@@ -2780,6 +2818,11 @@ fn place_rows(
     // the function there, whose own row shows its change (or, for a part
     // of this function, its owner's).
     let mut tables_found: HashMap<u64, (Vec<u32>, Vec<u64>, bool)> = HashMap::new();
+    // For a table with no proven extent, where a switch the analysis
+    // recovers from the function's bytes (on whatever it assumes) lands
+    // outside that function, other than at a function's start (see
+    // `Features::table_landings`).
+    let mut table_landings: Vec<(u64, u64)> = Vec::new();
     // Tables that lie in code (an x64 PE image's switch tables, indexed
     // from the image base after the function's code): read-only data up to
     // the end of the function that indexes them.
@@ -2814,14 +2857,22 @@ fn place_rows(
         // The entries of each table a switch proven from its bytes reads,
         // by index: the whole table, as its range check admits.
         let mut proven_entries: HashMap<u64, Vec<(u32, u64)>> = HashMap::new();
+        // Where each table the analysis recovers sends control, whatever it
+        // assumes: what a switch may run, not what it is proven to.
+        let mut recovered: HashMap<u64, Vec<u64>> = HashMap::new();
         if let Ok(graph) = crate::analysis::analyze_function(image, function_start, SWITCH_LIMITS) {
-            for evidence in graph
+            let evidences = graph
                 .blocks
                 .iter()
                 .flat_map(|block| &block.instructions)
-                .filter_map(|instruction| instruction.jump_table.as_ref())
-                .filter(|evidence| evidence.assumptions.is_empty())
-            {
+                .filter_map(|instruction| instruction.jump_table.as_ref());
+            for evidence in evidences.clone() {
+                recovered
+                    .entry(evidence.table_address)
+                    .or_default()
+                    .extend(evidence.entries.iter().map(|entry| entry.target_address));
+            }
+            for evidence in evidences.filter(|evidence| evidence.assumptions.is_empty()) {
                 let entries = proven_entries.entry(evidence.table_address).or_default();
                 entries.extend(
                     evidence
@@ -2915,13 +2966,26 @@ fn place_rows(
             });
             if let Some((landing, outside)) = proven {
                 tables_found.insert(table, (landing, outside, true));
-            } else if let Some(landing) = jump_table(
-                image,
-                table,
-                &decoded,
-                based.then_some(image_base).flatten(),
-            ) {
-                tables_found.insert(table, (landing, Vec::new(), false));
+            } else {
+                table_landings.extend(
+                    recovered
+                        .get(&table)
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .filter(|target| {
+                            ordinal(*target).is_none() && index.at_entry(*target).is_none()
+                        })
+                        .map(|target| (function_start, target)),
+                );
+                if let Some(landing) = jump_table(
+                    image,
+                    table,
+                    &decoded,
+                    based.then_some(image_base).flatten(),
+                ) {
+                    tables_found.insert(table, (landing, Vec::new(), false));
+                }
             }
             if lies_in_code {
                 in_code.insert(table, extent_end);
@@ -3412,7 +3476,14 @@ fn place_rows(
     rows.sort_unstable_by_key(|row| (row.0, row.1));
     let places = rows.into_iter().flat_map(|row| row.2).collect();
     let (vtables, slots) = vtable_rows(image, &targets, &bound, &pointer_at);
-    (places, pointers, vtables, slots)
+    table_landings.sort_unstable();
+    table_landings.dedup();
+    let landings = table_landings
+        .into_iter()
+        .flat_map(|(function, target)| [function.to_le_bytes(), target.to_le_bytes()])
+        .flatten()
+        .collect();
+    (places, pointers, vtables, slots, landings)
 }
 
 /// Itanium virtual tables among the data the functions refer to: the word
