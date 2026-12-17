@@ -1813,8 +1813,11 @@ pub(crate) struct Place {
     /// `content`, and two places whose open extents differ are not proven
     /// to hold the same (see `KeyContext::place`). Zero otherwise.
     pub open: u64,
-    /// The content is text up to its NUL: whole on the assumption that
-    /// code reads text only up to its terminator.
+    /// The place reads as text up to its NUL: whole on the assumption
+    /// that code reads text only up to its terminator, where zeros fill
+    /// the rest of the place. In a read-only place the content is the
+    /// text's key, as a string's is, whole or not: text one build proves
+    /// whole and the other does not compares equal, and unproven.
     pub text: bool,
 }
 
@@ -2392,7 +2395,7 @@ pub(crate) fn build(
         &[&tables.references, &piece_references],
         &mut targets,
     );
-    whole_texts(image, &decoder.layout, index, &mut targets);
+    let unproven_texts = whole_texts(image, &decoder.layout, index, &mut targets);
     let strings = string_rows(&targets, false);
     coverage.strings = strings.len() / STRING_BYTES;
     let (places, pointers, vtables, vtable_slots, table_landings) = place_rows(
@@ -2402,6 +2405,7 @@ pub(crate) fn build(
         &tables,
         &piece_references,
         &targets,
+        &unproven_texts,
     );
     let header = FeaturesHeader {
         profile: FEATURES_PROFILE.to_owned(),
@@ -2888,24 +2892,26 @@ fn text_tail(
     .then_some(slot - end)
 }
 
-/// A string's key: its text and the zeros after it up to the next place
-/// (see [`text_tail`]).
-fn text_key(text: &str, tail: u64) -> u64 {
+/// Text's key: its bytes up to the terminator. The zeros after whole
+/// text (see [`text_tail`]) are where the next object starts, not text:
+/// whether they are all the place holds decides whether the text is
+/// whole, and text that is not keeps the same key, unproven, so that the
+/// same text compares equal whichever build proves it whole.
+fn text_key(text: &str) -> u64 {
     let mut hash = Hash::new(b'T');
     hash.bytes(text.as_bytes());
-    hash.u64(tail);
     hash.finish().max(1)
 }
 
 /// Keeps as strings only the targets whose text is all their place holds
-/// (see [`text_tail`]), keyed by that text and the zeros after it; the
-/// rest are places.
+/// (see [`text_tail`]), keyed by that text; the rest are places, and
+/// those that read as text are returned with their text's key.
 fn whole_texts(
     image: &Image,
     layout: &Layout,
     index: &FunctionIndex,
     targets: &mut HashMap<u64, Option<u64>>,
-) {
+) -> HashMap<u64, u64> {
     let bounds = object_bounds(image, index);
     let mut texts: Vec<(u64, String)> = targets
         .iter()
@@ -2924,16 +2930,20 @@ fn whole_texts(
     // itself, never at one that rests on what comes before it.
     texts.sort_unstable_by_key(|text| std::cmp::Reverse(text.0));
     let mut whole: Vec<u64> = Vec::new();
+    let mut unproven = HashMap::new();
     for (address, text) in texts {
         let next = match (next_after(&bounds, address), whole.last()) {
             (Some(bound), Some(text)) => Some(bound.min(*text)),
             (bound, text) => bound.or(text.copied()),
         };
-        if let Some(tail) = text_tail(image, layout, next, address, &text) {
-            targets.insert(address, Some(text_key(&text, tail)));
+        if text_tail(image, layout, next, address, &text).is_some() {
+            targets.insert(address, Some(text_key(&text)));
             whole.push(address);
+        } else {
+            unproven.insert(address, text_key(&text));
         }
     }
+    unproven
 }
 
 /// `count` little-endian 32-bit words at `at`, when all are mapped.
@@ -3028,6 +3038,7 @@ fn place_rows(
     tables: &Tables,
     piece_references: &[u8],
     strings: &HashMap<u64, Option<u64>>,
+    unproven_texts: &HashMap<u64, u64>,
 ) -> PlaceSections {
     let read_only = ReadOnly::new(image);
     let sections = image.section_ranges();
@@ -3478,21 +3489,30 @@ fn place_rows(
         let jump = (width == 0 && !writable && !pointed)
             .then(|| tables_found.get(&target))
             .flatten();
+        // Text: data points to it, or code takes it and it is not whole
+        // (see `whole_texts`). Read-only text is keyed by its text alone,
+        // as a string is, whole or not (see `Place::text`).
         let text = (pointed && thread_local.is_none())
             .then(|| string_at(image, target))
             .flatten()
-            .and_then(|text| {
-                Some((
-                    text_tail(
-                        image,
-                        &decoder.layout,
-                        next_after(&text_ends, target),
-                        target,
-                        &text,
-                    )?,
-                    text,
-                ))
-            });
+            .map(|text| {
+                let whole = text_tail(
+                    image,
+                    &decoder.layout,
+                    next_after(&text_ends, target),
+                    target,
+                    &text,
+                )
+                .is_some();
+                (text_key(&text), whole)
+            })
+            .or_else(|| {
+                (!pointed && width == 0)
+                    .then(|| unproven_texts.get(&target).map(|key| (*key, false)))
+                    .flatten()
+            })
+            .filter(|(_, whole)| *whole || !writable);
+        let mut content = None;
         let mut whole = true;
         let mut sized = false;
         let mut open = 0u64;
@@ -3559,10 +3579,15 @@ fn place_rows(
             hash.bytes(&name);
             pointers.extend_from_slice(&table.to_le_bytes());
             pointees.push(table);
-        } else if let Some((tail, text)) = text {
+        } else if let Some((key, text_whole)) = text {
             is_text = true;
-            hash.byte(b'S');
-            hash.u64(text_key(&text, tail));
+            whole = text_whole;
+            if writable {
+                hash.byte(b'S');
+                hash.u64(key);
+            } else {
+                content = Some(key);
+            }
         } else if let Some((material, functions)) =
             (!writable).then(|| throw_info(target)).flatten()
         {
@@ -3682,7 +3707,7 @@ fn place_rows(
         }
         let mut row = Vec::with_capacity(PLACE_BYTES);
         row.extend_from_slice(&target.to_le_bytes());
-        row.extend_from_slice(&hash.finish().to_le_bytes());
+        row.extend_from_slice(&content.unwrap_or_else(|| hash.finish()).to_le_bytes());
         row.extend_from_slice(&pointer_start.to_le_bytes());
         row.extend_from_slice(&((pointers.len() / 8) as u32 - pointer_start).to_le_bytes());
         let flags = u32::from(jump.is_some())

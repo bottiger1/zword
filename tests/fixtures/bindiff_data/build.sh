@@ -241,6 +241,13 @@ for v in 1 2; do gcc $F -DVER=$v -o named_obj_$v.so named_obj.c; done
 #     gcc -O2 -no-pie -fno-pie -fno-stack-protector -fcf-protection=none \
 #       -DEDIT_$e packed_text.c -o packed_text_gcc_$e
 #   done
+# text_proof.c: text proven whole in the base build alone (a float
+# follows it in the edit), with gcc 13 and clang 16, symbol tables
+# stripped so that no data name bounds the text:
+#   for e in base next; do
+#     gcc -O2 -fPIC -shared -fno-toplevel-reorder -s -DEDIT_$e text_proof.c -o text_proof_gcc_$e.so
+#     clang-16 -O2 -fPIC -shared -s -DEDIT_$e text_proof.c -o text_proof_clang_$e.so
+#   done
 # text_index.c and text_vt.cpp: each built from two units of one source
 # (cl 19.50). Built where cl is:
 #   for e in base next; do

@@ -1282,6 +1282,11 @@ impl KeyContext<'_, '_> {
         let (tag, key, initial) = match self.resolver.place(target, width, self.use_names) {
             // Read-only bytes that may not be all the code reads (see
             // `Place::whole`): equal content is not proven to correspond.
+            // Text, keyed as a string is (see `Place::text`).
+            PlaceKind::ReadOnly(place) if place.text => {
+                let unproven = if place.whole { 0 } else { UNPROVEN };
+                return (4 | TERMINATED | unproven, place.content);
+            }
             PlaceKind::ReadOnly(place) => {
                 let tag = if self.resolver.features.pointers_of(place).is_empty() {
                     READ_ONLY_VALUE
@@ -1357,8 +1362,11 @@ impl KeyContext<'_, '_> {
             } else {
                 (0, 0)
             };
+            // Whether a pointee is proven is the place's qualifier, not
+            // what it holds: the same pointee proven in one build only
+            // leaves the place unproven, not different.
             tag |= pointee_tag & QUALIFIERS;
-            hash.byte(pointee_tag);
+            hash.byte(pointee_tag & !UNPROVEN);
             hash.u64(value);
         }
         (tag, hash.finish())
@@ -1766,6 +1774,17 @@ impl<'a> Side<'a> {
                     }
                     Identity::Import(hash) => imports.push(hash),
                     Identity::String(hash) => strings.push(hash),
+                    // Text not proven whole: the same key as a string
+                    // (see `Place::text`), so that the strings a function
+                    // uses are the same set whichever build proves them.
+                    Identity::Other if !reference.kind.is_transfer() => {
+                        if let Some(place) = features
+                            .place_at(reference.target, reference.width)
+                            .filter(|place| place.text && !place.writable)
+                        {
+                            strings.push(place.content);
+                        }
+                    }
                     _ => {}
                 }
                 identities.push(identity);
@@ -3458,6 +3477,18 @@ fn classify(
     let new_keys = new.keys(
         pair.new, &new_of, &slot_only, &new_group, &dependent, use_names, map, false, deep.1,
     );
+    // A reference one build proves and the other does not, to what holds
+    // the same (text one build proves whole): unproven on both sides, not
+    // a change.
+    let (mut old_keys, mut new_keys) = (old_keys, new_keys);
+    if old_keys.len() == new_keys.len() {
+        for (left, right) in old_keys.iter_mut().zip(new_keys.iter_mut()) {
+            if left.1 == right.1 && left.0 ^ right.0 == UNPROVEN {
+                left.0 |= UNPROVEN;
+                right.0 |= UNPROVEN;
+            }
+        }
+    }
     let left = combined_tokens(
         old.features.strict_of(of),
         old.features.references_of(of),

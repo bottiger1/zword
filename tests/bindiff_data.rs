@@ -440,6 +440,43 @@ fn a_table_that_begins_with_bytes_that_read_as_text_is_not_text() {
 }
 
 #[test]
+fn text_proven_whole_in_one_build_alone_is_unproven_not_changed() {
+    let scratch = Scratch::new("bindiff-data-text-proof");
+    let store = scratch.0.join("store");
+    // tp_name returns text, and tp_pick a table that points to text, that
+    // lie alone in a section of their own in the base build, whose end
+    // ends their zeros; in the edit a float follows each, and nothing
+    // proves where the text ends. No text changes, and no code: the rows
+    // rest on text one build alone proves whole, so they are the same
+    // code at most, and never changed.
+    for (old, new) in [
+        ("text_proof_gcc_base.so", "text_proof_gcc_next.so"),
+        ("text_proof_clang_base.so", "text_proof_clang_next.so"),
+    ] {
+        let (old, new) = (fixture(old), fixture(new));
+        let changed = rows_by_name(&store, &old, &new, "changed");
+        let identical = rows_by_name(&store, &old, &new, "identical");
+        let same_code = rows_by_name(&store, &old, &new, "same_code");
+        for function in ["tp_name", "tp_pick"] {
+            assert!(
+                !changed.contains_key(function),
+                "{old}: {function}: {changed:?}"
+            );
+            assert!(
+                identical.contains_key(function) || same_code.contains_key(function),
+                "{old}: {function}: {same_code:?}"
+            );
+        }
+        assert!(same_code.contains_key("tp_name"), "{old}: {same_code:?}");
+        // clang puts tp_other after its float, at its section's end, in
+        // both builds; gcc puts the float after it in the edit.
+        if old.contains("gcc") {
+            assert!(same_code.contains_key("tp_pick"), "{old}: {same_code:?}");
+        }
+    }
+}
+
+#[test]
 fn a_table_read_at_a_fixed_index_too_is_not_text() {
     let scratch = Scratch::new("bindiff-data-text-index");
     let store = scratch.0.join("store");
