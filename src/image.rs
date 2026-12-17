@@ -4577,18 +4577,37 @@ impl Image {
             .collect()
     }
 
+    /// The data sections the GNU and LLVM linkers' default scripts make
+    /// for x86-64: each gathers input sections of its own prefix only, so
+    /// none holds a linker set the script bounds.
+    const DEFAULT_DATA_SECTIONS: [&str; 11] = [
+        ".rodata",
+        ".rodata1",
+        ".lrodata",
+        ".data.rel.ro",
+        ".data",
+        ".data1",
+        ".ldata",
+        ".tdata",
+        ".tbss",
+        ".bss",
+        ".lbss",
+    ];
+
     /// The data objects an ELF image's symbol tables give a size, as
     /// (start, end), sorted: the whole of what code that takes an object's
     /// address may read there, on the assumption that code reads an object
     /// within its symbol's size. Empty for other formats, which say no
     /// object's size. At most `limit` objects.
     ///
-    /// A symbol in a section that may be a linker set bounds nothing: the
-    /// GNU linker gathers every input section named as a C identifier into
-    /// one output section and gives code its `__start_`/`__stop_` bounds,
-    /// so code reads such a section across its symbols. Left out are
-    /// symbols in a section whose name is a C identifier, in a section a
-    /// `__start_` or `__stop_` symbol points into, or in no known section.
+    /// Only a symbol in one of the data sections the GNU and LLVM linkers'
+    /// default scripts make bounds an object. Any other section may be a
+    /// linker set, which code reads across its symbols: the linkers gather
+    /// every input section named as a C identifier into one output section
+    /// and give code its `__start_`/`__stop_` bounds, and a linker script
+    /// may gather a section of any name and bound it with symbols of its
+    /// own. Left out too are symbols in a section a `__start_` or `__stop_`
+    /// symbol points into.
     pub(crate) fn data_objects(&self, limit: usize) -> Vec<(u64, u64)> {
         let mut objects = self.read_data_objects(limit).unwrap_or_default();
         objects.sort_unstable();
@@ -4614,19 +4633,15 @@ impl Image {
                 .sections()
                 .filter(|section| section.address() != 0)
                 .map(|section| {
-                    let identifier = section.name().is_ok_and(|name| {
-                        let mut bytes = name.bytes();
-                        bytes
-                            .next()
-                            .is_some_and(|first| first == b'_' || first.is_ascii_alphabetic())
-                            && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
-                    });
+                    let default = section
+                        .name()
+                        .is_ok_and(|name| Self::DEFAULT_DATA_SECTIONS.contains(&name));
                     let start = section.address();
                     (
                         section.index(),
                         start,
                         start.saturating_add(section.size()),
-                        identifier,
+                        default,
                     )
                 })
                 .collect();
@@ -4656,7 +4671,7 @@ impl Image {
             let bounds_objects = |index: object::SectionIndex| {
                 sections
                     .iter()
-                    .any(|section| section.0 == index && !section.3)
+                    .any(|section| section.0 == index && section.3)
                     && !bounded_sets.contains(&index)
             };
             for symbols in tables.iter().flatten() {

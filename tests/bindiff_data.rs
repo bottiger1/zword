@@ -1459,30 +1459,37 @@ fn a_symbol_s_size_bounds_no_object_of_a_linker_set_and_is_a_stated_assumption()
     // rule_val walks the linker set "rules" from its start, where the
     // first rule's symbol is one rule's size; the edit changes the second
     // rule. rule_weight indexes a table only its symbol's size bounds.
-    for compiler in ["gcc", "clang"] {
-        for suffix in ["", "_n"] {
-            let scratch = Scratch::new(&format!("bindiff-data-rules-{compiler}{suffix}"));
-            let store = scratch.0.join("store");
-            let (one, two) = (
-                fixture(&format!("rules_{compiler}_base{suffix}.so")),
-                fixture(&format!("rules_{compiler}_edit{suffix}.so")),
-            );
-            let answer = zword(
-                &store,
-                &["diff", &one, &two, "--view", "identical", "--limit", "256"],
-            );
-            let rows = answer["rows"]
-                .as_array()
-                .unwrap_or_else(|| panic!("{answer}"));
-            let row = |name: &str| rows.iter().find(|row| row["old"]["name"] == name);
-            assert!(row("rule_val").is_none(), "{compiler}{suffix}: {answer}");
-            if suffix == "_n" {
-                let weight = row("rule_weight").unwrap_or_else(|| panic!("{answer}"));
-                assert_eq!(
-                    weight["assumes"],
-                    serde_json::json!(["objects are read within their symbol size"]),
-                    "{compiler}: {weight}"
+    // kv_find and kv_weight are the same, but a linker script gathers
+    // their set into ".kv.set" between bounds of its own.
+    for (set, walk, table) in [
+        ("rules", "rule_val", "rule_weight"),
+        ("kvset", "kv_find", "kv_weight"),
+    ] {
+        for compiler in ["gcc", "clang"] {
+            for suffix in ["", "_n"] {
+                let scratch = Scratch::new(&format!("bindiff-data-{set}-{compiler}{suffix}"));
+                let store = scratch.0.join("store");
+                let (one, two) = (
+                    fixture(&format!("{set}_{compiler}_base{suffix}.so")),
+                    fixture(&format!("{set}_{compiler}_edit{suffix}.so")),
                 );
+                let answer = zword(
+                    &store,
+                    &["diff", &one, &two, "--view", "identical", "--limit", "256"],
+                );
+                let rows = answer["rows"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{answer}"));
+                let row = |name: &str| rows.iter().find(|row| row["old"]["name"] == name);
+                assert!(row(walk).is_none(), "{set} {compiler}{suffix}: {answer}");
+                if suffix == "_n" {
+                    let weight = row(table).unwrap_or_else(|| panic!("{answer}"));
+                    assert_eq!(
+                        weight["assumes"],
+                        serde_json::json!(["objects are read within their symbol size"]),
+                        "{set} {compiler}: {weight}"
+                    );
+                }
             }
         }
     }
