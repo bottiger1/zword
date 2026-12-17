@@ -8802,6 +8802,46 @@ fn emit_with(
         profile.has_readable_structure(),
         profile.has_readable_declarations(),
     )?;
+    let unshortened = tree.unshortened.take();
+    let render = |tree: Tree| {
+        emit_tree(
+            ir, function, calls, summary, profile, record, types, &switches, &refusals, tree,
+        )
+    };
+    let shortened = render(tree)?;
+    let Some(plain) = unshortened else {
+        return Ok(shortened);
+    };
+    // A tail printed once, or a cleanup chain behind one label, stays only
+    // where the finished text is shorter by at least a line for each
+    // `goto` it adds: tests the printer joins (`a || b`, `a && b`) can
+    // make the copies print shorter than the tree suggests.
+    let Ok(plain) = render(*plain) else {
+        return Ok(shortened);
+    };
+    let lines = |emitted: &Emitted| emitted.decompilation.lines.len() as i64;
+    let added = i64::from(shortened.0.tree.stats.gotos) - i64::from(plain.0.tree.stats.gotos);
+    if lines(&plain.0) - lines(&shortened.0) >= added.max(1) {
+        Ok(shortened)
+    } else {
+        Ok(plain)
+    }
+}
+
+/// [`emit_with`] for one tree of the function.
+#[allow(clippy::too_many_arguments)]
+fn emit_tree(
+    ir: &FunctionIr,
+    function: &Function,
+    calls: &CallTable,
+    summary: &FunctionSummary,
+    profile: &SemanticProfile,
+    record: bool,
+    types: Option<&super::library_types::Typing>,
+    switches: &switch::Switches,
+    refusals: &std::collections::HashMap<BlockId, switch::Refusal>,
+    mut tree: Tree,
+) -> Result<(Emitted, Option<Recorded>), EmitError> {
     let return_slot_stores = tree.return_slot_stores;
     let void_return = types
         .filter(|_| profile.has_readable_declarations())

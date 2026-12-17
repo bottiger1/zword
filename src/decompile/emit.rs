@@ -354,6 +354,10 @@ pub struct Tree {
     /// (`structure_merge::Chains`, `tail_inversion`) would change this
     /// tree, made without them.
     would_shorten: bool,
+    /// The tree made without those passes, where they changed this one:
+    /// the printer keeps it instead unless this one prints fewer lines,
+    /// by at least one for each `goto` it adds (`emit_text`).
+    pub(crate) unshortened: Option<Box<Tree>>,
 }
 
 impl Tree {
@@ -7283,6 +7287,8 @@ fn build_inner(
     let lines = |tree: &Tree| i64::from(super::structure_merge::cost(&tree.nodes));
     let added = i64::from(tree.stats.gotos) - i64::from(plain.stats.gotos);
     if lines(&plain) - lines(&tree) >= added.max(1) {
+        let mut tree = tree;
+        tree.unshortened = Some(Box::new(plain));
         Ok(tree)
     } else {
         Ok(plain)
@@ -7802,6 +7808,7 @@ fn build_layout(
         constant_loads: builder.plan.constant_loads,
         stats,
         would_shorten,
+        unshortened: None,
     };
     Ok((tree, tail_copies))
 }
