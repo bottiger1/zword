@@ -1287,6 +1287,19 @@ fn location(rd: &Reader, u: &Unit, attrs: &[Attr], fb: &FrameBase) -> Location {
     if r.at_end() { loc } else { complex() }
 }
 
+/// An address a linker writes in place of code or data it removed or folded
+/// away (ld.lld --gc-sections and --icf: 0; the -1 and -2 of other linkers
+/// and of lld's own options), which no image places code or a variable at:
+/// such an entry has no address.
+fn tombstone(u: &Unit, address: u64) -> bool {
+    let max = if u.addr_size >= 8 {
+        u64::MAX
+    } else {
+        (1u64 << (8 * u.addr_size as u32)) - 1
+    };
+    address == 0 || address == max || address == max - 1
+}
+
 // ---------------------------------------------------------------------------
 // Raw items of one unit
 
@@ -2271,16 +2284,10 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 }
                 let own = self.rd.name(u, attrs, at::NAME);
                 let range = self.rd.code_range(u, attrs);
-                let tomb = |a: u64| {
-                    let m = if u.addr_size >= 8 {
-                        u64::MAX
-                    } else {
-                        (1u64 << (8 * u.addr_size as u32)) - 1
-                    };
-                    a == m || a == m - 1
-                };
                 match range {
-                    Some((low, high)) if !tomb(low) && !has_flag(attrs, at::DECLARATION) => {
+                    Some((low, high))
+                        if !tombstone(u, low) && !has_flag(attrs, at::DECLARATION) =>
+                    {
                         let name = own.as_ref().map(|n| self.qualified(n));
                         if let Some(n) = &name {
                             self.note_scope(d, u, n);
@@ -2376,7 +2383,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                         return frame;
                     }
                     let address = match location(&self.rd, u, attrs, &FrameBase::Unknown) {
-                        Location::Static { address } => address,
+                        Location::Static { address } if !tombstone(u, address) => address,
                         _ => return frame,
                     };
                     let chain = ref_of(attrs, at::SPECIFICATION)
@@ -4282,6 +4289,38 @@ mod tests {
             let r = func(&d, "report");
             assert!(r.low != 0 && r.high.is_some());
         }
+    }
+
+    #[test]
+    fn entries_of_code_and_data_the_linker_removed_have_no_address() {
+        // tombs_gcc_O2_gc.so: ld.lld --gc-sections removed unused_scale and
+        // unused_level, whose entries keep DW_AT_low_pc 0 and DW_OP_addr 0.
+        let d = load("tombs_gcc_O2_gc.so");
+        assert!(
+            d.functions
+                .iter()
+                .all(|f| f.low != 0 && f.name != "unused_scale"),
+            "{:?}",
+            d.functions
+        );
+        assert!(
+            d.globals
+                .iter()
+                .all(|g| g.address != 0 && g.name != "unused_level"),
+            "{:?}",
+            d.globals
+        );
+        // What the linker kept keeps its address.
+        let kept = func(&d, "kept_sum");
+        assert_eq!(kept.low, 0x1380);
+        assert_eq!(kept.params.len(), 3);
+        assert!(
+            d.globals
+                .iter()
+                .any(|g| g.name == "kept_level" && g.address == 0x3448),
+            "{:?}",
+            d.globals
+        );
     }
 
     #[test]

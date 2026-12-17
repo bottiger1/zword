@@ -251,6 +251,31 @@ fn names_that_agree_past_what_is_kept_still_stay_apart() {
     assert_ne!(int, double);
 }
 
+/// `dwarf/tombs_gcc_O2_gc.so`: ld.lld --gc-sections removed a function and
+/// a variable whose DWARF entries stay with the address 0. Nothing is
+/// stored for them; what the linker kept is.
+#[test]
+fn debug_entries_of_removed_code_and_data_store_nothing() {
+    let scratch = fixtures::Scratch::new("types-tombstones");
+    let so = fixture("dwarf/tombs_gcc_O2_gc.so", &scratch.0.join("in"));
+    let store = scratch.0.join("store");
+    let loaded = run(&store, &["types-load", so.to_str().unwrap()]);
+    assert_eq!(loaded["status"], "applied", "{loaded}");
+    let id = loaded["binary_id"].as_str().unwrap().to_owned();
+    let listed = run(&store, &["types", &id]).to_string();
+    assert!(!listed.contains("unused_scale"), "{listed}");
+    assert!(!listed.contains("unused_level"), "{listed}");
+    assert!(listed.contains("kept_sum"), "{listed}");
+    assert!(listed.contains("kept_level"), "{listed}");
+    let at_zero = run(&store, &["types", &id, "--address", "0"]);
+    assert!(
+        at_zero["rows"]
+            .as_array()
+            .is_none_or(|rows| rows.is_empty()),
+        "{at_zero}"
+    );
+}
+
 #[test]
 fn types_only_import_takes_the_types_of_another_build_and_no_addresses() {
     let scratch = fixtures::Scratch::new("types-only");

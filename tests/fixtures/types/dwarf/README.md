@@ -3,7 +3,7 @@
 Inputs for the tests in `src/types/dwarf.rs`. Built on Ubuntu 24.04 (WSL) with
 GCC 13.3.0, clang 18.1.3, ld.lld 18, GNU objcopy 2.42 and llvm-objcopy 18, in a
 directory holding `a.c`, `anon_a.cpp`, `anon_b.cpp`, `b.c`, `calls.cpp`,
-`common.h`, `dup_a.cpp`, `dup_b.cpp`, `long.cpp`, `fp16.c`, `p.cpp`, `ranges.c`, `ret.cpp`, `scope.cpp`, `trivial.cpp` and
+`common.h`, `dup_a.cpp`, `dup_b.cpp`, `long.cpp`, `fp16.c`, `p.cpp`, `ranges.c`, `ret.cpp`, `scope.cpp`, `tombs.c`, `trivial.cpp` and
 `vec.cpp` (all here).
 `--only-keep-debug` files keep the section headers and the debug sections; code
 sections are `SHT_NOBITS`. None of the debug sections is compressed.
@@ -55,6 +55,7 @@ use `clang-18` and `clang++-18` and add these target arguments.
 | `anon_clang_O2.so` | `clang++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o anon_clang_O2.so anon_a.cpp anon_b.cpp` (clang 20.1.8) |
 | `fp16_gcc_O2.so` | `gcc "$map" -gdwarf-5 -O2 -fPIC -shared -o fp16_gcc_O2.so fp16.c` (GCC 13.3.0 on Ubuntu 24.04 x86-64) |
 | `fp16_clang_O2.so` | `clang "$map" -gdwarf-5 -O2 -fPIC -shared -o fp16_clang_O2.so fp16.c` (clang 20.1.8 on Ubuntu 22.04 x86-64) |
+| `tombs_gcc_O2_gc.so` | `gcc "$map" -gdwarf-5 -O2 -fPIC -ffunction-sections -fdata-sections -c -o tombs.o tombs.c`, then `ld.lld -shared --gc-sections -o tombs_gcc_O2_gc.so tombs.o` (GCC 11.4.0, ld.lld 20.1.8 on Ubuntu 22.04 x86-64) |
 
 What each covers:
 
@@ -116,6 +117,9 @@ What each covers:
   131,072-byte identifier: names that agree on more than the reader reads
   or keeps. Built twice in different directories, the `.so` is the same
   (sha256 62ea1ff7…).
+- `tombs.c`: `--gc-sections` removes the hidden, unreferenced `unused_scale`
+  and `unused_level`. Their DWARF entries stay, with `DW_AT_low_pc` 0 and
+  `DW_OP_addr 0x0`; `kept_sum` is at 0x1380 and `kept_level` at 0x3448.
 
 The facts the tests assert (sizes, offsets, bit positions, frame offsets,
 registers, low/high pc) were read from `llvm-dwarfdump --debug-info` (and
