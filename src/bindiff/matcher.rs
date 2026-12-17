@@ -2367,6 +2367,11 @@ fn add_products(
     }
 }
 
+/// The environment variable that makes the classification classify every
+/// pair in every round rather than only those a newly marked pair can
+/// reach: the same rows, more slowly. Tests compare the two.
+const RECLASSIFY_ALL: &str = "ZWORD_DIFF_RECLASSIFY_ALL";
+
 /// Match the functions of two builds.
 pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
     let mut matching = Matching {
@@ -2951,6 +2956,9 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
     let mut queue: Option<Vec<usize>> = None;
     let mut previous_groups = None;
     let mut referrers = None;
+    // A check of the worklist: with this set, every round classifies every
+    // pair, which must give the same rows (see `referring_pairs`).
+    let reclassify_all = std::env::var_os(RECLASSIFY_ALL).is_some();
     loop {
         let (old_deep, new_deep) = (DeepKeys::default(), DeepKeys::default());
         let groups = group_keys(
@@ -2964,7 +2972,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             use_names,
             &map,
         );
-        if previous_groups.as_ref() != Some(&groups) {
+        if reclassify_all || previous_groups.as_ref() != Some(&groups) {
             queue = None;
         }
         let (old_groups, new_groups) = &groups;

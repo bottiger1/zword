@@ -3704,3 +3704,81 @@ fn bytes_a_sanitizer_puts_before_a_function_s_code_make_a_part_no_one_s() {
         );
     }
 }
+
+/// Every row of every listing view of a diff, read with the
+/// classification's worklist or with every pair classified in every round.
+fn all_rows(store: &Path, old: &str, new: &str, extra: &[&str], every_round: bool) -> Vec<Value> {
+    let mut found = Vec::new();
+    for view in [
+        "identical",
+        "same_code",
+        "changed",
+        "added",
+        "removed",
+        "unmatched",
+    ] {
+        let mut offset = 0;
+        loop {
+            let offset_text = offset.to_string();
+            let mut args = vec![
+                "diff",
+                old,
+                new,
+                "--view",
+                view,
+                "--limit",
+                "256",
+                "--offset",
+                &offset_text,
+            ];
+            args.extend_from_slice(extra);
+            let answer = loop {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_zword"));
+                command.args(&args).arg("--store").arg(store);
+                if every_round {
+                    command.env("ZWORD_DIFF_RECLASSIFY_ALL", "1");
+                }
+                let output = command.output().unwrap();
+                assert!(output.status.success(), "{args:?}");
+                let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+                if value["status"] != "preparing" {
+                    break value;
+                }
+            };
+            let rows = answer["rows"].as_array().cloned().unwrap_or_default();
+            found.push(serde_json::json!({ "view": view, "rows": rows }));
+            match answer["next_offset"].as_u64() {
+                Some(next) if next > offset => offset = next,
+                _ => break,
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn classifying_only_what_a_newly_unproven_pair_reaches_gives_every_row_a_full_pass_does() {
+    // The classification reclassifies, after its first round, only the
+    // pairs whose keys can reach a newly marked pair. Classifying every
+    // pair in every round must give the same rows: twins in a call cycle,
+    // a chain of twins, twins whose callers choose them, and static data
+    // of one name in several units.
+    let builds = [
+        ("twin_cycle_1.elf", "twin_cycle_2.elf"),
+        ("twin_chain_1.elf", "twin_chain_2.elf"),
+        ("twin_fields_1.elf", "twin_fields_2.elf"),
+        ("callee_twins_1.elf", "callee_twins_2.elf"),
+        ("unit_twin_1.so", "unit_twin_2.so"),
+        ("unit_init_gcc_1.so", "unit_init_gcc_2.so"),
+    ];
+    for (one, two) in builds {
+        let (one, two) = (fixture(one), fixture(two));
+        for extra in [&[][..], &["--no-names"][..]] {
+            let worklist = Scratch::new("bindiff-data-worklist");
+            let full = Scratch::new("bindiff-data-full-pass");
+            let left = all_rows(&worklist.0.join("store"), &one, &two, extra, false);
+            let right = all_rows(&full.0.join("store"), &one, &two, extra, true);
+            assert_eq!(left, right, "{one} {two} {extra:?}");
+        }
+    }
+}

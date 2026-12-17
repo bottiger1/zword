@@ -421,3 +421,11 @@ for c in gcc ${CLANG:-clang-16}; do
   $c $L -o unit_init_${t}_2.so $O/ui_1_4.o $O/ui_1_3.o $O/ui_1_2.o $O/ui_1_1.o
   $c $L -o unit_init_${t}_3.so $O/ui_2_1.o $O/ui_2_2.o $O/ui_2_3.o $O/ui_2_4.o
 done
+# twin_cycle.c and twin_chain.c: twins in a call cycle, and a chain of
+# twins (zig cc and gcc).
+for e in 1 2; do
+  zig cc -target x86_64-linux-none -O2 -fno-inline -fPIE -pie -nostdlib -ffreestanding -g0 \
+    -fno-sanitize=all -Wl,--build-id=none -DEDIT=$e -o twin_cycle_$e.elf twin_cycle.c
+  gcc -O2 -fno-inline -fno-optimize-sibling-calls -fPIE -pie -nostdlib -ffreestanding \
+    -fno-stack-protector -Wl,--build-id=none -DEDIT=$e -o twin_chain_$e.elf twin_chain.c
+done
