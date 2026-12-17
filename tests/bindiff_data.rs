@@ -3820,6 +3820,40 @@ fn a_part_one_build_folds_and_the_other_leaves_alone_is_compared_by_its_code() {
 }
 
 #[test]
+fn a_part_one_build_folds_passes_its_stated_assumption_to_its_owner() {
+    let scratch = Scratch::new("bindiff-tail-wrap-igsz");
+    let store = scratch.0.join("store");
+    // As above, ig_owner.cold is a row of its own in the base build and
+    // folds into ig_owner in the edit. It now also indexes ig_w, a table
+    // in .rodata whose extent only its symbol's size gives: the part is
+    // the same on that assumption, and so is ig_owner, whose row says so.
+    let answer = zword(
+        &store,
+        &[
+            "diff",
+            &tail_wrap("igsz_base_n.so"),
+            &tail_wrap("igsz_edit_n.so"),
+            "--view",
+            "identical",
+            "--limit",
+            "256",
+        ],
+    );
+    let rows = answer["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{answer}"));
+    let owner = rows
+        .iter()
+        .find(|row| row["old"]["name"] == "ig_owner")
+        .unwrap_or_else(|| panic!("{answer}"));
+    assert_eq!(
+        owner["assumes"],
+        serde_json::json!(["objects are read within their symbol size"]),
+        "{owner}"
+    );
+}
+
+#[test]
 fn bytes_a_sanitizer_puts_before_a_function_s_code_make_a_part_no_one_s() {
     let scratch = Scratch::new("bindiff-tail-wrap-sanf");
     let store = scratch.0.join("store");

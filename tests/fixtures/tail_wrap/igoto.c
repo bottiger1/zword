@@ -4,7 +4,10 @@
    no decoding reaches their bytes. Each passes KEY to a cold logger
    ("mov $KEY,%edi": bf eb b0 00 00), whose bytes eb b0 read as a short
    jump back into ig_owner.cold. EDIT changes KEY only, to bytes that
-   read as no jump. ig_owner and its part are the same in both builds. */
+   read as no jump. ig_owner and its part are the same in both builds.
+   With SIZED, ig_owner's rare block also reads ig_w, a table in .rodata
+   that no build changes, whose symbol gives its size, and its message is
+   one of more than three characters. */
 #ifdef EDIT
 #define KEY 0xb0ea
 #else
@@ -13,6 +16,14 @@
 __attribute__((noreturn, cold)) void ig_die(const char *, int);
 __attribute__((cold)) void ig_log(int, int, int, int);
 extern int ig_ext(int);
+#ifdef SIZED
+static const int ig_w[4] = { 3, 1, 4, 1 };
+#define IG_SIZED(i, n, s) ig_log(ig_w[(i) & 3], i, n, s)
+#define IG_TEXT "negative"
+#else
+#define IG_SIZED(i, n, s) ((void)0)
+#define IG_TEXT "neg"
+#endif
 int ig_owner(int *p, int n)
 {
     int s = 0;
@@ -21,7 +32,8 @@ int ig_owner(int *p, int n)
             ig_log(p[i], i, n, s);
             ig_log(i, s, n, p[i]);
             ig_log(s, n, i, p[i] + 1);
-            ig_die("neg", i);
+            IG_SIZED(i, n, s);
+            ig_die(IG_TEXT, i);
         }
         s += ig_ext(p[i]);
     }

@@ -57,6 +57,9 @@ rare op blocks to `ig_run.cold`, right after `ig_owner.cold`. Only the
 goto enters them. In the base build, bytes of their `mov $KEY,%edi` read
 as a short jump into `ig_owner.cold`. EDIT changes KEY to bytes that read
 as no jump. `ig_owner` and its part are the same bytes in both builds.
+With SIZED (`igsz_*.so`), the part also reads `ig_w`, a table in
+`.rodata` that only its symbol's size bounds, and its message is longer
+than three characters; the layout is otherwise the same.
 
 The `*_gcc_*.so` builds are the `*_gcc_*_n.so` builds stripped of the
 symbol table: the same layout, with only the exported functions named.
@@ -96,6 +99,10 @@ Each output is reproducible.
 | igoto_edit.so | 1a1f43efcdb688eedbe768ec92d6e6f6856bcc35d6a2721e31443f22bd62072e |
 | igoto_base_n.so | fa82e2ae01ae2b04a41bf49257bb35bf7db9f85a1f26ee6e15dff86457a7dcee |
 | igoto_edit_n.so | cb9dbb9e856509d6e72f03e428b218b4023b0f5fd3d119fc27f278f30663dfd7 |
+| igsz_base.so | 81c8ea6d69f3fe61714fb1e00b5c60841dd58def55e5561acaf80ba528adffae |
+| igsz_edit.so | 7202505203f82afafd75fcf95433f8319c351abad699ba48424f0f6c13ff68b2 |
+| igsz_base_n.so | 51d16729da7b5d3afdf158ac4a2e46d8fb66e619a9b6b5fb1acfc82ccd638553 |
+| igsz_edit_n.so | 649db39af332917e2a40d0ff06fb443114cea86feb9e1fc1b74d52ff2ef474c5 |
 
 Addresses (base):
 

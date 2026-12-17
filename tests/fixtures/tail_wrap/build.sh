@@ -50,11 +50,13 @@ for e in base edit; do
     strip --strip-all -o sanf_$e.so sanf_${e}_n.so
 done
 rm -f sa_san.o
-# igoto.c with gcc's defaults (CET on), stripped and not.
+# igoto.c with gcc's defaults (CET on), stripped and not, and with SIZED.
 for e in base edit; do
     def=; [ $e = edit ] && def=-DEDIT
     gcc -O2 -fPIC -shared -Wl,--build-id=none $def -o igoto_${e}_n.so "$here/igoto.c"
     strip --strip-all -o igoto_$e.so igoto_${e}_n.so
+    gcc -O2 -fPIC -shared -Wl,--build-id=none -DSIZED $def -o igsz_${e}_n.so "$here/igoto.c"
+    strip --strip-all -o igsz_$e.so igsz_${e}_n.so
 done
 for cc in gcc "${CLANG:-clang-16}"; do
     t=${cc%%-*}
