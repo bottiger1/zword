@@ -3,7 +3,7 @@
 Inputs for the tests in `src/types/dwarf.rs`. Built on Ubuntu 24.04 (WSL) with
 GCC 13.3.0, clang 18.1.3, ld.lld 18, GNU objcopy 2.42 and llvm-objcopy 18, in a
 directory holding `a.c`, `anon_a.cpp`, `anon_b.cpp`, `b.c`, `calls.cpp`,
-`common.h`, `copies.c`, `dup_a.cpp`, `dup_b.cpp`, `long.cpp`, `fp16.c`, `p.cpp`, `ranges.c`, `nocall.c`, `ret.cpp`, `scope.cpp`, `tombs.c`, `trivial.cpp`, `cut.c` (written by `cut.py`), `cut_short.c` and
+`common.h`, `copies.c`, `dup_a.cpp`, `dup_b.cpp`, `long.cpp`, `fp16.c`, `p.cpp`, `ranges.c`, `nocall.c`, `ret.cpp`, `scope.cpp`, `tombs.c`, `trivial.cpp`, `zero.c`, `zero_gc.c`, `zero_twin_a.c`, `zero_twin_b.c`, `zero_local_live.c`, `zero_local_dead.c`, `zero_global_live.c`, `zero_global_dead.cpp`, `one/zero_same.c`, `two/zero_same.c`, `one/zero_dir.c`, `two/zero_dir.c`, `zero_api.c`, `cut.c` (written by `cut.py`), `cut_short.c` and
 `vec.cpp` (all here).
 `--only-keep-debug` files keep the section headers and the debug sections; code
 sections are `SHT_NOBITS`. None of the debug sections is compressed.
@@ -59,6 +59,17 @@ use `clang-18` and `clang++-18` and add these target arguments.
 | `copies_gcc_O2.so` | `gcc "$map" -gdwarf-5 -O2 -fPIC -shared -o copies_gcc_O2.so copies.c` (GCC 11.4.0 on Ubuntu 22.04 x86-64) |
 | `copies_gcc_O2_icf.so` | `gcc "$map" -gdwarf-5 -O2 -fPIC -ffunction-sections -c -o copies.o copies.c`, then `ld.lld -shared --icf=all -o copies_gcc_O2_icf.so copies.o` (GCC 11.4.0, ld.lld 20.1.8 on Ubuntu 22.04 x86-64) |
 | `nocall_clang_O2.so` | `clang "$map" -gdwarf-5 -O2 -fPIC -shared -o nocall_clang_O2.so nocall.c` (clang 20.1.8 on Ubuntu 22.04 x86-64) |
+| `zero_text` | `gcc "$map" -O2 -g -ffreestanding -nostdlib -static -fno-pie -no-pie -fno-reorder-functions -Wl,--section-start=.text=0 -o zero_text zero.c` (GCC 11.4.0, GNU ld 2.38 on Ubuntu 22.04 x86-64) |
+| `zero_data` | `gcc "$map" -O2 -g -ffreestanding -nostdlib -static -fno-pie -no-pie -Wl,--section-start=.text=0x10000 -Wl,--section-start=.data=0 -o zero_data zero.c` (same tools) |
+| `zero_gc_text` | `gcc "$map" $gc -Wl,--section-start=.text=0 -o zero_gc_text zero_gc.c`, where `gc="-O2 -g -ffreestanding -nostdlib -static -fno-pie -no-pie -ffunction-sections -fdata-sections -fno-reorder-functions -Wl,--gc-sections"` (GCC 11.4.0, GNU ld 2.38 on Ubuntu 22.04 x86-64) |
+| `zero_gc_data` | `gcc "$map" $gc -Wl,--section-start=.text=0x10000 -Wl,--section-start=.data=0 -o zero_gc_data zero_gc.c` (same) |
+| `zero_twin_text` | `gcc "$map" $gc -Wl,--section-start=.text=0 -o zero_twin_text zero_twin_a.c zero_twin_b.c` (same) |
+| `zero_api.so` | `gcc "$map" -O2 -g -fPIC -shared -nostdlib -ffunction-sections -Wl,--gc-sections -Wl,--section-start=.text=0 -o zero_api.so zero_api.c` (same) |
+| `zero_same_text` | `gcc "$map" $gc -Wl,--section-start=.text=0 -o zero_same_text one/zero_same.c two/zero_same.c` (same) |
+| `zero_dir_text` | `gcc "$map" $ff -c one/zero_dir.c -o one.o`, `gcc "$map" $ff -g -c two/zero_dir.c -o two.o`, `gcc "$map" $ff -Wl,--gc-sections -Wl,--section-start=.text=0 -o zero_dir_text one.o two.o`, `ff` as below (same) |
+| `zero_local_text` | `gcc "$map" $ff -c zero_local_live.c -o live.o`, `gcc "$map" $ff -g -c zero_local_dead.c -o dead.o`, `gcc "$map" $ff -Wl,--gc-sections -Wl,--section-start=.text=0 -o zero_local_text live.o dead.o`, where `ff="-O2 -ffreestanding -nostdlib -static -fno-pie -no-pie -ffunction-sections -fdata-sections -fno-reorder-functions"` (same) |
+| `zero_local_data` | the same objects, `gcc "$map" $ff -Wl,--gc-sections -Wl,--section-start=.text=0x10000 -Wl,--section-start=.data=0 -o zero_local_data live.o dead.o` (same) |
+| `zero_global_text` | `gcc "$map" $ff -c zero_global_live.c -o live.o`, `g++ "$map" $ff -fno-exceptions -fno-rtti -g -c zero_global_dead.cpp -o dead.o`, `gcc "$map" $ff -Wl,--gc-sections -Wl,--section-start=.text=0 -o zero_global_text live.o dead.o` (G++ 11.4.0, same) |
 | `cut_gcc_O2.so` | `python3 cut.py`, then `gcc "$map" -gdwarf-5 -O2 -fPIC -shared -o cut_gcc_O2.so cut.c` (GCC 11.4.0 on Ubuntu 22.04 x86-64) |
 | `cut_short_gcc_O2.so` | `gcc "$map" -gdwarf-5 -O2 -fPIC -shared -o cut_short_gcc_O2.so cut_short.c` (same) |
 
@@ -137,6 +148,36 @@ What each covers:
 - `tombs.c`: `--gc-sections` removes the hidden, unreferenced `unused_scale`
   and `unused_level`. Their DWARF entries stay, with `DW_AT_low_pc` 0 and
   `DW_OP_addr 0x0`; `kept_sum` is at 0x1380 and `kept_level` at 0x3448.
+- `zero.c`: a freestanding image linked with `.text` at 0 (`zero_text`:
+  `first_mix` at 0, `second_mix` at 0x10) or `.data` at 0 (`zero_data`:
+  `second_count` at 0, `first_count` at 4, `first_mix` at 0x10000). An
+  entry at 0 there is real, not a tombstone: the image's symbol table has
+  a function or object symbol of its name at 0.
+- `zero_gc.c`: the same with `--gc-sections`, which removes `dropped_mix`,
+  `dropped_step` and `dropped_total`; GNU ld writes 0 for their
+  `DW_AT_low_pc` and `DW_OP_addr`, also where a section is at 0.
+  `zero_gc_text`: `.text` at 0, `kept_mix` at 0, `kept_total` at 0x3000.
+  `zero_gc_data`: `.data` at 0, `kept_total` at 0, `kept_mix` at 0x10000.
+- `zero_twin_a.c` and `zero_twin_b.c` (`zero_twin_text`): two static
+  functions named `pick`; the kept one (`zero_twin_a.c`, listed after
+  that file's `STT_FILE` symbol) is at 0, and the removed one (and the
+  removed `twin_use`) has `DW_AT_low_pc` 0 too.
+- `zero_api.c` (`zero_api.so`): a shared library with `.text` at 0; the
+  exported `api_mix` is at 0, listed in both `.symtab` and `.dynsym`.
+- `one/zero_same.c` and `two/zero_same.c` (`zero_same_text`): the same in
+  two files of one basename; the kept `pick` is `one/zero_same.c`'s. Both
+  files' `STT_FILE` symbols are `zero_same.c` (GCC writes basenames).
+- `one/zero_dir.c` (no debug information) and `two/zero_dir.c`
+  (`zero_dir_text`): the kept static `step` of the first is at 0, and the
+  removed static `step` of the second, of another prototype, has an entry
+  at 0. Both files' `STT_FILE` symbols are `zero_dir.c`.
+- `zero_local_live.c` (no debug information) and `zero_local_dead.c`
+  (`zero_local_text`, `zero_local_data`): the kept statics `scale` and
+  `tally` are at 0, and the removed statics of those names in the other
+  file have entries at 0.
+- `zero_global_live.c` (no debug information) and `zero_global_dead.cpp`
+  (`zero_global_text`): the kept global `fetch` is at 0, and the removed
+  C++ static `fetch` (no `DW_AT_external`) has an entry at 0.
 - `cut.py`: writes `cut.c`, whose `long_enum` has 4,100 constants
   (`long_enum_NNNN` = NNNN * 3), past the reader's 4,096-member cap, and
   `long_weigh`, which compares with `long_enum_4099` (0x3009), a constant

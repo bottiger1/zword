@@ -276,6 +276,46 @@ fn debug_entries_of_removed_code_and_data_store_nothing() {
     );
 }
 
+/// An image linked with its code or its data at 0: entries at 0 there are
+/// real where the image's symbol at 0 is theirs (name, kind, binding, and a
+/// local one's file), and are stored. With --gc-sections, GNU ld writes 0 for what it removed: those
+/// entries stay tombstones (`zero_gc_*`).
+#[test]
+fn debug_entries_at_0_are_stored_where_the_image_has_their_symbol_at_0() {
+    let scratch = fixtures::Scratch::new("types-zero");
+    for (name, at_zero, elsewhere) in [
+        ("dwarf/zero_text", "first_mix", "second_mix"),
+        ("dwarf/zero_data", "second_count", "first_count"),
+        ("dwarf/zero_gc_text", "kept_mix", "dropped_"),
+        ("dwarf/zero_gc_data", "kept_total", "dropped_"),
+        ("dwarf/zero_api.so", "api_mix", "dropped_"),
+    ] {
+        let image = fixture(name, &scratch.0.join("in"));
+        let store = scratch.0.join(name.replace('/', "_"));
+        let loaded = run(&store, &["types-load", image.to_str().unwrap()]);
+        assert_eq!(loaded["status"], "applied", "{loaded}");
+        let id = loaded["binary_id"].as_str().unwrap().to_owned();
+        let rows = run(&store, &["types", &id, "--address", "0"]).to_string();
+        assert!(rows.contains(at_zero), "{name}: {rows}");
+        assert!(!rows.contains(elsewhere), "{name}: {rows}");
+    }
+    // A kept symbol at 0 and a removed entry of its name that is not it:
+    // a static of another file, a static beside a global.
+    for (name, removed) in [
+        ("dwarf/zero_local_text", "scale"),
+        ("dwarf/zero_local_data", "tally"),
+        ("dwarf/zero_global_text", "fetch"),
+        ("dwarf/zero_dir_text", "step"),
+    ] {
+        let image = fixture(name, &scratch.0.join("in"));
+        let store = scratch.0.join(name.replace('/', "_"));
+        let loaded = run(&store, &["types-load", image.to_str().unwrap()]);
+        let id = loaded["binary_id"].as_str().unwrap().to_owned();
+        let rows = run(&store, &["types", &id, "--address", "0"]).to_string();
+        assert!(!rows.contains(removed), "{name}: {rows}");
+    }
+}
+
 /// `cut_gcc_O2.so` (from `cut.py`): an enum of 4,100 constants, past the
 /// reader's member cap. Its entry says it was cut. A part is removed by its
 /// key, the enum with all its parts, and a shorter enum of the name

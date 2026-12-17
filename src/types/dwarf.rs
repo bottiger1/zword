@@ -36,7 +36,36 @@ pub struct Sections<'a> {
     pub rnglists: Option<&'a [u8]>,
     /// DWARF 4 `.debug_types`.
     pub types: Option<&'a [u8]>,
+    /// The functions and variables the image's symbol tables define at
+    /// address 0 (a freestanding image linked with its code or data at 0).
+    /// An entry at 0 is real only where exactly one of these is its symbol
+    /// ([`Ctx::zero_symbol`]) and no other entry claims it; else 0 is a
+    /// linker's tombstone (GNU ld writes 0 for what --gc-sections removed,
+    /// also where a section is at 0).
+    pub at_zero: &'a [ZeroSymbol],
 }
+
+/// A function (`STT_FUNC`, `STT_GNU_IFUNC`) or variable (`STT_OBJECT`)
+/// symbol at address 0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZeroSymbol {
+    pub name: String,
+    pub function: bool,
+    /// `STB_GLOBAL` or `STB_WEAK`; else `STB_LOCAL` (other bindings are
+    /// not listed).
+    pub global: bool,
+    /// A local symbol's source file: the basename of the `STT_FILE` symbol
+    /// last before it in its table; None where none is.
+    pub file: Option<String>,
+}
+
+/// The last component of a path, either separator.
+pub fn basename(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// Symbols at 0 read at most: one image places few things at one address.
+pub const MAX_ZERO_SYMBOLS: usize = 4096;
 
 /// The target architecture, for register names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1291,14 +1320,15 @@ fn location(rd: &Reader, u: &Unit, attrs: &[Attr], fb: &FrameBase) -> Location {
 /// An address a linker writes in place of code or data it removed or folded
 /// away (ld.lld --gc-sections and --icf: 0; the -1 and -2 of other linkers
 /// and of lld's own options), which no image places code or a variable at:
-/// such an entry has no address.
-fn tombstone(u: &Unit, address: u64) -> bool {
+/// such an entry has no address. 0 is kept here where the image has symbols
+/// at 0 ([`Sections::at_zero`]); [`Ctx::keep_named_at_zero`] decides.
+fn tombstone(u: &Unit, zero_possible: bool, address: u64) -> bool {
     let max = if u.addr_size >= 8 {
         u64::MAX
     } else {
         (1u64 << (8 * u.addr_size as u32)) - 1
     };
-    address == 0 || address == max || address == max - 1
+    (address == 0 && !zero_possible) || address == max || address == max - 1
 }
 
 // ---------------------------------------------------------------------------
@@ -1381,6 +1411,7 @@ struct RawGlobal {
     chain: Option<DieRef>,
     ty: Option<RefOrSig>,
     address: u64,
+    external: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1492,6 +1523,14 @@ struct Ctx<'a, 'l> {
     anon_index: HashMap<String, String>,
     seen_funcs: HashMap<(u64, String), ()>,
     seen_globals: HashMap<(u64, String), ()>,
+    /// The basename of the current compile unit's `DW_AT_name`.
+    unit_file: Option<String>,
+    /// Entries at address 0 per symbol at 0 (its index in
+    /// [`Sections::at_zero`]), also the copies `seen_funcs` and
+    /// `seen_globals` leave out.
+    zero_claims: HashMap<usize, usize>,
+    /// The symbol at 0 of each stored entry at 0, by kind and name.
+    zero_pick: HashMap<(bool, String), usize>,
     items_full: bool,
     /// The named definitions of the unit being resolved, by DIE (and by
     /// the declaration a definition completes): their index in `defs`.
@@ -1600,6 +1639,9 @@ pub fn read(
         anon_index: HashMap::new(),
         seen_funcs: HashMap::new(),
         seen_globals: HashMap::new(),
+        unit_file: None,
+        zero_claims: HashMap::new(),
+        zero_pick: HashMap::new(),
         items_full: false,
         unit_defs: HashMap::new(),
         unit_dup: HashSet::new(),
@@ -1645,6 +1687,7 @@ pub fn read(
         }
         cx.unit(ui);
     }
+    cx.keep_named_at_zero();
     cx.leave_out_ambiguous();
     cx.out.names_cut = cx.rd.names_cut.borrow().len();
     cx.out.names_cut_problem();
@@ -1896,6 +1939,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
         self.prefix.clear();
         self.saved_prefixes.clear();
         self.out.units += 1;
+        self.unit_file = None;
         if let Err(e) = self.walk(&u) {
             self.out.units_failed += 1;
             self.unit_problem(u.sect, u.off, &format!("{e}; the DIEs before it were kept"));
@@ -2066,6 +2110,12 @@ impl<'a, 'l> Ctx<'a, 'l> {
         match tg {
             tag::COMPILE_UNIT | tag::PARTIAL_UNIT | tag::TYPE_UNIT => {
                 frame.top = true;
+                if tg == tag::COMPILE_UNIT {
+                    self.unit_file = self
+                        .rd
+                        .name(u, attrs, at::NAME)
+                        .map(|name| basename(&name).to_owned());
+                }
             }
             tag::NAMESPACE => {
                 let n = self
@@ -2289,7 +2339,8 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 let range = self.rd.code_range(u, attrs);
                 match range {
                     Some((low, high))
-                        if !tombstone(u, low) && !has_flag(attrs, at::DECLARATION) =>
+                        if !tombstone(u, !self.rd.s.at_zero.is_empty(), low)
+                            && !has_flag(attrs, at::DECLARATION) =>
                     {
                         let name = own.as_ref().map(|n| self.qualified(n));
                         if let Some(n) = &name {
@@ -2393,7 +2444,11 @@ impl<'a, 'l> Ctx<'a, 'l> {
                         return frame;
                     }
                     let address = match location(&self.rd, u, attrs, &FrameBase::Unknown) {
-                        Location::Static { address } if !tombstone(u, address) => address,
+                        Location::Static { address }
+                            if !tombstone(u, !self.rd.s.at_zero.is_empty(), address) =>
+                        {
+                            address
+                        }
                         _ => return frame,
                     };
                     let chain = ref_of(attrs, at::SPECIFICATION)
@@ -2409,6 +2464,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                         chain,
                         ty: ref_of(attrs, at::TYPE),
                         address,
+                        external: has_flag(attrs, at::EXTERNAL),
                     });
                 }
             }
@@ -2963,6 +3019,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
         // Functions.
         let mut out_funcs: Vec<Function> = Vec::with_capacity(funcs.len());
         let mut out_funcs_hits: Vec<Vec<NameRef>> = Vec::with_capacity(funcs.len());
+        let mut out_funcs_zero: Vec<Option<usize>> = Vec::with_capacity(funcs.len());
         for f in funcs {
             let mark = self.decl_hits.len();
             let ci = if f.chain.is_some() {
@@ -2999,6 +3056,25 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 calling_convention: f.cc.or(ci.cc),
             };
             let linkage_name = linkage.filter(|l| *l != name);
+            // At 0: the one symbol there that is this function's, or none
+            // (a linker's tombstone).
+            let zero = if f.low == 0 {
+                match self.zero_symbol(
+                    true,
+                    f.external || ci.external,
+                    &name,
+                    linkage_name.as_deref(),
+                ) {
+                    Some(at) => Some(at),
+                    None => {
+                        self.decl_hits.truncate(mark);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            out_funcs_zero.push(zero);
             out_funcs.push(Function {
                 name,
                 linkage_name,
@@ -3018,6 +3094,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
         // Globals.
         let mut out_globals: Vec<Global> = Vec::with_capacity(globals.len());
         let mut out_globals_hits: Vec<Vec<NameRef>> = Vec::with_capacity(globals.len());
+        let mut out_globals_zero: Vec<Option<usize>> = Vec::with_capacity(globals.len());
         for g in globals {
             let mark = self.decl_hits.len();
             let ci = if g.chain.is_some() {
@@ -3032,6 +3109,23 @@ impl<'a, 'l> Ctx<'a, 'l> {
             let ty_ref = g.ty.or(ci.ty);
             let ty = self.ty_opt(ty_ref, 0);
             let linkage_name = linkage.filter(|l| *l != name);
+            let zero = if g.address == 0 {
+                match self.zero_symbol(
+                    false,
+                    g.external || ci.external,
+                    &name,
+                    linkage_name.as_deref(),
+                ) {
+                    Some(at) => Some(at),
+                    None => {
+                        self.decl_hits.truncate(mark);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            out_globals_zero.push(zero);
             out_globals.push(Global {
                 name,
                 linkage_name,
@@ -3180,7 +3274,14 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 unknown_names(t, &unresolved);
             }
         }
-        for (f, hits) in out_funcs.into_iter().zip(out_funcs_hits) {
+        for ((f, hits), zero) in out_funcs
+            .into_iter()
+            .zip(out_funcs_hits)
+            .zip(out_funcs_zero)
+        {
+            if let Some(at) = zero {
+                *self.zero_claims.entry(at).or_default() += 1;
+            }
             let mut f = f;
             rename_function(&mut f, &stored);
             resolve_function(&mut f, &placed);
@@ -3202,10 +3303,20 @@ impl<'a, 'l> Ctx<'a, 'l> {
             if !self.room() {
                 break;
             }
+            if let Some(at) = zero {
+                self.zero_pick.insert((true, f.name.clone()), at);
+            }
             self.out.functions.push(f);
             self.func_hits.push(hits);
         }
-        for (g, hits) in out_globals.into_iter().zip(out_globals_hits) {
+        for ((g, hits), zero) in out_globals
+            .into_iter()
+            .zip(out_globals_hits)
+            .zip(out_globals_zero)
+        {
+            if let Some(at) = zero {
+                *self.zero_claims.entry(at).or_default() += 1;
+            }
             let mut g = g;
             rename_ty(&mut g.ty, &stored);
             resolve_declared(&mut g.ty, &placed);
@@ -3227,8 +3338,93 @@ impl<'a, 'l> Ctx<'a, 'l> {
             if !self.room() {
                 break;
             }
+            if let Some(at) = zero {
+                self.zero_pick.insert((false, g.name.clone()), at);
+            }
             self.out.globals.push(g);
             self.global_hits.push(hits);
+        }
+    }
+
+    /// The symbol at 0 of `function`'s kind that an entry of `name` (or
+    /// `linkage`, the symbol's name where the two differ) names.
+    /// The symbol at 0 an entry at 0 is, where exactly one qualifies:
+    /// of its kind (a function: `STT_FUNC` or `STT_GNU_IFUNC`; a variable:
+    /// `STT_OBJECT`), named by its linkage name (else its name), global or weak
+    /// where the entry is external (`DW_AT_external`) and local where not,
+    /// and a local one listed after an `STT_FILE` symbol named as the
+    /// entry's compile unit (basenames), with no other in between and no
+    /// other of that name in its table. A name
+    /// alone does not tell a removed static from a kept one of another
+    /// file, or a removed static from a kept global of its name.
+    fn zero_symbol(
+        &self,
+        function: bool,
+        external: bool,
+        name: &str,
+        linkage: Option<&str>,
+    ) -> Option<usize> {
+        let mut found = self
+            .rd
+            .s
+            .at_zero
+            .iter()
+            .enumerate()
+            .filter(|(_, symbol)| {
+                symbol.function == function
+                    && symbol.name == linkage.unwrap_or(name)
+                    && symbol.global == external
+                    && (external || symbol.file.is_some() && symbol.file == self.unit_file)
+            })
+            .map(|(at, _)| at);
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
+    }
+
+    /// Keeps an entry at address 0 only where it is a symbol at 0
+    /// ([`Ctx::zero_symbol`]) no other entry claims: GNU ld writes 0 for the
+    /// functions and variables --gc-sections removed, also in an image
+    /// whose code or data starts at 0. Two entries claiming one symbol at 0
+    /// (two static functions of one name and file, one removed): which is
+    /// real is not known, and neither is loaded.
+    fn keep_named_at_zero(&mut self) {
+        if self.rd.s.at_zero.is_empty() {
+            return;
+        }
+        let mut shared: Vec<String> = Vec::new();
+        let mut keep = |cx: &Self, function: bool, name: &str| {
+            let Some(&at) = cx.zero_pick.get(&(function, name.to_owned())) else {
+                return false;
+            };
+            let claims = cx.zero_claims.get(&at).copied().unwrap_or(0);
+            if claims != 1 {
+                shared.push(format!(
+                    "{} {name}: {claims} entries at address 0 name the one symbol {} there; \
+                     not loaded",
+                    if function { "function" } else { "global" },
+                    cx.rd.s.at_zero[at].name
+                ));
+            }
+            claims == 1
+        };
+        let functions = std::mem::take(&mut self.out.functions);
+        let func_hits = std::mem::take(&mut self.func_hits);
+        for (f, hits) in functions.into_iter().zip(func_hits) {
+            if f.low != 0 || keep(self, true, &f.name) {
+                self.out.functions.push(f);
+                self.func_hits.push(hits);
+            }
+        }
+        let globals = std::mem::take(&mut self.out.globals);
+        let global_hits = std::mem::take(&mut self.global_hits);
+        for (g, hits) in globals.into_iter().zip(global_hits) {
+            if g.address != 0 || keep(self, false, &g.name) {
+                self.out.globals.push(g);
+                self.global_hits.push(hits);
+            }
+        }
+        for problem in shared {
+            self.out.problem(problem);
         }
     }
 
@@ -3718,6 +3914,9 @@ mod tests {
         le: bool,
         machine: u16,
         sections: Vec<(String, usize, usize)>,
+        /// Function and object symbols at 0 in an allocated section (not
+        /// in a relocatable object).
+        at_zero: Vec<ZeroSymbol>,
     }
 
     impl Elf {
@@ -3745,15 +3944,19 @@ mod tests {
                     rd(0x32, 2) as usize,
                 )
             };
+            let relocatable = rd(16, 2) == 1;
             let mut raw = Vec::new();
+            let mut headers = Vec::new();
             for i in 0..shnum {
                 let b = shoff + i * shentsize;
-                let (name, ty, off, size) = if is64 {
+                let (name, ty, off, size, flags, link) = if is64 {
                     (
                         rd(b, 4) as usize,
                         rd(b + 4, 4),
                         rd(b + 0x18, 8) as usize,
                         rd(b + 0x20, 8) as usize,
+                        rd(b + 8, 8),
+                        rd(b + 0x28, 4) as usize,
                     )
                 } else {
                     (
@@ -3761,9 +3964,78 @@ mod tests {
                         rd(b + 4, 4),
                         rd(b + 0x10, 4) as usize,
                         rd(b + 0x14, 4) as usize,
+                        rd(b + 8, 4),
+                        rd(b + 0x18, 4) as usize,
                     )
                 };
                 raw.push((name, ty, off, size));
+                headers.push((ty, off, size, flags, link));
+            }
+            // SHT_SYMTAB and SHT_DYNSYM: function (2, ifunc 10) and
+            // object (1) symbols at 0 in an SHF_ALLOC section, local (0)
+            // or global and weak (1, 2), with the file (4) symbol last
+            // before a local one.
+            let mut at_zero = Vec::new();
+            for &(ty, off, size, _, link) in &headers {
+                if relocatable || (ty != 2 && ty != 11) {
+                    continue;
+                }
+                let names = headers[link].1;
+                let entsize = if is64 { 24 } else { 16 };
+                let mut source: Option<String> = None;
+                let file_at = |s: usize| {
+                    let (name, info) = if is64 {
+                        (rd(s, 4), rd(s + 4, 1))
+                    } else {
+                        (rd(s, 4), rd(s + 12, 1))
+                    };
+                    (info & 0xf == 4).then(|| {
+                        let n = cstr_at(Some(&data), (names + name as usize) as u64).unwrap();
+                        basename(&String::from_utf8_lossy(n)).to_owned()
+                    })
+                };
+                let files: Vec<String> = (off..off + size)
+                    .step_by(entsize)
+                    .filter_map(file_at)
+                    .collect();
+                for s in (off..off + size).step_by(entsize) {
+                    let (name, info, shndx, value) = if is64 {
+                        (rd(s, 4), rd(s + 4, 1), rd(s + 6, 2), rd(s + 8, 8))
+                    } else {
+                        (rd(s, 4), rd(s + 12, 1), rd(s + 14, 2), rd(s + 4, 4))
+                    };
+                    let text = || {
+                        let n = cstr_at(Some(&data), (names + name as usize) as u64).unwrap();
+                        String::from_utf8_lossy(n).into_owned()
+                    };
+                    let (kind, bind) = (info & 0xf, info >> 4);
+                    if kind == 4 {
+                        let name = basename(&text()).to_owned();
+                        let unique = files.iter().filter(|f| **f == name).count() == 1;
+                        source = unique.then_some(name);
+                        continue;
+                    }
+                    let shndx = shndx as usize;
+                    if value != 0
+                        || !matches!(kind, 1 | 2 | 10)
+                        || bind > 2
+                        || shndx == 0
+                        || shndx >= headers.len()
+                        || headers[shndx].3 & 2 == 0
+                    {
+                        continue;
+                    }
+                    let global = bind != 0;
+                    let symbol = ZeroSymbol {
+                        name: text(),
+                        function: kind != 1,
+                        global,
+                        file: if global { None } else { source.clone() },
+                    };
+                    if !at_zero.contains(&symbol) {
+                        at_zero.push(symbol);
+                    }
+                }
             }
             let strtab = raw[shstrndx].2;
             let mut sections = Vec::new();
@@ -3779,6 +4051,7 @@ mod tests {
                 le,
                 machine,
                 sections,
+                at_zero,
             }
         }
 
@@ -3798,6 +4071,7 @@ mod tests {
                 ranges: self.get(".debug_ranges"),
                 rnglists: self.get(".debug_rnglists"),
                 types: self.get(".debug_types"),
+                at_zero: &self.at_zero,
             }
         }
 
@@ -4345,6 +4619,135 @@ mod tests {
         assert!(func(&d, "skip").clone);
         assert_eq!(func(&d, "skip").params.len(), 3);
         assert!(!func(&d, "use_skip").clone);
+    }
+
+    #[test]
+    fn entries_at_0_are_real_where_the_image_has_their_symbol_at_0() {
+        // zero_text: .text at 0, first_mix at 0. zero_data: .data at 0,
+        // second_count at 0.
+        let d = load("zero_text");
+        let first = func(&d, "first_mix");
+        assert_eq!(first.low, 0);
+        assert_eq!(first.params.len(), 2);
+        assert_eq!(func(&d, "second_mix").low, 0x10);
+        let d = load("zero_data");
+        assert!(
+            d.globals
+                .iter()
+                .any(|g| g.name == "second_count" && g.address == 0),
+            "{:?}",
+            d.globals
+        );
+        assert_eq!(func(&d, "first_mix").low, 0x10000);
+        // Counter-case: without the image's symbols (stripped), 0 stays a
+        // tombstone.
+        let e = fixture("zero_data");
+        let mut s = e.sections();
+        assert!(
+            s.at_zero
+                .iter()
+                .any(|z| z.name == "second_count" && !z.function)
+        );
+        s.at_zero = &[];
+        let d = read(&s, e.le, e.arch(), &DebugLimits::default());
+        assert!(
+            d.globals.iter().all(|g| g.name != "second_count"),
+            "{:?}",
+            d.globals
+        );
+        assert!(
+            d.globals
+                .iter()
+                .any(|g| g.name == "first_count" && g.address == 4)
+        );
+        assert!(fixture("tombs_gcc_O2_gc.so").at_zero.is_empty());
+    }
+
+    #[test]
+    fn entries_at_0_of_removed_code_and_data_stay_tombstones_beside_a_section_at_0() {
+        // zero_gc.c with --gc-sections: GNU ld writes 0 for dropped_mix,
+        // dropped_step and dropped_total. zero_gc_text: .text at 0,
+        // kept_mix at 0, kept_total at 0x3000.
+        let names = |d: &DebugInfo| -> Vec<(String, u64)> {
+            let mut out: Vec<(String, u64)> = d
+                .functions
+                .iter()
+                .map(|f| (f.name.clone(), f.low))
+                .chain(d.globals.iter().map(|g| (g.name.clone(), g.address)))
+                .collect();
+            out.sort();
+            out
+        };
+        let d = load("zero_gc_text");
+        assert_eq!(
+            names(&d),
+            [
+                ("_start".to_owned(), 0x10),
+                ("kept_mix".to_owned(), 0),
+                ("kept_total".to_owned(), 0x3000)
+            ],
+            "{:?}",
+            d.problems
+        );
+        assert_eq!(func(&d, "kept_mix").params.len(), 1);
+        // zero_gc_data: .data at 0, kept_total at 0; no function is at 0.
+        let d = load("zero_gc_data");
+        assert_eq!(
+            names(&d),
+            [
+                ("_start".to_owned(), 0x10010),
+                ("kept_mix".to_owned(), 0x10000),
+                ("kept_total".to_owned(), 0)
+            ]
+        );
+        // zero_twin_text: two static functions named pick, the kept one
+        // (zero_twin_a.c) at 0 and a removed one, also at 0. The symbol is
+        // listed under zero_twin_a.c: that unit's entry is it. twin_use,
+        // removed, has no symbol.
+        let d = load("zero_twin_text");
+        assert_eq!(
+            names(&d),
+            [("_start".to_owned(), 0x10), ("pick".to_owned(), 0)]
+        );
+        assert_eq!(func(&d, "pick").params.len(), 1);
+        // zero_same_text: the same in two files of one basename
+        // (one/zero_same.c, two/zero_same.c). GCC's STT_FILE symbols hold
+        // basenames: which file's symbol it is is not known.
+        let d = load("zero_same_text");
+        assert_eq!(names(&d), [("_start".to_owned(), 0x10)]);
+        // zero_dir_text: the kept static step at 0 is one/zero_dir.c's,
+        // built without debug information; two/zero_dir.c's removed step
+        // has an entry at 0, the only entry of the image. Both files'
+        // STT_FILE symbols are zero_dir.c.
+        let d = load("zero_dir_text");
+        assert!(names(&d).is_empty(), "{:?}", names(&d));
+        // zero_local_text and zero_local_data: a kept static scale (tally)
+        // of a file without debug information at 0, and a removed static of
+        // its name with an entry, also at 0, in another file: the symbol is
+        // listed under the other file, and the entry is not its.
+        for name in ["zero_local_text", "zero_local_data"] {
+            let d = load(name);
+            assert!(
+                !d.functions.iter().any(|f| f.name == "scale"),
+                "{name}: {:?}",
+                names(&d)
+            );
+            assert!(!d.globals.iter().any(|g| g.name == "tally"), "{name}");
+        }
+        // zero_global_text: a kept global fetch at 0 of a file without
+        // debug information, and a removed static C++ fetch with an entry:
+        // an entry that is not external is not a global symbol's.
+        let d = load("zero_global_text");
+        assert!(
+            !d.functions.iter().any(|f| f.name == "fetch"),
+            "{:?}",
+            names(&d)
+        );
+        // zero_api.so: a shared library with .text at 0; api_mix, at 0, is
+        // listed in .symtab and .dynsym, one symbol.
+        let d = load("zero_api.so");
+        assert_eq!(func(&d, "api_mix").low, 0);
+        assert_eq!(func(&d, "api_mix").params.len(), 1);
     }
 
     #[test]

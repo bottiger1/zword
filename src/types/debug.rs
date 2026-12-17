@@ -235,6 +235,9 @@ struct ElfDwarf<'a> {
     little_endian: bool,
     arch: dwarf::Arch,
     build_id: Option<Vec<u8>>,
+    /// The symbols the image defines at address 0
+    /// ([`dwarf::Sections::at_zero`]).
+    at_zero: Vec<dwarf::ZeroSymbol>,
     problems: Vec<String>,
 }
 
@@ -264,6 +267,7 @@ fn elf_dwarf(data: &CachedFile) -> Result<ElfDwarf<'_>> {
         little_endian: file.is_little_endian(),
         arch,
         build_id: file.build_id().ok().flatten().map(<[u8]>::to_vec),
+        at_zero: at_zero(&file),
         problems: Vec::new(),
     };
     let mut total = 0;
@@ -308,6 +312,93 @@ fn elf_dwarf(data: &CachedFile) -> Result<ElfDwarf<'_>> {
         }
     }
     Ok(out)
+}
+
+/// The functions (`STT_FUNC`, `STT_GNU_IFUNC`) and variables
+/// (`STT_OBJECT`) the image's symbol tables define at address 0, in an
+/// allocated section (code or data, also one a separate debug file keeps as
+/// `SHT_NOBITS`), with their binding and, for a local one, the `STT_FILE`
+/// symbol last before it where no other `STT_FILE` of its table has its
+/// name (GCC writes basenames: d1/u.c and d2/u.c are both u.c). None in a
+/// relocatable object: every section of one is at 0 and its entries'
+/// addresses are unrelocated.
+fn at_zero<'d, R: object::ReadRef<'d>>(file: &object::File<'d, R>) -> Vec<dwarf::ZeroSymbol> {
+    use object::ObjectSymbol;
+    // The basename of an STT_FILE symbol.
+    fn file_name<'d, R: object::ReadRef<'d>>(symbol: &object::Symbol<'d, '_, R>) -> Option<String> {
+        match symbol.flags() {
+            object::SymbolFlags::Elf { st_info, .. }
+                if st_info.st_type() == object::elf::STT_FILE =>
+            {
+                Some(dwarf::basename(symbol.name().unwrap_or_default()).to_owned())
+            }
+            _ => None,
+        }
+    }
+    if file.kind() == object::ObjectKind::Relocatable {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for table in [file.symbols(), file.dynamic_symbols()] {
+        let table: Vec<_> = table.collect();
+        let mut files: HashMap<String, usize> = HashMap::new();
+        for name in table.iter().filter_map(file_name) {
+            *files.entry(name).or_default() += 1;
+        }
+        // The source file of the local symbols that follow, in table order,
+        // where its name is the only one of its table.
+        let mut source: Option<String> = None;
+        for symbol in table {
+            let object::SymbolFlags::Elf { st_info, .. } = symbol.flags() else {
+                continue;
+            };
+            let kind = st_info.st_type();
+            if let Some(name) = file_name(&symbol) {
+                source = (files.get(&name) == Some(&1)).then_some(name);
+                continue;
+            }
+            let function = if kind == object::elf::STT_FUNC || kind == object::elf::STT_GNU_IFUNC {
+                true
+            } else if kind == object::elf::STT_OBJECT {
+                false
+            } else {
+                continue;
+            };
+            let bind = st_info.st_bind();
+            let global = if bind == object::elf::STB_GLOBAL || bind == object::elf::STB_WEAK {
+                true
+            } else if bind == object::elf::STB_LOCAL {
+                false
+            } else {
+                continue;
+            };
+            let object::SymbolSection::Section(index) = symbol.section() else {
+                continue;
+            };
+            let allocated = file.section_by_index(index).is_ok_and(|section| {
+                matches!(section.flags(), object::SectionFlags::Elf { sh_flags, .. }
+                    if sh_flags.contains(object::elf::SHF_ALLOC))
+            });
+            if symbol.address() != 0 || !allocated {
+                continue;
+            }
+            let Ok(name) = symbol.name() else { continue };
+            if out.len() >= dwarf::MAX_ZERO_SYMBOLS {
+                return out;
+            }
+            let symbol = dwarf::ZeroSymbol {
+                name: name.to_owned(),
+                function,
+                global,
+                file: if global { None } else { source.clone() },
+            };
+            // A global symbol is listed in both tables: it is one symbol.
+            if !out.contains(&symbol) {
+                out.push(symbol);
+            }
+        }
+    }
+    out
 }
 
 /// The most bytes `stored` compressed bytes can expand to. Deflate reaches
@@ -958,6 +1049,7 @@ pub fn load_debug_info_with_display(
                 ranges: get(".debug_ranges"),
                 rnglists: get(".debug_rnglists"),
                 types: get(".debug_types"),
+                at_zero: &elf.at_zero,
             };
             let info = dwarf::read(&sections, elf.little_endian, elf.arch, &limits);
             (info, file_identity, elf.problems)
