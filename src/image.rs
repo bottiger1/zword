@@ -5715,6 +5715,86 @@ impl Image {
         crate::discovery::elf_plt::read_stub_sections(&mut *file)
     }
 
+    /// Every address the loader can be handed by a position-independent
+    /// x86-64 ELF image (`ET_DYN`): its entry point, the value of each
+    /// symbol of its dynamic symbol table that it defines, each value of its
+    /// dynamic table, and the value each dynamic relocation writes (its
+    /// symbol's plus its addend). In such an image every absolute address
+    /// the data holds is one a relocation writes, so code whose start none
+    /// of these gives is reached from data only through an offset that some
+    /// code adds itself (see [`crate::elf_cold_parts`]). None for another
+    /// image, and when some allocated relocation table is not read here
+    /// (rows whose addends are in place, packed rows, or a table that names
+    /// no dynamic symbol table) or does not read.
+    pub(crate) fn elf_x64_loader_addresses(&self) -> Option<BTreeSet<u64>> {
+        use object::read::elf::{
+            Dyn as _, FileHeader as _, Rela as _, SectionHeader as _, Sym as _,
+        };
+        if self.info.format != "elf"
+            || self.info.architecture != "x86_64"
+            || self.elf_metadata.lifecycle_file_type != Some(elf::ET_DYN)
+        {
+            return None;
+        }
+        let file = self.file.lock().ok()?;
+        let cache = object::read::ReadCache::new(file.try_clone().ok()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object::File::Elf64(image) = object::File::parse(&bounded).ok()? else {
+            return None;
+        };
+        let endian = image.endian();
+        let data = image.data();
+        let symbols = image.elf_dynamic_symbol_table();
+        let mut found = BTreeSet::from([image.elf_header().e_entry(endian)]);
+        for symbol in symbols.iter() {
+            if !symbol.is_undefined(endian) {
+                found.insert(symbol.st_value(endian));
+            }
+        }
+        for section in image.elf_section_table().iter() {
+            if !section.sh_flags(endian).contains(elf::SHF_ALLOC) {
+                continue;
+            }
+            let kind = section.sh_type(endian);
+            if let Some((entries, _)) = section.dynamic(endian, data).ok()? {
+                found.extend(entries.iter().map(|entry| entry.d_val(endian)));
+                continue;
+            }
+            if [
+                elf::SHT_REL,
+                elf::SHT_RELR,
+                elf::SHT_CREL,
+                elf::SHT_ANDROID_REL,
+                elf::SHT_ANDROID_RELA,
+                elf::SHT_ANDROID_RELR,
+            ]
+            .contains(&kind)
+            {
+                return None;
+            }
+            let Some((rows, link)) = section.rela(endian, data).ok()? else {
+                continue;
+            };
+            if link != symbols.section() {
+                return None;
+            }
+            for row in rows {
+                let index = row.r_sym(endian, false);
+                let base = if index == 0 {
+                    0
+                } else {
+                    let symbol = symbols.symbol(object::SymbolIndex(index as usize)).ok()?;
+                    if symbol.is_undefined(endian) {
+                        continue;
+                    }
+                    symbol.st_value(endian)
+                };
+                found.insert(base.wrapping_add_signed(row.r_addend(endian)));
+            }
+        }
+        Some(found)
+    }
+
     /// The slots of an x86-64 ELF image that an indirect function's
     /// resolver fills, each with the resolver's address: an `IRELATIVE`
     /// relocation's (its addend), or a slot bound to an `STT_GNU_IFUNC`

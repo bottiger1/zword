@@ -548,3 +548,9 @@ done
 P="-O2 -fno-pic -no-pie -static -nostdlib -g0 -fno-stack-protector -fcf-protection=none -Wl,--build-id=none -Wl,-e,pt_take"
 gcc $P -Wl,--section-start=.pt_fn=0x410050 -o ptr_text_base.elf ptr_text.c
 gcc $P -Wl,--section-start=.pt_fn=0x410080 -o ptr_text_edit.elf ptr_text.c
+# cold_switch.c: a switch whose rare case gcc moves to a part that starts a
+# frame of its own, entered only by the switch's table (stripped and not).
+for e in 1 2; do
+  gcc $F -DEDIT=$e -o cold_switch_${e}_n.so cold_switch.c
+  strip --strip-all -o cold_switch_$e.so cold_switch_${e}_n.so
+done

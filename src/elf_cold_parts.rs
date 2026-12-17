@@ -7,7 +7,10 @@
 //! function's frame ([`crate::unwind_fragments`]: `fragments`,
 //! `cold_parts`). The part is entered
 //! only from its function, by direct jumps: from the function's body or
-//! from one of its landing pads.
+//! from one of its landing pads. A part may also start a frame of its own
+//! (gcc moves a rare case of a function that keeps no frame to a part that
+//! pushes one): such a part is told from a function only by a proven jump
+//! table of its function landing at its start (see [`owners`]).
 //!
 //! The owner of a part is the one function of the unwind table that
 //! enters it: by a direct jump or call of the code its decoding reaches
@@ -64,6 +67,15 @@ pub(crate) struct ColdOwner {
 /// a part entered only through a jump table no proof covers has none.
 /// A row in a section of linker stubs is never a part, and an image whose
 /// section headers cannot be read has no parts proven here.
+///
+/// A row whose unwind rules start a frame of its own is a part too when a
+/// jump table proven from another row's bytes lands at its start, no code
+/// names its start as an address (by an operand relative to the
+/// instruction, or bytes that could encode one), and the loader is never
+/// handed its start ([`Image::elf_x64_loader_addresses`], so only in a
+/// position-independent image): it is then entered only by code that adds
+/// an offset to reach it, as a switch does, and its owner is decided as
+/// any part's is.
 pub(crate) fn owners(image: &Image) -> BTreeMap<u64, ColdOwner> {
     let facts = image.unwind_facts();
     let mut found = BTreeMap::new();
@@ -79,14 +91,12 @@ pub(crate) fn owners(image: &Image) -> BTreeMap<u64, ColdOwner> {
     let mut parts = facts.cold_parts.clone();
     parts.extend(&facts.fragments);
     parts.retain(|start, _| !in_stubs(*start));
-    let parts = &parts;
-    if parts.is_empty() {
+    // Where a row may be a part that its unwind row does not show (see
+    // below), the addresses the loader can be handed.
+    let loader = image.elf_x64_loader_addresses();
+    if parts.is_empty() && loader.is_none() {
         return found;
     }
-    let part_of = |target: u64| {
-        let (&start, &end) = parts.range(..=target).next_back()?;
-        (target < end).then_some(start)
-    };
     let row_of = |target: u64| {
         let (&start, &end) = facts.ranges.range(..=target).next_back()?;
         (target < end).then_some(start)
@@ -106,6 +116,10 @@ pub(crate) fn owners(image: &Image) -> BTreeMap<u64, ColdOwner> {
     }
     let mut switches: BTreeMap<u64, Vec<(u64, Vec<u64>)>> = BTreeMap::new();
     let mut decoded: BTreeMap<u64, (Vec<u64>, Vec<u64>)> = BTreeMap::new();
+    // Row starts a proven jump table of another row lands at, and row
+    // starts any code may take as an address.
+    let mut landed: BTreeSet<u64> = BTreeSet::new();
+    let mut taken: BTreeSet<u64> = BTreeSet::new();
     let mut pending: BTreeSet<u64> = facts.ranges.keys().copied().collect();
     while let Some(start) = pending.pop_first() {
         let end = facts.ranges[&start];
@@ -114,7 +128,12 @@ pub(crate) fn owners(image: &Image) -> BTreeMap<u64, ColdOwner> {
             return found;
         };
         let entries: Vec<u64> = roots.get(&start).into_iter().flatten().copied().collect();
-        let (own, unknown) = row_transfers(&bytes, start, &entries, || {
+        let Transfers {
+            own,
+            unknown,
+            landings,
+            addressed,
+        } = row_transfers(&bytes, start, &entries, || {
             switches
                 .entry(start)
                 .or_insert_with(|| {
@@ -122,6 +141,16 @@ pub(crate) fn owners(image: &Image) -> BTreeMap<u64, ColdOwner> {
                 })
                 .clone()
         });
+        landed.extend(
+            landings
+                .into_iter()
+                .filter(|landing| *landing != start && facts.ranges.contains_key(landing)),
+        );
+        taken.extend(
+            addressed
+                .into_iter()
+                .filter(|address| facts.ranges.contains_key(address)),
+        );
         for &target in &own {
             if let Some(row) = row_of(target)
                 && row != start
@@ -132,6 +161,58 @@ pub(crate) fn owners(image: &Image) -> BTreeMap<u64, ColdOwner> {
         }
         decoded.insert(start, (own, unknown));
     }
+    // The code of the executable sections that no row covers: the
+    // transfers and the addresses any of its bytes could encode.
+    let mut outside = Vec::new();
+    for &(section_start, section_end, _) in &sections {
+        let mut at = section_start;
+        let covered = facts
+            .ranges
+            .range(..section_end)
+            .filter(|(start, end)| **end > section_start && **start < section_end)
+            .map(|(start, end)| ((*start).max(section_start), (*end).min(section_end)));
+        for (start, end) in covered.chain([(section_end, section_end)]) {
+            if start > at {
+                let Some(bytes) = read_range(image, at, start) else {
+                    return found;
+                };
+                outside.extend(every_transfer(&bytes, at, |_| true));
+                taken.extend(
+                    every_address(&bytes, at, |_| true)
+                        .into_iter()
+                        .filter(|address| facts.ranges.contains_key(address)),
+                );
+            }
+            at = at.max(end);
+        }
+    }
+    // A row whose start a proven jump table of another row lands at, which
+    // no code takes as an address and the loader is never handed, is
+    // entered through that table and what else enters it here: it is a
+    // part when all of that is one function. A compiler's switch table
+    // lands only in its own function's code, and gcc moves a rare case to
+    // a part whose unwind row may start a frame of its own (a function
+    // that keeps no frame of its own). The table's offsets are added by
+    // the code that reads it, so the row is told from a function whose
+    // address the data holds only where every such address is written by
+    // a relocation.
+    landed
+        .retain(|start| !parts.contains_key(start) && !in_stubs(*start) && !taken.contains(start));
+    if let Some(loader) = &loader {
+        for start in landed {
+            if !loader.contains(&start) {
+                parts.insert(start, facts.ranges[&start]);
+            }
+        }
+    }
+    let parts = &parts;
+    if parts.is_empty() {
+        return found;
+    }
+    let part_of = |target: u64| {
+        let (&start, &end) = parts.range(..=target).next_back()?;
+        (target < end).then_some(start)
+    };
     // What enters each part: rows (parts among them), or UNKNOWN code.
     let mut sources: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     let mut enter = |from: u64, target: u64| {
@@ -156,25 +237,8 @@ pub(crate) fn owners(image: &Image) -> BTreeMap<u64, ColdOwner> {
             enter(UNKNOWN, target);
         }
     }
-    // The code of the executable sections that no row covers.
-    for &(section_start, section_end, _) in &sections {
-        let mut at = section_start;
-        let covered = facts
-            .ranges
-            .range(..section_end)
-            .filter(|(start, end)| **end > section_start && **start < section_end)
-            .map(|(start, end)| ((*start).max(section_start), (*end).min(section_end)));
-        for (start, end) in covered.chain([(section_end, section_end)]) {
-            if start > at {
-                let Some(bytes) = read_range(image, at, start) else {
-                    return found;
-                };
-                for target in every_transfer(&bytes, at, |_| true) {
-                    enter(UNKNOWN, target);
-                }
-            }
-            at = at.max(end);
-        }
+    for target in outside {
+        enter(UNKNOWN, target);
     }
     // Rows whose landing pads are in a part, or jump into one: the
     // owner's call-site table states the pad, at an instruction boundary.
@@ -294,6 +358,22 @@ fn read_range(image: &Image, start: u64, end: u64) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// What the code of one row reaches (see [`row_transfers`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Transfers {
+    /// The targets of the reached instructions' direct jumps and calls, and
+    /// of the entries of their proven jump tables.
+    own: Vec<u64>,
+    /// The targets bytes no reached instruction covers could encode.
+    unknown: Vec<u64>,
+    /// The targets of the entries of the proven jump tables.
+    landings: Vec<u64>,
+    /// The addresses the reached instructions name relative to their own
+    /// (`lea` and memory operands), and those any byte no reached
+    /// instruction covers could encode so ([`every_address`]).
+    addressed: Vec<u64>,
+}
+
 /// The targets of the direct jumps and calls of the row whose code is
 /// `bytes` at `start`: those of the instructions reached by decoding from
 /// `start` and from the row's other proven entries in `entries` (see
@@ -305,37 +385,63 @@ fn read_range(image: &Image, start: u64, end: u64) -> Option<Vec<u8>> {
 /// which are not the row's: data the code jumps over, or code entered some
 /// way the decoding does not see. When the reached instructions do not hold
 /// together (one is invalid, runs past the row, or overlaps another), none
-/// is the row's and every byte's are the second kind.
+/// is the row's and every byte's are the second kind. With them, the
+/// addresses the code names relative to itself, likewise.
 fn row_transfers(
     bytes: &[u8],
     start: u64,
     entries: &[u64],
     switches: impl FnOnce() -> Vec<(u64, Vec<u64>)>,
-) -> (Vec<u64>, Vec<u64>) {
+) -> Transfers {
     match descend(bytes, start, entries, switches) {
-        Some((own, covered)) => {
-            let unknown = every_transfer(bytes, start, |at| !covered[at]);
-            (own, unknown)
+        Some(Descent {
+            targets,
+            landings,
+            addressed,
+            covered,
+        }) => {
+            let mut addressed = addressed;
+            addressed.extend(every_address(bytes, start, |at| !covered[at]));
+            Transfers {
+                own: targets,
+                unknown: every_transfer(bytes, start, |at| !covered[at]),
+                landings,
+                addressed,
+            }
         }
-        None => (Vec::new(), every_transfer(bytes, start, |_| true)),
+        None => Transfers {
+            unknown: every_transfer(bytes, start, |_| true),
+            addressed: every_address(bytes, start, |_| true),
+            ..Transfers::default()
+        },
     }
 }
 
-/// See [`row_transfers`]: the targets of the reached instructions, and per
-/// byte whether a reached instruction covers it. None when the reached
-/// instructions do not hold together.
+/// See [`row_transfers`]: what the reached instructions give, and per byte
+/// whether a reached instruction covers it.
+struct Descent {
+    targets: Vec<u64>,
+    landings: Vec<u64>,
+    addressed: Vec<u64>,
+    covered: Vec<bool>,
+}
+
+/// See [`row_transfers`]. None when the reached instructions do not hold
+/// together.
 fn descend(
     bytes: &[u8],
     start: u64,
     entries: &[u64],
     switches: impl FnOnce() -> Vec<(u64, Vec<u64>)>,
-) -> Option<(Vec<u64>, Vec<bool>)> {
+) -> Option<Descent> {
     use iced_x86::{Decoder, DecoderOptions, FlowControl};
     let end = start + bytes.len() as u64;
     let mut switches = Some(switches);
     let mut tables: Vec<(u64, Vec<u64>)> = Vec::new();
     let mut reached: BTreeMap<u64, u64> = BTreeMap::new();
     let mut targets = Vec::new();
+    let mut landings = Vec::new();
+    let mut addressed = Vec::new();
     let mut pending = vec![start];
     pending.extend(entries);
     while let Some(at) = pending.pop() {
@@ -349,6 +455,9 @@ fn descend(
             return None;
         }
         reached.insert(at, instruction.next_ip());
+        if instruction.is_ip_rel_memory_operand() {
+            addressed.push(instruction.ip_rel_memory_address());
+        }
         let next = instruction.next_ip();
         let direct = matches!(
             instruction.op0_kind(),
@@ -383,6 +492,7 @@ fn descend(
                 }
                 for (_, entries) in tables.iter().filter(|(jump, _)| *jump == at) {
                     targets.extend(entries);
+                    landings.extend(entries);
                     pending.extend(entries);
                 }
             }
@@ -398,7 +508,30 @@ fn descend(
         covered[(at - start) as usize..(next - start) as usize].fill(true);
         last_end = next;
     }
-    Some((targets, covered))
+    Some(Descent {
+        targets,
+        landings,
+        addressed,
+        covered,
+    })
+}
+
+/// See [`row_transfers`]: every address any four bytes of `bytes` (at
+/// `start`) whose first `consider` admits, by its offset, could name as
+/// the displacement of an operand relative to the instruction's end, which
+/// lies right after them or after an immediate of one, two or four bytes:
+/// more addresses than there are, never fewer.
+fn every_address(bytes: &[u8], start: u64, consider: impl Fn(usize) -> bool) -> Vec<u64> {
+    let mut addresses = Vec::new();
+    for at in (0..bytes.len().saturating_sub(3)).filter(|at| consider(*at)) {
+        let raw: [u8; 4] = bytes[at..at + 4].try_into().expect("four bytes");
+        let displacement = i64::from(i32::from_le_bytes(raw));
+        let after = start + (at + 4) as u64;
+        for immediate in [0u64, 1, 2, 4] {
+            addresses.push((after + immediate).wrapping_add_signed(displacement));
+        }
+    }
+    addresses
 }
 
 /// See [`row_transfers`]: every target any byte of `bytes` (at `start`)
@@ -568,7 +701,7 @@ mod tests {
             0xc3, // ret
             0xe8, 0x00, 0x01, 0x00, 0x00, // never reached: call
         ];
-        let (own, unknown) = row_transfers(&bytes, 0x1000, &[], Vec::new);
+        let Transfers { own, unknown, .. } = row_transfers(&bytes, 0x1000, &[], Vec::new);
         assert_eq!(own, vec![0x1008, 0x101d]);
         assert_eq!(unknown, vec![0x1034, 0x1113]);
     }
@@ -581,11 +714,11 @@ mod tests {
             0xff, 0xe0, // jmp *%rax
             0xeb, 0x10, // jmp .+0x12, a case
         ];
-        let (own, unknown) =
+        let Transfers { own, unknown, .. } =
             row_transfers(&bytes, 0x1000, &[], || vec![(0x1000, vec![0x2000, 0x1002])]);
         assert_eq!(own, vec![0x2000, 0x1002, 0x1014]);
         assert!(unknown.is_empty());
-        let (own, unknown) = row_transfers(&bytes, 0x1000, &[], Vec::new);
+        let Transfers { own, unknown, .. } = row_transfers(&bytes, 0x1000, &[], Vec::new);
         assert!(own.is_empty());
         assert_eq!(unknown, vec![0x1014]);
     }
@@ -598,19 +731,34 @@ mod tests {
             0xc3, // ret
             0xe9, 0x10, 0x00, 0x00, 0x00, // landing pad: jmp .+0x15
         ];
-        let (own, unknown) = row_transfers(&bytes, 0x1000, &[0x1001], Vec::new);
+        let Transfers { own, unknown, .. } = row_transfers(&bytes, 0x1000, &[0x1001], Vec::new);
         assert_eq!(own, vec![0x1016]);
         assert!(unknown.is_empty());
-        let (own, unknown) = row_transfers(&bytes, 0x1000, &[], Vec::new);
+        let Transfers { own, unknown, .. } = row_transfers(&bytes, 0x1000, &[], Vec::new);
         assert!(own.is_empty());
         assert_eq!(unknown, vec![0x1016]);
+    }
+
+    /// The addresses code names relative to itself: exactly those of the
+    /// reached instructions, and any some four other bytes could give.
+    #[test]
+    fn code_names_addresses_relative_to_itself() {
+        let bytes = [
+            0x48, 0x8d, 0x05, 0x10, 0x00, 0x00, 0x00, // lea 0x10(%rip),%rax
+            0xc3, // ret
+            0x48, 0x8d, 0x05, 0x20, 0x00, 0x00, 0x00, // never reached
+        ];
+        let transfers = row_transfers(&bytes, 0x1000, &[], Vec::new);
+        assert!(transfers.addressed.contains(&0x1017));
+        assert!(transfers.addressed.contains(&0x102f));
+        assert!(!transfers.addressed.contains(&0x1027));
     }
 
     /// Reached instructions that overlap: nothing is the row's.
     #[test]
     fn overlapping_instructions_make_every_transfer_unknown() {
         let bytes = [0xeb, 0xff, 0xc0, 0xc3]; // jmp .+1 into itself
-        let (own, unknown) = row_transfers(&bytes, 0x1000, &[], Vec::new);
+        let Transfers { own, unknown, .. } = row_transfers(&bytes, 0x1000, &[], Vec::new);
         assert!(own.is_empty());
         assert_eq!(unknown, vec![0x1001]);
     }

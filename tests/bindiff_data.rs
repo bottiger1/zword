@@ -4279,3 +4279,33 @@ fn classifying_only_what_a_newly_unproven_pair_reaches_gives_every_row_a_full_pa
         }
     }
 }
+
+#[test]
+fn a_part_only_its_switch_table_enters_shows_its_change_on_the_switch() {
+    // cs_pick.cold starts a frame of its own, so its unwind row alone does
+    // not make it a part; only cs_pick's proven table enters it, at its
+    // start. The edit changes only the part's code: the change is
+    // cs_pick's, stripped or not, and the part has no row of its own.
+    let names = symbols(&fixture("cold_switch_1_n.so"));
+    for suffix in ["", "_n"] {
+        let scratch = Scratch::new(&format!("bindiff-data-cold-switch{suffix}"));
+        let store = scratch.0.join("store");
+        let (one, two) = (
+            fixture(&format!("cold_switch_1{suffix}.so")),
+            fixture(&format!("cold_switch_2{suffix}.so")),
+        );
+        let changed = rows(&store, &one, &two, "changed", &[], &names);
+        assert!(
+            changed
+                .get("cs_pick")
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "cold_part"))
+                && !changed.contains_key("cs_pick.cold"),
+            "{suffix}: {changed:?}"
+        );
+        let identical = rows(&store, &one, &two, "identical", &[], &names);
+        assert!(
+            !identical.contains_key("cs_pick") && !identical.contains_key("cs_pick.cold"),
+            "{suffix}: {identical:?}"
+        );
+    }
+}
