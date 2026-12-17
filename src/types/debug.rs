@@ -615,6 +615,12 @@ fn convert(
         if function.params_unpaired {
             value["params_unpaired"] = json!(true);
         }
+        if let Some(records) = function.param_records {
+            value["param_records"] = json!({
+                "records": records,
+                "parameters": function.signature.params.len(),
+            });
+        }
         if let Some(params) = value["params"].as_array_mut() {
             for (row, param) in params.iter_mut().zip(&function.params) {
                 let location = location_json(&param.location);
@@ -1330,6 +1336,7 @@ mod fold_tests {
             external: true,
             clone: false,
             params_unpaired: false,
+            param_records: None,
         };
         let info = DebugInfo {
             format: "pdb",
@@ -1358,6 +1365,76 @@ mod fold_tests {
             .collect();
         assert_eq!(signatures.len(), 1);
         assert!(signatures[0]["folds_unseen"].is_null(), "{}", signatures[0]);
+        // Records as many as the parameters: no count is written.
+        assert!(
+            signatures[0]["param_records"].is_null(),
+            "{}",
+            signatures[0]
+        );
+    }
+
+    /// Parameter records fewer than the prototype's parameters, paired by
+    /// proof: the entry still says how many records named how many
+    /// parameters.
+    #[test]
+    fn a_signature_says_how_many_parameter_records_it_had_where_they_differ() {
+        let int = Ty::Base {
+            name: "int".into(),
+            size: 4,
+            encoding: crate::types::model::Encoding::Signed,
+        };
+        let function = Function {
+            name: "f".into(),
+            linkage_name: None,
+            low: 0x1000,
+            high: Some(0x1010),
+            signature: Signature {
+                ret: Some(int.clone()),
+                params: vec![
+                    ("a".into(), int.clone()),
+                    (String::new(), int.clone()),
+                    ("c".into(), int),
+                ],
+                ..Default::default()
+            },
+            params: Vec::new(),
+            locals: Vec::new(),
+            external: true,
+            clone: false,
+            params_unpaired: false,
+            param_records: Some(2),
+        };
+        let info = DebugInfo {
+            format: "pdb",
+            functions: vec![function],
+            ..Default::default()
+        };
+        let set = annotations::AnnotationSet::default();
+        let import = convert(
+            &info,
+            &Abi::WIN64,
+            &"c".repeat(16),
+            &set,
+            false,
+            false,
+            false,
+        );
+        let value = import
+            .edits
+            .iter()
+            .find_map(|edit| match edit {
+                Edit::Set { kind, value, .. } if kind == store::SIGNATURE => {
+                    Some(store::unpack(value).into_owned())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            value["param_records"],
+            json!({"records": 2, "parameters": 3}),
+            "{value}"
+        );
+        assert!(value["params_unpaired"].is_null(), "{value}");
     }
 }
 

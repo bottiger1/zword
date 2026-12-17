@@ -456,6 +456,8 @@ fn row(
                     "slots",
                     "linkage_name",
                     "debug_file",
+                    "params_unpaired",
+                    "param_records",
                 ] {
                     if !value[field].is_null() {
                         out[field] = value[field].clone();

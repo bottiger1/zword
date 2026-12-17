@@ -1254,6 +1254,30 @@ fn parameter_records_out_of_order_name_the_positions_they_are_proven_for() {
     );
     assert!(header.contains("rcx") && header.contains("r8"), "{header}");
     assert!(!shown.contains("unused"), "{shown}");
+    // Its entry says so; records as many as the parameters give no count.
+    let row = |name: &str| {
+        run(
+            &store,
+            &[
+                "types",
+                &id,
+                "--kind",
+                "signature",
+                "--name",
+                name,
+                "--full",
+            ],
+        )["rows"][0]
+            .clone()
+    };
+    let same = row("dead_same");
+    assert_eq!(same["params_unpaired"], true, "{same}");
+    assert!(same["param_records"].is_null(), "{same}");
+    let first = row("dead_first");
+    assert!(
+        first["params_unpaired"].is_null() && first["param_records"].is_null(),
+        "{first}"
+    );
     // The calls set two of the three registers: no name of the prototype's.
     let (_, calls) = text("use_middle");
     assert!(calls.contains("dead_middle("), "{calls}");

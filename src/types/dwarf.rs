@@ -3009,6 +3009,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 external: f.external || ci.external,
                 clone: f.clone,
                 params_unpaired: false,
+                param_records: None,
             });
             out_funcs_hits.push(self.decl_hits.split_off(mark));
         }

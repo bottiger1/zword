@@ -402,6 +402,11 @@ pub struct Function {
     /// not come in order): the prototype's names and types are not known
     /// to be its registers'.
     pub params_unpaired: bool,
+    /// The parameter records a debug file lists where their count is not
+    /// the prototype's (a PDB of link-time code generation): the records
+    /// paired by proof, or none (`params_unpaired`), name fewer or more
+    /// than its parameters.
+    pub param_records: Option<usize>,
 }
 
 /// A global variable at a fixed address.

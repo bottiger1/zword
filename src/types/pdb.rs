@@ -2023,6 +2023,9 @@ impl<'a> Ctx<'a> {
                 } else {
                     pair_params(&positions, &records, registers, self.ltcg)
                 };
+                if params.len() + skip != n {
+                    func.param_records = Some(params.len());
+                }
                 match paired {
                     Some(at) => {
                         let mut aligned: Vec<Option<Variable>> = vec![None; n];
@@ -2225,6 +2228,7 @@ impl<'a> Ctx<'a> {
                             external,
                             clone: false,
                             params_unpaired: false,
+                            param_records: None,
                         },
                         sig_known,
                         frame_flags: None,
