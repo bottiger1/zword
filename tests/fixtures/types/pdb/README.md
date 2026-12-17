@@ -87,3 +87,18 @@ llvm-pdbutil-18 dump -summary -types -symbols -modules -globals -publics -sectio
   enum with an `unsigned char` base, references (lvalue `&`, rvalue `&&`,
   reference to pointer), a namespace, unique (decorated) names, and public
   symbols (`S_PUB32`) that give the mangled linkage names.
+
+## MSVC: `icf.dll`, `icf.pdb`
+
+Built from `icf.c` with MSVC 19.50 (`cl` 19.50.35741, `link` 14.50, run
+under Wine), in a directory named `/zword/fixtures/pdb`:
+
+```sh
+cl /nologo /c /O2 /Zi /GS- icf.c /Foicf.obj
+link /nologo /DLL /DEBUG /OPT:REF /OPT:ICF /NODEFAULTLIB /ENTRY:icf_entry icf.obj /OUT:icf.dll /PDB:icf.pdb
+```
+
+`/OPT:ICF` folds each pair of identical functions (`fold_aN`, `fold_bN`, N
+from 0 to 11) to one address: the DLL exports 24 names at 12 addresses,
+and the PDB lists all 24 functions. The PDB's build records name the
+compiler and include directories of the build host's Wine prefix.

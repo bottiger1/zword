@@ -93,6 +93,21 @@ fn admit_section(
 /// Bytes of edits one import writes (the annotation revision bound is 64
 /// MiB; the rest is framing).
 const MAX_IMPORT_BYTES: usize = 56 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: an import size bound of their own, for this thread.
+    static TEST_IMPORT_BOUND: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The bytes one import stores at most: [`MAX_IMPORT_BYTES`].
+fn import_bound() -> usize {
+    #[cfg(test)]
+    if let Some(bound) = TEST_IMPORT_BOUND.with(std::cell::Cell::get) {
+        return bound;
+    }
+    MAX_IMPORT_BYTES
+}
 /// Value bytes of one entry before it is slimmed.
 const SLIM_VALUE_BYTES: usize = annotations::MAX_VALUE_BYTES - 1024;
 /// Serialized bytes of one part of a long enum's enumerators: half an
@@ -423,9 +438,76 @@ struct Import {
     dropped: Vec<String>,
     dropped_count: usize,
     truncated: bool,
+    /// The bytes the import stores at most ([`MAX_IMPORT_BYTES`]).
+    bound: usize,
+    /// Past the bound: the keys of the entries refused, of each kind. A key
+    /// another entry wrote (functions folded to one address, a type listed
+    /// twice) is not counted as not stored: [`Import::not_stored`].
+    refused: Vec<(&'static str, String)>,
 }
 
 impl Import {
+    /// Notes an entry of `kind` at `key` the bound left out.
+    fn refuse(&mut self, kind: &'static str, key: &str) {
+        self.refused.push((kind, key.to_owned()));
+    }
+
+    /// The keys of each kind the bound left out that no entry of the import
+    /// wrote, each counted once.
+    fn not_stored(&self) -> std::collections::BTreeMap<&'static str, usize> {
+        let written: std::collections::HashSet<(&str, &str)> = self
+            .edits
+            .iter()
+            .filter_map(|edit| match edit {
+                Edit::Set { kind, key, .. } => Some((kind.as_str(), key.as_str())),
+                _ => None,
+            })
+            .collect();
+        let absent: std::collections::BTreeSet<(&'static str, &str)> = self
+            .refused
+            .iter()
+            .map(|(kind, key)| (*kind, key.as_str()))
+            .filter(|at| !written.contains(at))
+            .collect();
+        let mut counts = std::collections::BTreeMap::new();
+        for (kind, _) in absent {
+            *counts.entry(kind).or_default() += 1;
+        }
+        counts
+    }
+
+    /// What the bound left out, per kind (`typedef: 939`), and a line
+    /// saying so; None when the import is whole.
+    fn truncation(&self) -> Option<(Value, String)> {
+        if !self.truncated {
+            return None;
+        }
+        let not_stored = self.not_stored();
+        let kinds: serde_json::Map<String, Value> = not_stored
+            .iter()
+            .map(|(kind, count)| (kind.trim_start_matches("type.").to_owned(), json!(count)))
+            .collect();
+        let listed: Vec<String> = not_stored
+            .iter()
+            .map(|(kind, count)| format!("{count} {}", kind.trim_start_matches("type.")))
+            .collect();
+        let line = if listed.is_empty() {
+            format!(
+                "The import reached its size bound ({} bytes); each entry past it has its key \
+                 stored by another entry (functions folded to one address, a definition listed \
+                 twice).",
+                self.bound
+            )
+        } else {
+            format!(
+                "The import reached its size bound ({} bytes); not stored: {}.",
+                self.bound,
+                listed.join(", ")
+            )
+        };
+        Some((Value::Object(kinds), line))
+    }
+
     fn push(&mut self, kind: &'static str, key: String, value: Value) -> bool {
         // Measured as stored: packing quotes the inner text again.
         let measure = |value: &Value| serde_json::to_vec(value).map_or(usize::MAX, |b| b.len());
@@ -453,8 +535,9 @@ impl Import {
             }
             return true;
         }
-        if self.bytes + size + key.len() > MAX_IMPORT_BYTES {
+        if self.truncated || self.bytes + size + key.len() > self.bound {
             self.truncated = true;
+            self.refuse(kind, &key);
             return false;
         }
         self.bytes += size + key.len() + 64;
@@ -568,6 +651,31 @@ fn convert(
     forced: bool,
     types_only: bool,
 ) -> Import {
+    convert_bounded(
+        info,
+        abi,
+        debug_file,
+        set,
+        replace,
+        forced,
+        types_only,
+        import_bound(),
+    )
+}
+
+/// [`convert`], storing at most `bound` bytes; past it, what is left is
+/// counted per kind, not stored.
+#[allow(clippy::too_many_arguments)]
+fn convert_bounded(
+    info: &DebugInfo,
+    abi: &Abi,
+    debug_file: &str,
+    set: &annotations::AnnotationSet,
+    replace: bool,
+    forced: bool,
+    types_only: bool,
+    bound: usize,
+) -> Import {
     let resolver = DebugResolver {
         defs: info
             .types
@@ -585,6 +693,8 @@ fn convert(
         dropped: Vec::new(),
         dropped_count: 0,
         truncated: false,
+        bound,
+        refused: Vec::new(),
     };
     // Declared and imported entries are kept unless the caller replaces
     // them. A forced import (a file that did not match the binary) also
@@ -651,13 +761,14 @@ fn convert(
             .push(function.signature.ret());
     }
     for function in functions {
-        if import.truncated {
-            break;
-        }
         let key = address_key(function.low);
         let kept = keep(store::SIGNATURE, &key);
         if kept != Keep::Write {
             skip(&mut import, kept);
+            continue;
+        }
+        if import.truncated {
+            import.refuse(store::SIGNATURE, &key);
             continue;
         }
         let mut value =
@@ -747,18 +858,17 @@ fn convert(
         if !function.locals.is_empty() {
             value["locals_count"] = json!(function.locals.len());
         }
-        if !import.push(store::SIGNATURE, key, value) {
-            break;
-        }
+        import.push(store::SIGNATURE, key, value);
     }
     for global in globals {
-        if import.truncated {
-            break;
-        }
         let key = address_key(global.address);
         let kept = keep(store::GLOBAL, &key);
         if kept != Keep::Write {
             skip(&mut import, kept);
+            continue;
+        }
+        if import.truncated {
+            import.refuse(store::GLOBAL, &key);
             continue;
         }
         let mut value = json!({
@@ -775,20 +885,19 @@ fn convert(
             value["linkage_name"] = json!(linkage);
         }
         mark(&mut value);
-        if !import.push(store::GLOBAL, key, value) {
-            break;
-        }
+        import.push(store::GLOBAL, key, value);
     }
     // Types last: when the import reaches its bound, functions and globals
     // (names and prototypes) are what an agent needs first.
     for def in &info.types {
-        if import.truncated {
-            break;
-        }
         let kind = store::def_kind_name(def.kind);
         let kept = keep(kind, &def.name);
         if kept != Keep::Write {
             skip(&mut import, kept);
+            continue;
+        }
+        if import.truncated {
+            import.refuse(kind, &def.name);
             continue;
         }
         let mut value =
@@ -805,29 +914,31 @@ fn convert(
             Vec::new()
         };
         let dropped = import.dropped_count;
-        if !import.push(kind, def.name.clone(), value) {
-            break;
+        let stored = import.push(kind, def.name.clone(), value);
+        // Too large to store: listed as a problem; its parts with it.
+        if import.dropped_count != dropped {
+            continue;
         }
-        // Parts only with their enum's entry.
-        let parts = if import.dropped_count == dropped {
-            parts
-        } else {
-            Vec::new()
-        };
-        let written = import.dropped_count == dropped;
+        // Parts only with their enum's entry: the bound left the enum out,
+        // so its parts are not stored either.
+        if !stored {
+            for part in 1..=parts.len() as u64 {
+                import.refuse(store::ENUM_PART, &store::enum_part_key(&def.name, part));
+            }
+            continue;
+        }
+        // Past the bound, the parts left are counted.
         let count = parts.len() as u64;
         for (part, value) in (1u64..).zip(parts) {
-            if !import.push(
+            import.push(
                 store::ENUM_PART,
                 store::enum_part_key(&def.name, part),
                 value,
-            ) {
-                break;
-            }
+            );
         }
         // The parts of an earlier, longer enum of the name past this
         // one's: no entry counts them any more.
-        if def.kind == DefKind::Enum && written {
+        if def.kind == DefKind::Enum {
             for key in store::enum_part_keys(set, &def.name, count + 1) {
                 import.edits.push(Edit::remove(store::ENUM_PART, key));
             }
@@ -1092,9 +1203,13 @@ pub fn load_debug_info_with_display(
         forced,
         request.types_only,
     );
+    let truncation = import.truncation();
     let mut problems: Vec<String> = extra_problems;
     // Entries not stored come first: they are cut from the shown list
     // last.
+    if let Some((_, line)) = &truncation {
+        problems.push(line.clone());
+    }
     problems.extend(import.dropped.iter().cloned());
     problems.extend(info.problems.iter().cloned());
     problems.truncate(MAX_SHOWN_PROBLEMS);
@@ -1135,9 +1250,14 @@ pub fn load_debug_info_with_display(
         "types_only": types_only,
         "counts": counts,
         "partial": partial,
-        "problem_count": info.problem_count + import.dropped_count,
+        "problem_count": info.problem_count + import.dropped_count + usize::from(truncation.is_some()),
         "problems": problems,
     });
+    // Kept with the record: a later lookup that finds nothing says what the
+    // bound left out (store::partial_imports).
+    if let Some((kinds, _)) = &truncation {
+        file_entry["not_stored"] = kinds.clone();
+    }
     let imported: serde_json::Map<String, Value> = import
         .counts
         .iter()
@@ -1170,9 +1290,9 @@ pub fn load_debug_info_with_display(
     if import.slimmed > 0 {
         answer["slimmed"] = json!(import.slimmed);
     }
-    if import.truncated {
-        answer["truncated"] =
-            json!("The import reached its size bound; the remaining items were not stored.");
+    if let Some((kinds, line)) = truncation {
+        answer["truncated"] = json!(line);
+        answer["not_stored"] = kinds;
     }
     if request.types_only {
         answer["types_only"] = json!(
@@ -1358,6 +1478,416 @@ mod section_budget_tests {
 
     /// T2: a forced import marks every entry it writes and leaves the
     /// entries of a matched debug file in place.
+    #[test]
+    fn an_import_past_its_bound_counts_what_it_did_not_store() {
+        use crate::types::model::{Abi, DefKind, Function, Global, Signature, Ty, TypeDef};
+        let int = Ty::Base {
+            name: "int".into(),
+            size: 4,
+            encoding: crate::types::model::Encoding::Signed,
+        };
+        let function = |at: u64| Function {
+            name: format!("f_{at:x}"),
+            linkage_name: None,
+            low: at,
+            high: Some(at + 0x10),
+            signature: Signature {
+                ret: Some(int.clone()),
+                ..Default::default()
+            },
+            params: Vec::new(),
+            locals: Vec::new(),
+            external: true,
+            clone: false,
+            params_unpaired: false,
+            param_records: None,
+        };
+        let global = |at: u64| Global {
+            name: format!("g_{at:x}"),
+            linkage_name: None,
+            address: at,
+            ty: int.clone(),
+        };
+        let typedef = |name: &str| {
+            let mut def = TypeDef::new(DefKind::Typedef, name);
+            def.target = Some(int.clone());
+            def
+        };
+        let info = DebugInfo {
+            functions: vec![function(0x1000), function(0x2000), function(0x3000)],
+            globals: vec![global(0x8000), global(0x8008)],
+            types: vec![
+                typedef("t_one"),
+                typedef("t_two"),
+                TypeDef::new(DefKind::Struct, "s_one"),
+            ],
+            ..Default::default()
+        };
+        let debug_file = "d".repeat(16);
+        let mut set = annotations::AnnotationSet::default();
+        let whole = convert(
+            &info,
+            &Abi::SYSV_X86_64,
+            &debug_file,
+            &set,
+            false,
+            false,
+            false,
+        );
+        assert!(whole.truncation().is_none());
+        assert!(whole.not_stored().is_empty());
+        assert_eq!(whole.edits.len(), 8);
+        // A bound the first entry fills: the rest is counted per kind,
+        // none of it stored.
+        let Edit::Set { key, value, .. } = &whole.edits[0] else {
+            panic!("{:?}", whole.edits[0]);
+        };
+        let one = serde_json::to_vec(value).unwrap().len() + key.len() + 64;
+        let cut = convert_bounded(
+            &info,
+            &Abi::SYSV_X86_64,
+            &debug_file,
+            &set,
+            false,
+            false,
+            false,
+            one,
+        );
+        assert_eq!(cut.edits.len(), 1);
+        let (kinds, line) = cut.truncation().unwrap();
+        assert_eq!(
+            kinds,
+            json!({"function_signature": 2, "global": 2, "typedef": 2, "struct": 1})
+        );
+        assert!(
+            line.contains("not stored: ")
+                && line.contains("2 function_signature")
+                && line.contains("2 typedef")
+                && line.contains("1 struct"),
+            "{line}"
+        );
+        // An entry a user declared is kept, not counted as left out.
+        set.insert_for_tests(
+            store::TYPEDEF,
+            "t_two",
+            annotations::Entry {
+                value: json!({"source": "declared", "target": "int"}),
+                by: annotations::Source::Agent,
+                author: None,
+                time_ms: 0,
+                revision: 1,
+            },
+        );
+        let cut = convert_bounded(
+            &info,
+            &Abi::SYSV_X86_64,
+            &debug_file,
+            &set,
+            false,
+            false,
+            false,
+            1,
+        );
+        assert!(cut.edits.is_empty());
+        assert_eq!(cut.skipped_declared, 1);
+        assert_eq!(
+            cut.truncation().unwrap().0,
+            json!({"function_signature": 3, "global": 2, "typedef": 1, "struct": 1})
+        );
+    }
+
+    /// An enum too long for one entry goes in parts. Past the bound, the
+    /// parts of an enum left out are counted with it, and the parts of a
+    /// stored enum the bound cut are counted alone; an earlier, longer enum
+    /// of the name loses the parts past this one's only where this one is
+    /// stored.
+    #[test]
+    fn the_parts_of_an_enum_past_the_bound_are_counted_as_not_stored() {
+        use crate::types::model::{Abi, DefKind, TypeDef};
+        let mut def = TypeDef::new(DefKind::Enum, "e_long");
+        def.size = Some(4);
+        def.enumerators = (0..4000)
+            .map(|i| (format!("e_long_enumerator_with_a_long_name_{i:05}"), i))
+            .collect();
+        let info = DebugInfo {
+            types: vec![def],
+            ..Default::default()
+        };
+        let debug_file = "d".repeat(16);
+        let mut set = annotations::AnnotationSet::default();
+        let bounded = |set: &annotations::AnnotationSet, bound: usize| {
+            convert_bounded(
+                &info,
+                &Abi::SYSV_X86_64,
+                &debug_file,
+                set,
+                false,
+                false,
+                false,
+                bound,
+            )
+        };
+        let whole = bounded(&set, usize::MAX);
+        assert!(whole.truncation().is_none());
+        let parts = whole
+            .edits
+            .iter()
+            .filter(|edit| matches!(edit, Edit::Set { kind, .. } if *kind == store::ENUM_PART))
+            .count();
+        assert!(parts >= 2, "{parts}");
+        assert_eq!(whole.edits.len(), parts + 1);
+        // An earlier enum of the name, with a part past this one's.
+        let stale = store::enum_part_key("e_long", parts as u64 + 1);
+        set.insert_for_tests(
+            store::ENUM_PART,
+            &stale,
+            annotations::Entry {
+                value: json!({"source": store::DEBUG_INFO, "enumerators": []}),
+                by: annotations::Source::Agent,
+                author: None,
+                time_ms: 0,
+                revision: 1,
+            },
+        );
+        let removes = |import: &Import| -> Vec<String> {
+            import
+                .edits
+                .iter()
+                .filter_map(|edit| match edit {
+                    Edit::Remove { key, .. } => Some(key.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(removes(&bounded(&set, usize::MAX)), vec![stale.clone()]);
+        // The enum left out: it and its parts are counted, and the earlier
+        // enum keeps its parts.
+        let cut = bounded(&set, 1);
+        assert!(cut.edits.is_empty(), "{:?}", cut.edits.len());
+        assert_eq!(
+            cut.truncation().unwrap().0,
+            json!({"enum": 1, "enum_part": parts})
+        );
+        // The enum stored, its parts not: the parts alone are counted, and
+        // the earlier enum's part past them goes.
+        let Edit::Set { key, value, .. } = &whole.edits[0] else {
+            panic!("{:?}", whole.edits[0]);
+        };
+        let one = serde_json::to_vec(value).unwrap().len() + key.len() + 64;
+        let cut = bounded(&set, one);
+        assert_eq!(cut.truncation().unwrap().0, json!({"enum_part": parts}));
+        assert_eq!(removes(&cut), vec![stale]);
+    }
+
+    /// icf.dll (MSVC /O2 /Zi, /OPT:ICF): twelve pairs of identical
+    /// functions, each pair folded to one address; the PDB lists all 24.
+    /// Past the bound, a function whose address another of its pair stored
+    /// is not counted as not stored: what is counted is the addresses with
+    /// no signature.
+    #[test]
+    fn an_import_past_its_bound_counts_keys_left_without_an_entry() {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/types/pdb/icf.pdb"),
+        )
+        .unwrap();
+        let info = pdb::read(&bytes, None, pdb::Machine::X64, &DebugLimits::default());
+        let folded = info
+            .functions
+            .iter()
+            .filter(|f| f.name.starts_with("fold_"))
+            .count();
+        let addresses: std::collections::BTreeSet<String> =
+            info.functions.iter().map(|f| address_key(f.low)).collect();
+        assert_eq!(folded, 24);
+        assert_eq!(addresses.len(), 13, "{addresses:?}");
+        let set = annotations::AnnotationSet::default();
+        let debug_file = "d".repeat(16);
+        let whole = convert(&info, &Abi::WIN64, &debug_file, &set, false, false, false);
+        assert!(whole.truncation().is_none());
+        // A bound half the signatures fill.
+        let sizes: Vec<usize> = whole
+            .edits
+            .iter()
+            .map(|edit| match edit {
+                Edit::Set { key, value, .. } => {
+                    serde_json::to_vec(value).unwrap().len() + key.len() + 64
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let bound: usize = sizes[..sizes.len() / 4].iter().sum();
+        let cut = convert_bounded(
+            &info,
+            &Abi::WIN64,
+            &debug_file,
+            &set,
+            false,
+            false,
+            false,
+            bound,
+        );
+        let stored: std::collections::BTreeSet<&str> = cut
+            .edits
+            .iter()
+            .filter_map(|edit| match edit {
+                Edit::Set { kind, key, .. } if kind == store::SIGNATURE => Some(key.as_str()),
+                _ => None,
+            })
+            .collect();
+        let absent = addresses
+            .iter()
+            .filter(|key| !stored.contains(key.as_str()))
+            .count();
+        let refused = info.functions.len()
+            - cut
+                .edits
+                .iter()
+                .filter(|edit| matches!(edit, Edit::Set { kind, .. } if kind == store::SIGNATURE))
+                .count();
+        assert!(absent > 0 && refused > absent, "{absent} {refused}");
+        let (kinds, line) = cut.truncation().unwrap();
+        assert_eq!(kinds["function_signature"], absent, "{line}");
+        assert!(
+            line.contains(&format!("not stored: {absent} function_signature")),
+            "{line}"
+        );
+        // Counter-case, folds made by hand: two functions at 0x1000, then
+        // one at 0x2000, under a bound the first fills. The second at
+        // 0x1000 is refused, but its address has a signature: one
+        // address is not stored, not two entries.
+        let one = |name: &str, at: u64| {
+            let mut function = info.functions[0].clone();
+            function.name = name.to_owned();
+            function.low = at;
+            function
+        };
+        let hand = DebugInfo {
+            functions: vec![one("p", 0x1000), one("q", 0x1000), one("r", 0x2000)],
+            ..Default::default()
+        };
+        let first = convert(&hand, &Abi::WIN64, &debug_file, &set, false, false, false);
+        let Edit::Set { key, value, .. } = &first.edits[0] else {
+            panic!("{:?}", first.edits[0]);
+        };
+        let bound = serde_json::to_vec(value).unwrap().len() + key.len() + 64;
+        let cut = convert_bounded(
+            &hand,
+            &Abi::WIN64,
+            &debug_file,
+            &set,
+            false,
+            false,
+            false,
+            bound,
+        );
+        assert_eq!(cut.edits.len(), 1);
+        assert_eq!(
+            cut.truncation().unwrap().0,
+            json!({"function_signature": 1})
+        );
+    }
+
+    /// A lookup that finds nothing in a store whose debug-file import was
+    /// cut (c_gcc_dwarf4_O0.elf, GCC, under a bound of 1 byte) says which
+    /// import, and what it did not store of the kinds asked; after a whole
+    /// import it does not.
+    #[test]
+    fn a_lookup_that_finds_nothing_names_the_import_the_bound_cut() {
+        use crate::{annotations::Source, lookup, strings::fixtures::Scratch};
+        let elf = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/types/dwarf/c_gcc_dwarf4_O0.elf");
+        for bound in [Some(1), None] {
+            let scratch = Scratch::new("debug-cut-lookup");
+            let root = scratch.0.join("store");
+            let snapshot = crate::store::snapshot_input(&elf, &root, 1 << 24).unwrap();
+            let open = || {
+                let image = lookup::open_image_in_store(&root, &snapshot.binary_id)?;
+                Ok((snapshot.path.clone(), image))
+            };
+            let session = Session::new(&root, &snapshot.binary_id, &open);
+            let writer = Writer {
+                by: Source::Agent,
+                author: None,
+                expected_revision: None,
+            };
+            TEST_IMPORT_BOUND.with(|cell| cell.set(bound));
+            let loaded = load_debug_info(
+                &session,
+                &Load {
+                    path: None,
+                    force: false,
+                    replace: false,
+                    dry_run: false,
+                    types_only: false,
+                },
+                &writer,
+            );
+            TEST_IMPORT_BOUND.with(|cell| cell.set(None));
+            let loaded = loaded.unwrap();
+            let look = |kind: Option<&str>, name: &str| {
+                tools::list(
+                    &root,
+                    &snapshot.binary_id,
+                    &tools::Listing {
+                        name: Some(name.to_owned()),
+                        kind: kind.map(str::to_owned),
+                        limit: 50,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            };
+            let notes = |answer: &Value| -> Vec<String> {
+                answer["partial_imports"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|line| line.as_str().map(str::to_owned))
+                    .collect()
+            };
+            if bound.is_some() {
+                assert_eq!(loaded["status"], "partial", "{loaded}");
+                let cut_structs = loaded["debug_file"]["not_stored"]["struct"]
+                    .as_u64()
+                    .unwrap_or(0);
+                assert!(cut_structs >= 2, "{loaded}");
+                let node = look(Some("struct"), "node");
+                assert_eq!(node["status"], "not_found", "{node}");
+                let lines = notes(&node);
+                assert_eq!(lines.len(), 1, "{node}");
+                assert!(
+                    lines[0].contains("cut at its size bound")
+                        && lines[0].contains(&format!("{cut_structs} struct"))
+                        && !lines[0].contains("function_signature"),
+                    "{}",
+                    lines[0]
+                );
+                // Per kind: a signature lookup names the signatures.
+                let helper = look(Some("signature"), "helper");
+                assert_eq!(helper["status"], "not_found", "{helper}");
+                let lines = notes(&helper);
+                assert!(
+                    lines.len() == 1
+                        && lines[0].contains("function_signature")
+                        && !lines[0].contains(" struct"),
+                    "{helper}"
+                );
+            } else {
+                // Counter-case: whole, the type is found, with no note,
+                // and a name the file lacks is not said to be cut.
+                let node = look(Some("struct"), "node");
+                assert_eq!(node["status"], "complete", "{node}");
+                assert!(node.get("partial_imports").is_none(), "{node}");
+                let none = look(Some("struct"), "no_such_struct");
+                assert_eq!(none["status"], "not_found", "{none}");
+                assert!(
+                    notes(&none).iter().all(|line| !line.contains("size bound")),
+                    "{none}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_forced_import_is_marked_and_keeps_matched_entries() {
         use crate::types::model::{Abi, DefKind, TypeDef};

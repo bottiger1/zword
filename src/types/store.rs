@@ -255,6 +255,54 @@ pub fn folds_unseen(set: &AnnotationSet, value: &Value) -> bool {
         })
 }
 
+/// For a lookup that found nothing: a line for each debug file whose import
+/// the set records as partial, so what was asked is not read as absent from
+/// the file. Where the import reached its size bound, the line gives the
+/// entries it did not store of the kinds asked (`kinds`, store names); a
+/// record whose one problem is that bound, which left out none of the kinds
+/// asked, gives no line.
+pub fn partial_imports(set: &AnnotationSet, kinds: &[&str]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (sha256, file) in set.kind(DEBUG_FILE) {
+        if file.value["partial"] != true {
+            continue;
+        }
+        let path = file.value["path"].as_str().unwrap_or("?");
+        let reference = sha256.get(..16).unwrap_or(sha256);
+        let cut: Vec<String> = file.value["not_stored"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(kind, _)| {
+                kinds
+                    .iter()
+                    .any(|asked| asked.strip_prefix("type.").unwrap_or(asked) == kind.as_str())
+            })
+            .filter_map(|(kind, count)| Some(format!("{} {kind}", count.as_u64()?)))
+            .collect();
+        let counted = file.value["not_stored"].is_object();
+        let problems = file.value["problem_count"].as_u64().unwrap_or(0);
+        if cut.is_empty() && counted && problems <= 1 {
+            continue;
+        }
+        lines.push(if cut.is_empty() {
+            format!(
+                "The import of debug file {path} ({reference}) was partial ({} problems; \
+                 types --kind debug_file --full lists them): what was asked may be in the \
+                 file and not stored.",
+                problems
+            )
+        } else {
+            format!(
+                "The import of debug file {path} ({reference}) was cut at its size bound; \
+                 not stored: {}. What was asked may be one of them.",
+                cut.join(", ")
+            )
+        });
+    }
+    lines
+}
+
 /// Whether `value` names, by its 16-digit reference, a debug file the set
 /// records (keyed by the file's whole SHA-256).
 fn records_debug_file(set: &AnnotationSet, value: &Value) -> bool {
@@ -1128,6 +1176,54 @@ pub fn layout_rows(def: &TypeDef, abi: &Abi, resolver: &dyn Resolver) -> Vec<Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lookup that found nothing: the partial imports it names, per kind.
+    #[test]
+    fn partial_imports_name_the_cut_of_the_kinds_asked() {
+        let mut set = AnnotationSet::default();
+        let cut = "c".repeat(64);
+        set.insert_for_tests(
+            DEBUG_FILE,
+            &cut,
+            entry(
+                json!({"path": "cut.pdb", "partial": true, "problem_count": 1,
+                "not_stored": {"global": 1, "struct": 4}}),
+            ),
+        );
+        let lines = partial_imports(&set, &[STRUCT]);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("cut.pdb (cccccccccccccccc)")
+                && lines[0].contains("not stored: 4 struct.")
+                && !lines[0].contains("global"),
+            "{}",
+            lines[0]
+        );
+        // The bound left out no signature, and it is the one problem.
+        assert!(partial_imports(&set, &[SIGNATURE]).is_empty());
+        // Partial otherwise too, or partial with no counts (written
+        // before they were kept): said without counts.
+        let other = "e".repeat(64);
+        set.insert_for_tests(
+            DEBUG_FILE,
+            &other,
+            entry(json!({"path": "old.so", "partial": true, "problem_count": 3})),
+        );
+        let lines = partial_imports(&set, &[SIGNATURE]);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("old.so") && lines[0].contains("3 problems"),
+            "{lines:?}"
+        );
+        // A whole import is not named.
+        let whole = "f".repeat(64);
+        set.insert_for_tests(
+            DEBUG_FILE,
+            &whole,
+            entry(json!({"path": "whole.so", "partial": false, "problem_count": 0})),
+        );
+        assert_eq!(partial_imports(&set, &[SIGNATURE]).len(), 1);
+    }
 
     #[test]
     fn types_round_trip_through_json() {

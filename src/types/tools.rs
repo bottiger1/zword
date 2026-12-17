@@ -630,6 +630,11 @@ pub fn list(root: &Path, binary_id: &str, listing: &Listing) -> Result<Value> {
                 }
             }
         }
+        // Not found is not absent from a debug file whose import was cut.
+        let partial = store::partial_imports(&set, &kinds);
+        if answer["total"] == 0 && !partial.is_empty() {
+            answer["partial_imports"] = json!(partial);
+        }
     }
     Ok(answer)
 }
