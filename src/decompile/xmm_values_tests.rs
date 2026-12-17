@@ -291,13 +291,14 @@ fn a_floating_point_return_is_shown_with_the_lane_its_writer_gives() {
         "/*float*/ uint32_t sub_140001000(uint64_t rcx)",
         &["return /*float*/ *(uint32_t*)(*(uint64_t*)rcx + 8);"],
     );
-    // movss xmm0, [rcx]; xorps xmm0, [rdx]; ret: a negation by a sign
-    // mask keeps the lane of the value it is applied to.
+    // movss xmm0, [rcx]; xorps xmm0, [rdx]; ret: what RDX points to is
+    // no constant the image holds, so nothing proves it a sign mask: its
+    // upper lanes may be a vector's, and the register is shown whole.
     rendered(
         &block(&[&[0xf3, 0x0f, 0x10, 0x01], &[0x0f, 0x57, 0x02], RET]),
         (Return, ENTRY + 4),
-        "/*float*/ uint32_t sub_140001000(uint64_t rcx, uint64_t rdx)",
-        &["return /*float*/ (uint32_t)((uint128_t)*(uint32_t*)rcx ^ *(uint128_t*)rdx);"],
+        "/*xmm0*/ uint128_t sub_140001000(uint64_t rcx, uint64_t rdx)",
+        &["return /*xmm0*/ (uint128_t)*(uint32_t*)rcx ^ *(uint128_t*)rdx;"],
     );
 }
 
@@ -1546,10 +1547,11 @@ mod native {
             ),
             FloatLane::Double,
         );
-        // movss xmm0, [rcx]; xorps xmm0, [rcx+32]: negated by a sign mask.
+        // movss xmm0, [rcx]; xorps xmm0, [rcx+32]: a mask read through a
+        // pointer is no proven constant; the register whole.
         returns(
             &code!([0xf3, 0x0f, 0x10, 0x01], [0x0f, 0x57, 0x41, 0x20]),
-            FloatLane::Float,
+            FloatLane::Register,
         );
         // movaps xmm0, xmm3: the fourth parameter's register, whole.
         returns(&code!([0x0f, 0x28, 0xc3]), FloatLane::Register);

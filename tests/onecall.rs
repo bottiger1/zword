@@ -5065,12 +5065,13 @@ fn wide_stores_of_two_halves_print_as_two_stores() {
             );
         }
         // Two registers joined. On System V XMM0 still holds the join at
-        // the return, a double it may return: the return shows it.
+        // the return, which it may return: the return shows it, the
+        // register whole, as both halves are what the code put there.
         let text = complete_row(&rows, file, pair);
         assert!(
-            !text
-                .lines()
-                .any(|line| line.contains("uint128_t") && !line.contains("return ")),
+            !text.lines().any(|line| line.contains("uint128_t")
+                && !line.contains("return ")
+                && !line.contains("/*xmm0*/ uint128_t sub_")),
             "{file} {pair}: {text}"
         );
         assert!(
@@ -6035,8 +6036,7 @@ fn sse_vectors_print_with_their_vector_types() {
 /// `tests/fixtures/simd_scalar` (see its README): an integer read from a
 /// vector prints through `_mm_cvtsi128_si32`/`_si64`, a byte mask through
 /// `_mm_movemask_epi8`, a Microsoft x64 XMM parameter is declared, a
-/// shuffle returned in XMM0 is the vector only where a caller reads more
-/// than its low lane, ST0 a call left is no x87 return, and a status word
+/// shuffle returned in XMM0 is the vector whole, ST0 a call left is no x87 return, and a status word
 /// compare returned in AL is a `uint8_t`.
 #[test]
 fn simd_scalars_print_as_the_c_they_compile_from() {
@@ -6054,7 +6054,10 @@ fn simd_scalars_print_as_the_c_they_compile_from() {
                     "return (uint64_t)(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(xmm0, xmm1));",
                 ),
                 ("0x1990", "/*xmm0*/ __m128 sub_1990(__m128 xmm0) {"),
-                ("0x19a0", "/*?*/ /*float*/ uint32_t sub_19a0("),
+                // `_mm_cvtss_f32` of lane 1 broadcast: the broadcast puts
+                // the lane above the low one too, so the register is shown
+                // whole, the float being its low lane.
+                ("0x19a0", "/*?*/ /*xmm0*/ __m128 sub_19a0("),
                 ("0x19f0", "return 0;"),
                 ("0x1a20", "return 0;"),
                 ("0x1a50", "uint8_t rem_above("),
@@ -6076,7 +6079,7 @@ fn simd_scalars_print_as_the_c_they_compile_from() {
                     "0x180001130",
                     "/*xmm0*/ __m128 sub_180001130(uint64_t rcx) {",
                 ),
-                ("0x180001140", "/*?*/ /*float*/ uint32_t sub_180001140("),
+                ("0x180001140", "/*xmm0*/ __m128 sub_180001140("),
                 ("0x180001210", "uint8_t rem_above("),
             ],
         ),
@@ -6151,29 +6154,24 @@ fn sse_shuffles_print_as_their_intrinsics() {
         (
             "vectors.so",
             vec![
-                // A shuffle no caller reads beyond the low lane returns
-                // that lane, uncertain: the register may hold a float.
+                // A shuffle puts lanes above the low one that were not
+                // there: whatever a caller reads, the register returned is
+                // a vector's, shown whole (each source returns `__m128` or
+                // `__m128i`).
                 (
                     "0x27b0",
-                    "return /*?*/ /*float*/ __float_bits(_mm_cvtss_f32(_mm_shuffle_ps(xmm0, xmm1, _MM_SHUFFLE(1, 0, 3, 2))));",
+                    "return /*?*/ /*xmm0*/ _mm_shuffle_ps(xmm0, xmm1, _MM_SHUFFLE(1, 0, 3, 2));",
                 ),
-                ("0x27c0", "return /*?*/ /*float*/ __float_bits(xmm0);"),
-                (
-                    "0x27d0",
-                    "return /*?*/ /*float*/ __float_bits(_mm_cvtss_f32(_mm_unpackhi_ps(xmm0, xmm1)));",
-                ),
-                (
-                    "0x27f0",
-                    "/*?*/ /*float*/ uint32_t low_to_high(float xmm0, __m128 xmm1) {",
-                ),
-                (
-                    "0x2800",
-                    "return /*?*/ /*float*/ __float_bits(_mm_cvtss_f32(v1));",
-                ),
-                (
-                    "0x2810",
-                    "return /*?*/ /*float*/ __float_bits(_mm_cvtss_f32(_mm_shuffle_ps(xmm0, xmm0, _MM_SHUFFLE(0, 3, 2, 1))));",
-                ),
+                ("0x27c0", "/*xmm0*/ __m128 interleave_low("),
+                ("0x27c0", "_mm_unpacklo_ps(xmm0, xmm1)"),
+                ("0x27d0", "/*xmm0*/ __m128 interleave_high("),
+                ("0x27d0", "_mm_unpackhi_ps(xmm0, xmm1)"),
+                ("0x27f0", "/*xmm0*/ __m128 low_to_high("),
+                // A broadcast copies the low lane up: placed there too.
+                ("0x2800", " splat("),
+                ("0x2800", "return /*?*/ /*xmm0*/ "),
+                ("0x2810", " rotate_lanes("),
+                ("0x2810", "return /*?*/ /*xmm0*/ "),
                 (
                     "0x2820",
                     "__m128 v1 = _mm_movehl_ps(_mm_setzero_ps(), xmm0);",

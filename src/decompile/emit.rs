@@ -1344,18 +1344,18 @@ fn shown_float_lane(
 pub(crate) enum UpperLanes {
     /// Zero.
     Zero,
-    /// What scalar code leaves: an entry value, what a call left, a
-    /// constant or a load from a constant address (a 16-byte constant
-    /// pool), a scalar-wide load, the wider scalar a narrower
-    /// one was converted from or written over, a sign mask, or a packed
-    /// conversion of such lanes (MSVC converts a scalar with the packed
-    /// instruction: `cvtdq2ps xmm0, xmm0`).
+    /// What scalar code is proven to leave: an entry value, what a call
+    /// left, a scalar-wide load, the wider scalar a narrower one was
+    /// converted from or written over, a sign mask applied to such lanes,
+    /// or a packed conversion of them (MSVC converts a scalar with the
+    /// packed instruction: `cvtdq2ps xmm0, xmm0`).
     Scalar,
-    /// What packed code leaves: a packed operation, also where lane moves
-    /// (a shuffle, an unpack) or a stack slot it was stored to carry its
-    /// lanes, and vector data a wide load reads through any other address.
-    /// Lanes moved from an entry value, a pool or a scalar are what scalar
-    /// code left.
+    /// What packed code leaves, and whatever is not proven scalar: a
+    /// packed operation, also where lane moves (a shuffle, an unpack) or a
+    /// stack slot it was stored to carry its lanes, a vector constant, and
+    /// what a wide load reads anywhere but a read-only constant or a slot
+    /// of the function's own. Lanes moved from an entry value, a pool or a
+    /// scalar are what scalar code left. The whole register is exact.
     Packed,
 }
 
@@ -1378,39 +1378,44 @@ pub(crate) fn upper_lanes(function: &Function, value: ValueId, width: u16) -> Up
         seen.push((id, width));
         let value = function.value(id);
         if width >= value.bits {
-            return UpperLanes::Zero;
+            return side_by_side(function, id);
         }
-        // An operand of a bitwise operation: a constant or a load there is
-        // a mask (`xorps xmm0, [sign]` for `-x`), no vector.
-        let operand =
-            |function: &Function, id: ValueId, seen: &mut Vec<(ValueId, u16)>| match function
-                .value(id)
-                .op
-            {
-                Op::Const(constant) if width < 128 && constant.get() >> width != 0 => {
-                    UpperLanes::Scalar
-                }
-                Op::Load { .. } => UpperLanes::Scalar,
-                _ => walk(function, id, width, depth + 1, seen),
-            };
         match &value.op {
-            // A constant, as a load of one.
+            // A constant, as a load of one: lanes above a scalar's that are
+            // not zero are a vector's (`_mm_setr_ps(1.5f, 2.5f, 3.5f, x)`).
             Op::Const(constant) => {
-                if width < 128 && constant.get() >> width != 0 {
-                    UpperLanes::Scalar
-                } else {
+                if width >= 128 || constant.get() >> width == 0 {
                     UpperLanes::Zero
+                } else if value.bits > 64 {
+                    UpperLanes::Packed
+                } else {
+                    UpperLanes::Scalar
                 }
             }
-            Op::LiveIn(_) | Op::CallResult { .. } | Op::Unknown { .. } => UpperLanes::Scalar,
+            // What a caller or a callee left above a scalar argument or
+            // result: unspecified under both conventions, passed through.
+            Op::LiveIn(_) | Op::CallResult { .. } => UpperLanes::Scalar,
+            // What an instruction that is not lifted wrote (`insertps`):
+            // nothing proves its lanes a scalar's.
+            Op::Unknown { .. } => UpperLanes::Packed,
             Op::Ext { signed: false, v } => {
                 if function.value(*v).bits <= width {
-                    UpperLanes::Zero
+                    side_by_side(function, *v)
                 } else {
                     walk(function, *v, width, depth + 1, seen)
                 }
             }
             Op::Load { .. } => loaded(function, id, width, depth, seen),
+            // Lanes put together from values: one put above the scalar
+            // that is not a lane left where it was is a vector's, whatever
+            // it is, a copy of the low lane included (`_mm_unpacklo_ps(a,
+            // b)`, `_mm_set1_ps(x)`, `_mm_set_ps(1.0f, 2.0f, 3.0f, x)`,
+            // `_mm_set_ps(g(), g(), g(), g())`).
+            Op::Bin(BinaryOp::Or, ..) | Op::Insert { .. }
+                if width > 0 && other_lane_above(function, id, width, 128) =>
+            {
+                UpperLanes::Packed
+            }
             Op::Extract { lo: 0, v } => walk(function, *v, width, depth + 1, seen),
             // A lane taken from higher up: what that lane holds.
             Op::Extract { v, .. } => walk(function, *v, 0, depth + 1, seen),
@@ -1446,9 +1451,42 @@ pub(crate) fn upper_lanes(function: &Function, value: ValueId, width: u16) -> Up
                 }
                 worst
             }
-            Op::Bin(BinaryOp::And | BinaryOp::Or | BinaryOp::Xor, a, b) => {
-                let left = operand(function, *a, seen);
-                left.max(operand(function, *b, seen))
+            // A mask: one operand a constant, the other what scalar code
+            // left (`xorps xmm0, [sign]` for `-x`, `andps` for `fabs`).
+            // The constant's lanes above the scalar's keep or clear the
+            // other's; two operands that are not constants are both data.
+            Op::Bin(op @ (BinaryOp::And | BinaryOp::Or | BinaryOp::Xor), a, b) => {
+                match (mask(function, *a, width), mask(function, *b, width)) {
+                    (Some((upper, repeated)), None) | (None, Some((upper, repeated))) => {
+                        let other = if mask(function, *a, width).is_some() {
+                            *b
+                        } else {
+                            *a
+                        };
+                        let lanes = walk(function, other, width, depth + 1, seen);
+                        match (upper, op) {
+                            (0, BinaryOp::And) => UpperLanes::Zero,
+                            (0, _) => lanes,
+                            // Clearing bits leaves the other's lanes or
+                            // less (a lane select, `fabs`).
+                            (_, BinaryOp::And) => lanes,
+                            // The scalar's mask in every lane (a sign mask
+                            // pool): it sets or flips what the other
+                            // operand holds there.
+                            _ if repeated => lanes.max(UpperLanes::Scalar),
+                            // Other constants set or flipped above the
+                            // scalar: a vector's.
+                            _ => UpperLanes::Packed,
+                        }
+                    }
+                    _ => walk(function, *a, width, depth + 1, seen).max(walk(
+                        function,
+                        *b,
+                        width,
+                        depth + 1,
+                        seen,
+                    )),
+                }
             }
             Op::Result { of, index } => {
                 let Op::Intrinsic { name, args } = &function.value(*of).op else {
@@ -1502,15 +1540,44 @@ pub(crate) fn upper_lanes(function: &Function, value: ValueId, width: u16) -> Up
             _ => UpperLanes::Packed,
         }
     }
-    /// The lanes of a load wider than a scalar, where they stay in place.
-    /// Compilers load a scalar constant with `movaps`/`movapd` from a
-    /// 16-byte pool: a load from a constant address is what scalar code
-    /// left. A reload of the function's own stack slot holds what was
-    /// stored there (a vector spilled across a call), and a load through
-    /// any other address (`_mm_loadu_ps(p)`, `*(__m128 *)p`) reads a
-    /// vector. Lanes moved out of a load (`width` 0: a shuffle or
-    /// broadcast of one of its lanes) are a scalar taken from memory, as
-    /// compilers take `_mm_cvtss_f32(_mm_shuffle_ps(v, v, 0x55))`.
+    /// The bits above the low `width` of a constant operand of a bitwise
+    /// operation (an [`Op::Const`], or a load of read-only data the image
+    /// holds: `function.read_only`), and whether every `width`-bit lane of
+    /// it is the low one. `None` for anything else.
+    fn mask(function: &Function, id: ValueId, width: u16) -> Option<(u128, bool)> {
+        let value = function.value(id);
+        let bits = match value.op {
+            Op::Const(constant) => constant.get(),
+            Op::Load { .. } => *function.read_only.get(&id)?,
+            _ => return None,
+        };
+        let bits = if value.bits < 128 {
+            bits & ((1_u128 << value.bits) - 1)
+        } else {
+            bits
+        };
+        if width == 0 || width >= 128 {
+            return Some((0, true));
+        }
+        let lane = bits & ((1_u128 << width) - 1);
+        let repeated = (1..value.bits / width)
+            .all(|k| (bits >> (k * width)) & ((1_u128 << width) - 1) == lane);
+        Some((bits >> width, repeated))
+    }
+    /// The lanes of a load wider than a scalar, where they stay in place:
+    /// what scalar code left only where that is proven, else a vector's.
+    /// A load of read-only data at a constant address (a 16-byte constant
+    /// pool) holds the bytes the image holds there: zero above the scalar
+    /// (`movaps` of a scalar constant), or a vector's lanes. A reload of
+    /// the function's own stack slot holds what was stored there, where
+    /// every store that reaches it wrote it whole and no address of the
+    /// frame at or below it escapes (a vector spilled across a call, a
+    /// scalar `movaps` spilled). Any other load reads a vector: through a
+    /// pointer (`_mm_loadu_ps(p)`, `*(__m128 *)p`, a field at any offset),
+    /// writable data, a table indexed at run time. Lanes moved out of a
+    /// load (`width` 0: a shuffle or broadcast of one of its lanes) are a
+    /// scalar taken from memory, as compilers take
+    /// `_mm_cvtss_f32(_mm_shuffle_ps(v, v, 0x55))`.
     fn loaded(
         function: &Function,
         id: ValueId,
@@ -1520,30 +1587,43 @@ pub(crate) fn upper_lanes(function: &Function, value: ValueId, width: u16) -> Up
     ) -> UpperLanes {
         let value = function.value(id);
         let Op::Load { addr, .. } = value.op else {
-            return UpperLanes::Scalar;
+            return UpperLanes::Packed;
         };
         if value.bits <= 64 || width == 0 {
             return UpperLanes::Scalar;
         }
+        let bytes = i128::from(value.bits.div_ceil(8));
         match frame_place(function, addr) {
-            Place::Constant => UpperLanes::Scalar,
+            Place::Constant => match function.read_only.get(&id) {
+                Some(&constant) if width < 128 && constant >> width == 0 => UpperLanes::Zero,
+                _ => UpperLanes::Packed,
+            },
             Place::Frame(base, offset) => {
+                if frame_escape(function, base) < offset + bytes {
+                    return UpperLanes::Packed;
+                }
                 let mut worst = None;
                 for store in &function.values {
                     let Op::Store { addr: at, v, .. } = store.op else {
                         continue;
                     };
-                    if function.value(v).bits != value.bits
-                        || frame_place(function, at) != Place::Frame(base, offset)
-                    {
+                    let Place::Frame(other, at) = frame_place(function, at) else {
                         continue;
+                    };
+                    let size = i128::from(function.value(v).bits.div_ceil(8));
+                    if other != base || at >= offset + bytes || offset >= at + size {
+                        continue;
+                    }
+                    // Part of the slot written alone, or more than it.
+                    if at != offset || size != bytes {
+                        return UpperLanes::Packed;
                     }
                     let lanes = walk(function, v, width, depth + 1, seen);
                     worst = Some(worst.map_or(lanes, |worst: UpperLanes| worst.max(lanes)));
                 }
-                // A slot this function never wrote whole: what the
-                // caller passed there.
-                worst.unwrap_or(UpperLanes::Scalar)
+                // A slot this function never wrote: what the caller left
+                // there.
+                worst.unwrap_or(UpperLanes::Packed)
             }
             Place::Other => UpperLanes::Packed,
         }
@@ -1551,10 +1631,106 @@ pub(crate) fn upper_lanes(function: &Function, value: ValueId, width: u16) -> Up
     walk(function, value, width, 0, &mut Vec::new())
 }
 
+/// What the low bits of lanes put together hold, `id` being those bits
+/// cut out of them: lanes put side by side within them are a vector's,
+/// whatever they are (`_mm_set_ps(0, 0, b, a)` read as one `double`).
+/// Bits computed whole, as integer code makes a `double`'s, are a value.
+fn side_by_side(function: &Function, mut id: ValueId) -> UpperLanes {
+    let mut bits = function.value(id).bits;
+    for _ in 0..16 {
+        let value = function.value(id);
+        bits = bits.min(value.bits);
+        match value.op {
+            Op::Ext { signed: false, v } | Op::Extract { lo: 0, v } => id = v,
+            Op::Bin(BinaryOp::Or, ..) | Op::Insert { .. }
+                if value.bits > 64 && other_lane_above(function, id, 0, i128::from(bits)) =>
+            {
+                return UpperLanes::Packed;
+            }
+            _ => break,
+        }
+    }
+    UpperLanes::Zero
+}
+
+/// What a lane of a register is taken from and at which bit of it: `id`
+/// without the shifts, masks, extensions and extractions that move or cut
+/// it out.
+fn lane_source(function: &Function, mut id: ValueId) -> (ValueId, i128) {
+    let constant = |id: ValueId| match function.value(id).op {
+        Op::Const(c) => Some(c.get()),
+        _ => None,
+    };
+    let mut from: i128 = 0;
+    for _ in 0..16 {
+        id = match function.value(id).op {
+            Op::Ext { signed: false, v } => v,
+            Op::Extract { lo, v } => {
+                from += i128::from(lo);
+                v
+            }
+            Op::Bin(BinaryOp::ShiftRight, a, count) => match constant(count) {
+                Some(count) if count < 128 => {
+                    from += count as i128;
+                    a
+                }
+                _ => return (id, from),
+            },
+            Op::Bin(BinaryOp::And, a, b) if constant(b).is_some() => a,
+            Op::Bin(BinaryOp::And, a, b) if constant(a).is_some() => b,
+            _ => return (id, from),
+        };
+    }
+    (id, from)
+}
+
+/// Whether `id`, an `or` or an insert of lanes, puts above its lowest
+/// lane anything but a lane left where it was: a lane moved there from
+/// elsewhere in a register, the low lane copied up (a broadcast,
+/// `movddup`), or a constant that is not zero at or above bit `width`.
+/// What the lanes held before and are left holding (an entry value's, a
+/// call's) is no such value; one the code moved there is, whatever it is.
+/// Only bits below `below` count.
+fn other_lane_above(function: &Function, id: ValueId, width: u16, below: i128) -> bool {
+    // (bit the value starts at, the value)
+    let mut terms: Vec<(i128, ValueId)> = Vec::new();
+    let mut work = vec![(0_i128, id)];
+    while let Some((at, id)) = work.pop() {
+        if terms.len() + work.len() > 32 {
+            return true;
+        }
+        if at >= below {
+            continue;
+        }
+        match function.value(id).op {
+            Op::Bin(BinaryOp::Or, a, b) => work.extend([(at, a), (at, b)]),
+            Op::Bin(BinaryOp::ShiftLeft, a, count) => match function.value(count).op {
+                Op::Const(count) if count.get() < 128 => work.push((at + count.get() as i128, a)),
+                _ => terms.push((at, id)),
+            },
+            Op::Insert { lo, into, v } => work.extend([(at, into), (at + i128::from(lo), v)]),
+            Op::Ext { signed: false, v } => work.push((at, v)),
+            // A constant at the bottom is a mask (`orps` of a sign bit);
+            // one put higher up places its bits there.
+            Op::Const(constant) => {
+                if at > 0 && at < 128 && (constant.get() << (at as u32)) >> width.min(127) != 0 {
+                    return true;
+                }
+            }
+            _ => terms.push((at, id)),
+        }
+    }
+    // Above bit 0, not only above the scalar: two floats put side by side
+    // are no `double` (`_mm_set_ps(0, 0, b, a)`).
+    terms
+        .iter()
+        .any(|&(at, id)| at > 0 && lane_source(function, id).1 != at)
+}
+
 /// Where an address points, for [`upper_lanes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
-    /// A constant address: the image's data.
+    /// A constant address, neither indexed nor relative to a register.
     Constant,
     /// The stack pointer's entry value or a frame slot, plus an offset.
     Frame(FrameBase, i128),
@@ -1567,28 +1743,18 @@ enum FrameBase {
     Slot(super::hir::SlotId),
 }
 
-/// Least constant taken for an image address rather than an offset.
-const MIN_IMAGE_ADDRESS: i128 = 0x10000;
-
-/// `addr` as a constant, or as a frame base plus a constant offset. An
-/// image address indexed by a register (a table of constants) counts as a
-/// constant.
+/// `addr` as a constant, or as a frame base plus a constant offset. A
+/// register plus a constant, however large, and an address indexed by a
+/// register are neither.
 fn frame_place(function: &Function, mut addr: ValueId) -> Place {
     let constant = |id: ValueId| match function.value(id).op {
         Op::Const(c) => Some(i128::from(c.get() as u64 as i64)),
         _ => None,
     };
     let mut offset: i128 = 0;
-    let other = |offset: i128| {
-        if offset.abs() >= MIN_IMAGE_ADDRESS {
-            Place::Constant
-        } else {
-            Place::Other
-        }
-    };
     for _ in 0..16 {
         match function.value(addr).op {
-            Op::Const(_) => return Place::Constant,
+            Op::Const(_) if offset == 0 => return Place::Constant,
             Op::LiveIn(var) if function.var_name(var) == "rsp" => {
                 return Place::Frame(FrameBase::StackPointer, offset);
             }
@@ -1602,34 +1768,54 @@ fn frame_place(function: &Function, mut addr: ValueId) -> Place {
                     offset = offset.wrapping_add(c);
                     addr = b;
                 }
-                (None, None) => {
-                    // An image address in either operand, indexed by the
-                    // other.
-                    let image = |id: ValueId| match function.value(id).op {
-                        Op::Const(_) => true,
-                        Op::Bin(BinaryOp::Add, x, y) => [x, y]
-                            .into_iter()
-                            .any(|z| constant(z).is_some_and(|c| c.abs() >= MIN_IMAGE_ADDRESS)),
-                        _ => false,
-                    };
-                    return if image(a) || image(b) {
-                        Place::Constant
-                    } else {
-                        other(offset)
-                    };
-                }
+                (None, None) => return Place::Other,
             },
             Op::Bin(BinaryOp::Subtract, a, b) => match constant(b) {
                 Some(c) => {
                     offset = offset.wrapping_sub(c);
                     addr = a;
                 }
-                None => return other(offset),
+                None => return Place::Other,
             },
-            _ => return other(offset),
+            _ => return Place::Other,
         }
     }
     Place::Other
+}
+
+/// The lowest offset from `base` whose address the function uses as a
+/// value: stores, passes to a call (the stack pointer a call is handed
+/// aside), or computes with anything but a constant. What it is handed
+/// may reach any byte from there up. `i128::MAX` where there is none.
+fn frame_escape(function: &Function, base: FrameBase) -> i128 {
+    let mut lowest = i128::MAX;
+    let mut escape = |id: ValueId| {
+        if let Place::Frame(other, offset) = frame_place(function, id)
+            && other == base
+        {
+            lowest = lowest.min(offset);
+        }
+    };
+    for value in &function.values {
+        match &value.op {
+            Op::Load { .. } => {}
+            Op::Store { v, .. } => escape(*v),
+            Op::Call(site) => {
+                for arg in &site.args {
+                    let super::hir::ArgLoc::Register(var) = arg.loc;
+                    if function.var_name(var) != "rsp" {
+                        escape(arg.value);
+                    }
+                }
+            }
+            // The parts of a frame address are not uses of it.
+            Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b)
+                if matches!(function.value(*b).op, Op::Const(_))
+                    || matches!(function.value(*a).op, Op::Const(_)) => {}
+            op => op.for_each_operand(&mut escape),
+        }
+    }
+    lowest
 }
 
 /// The width of a scalar lane.
