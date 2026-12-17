@@ -304,3 +304,9 @@ for e in 1 2; do
   zig cc -target x86_64-linux-none -O2 -fno-inline -fPIE -pie -nostdlib -ffreestanding -g0 -fno-sanitize=all \
     -Wl,--build-id=none -DEDIT=$e -o callee_twins_$e.elf callee_twins.c
 done
+# lut_a.c and lut_b.c: a read-only table that code indexes while other
+# code reads one entry inside it (gcc, then MSVC, cl 19.50, where cl is).
+F="-O2 -fPIC -shared -nostdlib -g0 -fno-stack-protector -fcf-protection=none -Wl,--build-id=none"
+for e in 1 2; do gcc $F -DEDIT=$e -o lut_$e.so lut_a.c lut_b.c; done
+#   cl /nologo /O2 /GS- /LD /DEDIT=1 lut_a.c lut_b.c /Fe:lut_1.dll /link /NOENTRY /NODEFAULTLIB
+#   cl /nologo /O2 /GS- /LD /DEDIT=2 lut_a.c lut_b.c /Fe:lut_2.dll /link /NOENTRY /NODEFAULTLIB

@@ -4577,6 +4577,49 @@ impl Image {
             .collect()
     }
 
+    /// The data objects an ELF image's symbol tables give a size, as
+    /// (start, end), sorted: the whole of what code that takes an object's
+    /// address may read there. Empty for other formats, which say no
+    /// object's size. At most `limit` objects.
+    pub(crate) fn data_objects(&self, limit: usize) -> Vec<(u64, u64)> {
+        let mut objects = self.read_data_objects(limit).unwrap_or_default();
+        objects.sort_unstable();
+        objects.dedup();
+        objects
+    }
+
+    fn read_data_objects(&self, limit: usize) -> Result<Vec<(u64, u64)>> {
+        use object::{ObjectSymbol, ObjectSymbolTable};
+        let mut objects = Vec::new();
+        if self.info.format != "elf" {
+            return Ok(objects);
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        if let object::File::Elf64(image) = object::File::parse(&bounded)? {
+            for table in [image.symbol_table(), image.dynamic_symbol_table()] {
+                let Some(symbols) = table else { continue };
+                for symbol in symbols.symbols() {
+                    if objects.len() >= limit {
+                        break;
+                    }
+                    if symbol.kind() == object::SymbolKind::Data
+                        && !symbol.is_undefined()
+                        && symbol.address() != 0
+                        && symbol.size() != 0
+                    {
+                        objects.push((symbol.address(), symbol.address() + symbol.size()));
+                    }
+                }
+            }
+        }
+        Ok(objects)
+    }
+
     /// Where objects the image's own tables describe start and end in its
     /// data, sorted: for a PE image, the bounds of each data directory
     /// (imports, exports, the exception table, debug and load

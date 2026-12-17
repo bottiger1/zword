@@ -65,6 +65,12 @@ const MAX_VTABLE_SLOTS: usize = 4096;
 const MAX_PIECES: usize = 1_000_000;
 /// Entries of a jump table read (eight bytes each fit one mapped read).
 const MAX_TABLE_ENTRIES: usize = 512;
+/// How far a function with an indirect jump is analyzed for the switches
+/// whose tables it reads.
+const SWITCH_LIMITS: crate::analysis::Limits = crate::analysis::Limits {
+    max_instructions: 100_000,
+    max_blocks: 10_000,
+};
 /// Most chained unwind rows read after a function for its extent.
 const MAX_CHAINED_PARTS: usize = 64;
 /// Relative relocations read to find pointers in read-only data.
@@ -1656,6 +1662,13 @@ pub(crate) struct Place {
     /// Bytes the referring instructions access at the address; zero when
     /// they take or index it.
     pub width: u8,
+    /// The content covers the whole of what the referring code may read:
+    /// the bytes it accesses, a string, a jump table, or, for an address
+    /// taken or indexed, an object whose extent is known (a data symbol's
+    /// size, an RTTI locator, the entries a switch's range check admits). Otherwise the bytes run to the
+    /// next place, which may lie inside the same object, and equal
+    /// content proves nothing of the rest.
+    pub whole: bool,
 }
 
 impl Features {
@@ -1855,6 +1868,7 @@ fn open(loaded: nav_file::Loaded, binary_id: &str, function_index_id: &str) -> R
             pointer_count: u32_at(row, 20),
             jump_table: u32_at(row, 24) & 1 != 0,
             writable: u32_at(row, 24) & 2 != 0,
+            whole: u32_at(row, 24) & 4 != 0,
             width: u32_at(row, 28) as u8,
         })
         .collect();
@@ -2499,6 +2513,17 @@ fn place_rows(
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
     let read_only = ReadOnly::new(image);
     let sections = image.section_ranges();
+    // Objects of a known extent, and where the one that starts at an
+    // address ends (the longest, where symbols of other sizes share it).
+    let objects = image.data_objects(MAX_RELATIVE_RELOCATIONS);
+    let object_end = |address: u64| {
+        let at = objects.partition_point(|object| object.0 < address);
+        objects[at..]
+            .iter()
+            .take_while(|object| object.0 == address)
+            .map(|object| object.1)
+            .max()
+    };
     // The end of the section holding `address`; with no section headers,
     // the end of the read-only range. An address outside every section
     // (a symbol at the end of an empty array, the file header) holds
@@ -2586,6 +2611,10 @@ fn place_rows(
     // from the image base after the function's code): read-only data up to
     // the end of the function that indexes them.
     let mut in_code: HashMap<u64, u64> = HashMap::new();
+    // The extent of each table a switch the analysis proves from its bytes
+    // reads (the jump table, and the table of byte indices into it): the
+    // entries its range check admits, and no more.
+    let mut proven_tables: HashMap<u64, u64> = HashMap::new();
     let image_base = (image.info.format == "pe" && image.info.architecture == "x86_64")
         .then(|| image.base_and_tls().0);
     for row in tables.functions.chunks_exact(FUNC_BYTES) {
@@ -2609,6 +2638,37 @@ fn place_rows(
         }
         let (function_start, function_end) = (u64_at(row, 0), u64_at(row, 8));
         let decoded = decoder.decode(function_start, function_end);
+        if let Ok(graph) = crate::analysis::analyze_function(image, function_start, SWITCH_LIMITS) {
+            for evidence in graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .filter_map(|instruction| instruction.jump_table.as_ref())
+                .filter(|evidence| evidence.assumptions.is_empty())
+            {
+                let tables = evidence
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        (
+                            evidence.table_address,
+                            entry.entry_address,
+                            entry.bytes.len(),
+                        )
+                    })
+                    .chain(
+                        evidence
+                            .index_remap
+                            .iter()
+                            .map(|remap| (remap.address, remap.address, remap.bytes.len())),
+                    );
+                for (table, at, digits) in tables {
+                    let end = at.saturating_add(digits as u64 / 2);
+                    let entry = proven_tables.entry(table).or_insert(end);
+                    *entry = (*entry).max(end);
+                }
+            }
+        }
         // Up to the next function the index gives: the function's code,
         // the parts of the same function its unwind rows chain right after
         // it, then any table it keeps after that code, inside its extent or
@@ -2787,8 +2847,10 @@ fn place_rows(
     // What the pointers stored in places point to.
     let mut pointees: Vec<u64> = Vec::new();
     // One place: its bytes up to the next place, or the access width,
-    // with each pointer left out and recorded. A place only data points
-    // to that holds a string is that string.
+    // with each pointer left out and recorded. An address taken or indexed
+    // at the start of an object of known extent: that whole object, past
+    // any place inside it. A place only data points to that holds a string
+    // is that string.
     let mut place = |target: u64, width: u8, pointed: bool, pointees: &mut Vec<u64>| {
         let thread_local = tls_offset(target);
         let code_table_end = in_code.get(&target).copied();
@@ -2802,6 +2864,7 @@ fn place_rows(
         let text = (pointed && thread_local.is_none())
             .then(|| string_at(image, target))
             .flatten();
+        let mut whole = true;
         if let Some((offset, tls)) = thread_local {
             // Each thread's copy starts as the template: its initial bytes
             // (`.tdata`), then zeros (`.tbss`), up to the next place.
@@ -2847,10 +2910,15 @@ fn place_rows(
                 pointees.push(function);
             }
         } else {
-            let next = starts
-                .get(starts.partition_point(|start| *start <= target))
-                .copied()
-                .unwrap_or(u64::MAX);
+            let object = (width == 0)
+                .then(|| object_end(target).or_else(|| proven_tables.get(&target).copied()))
+                .flatten();
+            let next = object.unwrap_or_else(|| {
+                starts
+                    .get(starts.partition_point(|start| *start <= target))
+                    .copied()
+                    .unwrap_or(u64::MAX)
+            });
             let end = read_only
                 .end_of(target)
                 .or_else(|| data_end(target))
@@ -2863,10 +2931,17 @@ fn place_rows(
                 } else {
                     u64::MAX
                 });
-            let end = match (writable, locator_end(target)) {
-                (false, Some(locator)) => end.min(locator),
-                _ => end,
+            let (end, whole_end) = match (writable, locator_end(target)) {
+                (false, Some(locator)) => (end.min(locator), Some(locator)),
+                _ => (
+                    end,
+                    match width {
+                        0 => object,
+                        width => Some(target.saturating_add(u64::from(width))),
+                    },
+                ),
             };
+            whole = whole_end == Some(end);
             let bytes = mapped_bytes(image, target, end);
             hash.u32(bytes.len() as u32);
             let mut at = 0;
@@ -2922,7 +2997,7 @@ fn place_rows(
         row.extend_from_slice(&hash.finish().to_le_bytes());
         row.extend_from_slice(&pointer_start.to_le_bytes());
         row.extend_from_slice(&((pointers.len() / 8) as u32 - pointer_start).to_le_bytes());
-        let flags = u32::from(jump.is_some()) | u32::from(writable) << 1;
+        let flags = u32::from(jump.is_some()) | u32::from(writable) << 1 | u32::from(whole) << 2;
         row.extend_from_slice(&flags.to_le_bytes());
         row.extend_from_slice(&u32::from(width).to_le_bytes());
         row

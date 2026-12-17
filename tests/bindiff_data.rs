@@ -234,15 +234,30 @@ fn an_rtti_locator_ends_with_its_own_bytes_and_a_change_beside_it_still_shows() 
     );
     let identical = rows_by_name(&store, &base, &next, "identical");
     let changed = rows_by_name(&store, &base, &next, "changed");
+    let same_code = rows_by_name(&store, &base, &next, "same_code");
     // t_make stores the address of a virtual table, whose word before
     // points to a locator; past the locator's 24 bytes lie records that
-    // change (code addresses after t_frame), which t_make never reads.
-    for function in ["t_make", "t_call", "t_keep"] {
-        assert!(
-            identical.contains_key(function),
-            "{function}: changed {changed:?}"
-        );
-    }
+    // change (code addresses after t_frame), which t_make never reads, so
+    // it is not changed. Nor is it identical: the image gives no size for
+    // the table whose address it stores, and code given that address may
+    // read any of its slots, so equal bytes up to the next place prove
+    // nothing of the rest. It is the same code.
+    assert!(
+        same_code.contains_key("t_make"),
+        "t_make: changed {changed:?} identical {identical:?}"
+    );
+    // t_keep reads its table at an index it masks to 0..7. The image
+    // gives the table no size, and an extent is taken only from a size or
+    // from a switch's range check, never from a mask: the comparison cannot
+    // show it read the whole of what it compares, so it is the same code.
+    assert!(
+        same_code.contains_key("t_keep"),
+        "t_keep: changed {changed:?} identical {identical:?}"
+    );
+    assert!(
+        identical.contains_key("t_call"),
+        "t_call: changed {changed:?}"
+    );
     // A table among the RTTI records, and one elsewhere, change: the code
     // that reads them shows it.
     for function in ["t_beside", "t_table"] {
@@ -409,12 +424,20 @@ fn a_switch_whose_base_register_lives_across_the_flow_compares_its_tables() {
         let new = fixture(&format!("switch_flow_{edit}.dll"));
         let changed = rows_by_name(&store, &base, &new, "changed");
         let identical = rows_by_name(&store, &base, &new, "identical");
+        let same_code = rows_by_name(&store, &base, &new, "same_code");
         assert!(changed.contains_key(function), "{edit}: {changed:?}");
         for other in functions.iter().filter(|other| **other != function) {
-            assert!(
-                identical.contains_key(*other),
-                "{edit}: {other}: {changed:?}"
-            );
+            // The analysis does not recover f_byte's switch (its base
+            // register lives across the calls of a loop and a table of
+            // byte indices picks the case), so nothing bounds that table
+            // of indices: unchanged, f_byte is the same code, not proven
+            // identical.
+            let view = if *other == "f_byte" {
+                &same_code
+            } else {
+                &identical
+            };
+            assert!(view.contains_key(*other), "{edit}: {other}: {changed:?}");
         }
     }
 }
@@ -698,6 +721,57 @@ fn a_call_into_rivals_that_all_do_the_same_runs_the_same_code() {
         assert!(
             !identical.contains_key("t_twin") && !same.contains_key("t_twin"),
             "{optimisation}: {identical:?} {same:?}"
+        );
+    }
+}
+
+#[test]
+fn a_table_the_code_indexes_is_the_same_only_when_all_of_it_is() {
+    // t_index and t_sum index t_tab (t_sum from the image base under
+    // MSVC), t_third reads t_tab[3] alone, and build 2 changes t_tab[5]:
+    // the bytes from t_tab to the entry t_third reads are the same, the
+    // table is not. A symbol gives the table's size (gcc); nothing does in
+    // the PE image, where equal bytes prove nothing past them.
+    for ext in ["so", "dll"] {
+        let scratch = Scratch::new(&format!("bindiff-data-lut-{ext}"));
+        let store = scratch.0.join("store");
+        let (one, two) = (
+            fixture(&format!("lut_1.{ext}")),
+            fixture(&format!("lut_2.{ext}")),
+        );
+        let names = |view: &str| -> Vec<String> {
+            let answer = zword(
+                &store,
+                &["diff", &one, &two, "--view", view, "--limit", "256"],
+            );
+            answer["rows"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{answer}"))
+                .iter()
+                .map(|row| row["old"]["name"].as_str().unwrap_or_default().to_owned())
+                .collect()
+        };
+        let (identical, changed, same) = (names("identical"), names("changed"), names("same_code"));
+        for indexer in ["t_index", "t_sum"] {
+            assert!(
+                !identical.iter().any(|name| name == indexer),
+                "{ext} {indexer}: {identical:?}"
+            );
+            if ext == "so" {
+                assert!(
+                    changed.iter().any(|name| name == indexer),
+                    "{ext} {indexer}: {changed:?}"
+                );
+            } else {
+                assert!(
+                    changed.iter().chain(&same).any(|name| name == indexer),
+                    "{ext} {indexer}: {changed:?} {same:?}"
+                );
+            }
+        }
+        assert!(
+            identical.iter().any(|name| name == "t_third"),
+            "{ext}: {identical:?}"
         );
     }
 }

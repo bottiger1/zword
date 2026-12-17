@@ -995,12 +995,15 @@ impl KeyContext<'_, '_> {
             return (9 | UNPROVEN, 0);
         }
         let (tag, key, initial) = match self.resolver.place(target, width, self.use_names) {
+            // Read-only bytes that may not be all the code reads (see
+            // `Place::whole`): equal content is not proven to correspond.
             PlaceKind::ReadOnly(place) => {
                 let tag = if self.resolver.features.pointers_of(place).is_empty() {
                     READ_ONLY_VALUE
                 } else {
                     7
                 };
+                let tag = if place.whole { tag } else { tag | UNPROVEN };
                 (tag, 0, place)
             }
             PlaceKind::Named(key, initial) => match initial {
@@ -1240,7 +1243,9 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
                         }
                         named.finish()
                     }
-                    PlaceKind::ReadOnly(inner) if inner.pointer_count == 0 => inner.content,
+                    PlaceKind::ReadOnly(inner) if inner.pointer_count == 0 && inner.whole => {
+                        inner.content
+                    }
                     _ => return None,
                 },
             });
@@ -1283,7 +1288,8 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
                 Target::Other if reference.kind.is_transfer() => return None,
                 Target::Other => {
                     match resolver.place(reference.target, Some(reference.width), true) {
-                        PlaceKind::ReadOnly(place) => self.place(place)?,
+                        PlaceKind::ReadOnly(place) if place.whole => self.place(place)?,
+                        PlaceKind::ReadOnly(_) => return None,
                         PlaceKind::Named(key, initial) => {
                             let mut named = Hash::new(b'n');
                             named.u64(self.data_name(key, reference.target)?);
