@@ -10,11 +10,7 @@
 //! built from. A build that runs out of budget saves what it has between
 //! batches and continues on the next call.
 
-use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
-    time::Instant,
-};
+use std::{collections::HashMap, path::Path, time::Instant};
 
 use anyhow::{Context, Result, ensure};
 use iced_x86::{
@@ -421,7 +417,7 @@ pub(crate) struct Layout {
     /// The fields a PE image's base relocations patch, when it has them:
     /// an absolute address the code or data holds is always one of them,
     /// so a value in a field they leave alone is a number.
-    relocated: Option<HashSet<u64>>,
+    relocated: Option<HashMap<u64, u8>>,
     /// An x64 PE image's preferred base (`__ImageBase`): code that loads
     /// it into a register reads tables at the base plus a displacement.
     image_base: Option<u64>,
@@ -472,17 +468,28 @@ impl Layout {
     fn address_in_field(&self, value: u64, field: Option<u64>) -> bool {
         self.immediate_address(value)
             && match (&self.relocated, field) {
-                (Some(relocated), Some(field)) => relocated.contains(&field),
+                (Some(relocated), Some(field)) => relocated.contains_key(&field),
                 (Some(_), None) => false,
                 (None, _) => true,
             }
     }
+
+    /// Whether a base relocation patches any of the bytes from `start` up
+    /// to `end`; `None` when the image lists no base relocations.
+    fn relocation_overlaps(&self, start: u64, end: u64) -> Option<bool> {
+        let relocated = self.relocated.as_ref()?;
+        Some((start.saturating_sub(7)..end).any(|field| {
+            relocated
+                .get(&field)
+                .is_some_and(|width| field.saturating_add(u64::from(*width)) > start)
+        }))
+    }
 }
 
 /// Fields a PE32+ image's base relocations patch (`DIR64` and `HIGHLOW`
-/// entries), by address; `None` without a base relocation directory or
+/// entries), by address, with the bytes each patches; `None` without a base relocation directory or
 /// past the read bound, when nothing is known.
-fn pe_relocated_fields(image: &Image) -> Option<HashSet<u64>> {
+fn pe_relocated_fields(image: &Image) -> Option<HashMap<u64, u8>> {
     const MAX_RELOCATION_BYTES: u64 = 64 << 20;
     let layout = image.pe64_layout()?;
     let range = layout.base_relocations?;
@@ -494,7 +501,7 @@ fn pe_relocated_fields(image: &Image) -> Option<HashSet<u64>> {
     if bytes.len() as u64 != size {
         return None;
     }
-    let mut fields = HashSet::new();
+    let mut fields = HashMap::new();
     let mut at = 0;
     while at + 8 <= bytes.len() {
         let page = u32::from_le_bytes(bytes[at..at + 4].try_into().ok()?);
@@ -504,14 +511,19 @@ fn pe_relocated_fields(image: &Image) -> Option<HashSet<u64>> {
         }
         for entry in bytes[at + 8..at + block].chunks_exact(2) {
             let entry = u16::from_le_bytes([entry[0], entry[1]]);
-            if matches!(entry >> 12, 3 | 10) {
-                fields.insert(
-                    layout
-                        .image_base
-                        .wrapping_add(u64::from(page))
-                        .wrapping_add(u64::from(entry & 0xfff)),
-                );
-            }
+            // IMAGE_REL_BASED_HIGHLOW patches 4 bytes, DIR64 8.
+            let width = match entry >> 12 {
+                3 => 4,
+                10 => 8,
+                _ => continue,
+            };
+            fields.insert(
+                layout
+                    .image_base
+                    .wrapping_add(u64::from(page))
+                    .wrapping_add(u64::from(entry & 0xfff)),
+                width,
+            );
         }
         at += block;
     }
@@ -610,9 +622,10 @@ fn short_strings(
 
 /// Whether the `length` bytes at `address` may be, or be part of, an
 /// address the image holds: they lie where an ELF image keeps the
-/// pointers its loader relocates (`PT_GNU_RELRO`), or a 4- or 8-byte word
-/// they overlap holds a mapped address in a field that is patched by a
-/// base relocation (or in any field, where the image lists none).
+/// pointers its loader relocates (`PT_GNU_RELRO`), a base relocation
+/// patches any of them (aligned or not), or, where the image lists no
+/// base relocations, an aligned 4- or 8-byte word they overlap holds a
+/// mapped address.
 fn may_hold_address(
     image: &Image,
     layout: &Layout,
@@ -625,6 +638,9 @@ fn may_hold_address(
     };
     if relro.is_some_and(|relro| relro.start < end && address < relro.end) {
         return true;
+    }
+    if let Some(overlaps) = layout.relocation_overlaps(address, end) {
+        return overlaps;
     }
     [4u64, 8].into_iter().any(|width| {
         let mut slot = address & !(width - 1);
@@ -1178,7 +1194,7 @@ fn decode_x86(
                     } else if x86_absolute_memory(&instruction) {
                         (layout.is_mapped(displacement)
                             && layout.relocated.as_ref().is_none_or(|relocated| {
-                                field.is_some_and(|field| relocated.contains(&field))
+                                field.is_some_and(|field| relocated.contains_key(&field))
                             }))
                         .then_some(displacement)
                     } else {
@@ -3180,7 +3196,9 @@ fn place_rows(
     // A virtual table: the slot before it holds the address of a complete
     // object locator, and its slots, each patched by a base relocation,
     // point into code up to the first that does not (the next table's
-    // locator slot). The locator and every slot are what it holds.
+    // locator slot) or up to the next place: a linker may lay other data
+    // right after the table, such as a table of function pointers, which
+    // is a place of its own. The locator and every slot are what it holds.
     let virtual_table = |target: u64| -> Option<(u64, Vec<u64>)> {
         if !relocations_listed || !target.is_multiple_of(8) {
             return None;
@@ -3193,7 +3211,11 @@ fn place_rows(
         };
         let locator = word(target.checked_sub(8)?)?;
         locator_material(locator)?;
-        let end = section_end(target)?;
+        let next = starts
+            .get(starts.partition_point(|start| *start <= target))
+            .copied()
+            .unwrap_or(u64::MAX);
+        let end = section_end(target)?.min(next);
         let mut functions = Vec::new();
         for at in (target..end.saturating_sub(7))
             .step_by(8)

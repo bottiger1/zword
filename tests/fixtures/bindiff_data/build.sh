@@ -218,6 +218,17 @@ for v in 1 2; do gcc $F -DVER=$v -o named_obj_$v.so named_obj.c; done
 #     cl /nologo /O2 /GS- /MD /LD /GR- /DEDIT_$e vt_rdata.cpp /Fe:vt_nort_$e.dll
 #     cl /nologo /O2 /GS- /MD /LD /DEDIT_$e vt_rdata.cpp /Fe:vt_fixed_$e.dll /link /FIXED
 #   done
+# vt_tail.cpp: an MSVC (cl 19.50) virtual table the linker lays right
+# before a read-only table of function pointers. pk_text.cpp: a pointer at
+# an odd offset of a packed read-only structure, whose low bytes read as
+# text (K puts it at an address whose low 16 bits are 0x0050; the K=0
+# build tells where pk_lo lies). Built where cl is:
+#   for e in base swap; do
+#     cl /nologo /O2 /GS- /MD /LD /std:c++17 /DEDIT_$e vt_tail.cpp /Fe:vt_tail_$e.dll
+#   done
+#   for e in base hi; do
+#     cl /nologo /O2 /GS- /MD /LD /DK=0xDF30 /DEDIT_$e pk_text.cpp /Fe:pk_text_$e.dll
+#   done
 # switch_rva.c: switches MSVC x64 compiles to tables of offsets from the
 # image base, after each function's code (cl 19.50). Built where cl is:
 #   for e in base swap two shift swapc; do

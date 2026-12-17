@@ -383,6 +383,34 @@ fn a_virtual_table_compares_by_its_slots_and_its_locator_s_content_not_where_the
 }
 
 #[test]
+fn a_virtual_table_ends_where_the_table_after_it_starts() {
+    let scratch = Scratch::new("bindiff-data-vt-tail");
+    let store = scratch.0.join("store");
+    // The linker lays vt_after, a read-only table of function pointers,
+    // right after Shape's virtual table, which vt_make stores; the edit
+    // swaps two of vt_after's entries, which only vt_use reads.
+    let (old, new) = (fixture("vt_tail_base.dll"), fixture("vt_tail_swap.dll"));
+    let changed = rows_by_name(&store, &old, &new, "changed");
+    assert!(changed.contains_key("vt_use"), "{changed:?}");
+    assert!(!changed.contains_key("vt_make"), "{changed:?}");
+    let identical = rows_by_name(&store, &old, &new, "identical");
+    assert!(identical.contains_key("vt_make"), "{identical:?}");
+}
+
+#[test]
+fn a_pointer_at_an_odd_offset_whose_low_bytes_read_as_text_is_not_text() {
+    let scratch = Scratch::new("bindiff-data-packed-pointer");
+    let store = scratch.0.join("store");
+    // pk_take takes the address of a pointer at an odd offset of a packed
+    // read-only structure, patched by a base relocation that no aligned
+    // word holds. Its low bytes read as "P" and a NUL in both builds; the
+    // pointer itself moves 0x10000 bytes on, into another array.
+    let (old, new) = (fixture("pk_text_base.dll"), fixture("pk_text_hi.dll"));
+    let identical = rows_by_name(&store, &old, &new, "identical");
+    assert!(!identical.contains_key("pk_take"), "{identical:?}");
+}
+
+#[test]
 fn a_table_that_only_starts_like_an_rtti_locator_ends_as_any_other_place() {
     let scratch = Scratch::new("bindiff-data-rtti-forged");
     let store = scratch.0.join("store");
