@@ -65,6 +65,9 @@ const MAX_VTABLE_SLOTS: usize = 4096;
 const MAX_PIECES: usize = 1_000_000;
 /// Entries of a jump table read (eight bytes each fit one mapped read).
 const MAX_TABLE_ENTRIES: usize = 512;
+/// A jump table entry that lands at the start of another function (see
+/// `place_rows`).
+const OUTSIDE: u32 = u32::MAX;
 /// How far a function with an indirect jump is analyzed for the switches
 /// whose tables it reads.
 const SWITCH_LIMITS: crate::analysis::Limits = crate::analysis::Limits {
@@ -2612,9 +2615,14 @@ fn place_rows(
     // Jump tables, in the context of the function that jumps through them:
     // where each entry lands, and whether those are all the entries (the
     // ones a switch the analysis proves from its bytes admits, each landing
-    // in the function). Entries read while they land in the function are
-    // not known to be all of the table.
-    let mut tables_found: HashMap<u64, (Vec<u32>, bool)> = HashMap::new();
+    // in the function or at the start of another, as a tail call does).
+    // Entries read while they land in the function are not known to be all
+    // of the table. An entry that lands at another function's start is
+    // `OUTSIDE` among the landings, and that start is among the table's
+    // pointers, which compare as any pointer to code does: by the pair of
+    // the function there, whose own row shows its change (or, for a part
+    // of this function, its owner's).
+    let mut tables_found: HashMap<u64, (Vec<u32>, Vec<u64>, bool)> = HashMap::new();
     // Tables that lie in code (an x64 PE image's switch tables, indexed
     // from the image base after the function's code): read-only data up to
     // the end of the function that indexes them.
@@ -2730,24 +2738,33 @@ fn place_rows(
             let proven = proven_entries.get_mut(&table).and_then(|entries| {
                 entries.sort_unstable();
                 entries.dedup();
-                entries
+                let mut outside = Vec::new();
+                let landing = entries
                     .iter()
                     .enumerate()
-                    .map(|(at, (index, target))| {
-                        (*index as usize == at).then(|| ordinal(*target)).flatten()
+                    .map(|(at, (position, target))| {
+                        if *position as usize != at {
+                            return None;
+                        }
+                        ordinal(*target).or_else(|| {
+                            index.at_entry(*target)?;
+                            outside.push(*target);
+                            Some(OUTSIDE)
+                        })
                     })
                     .collect::<Option<Vec<u32>>>()
-                    .filter(|landing| !landing.is_empty())
+                    .filter(|landing| !landing.is_empty())?;
+                Some((landing, outside))
             });
-            if let Some(landing) = proven {
-                tables_found.insert(table, (landing, true));
+            if let Some((landing, outside)) = proven {
+                tables_found.insert(table, (landing, outside, true));
             } else if let Some(landing) = jump_table(
                 image,
                 table,
                 &decoded,
                 based.then_some(image_base).flatten(),
             ) {
-                tables_found.insert(table, (landing, false));
+                tables_found.insert(table, (landing, Vec::new(), false));
             }
             if lies_in_code {
                 in_code.insert(table, extent_end);
@@ -2931,10 +2948,14 @@ fn place_rows(
             for byte in bytes {
                 hash.byte(byte);
             }
-        } else if let Some((landing, all)) = jump {
+        } else if let Some((landing, outside, all)) = jump {
             hash.byte(b'J');
             for ordinal in landing {
                 hash.u32(*ordinal);
+            }
+            for start in outside {
+                pointers.extend_from_slice(&start.to_le_bytes());
+                pointees.push(*start);
             }
             whole = *all;
         } else if let Some(text) = text {

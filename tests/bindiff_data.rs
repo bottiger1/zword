@@ -3173,6 +3173,9 @@ fn a_part_only_a_jump_table_enters_is_its_function_s_only_when_the_table_is_prov
     // same. sj_mid alone enters sj_cold4, in the middle, where code that
     // no decoding from the part's start reaches jumps back within the
     // part: it is sj_mid's. The edit changes only the four blocks.
+    // sj_disp's table is whole (each entry lands in sj_disp or at
+    // sj_cold's start, compared by sj_cold's pair), so sj_disp is
+    // identical; sj_disp2's has no extent, so sj_disp2 is the same code.
     let names = symbols(&tail_wrap("sanjt_base_n.so"));
     let may_enter = vec!["may_enter_changed_part".to_string()];
     for stem in ["sanjt", "sanjt_n"] {
@@ -3209,10 +3212,9 @@ fn a_part_only_a_jump_table_enters_is_its_function_s_only_when_the_table_is_prov
             "{stem}: {changed:?}"
         );
         let identical = rows(&store, &old, &new, "identical", &[], &names);
-        assert!(
-            identical.contains_key("sj_disp") && identical.contains_key("sj_disp2"),
-            "{stem}: {identical:?}"
-        );
+        assert!(identical.contains_key("sj_disp"), "{stem}: {identical:?}");
+        let same = rows(&store, &old, &new, "same_code", &[], &names);
+        assert!(same.contains_key("sj_disp2"), "{stem}: {same:?}");
         let summary = zword(&store, &["diff", &old, &new, "--view", "summary"]);
         assert_eq!(
             summary["counts"]["parts"].as_u64(),
@@ -3231,9 +3233,12 @@ fn a_part_one_build_folds_and_the_other_leaves_alone_is_compared_by_its_code() {
     // those blocks read as a jump into ig_owner.cold, so that part has no
     // owner there and is a row of its own; in the edit they do not, and it
     // folds into ig_owner. ig_owner and its part are the same code in both
-    // builds: the pair is identical, and the part's own row pairs with
-    // the folded part as unchanged (a part pair, which the lists leave to
-    // its owner, where both builds fold it). Only ig_run's blocks change.
+    // builds, and the part's own row pairs with the folded part as
+    // unchanged (a part pair, which the lists leave to its owner, where
+    // both builds fold it). Only ig_run's blocks change. The part passes
+    // "neg", three characters, which read as no string: a place nothing
+    // bounds, so ig_owner (and the part's own row) is the same code, not
+    // identical.
     let names = symbols(&tail_wrap("igoto_base_n.so"));
     for stem in ["igoto", "igoto_n"] {
         let suffix = if stem == "igoto" { "" } else { "_n" };
@@ -3246,13 +3251,8 @@ fn a_part_one_build_folds_and_the_other_leaves_alone_is_compared_by_its_code() {
                 && changed.contains_key("ig_run.cold"),
             "{stem}: {changed:?}"
         );
-        let identical = rows(&store, &old, &new, "identical", &[], &names);
-        assert!(identical.contains_key("ig_owner"), "{stem}: {identical:?}");
         let same = rows(&store, &old, &new, "same_code", &[], &names);
-        assert!(
-            !same.contains_key("ig_owner") && !same.contains_key("ig_owner.cold"),
-            "{stem}: {same:?}"
-        );
+        assert!(same.contains_key("ig_owner"), "{stem}: {same:?}");
     }
 }
 
@@ -3265,6 +3265,9 @@ fn bytes_a_sanitizer_puts_before_a_function_s_code_make_a_part_no_one_s() {
     // that part. What the bytes are is not known, so the part has no
     // owner: it stays a row of its own, and sa_c, whose bytes may enter
     // it, is not proven the same. The edit changes a case in the part.
+    // sa_disp's table, which its range check bounds, has entries in the
+    // middle of sa_disp.cold, a function of its own: no extent is proven,
+    // and sa_disp is the same code, not identical.
     let names = symbols(&tail_wrap("sanf_base_n.so"));
     let may_enter = vec!["may_enter_changed_part".to_string()];
     for stem in ["sanf", "sanf_n"] {
@@ -3277,8 +3280,8 @@ fn bytes_a_sanitizer_puts_before_a_function_s_code_make_a_part_no_one_s() {
             "{stem}: {changed:?}"
         );
         assert_eq!(changed.get("sa_c"), Some(&may_enter), "{stem}: {changed:?}");
-        let identical = rows(&store, &old, &new, "identical", &[], &names);
-        assert!(identical.contains_key("sa_disp"), "{stem}: {identical:?}");
+        let same = rows(&store, &old, &new, "same_code", &[], &names);
+        assert!(same.contains_key("sa_disp"), "{stem}: {same:?}");
         let summary = zword(&store, &["diff", &old, &new, "--view", "summary"]);
         assert_eq!(
             summary["counts"]["parts"].as_u64(),
