@@ -53,7 +53,7 @@
 //!   ones.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -105,6 +105,9 @@ const PROPAGATED_NOTE: &str = "Variables with source propagated were not typed b
 /// it), which the psABI does not require.
 pub const EXTENDED_ARGUMENTS: &str =
     "callers extend integer arguments narrower than 32 bits to 32 bits";
+/// The `// assumes:` clause of a function some of whose calls do not show
+/// the arguments after the parameters of the callee's prototype.
+pub const PROTOTYPE_ARGUMENTS: &str = "a callee's prototype lists every parameter it reads";
 
 const MAX_EXPR_DEPTH: usize = 16;
 /// Globals indexed per set.
@@ -303,6 +306,8 @@ struct Context<'a> {
     extension_assumed: std::cell::Cell<bool>,
     /// The variables the text declares with an integer type only.
     integer_vars: HashSet<String>,
+    /// The bytes of each variable's integer declaration ([`integer_widths`]).
+    integer_widths: HashMap<String, u64>,
     /// The XMM registers of `float` or `double` parameters the stored
     /// header does not declare (the text reads them as the caller left
     /// them), once the header shows the prototype; true where a read
@@ -318,6 +323,14 @@ struct Context<'a> {
     /// The parameters of the stored header the prototype does not have,
     /// once the header shows it: read as the caller left them.
     dropped_params: Vec<String>,
+    /// A call's arguments no parameter of its callee's prototype takes
+    /// are not shown.
+    extra_arguments_dropped: bool,
+    /// The variables whose one value is the result of a direct call, by
+    /// the callee.
+    result_vars: HashMap<String, u64>,
+    /// The callees whose prototype's enum result named a constant.
+    result_enums: std::cell::RefCell<BTreeSet<u64>>,
 }
 
 /// The bytes of the integer the stored header of a function returns
@@ -390,6 +403,59 @@ fn struct_fields<'l>(lines: impl Iterator<Item = &'l str>) -> HashMap<String, Op
 /// The variables the text declares with an integer type
 /// (`uint64_t local_10, local_18;`, `uint128_t v1 = ...;`) and with no
 /// other.
+/// The bytes of the integer type the text declares each variable with
+/// (`uint32_t v1, v2;`, the header's parameters); a name declared twice
+/// otherwise has none.
+fn integer_widths<'l>(lines: impl Iterator<Item = &'l str>) -> HashMap<String, u64> {
+    let mut widths: HashMap<String, Option<u64>> = HashMap::new();
+    let mut declare = |spelling: &str, name: &str| {
+        let size = cast_size(spelling).filter(|_| spelling.contains("int"));
+        let entry = widths.entry(name.to_owned()).or_insert(size);
+        if *entry != size {
+            *entry = None;
+        }
+    };
+    for line in lines {
+        let trimmed = line.trim();
+        // The header: `uint64_t f(uint32_t rcx, uint64_t rdx) {`.
+        if !line.starts_with([' ', '/']) && trimmed.ends_with(") {") {
+            if let Some(open) = trimmed.find('(') {
+                for param in trimmed[open + 1..trimmed.len() - 3].split(", ") {
+                    if let Some((spelling, name)) = param.trim().rsplit_once(' ')
+                        && is_identifier(name)
+                    {
+                        declare(spelling, name);
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(declaration) = trimmed.strip_suffix(';') else {
+            continue;
+        };
+        let Some((spelling, names)) = declaration.split_once(' ') else {
+            continue;
+        };
+        if spelling.contains(['(', '*']) || names.starts_with(['=', '*']) {
+            continue;
+        }
+        let names: Vec<&str> = match names.split_once(" = ") {
+            Some((name, _)) => vec![name],
+            None => names.split(", ").collect(),
+        };
+        if !names.iter().all(|name| is_identifier(name)) || cast_size(spelling).is_none() {
+            continue;
+        }
+        for name in names {
+            declare(spelling, name);
+        }
+    }
+    widths
+        .into_iter()
+        .filter_map(|(name, size)| Some((name, size?)))
+        .collect()
+}
+
 fn integer_vars<'l>(lines: impl Iterator<Item = &'l str>) -> HashSet<String> {
     let mut integer = HashSet::new();
     let mut other = HashSet::new();
@@ -553,11 +619,15 @@ pub(crate) fn apply(
         stated: HashMap::new(),
         typed_params: Vec::new(),
         stored_params: HashMap::new(),
+        extra_arguments_dropped: false,
+        result_vars: HashMap::new(),
+        result_enums: std::cell::RefCell::new(BTreeSet::new()),
         float_result: None,
         bool_result: false,
         integer_result: None,
         extension_assumed: std::cell::Cell::new(false),
         integer_vars: integer_vars(lines.iter().map(|line| line.text.as_str())),
+        integer_widths: integer_widths(lines.iter().map(|line| line.text.as_str())),
         caller_left_floats: HashMap::new(),
         forwarded_only: HashMap::new(),
         caller_left_reads: HashSet::new(),
@@ -605,6 +675,19 @@ pub(crate) fn apply(
     let body = Arc::new(flow::Body::read(function, entry, pointer_size));
     context.decls = body.decls.clone();
     context.structs = body.structs.clone();
+    // A variable written once, with the result of a direct call.
+    context.result_vars = body
+        .vars
+        .iter()
+        .filter(|(_, evidence)| !evidence.mixed && evidence.param.is_none())
+        .filter_map(|(name, evidence)| match evidence.writes.as_slice() {
+            [flow::Write::Result(call)] => body
+                .calls
+                .get(*call)
+                .map(|call| (name.clone(), call.callee)),
+            _ => None,
+        })
+        .collect();
     // Nothing travels from a set that types no function, variable or
     // global.
     let sources = [store::SIGNATURE, store::VARIABLE, store::GLOBAL]
@@ -821,14 +904,49 @@ pub(crate) fn apply(
     {
         edits[index].push(edit);
     }
-    // The assumption a narrow parameter's name rests on, on the
-    // `// assumes:` line, or after the header where there is none.
+    // The assumptions the text now rests on, on the `// assumes:` line,
+    // or after the header where there is none: a narrow parameter's name,
+    // the arguments a callee's prototype leaves out, the enum a callee's
+    // prototype gives its result.
+    let mut clauses = Vec::new();
     if context.extension_assumed.get() {
+        clauses.push(EXTENDED_ARGUMENTS.to_owned());
+    }
+    if context.extra_arguments_dropped {
+        clauses.push(PROTOTYPE_ARGUMENTS.to_owned());
+    }
+    let results: Vec<String> = context
+        .result_enums
+        .borrow()
+        .iter()
+        .map(|&callee| {
+            context
+                .function_name(callee)
+                .unwrap_or_else(|| format!("sub_{callee:x}"))
+        })
+        .collect();
+    if !results.is_empty() {
+        clauses.push(format!(
+            "{} returns the enum its prototype gives",
+            results.join(", ")
+        ));
+    }
+    let header_line = header_line.or_else(|| {
+        lines.iter().position(|line| {
+            !line.text.starts_with([' ', '/', '}'])
+                && line.text.trim_end().ends_with(") {")
+                && line.tokens.iter().any(|token| {
+                    token.kind == TokenKind::Function
+                        && token.entity == Some(EntityRef::Address { address: entry })
+                })
+        })
+    });
+    for clause in clauses {
         let assumes = lines
             .iter()
             .position(|line| line.text.starts_with("// assumes: "));
-        if let Some((index, text)) = assumes
-            .map(|index| (index, format!("; {EXTENDED_ARGUMENTS}")))
+        let place = assumes
+            .map(|index| (index, format!("; {clause}")))
             .or_else(|| {
                 header_line.map(|index| {
                     let opening = if header_assumes {
@@ -836,10 +954,11 @@ pub(crate) fn apply(
                     } else {
                         " // assumes: "
                     };
-                    (index, format!("{opening}{EXTENDED_ARGUMENTS}"))
+                    (index, format!("{opening}{clause}"))
                 })
-            })
-        {
+            });
+        if let Some((index, text)) = place {
+            header_assumes |= assumes.is_none();
             let end = lines[index].text.trim_end().len();
             edits[index].push(LineEdit {
                 start: end,
@@ -2066,6 +2185,10 @@ impl Context<'_> {
         // The `float` or `double` parameters passed on whole as an argument
         // of the same type, by their place in the text.
         let mut forwarded = HashSet::new();
+        // What callees' prototypes change of their calls' arguments, and
+        // the arguments of the line no parameter takes.
+        let mut prototyped: Vec<LineEdit> = Vec::new();
+        let mut removed: Vec<(usize, usize)> = Vec::new();
         for (index, token) in tokens.iter().enumerate() {
             let start = token.start as usize;
             if start < covered {
@@ -2233,10 +2356,12 @@ impl Context<'_> {
                     let header = address == self.entry
                         && !text[..start].contains(['(', '='])
                         && text.trim_end().ends_with('{');
-                    let signature = flow::Stated::signature(self, address).or_else(|| {
-                        let definition = self.bound_callees.get(&address)?;
-                        flow::Stated::signature(self, *definition)
-                    });
+                    let callee = if flow::Stated::signature(self, address).is_some() {
+                        Some(address)
+                    } else {
+                        self.bound_callees.get(&address).copied()
+                    };
+                    let signature = callee.and_then(|callee| flow::Stated::signature(self, callee));
                     if !header && let Some(signature) = signature {
                         self.bool_arguments(
                             text,
@@ -2250,6 +2375,16 @@ impl Context<'_> {
                             &signature,
                             &mut forwarded,
                         );
+                        if let Some(callee) = callee {
+                            self.call_prototype(
+                                text,
+                                start + original.len(),
+                                callee,
+                                &signature,
+                                &mut prototyped,
+                                &mut removed,
+                            );
+                        }
                     }
                 }
                 _ => {}
@@ -2263,6 +2398,48 @@ impl Context<'_> {
         });
         if !arguments.is_empty() {
             edits.extend(arguments);
+            edits.sort_by_key(|edit| (edit.start, edit.end));
+        }
+        // An argument no parameter takes goes with every edit inside it.
+        // An edit inside a removed range goes with it; an insertion at
+        // either end of the range belongs to the text kept beside it (the
+        // `)` closing a cast of the last kept argument).
+        let inside = |from: usize, to: usize, edit: &LineEdit| {
+            from <= edit.start
+                && edit.end <= to
+                && !(edit.start == edit.end && (edit.start == from || edit.end == to))
+        };
+        for &(from, to) in &removed {
+            edits.retain(|edit| !inside(from, to, edit));
+            prototyped.retain(|edit| !inside(from, to, edit));
+        }
+        // Each change stays clear of every other edit.
+        prototyped.retain(|change: &LineEdit| {
+            !edits.iter().any(|edit| {
+                if change.start == change.end {
+                    edit.start < change.start && change.start < edit.end
+                } else {
+                    edit.start < change.end && change.start < edit.end
+                }
+            })
+        });
+        for &(from, to) in &removed {
+            if edits.iter().any(|edit| {
+                edit.start < from && from < edit.end || edit.start < to && to < edit.end
+            }) {
+                continue;
+            }
+            self.extra_arguments_dropped = true;
+            prototyped.push(LineEdit {
+                start: from,
+                end: to,
+                was: text[from..to].to_owned(),
+                text: String::new(),
+                kind: "argument",
+            });
+        }
+        if !prototyped.is_empty() {
+            edits.extend(prototyped);
             edits.sort_by_key(|edit| (edit.start, edit.end));
         }
     }
@@ -2383,6 +2560,9 @@ struct EnumValues {
     size: u64,
     /// In declaration order.
     enumerators: Vec<(String, i64)>,
+    /// The callee whose result has the enum, where its prototype says so
+    /// rather than the function itself.
+    from: Option<u64>,
 }
 
 impl EnumValues {
@@ -2422,6 +2602,73 @@ impl EnumValues {
 
 /// The enum a switch selects on and the bytes it reads of the value.
 type Selector = (EnumValues, Option<u64>);
+
+/// Whether an argument's text computes its value without a load, a call
+/// or an assignment: variables, literals, casts and operators only (no
+/// dereference, member, index, call, global, increment or `=`).
+fn pure_argument(argument: &str) -> bool {
+    // Notes on the argument (`/*?*/ `, `/*r9*/ `) say nothing it does.
+    let mut text = String::new();
+    let mut rest = argument;
+    while let Some(open) = rest.find("/*") {
+        text.push_str(&rest[..open]);
+        match rest[open..].find("*/") {
+            Some(close) => rest = &rest[open + close + 2..],
+            None => return false,
+        }
+    }
+    text.push_str(rest);
+    let text = text.trim();
+    if text.is_empty() || text == "?" {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut previous: Option<u8> = None;
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if word(byte) {
+            let start = at;
+            while at < bytes.len() && word(bytes[at]) {
+                at += 1;
+            }
+            let ident = &text[start..at];
+            // A global is read from memory.
+            if ident.starts_with("g_") {
+                return false;
+            }
+            let next = text[at..].trim_start();
+            if next.starts_with('(') && !bytes[start].is_ascii_digit() {
+                return false;
+            }
+            previous = Some(b'a');
+            continue;
+        }
+        match byte {
+            b' ' => {}
+            b'[' | b'.' | b'{' | b'}' | b';' | b'"' | b'\'' => return false,
+            b'-' if bytes.get(at + 1) == Some(&b'>') => return false,
+            b'+' | b'-' if bytes.get(at + 1) == Some(&byte) => return false,
+            b'=' => {
+                let before = previous.unwrap_or(b' ');
+                let compares =
+                    bytes.get(at + 1) == Some(&b'=') || matches!(before, b'=' | b'!' | b'<' | b'>');
+                if !compares {
+                    return false;
+                }
+            }
+            // A `*` after an operand multiplies; anywhere else it loads.
+            b'*' if !matches!(previous, Some(b'a' | b')')) => return false,
+            _ => {}
+        }
+        if byte != b' ' {
+            previous = Some(byte);
+        }
+        at += 1;
+    }
+    true
+}
 
 /// The integer literals `code` returns as the whole value: `return 3;`,
 /// through integer casts (`return (uint64_t)(uint32_t)7;`), or as either
@@ -2567,6 +2814,7 @@ impl Context<'_> {
             spelled: c::render(&stripped, ""),
             size: self.size_of(&stripped)?,
             enumerators: def.enumerators,
+            from: None,
         })
     }
 
@@ -2575,12 +2823,43 @@ impl Context<'_> {
     /// from elsewhere), and the bytes the text reads of it (None: not
     /// known).
     fn enum_of(&self, ident: &str) -> Option<(EnumValues, Option<u64>)> {
-        let values = self.enum_of_type(self.stated.get(ident)?)?;
-        let width = self
-            .stored_params
-            .get(ident)
-            .and_then(|spelled| cast_size(spelled));
-        Some((values, width))
+        if let Some(ty) = self.stated.get(ident) {
+            let values = self.enum_of_type(ty)?;
+            let width = self
+                .stored_params
+                .get(ident)
+                .and_then(|spelled| cast_size(spelled));
+            return Some((values, width));
+        }
+        // The one value of a variable is a call's result: the enum the
+        // callee's prototype returns, where the text declares the
+        // variable no wider (every use reads within the result).
+        let called = *self.result_vars.get(ident)?;
+        let callee = if flow::Stated::signature(self, called).is_some() {
+            called
+        } else {
+            *self.bound_callees.get(&called)?
+        };
+        let signature = flow::Stated::signature(self, callee)?;
+        let folded = self
+            .set
+            .get(store::SIGNATURE, &annotations::address_key(callee))
+            .is_some_and(|entry| store::unpack(&entry.value)["folded_return_differs"] == true);
+        if folded || self.hidden_return(&signature) != Ok(None) {
+            return None;
+        }
+        let values = self.enum_of_type(signature.ret.as_ref()?)?;
+        let width = *self.integer_widths.get(ident)?;
+        if width > values.size {
+            return None;
+        }
+        Some((
+            EnumValues {
+                from: Some(callee),
+                ..values
+            },
+            Some(width),
+        ))
     }
 
     /// The enum of the operand that ends at `end` of `text` (`dir`,
@@ -2686,7 +2965,7 @@ impl Context<'_> {
                         Some((Some((values, width)), at_depth))
                             if label && ends && *at_depth == depth =>
                         {
-                            values.name(value, *width)
+                            values.name(value, *width).map(|name| (name, values.from))
                         }
                         _ => None,
                     }
@@ -2711,18 +2990,25 @@ impl Context<'_> {
                                 && !left.ends_with("<=")
                                 && !left.ends_with(">=")
                         })
-                        .and_then(|(values, width, _)| values.name(value, width))
+                        .and_then(|(values, width, _)| {
+                            values.name(value, width).map(|name| (name, values.from))
+                        })
                 } else if let Some(values) = returned
                     && let Some(&(_, _, width)) = returned_spans
                         .iter()
                         .find(|(from, to, _)| *from == start && *to == end)
                 {
                     let width = width.map_or(values.size, |width| width.min(values.size));
-                    values.name(value, Some(width))
+                    values
+                        .name(value, Some(width))
+                        .map(|name| (name, values.from))
                 } else {
                     None
                 };
-                if let Some(name) = name.filter(|name| !taken.contains(name)) {
+                if let Some((name, from)) = name.filter(|(name, _)| !taken.contains(name)) {
+                    if let Some(callee) = from {
+                        self.result_enums.borrow_mut().insert(callee);
+                    }
                     found.push((start, end, name));
                 }
             }
@@ -2967,6 +3253,243 @@ impl Context<'_> {
                 out.insert(
                     to - (text[from..to].len() - text[from..to].trim_end().len()) - value.len(),
                 );
+            }
+        }
+    }
+
+    /// What the prototype of `callee` (the definition a direct call or a
+    /// bound import reaches) changes of the call whose callee's name ends
+    /// at `after` in `text`, under an x86-64 convention, where its
+    /// parameters are integers, enums, pointers or plain `float` and
+    /// `double`, it returns nothing through a hidden pointer, no function
+    /// identical code folding merged with it passes its values otherwise,
+    /// and each argument's register class is its parameter's
+    /// (Microsoft x64 by position; System V only where nothing is
+    /// floating-point):
+    ///
+    /// - arguments after the parameters of a prototype without `...` go
+    ///   (into `removed`), where each is a value computed without a load,
+    ///   a call or an assignment; otherwise the call stays as printed;
+    /// - fewer arguments than parameters: none is made up, a note says
+    ///   both counts;
+    /// - an argument the caller wrote the low bits of (`/*low 32*/`) to a
+    ///   parameter of no more bits: the note goes, the value is converted
+    ///   to the parameter's type (a literal that fits needs no cast); to a
+    ///   wider parameter it stays;
+    /// - a variable declared wider than its integer parameter: converted
+    ///   to the parameter's type, as C converts it;
+    /// - a literal to an enum parameter: its enumerator, or the literal
+    ///   cast to the enum ([`EnumValues::name`]).
+    fn call_prototype(
+        &self,
+        text: &str,
+        after: usize,
+        callee: u64,
+        signature: &Signature,
+        out: &mut Vec<LineEdit>,
+        removed: &mut Vec<(usize, usize)>,
+    ) {
+        if !matches!(self.abi.name, "sysv-x86_64" | "win64")
+            || self.hidden_return(signature) != Ok(None)
+        {
+            return;
+        }
+        let folded = self
+            .set
+            .get(store::SIGNATURE, &annotations::address_key(callee))
+            .is_some_and(|entry| store::unpack(&entry.value)["folded_passing_differs"] == true);
+        if folded {
+            return;
+        }
+        // Each parameter: its bytes, whether floating-point, its enum.
+        let mut params = Vec::new();
+        for (_, ty) in &signature.params {
+            let stripped = self.strip(ty);
+            let float = match &stripped {
+                Ty::Base {
+                    encoding: Encoding::Float,
+                    size: 4 | 8,
+                    ..
+                } => true,
+                Ty::Base {
+                    encoding: Encoding::Float | Encoding::Other,
+                    ..
+                } => return,
+                Ty::Base { .. }
+                | Ty::Pointer { .. }
+                | Ty::Named {
+                    kind: DefKind::Enum,
+                    ..
+                } => false,
+                _ => return,
+            };
+            let Some(size) = self
+                .size_of(&stripped)
+                .filter(|size| (1..=8).contains(size))
+            else {
+                return;
+            };
+            let pointer = matches!(stripped, Ty::Pointer { .. });
+            params.push((size, float, pointer, ty.clone()));
+        }
+        let Some(mut spans) = call_arguments(text, after) else {
+            return;
+        };
+        if spans.len() == 1 && text[spans[0].0..spans[0].1].trim().is_empty() {
+            spans.clear();
+        }
+        let floats = |(from, to): &(usize, usize)| {
+            let argument = text[*from..*to].trim_start();
+            ["/*xmm", "/*float*/", "/*double*/", "xmm"]
+                .iter()
+                .any(|form| argument.starts_with(form))
+        };
+        if self.abi.name == "win64" {
+            if spans
+                .iter()
+                .zip(&params)
+                .any(|(span, (_, float, _, _))| floats(span) != *float)
+            {
+                return;
+            }
+        } else if spans.iter().any(floats) || params.iter().any(|(_, float, _, _)| *float) {
+            return;
+        }
+        let close = spans.last().map_or(after + 1, |&(_, to)| to);
+        if spans.len() > params.len() && !signature.variadic {
+            let extra = &spans[params.len()..];
+            if !extra
+                .iter()
+                .all(|&(from, to)| pure_argument(&text[from..to]))
+            {
+                return;
+            }
+            let from = match params.len() {
+                0 => spans[0].0,
+                kept => spans[kept - 1].1,
+            };
+            removed.push((from, close));
+        } else if spans.len() < params.len() {
+            out.push(LineEdit {
+                start: close + 1,
+                end: close + 1,
+                text: format!(
+                    " /* the prototype has {} parameters; the code sets {} */",
+                    params.len(),
+                    spans.len()
+                ),
+                kind: "argument",
+                was: String::new(),
+            });
+        }
+        for (&(from, to), (size, float, pointer, ty)) in spans.iter().zip(&params) {
+            if *float || *pointer {
+                continue;
+            }
+            let lead = text[from..to].len() - text[from..to].trim_start().len();
+            let mut at = from + lead;
+            let end = from + text[from..to].trim_end().len();
+            // `/*low 32*/ `: the bits the caller wrote.
+            let mut written = None;
+            if let Some(rest) = text[at..end].strip_prefix("/*low ")
+                && let Some((bits, _)) = rest.split_once("*/ ")
+                && let Ok(bits) = bits.parse::<u64>()
+            {
+                if size * 8 > bits {
+                    continue;
+                }
+                written = Some(bits / 8);
+                let note = "/*low */ ".len() + bits.to_string().len();
+                out.push(LineEdit {
+                    start: at,
+                    end: at + note,
+                    text: String::new(),
+                    kind: "argument",
+                    was: text[at..at + note].to_owned(),
+                });
+                at += note;
+            } else if text[at..end].starts_with("/*") {
+                continue;
+            }
+            let argument = &text[at..end];
+            if let Some(value) = literal_value(argument) {
+                if let Some(values) = self.enum_of_type(ty) {
+                    let width = written.map_or(values.size, |bytes| bytes.min(values.size));
+                    if let Some(name) = values.name(value, Some(width)).filter(|name| {
+                        // A name the text gives something else would read
+                        // as that.
+                        !self.vars.contains_key(name)
+                            && !self
+                                .vars
+                                .values()
+                                .any(|var| var.name.as_ref() == Some(name))
+                            && !text.match_indices(name.as_str()).any(|(at, _)| {
+                                let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+                                let bytes = text.as_bytes();
+                                !(at > 0 && word(bytes[at - 1]))
+                                    && !bytes.get(at + name.len()).is_some_and(|&b| word(b))
+                            })
+                    }) {
+                        out.push(LineEdit {
+                            start: at,
+                            end,
+                            text: name,
+                            kind: "enumerator",
+                            was: argument.to_owned(),
+                        });
+                    }
+                    continue;
+                }
+                // A literal that fits converts to the same value.
+                if value < 1u64 << (size * 8 - 1).min(63) {
+                    continue;
+                }
+            }
+            // How many bytes the argument has where the text says.
+            let wide = written.or_else(|| {
+                if is_identifier(argument) {
+                    self.integer_widths.get(argument).copied()
+                } else {
+                    None
+                }
+            });
+            if wide.is_none_or(|wide| wide <= *size) && written.is_none() {
+                continue;
+            }
+            // `bool_arguments` passes the byte a `bool` takes.
+            if matches!(
+                self.strip(ty),
+                Ty::Base {
+                    encoding: Encoding::Bool,
+                    ..
+                }
+            ) {
+                continue;
+            }
+            let cast = format!("({})", c::render(ty, ""));
+            if is_identifier(argument) || literal_value(argument).is_some() {
+                out.push(LineEdit {
+                    start: at,
+                    end: at,
+                    text: cast,
+                    kind: "argument",
+                    was: String::new(),
+                });
+            } else {
+                out.push(LineEdit {
+                    start: at,
+                    end: at,
+                    text: format!("{cast}("),
+                    kind: "argument",
+                    was: String::new(),
+                });
+                out.push(LineEdit {
+                    start: end,
+                    end,
+                    text: ")".to_owned(),
+                    kind: "argument",
+                    was: String::new(),
+                });
             }
         }
     }
@@ -6217,6 +6740,92 @@ mod tests {
         }
     }
 
+    /// A call whose callee's prototype has fewer parameters than the code
+    /// sets shows only the parameters' arguments, where the others are
+    /// computed without a load, a call or an assignment (the statement
+    /// computing one stays); fewer arguments than parameters get a note;
+    /// a stack argument written in its low 32 bits to a 32-bit parameter
+    /// loses its note; a wider variable is converted; a literal to an enum
+    /// is its enumerator, and so is one compared with a variable holding
+    /// a call's enum result. Arguments of `...`, and calls whose register
+    /// classes disagree with the prototype's, stay as printed.
+    #[test]
+    fn callee_prototypes_shape_their_calls() {
+        let prototypes: &[(&str, &str)] = &[
+            ("0x6000", "long one(long a)"),
+            ("0x6100", "long three(long a, long b, long c)"),
+            ("0x6200", "int pr(const char *f, ...)"),
+            (
+                "0x6300",
+                "void set(enum mode m, int n, int a, int b, int c, int d)",
+            ),
+            ("0x6400", "long fl(double d, long k)"),
+            ("0x6500", "enum mode get(long k)"),
+        ];
+        let texts = [
+            "uint64_t sub_5000(uint64_t rcx, uint64_t rdx) {",
+            "    uint32_t v1;",
+            "    uint64_t v2;",
+            "    v2 = sub_9000();",
+            "    sub_6000(rcx, rdx, v2 + 1);",
+            "    sub_6000(rcx, sub_9000());",
+            "    sub_6000(rcx, *(uint64_t *)rdx);",
+            "    sub_6000(rcx, g_180001000);",
+            "    sub_6100(rcx, rdx);",
+            "    sub_6200(rcx, rdx, v2);",
+            "    sub_6300(1, v2, 2, 3, /*low 32*/ 0xff, /*low 32*/ v2);",
+            "    sub_6300(5, v2, 2, 3, /*low 16*/ 0xff, 0);",
+            "    sub_6400(rcx, rdx);",
+            "    v1 = sub_6500(rcx);",
+            "    if (v1 == 4) return 1;",
+            "    return 0;",
+            "}",
+        ];
+        let shown = folded_texts(Abi::WIN64, prototypes, &[], 0x5000, &[], &texts);
+        let expected = [
+            "uint64_t sub_5000(uint64_t rcx, uint64_t rdx) { // assumes: a callee's prototype \
+             lists every parameter it reads; get returns the enum its prototype gives",
+            "    uint32_t v1;",
+            "    uint64_t v2;",
+            "    v2 = sub_9000();",
+            "    one((long)rcx);",
+            "    one(rcx, sub_9000());",
+            "    one(rcx, *(uint64_t *)rdx);",
+            "    one(rcx, g_180001000);",
+            "    three((long)rcx, (long)rdx) /* the prototype has 3 parameters; the code sets 2 */;",
+            "    pr(rcx, rdx, v2);",
+            "    set(M_ON, (int)v2, 2, 3, 0xff, (int)v2);",
+            // A value no enumerator has; a parameter wider than written.
+            "    set((enum mode)5, (int)v2, 2, 3, /*low 16*/ 0xff, 0);",
+            "    fl(rcx, rdx);",
+            "    v1 = get((long)rcx);",
+            "    if (v1 == M_WAIT) return 1;",
+            "    return 0;",
+            "}",
+        ];
+        assert_eq!(shown, expected, "{shown:#?}");
+        // System V: `long` is the register's width.
+        let texts = [
+            "uint64_t sub_5000(uint64_t rdi, uint64_t rsi) {",
+            "    sub_6000(rdi, rsi);",
+            "    sub_6400(rdi, xmm0);",
+            "}",
+        ];
+        let shown = folded_texts(Abi::SYSV_X86_64, prototypes, &[], 0x5000, &[], &texts);
+        assert_eq!(shown[1], "    one(rdi);", "{shown:#?}");
+        assert_eq!(shown[2], "    fl(rdi, xmm0);", "{shown:#?}");
+        // Folded with a function that passes its values otherwise.
+        let shown = folded_texts(
+            Abi::WIN64,
+            prototypes,
+            &["0x6000"],
+            0x5000,
+            &[],
+            &texts[..2],
+        );
+        assert_eq!(shown[1], "    one(rdi, rsi);", "{shown:#?}");
+    }
+
     /// Where the stored parameters stay (a register the prototype lacks is
     /// read, not passed on), the return type the signature gives still
     /// replaces the stored one, and the constants the function returns,
@@ -6499,15 +7108,30 @@ mod tests {
                 ),
                 // An inferred argument list longer than the prototype: by
                 // position; the header, which keeps its own list, is no call.
-                // (R8 is not passed on whole: the header keeps its count.)
+                // (R8 is not passed on whole: the header keeps its count;
+                // the extra argument loads, so it stays.)
                 (
                     0x2500,
                     &[
                         "uint64_t sub_2500(uint64_t rcx, uint64_t rdx, uint64_t r8) {",
-                        "    return sub_2100(rcx & 1, 2, r8 ^ 1) + 1;",
+                        "    return sub_2100(rcx & 1, 2, *(uint64_t *)r8) + 1;",
                         "}",
                     ],
-                    &["    return callee((uint8_t)(a & 1), 2, r8 ^ 1) + 1;", "}"],
+                    &[
+                        "    return callee((uint8_t)(a & 1), 2, *(uint64_t *)r8) + 1;",
+                        "}",
+                    ],
+                ),
+                // A pure extra argument after a narrowed one is dropped;
+                // the `)` closing the narrowing cast stays.
+                (
+                    0x2600,
+                    &[
+                        "uint64_t sub_2600(uint64_t rcx, uint64_t rdx, uint64_t r8) {",
+                        "    return sub_2300(rcx ^ 1, r8) + 1;",
+                        "}",
+                    ],
+                    &["    return q_b((uint8_t)(rcx ^ 1)) + 1;", "}"],
                 ),
             ],
         );
