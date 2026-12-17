@@ -975,7 +975,26 @@ pub(crate) struct KeyContext<'k, 'a> {
 }
 
 /// See [`KeyContext::deep`].
-pub(crate) type DeepKeys = RefCell<HashMap<(bool, u64, u32), u64>>;
+#[derive(Default)]
+pub(crate) struct DeepKeys {
+    keys: RefCell<HashMap<(bool, u64, u32), u64>>,
+    /// Whether code with no pair is keyed with where the data mapping
+    /// puts the places it reads. Only to choose among rivals for a pair:
+    /// the layout tells apart the copies of one function that each unit
+    /// defines with an object of its own, but proves nothing of what
+    /// they hold, so a pair's changes are never keyed by it.
+    placed: bool,
+}
+
+impl DeepKeys {
+    /// Keys that choose among rivals for a pair (see `placed`).
+    pub fn placed() -> Self {
+        Self {
+            placed: true,
+            ..Self::default()
+        }
+    }
+}
 
 /// How deep code with no pair is compared through what it refers to:
 /// beyond this, by its instructions alone.
@@ -1118,7 +1137,7 @@ impl KeyContext<'_, '_> {
     /// Code keyed by `seed` (its instructions) and the keys of its
     /// references one level down.
     fn deep(&self, at: (bool, u64), seed: u64, references: &[Reference], level: u32) -> u64 {
-        if let Some(key) = self.deep.borrow().get(&(at.0, at.1, level)) {
+        if let Some(key) = self.deep.keys.borrow().get(&(at.0, at.1, level)) {
             return *key;
         }
         let mut hash = Hash::new(b'K');
@@ -1142,7 +1161,7 @@ impl KeyContext<'_, '_> {
             }
         }
         let key = hash.finish();
-        self.deep.borrow_mut().insert((at.0, at.1, level), key);
+        self.deep.keys.borrow_mut().insert((at.0, at.1, level), key);
         key
     }
 
@@ -1218,7 +1237,18 @@ impl KeyContext<'_, '_> {
                 None => return (6, key),
             },
             PlaceKind::Plain(initial) => {
-                let at = if self.is_old {
+                // Within the key of code no pair names (`level` above 0),
+                // which never proves that two references correspond, a
+                // place is keyed by what it holds alone: where the mapping
+                // puts it would tell apart the copies of one function that
+                // each unit defines with an object of its own (a function
+                // and the static object it returns, from a header many
+                // units include), when nothing says which copy is which.
+                // Choosing among rivals for a pair, it still may (see
+                // `DeepKeys::placed`).
+                let at = if level > 0 && !self.deep.placed {
+                    None
+                } else if self.is_old {
                     self.map.mapped(target)
                 } else {
                     self.map.covers(target).then_some(target)
@@ -2688,7 +2718,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             .map(|(at, pair)| (at as u32, pair.old, pair.new, pair.basis)),
         use_names,
     );
-    let (old_deep, new_deep) = (DeepKeys::default(), DeepKeys::default());
+    let (old_deep, new_deep) = (DeepKeys::placed(), DeepKeys::placed());
     let mut doubtful: Vec<(u32, u32)> = matching
         .pairs
         .iter()
@@ -2830,7 +2860,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
     let mut in_group_old = vec![false; old.len()];
     let mut in_group_new = vec![false; new.len()];
     // Keyed afresh: the doubtful pairs above are no longer pairs.
-    let (old_deep, new_deep) = (DeepKeys::default(), DeepKeys::default());
+    let (old_deep, new_deep) = (DeepKeys::placed(), DeepKeys::placed());
     for (_, (olds, news)) in components {
         if olds.is_empty() || news.is_empty() {
             continue;

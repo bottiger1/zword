@@ -2626,6 +2626,32 @@ fn a_static_object_named_alike_in_many_units_is_unproven_where_the_units_move() 
 }
 
 #[test]
+fn a_copy_of_one_function_in_many_units_is_keyed_by_what_it_reads_not_where_it_lies() {
+    // Six units each have their own copies of two static objects, of the
+    // two functions that return them and of an entry that points to
+    // those, all named alike; each unit's constructor passes its entry on.
+    // Only the last two units hold data the mapping anchors on. Unit 2
+    // gaining an array moves the objects after it: no copy of the
+    // functions pairs, and where the mapping puts the object a copy reads
+    // proves nothing of which copy it is, so no constructor changed. Unit
+    // 3's copy changed shows on its constructor, and only there.
+    for compiler in ["gcc", "clang"] {
+        let file = |build: u32| fixture(&format!("unit_iface_{compiler}_{build}.so"));
+        let names = symbols(&file(1));
+        let scratch = Scratch::new(&format!("bindiff-data-unit-iface-{compiler}"));
+        let store = scratch.0.join("store");
+        let changed = rows(&store, &file(1), &file(2), "changed", &[], &names);
+        assert!(changed.is_empty(), "{compiler} 1->2: {changed:?}");
+        let changed = rows(&store, &file(1), &file(3), "changed", &[], &names);
+        assert_eq!(
+            changed.keys().collect::<Vec<_>>(),
+            ["ui_init_3"],
+            "{compiler} 1->3: {changed:?}"
+        );
+    }
+}
+
+#[test]
 fn a_data_name_of_two_places_proves_neither() {
     // Two units each hold a static helper and the static state it writes,
     // under the same names. Build 2 moves use() to the other unit, so it

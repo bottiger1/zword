@@ -429,3 +429,20 @@ for e in 1 2; do
   gcc -O2 -fno-inline -fno-optimize-sibling-calls -fPIE -pie -nostdlib -ffreestanding \
     -fno-stack-protector -Wl,--build-id=none -DEDIT=$e -o twin_chain_$e.elf twin_chain.c
 done
+# unit_iface.c: six units, each with its own copies of two objects, of the
+# functions that return them and of an entry that points to those, named
+# alike (gcc and clang 16, CLANG): the base (1), unit 2 with an array
+# before its objects (2), and unit 3's copy of a function changed too (3).
+O=$(mktemp -d)
+for c in gcc ${CLANG:-clang-16}; do
+  t=gcc; [ $c = gcc ] || t=clang
+  for e in 1 2 3; do
+    pad=0; edit=0; [ $e -ge 2 ] && pad=1; [ $e = 3 ] && edit=1
+    for u in 1 2 3 4 5 6; do
+      $c -O2 -fPIC -nostdlib -g0 -fno-stack-protector -fcf-protection=none -c \
+        -DUNIT=$u -DLAST=5 -DPAD=$pad -DEDIT=$edit -o $O/uf_${e}_$u.o unit_iface.c
+    done
+    $c -shared -nostdlib -Wl,--build-id=none -o unit_iface_${t}_$e.so \
+      $O/uf_${e}_1.o $O/uf_${e}_2.o $O/uf_${e}_3.o $O/uf_${e}_4.o $O/uf_${e}_5.o $O/uf_${e}_6.o
+  done
+done
