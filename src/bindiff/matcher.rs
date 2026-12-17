@@ -6,7 +6,7 @@
 //! candidates are reported as ambiguous groups instead.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::function_index::{FunctionIndex, NameKind, evidence};
 
@@ -1773,6 +1773,66 @@ impl<'a> Side<'a> {
         &self.identities[ordinal as usize]
     }
 
+    /// Per function: the functions whose comparison keys can reach it
+    /// one step away: those that call or jump to it or into it (or into a
+    /// piece of code that does), or that read a place holding a pointer to
+    /// it.
+    fn referrers(&self) -> Vec<Vec<u32>> {
+        let features = self.features;
+        let mut referrers: Vec<Vec<u32>> = vec![Vec::new(); self.len()];
+        let mut targets = Vec::new();
+        for (ordinal, function) in features.functions.iter().enumerate() {
+            targets.clear();
+            for reference in features.references_of(function) {
+                self.reached(reference, &mut targets, 0);
+            }
+            targets.sort_unstable();
+            targets.dedup();
+            for target in &targets {
+                referrers[*target as usize].push(ordinal as u32);
+            }
+        }
+        referrers
+    }
+
+    /// The functions a reference's key can name (see [`Side::referrers`]),
+    /// through pieces of code as deep as their keys go.
+    fn reached(&self, reference: &Reference, targets: &mut Vec<u32>, depth: u32) {
+        let features = self.features;
+        match self
+            .resolver
+            .target(reference.kind, reference.target, reference.width)
+        {
+            Target::Function(callee) => targets.push(callee),
+            Target::Other if reference.kind.is_transfer() => {
+                if let Some(holder) = features.function_holding(reference.target) {
+                    targets.push(holder);
+                } else if depth <= MAX_DEPTH
+                    && let Some(piece) = features.piece_at(reference.target)
+                {
+                    for inner in features.references_of_piece(piece) {
+                        self.reached(inner, targets, depth + 1);
+                    }
+                }
+            }
+            Target::Other => {
+                if let Some(place) = features
+                    .place_at(reference.target, reference.width)
+                    .or_else(|| features.place_any(reference.target))
+                {
+                    for pointee in features.pointers_of(place) {
+                        if let Target::Function(callee) =
+                            self.resolver.target(RefKind::Data, *pointee, 0)
+                        {
+                            targets.push(callee);
+                        }
+                    }
+                }
+            }
+            Target::Import(_) | Target::String(_) => {}
+        }
+    }
+
     /// The import name hash an unmatched function stands for when names
     /// are used: its observed name, when neither build gives it to
     /// another function.
@@ -2860,12 +2920,19 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
     // unless its own code and data are proven: classify, mark the pairs
     // that rest on callers and are only the same code, and classify again
     // until no more are marked. Marking only turns identical into the same
-    // code, so the set only grows and the loop ends.
+    // code, so the set only grows and the loop ends. After the first round
+    // only the pairs whose keys can reach a newly marked pair are
+    // classified again (see `referring_pairs`), unless the group keys
+    // moved.
     let unclassified = pairs.clone();
+    let mut classified = unclassified.clone();
     let mut dependent_pairs = vec![false; pairs.len()];
+    let mut queue: Option<Vec<usize>> = None;
+    let mut previous_groups = None;
+    let mut referrers = None;
     loop {
         let (old_deep, new_deep) = (DeepKeys::default(), DeepKeys::default());
-        let (old_groups, new_groups) = group_keys(
+        let groups = group_keys(
             old,
             new,
             &outcome.groups,
@@ -2876,8 +2943,16 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             use_names,
             &map,
         );
-        pairs.clone_from(&unclassified);
-        for pair in pairs.iter_mut() {
+        if previous_groups.as_ref() != Some(&groups) {
+            queue = None;
+        }
+        let (old_groups, new_groups) = &groups;
+        let todo = queue
+            .take()
+            .unwrap_or_else(|| (0..classified.len()).collect());
+        for at in todo {
+            let pair = &mut classified[at];
+            *pair = unclassified[at];
             classify(
                 old,
                 new,
@@ -2888,10 +2963,11 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
                 use_names,
                 &map,
                 (&old_deep, &new_deep),
-                (&old_groups, &new_groups),
+                (old_groups, new_groups),
                 pair,
             );
         }
+        pairs.clone_from(&classified);
         compare_parts(old, new, &matching.old_pair, &matching.new_pair, &mut pairs);
         let marked: Vec<bool> = pairs
             .iter()
@@ -2901,7 +2977,18 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         if marked == dependent_pairs {
             break;
         }
+        let newly: Vec<usize> = (0..marked.len())
+            .filter(|at| marked[*at] && !dependent_pairs[*at])
+            .collect();
         dependent_pairs = marked;
+        let referrers = referrers.get_or_insert_with(|| (old.referrers(), new.referrers()));
+        queue = Some(referring_pairs(
+            &pairs,
+            &newly,
+            (&referrers.0, &referrers.1),
+            (&matching.old_pair, &matching.new_pair),
+        ));
+        previous_groups = Some(groups);
     }
     // A part pair whose owners are paired with each other is folded into
     // the owner pair, which compare_parts marked if the part differs.
@@ -2970,6 +3057,50 @@ pub(crate) fn combined_tokens(
         tokens.push(hash.finish32());
     }
     tokens
+}
+
+/// The pairs whose comparison keys can name one of the pairs `newly`: a
+/// pair one of whose functions calls, jumps into, or reads a place that
+/// points at a function of a newly marked pair, directly or through
+/// functions with no pair (whose keys are their own references, see
+/// [`KeyContext::function`]). Only those can classify otherwise once the
+/// newly marked pairs key as unproven.
+fn referring_pairs(
+    pairs: &[Pair],
+    newly: &[usize],
+    referrers: (&[Vec<u32>], &[Vec<u32>]),
+    pair_of: (&[Option<u32>], &[Option<u32>]),
+) -> Vec<usize> {
+    // A newly marked pair's own keys name it where its code calls itself
+    // or another newly marked pair.
+    let mut found: BTreeSet<usize> = newly.iter().copied().collect();
+    for (side, referrers, pair_of) in [
+        (true, referrers.0, pair_of.0),
+        (false, referrers.1, pair_of.1),
+    ] {
+        let mut seen = vec![false; referrers.len()];
+        let mut stack: Vec<u32> = newly
+            .iter()
+            .map(|at| if side { pairs[*at].old } else { pairs[*at].new })
+            .collect();
+        for ordinal in &stack {
+            seen[*ordinal as usize] = true;
+        }
+        while let Some(ordinal) = stack.pop() {
+            for referrer in &referrers[ordinal as usize] {
+                if std::mem::replace(&mut seen[*referrer as usize], true) {
+                    continue;
+                }
+                match pair_of[*referrer as usize] {
+                    Some(at) => {
+                        found.insert(at as usize);
+                    }
+                    None => stack.push(*referrer),
+                }
+            }
+        }
+    }
+    found.into_iter().collect()
 }
 
 /// A function's own code includes its parts: a pair whose part is paired
