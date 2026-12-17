@@ -590,6 +590,115 @@ fn a_call_with_no_version_leaves_the_versioned_calls_of_that_name_keyed_by_versi
 }
 
 #[test]
+fn rivals_that_do_the_same_are_paired_and_a_call_to_one_compares_by_what_it_does() {
+    let scratch = Scratch::new("bindiff-data-throwers");
+    let store = scratch.0.join("store");
+    let one = fixture("throwers_1.dll");
+    // Two helpers of one shape, each throwing its own type (cl, x64): their
+    // code differs only in the constructor they call and the throw
+    // information they pass, which holds image-relative addresses that
+    // move with the layout. g_check_first calls the first, g_check_second
+    // the second. Without the throw information read for what it names,
+    // nothing tells the helpers apart and neither is paired.
+    let (first, second) = ("0x1800010e0", "0x180001110");
+    let pairs = |new: &str, view: &str| -> Vec<(String, String, String)> {
+        let answer = zword(
+            &store,
+            &["diff", &one, new, "--view", view, "--limit", "256"],
+        );
+        answer["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{answer}"))
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row["old"]["name"].as_str().unwrap_or("").to_owned(),
+                    row["old"]["address"].as_str()?.to_owned(),
+                    row["new"]["address"].as_str()?.to_owned(),
+                ))
+            })
+            .collect()
+    };
+    // Build 2 moves the data while the code stays the same: each helper
+    // pairs with its own, and the callers are identical. (The helpers
+    // themselves are not shown identical: the copy constructors their
+    // throw information names are rivals that set other tables.)
+    let two = fixture("throwers_2.dll");
+    let identical = pairs(&two, "identical");
+    let mut paired = identical.clone();
+    paired.extend(pairs(&two, "changed"));
+    paired.extend(pairs(&two, "same_code"));
+    for helper in [first, second] {
+        assert!(
+            paired
+                .iter()
+                .any(|(_, old, new)| old == helper && new == helper),
+            "{helper}: {paired:?}"
+        );
+    }
+    for caller in ["g_check_first", "g_check_second"] {
+        assert!(
+            identical.iter().any(|(name, _, _)| name == caller),
+            "{caller}: {identical:?}"
+        );
+    }
+    // Build 3 has the first helper throw another type of the same shape:
+    // neither it nor its caller is the same as before.
+    let three = fixture("throwers_3.dll");
+    let mut same = pairs(&three, "identical");
+    same.extend(pairs(&three, "same_code"));
+    assert!(
+        !same
+            .iter()
+            .any(|(name, old, _)| name == "g_check_first" || old == first),
+        "{same:?}"
+    );
+}
+
+#[test]
+fn a_call_into_rivals_that_all_do_the_same_runs_the_same_code() {
+    let scratch = Scratch::new("bindiff-data-twins");
+    let store = scratch.0.join("store");
+    for optimisation in ["O0", "O2"] {
+        let old = fixture(&format!("twins_{optimisation}_base.elf"));
+        let names = symbols(&old);
+        let view = |edit: &str, view: &str| {
+            let new = fixture(&format!("twins_{optimisation}_{edit}.elf"));
+            rows(&store, &old, &new, view, &["--no-names"], &names)
+        };
+        // Without names ma and mb stay rivals; both do the same, so
+        // whichever the table gives t_twin, the same code runs.
+        let unmatched = zword(
+            &store,
+            &[
+                "diff",
+                &old,
+                &fixture(&format!("twins_{optimisation}_move.elf")),
+                "--no-names",
+                "--view",
+                "unmatched",
+            ],
+        );
+        assert_eq!(
+            unmatched["counts"]["ambiguous_groups"], 1,
+            "{optimisation}: {unmatched}"
+        );
+        let identical = view("move", "identical");
+        assert!(
+            identical.contains_key("t_twin"),
+            "{optimisation}: {identical:?}"
+        );
+        // mb now does something else: which one t_twin reaches matters.
+        let identical = view("differ", "identical");
+        let same = view("differ", "same_code");
+        assert!(
+            !identical.contains_key("t_twin") && !same.contains_key("t_twin"),
+            "{optimisation}: {identical:?} {same:?}"
+        );
+    }
+}
+
+#[test]
 fn a_call_to_an_import_and_a_call_to_the_images_own_copy_of_it_differ() {
     let scratch = Scratch::new("bindiff-data-static-copy");
     let store = scratch.0.join("store");
@@ -929,40 +1038,20 @@ fn a_call_to_a_function_with_no_pair_compares_what_that_function_reads() {
                 ],
             )
         };
-        // Without names ka and kb have the same instructions and neither
-        // is paired, but they read globals that start with other values:
-        // the call goes to other code.
+        // Without names ka and kb have the same instructions, but they
+        // read globals that start with other values: each pairs with its
+        // own, and the call goes to other code.
         let changed = view("changed");
         let row = row_of(&changed, &names, "t_ucall")
             .unwrap_or_else(|| panic!("{optimisation}: t_ucall is not changed: {changed}"));
         assert_eq!(row["class"], "changed", "{optimisation}: {row}");
-        // t_utab reads the same table of ka and kb in both builds: the
-        // same code, with references the pairing cannot place.
-        let same = view("same_code");
-        let row = row_of(&same, &names, "t_utab")
-            .unwrap_or_else(|| panic!("{optimisation}: t_utab is not same_code: {same}"));
-        assert_eq!(
-            row["unproven"],
-            serde_json::json!(["data"]),
-            "{optimisation}: {row}"
+        // t_utab reads the same table of ka and kb in both builds, each
+        // entry the function paired with the one before.
+        let identical = view("identical");
+        assert!(
+            row_of(&identical, &names, "t_utab").is_some(),
+            "{optimisation}: t_utab is not identical: {identical}"
         );
-        let pair = zword(
-            &store,
-            &[
-                "diff",
-                &old,
-                &new,
-                "--view",
-                "pair",
-                "--function",
-                "t_utab",
-                "--no-names",
-            ],
-        );
-        for side in ["old", "new"] {
-            let items = pair["code"]["unproven"][side]["items"].as_array().unwrap();
-            assert!(!items.is_empty(), "{optimisation} {side}: {pair}");
-        }
     }
 }
 

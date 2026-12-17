@@ -732,6 +732,10 @@ pub(crate) const READ_ONLY_VALUE: u8 = 12;
 /// (a runtime linked statically in one build and dynamically in the other).
 const LOCAL_NAME: u8 = 7;
 
+/// The tag of a call into an ambiguous group whose members all do the
+/// same, keyed by what they do.
+const GROUP: u8 = 13;
+
 /// How one build's references are keyed for comparison with the other's.
 pub(crate) struct KeyContext<'k, 'a> {
     pub resolver: &'k Resolver<'a>,
@@ -748,6 +752,10 @@ pub(crate) struct KeyContext<'k, 'a> {
     /// says which function the slot holds, so a table that points to it
     /// is not proven by it.
     pub slot_only: &'k dyn Fn(u32) -> bool,
+    /// Per function with no pair: the key every member of its ambiguous
+    /// group shares, when every member in both builds has the same code,
+    /// constants and proven references (see `group_keys`).
+    pub group_key: &'k dyn Fn(u32) -> Option<u64>,
 }
 
 /// See [`KeyContext::deep`].
@@ -756,6 +764,94 @@ pub(crate) type DeepKeys = RefCell<HashMap<(bool, u64, u32), u64>>;
 /// How deep code with no pair is compared through what it refers to:
 /// beyond this, by its instructions alone.
 const MAX_DEPTH: u32 = 3;
+
+/// What a function is, as rivals for one pair compare: its instructions
+/// with their operands, its constants, and the key of each reference
+/// (see [`reference_keys`]); and whether every one of those references is
+/// proven. None for code that could not be read.
+#[allow(clippy::too_many_arguments)]
+fn member_key(
+    side: &Side<'_>,
+    ordinal: u32,
+    pair_of: &dyn Fn(u32) -> Option<u32>,
+    slot_only: &dyn Fn(u32) -> bool,
+    use_names: bool,
+    map: &DataMap,
+    is_old: bool,
+    deep: &DeepKeys,
+) -> Option<(u64, bool)> {
+    if !side.usable(ordinal as usize) {
+        return None;
+    }
+    let features = side.features;
+    let function = &features.functions[ordinal as usize];
+    let mut hash = Hash::new(b'M');
+    hash.u64(function.strict_hash);
+    hash.u32(function.constant_count);
+    for constant in features.constants_of(function) {
+        hash.u64(*constant);
+    }
+    let mut proven = true;
+    for key in side.keys(
+        ordinal,
+        pair_of,
+        slot_only,
+        &|_| None,
+        use_names,
+        map,
+        is_old,
+        deep,
+    ) {
+        proven &= key.0 & UNPROVEN == 0;
+        hash.byte(key.0);
+        hash.u64(key.1);
+    }
+    Some((hash.finish(), proven))
+}
+
+/// Per function of each build: the key of the ambiguous group it is a
+/// member of, when every member in both builds keys alike with every
+/// reference proven ([`member_key`]). A call into such a group runs the
+/// same code whichever member it reaches.
+#[allow(clippy::too_many_arguments)]
+fn group_keys(
+    old: &Side<'_>,
+    new: &Side<'_>,
+    groups: &[(Vec<u32>, Vec<u32>)],
+    old_pair: &[Option<u32>],
+    new_pair: &[Option<u32>],
+    slot_pairs: &[bool],
+    use_names: bool,
+    map: &DataMap,
+) -> (HashMap<u32, u64>, HashMap<u32, u64>) {
+    let old_of = |ordinal: u32| old_pair.get(ordinal as usize).copied().flatten();
+    let new_of = |ordinal: u32| new_pair.get(ordinal as usize).copied().flatten();
+    let slot_only = |pair: u32| slot_pairs.get(pair as usize).copied().unwrap_or(false);
+    let (old_deep, new_deep) = (DeepKeys::default(), DeepKeys::default());
+    let (mut old_keys, mut new_keys) = (HashMap::new(), HashMap::new());
+    for (olds, news) in groups {
+        let mut keys = olds
+            .iter()
+            .map(|o| {
+                member_key(
+                    old, *o, &old_of, &slot_only, use_names, map, true, &old_deep,
+                )
+            })
+            .chain(news.iter().map(|n| {
+                member_key(
+                    new, *n, &new_of, &slot_only, use_names, map, false, &new_deep,
+                )
+            }));
+        let Some(Some((first, true))) = keys.next() else {
+            continue;
+        };
+        if keys.all(|key| key == Some((first, true))) {
+            old_keys.extend(olds.iter().map(|o| (*o, first)));
+            new_keys.extend(news.iter().map(|n| (*n, first)));
+        }
+    }
+    (old_keys, new_keys)
+}
 
 /// What a function's instructions hash to, for a function with no pair.
 pub(crate) fn code_hash(features: &Features, ordinal: u32) -> u64 {
@@ -771,11 +867,18 @@ impl KeyContext<'_, '_> {
     /// A function with no pair and no name is keyed by its instructions
     /// and, to a bounded depth, by the keys of its own references: equal
     /// keys mean the same code reading the same data, all the way down.
+    /// A member of an ambiguous group every member of which, in both
+    /// builds, does the same (see [`KeyContext::group_key`]) is keyed by
+    /// what they all do, proven: whichever member is called, the same code
+    /// runs.
     fn function(&self, ordinal: u32, level: u32) -> (u8, u64) {
         match (self.pair_of)(ordinal) {
             Some(pair) => (1, u64::from(pair)),
             None => (self.name_of)(ordinal).map_or_else(
                 || {
+                    if let Some(key) = (self.group_key)(ordinal) {
+                        return (GROUP, key);
+                    }
                     let features = self.resolver.features;
                     let function = &features.functions[ordinal as usize];
                     let key = self.deep(
@@ -1467,6 +1570,7 @@ impl<'a> Side<'a> {
         ordinal: u32,
         pair_of: &dyn Fn(u32) -> Option<u32>,
         slot_only: &dyn Fn(u32) -> bool,
+        group_key: &dyn Fn(u32) -> Option<u64>,
         use_names: bool,
         map: &DataMap,
         is_old: bool,
@@ -1475,6 +1579,7 @@ impl<'a> Side<'a> {
         let function = &self.features.functions[ordinal as usize];
         let name_of = |callee| self.name_key(callee, use_names);
         let context = KeyContext {
+            group_key,
             resolver: &self.resolver,
             pair_of,
             name_of: &name_of,
@@ -2104,13 +2209,27 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
                 old,
                 pair.old,
                 old.keys(
-                    pair.old, &old_of, &slot_only, use_names, &map, true, &old_deep,
+                    pair.old,
+                    &old_of,
+                    &slot_only,
+                    &|_| None,
+                    use_names,
+                    &map,
+                    true,
+                    &old_deep,
                 ),
             ) != data(
                 new,
                 pair.new,
                 new.keys(
-                    pair.new, &new_of, &slot_only, use_names, &map, false, &new_deep,
+                    pair.new,
+                    &new_of,
+                    &slot_only,
+                    &|_| None,
+                    use_names,
+                    &map,
+                    false,
+                    &new_deep,
                 ),
             )
         })
@@ -2188,7 +2307,63 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
     }
     let mut in_group_old = vec![false; old.len()];
     let mut in_group_new = vec![false; new.len()];
+    // Keyed afresh: the doubtful pairs above are no longer pairs.
+    let (old_deep, new_deep) = (DeepKeys::default(), DeepKeys::default());
     for (_, (olds, news)) in components {
+        if olds.is_empty() || news.is_empty() {
+            continue;
+        }
+        // Rivals whose code, constants and references key alike (see
+        // `member_key`), one on each side and no other of the group with
+        // that key: a pair. The rest stay rivals.
+        let (olds, news) = if olds.len() > 1 || news.len() > 1 {
+            let old_of = |ordinal: u32| matching.old_pair[ordinal as usize];
+            let new_of = |ordinal: u32| matching.new_pair[ordinal as usize];
+            let slot_only = |pair: u32| matching.pairs[pair as usize].basis == basis::VTABLE_SLOT;
+            let keys = |side: &Side<'_>,
+                        members: &[u32],
+                        of: &dyn Fn(u32) -> Option<u32>,
+                        is_old: bool,
+                        deep: &DeepKeys| {
+                let mut keys: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+                for member in members {
+                    if let Some((key, _)) =
+                        member_key(side, *member, of, &slot_only, use_names, &map, is_old, deep)
+                    {
+                        keys.entry(key).or_default().push(*member);
+                    }
+                }
+                keys
+            };
+            let old_keys = keys(old, &olds, &old_of, true, &old_deep);
+            let new_keys = keys(new, &news, &new_of, false, &new_deep);
+            let found: Vec<(u32, u32)> = old_keys
+                .iter()
+                .filter_map(
+                    |(key, members)| match (members.as_slice(), new_keys.get(key)) {
+                        ([o], Some(news)) if news.len() == 1 => Some((*o, news[0])),
+                        _ => None,
+                    },
+                )
+                .collect();
+            for (o, n) in &found {
+                let (confidence, sources) = tie_scores
+                    .get(&(*o, *n))
+                    .copied()
+                    .unwrap_or((MIN_SCORE as u16, 0));
+                matching.accept(*o, *n, basis::STRUCTURE, confidence, sources);
+            }
+            (
+                olds.into_iter()
+                    .filter(|o| matching.old_pair[*o as usize].is_none())
+                    .collect::<Vec<u32>>(),
+                news.into_iter()
+                    .filter(|n| matching.new_pair[*n as usize].is_none())
+                    .collect::<Vec<u32>>(),
+            )
+        } else {
+            (olds, news)
+        };
         if olds.is_empty() || news.is_empty() {
             continue;
         }
@@ -2236,6 +2411,16 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         .iter()
         .map(|pair| pair.basis == basis::VTABLE_SLOT)
         .collect();
+    let (old_groups, new_groups) = group_keys(
+        old,
+        new,
+        &outcome.groups,
+        &matching.old_pair,
+        &matching.new_pair,
+        &slot_pairs,
+        use_names,
+        &map,
+    );
     for pair in pairs.iter_mut() {
         classify(
             old,
@@ -2246,6 +2431,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             use_names,
             &map,
             (&old_deep, &new_deep),
+            (&old_groups, &new_groups),
             pair,
         );
     }
@@ -2396,8 +2582,11 @@ fn classify(
     use_names: bool,
     map: &DataMap,
     deep: (&DeepKeys, &DeepKeys),
+    groups: (&HashMap<u32, u64>, &HashMap<u32, u64>),
     pair: &mut Pair,
 ) {
+    let old_group = |ordinal: u32| groups.0.get(&ordinal).copied();
+    let new_group = |ordinal: u32| groups.1.get(&ordinal).copied();
     let old_of = |ordinal: u32| old_pair.get(ordinal as usize).copied().flatten();
     let new_of = |ordinal: u32| new_pair.get(ordinal as usize).copied().flatten();
     let slot_only = |pair: u32| slot_pairs.get(pair as usize).copied().unwrap_or(false);
@@ -2420,8 +2609,12 @@ fn classify(
         pair.changes = 0;
         return;
     }
-    let old_keys = old.keys(pair.old, &old_of, &slot_only, use_names, map, true, deep.0);
-    let new_keys = new.keys(pair.new, &new_of, &slot_only, use_names, map, false, deep.1);
+    let old_keys = old.keys(
+        pair.old, &old_of, &slot_only, &old_group, use_names, map, true, deep.0,
+    );
+    let new_keys = new.keys(
+        pair.new, &new_of, &slot_only, &new_group, use_names, map, false, deep.1,
+    );
     let left = combined_tokens(
         old.features.strict_of(of),
         old.features.references_of(of),

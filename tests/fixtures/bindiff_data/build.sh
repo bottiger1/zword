@@ -287,3 +287,14 @@ for v in 1 2; do
   rm -f /tmp/headerless_$v.o /tmp/headerless_lld_$v.so /tmp/headerless_local_$v.so
 done
 rm -f /tmp/headerless_local.map
+# Two functions with the same instructions, one called through a table;
+# EDIT_move moves them, EDIT_differ also changes one.
+for o in O0 O2; do
+  for e in base move differ; do
+    zig cc -target x86_64-linux-none -$o -fno-inline -fPIE -pie -nostdlib -ffreestanding -g0 -fno-sanitize=all \
+      -Wl,--build-id=none -DEDIT_$e -o twins_${o}_$e.elf twins.c
+  done
+done
+# throwers.cpp (MSVC x64, cl 19.x):
+#   for e in 1 2 3; do cl /nologo /O2 /GS- /EHsc /MD /LD /DEDIT=$e throwers.cpp /Fe:throwers_$e.dll; done
+#   rm -f *.obj *.lib *.exp

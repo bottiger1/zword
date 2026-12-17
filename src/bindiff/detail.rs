@@ -264,6 +264,9 @@ fn tokens(
         is_old: !is_new,
         deep: &deep,
         slot_only,
+        // The pair view lists a call into a group as unproven even where
+        // the classification found every member the same.
+        group_key: &|_| None,
     };
     let keys = reference_keys(&identities, references, &context);
     let strict: Vec<u32> = decoded

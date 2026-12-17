@@ -2698,6 +2698,77 @@ fn place_rows(
             && mapped(base.checked_add(u64::from(field(16)))?, 4).is_some())
         .then_some(target + 24)
     };
+    // An MSVC x64 throw information record (what `_CxxThrowException`
+    // takes): its attributes, then the image-relative addresses of the
+    // destructor to run, of a forward-compatibility handler and of the
+    // array of the types a handler may catch it as, each type with its
+    // properties, a type descriptor whose decorated name starts with `.`,
+    // its member displacements, its size and its copy constructor. What it
+    // holds is read through those addresses: the bytes of each part and
+    // its type names, and the functions it names, which compare as any
+    // pointer to code does. None unless every part is where it says and
+    // checks out.
+    let throw_info = |target: u64| -> Option<(Vec<u8>, Vec<u64>)> {
+        let base = pe_base?;
+        let words = |at: u64, count: u64| -> Option<Vec<u32>> {
+            let bytes = mapped_bytes(image, at, at.checked_add(count * 4)?);
+            (bytes.len() as u64 == count * 4).then(|| {
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|word| u32::from_le_bytes(*word))
+                    .collect()
+            })
+        };
+        let mut material = Vec::new();
+        let mut functions = Vec::new();
+        let mut code = |rva: u32, material: &mut Vec<u8>| -> Option<()> {
+            if rva == 0 {
+                material.push(0);
+                return Some(());
+            }
+            let address = base.checked_add(u64::from(rva))?;
+            if !image.is_executable_address(address) {
+                return None;
+            }
+            material.push(b'*');
+            functions.push(address);
+            Some(())
+        };
+        let info = words(target, 4)?;
+        if info[0] >= 0x20 || info[3] == 0 {
+            return None;
+        }
+        material.extend_from_slice(&info[0].to_le_bytes());
+        code(info[1], &mut material)?;
+        code(info[2], &mut material)?;
+        let array = base.checked_add(u64::from(info[3]))?;
+        let count = *words(array, 1)?.first()?;
+        if !(1..=64).contains(&count) {
+            return None;
+        }
+        material.extend_from_slice(&count.to_le_bytes());
+        for rva in words(array + 4, u64::from(count))? {
+            let caught = words(base.checked_add(u64::from(rva))?, 7)?;
+            if caught[0] >= 0x20 || caught[1] == 0 {
+                return None;
+            }
+            let descriptor = base.checked_add(u64::from(caught[1]))?;
+            let name = mapped_bytes(image, descriptor + 16, descriptor + 16 + 512);
+            let end = name.iter().position(|byte| *byte == 0)?;
+            if end < 2 || name[0] != b'.' {
+                return None;
+            }
+            material.extend_from_slice(&caught[0].to_le_bytes());
+            material.extend_from_slice(&name[..=end]);
+            for field in &caught[2..6] {
+                material.extend_from_slice(&field.to_le_bytes());
+            }
+            code(caught[6], &mut material)?;
+        }
+        Some((material, functions))
+    };
     let pointer_at = |slot: u64, word: &[u8]| -> Option<u64> {
         if let Some(target) = bound.get(&slot) {
             return Some(*target);
@@ -2765,6 +2836,16 @@ fn place_rows(
         } else if let Some(text) = text {
             hash.byte(b'S');
             hash.u64(string_hash(&text));
+        } else if let Some((material, functions)) =
+            (!writable).then(|| throw_info(target)).flatten()
+        {
+            hash.byte(b'X');
+            hash.u32(material.len() as u32);
+            hash.bytes(&material);
+            for function in functions {
+                pointers.extend_from_slice(&function.to_le_bytes());
+                pointees.push(function);
+            }
         } else {
             let next = starts
                 .get(starts.partition_point(|start| *start <= target))
