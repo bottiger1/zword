@@ -603,6 +603,9 @@ pub(crate) struct DataMap {
     anchors: BTreeMap<u64, u64>,
     /// The anchors by their new place.
     targets: BTreeMap<u64, u64>,
+    /// Each new place some vote names, with the old place that names it
+    /// (`None` when several do).
+    claimed: HashMap<u64, Option<u64>>,
 }
 
 /// Each function's names from the symbol or export tables (not inferred),
@@ -786,6 +789,19 @@ impl DataMap {
         // Each place's voting pairs, and whether one of them is proven
         // apart from its callers.
         let mut voters: HashMap<u64, (usize, bool)> = HashMap::new();
+        let mut claimed: HashMap<u64, Option<u64>> = HashMap::new();
+        for (place, list) in &votes {
+            for (target, _) in list {
+                claimed
+                    .entry(*target)
+                    .and_modify(|by| {
+                        if *by != Some(*place) {
+                            *by = None;
+                        }
+                    })
+                    .or_insert(Some(*place));
+            }
+        }
         for (place, list) in &votes {
             let target = list[0].0;
             if list.iter().any(|(other, _)| *other != target) {
@@ -831,6 +847,7 @@ impl DataMap {
             conflicted,
             anchors,
             targets,
+            claimed,
         }
     }
 
@@ -859,9 +876,13 @@ impl DataMap {
             (Some(below), Some(above)) if below != above => return None,
             (below, above) => below.or(above)?,
         };
-        // Another place's anchor, or a vote that says otherwise.
+        // Another place's anchor, a vote that says otherwise, or a place
+        // another old place's vote names: that one is no more placed than
+        // this, so neither is (a static object of one name in many units,
+        // whose neighbours moved).
         if self.targets.contains_key(&target)
             || self.voted.get(&old).is_some_and(|voted| *voted != target)
+            || self.claimed.get(&target).is_some_and(|by| *by != Some(old))
         {
             return None;
         }
@@ -3491,8 +3512,12 @@ mod tests {
         ]);
         assert_eq!(map.mapped(0x5008), None);
         assert!(!map.covers(0x9008));
-        // 0x900c is where the layout puts 0x500c, which no pair reads.
-        assert!(map.covers(0x900c));
+        // 0x900c is where the layout puts 0x500c, which no pair reads, but
+        // pair 9 names it for 0x5008: the layout and the vote disagree, so
+        // neither old place is placed there, and a reader of either is not
+        // proven to read another place than its counterpart.
+        assert_eq!(map.mapped(0x500c), None);
+        assert!(!map.covers(0x900c));
         assert_eq!(map.mapped(0x5010), Some(0x9010));
         assert!(map.covers(0x9010));
         assert_eq!(map.mapped(0x4ff0), Some(0x8ff0));

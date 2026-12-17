@@ -2603,6 +2603,29 @@ fn residue_rows(prefix: &str, ext: &str, same: Option<bool>) -> Vec<String> {
 }
 
 #[test]
+fn a_static_object_named_alike_in_many_units_is_unproven_where_the_units_move() {
+    // Four units each have a static object of one name that only the
+    // unit's constructor passes on. The same objects linked in the reverse
+    // order move every object, and the name places none of them: each
+    // constructor is the same code, never changed. Unit 2's constructor
+    // changed is changed, and only it.
+    for compiler in ["gcc", "clang"] {
+        let file = |build: u32| fixture(&format!("unit_init_{compiler}_{build}.so"));
+        let names = symbols(&file(1));
+        let scratch = Scratch::new(&format!("bindiff-data-unit-init-{compiler}"));
+        let store = scratch.0.join("store");
+        let changed = rows(&store, &file(1), &file(2), "changed", &[], &names);
+        assert!(changed.is_empty(), "{compiler} 1->2: {changed:?}");
+        let changed = rows(&store, &file(1), &file(3), "changed", &[], &names);
+        assert_eq!(
+            changed.keys().collect::<Vec<_>>(),
+            ["ui_init_2"],
+            "{compiler} 1->3: {changed:?}"
+        );
+    }
+}
+
+#[test]
 fn a_data_name_of_two_places_proves_neither() {
     // Two units each hold a static helper and the static state it writes,
     // under the same names. Build 2 moves use() to the other unit, so it

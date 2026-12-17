@@ -403,3 +403,21 @@ for c in gcc $CLANG; do
     strip --strip-all -o rules_${t}_$e.so rules_${t}_${e}_n.so
   done
 done
+# unit_init.c: four units, each with a static object of one name that only
+# its constructor passes on (gcc and clang 16, CLANG): the units linked in
+# one order (1), the same objects in the reverse order (2), and unit 2's
+# constructor changed (3).
+O=$(mktemp -d)
+for c in gcc ${CLANG:-clang-16}; do
+  t=gcc; [ $c = gcc ] || t=clang
+  for e in 1 2; do
+    for u in 1 2 3 4; do
+      $c -O2 -fPIC -nostdlib -g0 -fno-stack-protector -fcf-protection=none -c \
+        -DUNIT=$u -DSIZE=$((u*u*8+1)) -DEDIT=$e -o $O/ui_${e}_$u.o unit_init.c
+    done
+  done
+  L="-shared -nostdlib -Wl,--build-id=none"
+  $c $L -o unit_init_${t}_1.so $O/ui_1_1.o $O/ui_1_2.o $O/ui_1_3.o $O/ui_1_4.o
+  $c $L -o unit_init_${t}_2.so $O/ui_1_4.o $O/ui_1_3.o $O/ui_1_2.o $O/ui_1_1.o
+  $c $L -o unit_init_${t}_3.so $O/ui_2_1.o $O/ui_2_2.o $O/ui_2_3.o $O/ui_2_4.o
+done
