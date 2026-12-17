@@ -242,6 +242,7 @@ fn tokens(
     use_names: bool,
     map: &DataMap,
     slot_only: &dyn Fn(u32) -> bool,
+    dependent: &dyn Fn(u32) -> bool,
 ) -> (Vec<u32>, Vec<(u8, u64)>) {
     let references = &decoded.references;
     let identities: Vec<Identity> = references
@@ -267,6 +268,7 @@ fn tokens(
         // The pair view lists a call into a group as unproven even where
         // the classification found every member the same.
         group_key: &|_| None,
+        dependent,
     };
     let keys = reference_keys(&identities, references, &context);
     let strict: Vec<u32> = decoded
@@ -597,6 +599,13 @@ pub(crate) fn code(
             .get(pair as usize)
             .is_some_and(|pair| pair.basis == super::matcher::basis::VTABLE_SLOT)
     };
+    // As in the matcher: a call to a pair that rests on its callers'
+    // evidence is not proven by it.
+    let dependent = |pair: u32| {
+        diff.pairs
+            .get(pair as usize)
+            .is_some_and(super::matcher::rests_on_callers)
+    };
     let (old_tokens, old_keys) = tokens(
         &old_decoded,
         old,
@@ -606,6 +615,7 @@ pub(crate) fn code(
         use_names,
         &map,
         &slot_only,
+        &dependent,
     );
     let (new_tokens, new_keys) = tokens(
         &new_decoded,
@@ -616,6 +626,7 @@ pub(crate) fn code(
         use_names,
         &map,
         &slot_only,
+        &dependent,
     );
     let labeller = Labeller::new(diff, pairs, old, new);
     let (old_calls, [old_strings, old_constants]) =

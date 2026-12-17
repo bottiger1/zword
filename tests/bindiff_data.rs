@@ -1177,6 +1177,45 @@ fn a_tie_with_one_candidate_on_each_side_is_a_pair() {
 }
 
 #[test]
+fn a_call_through_a_pair_its_caller_made_is_not_proven() {
+    // f_sel calls w_one in build 1 and w_two in build 2. Without names
+    // the two have the same code (each writes a global of its own), so
+    // only f_sel's call ties w_one to w_two: that pairing rests on f_sel's
+    // call and cannot prove the call unchanged. r_all's code is its own
+    // alone, so its pairing proves c_all's call, though what r_all reads
+    // is not proven.
+    let scratch = Scratch::new("bindiff-data-callee-twins");
+    let store = scratch.0.join("store");
+    let (old, new) = (fixture("callee_twins_1.elf"), fixture("callee_twins_2.elf"));
+    let names = symbols(&old);
+    let identical = rows(&store, &old, &new, "identical", &["--no-names"], &names);
+    for function in ["f_sel", "w_one", "w_two"] {
+        assert!(
+            !identical.contains_key(function),
+            "{function} is identical: {identical:?}"
+        );
+    }
+    assert!(identical.contains_key("c_all"), "{identical:?}");
+    let same_code = zword(
+        &store,
+        &[
+            "diff",
+            &old,
+            &new,
+            "--view",
+            "same_code",
+            "--limit",
+            "256",
+            "--no-names",
+        ],
+    );
+    let row = row_of(&same_code, &names, "f_sel").unwrap_or_else(|| panic!("{same_code}"));
+    assert_eq!(row["unproven"], serde_json::json!(["calls"]), "{row}");
+    let row = row_of(&same_code, &names, "r_all").unwrap_or_else(|| panic!("{same_code}"));
+    assert_eq!(row["basis"], "exact_code", "{row}");
+}
+
+#[test]
 fn readers_that_switch_to_another_zero_global_do_not_blame_its_writers() {
     let scratch = Scratch::new("bindiff-data-maj");
     let store = scratch.0.join("store");

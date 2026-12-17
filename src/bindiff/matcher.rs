@@ -761,6 +761,10 @@ pub(crate) struct KeyContext<'k, 'a> {
     /// group shares, when every member in both builds has the same code,
     /// constants and proven references (see `group_keys`).
     pub group_key: &'k dyn Fn(u32) -> Option<u64>,
+    /// Whether a pair (by index) rests on its callers' evidence and is not
+    /// proven by its own code and data (see [`rests_on_callers`]): a call
+    /// or pointer to it is not proven to name the same function.
+    pub dependent: &'k dyn Fn(u32) -> bool,
 }
 
 /// See [`KeyContext::deep`].
@@ -780,6 +784,7 @@ fn member_key(
     ordinal: u32,
     pair_of: &dyn Fn(u32) -> Option<u32>,
     slot_only: &dyn Fn(u32) -> bool,
+    dependent: &dyn Fn(u32) -> bool,
     use_names: bool,
     map: &DataMap,
     is_old: bool,
@@ -802,6 +807,7 @@ fn member_key(
         pair_of,
         slot_only,
         &|_| None,
+        dependent,
         use_names,
         map,
         is_old,
@@ -826,12 +832,14 @@ fn group_keys(
     old_pair: &[Option<u32>],
     new_pair: &[Option<u32>],
     slot_pairs: &[bool],
+    dependent_pairs: &[bool],
     use_names: bool,
     map: &DataMap,
 ) -> (HashMap<u32, u64>, HashMap<u32, u64>) {
     let old_of = |ordinal: u32| old_pair.get(ordinal as usize).copied().flatten();
     let new_of = |ordinal: u32| new_pair.get(ordinal as usize).copied().flatten();
     let slot_only = |pair: u32| slot_pairs.get(pair as usize).copied().unwrap_or(false);
+    let dependent = |pair: u32| dependent_pairs.get(pair as usize).copied().unwrap_or(false);
     let (old_deep, new_deep) = (DeepKeys::default(), DeepKeys::default());
     let (mut old_keys, mut new_keys) = (HashMap::new(), HashMap::new());
     for (olds, news) in groups {
@@ -839,12 +847,12 @@ fn group_keys(
             .iter()
             .map(|o| {
                 member_key(
-                    old, *o, &old_of, &slot_only, use_names, map, true, &old_deep,
+                    old, *o, &old_of, &slot_only, &dependent, use_names, map, true, &old_deep,
                 )
             })
             .chain(news.iter().map(|n| {
                 member_key(
-                    new, *n, &new_of, &slot_only, use_names, map, false, &new_deep,
+                    new, *n, &new_of, &slot_only, &dependent, use_names, map, false, &new_deep,
                 )
             }));
         let Some(Some((first, true))) = keys.next() else {
@@ -878,6 +886,7 @@ impl KeyContext<'_, '_> {
     /// runs.
     fn function(&self, ordinal: u32, level: u32) -> (u8, u64) {
         match (self.pair_of)(ordinal) {
+            Some(pair) if (self.dependent)(pair) => (1 | UNPROVEN, u64::from(pair)),
             Some(pair) => (1, u64::from(pair)),
             None => (self.name_of)(ordinal).map_or_else(
                 || {
@@ -1556,6 +1565,7 @@ impl<'a> Side<'a> {
         pair_of: &dyn Fn(u32) -> Option<u32>,
         slot_only: &dyn Fn(u32) -> bool,
         group_key: &dyn Fn(u32) -> Option<u64>,
+        dependent: &dyn Fn(u32) -> bool,
         use_names: bool,
         map: &DataMap,
         is_old: bool,
@@ -1573,6 +1583,7 @@ impl<'a> Side<'a> {
             is_old,
             deep,
             slot_only,
+            dependent,
         };
         reference_keys(
             self.identities(ordinal),
@@ -2199,6 +2210,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
                     &old_of,
                     &slot_only,
                     &|_| None,
+                    &|_| false,
                     use_names,
                     &map,
                     true,
@@ -2212,6 +2224,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
                     &new_of,
                     &slot_only,
                     &|_| None,
+                    &|_| false,
                     use_names,
                     &map,
                     false,
@@ -2313,9 +2326,17 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
                         deep: &DeepKeys| {
                 let mut keys: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
                 for member in members {
-                    if let Some((key, _)) =
-                        member_key(side, *member, of, &slot_only, use_names, &map, is_old, deep)
-                    {
+                    if let Some((key, _)) = member_key(
+                        side,
+                        *member,
+                        of,
+                        &slot_only,
+                        &|_| false,
+                        use_names,
+                        &map,
+                        is_old,
+                        deep,
+                    ) {
                         keys.entry(key).or_default().push(*member);
                     }
                 }
@@ -2392,36 +2413,57 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             .map(|(at, pair)| (at as u32, pair.old, pair.new)),
         use_names,
     );
-    let (old_deep, new_deep) = (DeepKeys::default(), DeepKeys::default());
     let slot_pairs: Vec<bool> = pairs
         .iter()
         .map(|pair| pair.basis == basis::VTABLE_SLOT)
         .collect();
-    let (old_groups, new_groups) = group_keys(
-        old,
-        new,
-        &outcome.groups,
-        &matching.old_pair,
-        &matching.new_pair,
-        &slot_pairs,
-        use_names,
-        &map,
-    );
-    for pair in pairs.iter_mut() {
-        classify(
+    // A pair that rests on its callers' evidence proves none of their calls
+    // unless its own code and data are proven: classify, mark the pairs
+    // that rest on callers and are only the same code, and classify again
+    // until no more are marked. Marking only turns identical into the same
+    // code, so the set only grows and the loop ends.
+    let unclassified = pairs.clone();
+    let mut dependent_pairs = vec![false; pairs.len()];
+    loop {
+        let (old_deep, new_deep) = (DeepKeys::default(), DeepKeys::default());
+        let (old_groups, new_groups) = group_keys(
             old,
             new,
+            &outcome.groups,
             &matching.old_pair,
             &matching.new_pair,
             &slot_pairs,
+            &dependent_pairs,
             use_names,
             &map,
-            (&old_deep, &new_deep),
-            (&old_groups, &new_groups),
-            pair,
         );
+        pairs.clone_from(&unclassified);
+        for pair in pairs.iter_mut() {
+            classify(
+                old,
+                new,
+                &matching.old_pair,
+                &matching.new_pair,
+                &slot_pairs,
+                &dependent_pairs,
+                use_names,
+                &map,
+                (&old_deep, &new_deep),
+                (&old_groups, &new_groups),
+                pair,
+            );
+        }
+        compare_parts(old, new, &matching.old_pair, &matching.new_pair, &mut pairs);
+        let marked: Vec<bool> = pairs
+            .iter()
+            .zip(&dependent_pairs)
+            .map(|(pair, marked)| *marked || rests_on_callers(pair))
+            .collect();
+        if marked == dependent_pairs {
+            break;
+        }
+        dependent_pairs = marked;
     }
-    compare_parts(old, new, &matching.old_pair, &matching.new_pair, &mut pairs);
     // A part pair whose owners are paired with each other is folded into
     // the owner pair, which compare_parts marked if the part differs.
     let parts: Vec<bool> = pairs
@@ -2450,6 +2492,20 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
     pairs.sort_unstable_by_key(|pair| pair.old);
     outcome.pairs = pairs;
     outcome
+}
+
+/// Whether a pair rests on its callers' evidence and is not proven by its
+/// own code and data: it is only the same code, and was made by structure
+/// or a table slot rather than by a name, an import or code unique to it.
+/// A function pairing that rests on its callers' evidence never proves
+/// those callers' calls unchanged unless the pair's own code and data are
+/// proven: the callers' calls are what made it.
+pub(crate) fn rests_on_callers(pair: &Pair) -> bool {
+    pair.same_code
+        && !matches!(
+            pair.basis,
+            basis::NAME | basis::IMPORT_THUNK | basis::EXACT_CODE
+        )
 }
 
 /// The tokens of one function combined with the keys of each
@@ -2590,6 +2646,7 @@ fn classify(
     old_pair: &[Option<u32>],
     new_pair: &[Option<u32>],
     slot_pairs: &[bool],
+    dependent_pairs: &[bool],
     use_names: bool,
     map: &DataMap,
     deep: (&DeepKeys, &DeepKeys),
@@ -2601,6 +2658,7 @@ fn classify(
     let old_of = |ordinal: u32| old_pair.get(ordinal as usize).copied().flatten();
     let new_of = |ordinal: u32| new_pair.get(ordinal as usize).copied().flatten();
     let slot_only = |pair: u32| slot_pairs.get(pair as usize).copied().unwrap_or(false);
+    let dependent = |pair: u32| dependent_pairs.get(pair as usize).copied().unwrap_or(false);
     let (of, nf) = (
         &old.features.functions[pair.old as usize],
         &new.features.functions[pair.new as usize],
@@ -2621,10 +2679,10 @@ fn classify(
         return;
     }
     let old_keys = old.keys(
-        pair.old, &old_of, &slot_only, &old_group, use_names, map, true, deep.0,
+        pair.old, &old_of, &slot_only, &old_group, &dependent, use_names, map, true, deep.0,
     );
     let new_keys = new.keys(
-        pair.new, &new_of, &slot_only, &new_group, use_names, map, false, deep.1,
+        pair.new, &new_of, &slot_only, &new_group, &dependent, use_names, map, false, deep.1,
     );
     let left = combined_tokens(
         old.features.strict_of(of),

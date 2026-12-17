@@ -298,3 +298,9 @@ done
 # throwers.cpp (MSVC x64, cl 19.x):
 #   for e in 1 2 3; do cl /nologo /O2 /GS- /EHsc /MD /LD /DEDIT=$e throwers.cpp /Fe:throwers_$e.dll; done
 #   rm -f *.obj *.lib *.exp
+# callee_twins.c: a caller that switches between two functions of the
+# same code (zig cc -O2).
+for e in 1 2; do
+  zig cc -target x86_64-linux-none -O2 -fno-inline -fPIE -pie -nostdlib -ffreestanding -g0 -fno-sanitize=all \
+    -Wl,--build-id=none -DEDIT=$e -o callee_twins_$e.elf callee_twins.c
+done
