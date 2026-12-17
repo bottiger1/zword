@@ -730,6 +730,14 @@ pub(crate) fn apply(
         }
         edits.push(line_edits);
     }
+    // Constants compared with, switched on or returned as a value of an
+    // enum the function states: the enumerator of exactly that value.
+    let returned = signature
+        .as_ref()
+        .filter(|_| header_done)
+        .and_then(|(_, sig, _)| sig.ret.as_ref())
+        .and_then(|ret| context.enum_of_type(ret));
+    context.enumerators(lines, &mut edits, returned.as_ref());
     // A `float` or `double` parameter every read of which shows it is no
     // register the caller left: the `// assumes:` line no longer says so.
     let bound: Vec<&str> = context
@@ -2319,6 +2327,293 @@ impl Context<'_> {
             } else {
                 out.push(insert(start, "(uint8_t)("));
                 out.push(insert(end, ")"));
+            }
+        }
+    }
+}
+
+/// An enum a value of the text has: what its constants print as.
+struct EnumValues {
+    /// The type as C spells it (`enum mode`).
+    spelled: String,
+    size: u64,
+    /// In declaration order.
+    enumerators: Vec<(String, i64)>,
+}
+
+impl EnumValues {
+    /// What the literal `value` prints as where the value it is compared
+    /// with or converted to has `width` bytes (None: not known): the
+    /// enumerator whose value it is, or the literal cast to the enum (a
+    /// value no enumerator has, flag combinations included). None where
+    /// either would change the value: an enumerator equal only modulo a
+    /// width below `int`'s, to which C promotes it, or a cast to an enum
+    /// too narrow for the value.
+    fn name(&self, value: u64, width: Option<u64>) -> Option<String> {
+        let matches = |enumerator: i64| {
+            enumerator >= 0 && enumerator as u64 == value
+                || width.is_some_and(|width| {
+                    (4..=8).contains(&width) && {
+                        let bits = width * 8;
+                        let mask = if bits == 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << bits) - 1
+                        };
+                        value <= mask && enumerator as u64 & mask == value
+                    }
+                })
+        };
+        if let Some((name, _)) = self
+            .enumerators
+            .iter()
+            .find(|(_, enumerator)| matches(*enumerator))
+        {
+            return Some(crate::ident::display(name).into_owned());
+        }
+        let fits = self.size.clamp(1, 8) * 8 - 1;
+        (value < 1u64 << fits.min(31)).then(|| format!("({}){value}", self.spelled))
+    }
+}
+
+/// The enum a switch selects on and the bytes it reads of the value.
+type Selector = (EnumValues, Option<u64>);
+
+/// The value of an integer literal as the text prints it (`7`, `0x1f`).
+fn literal_value(text: &str) -> Option<u64> {
+    match text.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None if text.bytes().all(|b| b.is_ascii_digit()) => text.parse().ok(),
+        None => None,
+    }
+}
+
+/// Bytes of an integer cast the text spells (`(uint32_t)`) right before
+/// `at`, and where it starts.
+fn cast_before(text: &str, at: usize) -> Option<(u64, usize)> {
+    let before = text[..at].strip_suffix(')')?;
+    let open = before.rfind('(')?;
+    let spelled = &before[open + 1..];
+    let size = match spelled {
+        "uint8_t" | "int8_t" => 1,
+        "uint16_t" | "int16_t" => 2,
+        "uint32_t" | "int32_t" => 4,
+        "uint64_t" | "int64_t" => 8,
+        _ => return None,
+    };
+    Some((size, open))
+}
+
+impl Context<'_> {
+    /// The enum `ty` is, with its constants.
+    fn enum_of_type(&self, ty: &Ty) -> Option<EnumValues> {
+        let stripped = self.strip(ty);
+        let Ty::Named {
+            kind: DefKind::Enum,
+            name,
+        } = &stripped
+        else {
+            return None;
+        };
+        let def = self.resolvers.lookup(DefKind::Enum, name)?;
+        if def.enumerators.is_empty() {
+            return None;
+        }
+        Some(EnumValues {
+            spelled: c::render(&stripped, ""),
+            size: self.size_of(&stripped)?,
+            enumerators: def.enumerators,
+        })
+    }
+
+    /// The enum of the value `ident` names, where the function states its
+    /// type (its signature or its debug information, not a type carried
+    /// from elsewhere), and the bytes the text reads of it (None: not
+    /// known).
+    fn enum_of(&self, ident: &str) -> Option<(EnumValues, Option<u64>)> {
+        let values = self.enum_of_type(self.stated.get(ident)?)?;
+        let width = self
+            .stored_params
+            .get(ident)
+            .and_then(|spelled| cast_size(spelled));
+        Some((values, width))
+    }
+
+    /// The enum of the operand that ends at `end` of `text` (`dir`,
+    /// `(uint32_t)dir`), the bytes compared, and where it starts; None
+    /// unless it is all of one side of the comparison or the selector.
+    fn enum_operand(
+        &self,
+        line: &SourceLine,
+        end: usize,
+    ) -> Option<(EnumValues, Option<u64>, usize)> {
+        let token = line.tokens.iter().find(|token| {
+            matches!(token.kind, TokenKind::Param | TokenKind::Local)
+                && token.start as usize + usize::from(token.len) == end
+        })?;
+        let start = token.start as usize;
+        let ident = line.text.get(start..end)?;
+        let (values, width) = self.enum_of(ident)?;
+        Some(match cast_before(&line.text, start) {
+            Some((size, open)) => (values, Some(size), open),
+            None => (values, width, start),
+        })
+    }
+
+    /// Edits naming the enum constants of `lines` (see [`EnumValues`]):
+    /// the case labels of a switch on a value of a stated enum, the
+    /// constant a `==` or `!=` compares one with, and a constant the
+    /// function returns where its header shows that it returns `returned`.
+    fn enumerators(
+        &self,
+        lines: &[SourceLine],
+        edits: &mut [Vec<LineEdit>],
+        returned: Option<&EnumValues>,
+    ) {
+        // Open switches on an enum: the selector and the brace depth of
+        // their case labels.
+        let mut switches: Vec<(Option<Selector>, usize)> = Vec::new();
+        let mut depth = 0usize;
+        // A name the text gives something else would read as that.
+        let taken: HashSet<String> = lines
+            .iter()
+            .flat_map(|line| {
+                line.tokens.iter().filter_map(|token| {
+                    let start = token.start as usize;
+                    line.text
+                        .get(start..start + usize::from(token.len))
+                        .map(str::to_owned)
+                })
+            })
+            .chain(self.vars.values().filter_map(|var| var.name.clone()))
+            .collect();
+        for (index, line) in lines.iter().enumerate() {
+            let text = line.text.as_str();
+            let code = text.find("//").map_or(text, |at| &text[..at]);
+            let trimmed = code.trim();
+            let mut found: Vec<(usize, usize, String)> = Vec::new();
+            // The integer literals of the line's code: digits that start a
+            // word, outside its strings.
+            let strings: Vec<(usize, usize)> = line
+                .tokens
+                .iter()
+                .filter(|token| token.kind == TokenKind::String)
+                .map(|token| {
+                    let start = token.start as usize;
+                    (start, start + usize::from(token.len))
+                })
+                .collect();
+            let bytes = code.as_bytes();
+            let mut literals = Vec::new();
+            let mut at = 0;
+            while at < bytes.len() {
+                let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+                if bytes[at].is_ascii_digit() && (at == 0 || !word(bytes[at - 1])) {
+                    let start = at;
+                    while at < bytes.len() && word(bytes[at]) {
+                        at += 1;
+                    }
+                    if !strings
+                        .iter()
+                        .any(|&(from, to)| from <= start && start < to)
+                    {
+                        literals.push((start, at));
+                    }
+                } else {
+                    at += 1;
+                }
+            }
+            for (start, end) in literals {
+                let Some(value) = text.get(start..end).and_then(literal_value) else {
+                    continue;
+                };
+                let before = text[..start].trim_end();
+                let after = text[end..].trim_start();
+                let name = if trimmed.starts_with("case ") {
+                    // A label: `case 3:`, `case 1 ... 4:`.
+                    let label = before.ends_with("case") || before.ends_with("...");
+                    let ends = after.starts_with(':') || after.starts_with("...");
+                    match switches.last() {
+                        Some((Some((values, width)), at_depth))
+                            if label && ends && *at_depth == depth =>
+                        {
+                            values.name(value, *width)
+                        }
+                        _ => None,
+                    }
+                } else if let Some(operator) = before
+                    .strip_suffix("==")
+                    .or_else(|| before.strip_suffix("!="))
+                {
+                    let operand_end = operator.trim_end().len();
+                    let closes = [")", ";", ",", "&&", "||", "?"]
+                        .iter()
+                        .any(|next| after.starts_with(next));
+                    self.enum_operand(line, operand_end)
+                        .filter(|(_, _, operand_start)| {
+                            let left = text[..*operand_start].trim_end();
+                            closes
+                                && (["(", ",", "&&", "||", "=", "?", ":"]
+                                    .iter()
+                                    .any(|open| left.ends_with(open))
+                                    || left.trim_start() == "return")
+                                && !left.ends_with("==")
+                                && !left.ends_with("!=")
+                                && !left.ends_with("<=")
+                                && !left.ends_with(">=")
+                        })
+                        .and_then(|(values, width, _)| values.name(value, width))
+                } else if before
+                    .strip_suffix("return")
+                    .is_some_and(|left| !left.ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+                    && after.starts_with(';')
+                {
+                    returned.and_then(|values| values.name(value, Some(values.size)))
+                } else {
+                    None
+                };
+                if let Some(name) = name.filter(|name| !taken.contains(name)) {
+                    found.push((start, end, name));
+                }
+            }
+            for (start, end, name) in found {
+                let line_edits = &mut edits[index];
+                if line_edits
+                    .iter()
+                    .any(|edit| edit.start < end && start < edit.end)
+                {
+                    continue;
+                }
+                line_edits.push(LineEdit {
+                    start,
+                    end,
+                    was: text[start..end].to_owned(),
+                    text: name,
+                    kind: "enumerator",
+                });
+                line_edits.sort_by_key(|edit| (edit.start, edit.end));
+            }
+            // A switch opens here: its labels are one level in.
+            let opens = code.matches('{').count();
+            let closes = code.matches('}').count();
+            if let Some(selector) = trimmed
+                .strip_prefix("switch (")
+                .and_then(|rest| rest.strip_suffix(") {"))
+            {
+                let start = code.len() - code.trim_start().len() + "switch (".len();
+                let end = start + selector.len();
+                let operand = self
+                    .enum_operand(line, end)
+                    .filter(|(_, _, operand_start)| *operand_start == start)
+                    .map(|(values, width, _)| (values, width));
+                switches.push((operand, depth + 1));
+            }
+            depth = (depth + opens).saturating_sub(closes);
+            while switches
+                .last()
+                .is_some_and(|(_, at_depth)| *at_depth > depth)
+            {
+                switches.pop();
             }
         }
     }
@@ -4489,7 +4784,8 @@ mod tests {
         let parsed = c::parse(
             "struct inner { short a; short b[4]; };\
              struct conn { int fd; int state; struct conn *next; struct inner in; \
-             unsigned flags : 3; long total; };",
+             unsigned flags : 3; long total; };\
+             enum mode { M_OFF, M_ON, M_WAIT = 4, M_NEG = -1 };",
             &abi,
             &c::NoTypes,
             ParseOptions::default(),
@@ -4498,18 +4794,19 @@ mod tests {
         let mut set = AnnotationSet::default();
         let local = store::SetResolver::new(&set);
         let _ = &local;
-        let values: Vec<(String, Value)> = parsed
+        let values: Vec<(&str, String, Value)> = parsed
             .types
             .iter()
             .map(|def| {
                 (
+                    store::def_kind_name(def.kind),
                     def.name.clone(),
                     store::def_to_json(def, store::DECLARED, &abi, &c::NoTypes, None),
                 )
             })
             .collect();
-        for (name, value) in values {
-            set.insert_for_tests(store::STRUCT, &name, entry(value));
+        for (kind, name, value) in values {
+            set.insert_for_tests(kind, &name, entry(value));
         }
         let (name, sig) = c::parse_prototype(
             "long handle(struct conn *c, int n)",
@@ -5550,6 +5847,82 @@ mod tests {
             .unwrap();
             assert_eq!(edited(texts, &applied), *expected, "{texts:?}");
         }
+    }
+
+    /// A constant a value of an enum the function states is switched on,
+    /// compared with or returned as prints as the enumerator of exactly
+    /// that value; a value no enumerator has (a combination of flags too)
+    /// as the constant cast to the enum. A constant compared with more
+    /// than the value, with another value, or with a value narrower than
+    /// `int` that only modulo its width equals an enumerator stays a
+    /// number (or a cast).
+    #[test]
+    fn constants_of_a_stated_enum_print_as_its_enumerators() {
+        let prototypes: &[(&str, &str)] = &[
+            ("0x2000", "long pick(enum mode m, long k)"),
+            ("0x2100", "enum mode next(long k)"),
+        ];
+        let texts = [
+            "uint64_t sub_2000(uint32_t rcx, uint64_t rdx) {",
+            "    switch (rcx) {",
+            "    case 0:",
+            "        return 7;",
+            "    case 1: case 4:",
+            "        return rdx;",
+            "    case 5:",
+            "        return 2;",
+            "    case 0xffffffff:",
+            "        switch (rdx) {",
+            "        case 1:",
+            "            return 3;",
+            "        }",
+            "        return 4;",
+            "    }",
+            "    if (rcx == 4 || rcx != 0x10) return 1;",
+            "    if (rcx + 1 == 2 || rdx == 1 || (uint8_t)rcx == 0xff) return 5;",
+            "    return 0;",
+            "}",
+        ];
+        let shown = folded_texts(Abi::WIN64, prototypes, &[], 0x2000, &[], &texts);
+        let body = shown[1..].join("\n");
+        for expected in [
+            "    case M_OFF:\n",
+            "    case M_ON: case M_WAIT:\n",
+            "    case (enum mode)5:\n",
+            "    case M_NEG:\n",
+            // The inner switch is on another value.
+            "        case 1:\n",
+            "== M_WAIT || ",
+            "!= (enum mode)16) return 1;",
+            "+ 1 == 2 || ",
+            // `long` is four bytes here: the whole register stays.
+            "rdx == 1 || ",
+            // Not M_NEG: C compares the byte as an int.
+            "== (enum mode)255) return 5;",
+            // Numbers that are no value of the enum.
+            "        return 7;\n",
+            "    return 0;\n",
+        ] {
+            assert!(body.contains(expected), "{expected}\n{body}");
+        }
+        let texts = [
+            "uint64_t sub_2100(uint64_t rcx) {",
+            "    if (rcx == 0) return 1;",
+            "    if (rcx == 1) return 6;",
+            "    return 0xffffffff;",
+            "}",
+        ];
+        let shown = folded_texts(Abi::WIN64, prototypes, &[], 0x2100, &[], &texts);
+        assert_eq!(
+            shown[1..],
+            [
+                "    if (rcx == 0) return M_ON;",
+                "    if (rcx == 1) return (enum mode)6;",
+                "    return M_NEG;",
+                "}",
+            ],
+            "{shown:?}"
+        );
     }
 
     /// A narrow integer parameter read beyond the bytes the convention
