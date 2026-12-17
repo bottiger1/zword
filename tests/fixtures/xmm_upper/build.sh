@@ -23,3 +23,11 @@ zig cc -target x86_64-linux-gnu -O2 -g0 -shared -fPIC \
 "$cl/cl" /nologo /O2 /GS- /Brepro /c "$here/loads.c" /Foloads.obj
 "$cl/link" /nologo /DLL /NOENTRY /NODEFAULTLIB /Brepro /OUT:loads_cl.dll loads.obj
 rm -f loads.obj loads_cl.lib loads_cl.exp
+# vectors.c, lanes no scalar code is proven to have left (gcc 13.3, zig cc
+# 0.17.1 and cl 19.50).
+gcc -O2 -shared -fPIC -nostdlib -o vectors_gcc.so "$here/vectors.c"
+zig cc -target x86_64-linux-gnu -O2 -g0 -shared -fPIC \
+    -o vectors_clang.so "$here/vectors.c"
+"$cl/cl" /nologo /O2 /GS- /Brepro /c "$here/vectors.c" /Fovectors.obj
+"$cl/link" /nologo /DLL /NOENTRY /NODEFAULTLIB /Brepro /OUT:vectors_cl.dll vectors.obj
+rm -f vectors.obj vectors_cl.lib vectors_cl.exp

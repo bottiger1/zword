@@ -11751,3 +11751,105 @@ fn a_vector_reloaded_or_loaded_through_a_pointer_is_the_whole_register() {
         assert!(pool.contains(CLAUSE), "{compiler}: {pool}");
     }
 }
+
+/// Lanes above a returned low lane that no scalar code is proven to have
+/// left are shown with the register whole: a slot a callee writes, lanes
+/// put together from several floats, writable data, a table of vectors
+/// indexed at run time, a vector constant, a field far from its pointer, a
+/// bitwise operation of two vectors, an interleave of two, and constants,
+/// call results or an argument put above the low lane. A sign mask
+/// and a plain float function, whose caller hands it vector lanes above
+/// its argument that no C code reads, stay the float with its clause.
+#[test]
+fn lanes_not_proven_scalar_show_the_whole_register() {
+    const CLAUSE: &str = "XMM0's result read as its low float; its upper lanes are not shown";
+    let texts = |file: &str| {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/xmm_upper")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-xmm-vectors-{file}"), &bytes);
+        let store = cold.store("store");
+        move |address: &str| {
+            let cold = &cold;
+            ok(&store, &["decompile", cold.path.as_str(), address])["pseudocode"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let header = |text: &str| -> String {
+        text.lines()
+            .find(|line| line.contains(" xv_") && line.trim_end().ends_with('{'))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    // xv_filled, xv_parts, xv_global, xv_table (cl), xv_const, xv_far,
+    // xv_and, xv_unpack, xv_set_consts, xv_set_calls, xv_set_entry; then
+    // xv_negate and xv_twice.
+    let gcc = texts("vectors_gcc.so");
+    let clang = texts("vectors_clang.so");
+    let cl = texts("vectors_cl.dll");
+    for (compiler, text, vectors, scalars) in [
+        (
+            "gcc",
+            &gcc as &dyn Fn(&str) -> String,
+            &[
+                "0x1030", "0x1070", "0x1100", "0x1150", "0x1170", "0x1190", "0x11b0", "0x1200",
+                "0x1220", "0x1280",
+            ][..],
+            ["0x11d0", "0x11e0"],
+        ),
+        (
+            "clang",
+            &clang,
+            &[
+                "0x1950", "0x1980", "0x1a00", "0x1a40", "0x1a60", "0x1a80", "0x1aa0", "0x1b00",
+                "0x1b20", "0x1b70",
+            ][..],
+            ["0x1ac0", "0x1ad0"],
+        ),
+        (
+            "cl",
+            &cl,
+            &[
+                "0x180001070",
+                "0x1800010e0",
+                "0x1800010b0",
+                "0x180001200",
+                "0x180001030",
+                "0x180001050",
+                "0x180001000",
+                "0x180001230",
+                "0x1800011d0",
+                "0x180001160",
+                "0x1800011f0",
+            ][..],
+            ["0x1800010d0", "0x180001220"],
+        ),
+    ] {
+        for &address in vectors {
+            let text = text(address);
+            assert!(
+                header(&text).contains("/*xmm0*/"),
+                "{compiler} {address}: {text}"
+            );
+            assert!(!text.contains(CLAUSE), "{compiler} {address}: {text}");
+        }
+        for address in scalars {
+            let text = text(address);
+            assert!(
+                header(&text).contains("/*float*/ uint32_t"),
+                "{compiler} {address}: {text}"
+            );
+            assert!(text.contains(CLAUSE), "{compiler} {address}: {text}");
+        }
+    }
+    // gcc and clang read the table with an index the text leaves unknown:
+    // no float is claimed.
+    for text in [gcc("0x1120"), clang("0x1a20")] {
+        assert!(!text.contains(CLAUSE), "{text}");
+    }
+}

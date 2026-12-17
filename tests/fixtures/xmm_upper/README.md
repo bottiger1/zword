@@ -51,3 +51,42 @@ the float, with the assumption that its upper lanes are not shown.
 
 cl keeps the product of `xl_spill` in a preserved register (`xmm6`)
 across the call rather than in a stack slot.
+
+`vectors.c` adds lanes above the returned low lane that no scalar code is
+proven to have left, built with gcc 13.3, zig cc 0.17.1 and cl 19.50
+(reproducible):
+
+| file | sha256 |
+|---|---|
+| vectors_gcc.so | cf42a4fb076d43e3d4ec2431d545d663db7e79ae2d62e4c5a75960ee8408c672 |
+| vectors_clang.so | e8e19b2886ee8fbd95f53be4214c3703ac31dd3f2ae77bba41a4c32870f21ada |
+| vectors_cl.dll | 393693f7beff390ea4d30fb1ef0418da6a0ec01997bdbc2ca5a4adb73af5bab5 |
+
+| function | gcc | clang | cl |
+|---|---|---|---|
+| xv_filled | 0x1030 | 0x1950 | 0x180001070 |
+| xv_parts | 0x1070 | 0x1980 | 0x1800010e0 |
+| xv_global | 0x1100 | 0x1a00 | 0x1800010b0 |
+| xv_table | 0x1120 | 0x1a20 | 0x180001200 |
+| xv_const | 0x1150 | 0x1a40 | 0x180001030 |
+| xv_far | 0x1170 | 0x1a60 | 0x180001050 |
+| xv_and | 0x1190 | 0x1a80 | 0x180001000 |
+| xv_unpack | 0x11b0 | 0x1aa0 | 0x180001230 |
+| xv_negate | 0x11d0 | 0x1ac0 | 0x1800010d0 |
+| xv_twice | 0x11e0 | 0x1ad0 | 0x180001220 |
+| xv_set_consts | 0x1200 | 0x1b00 | 0x1800011d0 |
+| xv_set_calls | 0x1220 | 0x1b20 | 0x180001160 |
+| xv_set_entry | 0x1280 | 0x1b70 | 0x1800011f0 |
+
+`xv_filled` to `xv_unpack` return a scalar written over lanes that are a
+vector's: a slot a callee writes through its address, four floats put
+together, writable data, a table of vectors indexed at run time (gcc and
+clang index it in a way the text leaves unknown), a vector constant, a
+field 64 KiB past a pointer, a bitwise operation of two loaded vectors
+and an interleave of two. `xv_set_consts`, `xv_set_calls` and
+`xv_set_entry` put constants, call results and an argument above the low
+lane. The text shows the register whole. `xv_negate` (a sign mask) and
+`xv_twice` stay the float with the assumption: `xv_caller` hands
+`xv_twice` a register with a vector's lanes above its argument, and they
+pass through to its result, but a `float` parameter's upper lanes are
+unspecified under both conventions and no C code reads them.
