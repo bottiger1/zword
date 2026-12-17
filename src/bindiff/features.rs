@@ -56,7 +56,7 @@ const MIN_STRING_CHARS: usize = 4;
 const FUNC_BYTES: usize = 72;
 const REF_BYTES: usize = 16;
 const STRING_BYTES: usize = 16;
-const PLACE_BYTES: usize = 32;
+const PLACE_BYTES: usize = 40;
 const PIECE_BYTES: usize = 24;
 const VTABLE_BYTES: usize = 32;
 /// Slots of one virtual table read.
@@ -1664,7 +1664,10 @@ pub(crate) struct Place {
     pub address: u64,
     /// Hash of the bytes up to the next place, with each pointer left
     /// out; for a jump table, of the instruction ordinals its entries land
-    /// on. Bytes the file does not hold (.bss) are left out.
+    /// on. A writable place's bytes are those the loader puts there, the
+    /// file's bytes and then zeros up to its extent, the zeros that end
+    /// them left out (see [`initial_bytes_end`]); its length is that of an
+    /// object of known extent, and left out otherwise (see `open`).
     pub content: u64,
     pub pointer_start: u32,
     pub pointer_count: u32,
@@ -1685,6 +1688,11 @@ pub(crate) struct Place {
     /// The extent is a data symbol's size alone: the content is whole on
     /// the assumption that code reads an object within its symbol's size.
     pub sized: bool,
+    /// For a writable place that is not whole, the bytes to the next
+    /// place: they are no length of the object's, so they are left out of
+    /// `content`, and two places whose open extents differ are not proven
+    /// to hold the same (see `KeyContext::place`). Zero otherwise.
+    pub open: u64,
 }
 
 impl Features {
@@ -1887,6 +1895,7 @@ fn open(loaded: nav_file::Loaded, binary_id: &str, function_index_id: &str) -> R
             whole: u32_at(row, 24) & 4 != 0,
             sized: u32_at(row, 24) & 8 != 0,
             width: u32_at(row, 28) as u8,
+            open: u64_at(row, 32),
         })
         .collect();
     ensure!(
@@ -2520,6 +2529,35 @@ fn holds_data(kind: RefKind) -> bool {
     matches!(kind, RefKind::Data | RefKind::SlotCall | RefKind::SlotJump)
 }
 
+/// How many of a writable place's `bytes` to hash before the zeros that
+/// end it, which its length (an object's known extent) then stands for: up to
+/// its last byte that is not zero. The loader fills a writable section
+/// with zeros past the bytes its file holds, so zeros the file holds (a
+/// section's file bytes rounded up to the file alignment) hash as the
+/// zeros it fills. A slot a pointer or a symbol's name fills (`holds`) is
+/// kept whole, as its bytes are not what it holds.
+fn initial_bytes_end(target: u64, bytes: &[u8], holds: impl Fn(u64, &[u8]) -> bool) -> usize {
+    let mut end = bytes
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |at| at + 1);
+    // The 8-byte slots past `end` that lie whole in `bytes`, from the last.
+    let first = (target + end as u64) & !7;
+    let mut slot = (target + bytes.len() as u64).saturating_sub(8) & !7;
+    while slot >= first && slot >= target {
+        let at = (slot - target) as usize;
+        if at + 8 <= bytes.len() && holds(slot, &bytes[at..at + 8]) {
+            end = end.max(at + 8);
+            break;
+        }
+        if slot < 8 {
+            break;
+        }
+        slot -= 8;
+    }
+    end
+}
+
 /// The place table and its pointers: every data target of a function
 /// that is not a string, with what it holds.
 fn place_rows(
@@ -2934,6 +2972,7 @@ fn place_rows(
             .flatten();
         let mut whole = true;
         let mut sized = false;
+        let mut open = 0u64;
         if let Some((offset, tls)) = thread_local {
             // Each thread's copy starts as the template: its initial bytes
             // (`.tdata`), then zeros (`.tbss`), up to the next place.
@@ -3018,8 +3057,30 @@ fn place_rows(
             };
             whole = whole_end == Some(end);
             sized = whole && by_symbol;
-            let bytes = mapped_bytes(image, target, end);
-            hash.u32(bytes.len() as u32);
+            let mut bytes = mapped_bytes(image, target, end);
+            // A writable place holds what the loader puts there: the
+            // file's bytes, then zeros up to its extent. The zeros that end
+            // it are left out, so zeros the file holds and zeros the loader
+            // fills hash alike. The extent of an object of known size is
+            // its length; an extent that only runs to the next place is no
+            // length of the object's (the gap before a neighbour aligned
+            // apart counts in it), and is kept beside the content as
+            // `open`, which the two builds' keys check apart.
+            let mut length = bytes.len() as u64;
+            if writable {
+                let extent = end.saturating_sub(target);
+                let held = initial_bytes_end(target, &bytes, |slot, word| {
+                    named.contains_key(&slot) || pointer_at(slot, word).is_some()
+                });
+                bytes.truncate(held);
+                if whole {
+                    length = length.max(extent);
+                } else {
+                    length = u64::MAX;
+                    open = extent;
+                }
+            }
+            hash.u64(length);
             let mut at = 0;
             while at < bytes.len() {
                 let slot = target + at as u64;
@@ -3079,6 +3140,7 @@ fn place_rows(
             | u32::from(sized) << 3;
         row.extend_from_slice(&flags.to_le_bytes());
         row.extend_from_slice(&u32::from(width).to_le_bytes());
+        row.extend_from_slice(&open.to_le_bytes());
         row
     };
     // One place per address and access width: an instruction that reads
@@ -3251,6 +3313,24 @@ fn string_rows(targets: &HashMap<u64, Option<u64>>, with_misses: bool) -> Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zeros_that_end_a_writable_place_are_not_what_it_holds() {
+        let none = |_: u64, _: &[u8]| false;
+        assert_eq!(initial_bytes_end(0x1000, &[0; 12], none), 0);
+        assert_eq!(initial_bytes_end(0x1000, &[0, 7, 0, 0, 0], none), 2);
+        // A pointer slot whose high bytes are zeros stays whole.
+        let word = [0x00, 0x40, 0x00, 0x80, 0x01, 0, 0, 0];
+        let mut bytes = word.to_vec();
+        bytes.extend([0; 8]);
+        let slot = |at: u64| move |slot: u64, _: &[u8]| slot == at;
+        assert_eq!(initial_bytes_end(0x1000, &bytes, slot(0x1000)), 8);
+        // A slot the loader fills, all zeros in the file.
+        assert_eq!(initial_bytes_end(0x1000, &[0; 24], slot(0x1008)), 16);
+        // A place that does not start on a slot.
+        assert_eq!(initial_bytes_end(0x1004, &[0; 20], slot(0x1008)), 12);
+        assert_eq!(initial_bytes_end(0x1004, &[0; 20], slot(0x1000)), 0);
+    }
 
     fn layout() -> Layout {
         Layout {

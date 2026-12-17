@@ -2652,6 +2652,79 @@ fn a_copy_of_one_function_in_many_units_is_keyed_by_what_it_reads_not_where_it_l
 }
 
 #[test]
+fn zeros_a_section_holds_in_its_file_read_as_the_zeros_past_it() {
+    // Eight units each have an object of one name that the unit's
+    // dynamic initializer builds. The objects start in the zeros the
+    // section's file bytes end with and run on past them. Unit 3 gaining
+    // an array moves the objects after it past the file's bytes, which
+    // the loader fills with the same zeros: no initializer changed. Unit
+    // 3's own object is followed by the array after a gap where it was
+    // followed by the next object: what lies past its bytes is not
+    // proven the same, so its initializer is the same code, unproven.
+    // Unit 5's argument changed is changed, and only it.
+    let scratch = Scratch::new("bindiff-data-unit-init-pe");
+    let store = scratch.0.join("store");
+    let file = |build: u32| fixture(&format!("unit_init_pe_{build}.dll"));
+    let names = HashMap::new();
+    let changed = rows(&store, &file(1), &file(2), "changed", &[], &names);
+    assert!(changed.is_empty(), "1->2: {changed:?}");
+    let same_code = rows(&store, &file(1), &file(2), "same_code", &[], &names);
+    assert!(same_code.contains_key("0x180001060"), "1->2: {same_code:?}");
+    let changed = rows(&store, &file(1), &file(3), "changed", &[], &names);
+    assert_eq!(
+        changed.keys().collect::<Vec<_>>(),
+        ["0x1800010a0"],
+        "1->3: {changed:?}"
+    );
+}
+
+#[test]
+fn a_writable_table_whose_last_element_changes_or_goes_is_changed() {
+    // A table in writable data: its last element going from 5 to 0, and
+    // then that zero element dropped, change what the code reading and
+    // writing it reaches, with names or without.
+    let scratch = Scratch::new("bindiff-data-data-tail");
+    let store = scratch.0.join("store");
+    let file = |build: u32| fixture(&format!("data_tail_{build}.so"));
+    let names = symbols(&file(1));
+    for (old, new) in [(1, 2), (2, 3)] {
+        for extra in [&[][..], &["--no-names"][..]] {
+            let changed = rows(&store, &file(old), &file(new), "changed", extra, &names);
+            let mut keys: Vec<&String> = changed.keys().collect();
+            keys.sort();
+            assert_eq!(
+                keys,
+                ["dt_get", "dt_put"],
+                "{old}->{new} {extra:?}: {changed:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_writable_table_that_ends_sooner_with_no_size_is_not_identical() {
+    // The builds of the test above stripped: with no size for the table,
+    // it runs to the next place either way, and the zero element dropped
+    // leaves the bytes that are not zero alike. Nothing says what lies
+    // past them is the same, so the code reading the table is not
+    // identical.
+    let scratch = Scratch::new("bindiff-data-data-tail-stripped");
+    let store = scratch.0.join("store");
+    let file = |build: u32| fixture(&format!("data_tail_s{build}.so"));
+    // Stripping moves no code: the unstripped build's names label rows.
+    let names = symbols(&fixture("data_tail_2.so"));
+    let identical = rows(&store, &file(2), &file(3), "identical", &[], &names);
+    let mut others = rows(&store, &file(2), &file(3), "same_code", &[], &names);
+    others.extend(rows(&store, &file(2), &file(3), "changed", &[], &names));
+    for name in ["dt_get", "dt_put"] {
+        assert!(
+            !identical.contains_key(name) && others.contains_key(name),
+            "2->3 {name}: {identical:?} {others:?}"
+        );
+    }
+}
+
+#[test]
 fn a_data_name_of_two_places_proves_neither() {
     // Two units each hold a static helper and the static state it writes,
     // under the same names. Build 2 moves use() to the other unit, so it

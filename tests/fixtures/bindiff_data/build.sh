@@ -446,3 +446,25 @@ for c in gcc ${CLANG:-clang-16}; do
       $O/uf_${e}_1.o $O/uf_${e}_2.o $O/uf_${e}_3.o $O/uf_${e}_4.o $O/uf_${e}_5.o $O/uf_${e}_6.o
   done
 done
+# unit_init_pe.cpp: eight units built from one file, each with an object of
+# one name its dynamic initializer builds (cl 19.50, where cl is): the base
+# (1), unit 3 with an array before its object (2), and unit 5's argument
+# changed too (3). Each unit is a file that defines the macros and
+# includes the source:
+#   for e in 1 2 3; do
+#     for u in 0 1 2 3 4 5 6 7; do
+#       printf '#define UNIT %d\n#define FILL 123\n#define PAD %d\n#define EDIT %d\n#include "unit_init_pe.cpp"\n' \
+#         $u $((e > 1)) $((e == 3)) > u$u.cpp
+#     done
+#     cl /nologo /O2 /GS- /c u0.cpp u1.cpp u2.cpp u3.cpp u4.cpp u5.cpp u6.cpp u7.cpp
+#     link /nologo /DLL /NOENTRY /NODEFAULTLIB /OUT:unit_init_pe_$e.dll \
+#       u0.obj u1.obj u2.obj u3.obj u4.obj u5.obj u6.obj u7.obj
+#   done
+# data_tail.c: a table in writable data whose last element changes from 5
+# to 0 (1 -> 2), then is dropped (2 -> 3).
+for e in 1 2 3; do
+  gcc -O2 -fPIC -shared -nostdlib -g0 -fno-stack-protector -fcf-protection=none \
+    -Wl,--build-id=none -DEDIT=$e -o data_tail_$e.so data_tail.c
+done
+# The same with no symbol table: the table has no size.
+for e in 2 3; do strip -o data_tail_s$e.so data_tail_$e.so; done

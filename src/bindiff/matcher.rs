@@ -606,6 +606,12 @@ pub(crate) struct DataMap {
     /// Each new place some vote names, with the old place that names it
     /// (`None` when several do).
     claimed: HashMap<u64, Option<u64>>,
+    /// Per build (old, new): the open extent of each writable place that
+    /// has one, by address and width (see `Place::open`).
+    open: [HashMap<(u64, u8), u64>; 2],
+    /// The same by the key of the name the place lies at (see
+    /// [`Resolver::data_name_key`]).
+    open_named: [HashMap<(u64, u8), u64>; 2],
 }
 
 /// Each function's names from the symbol or export tables (not inferred),
@@ -778,7 +784,34 @@ impl DataMap {
                 }
             }
         }
-        Self::from_votes(votes, &twinned)
+        let mut map = Self::from_votes(votes, &twinned);
+        for (side, resolver) in [old, new].into_iter().enumerate() {
+            for place in resolver
+                .features
+                .places
+                .iter()
+                .filter(|place| place.open != 0)
+            {
+                map.open[side].insert((place.address, place.width), place.open);
+                if let Some(key) = resolver.data_name_key(place.address) {
+                    map.open_named[side].insert((key, place.width), place.open);
+                }
+            }
+        }
+        map
+    }
+
+    /// [`Self::open_differs`] for the places a data name's key gives.
+    pub fn named_open_differs(&self, key: u64, width: u8) -> bool {
+        self.open_named[0].get(&(key, width)) != self.open_named[1].get(&(key, width))
+    }
+
+    /// Whether the old place `old` and the new place `new`, accessed
+    /// `width` bytes at a time, run to their next places over extents of
+    /// different lengths: what each holds past its last byte that is not
+    /// zero is not proven the same.
+    pub fn open_differs(&self, old: u64, new: u64, width: u8) -> bool {
+        self.open[0].get(&(old, width)) != self.open[1].get(&(new, width))
     }
 
     /// `twinned` lists the pairs whose votes anchor no place by
@@ -848,6 +881,8 @@ impl DataMap {
             anchors,
             targets,
             claimed,
+            open: Default::default(),
+            open_named: Default::default(),
         }
     }
 
@@ -889,10 +924,10 @@ impl DataMap {
         Some(target)
     }
 
-    /// Whether the new place `new` is where the mapping puts an old place.
-    pub fn covers(&self, new: u64) -> bool {
-        if self.targets.contains_key(&new) {
-            return true;
+    /// The old place the mapping puts at the new place `new`, if any.
+    pub fn covering(&self, new: u64) -> Option<u64> {
+        if let Some(old) = self.targets.get(&new) {
+            return Some(*old);
         }
         let below = self
             .targets
@@ -909,7 +944,7 @@ impl DataMap {
         [below, above]
             .into_iter()
             .flatten()
-            .any(|old| self.mapped(old) == Some(new))
+            .find(|old| self.mapped(*old) == Some(new))
     }
 }
 
@@ -1233,6 +1268,11 @@ impl KeyContext<'_, '_> {
                 (tag, 0, place)
             }
             PlaceKind::Named(key, initial) => match initial {
+                // As for a plain place below: open extents of different
+                // lengths prove nothing past the bytes that are equal.
+                Some(initial) if self.map.named_open_differs(key, initial.width) => {
+                    (6 | UNPROVEN, key, initial)
+                }
                 Some(initial) => (6, key, initial),
                 None => return (6, key),
             },
@@ -1246,18 +1286,30 @@ impl KeyContext<'_, '_> {
                 // units include), when nothing says which copy is which.
                 // Choosing among rivals for a pair, it still may (see
                 // `DeepKeys::placed`).
-                let at = if level > 0 && !self.deep.placed {
+                // The old place and the new one the mapping puts it at.
+                let mapped = if level > 0 && !self.deep.placed {
                     None
                 } else if self.is_old {
-                    self.map.mapped(target)
+                    self.map.mapped(target).map(|new| (target, new))
                 } else {
-                    self.map.covers(target).then_some(target)
+                    self.map.covering(target).map(|old| (old, target))
                 };
-                let (tag, at) = match at {
-                    Some(at) => (5, at),
+                let (tag, at) = match mapped {
+                    Some((_, new)) => (5, new),
                     None => (9 | UNPROVEN, 0),
                 };
                 match initial {
+                    // Equal bytes over open extents of different lengths
+                    // (an object the next place follows after another
+                    // gap, or one that grew by trailing zeros): nothing
+                    // says what lies past them is the same.
+                    Some(initial)
+                        if mapped.is_some_and(|(old, new)| {
+                            self.map.open_differs(old, new, initial.width)
+                        }) =>
+                    {
+                        (tag | UNPROVEN, at, initial)
+                    }
                     Some(initial) => (tag, at, initial),
                     // No place holds the target: data the code reads in an
                     // executable segment of an image without section
@@ -1475,6 +1527,9 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
         let features = resolver.features;
         let mut key = Hash::new(b'p');
         key.u64(place.content);
+        // An open extent is no length of the object's, but equal keys here
+        // say the code is the same with no pairing to check it apart.
+        key.u64(place.open);
         for pointee in features.pointers_of(place) {
             key.u64(match resolver.target(RefKind::Data, *pointee, 0) {
                 Target::Function(callee) => self.callee(callee)?,
@@ -1489,6 +1544,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
                                 return None;
                             }
                             named.u64(initial.content);
+                            named.u64(initial.open);
                         }
                         named.finish()
                     }
@@ -3510,7 +3566,7 @@ mod tests {
             (0x5000, 0x9000, 4),
         ]);
         assert_eq!(map.mapped(0x5000), Some(0x9000));
-        assert!(map.covers(0x9000));
+        assert!(map.covering(0x9000).is_some());
         // One vote against three: no majority decides.
         let split = self::map(&[
             (0x5000, 0x9000, 1),
@@ -3519,7 +3575,7 @@ mod tests {
             (0x5000, 0x9100, 3),
         ]);
         assert_eq!(split.mapped(0x5000), None);
-        assert!(!split.covers(0x9000) && !split.covers(0x9100));
+        assert!(split.covering(0x9000).is_none() && split.covering(0x9100).is_none());
         // A pair's own vote alone is no evidence.
         let alone = self::map(&[(0x6000, 0x9200, 4)]);
         assert_eq!(alone.mapped(0x6000), None);
@@ -3535,7 +3591,7 @@ mod tests {
         ]);
         assert_eq!(map.mapped(0x5000), None);
         assert_eq!(map.mapped(0x5100), None);
-        assert!(!map.covers(0x9000));
+        assert!(map.covering(0x9000).is_none());
     }
 
     #[test]
@@ -3549,17 +3605,17 @@ mod tests {
             (0x5010, 0x9010, 8),
         ]);
         assert_eq!(map.mapped(0x5008), None);
-        assert!(!map.covers(0x9008));
+        assert!(map.covering(0x9008).is_none());
         // 0x900c is where the layout puts 0x500c, which no pair reads, but
         // pair 9 names it for 0x5008: the layout and the vote disagree, so
         // neither old place is placed there, and a reader of either is not
         // proven to read another place than its counterpart.
         assert_eq!(map.mapped(0x500c), None);
-        assert!(!map.covers(0x900c));
+        assert!(map.covering(0x900c).is_none());
         assert_eq!(map.mapped(0x5010), Some(0x9010));
-        assert!(map.covers(0x9010));
+        assert!(map.covering(0x9010).is_some());
         assert_eq!(map.mapped(0x4ff0), Some(0x8ff0));
-        assert!(map.covers(0x8ff0));
+        assert!(map.covering(0x8ff0).is_some());
         // Too far from every anchor: unplaced.
         assert_eq!(map.mapped(0x5000 + 0x20000), None);
         // Anchors on both sides that disagree place nothing between them.
