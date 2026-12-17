@@ -7736,24 +7736,12 @@ impl Printer<'_> {
             self.push(line);
         }
         // What the return type rests on, where the code alone does not
-        // decide it (`return_type::classify`).
-        if let Some(text) = function
+        // decide it (`return_type::classify`), printed above the header
+        // once the header has its type.
+        let claim_line = function
             .return_claim
             .as_ref()
-            .and_then(|claim| claim.line.as_ref())
-        {
-            let mut line = Line::new(0);
-            self.token_with(
-                &mut line,
-                text,
-                TokenKind::Punct,
-                EMPTY_ORIGIN,
-                Basis::Derived,
-                None,
-                None,
-            );
-            self.push(line);
-        }
+            .and_then(|claim| claim.line.clone());
         let mut line = Line::new(0);
         let scalar_type = if self.summary.convention == Some(crate::ir::CallConvention::AvrGcc) {
             "uint16_t"
@@ -8039,6 +8027,24 @@ impl Printer<'_> {
             );
         }
         line.text.push_str(") {");
+        if let Some(text) = claim_line {
+            let text = if returns == "auto" {
+                auto_claim(text)
+            } else {
+                text
+            };
+            let mut claim = Line::new(0);
+            self.token_with(
+                &mut claim,
+                &text,
+                TokenKind::Punct,
+                EMPTY_ORIGIN,
+                Basis::Derived,
+                None,
+                None,
+            );
+            self.push(claim);
+        }
         self.push(line);
         // Variables shared by several blocks are declared here once the
         // body is printed: `declarations`.
@@ -9606,12 +9612,57 @@ fn emit_tree(
     ))
 }
 
+/// The return-type line above an `auto` header. Callers that read no
+/// result say `void`, but a function that returns its calls' results
+/// (`return f(x);`) cannot be `void` in C. The header names what those
+/// calls return, which is unknown, and the callers' reading stays as
+/// evidence.
+fn auto_claim(text: String) -> String {
+    const VOID: &str = "// return type: inferred void (";
+    const LEFT: &str = "RAX or XMM0 as the call whose result it returns leaves them";
+    match text.strip_prefix(VOID) {
+        Some(evidence) if evidence.starts_with("RAX or XMM0") => {
+            format!("// return type: unknown ({evidence}")
+        }
+        Some(evidence) => format!("// return type: unknown ({LEFT}; {evidence}"),
+        None => text,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::decompile::emit::tests::{run_profile, side, text};
     use crate::decompile::profile;
     use crate::decompile::ssa_build::tests::{instruction, read_bits, straight_line};
+
+    #[test]
+    fn an_auto_header_has_no_void_return_line() {
+        // A function that returns its calls' results is no `void` one,
+        // whatever its callers read: the line says the type is unknown
+        // and keeps their reading.
+        assert_eq!(
+            auto_claim("// return type: inferred void (no caller reads RAX, RDX or XMM0)".into()),
+            "// return type: unknown (RAX or XMM0 as the call whose result it returns \
+             leaves them; no caller reads RAX, RDX or XMM0)"
+        );
+        assert_eq!(
+            auto_claim(
+                "// return type: inferred void (RAX or XMM0 from a call through a pointer; \
+                 no caller reads RAX, RDX or XMM0)"
+                    .into()
+            ),
+            "// return type: unknown (RAX or XMM0 from a call through a pointer; \
+             no caller reads RAX, RDX or XMM0)"
+        );
+        // Lines that do not say `void` stay as they are.
+        for line in [
+            "// return type: unknown (RAX or XMM0 as the call whose result it returns leaves them)",
+            "// return type: inferred integer (RAX read at 2 call sites)",
+        ] {
+            assert_eq!(auto_claim(line.into()), line);
+        }
+    }
 
     #[test]
     fn a_printed_expression_binds_as_its_loosest_operator_outside_brackets() {
