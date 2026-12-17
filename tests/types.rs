@@ -1099,6 +1099,77 @@ fn copies_and_folded_callees_keep_their_arguments() {
 /// `msvc_fold` (from `fold.c`): a PDB's two procedures at one address
 /// whose parameters have other enums name neither; an enumerator named
 /// from a PDB's prototype says which function the PDB names there.
+/// `dwarf/nocall_clang_O2.so`: clang's dead-argument elimination drops
+/// `skip`'s first parameter and keeps its name; the DWARF entry lists all
+/// three with DW_CC_nocall. `msvc_ltcg`: under link-time code generation
+/// the PDB lists `skip`'s parameter names in another order than their
+/// types. Neither prototype names a call's values or the header.
+#[test]
+fn a_prototype_the_compiler_changed_names_no_argument_or_parameter() {
+    let scratch = fixtures::Scratch::new("types-nocall");
+    let so = fixture("dwarf/nocall_clang_O2.so", &scratch.0.join("in"));
+    let store = scratch.0.join("store");
+    let loaded = run(&store, &["types-load", so.to_str().unwrap()]);
+    assert_eq!(loaded["status"], "applied", "{loaded}");
+    let id = loaded["binary_id"].as_str().unwrap().to_owned();
+    let text = |store: &Path, id: &str, name: &str| -> String {
+        let shown = run(store, &["decompile", id, name]);
+        let text = shown["pseudocode"].as_str().unwrap_or_default().to_owned();
+        eprintln!("==== {name}\n{text}");
+        text
+    };
+    // The calls pass LEVEL_MID and PACE_FAST in edi and esi.
+    let calls = text(&store, &id, "use_skip");
+    assert!(calls.contains("skip("), "{calls}");
+    assert!(
+        !calls.contains("LEVEL_") && !calls.contains("PACE_"),
+        "{calls}"
+    );
+    let shown = text(&store, &id, "skip");
+    let header = shown
+        .lines()
+        .find(|line| !line.starts_with("//") && line.ends_with('{'))
+        .unwrap();
+    assert!(
+        !header.contains("ignored") && !header.contains("enum"),
+        "{header}"
+    );
+    // Counter-case: the function that keeps its prototype is still typed.
+    assert!(calls.contains("int use_skip(void)"), "{calls}");
+
+    let store = scratch.0.join("store-ltcg");
+    let dll = fixture("../msvc_ltcg/ltcg.dll", &scratch.0.join("in-ltcg"));
+    let pdb = fixture("../msvc_ltcg/ltcg.pdb", &scratch.0.join("in-ltcg"));
+    let loaded = run(
+        &store,
+        &["types-load", dll.to_str().unwrap(), pdb.to_str().unwrap()],
+    );
+    assert_eq!(loaded["status"], "applied", "{loaded}");
+    let id = loaded["binary_id"].as_str().unwrap().to_owned();
+    let shown = text(&store, &id, "skip");
+    let header = shown
+        .lines()
+        .find(|line| !line.starts_with("//") && line.ends_with('{'))
+        .unwrap();
+    assert!(
+        !header.contains("ignored") && !header.contains(" l,") && !header.contains("enum"),
+        "{header}"
+    );
+    assert!(header.contains("rdx") && header.contains("r8"), "{header}");
+    // Counter-case: a PDB whose parameters sit where their positions put
+    // them still names and types the header.
+    let store = scratch.0.join("store-fold");
+    let dll = fixture("../msvc_fold/fold.dll", &scratch.0.join("in-fold"));
+    let pdb = fixture("../msvc_fold/fold.pdb", &scratch.0.join("in-fold"));
+    let loaded = run(
+        &store,
+        &["types-load", dll.to_str().unwrap(), pdb.to_str().unwrap()],
+    );
+    let id = loaded["binary_id"].as_str().unwrap().to_owned();
+    let shown = text(&store, &id, "shade");
+    assert!(shown.contains("shade(enum hue h)"), "{shown}");
+}
+
 #[test]
 fn a_pdb_prototype_names_an_enumerator_only_with_its_assumption() {
     let scratch = fixtures::Scratch::new("types-msvc-fold");

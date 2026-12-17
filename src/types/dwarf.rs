@@ -2308,8 +2308,12 @@ impl<'a, 'l> Ctx<'a, 'l> {
                         let cc = find(attrs, at::CALLING_CONVENTION)
                             .and_then(const_u)
                             .and_then(calling_convention);
+                        // DW_CC_nocall: the compiler changed how the
+                        // function takes its values (clang's dead-argument
+                        // elimination keeps the name and drops a parameter).
                         let clone = ref_of(attrs, at::ABSTRACT_ORIGIN).is_some()
-                            || has_flag(attrs, at::ARTIFICIAL);
+                            || has_flag(attrs, at::ARTIFICIAL)
+                            || cc.as_deref() == Some("nocall");
                         self.funcs.push(RawFunc {
                             name,
                             linkage,
@@ -4328,6 +4332,16 @@ mod tests {
             "{:?}",
             d.globals
         );
+    }
+
+    #[test]
+    fn a_function_whose_calling_convention_the_compiler_changed_is_a_copy() {
+        // nocall_clang_O2.so: `skip` is DW_CC_nocall (its first parameter
+        // was dropped); `use_skip` keeps its prototype.
+        let d = load("nocall_clang_O2.so");
+        assert!(func(&d, "skip").clone);
+        assert_eq!(func(&d, "skip").params.len(), 3);
+        assert!(!func(&d, "use_skip").clone);
     }
 
     #[test]

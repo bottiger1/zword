@@ -1558,6 +1558,31 @@ fn integer_class(ty: &Ty, abi: &Abi, resolver: &dyn Resolver, depth: usize) -> b
     }
 }
 
+/// The 64-bit register an x86-64 general-purpose register name is part of
+/// (`edx`, `dx`, `dl`: `rdx`; `r8d`: `r8`); any other name as it is.
+fn register64(name: &str) -> String {
+    let name = name.to_ascii_lowercase();
+    if let Some(rest) = name.strip_prefix('r')
+        && let Some(digits) = rest.strip_suffix(['d', 'w', 'b']).or(Some(rest))
+        && let Ok(n) = digits.parse::<u8>()
+        && (8..=15).contains(&n)
+    {
+        return format!("r{n}");
+    }
+    let family = match name.as_str() {
+        "eax" | "ax" | "al" | "ah" => "rax",
+        "ecx" | "cx" | "cl" | "ch" => "rcx",
+        "edx" | "dx" | "dl" | "dh" => "rdx",
+        "ebx" | "bx" | "bl" | "bh" => "rbx",
+        "esi" | "si" | "sil" => "rsi",
+        "edi" | "di" | "dil" => "rdi",
+        "ebp" | "bp" | "bpl" => "rbp",
+        "esp" | "sp" | "spl" => "rsp",
+        _ => return name,
+    };
+    family.to_owned()
+}
+
 impl Context<'_> {
     fn load_signature(&mut self) -> Option<(Option<String>, Signature, String)> {
         let entry = self
@@ -1571,6 +1596,24 @@ impl Context<'_> {
             return None;
         }
         let signature = store::signature_from_json(&value).ok()?;
+        // A PDB lists the parameters' names and types in its prototype's
+        // order, and where each lives. Where it places one in a register
+        // other than the one its position gives (link-time code generation
+        // pairs the names with other slots), the PDB's parameters are not
+        // known to be the registers they would name: the header keeps
+        // register names.
+        if value["folds_unseen"] == true {
+            let listed = value["params"].as_array();
+            for (register, index) in self.parameter_registers(&signature) {
+                if let Some(at) = listed
+                    .and_then(|params| params.get(index))
+                    .and_then(|param| param["location"]["register"].as_str())
+                    && register64(at) != register
+                {
+                    return None;
+                }
+            }
+        }
         let source = store::provenance(self.set, &entry.value).to_owned();
         let name = entry.value["name"].as_str().map(str::to_owned);
         for (register, index) in self.parameter_registers(&signature) {
@@ -3489,6 +3532,9 @@ impl Context<'_> {
             };
             removed.push((from, close));
         } else if spans.len() < params.len() {
+            // The code passes fewer values than the prototype lists: which
+            // parameter each one is cannot be told by position, so none
+            // takes the prototype's type or an enumerator name.
             out.push(LineEdit {
                 start: close + 1,
                 end: close + 1,
@@ -3500,6 +3546,7 @@ impl Context<'_> {
                 kind: "argument",
                 was: String::new(),
             });
+            return;
         }
         for (&(from, to), (size, float, pointer, ty)) in spans.iter().zip(&params) {
             if *float || *pointer {
@@ -6954,7 +7001,8 @@ mod tests {
             "    one(rcx, sub_9000());",
             "    one(rcx, *(uint64_t *)rdx);",
             "    one(rcx, g_180001000);",
-            "    three((long)rcx, (long)rdx) /* the prototype has 3 parameters; the code sets 2 */;",
+            // Fewer values than parameters: none is converted or named.
+            "    three(rcx, rdx) /* the prototype has 3 parameters; the code sets 2 */;",
             "    pr(rcx, rdx, v2);",
             "    set(M_ON, (int)v2, 2, 3, 0xff, (int)v2);",
             // A value no enumerator has; a parameter wider than written.
@@ -7009,6 +7057,21 @@ mod tests {
                 })
                 .collect(),
         ))
+    }
+
+    #[test]
+    fn a_register_is_part_of_its_64_bit_register() {
+        for (part, whole) in [
+            ("edx", "rdx"),
+            ("dl", "rdx"),
+            ("r8d", "r8"),
+            ("r9", "r9"),
+            ("r15w", "r15"),
+            ("ecx", "rcx"),
+            ("xmm1", "xmm1"),
+        ] {
+            assert_eq!(register64(part), whole, "{part}");
+        }
     }
 
     /// A callee's prototype shapes no call where the callee's own text
