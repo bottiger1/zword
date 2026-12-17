@@ -1316,8 +1316,9 @@ pub(crate) fn observed_name<'a>(index: &'a FunctionIndex, ordinal: usize) -> Opt
 
 impl<'a> Side<'a> {
     /// `chained` lists (part, owner) ordinals that the image's unwind
-    /// tables tie together (a PE chained unwind record), which decide a
-    /// part before names and jumps do.
+    /// tables tie together (a PE chained unwind record, or an x86-64 ELF
+    /// cold part whose unwind entry starts in the frame of the one function
+    /// that enters it), which decide a part before names do.
     /// `other` is the features of the build this one is compared with.
     pub fn new(
         features: &'a Features,
@@ -1327,6 +1328,16 @@ impl<'a> Side<'a> {
     ) -> Self {
         let count = features.functions.len();
         let resolver = Resolver::new(features, index, other);
+        // A PE function with an exception directory row of its own that
+        // is not chained has its own unwind record: it is never a part.
+        let own_unwind: Vec<bool> = (0..count)
+            .map(|ordinal| {
+                let function = index.function(ordinal);
+                index.header.format == "pe"
+                    && function.has_evidence(evidence::UNWIND_TABLE)
+                    && !function.has_evidence(evidence::FRAGMENT)
+            })
+            .collect();
         let mut thunk = vec![None; count];
         let mut observed = vec![None; count];
         for (ordinal, (thunk, observed)) in thunk.iter_mut().zip(&mut observed).enumerate() {
@@ -1427,48 +1438,24 @@ impl<'a> Side<'a> {
                 side.callers[callee].push(caller as u32);
             }
         }
-        side.find_parts(chained);
+        side.find_parts(chained, &own_unwind);
         side
     }
 
-    /// The parts of each function's own code: a function named after
-    /// another with a `.cold` or `.part.` suffix, which that one refers
-    /// to; and a function with no name (or such a name) that only jumps
-    /// from one other function reach, as a cold block with its own unwind
-    /// entry is.
-    fn find_parts(&mut self, chained: &[(u32, u32)]) {
+    /// The parts of each function's own code, taken only on proof: a part
+    /// the unwind tables tie to its function (`chained`), or a
+    /// function named after another with a `.cold` or `.part.` suffix,
+    /// which that one refers to. A function that only jumps from one other
+    /// function reach is not a part on that alone: a tail call reaches a
+    /// separate function the same way, and its change would show on the
+    /// caller's row. A PE function with an unwind record of its own that is
+    /// not chained (`own_unwind`) is never a part.
+    fn find_parts(&mut self, chained: &[(u32, u32)], own_unwind: &[bool]) {
         let count = self.len();
         let mut chained_owner: Vec<Option<u32>> = vec![None; count];
         for &(part, owner) in chained {
             if (part as usize) < count && (owner as usize) < count && part != owner {
                 chained_owner[part as usize] = Some(owner);
-            }
-        }
-        // Per function: the one function that refers to it, and whether
-        // every reference to it is a jump from that function.
-        let mut referrer: Vec<Option<u32>> = vec![None; count];
-        let mut jumps_only = vec![true; count];
-        for ordinal in 0..count {
-            let function = &self.features.functions[ordinal];
-            for (reference, identity) in self
-                .features
-                .references_of(function)
-                .iter()
-                .zip(&self.identities[ordinal])
-            {
-                let Identity::Function(callee) = *identity else {
-                    continue;
-                };
-                let callee = callee as usize;
-                if callee == ordinal {
-                    continue;
-                }
-                if reference.kind != RefKind::Jump
-                    || referrer[callee].is_some_and(|other| other != ordinal as u32)
-                {
-                    jumps_only[callee] = false;
-                }
-                referrer[callee] = Some(ordinal as u32);
             }
         }
         let mut by_name: HashMap<&str, Option<u32>> = HashMap::new();
@@ -1481,28 +1468,21 @@ impl<'a> Side<'a> {
             }
         }
         for part in 0..count {
-            if let Some(owner) = chained_owner[part] {
-                self.part_of[part] = Some(owner);
-                self.parts[owner as usize].push(part as u32);
+            if own_unwind[part] {
                 continue;
             }
-            let base = self.observed[part].map(|name| {
-                [".cold", ".part."]
+            let parent = chained_owner[part].or_else(|| {
+                let name = self.observed[part]?;
+                let at = [".cold", ".part."]
                     .iter()
                     .filter_map(|suffix| name.find(suffix))
-                    .min()
-                    .map(|at| &name[..at])
-            });
-            let parent = match base {
-                Some(Some(base)) => by_name
-                    .get(base)
+                    .min()?;
+                by_name
+                    .get(&name[..at])
                     .copied()
                     .flatten()
                     .filter(|parent| self.callees[*parent as usize].contains(&(part as u32)))
-                    .or_else(|| referrer[part].filter(|_| jumps_only[part])),
-                Some(None) => None,
-                None => referrer[part].filter(|_| jumps_only[part]),
-            };
+            });
             if let Some(parent) = parent.filter(|parent| *parent as usize != part) {
                 self.part_of[part] = Some(parent);
                 self.parts[parent as usize].push(part as u32);

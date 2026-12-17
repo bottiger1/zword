@@ -335,15 +335,33 @@ fn unsupported(message: String) -> Value {
     json!({ "status": "unsupported", "message": message })
 }
 
-/// The (part, owner) ordinals a PE image's chained unwind records tie
-/// together; none for other formats or an image that does not open.
+/// The (part, owner) ordinals the image's unwind tables tie together: a
+/// PE image's chained unwind records, and the cold parts of an x86-64 ELF
+/// image (a row whose rules start in a frame entered elsewhere, entered
+/// by one other row only: see [`crate::elf_cold_parts`]); none for other
+/// formats or an image that does not open.
 fn chained(session: &Session<'_>, index: &FunctionIndex) -> Result<Vec<(u32, u32)>> {
-    if index.header.format != "pe" {
+    if index.header.format != "pe" && index.header.format != "elf" {
         return Ok(Vec::new());
     }
     Ok(match session.image()? {
-        Ok((snapshot, image)) => crate::quick_refs::pe_chained_parents(snapshot, image, index),
-        Err(_) => Vec::new(),
+        Ok((snapshot, image)) if index.header.format == "pe" => {
+            crate::quick_refs::pe_chained_parents(snapshot, image, index)
+        }
+        Ok((_, image)) if image.info.architecture == "x86_64" => {
+            let mut pairs: Vec<(u32, u32)> = image
+                .elf_x64_cold_owners()
+                .iter()
+                .filter_map(|(&part, owner)| {
+                    let part = index.at_entry(part)?.ordinal as u32;
+                    let owner = index.at_entry(owner.owner)?.ordinal as u32;
+                    (part != owner).then_some((part, owner))
+                })
+                .collect();
+            pairs.sort_unstable();
+            pairs
+        }
+        _ => Vec::new(),
     })
 }
 

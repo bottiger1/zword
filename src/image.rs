@@ -4450,6 +4450,43 @@ impl Image {
         Ok(slots)
     }
 
+    /// The executable sections of an ELF image, sorted, each with whether
+    /// the linker writes its code (the import stubs of `.plt`, `.plt.sec`,
+    /// `.plt.got`, `.plt.bnd` and `.iplt`) rather than a compiler. None
+    /// when the image is no ELF image or its section headers cannot be read
+    /// or name no executable section.
+    pub(crate) fn elf_code_sections(&self) -> Option<Vec<(u64, u64, bool)>> {
+        if self.info.format != "elf" {
+            return None;
+        }
+        let file = self.file.lock().ok()?;
+        let clone = file.try_clone().ok()?;
+        let cache = object::read::ReadCache::new(clone);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let parsed = object::File::parse(&bounded).ok()?;
+        let mut sections: Vec<(u64, u64, bool)> = parsed
+            .sections()
+            .filter(|section| {
+                matches!(
+                    section.flags(),
+                    SectionFlags::Elf { sh_flags, .. } if sh_flags.contains(elf::SHF_EXECINSTR)
+                ) && section.size() != 0
+            })
+            .map(|section| {
+                let stub = section
+                    .name()
+                    .is_ok_and(|name| name.starts_with(".plt") || name == ".iplt");
+                (
+                    section.address(),
+                    section.address().saturating_add(section.size()),
+                    stub,
+                )
+            })
+            .collect();
+        sections.sort_unstable();
+        (!sections.is_empty()).then_some(sections)
+    }
+
     /// The ranges of an ELF image's import table proper, its `.got` and
     /// `.got.plt`: a slot there stands for the import it is bound to. None
     /// when the image is no ELF image or gives no such section, so every

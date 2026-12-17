@@ -15,6 +15,10 @@
 //! no other function may be reported changed. A pair is identical only when every reference maps
 //! under one conflict-free mapping of the builds; the same code with a
 //! reference the mapping cannot place is `same_code`.
+//! A function reached only by another's tail jump (`tests/fixtures/
+//! tail_wrap`) is listed as its own function, while a part gcc names
+//! `.cold`, or whose unwind entry starts in the frame of the one function
+//! that enters it, is shown in its owner's row.
 
 mod common;
 
@@ -2695,4 +2699,288 @@ fn a_text_cut_on_one_side_only_ends_with_a_changed_line_saying_so() {
                 && line["text"] == "// cut: pseudocode output limit reached"),
         "{last}"
     );
+}
+
+/// `tests/fixtures/tail_wrap` (see its README): the path of one build.
+fn tail_wrap(name: &str) -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/tail_wrap")
+        .join(name)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The addresses of the exported functions, by name.
+fn exports(path: &str) -> HashMap<String, u64> {
+    let bytes = std::fs::read(path).unwrap();
+    let file = object::File::parse(&*bytes).unwrap();
+    file.exports()
+        .unwrap()
+        .filter_map(|export| {
+            let export = export.unwrap();
+            let object::NameOrOrdinal::Name(name) = export.name() else {
+                return None;
+            };
+            let object::ExportTarget::Address { address } = export.target() else {
+                return None;
+            };
+            Some((String::from_utf8_lossy(name).into_owned(), address))
+        })
+        .collect()
+}
+
+#[test]
+fn a_function_reached_only_by_a_tail_jump_is_listed_as_its_own_function() {
+    let scratch = Scratch::new("bindiff-tail-wrap");
+    let store = scratch.0.join("store");
+    // tw_wrap ends in a jump to tw_mix, the only reference to it, and the
+    // edit changes tw_mix. Nothing proves tw_mix part of tw_wrap (no
+    // name; cl gives it an unwind record of its own), so its change is a
+    // row of its own and tw_wrap is identical.
+    for compiler in ["gcc", "cl"] {
+        let suffix = if compiler == "cl" { "dll" } else { "so" };
+        let old = tail_wrap(&format!("wrap_{compiler}_base.{suffix}"));
+        let new = tail_wrap(&format!("wrap_{compiler}_edit.{suffix}"));
+        let mut names: HashMap<u64, String> = exports(&old)
+            .into_iter()
+            .map(|(name, address)| (address, name))
+            .collect();
+        if compiler == "gcc" {
+            // The build with its symbol table has the same layout.
+            let symbols = symbols(&tail_wrap("wrap_gcc_base_n.so"));
+            let (&mix, _) = symbols
+                .iter()
+                .find(|(_, name)| name.as_str() == "tw_mix")
+                .unwrap();
+            names.insert(mix, "tw_mix".to_owned());
+        }
+        let identical = rows(&store, &old, &new, "identical", &[], &names);
+        assert!(
+            identical.contains_key("tw_wrap"),
+            "{compiler}: tw_wrap is not identical: {identical:?}"
+        );
+        let changed = rows(&store, &old, &new, "changed", &[], &names);
+        assert!(
+            !changed.contains_key("tw_wrap"),
+            "{compiler}: tw_wrap is changed: {changed:?}"
+        );
+        // tw_mix: by its symbol in the gcc build, and in the cl build the
+        // one changed row that no export names.
+        let mix: Vec<_> = changed
+            .iter()
+            .filter(|(name, _)| {
+                if compiler == "gcc" {
+                    name.as_str() == "tw_mix"
+                } else {
+                    name.starts_with("0x")
+                }
+            })
+            .collect();
+        assert!(
+            mix.len() == 1 && !mix[0].1.iter().any(|kind| kind == "cold_part"),
+            "{compiler}: tw_mix has no row of its own: {changed:?}"
+        );
+    }
+    // cl makes no part here at all.
+    let summary = zword(
+        &store,
+        &[
+            "diff",
+            &tail_wrap("wrap_cl_base.dll"),
+            &tail_wrap("wrap_cl_edit.dll"),
+            "--view",
+            "summary",
+        ],
+    );
+    assert_eq!(summary["counts"]["parts"].as_u64(), Some(0), "{summary}");
+}
+
+#[test]
+fn a_part_gcc_names_cold_is_shown_in_its_owner_s_row() {
+    let scratch = Scratch::new("bindiff-tail-wrap-cold");
+    let store = scratch.0.join("store");
+    let old = tail_wrap("wrap_gcc_base_n.so");
+    let new = tail_wrap("wrap_gcc_edit_n.so");
+    let names = symbols(&old);
+    let changed = rows(&store, &old, &new, "changed", &[], &names);
+    for owner in ["tw_check", "tw_scan"] {
+        let kinds = changed
+            .get(owner)
+            .unwrap_or_else(|| panic!("{owner} is not changed: {changed:?}"));
+        assert!(
+            kinds.iter().any(|kind| kind == "cold_part"),
+            "{owner}: {kinds:?}"
+        );
+    }
+    assert!(
+        changed.contains_key("tw_mix") && !changed.contains_key("tw_wrap"),
+        "{changed:?}"
+    );
+    for view in ["changed", "same_code", "identical"] {
+        let listed = rows(&store, &old, &new, view, &[], &names);
+        for part in ["tw_check.cold", "tw_scan.cold"] {
+            assert!(!listed.contains_key(part), "{view}: {listed:?}");
+        }
+    }
+    let summary = zword(&store, &["diff", &old, &new, "--view", "summary"]);
+    assert_eq!(summary["counts"]["parts"].as_u64(), Some(2), "{summary}");
+}
+
+/// The rows of a stripped build, named by the build with its symbol table
+/// (the same layout).
+fn stripped_rows(store: &Path, stem: &str, view: &str) -> HashMap<String, Vec<String>> {
+    let names = symbols(&tail_wrap(&format!("{stem}_base_n.so")));
+    rows(
+        store,
+        &tail_wrap(&format!("{stem}_base.so")),
+        &tail_wrap(&format!("{stem}_edit.so")),
+        view,
+        &[],
+        &names,
+    )
+}
+
+#[test]
+fn a_stripped_cold_part_whose_unwind_entry_starts_in_its_owner_s_frame_is_shown_in_its_owner_s_row()
+{
+    let scratch = Scratch::new("bindiff-tail-wrap-stripped");
+    let store = scratch.0.join("store");
+    // Stripped, no name ties tw_scan.cold to tw_scan; its unwind entry
+    // starts in the frame tw_scan set up, and tw_scan alone enters it.
+    // tw_check.cold's entry starts as a function's does (tw_check has no
+    // frame): nothing proves it a part, and it is a row of its own.
+    let changed = stripped_rows(&store, "wrap_gcc", "changed");
+    let kinds = changed
+        .get("tw_scan")
+        .unwrap_or_else(|| panic!("tw_scan is not changed: {changed:?}"));
+    assert!(
+        kinds.iter().any(|kind| kind == "cold_part"),
+        "tw_scan: {kinds:?}"
+    );
+    assert!(
+        changed.contains_key("tw_check.cold") && !changed.contains_key("tw_check"),
+        "{changed:?}"
+    );
+    for view in ["changed", "same_code", "identical"] {
+        let listed = stripped_rows(&store, "wrap_gcc", view);
+        assert!(!listed.contains_key("tw_scan.cold"), "{view}: {listed:?}");
+    }
+}
+
+#[test]
+fn a_cold_block_two_functions_enter_is_listed_as_its_own_function() {
+    let scratch = Scratch::new("bindiff-tail-wrap-two");
+    let store = scratch.0.join("store");
+    // tw_two_cold's unwind entry starts in a frame, but two functions
+    // enter it: it is neither one's part. tw_one_cold, entered by tw_one
+    // alone, is tw_one's.
+    let changed = stripped_rows(&store, "two_gcc", "changed");
+    let kinds = changed
+        .get("tw_two_cold")
+        .unwrap_or_else(|| panic!("tw_two_cold has no row: {changed:?}"));
+    assert!(
+        !kinds.iter().any(|kind| kind == "cold_part"),
+        "tw_two_cold: {kinds:?}"
+    );
+    let kinds = changed
+        .get("tw_one")
+        .unwrap_or_else(|| panic!("tw_one is not changed: {changed:?}"));
+    assert!(
+        kinds.iter().any(|kind| kind == "cold_part"),
+        "tw_one: {kinds:?}"
+    );
+    assert!(!changed.contains_key("tw_one_cold"), "{changed:?}");
+    let identical = stripped_rows(&store, "two_gcc", "identical");
+    for function in ["tw_two_a", "tw_two_b"] {
+        assert!(
+            identical.contains_key(function),
+            "{function} is not identical: {identical:?}"
+        );
+    }
+    let summary = zword(
+        &store,
+        &[
+            "diff",
+            &tail_wrap("two_gcc_base.so"),
+            &tail_wrap("two_gcc_edit.so"),
+            "--view",
+            "summary",
+        ],
+    );
+    assert_eq!(summary["counts"]["parts"].as_u64(), Some(1), "{summary}");
+}
+
+#[test]
+fn the_lazy_plt_is_no_part_of_a_function_that_tail_calls_an_import() {
+    let scratch = Scratch::new("bindiff-tail-wrap-plt");
+    let store = scratch.0.join("store");
+    // pt_tail ends in a jump to an import's PLT stub and is the same in
+    // every build. The linker's unwind entry for the PLT starts in the
+    // frame of the PLT's first push, but the PLT is no compiler's code: no
+    // function's part, whoever jumps into it.
+    for compiler in ["gcc", "clang"] {
+        let old = tail_wrap(&format!("plt_{compiler}_base.so"));
+        let names: HashMap<u64, String> = exports(&old)
+            .into_iter()
+            .map(|(name, address)| (address, name))
+            .collect();
+        for edit in ["E1", "E2"] {
+            let new = tail_wrap(&format!("plt_{compiler}_{edit}.so"));
+            let identical = rows(&store, &old, &new, "identical", &[], &names);
+            assert!(
+                identical.contains_key("pt_tail"),
+                "{compiler} {edit}: pt_tail is not identical: {identical:?}"
+            );
+            let summary = zword(&store, &["diff", &old, &new, "--view", "summary"]);
+            assert_eq!(
+                summary["counts"]["parts"].as_u64(),
+                Some(0),
+                "{compiler} {edit}: {summary}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_part_entered_from_another_part_belongs_to_that_part_s_function_and_bytes_inside_an_instruction_enter_nothing()
+ {
+    let scratch = Scratch::new("bindiff-tail-wrap-chain");
+    let store = scratch.0.join("store");
+    // ch_late is entered only from ch_early, ch_early only from ch_owner:
+    // both are ch_owner's. ch_other holds the bytes of a jump into ch_late
+    // inside its one 64-bit immediate; it does not enter ch_late. The edit
+    // changes only ch_late.
+    for stem in ["chain_gcc", "chain_gcc_n"] {
+        let (old, new) = if stem == "chain_gcc" {
+            (
+                tail_wrap("chain_gcc_base.so"),
+                tail_wrap("chain_gcc_edit.so"),
+            )
+        } else {
+            (
+                tail_wrap("chain_gcc_base_n.so"),
+                tail_wrap("chain_gcc_edit_n.so"),
+            )
+        };
+        let names = symbols(&tail_wrap("chain_gcc_base_n.so"));
+        let changed = rows(&store, &old, &new, "changed", &[], &names);
+        let kinds = changed
+            .get("ch_owner")
+            .unwrap_or_else(|| panic!("{stem}: ch_owner is not changed: {changed:?}"));
+        assert!(
+            kinds.iter().any(|kind| kind == "cold_part"),
+            "{stem}: ch_owner: {kinds:?}"
+        );
+        assert!(
+            !changed.contains_key("ch_other")
+                && !changed.contains_key("ch_late")
+                && !changed.contains_key("ch_early"),
+            "{stem}: {changed:?}"
+        );
+        let identical = rows(&store, &old, &new, "identical", &[], &names);
+        assert!(
+            identical.contains_key("ch_other"),
+            "{stem}: ch_other is not identical: {identical:?}"
+        );
+    }
 }
