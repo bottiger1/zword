@@ -180,6 +180,11 @@ const PROP_UNIQUE_NAME: u16 = 0x200;
 // Symbol kinds.
 const S_END: u16 = 0x0006;
 const S_FRAMEPROC: u16 = 0x1012;
+const S_COMPILE2: u16 = 0x1116;
+const S_COMPILE3: u16 = 0x113c;
+/// The `fLTCG` bit of S_COMPILE2 and S_COMPILE3 flags: the module was
+/// compiled for link-time code generation (/GL).
+const COMPILE_LTCG: u32 = 1 << 10;
 const S_THUNK32: u16 = 0x1102;
 const S_BLOCK32: u16 = 0x1103;
 const S_WITH32: u16 = 0x1104;
@@ -1501,6 +1506,107 @@ fn register_relative(machine: Machine, reg: u16, off: i32) -> Location {
 }
 
 /// The frame register an S_FRAMEPROC encodes (2 bits) for a machine.
+/// The argument slot an x64 Windows register holds on entry: (float, index)
+/// for rcx, rdx, r8, r9 (any width) and xmm0 to xmm3.
+fn abi_slot(register: &str) -> Option<(bool, usize)> {
+    let int = [
+        ["cl", "cx", "ecx", "rcx"],
+        ["dl", "dx", "edx", "rdx"],
+        ["r8b", "r8w", "r8d", "r8"],
+        ["r9b", "r9w", "r9d", "r9"],
+    ];
+    if let Some(i) = int.iter().position(|names| names.contains(&register)) {
+        return Some((false, i));
+    }
+    ["xmm0", "xmm1", "xmm2", "xmm3"]
+        .iter()
+        .position(|name| *name == register)
+        .map(|i| (true, i))
+}
+
+/// A return value no hidden pointer carries: the parameters' registers
+/// count from the first.
+fn plain_return(ty: &Ty) -> bool {
+    match ty {
+        Ty::Void | Ty::Pointer { .. } => true,
+        Ty::Base { size, .. } => *size <= 8,
+        Ty::Named { kind, .. } => *kind == DefKind::Enum,
+        _ => false,
+    }
+}
+
+/// Whether a type travels in a float register.
+fn float_type(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Base {
+            encoding: Encoding::Float,
+            ..
+        }
+    )
+}
+
+/// The position (in `positions`) of each parameter record, where it is
+/// proven: by the register a record arrives in, which is its position's
+/// (positions count from `registers`, None where registers prove nothing),
+/// or by a type only that record and that position have. Link-time code
+/// generation drops parameters and lists the records of the dropped ones
+/// last, so the records' order proves nothing there. Elsewhere, records as
+/// many as the positions, of their types in order, with nothing proving
+/// otherwise, are in order. None where a record's position is not proven
+/// or two records take one.
+fn pair_params(
+    positions: &[&Ty],
+    records: &[(&Ty, Option<(bool, usize)>)],
+    registers: Option<usize>,
+    ltcg: bool,
+) -> Option<Vec<usize>> {
+    let mut proven: Vec<Option<usize>> = Vec::with_capacity(records.len());
+    for &(ty, slot) in records {
+        let by_register = match (registers, slot) {
+            (Some(first), Some((float, index))) => {
+                let at = index.checked_sub(first)?;
+                let position = positions.get(at)?;
+                // A register of the other kind, or of another type, is not
+                // this position's: the records say something else.
+                if float != float_type(position) || *position != ty {
+                    return None;
+                }
+                Some(at)
+            }
+            _ => None,
+        };
+        let mut typed = positions.iter().enumerate().filter(|(_, p)| **p == ty);
+        let by_type = match (typed.next(), typed.next()) {
+            (Some((at, _)), None) if records.iter().filter(|r| r.0 == ty).count() == 1 => Some(at),
+            _ => None,
+        };
+        if let (Some(a), Some(b)) = (by_register, by_type)
+            && a != b
+        {
+            return None;
+        }
+        proven.push(by_register.or(by_type));
+    }
+    let distinct = |at: &[usize]| {
+        let mut seen = vec![false; positions.len()];
+        at.iter().all(|&i| !std::mem::replace(&mut seen[i], true))
+    };
+    if let Some(at) = proven.iter().copied().collect::<Option<Vec<usize>>>() {
+        return distinct(&at).then_some(at);
+    }
+    let in_order = !ltcg
+        && records.len() == positions.len()
+        && records
+            .iter()
+            .zip(positions)
+            .enumerate()
+            .all(|(i, (record, position))| {
+                record.0 == *position && proven[i].is_none_or(|at| at == i)
+            });
+    in_order.then(|| (0..records.len()).collect())
+}
+
 fn frame_register(machine: Machine, code: u32) -> Option<&'static str> {
     match (machine, code) {
         (Machine::X64, 1) => Some("rsp"),
@@ -1531,6 +1637,9 @@ struct VarRec {
     var: Variable,
     /// From S_LOCAL flags; None for records without a parameter flag.
     param: Option<bool>,
+    /// The CodeView register its first live range places it in from the
+    /// function's first byte: where it arrived.
+    entry: Option<u16>,
     /// The scope (procedure or block) the record is in.
     scope: u32,
 }
@@ -1579,6 +1688,10 @@ struct Ctx<'a> {
     /// Member functions' code: the class type index their procedure type
     /// names and the address ([`attach_member_addresses`]).
     member_procs: Vec<(u32, u64)>,
+    /// The module being read was compiled for link-time code generation:
+    /// its functions may have lost parameters, and the parameter records
+    /// need not come in the prototype's order.
+    ltcg: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -1799,6 +1912,12 @@ impl<'a> Ctx<'a> {
         let Some(pb) = cur.as_ref() else { return };
         let loc = self.local_location(&p, pb);
         let ty = self.conv.top(p.ty);
+        let entry = p.ranges.first().and_then(|&(kind, body)| {
+            let mut c = Cur::new(body);
+            let (reg, _attr, off, seg) = (c.u16()?, c.u16()?, c.u32()?, c.u16()?);
+            (kind == S_DEFRANGE_REGISTER && self.address(seg, off) == Some(pb.func.low))
+                .then_some(reg)
+        });
         let rec = VarRec {
             var: Variable {
                 name: p.name,
@@ -1806,6 +1925,7 @@ impl<'a> Ctx<'a> {
                 location: loc,
             },
             param: Some(p.flags & 1 != 0),
+            entry,
             scope: p.scope,
         };
         self.push_var(cur, rec);
@@ -1817,6 +1937,7 @@ impl<'a> Ctx<'a> {
             sig_known,
             vars: raw_vars,
             scope: proc_scope,
+            cut,
             ..
         } = pb;
         let n = func.signature.params.len();
@@ -1835,6 +1956,7 @@ impl<'a> Ctx<'a> {
                     if v.param == Some(true) {
                         m.param = Some(true);
                     }
+                    m.entry = m.entry.or(v.entry);
                     if location_rank(&m.var.location) == 0 && location_rank(&v.var.location) > 0 {
                         m.var.location = v.var.location;
                     }
@@ -1845,10 +1967,12 @@ impl<'a> Ctx<'a> {
         let flagged = vars.iter().any(|v| v.param == Some(true));
         let mut params = Vec::new();
         let mut locals = Vec::new();
+        let mut entries = Vec::new();
         if flagged {
             for v in vars {
                 if v.param == Some(true) {
                     params.push(v.var);
+                    entries.push(v.entry);
                 } else {
                     locals.push(v.var);
                 }
@@ -1859,6 +1983,8 @@ impl<'a> Ctx<'a> {
             if this && let Some(i) = params.iter().position(|p| p.name == "this") {
                 let record = params.remove(i);
                 params.insert(0, record);
+                let entry = entries.remove(i);
+                entries.insert(0, entry);
             }
             let skip = usize::from(this && params.first().is_none_or(|p| p.name != "this"));
             if !sig_known {
@@ -1866,16 +1992,72 @@ impl<'a> Ctx<'a> {
                     .iter()
                     .map(|p| (p.name.clone(), p.ty.clone()))
                     .collect();
-            } else if params.len() + skip == n {
-                for (s, p) in func.signature.params.iter_mut().skip(skip).zip(&params) {
-                    s.0 = p.name.clone();
-                }
             } else {
-                self.info.problem(format!(
-                    "{}: {} parameter records but the signature has {n} parameters",
-                    func.name,
-                    params.len()
-                ));
+                // `this`, named, is paired by its name; the others by
+                // what proves their position.
+                let named_this = usize::from(this) - skip;
+                let first = usize::from(this);
+                let positions: Vec<&Ty> = func.signature.params[first..]
+                    .iter()
+                    .map(|(_, ty)| ty)
+                    .collect();
+                let records: Vec<(&Ty, Option<(bool, usize)>)> = params[named_this..]
+                    .iter()
+                    .zip(&entries[named_this..])
+                    .map(|(p, entry)| {
+                        let slot = entry
+                            .and_then(|reg| register_name(self.machine, reg))
+                            .and_then(abi_slot);
+                        (&p.ty, slot)
+                    })
+                    .collect();
+                // Registers count from the first parameter where the return
+                // value takes no hidden pointer, on x64.
+                let registers = (self.machine == Machine::X64
+                    && plain_return(&func.signature.ret()))
+                .then_some(first);
+                // Records the variable limit cut are not all there: what
+                // is missing is not known to be a dropped parameter.
+                let paired = if cut {
+                    None
+                } else {
+                    pair_params(&positions, &records, registers, self.ltcg)
+                };
+                match paired {
+                    Some(at) => {
+                        let mut aligned: Vec<Option<Variable>> = vec![None; n];
+                        let mut records = params.into_iter();
+                        if named_this == 1 {
+                            aligned[0] = records.next();
+                        }
+                        for (record, at) in records.zip(at) {
+                            func.signature.params[first + at].0 = record.name.clone();
+                            aligned[first + at] = Some(record);
+                        }
+                        // One variable per position, a position no record
+                        // names without a name or a location.
+                        params = aligned
+                            .into_iter()
+                            .zip(&func.signature.params)
+                            .map(|(record, (_, ty))| {
+                                record.unwrap_or_else(|| Variable {
+                                    name: String::new(),
+                                    ty: ty.clone(),
+                                    location: Location::None,
+                                })
+                            })
+                            .collect();
+                    }
+                    None => {
+                        func.params_unpaired = true;
+                        self.info.problem(format!(
+                            "{}: {} parameter records that cannot be paired with the {n} \
+                             parameters of the signature; its parameters are not named",
+                            func.name,
+                            params.len()
+                        ));
+                    }
+                }
             }
         } else {
             let outer: Vec<usize> = vars
@@ -1947,6 +2129,7 @@ impl<'a> Ctx<'a> {
         let mut p = 4usize;
         let mut stack: Vec<(Scope, u32)> = Vec::new();
         let mut next_scope: u32 = 0;
+        self.ltcg = false;
         let mut cur: Option<ProcBuild> = None;
         let mut pending: Option<PendingLocal<'d>> = None;
         let mut result = Ok(());
@@ -2041,6 +2224,7 @@ impl<'a> Ctx<'a> {
                             locals: Vec::new(),
                             external,
                             clone: false,
+                            params_unpaired: false,
                         },
                         sig_known,
                         frame_flags: None,
@@ -2089,6 +2273,9 @@ impl<'a> Ctx<'a> {
                         pb.frame_flags = u32_at(body, 22);
                     }
                 }
+                S_COMPILE2 | S_COMPILE3 => {
+                    self.ltcg |= u32_at(body, 0).is_some_and(|flags| flags & COMPILE_LTCG != 0);
+                }
                 S_LOCAL if cur.is_some() && !in_inline => {
                     let (Some(ty), Some(flags)) = (c.u32(), c.u16()) else {
                         continue;
@@ -2114,6 +2301,7 @@ impl<'a> Ctx<'a> {
                         VarRec {
                             var: Variable { name, ty, location },
                             param: None,
+                            entry: None,
                             scope,
                         },
                     );
@@ -2138,6 +2326,7 @@ impl<'a> Ctx<'a> {
                         VarRec {
                             var: Variable { name, ty, location },
                             param: None,
+                            entry: None,
                             scope,
                         },
                     );
@@ -2159,6 +2348,7 @@ impl<'a> Ctx<'a> {
                         VarRec {
                             var: Variable { name, ty, location },
                             param: None,
+                            entry: None,
                             scope,
                         },
                     );
@@ -2186,6 +2376,7 @@ impl<'a> Ctx<'a> {
                                 VarRec {
                                     var,
                                     param: None,
+                                    entry: None,
                                     scope: u32::MAX,
                                 },
                             );
@@ -2419,6 +2610,7 @@ fn read_bounded(
         items_cut: false,
         unresolved_ids: 0,
         member_procs: Vec::new(),
+        ltcg: false,
     };
 
     // Scan the symbol records once.
@@ -3543,6 +3735,101 @@ mod tests {
         };
         let info = read(&pdb, None, Machine::X64, &limits);
         assert!(info.is_partial() && info.types.is_empty());
+    }
+
+    /// Parameter records are paired with the prototype's positions only
+    /// where that is proven: by the register a record arrives in, or by a
+    /// type only it and one position have; in order only outside link-time
+    /// code generation, as many as the positions, and of their types.
+    #[test]
+    fn parameter_records_are_paired_only_where_proven() {
+        let level = Ty::Named {
+            kind: DefKind::Enum,
+            name: "level".into(),
+        };
+        let pace = Ty::Named {
+            kind: DefKind::Enum,
+            name: "pace".into(),
+        };
+        let int = base("int", 4, Encoding::Signed);
+        let real = base("double", 8, Encoding::Float);
+        let (rcx, rdx, r8) = (Some((false, 0)), Some((false, 1)), Some((false, 2)));
+        // /GL: the dead middle parameter's record comes last. The registers
+        // and the types each prove the order.
+        let at = |positions: &[&Ty], records: &[(&Ty, Option<(bool, usize)>)], ltcg| {
+            pair_params(positions, records, Some(0), ltcg)
+        };
+        let three = [&level, &int, &pace];
+        assert_eq!(
+            at(&three, &[(&level, rcx), (&pace, r8), (&int, None)], true),
+            Some(vec![0, 2, 1])
+        );
+        assert_eq!(
+            at(&three, &[(&level, None), (&pace, None), (&int, None)], true),
+            Some(vec![0, 2, 1])
+        );
+        // Of one type, a record no register places is not proven.
+        let same = [&int, &int, &int];
+        assert_eq!(
+            at(&same, &[(&int, rcx), (&int, r8), (&int, None)], true),
+            None
+        );
+        assert_eq!(
+            at(&same, &[(&int, rcx), (&int, r8), (&int, None)], false),
+            None
+        );
+        assert_eq!(
+            at(&same, &[(&int, rcx), (&int, rdx), (&int, r8)], true),
+            Some(vec![0, 1, 2])
+        );
+        // Fewer records than positions, each placed.
+        assert_eq!(
+            at(&same, &[(&int, rcx), (&int, r8)], true),
+            Some(vec![0, 2])
+        );
+        assert_eq!(at(&same, &[(&int, rcx), (&int, None)], false), None);
+        // In order: outside /GL only.
+        let two = [&int, &int];
+        assert_eq!(
+            at(&two, &[(&int, None), (&int, None)], false),
+            Some(vec![0, 1])
+        );
+        assert_eq!(at(&two, &[(&int, None), (&int, None)], true), None);
+        // A register of another type or kind, or two records on one
+        // position, disprove the pairing.
+        assert_eq!(
+            at(&three, &[(&pace, rcx), (&level, None), (&int, None)], false),
+            None
+        );
+        let mixed = [&int, &real];
+        assert_eq!(at(&mixed, &[(&int, None), (&real, rdx)], false), None);
+        assert_eq!(
+            at(&mixed, &[(&int, None), (&real, Some((true, 1)))], true),
+            Some(vec![0, 1])
+        );
+        assert_eq!(
+            at(&same, &[(&int, rcx), (&int, rcx), (&int, r8)], false),
+            None
+        );
+        // Registers counted past `this`: rdx is the first position here.
+        assert_eq!(
+            pair_params(&two, &[(&int, rdx), (&int, r8)], Some(1), true),
+            Some(vec![0, 1])
+        );
+        assert_eq!(
+            pair_params(&two, &[(&int, rcx), (&int, r8)], Some(1), true),
+            None
+        );
+        // No registers (a hidden return pointer): types only.
+        assert_eq!(
+            pair_params(
+                &three,
+                &[(&level, rdx), (&pace, None), (&int, None)],
+                None,
+                true
+            ),
+            Some(vec![0, 2, 1])
+        );
     }
 
     #[test]

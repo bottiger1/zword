@@ -397,6 +397,11 @@ pub struct Function {
     /// artificial): the copy may take its values otherwise than the
     /// prototype says.
     pub clone: bool,
+    /// The parameter records could not be paired with the prototype's
+    /// positions (a PDB of link-time code generation, whose records need
+    /// not come in order): the prototype's names and types are not known
+    /// to be its registers'.
+    pub params_unpaired: bool,
 }
 
 /// A global variable at a fixed address.

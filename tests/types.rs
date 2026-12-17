@@ -1101,9 +1101,11 @@ fn copies_and_folded_callees_keep_their_arguments() {
 /// from a PDB's prototype says which function the PDB names there.
 /// `dwarf/nocall_clang_O2.so`: clang's dead-argument elimination drops
 /// `skip`'s first parameter and keeps its name; the DWARF entry lists all
-/// three with DW_CC_nocall. `msvc_ltcg`: under link-time code generation
-/// the PDB lists `skip`'s parameter names in another order than their
-/// types. Neither prototype names a call's values or the header.
+/// three with DW_CC_nocall: its prototype names neither a call's values nor
+/// the header. `msvc_ltcg`: under link-time code generation the PDB lists
+/// `skip`'s parameter records in another order than its prototype's
+/// positions; each name goes to the position its register or its type
+/// proves.
 #[test]
 fn a_prototype_the_compiler_changed_names_no_argument_or_parameter() {
     let scratch = fixtures::Scratch::new("types-nocall");
@@ -1152,10 +1154,16 @@ fn a_prototype_the_compiler_changed_names_no_argument_or_parameter() {
         .find(|line| !line.starts_with("//") && line.ends_with('{'))
         .unwrap();
     assert!(
-        !header.contains("ignored") && !header.contains(" l,") && !header.contains("enum"),
+        header.contains("skip(int ignored, enum level l, enum pace p)"),
         "{header}"
     );
-    assert!(header.contains("rdx") && header.contains("r8"), "{header}");
+    assert!(
+        !shown
+            .lines()
+            .any(|line| line.contains("ignored")
+                && (line.contains("LEVEL_") || line.contains("PACE_"))),
+        "{shown}"
+    );
     // Counter-case: a PDB whose parameters sit where their positions put
     // them still names and types the header.
     let store = scratch.0.join("store-fold");
@@ -1168,6 +1176,88 @@ fn a_prototype_the_compiler_changed_names_no_argument_or_parameter() {
     let id = loaded["binary_id"].as_str().unwrap().to_owned();
     let shown = text(&store, &id, "shade");
     assert!(shown.contains("shade(enum hue h)"), "{shown}");
+}
+
+/// `msvc_ltcg/dead.dll` (from `dead.c`): under link-time code generation a
+/// dead parameter (first, in the middle, last) keeps no register, the live
+/// ones keep their positions' registers but none for the whole function,
+/// and the PDB lists the dead parameter's record last. Each name goes to the
+/// position its register or its type proves; where nothing proves it (one
+/// type for all three), the header names no parameter.
+#[test]
+fn parameter_records_out_of_order_name_the_positions_they_are_proven_for() {
+    let scratch = fixtures::Scratch::new("types-ltcg-dead");
+    let store = scratch.0.join("store");
+    let dll = fixture("../msvc_ltcg/dead.dll", &scratch.0.join("in"));
+    let pdb = fixture("../msvc_ltcg/dead.pdb", &scratch.0.join("in"));
+    let loaded = run(
+        &store,
+        &["types-load", dll.to_str().unwrap(), pdb.to_str().unwrap()],
+    );
+    let id = loaded["binary_id"].as_str().unwrap().to_owned();
+    let text = |name: &str| -> (String, String) {
+        let shown = run(&store, &["decompile", &id, name]);
+        let text = shown["pseudocode"].as_str().unwrap_or_default().to_owned();
+        eprintln!("==== {name}\n{text}");
+        let header = text
+            .lines()
+            .find(|line| !line.starts_with("//") && line.ends_with('{'))
+            .unwrap_or_default()
+            .to_owned();
+        (header, text)
+    };
+    for (name, params) in [
+        ("dead_first", "(int unused, enum tier t, enum gait g)"),
+        ("dead_middle", "(enum tier t, int unused, enum gait g)"),
+        ("dead_last", "(enum tier t, enum gait g, int unused)"),
+    ] {
+        let (header, shown) = text(name);
+        let stored = run(
+            &store,
+            &[
+                "types",
+                &id,
+                "--kind",
+                "signature",
+                "--name",
+                name,
+                "--full",
+            ],
+        );
+        assert!(
+            stored["rows"][0]["decl"]
+                .as_str()
+                .is_some_and(|decl| decl.contains(&format!("{name}{params}"))),
+            "{stored}"
+        );
+        // The code of `dead_last` reads two registers: the header lists
+        // two, named by the records proven for them.
+        let params = if name == "dead_last" {
+            "(uint32_t t, uint64_t g)"
+        } else {
+            params
+        };
+        assert!(header.contains(&format!("{name}{params}")), "{header}");
+        // The dead parameter is compared with nothing.
+        assert!(
+            !shown.lines().any(|line| line.contains("unused")
+                && (line.contains("TIER_") || line.contains("GAIT_"))),
+            "{shown}"
+        );
+    }
+    // One type for all three: the dead parameter's record proves no
+    // position, so no name is placed.
+    let (header, shown) = text("dead_same");
+    assert!(
+        !header.contains("unused") && !header.contains(" a,") && !header.contains(" c)"),
+        "{header}"
+    );
+    assert!(header.contains("rcx") && header.contains("r8"), "{header}");
+    assert!(!shown.contains("unused"), "{shown}");
+    // The calls set two of the three registers: no name of the prototype's.
+    let (_, calls) = text("use_middle");
+    assert!(calls.contains("dead_middle("), "{calls}");
+    assert!(!calls.contains("unused"), "{calls}");
 }
 
 #[test]

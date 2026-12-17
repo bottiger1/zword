@@ -617,6 +617,9 @@ fn convert(
         if info.format == "pdb" {
             value["folds_unseen"] = json!(true);
         }
+        if function.params_unpaired {
+            value["params_unpaired"] = json!(true);
+        }
         if let Some(params) = value["params"].as_array_mut() {
             for (row, param) in params.iter_mut().zip(&function.params) {
                 let location = location_json(&param.location);

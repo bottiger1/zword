@@ -1596,6 +1596,12 @@ impl Context<'_> {
             return None;
         }
         let signature = store::signature_from_json(&value).ok()?;
+        // Parameter records the reader could not pair with the prototype's
+        // positions: its names and types are not known to be the
+        // registers'.
+        if value["params_unpaired"] == true {
+            return None;
+        }
         // A PDB lists the parameters' names and types in its prototype's
         // order, and where each lives. Where it places one in a register
         // other than the one its position gives (link-time code generation
