@@ -22,21 +22,21 @@ pub(super) struct Fh4HandlerProof {
     pub(super) witnesses: Vec<ScopeEvidence>,
 }
 
-struct Template {
-    len: u64,
-    references: &'static [usize],
-    digest: [u8; 32],
+pub(super) struct Template {
+    pub(super) len: u64,
+    pub(super) references: &'static [usize],
+    pub(super) digest: [u8; 32],
 }
 
 #[derive(Clone, Copy)]
-struct Body<'data> {
-    rva: u64,
-    file_offset: u64,
-    bytes: &'data [u8],
+pub(super) struct Body<'data> {
+    pub(super) rva: u64,
+    pub(super) file_offset: u64,
+    pub(super) bytes: &'data [u8],
 }
 
 impl Body<'_> {
-    fn relative(self, operand: usize) -> Option<u64> {
+    pub(super) fn relative(self, operand: usize) -> Option<u64> {
         rel32_target(self.rva, self.bytes, operand)
     }
 
@@ -49,7 +49,7 @@ impl Body<'_> {
         )))
     }
 
-    fn witness(self, base: u64, start: usize, len: usize) -> Option<ScopeEvidence> {
+    pub(super) fn witness(self, base: u64, start: usize, len: usize) -> Option<ScopeEvidence> {
         let bytes = self.bytes.get(start..start.checked_add(len)?)?;
         Some(ScopeEvidence {
             address: base.checked_add(self.rva)?.checked_add(start as u64)?,
@@ -245,7 +245,7 @@ pub(super) fn prove<'data>(
     })
 }
 
-fn matches_body(bytes: &[u8], template: &Template) -> bool {
+pub(super) fn matches_body(bytes: &[u8], template: &Template) -> bool {
     if bytes.len() as u64 != template.len {
         return false;
     }
@@ -266,7 +266,7 @@ fn matches_body(bytes: &[u8], template: &Template) -> bool {
     <[u8; 32]>::from(digest.finalize()) == template.digest
 }
 
-fn runtime_import<'data>(
+pub(super) fn runtime_import<'data>(
     base: u64,
     rva: u64,
     name: &str,
@@ -332,7 +332,7 @@ fn readonly_table<'data>(
 // the checked operand fields in each template are normalized. No original
 // image address or artifact hash participates in these matches.
 
-const GS_WRAPPER: Template = Template {
+pub(super) const GS_WRAPPER: Template = Template {
     len: 127,
     references: &[0x34, 0x60],
     digest: [
@@ -359,7 +359,7 @@ const FUNC_INFO_DECODER: Template = Template {
         0xe5, 0x4d,
     ],
 };
-const THREAD_DATA: Template = Template {
+pub(super) const THREAD_DATA: Template = Template {
     len: 25,
     references: &[0x5, 0x14],
     digest: [

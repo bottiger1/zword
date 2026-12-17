@@ -16,6 +16,7 @@ use crate::pe_metadata::{PeImportIndex, PeImportTable};
 
 mod c_scope_dispatcher;
 mod fh3;
+mod fh3_handler;
 mod fh4;
 mod fh4_catch;
 mod fh4_handler;

@@ -1322,3 +1322,68 @@ fn msvc_fh3_catch_funclets_give_their_continuations() {
     assert!(continuations(&plain).is_empty());
     assert!(protected_calls(&plain).is_empty());
 }
+
+/// `tests/fixtures/msvc_fh3_static/fh3s.dll` (see its README): the
+/// statically linked `__CxxFrameHandler3` and the cookie wrapper in front of
+/// it are identified by their code (MSVC 14.50's runtime bodies), so their
+/// owners are not left partial for a handler known only from its owners'
+/// data. With one byte of the handler's body changed, no audited body
+/// matches and the owners' data is all that identifies it.
+#[test]
+fn a_statically_linked_fh3_handler_is_identified_by_its_code() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/msvc_fh3_static/fh3s.dll");
+    let limits = Limits {
+        max_instructions: 4096,
+        max_blocks: 1024,
+    };
+    let check = |image: &crate::image::Image, by_code: bool| {
+        // catch_fault names the handler, catch_with_buffer the wrapper.
+        for entry in [0x1_8000_1030u64, 0x1_8000_1060] {
+            let graph = crate::analysis::analyze_function(image, entry, limits).expect("analysis");
+            let provenance: Vec<&String> = graph
+                .warnings
+                .iter()
+                .filter(|warning| warning.starts_with(HANDLER_PROVENANCE_PREFIX))
+                .collect();
+            assert!(!provenance.is_empty(), "0x{entry:x}: {:?}", graph.warnings);
+            let from_data = provenance
+                .iter()
+                .any(|warning| warning.contains(crate::analysis::HANDLER_BY_OWNER_DATA));
+            let from_code = provenance
+                .iter()
+                .all(|warning| warning.contains("identified by its code"));
+            assert_eq!(
+                (from_code, from_data),
+                (by_code, !by_code),
+                "0x{entry:x}: {:?}",
+                graph.warnings
+            );
+            assert!(
+                has_continuations(&graph),
+                "0x{entry:x}: {:?}",
+                graph.warnings
+            );
+            // The gap that leaves an owner partial for its handler.
+            let gap = graph
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("identified by its owners' data alone"));
+            assert_eq!(gap, !by_code, "0x{entry:x}: {:?}", graph.warnings);
+        }
+    };
+    let image = crate::image::Image::open(&path).expect("open image");
+    check(&image, true);
+    // `sub rsp, 0x40` in the handler's prologue becomes `sub rsp, 0x48`.
+    let mut bytes = std::fs::read(&path).expect("read fixture");
+    assert_eq!(
+        bytes[0x16e8 + 0x10..0x16e8 + 0x14],
+        [0x48, 0x83, 0xec, 0x40]
+    );
+    bytes[0x16e8 + 0x13] = 0x48;
+    let changed = std::env::temp_dir().join(format!("zword-fh3s-changed-{}", std::process::id()));
+    std::fs::write(&changed, &bytes).expect("write changed copy");
+    let image = crate::image::Image::open(&changed).expect("open changed copy");
+    check(&image, false);
+    let _ = std::fs::remove_file(&changed);
+}

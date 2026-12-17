@@ -30,7 +30,7 @@ use object::{Object, ReadRef, pe, read::ReadCache};
 use super::{
     CHAIN_INFO, EXCEPTION_HANDLER, MAX_OWNER_TARGETS, MAX_RUNTIME_ROWS, MAX_SCOPE_ROWS,
     ScopeEvidence, ScopeKind, ScopeTable, ScopeTarget, UNWIND_HANDLER, c_scope_dispatcher, dword,
-    fh3,
+    fh3, fh3_handler,
     fh4::{self, RethrowOrigin},
     fh4_catch, fh4_handler, gs_check,
     handler_flow::{Target, cpp_rethrow_slot},
@@ -636,6 +636,39 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
         {
             return Ok(Proof {
                 kind: ScopeKind::Fh4,
+                cookie: if local.gs_after_funcinfo {
+                    CookieRecord::AfterWord
+                } else {
+                    CookieRecord::None
+                },
+                provenance: TEMPLATE.to_owned(),
+                slot: None,
+                witnesses: local.witnesses,
+            });
+        }
+        if let Some(local) = fh3_handler::prove(
+            rva,
+            base,
+            read_code,
+            verified_size,
+            read_data,
+            Some(imports),
+            segments,
+        ) && local.witnesses.iter().all(|witness| {
+            let resolved_import = witness.bytes.len() == 8
+                && imports.get(&witness.address).is_some_and(|import| {
+                    import.table == PeImportTable::Ordinary
+                        && import.slot_address == witness.address
+                        && import.iat_file_offset == witness.file_offset
+                });
+            resolved_import
+                || witness
+                    .address
+                    .checked_sub(base)
+                    .is_some_and(|rva| reader.immutable(rva, witness.bytes.len() as u64))
+        }) {
+            return Ok(Proof {
+                kind: ScopeKind::Fh3,
                 cookie: if local.gs_after_funcinfo {
                     CookieRecord::AfterWord
                 } else {
