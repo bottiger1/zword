@@ -10,11 +10,7 @@
 //! built from. A build that runs out of budget saves what it has between
 //! batches and continues on the next call.
 
-use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
-    time::Instant,
-};
+use std::{collections::HashMap, path::Path, time::Instant};
 
 use anyhow::{Context, Result, ensure};
 use iced_x86::{
@@ -2727,15 +2723,6 @@ fn initial_bytes_end(target: u64, bytes: &[u8], holds: impl Fn(u64, &[u8]) -> bo
     end
 }
 
-/// The data addresses code takes (a reference of no access width).
-fn taken_addresses(references: &[Reference]) -> HashSet<u64> {
-    references
-        .iter()
-        .filter(|reference| reference.kind == RefKind::Data && reference.width == 0)
-        .map(|reference| reference.target)
-        .collect()
-}
-
 /// The references of the functions' and the pieces' rows.
 fn reference_rows(tables: &Tables, piece_references: &[u8]) -> Vec<Reference> {
     tables
@@ -2799,7 +2786,6 @@ fn text_tail(
     image: &Image,
     layout: &Layout,
     starts: &[u64],
-    taken: &HashSet<u64>,
     address: u64,
     text: &str,
 ) -> Option<u64> {
@@ -2821,35 +2807,6 @@ fn text_tail(
         Some(next) => *next,
         None => ReadOnly::new(image).end_of(address)?,
     };
-    // An MSVC virtual table's place starts at its slots, where code takes
-    // its address; the word before them, which a base relocation patches
-    // to point to the class's complete object locator, is the table's
-    // too, and its place compares it by what that locator says (see
-    // `place_rows`): its first slot, patched too, points into code.
-    let word = |slot: u64| -> Option<u64> {
-        let relocated = layout.relocated.as_ref()?;
-        (relocated.get(&slot) == Some(&8)).then_some(())?;
-        let bytes: [u8; 8] = mapped_bytes(image, slot, slot.checked_add(8)?)
-            .try_into()
-            .ok()?;
-        Some(u64::from_le_bytes(bytes))
-    };
-    let next = match next.checked_sub(8) {
-        Some(slot)
-            if slot >= end
-                && next.is_multiple_of(8)
-                && image.info.format == "pe"
-                && image.info.architecture == "x86_64"
-                && taken.contains(&next)
-                && word(next).is_some_and(|slot| image.is_executable_address(slot))
-                && word(slot).is_some_and(|locator| {
-                    locator_material(image, image.base_and_tls().0, locator).is_some()
-                }) =>
-        {
-            slot
-        }
-        _ => next,
-    };
     if next <= end {
         return Some(0);
     }
@@ -2859,7 +2816,36 @@ fn text_tail(
         return None;
     }
     let read = image.read_mapped_prefix(end, tail_bytes).ok()?;
-    (read.bytes.len() == tail_bytes && read.bytes.iter().all(|byte| *byte == 0)).then_some(tail)
+    if read.bytes.len() != tail_bytes {
+        return None;
+    }
+    let Some(first) = read.bytes.iter().position(|byte| *byte != 0) else {
+        return Some(tail);
+    };
+    // The zeros may end at an MSVC virtual table: the word before its
+    // slots, which a base relocation patches to point to the class's
+    // complete object locator, then its first slot, patched too, pointing
+    // into code. Nothing else holds a locator's address. The word and the
+    // slots are the table's, and its place, wherever code or data takes
+    // its address, compares the word by what the locator says (see
+    // `place_rows`).
+    let word = |slot: u64| -> Option<u64> {
+        let relocated = layout.relocated.as_ref()?;
+        (relocated.get(&slot) == Some(&8)).then_some(())?;
+        let bytes: [u8; 8] = mapped_bytes(image, slot, slot.checked_add(8)?)
+            .try_into()
+            .ok()?;
+        Some(u64::from_le_bytes(bytes))
+    };
+    let slot = (end + first as u64) & !7;
+    (slot >= end
+        && image.info.format == "pe"
+        && image.info.architecture == "x86_64"
+        && word(slot + 8).is_some_and(|function| image.is_executable_address(function))
+        && word(slot).is_some_and(|locator| {
+            locator_material(image, image.base_and_tls().0, locator).is_some()
+        }))
+    .then_some(slot - end)
 }
 
 /// A string's key: its text and the zeros after it up to the next place
@@ -2884,7 +2870,6 @@ fn whole_texts(
 ) {
     let references = reference_rows(tables, piece_references);
     let starts = place_starts(image, index, &references, targets);
-    let taken = taken_addresses(&references);
     for (address, key) in targets.iter_mut() {
         if key.is_none() {
             continue;
@@ -2894,7 +2879,7 @@ fn whole_texts(
             .and_then(|text| {
                 Some(text_key(
                     &text,
-                    text_tail(image, layout, &starts, &taken, *address, &text)?,
+                    text_tail(image, layout, &starts, *address, &text)?,
                 ))
             });
     }
@@ -3023,7 +3008,6 @@ fn place_rows(
     };
     let references = reference_rows(tables, piece_references);
     let starts = place_starts(image, index, &references, strings);
-    let taken = taken_addresses(&references);
     // The end of the data segment holding `address`.
     let data_end = |address: u64| {
         if let Some(end) = read_only.in_code_end(address) {
@@ -3435,7 +3419,7 @@ fn place_rows(
             .flatten()
             .and_then(|text| {
                 Some((
-                    text_tail(image, &decoder.layout, &starts, &taken, target, &text)?,
+                    text_tail(image, &decoder.layout, &starts, target, &text)?,
                     text,
                 ))
             });
