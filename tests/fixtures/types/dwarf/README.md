@@ -3,7 +3,7 @@
 Inputs for the tests in `src/types/dwarf.rs`. Built on Ubuntu 24.04 (WSL) with
 GCC 13.3.0, clang 18.1.3, ld.lld 18, GNU objcopy 2.42 and llvm-objcopy 18, in a
 directory holding `a.c`, `anon_a.cpp`, `anon_b.cpp`, `b.c`, `calls.cpp`,
-`common.h`, `dup_a.cpp`, `dup_b.cpp`, `long.cpp`, `p.cpp`, `ranges.c`, `ret.cpp`, `scope.cpp`, `trivial.cpp` and
+`common.h`, `dup_a.cpp`, `dup_b.cpp`, `long.cpp`, `fp16.c`, `p.cpp`, `ranges.c`, `ret.cpp`, `scope.cpp`, `trivial.cpp` and
 `vec.cpp` (all here).
 `--only-keep-debug` files keep the section headers and the debug sections; code
 sections are `SHT_NOBITS`. None of the debug sections is compressed.
@@ -53,9 +53,14 @@ use `clang-18` and `clang++-18` and add these target arguments.
 | `calls_clang_O2.so` | `clang++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o calls_clang_O2.so calls.cpp` (clang 20.1.8) |
 | `calls_gcc_O2.so` | `g++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o calls_gcc_O2.so calls.cpp` (GCC 11.4.0) |
 | `anon_clang_O2.so` | `clang++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o anon_clang_O2.so anon_a.cpp anon_b.cpp` (clang 20.1.8) |
+| `fp16_gcc_O2.so` | `gcc "$map" -gdwarf-5 -O2 -fPIC -shared -o fp16_gcc_O2.so fp16.c` (GCC 13.3.0 on Ubuntu 24.04 x86-64) |
+| `fp16_clang_O2.so` | `clang "$map" -gdwarf-5 -O2 -fPIC -shared -o fp16_clang_O2.so fp16.c` (clang 20.1.8 on Ubuntu 22.04 x86-64) |
 
 What each covers:
 
+- `fp16_{gcc,clang}_O2.so`: System V float parameters after a `_Float16`
+  (in XMM0, so the floats after it start at XMM1), and an integer after a
+  `float _Complex` (in XMM0; the `long` is in RDI).
 - `ret_gcc_O2.so`: 8-byte class results under the Itanium C++ ABI. `Held`
   has a non-trivial destructor and is returned in memory, its address in RDI
   (`make_held`; `Keeper::held` takes it before `this`); `Plain` is trivial

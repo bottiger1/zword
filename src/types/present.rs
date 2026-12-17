@@ -1329,7 +1329,11 @@ fn integer_class(ty: &Ty, abi: &Abi, resolver: &dyn Resolver, depth: usize) -> b
         return false;
     }
     match ty {
-        Ty::Base { encoding, size, .. } => *encoding != Encoding::Float && *size <= 8,
+        // Complex, decimal and other encodings are no INTEGER class
+        // (System V passes complex and decimal floats in SSE registers).
+        Ty::Base { encoding, size, .. } => {
+            !matches!(encoding, Encoding::Float | Encoding::Other) && *size <= 8
+        }
         Ty::Pointer { .. } => true,
         Ty::Qualified { ty, .. } => integer_class(ty, abi, resolver, depth + 1),
         Ty::Named {
@@ -1484,20 +1488,41 @@ impl Context<'_> {
                 if positional {
                     continue;
                 }
-                let floating = matches!(
-                    ty,
+                // System V classes of the other floating-point scalars.
+                match &stripped {
+                    // `_Float16`, `__bf16` (SSE) and `__float128` (SSE and
+                    // SSEUP): the next XMM register, shown by no name; past
+                    // the registers, a stack slot whose size here is known
+                    // only for the 2-byte ones.
                     Ty::Base {
                         encoding: Encoding::Float,
-                        ..
+                        size,
+                        name,
+                    } if *size == 2
+                        || (*size == 16 && matches!(name.as_str(), "_Float128" | "__float128")) =>
+                    {
+                        if x86 && next_float < XMM.len() {
+                            next_float += 1;
+                        } else {
+                            let _ = stack(*size == 2);
+                        }
+                        continue;
                     }
-                );
-                if floating {
-                    // A long double: on the stack, of a size the slots
-                    // here do not step by.
-                    let _ = stack(false);
-                    continue;
+                    // A long double (x87): on the stack, of a size the
+                    // slots here do not step by.
+                    Ty::Base {
+                        encoding: Encoding::Float,
+                        size: 16,
+                        name,
+                    } if name == "long double" => {
+                        let _ = stack(false);
+                        continue;
+                    }
+                    _ => {}
                 }
-                // A struct passed by value: later positions are unknown.
+                // A struct passed by value, a complex or decimal float, or
+                // anything else not classified with certainty: later
+                // positions are unknown.
                 break;
             }
             next += 1;
@@ -4808,6 +4833,40 @@ mod tests {
         for (kind, name, value) in values {
             set.insert_for_tests(kind, &name, entry(value));
         }
+        // Scalars the C parser does not spell, as debug information gives
+        // them.
+        for (name, base, size, encoding) in [
+            ("half_t", "_Float16", 2, Encoding::Float),
+            ("brain_t", "__bf16", 2, Encoding::Float),
+            ("quad_t", "__float128", 16, Encoding::Float),
+            ("ext_t", "long double", 16, Encoding::Float),
+            ("cplx_t", "complex float", 8, Encoding::Other),
+            ("dec_t", "_Decimal64", 8, Encoding::Other),
+            ("cplxd_t", "complex double", 16, Encoding::Other),
+        ] {
+            let def = TypeDef {
+                kind: DefKind::Typedef,
+                name: name.to_owned(),
+                anonymous: false,
+                size: None,
+                align: None,
+                fields: Vec::new(),
+                enumerators: Vec::new(),
+                target: Some(Ty::Base {
+                    name: base.to_owned(),
+                    size,
+                    encoding,
+                }),
+                declaration_only: false,
+                pack: None,
+                member_linkage: None,
+                member_addresses: Vec::new(),
+                member_functions: false,
+                pass_by_reference: None,
+            };
+            let value = store::def_to_json(&def, store::DECLARED, &abi, &c::NoTypes, None);
+            set.insert_for_tests(store::def_kind_name(def.kind), name, entry(value));
+        }
         let (name, sig) = c::parse_prototype(
             "long handle(struct conn *c, int n)",
             &abi,
@@ -5677,6 +5736,88 @@ mod tests {
                 "}",
             ]
         );
+    }
+
+    /// System V passes `_Float16`, `__bf16` and `__float128` in the next
+    /// XMM register and `long double` in memory, so the floats after them
+    /// are in the registers that follow; a complex or decimal float is not
+    /// classified here, so no XMM register after it is named. Microsoft x64
+    /// counts positions whatever the first parameter is.
+    #[test]
+    fn floats_after_other_floating_scalars_take_the_registers_that_follow() {
+        // The stored header lists one register for each parameter.
+        let texts = |entry: u64, stored: &str| {
+            vec![
+                format!("uint64_t sub_{entry:x}({stored}) {{"),
+                "    v1 = _mm_cvtss_f32((__m128)xmm0);".to_owned(),
+                "    v2 = _mm_cvtss_f32((__m128)xmm1);".to_owned(),
+                "    v3 = _mm_cvtss_f32((__m128)xmm2);".to_owned(),
+                "}".to_owned(),
+            ]
+        };
+        let run = |abi: Abi, entry: u64, prototype: &str| {
+            let address = format!("0x{entry:x}");
+            let stored = if abi.name == Abi::WIN64.name {
+                "uint64_t rcx, uint64_t rdx, uint64_t r8"
+            } else {
+                "uint64_t rdi, uint64_t rsi, uint64_t rdx, uint64_t rcx"
+            };
+            let lines = texts(entry, stored);
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let shown = caller_left_texts(
+                abi,
+                &[(address.as_str(), prototype)],
+                entry,
+                &["xmm0", "xmm1", "xmm2"],
+                &lines,
+            );
+            shown[1..4].join(" ")
+        };
+        let xmm0 = "v1 = _mm_cvtss_f32((__m128)xmm0);";
+        let all = "v1 = _mm_cvtss_f32((__m128)xmm0); v2 = _mm_cvtss_f32((__m128)xmm1); \
+                   v3 = _mm_cvtss_f32((__m128)xmm2);";
+        let sysv = Abi::SYSV_X86_64;
+        for (entry, first) in [(0x4000, "half_t"), (0x4100, "brain_t"), (0x4200, "quad_t")] {
+            let shown = run(
+                sysv,
+                entry,
+                &format!("long f(long n, {first} h, float a, float b)"),
+            );
+            assert_eq!(
+                shown,
+                format!("    {xmm0}     v2 = a;     v3 = b;"),
+                "{first}"
+            );
+        }
+        let shown = run(sysv, 0x4300, "long f(long n, ext_t l, float a, float b)");
+        assert_eq!(
+            shown,
+            "    v1 = a;     v2 = b;     v3 = _mm_cvtss_f32((__m128)xmm2);"
+        );
+        for (entry, first) in [(0x4400, "cplx_t"), (0x4500, "dec_t"), (0x4600, "cplxd_t")] {
+            let shown = run(
+                sysv,
+                entry,
+                &format!("long f(long n, {first} c, float a, float b)"),
+            );
+            assert_eq!(
+                shown.split_whitespace().collect::<Vec<_>>().join(" "),
+                all,
+                "{first}"
+            );
+        }
+        for (entry, first) in [(0x4700, "half_t"), (0x4800, "quad_t"), (0x4900, "cplx_t")] {
+            let shown = run(
+                Abi::WIN64,
+                entry,
+                &format!("long f({first} h, float a, float b)"),
+            );
+            assert_eq!(
+                shown,
+                format!("    {xmm0}     v2 = a;     v3 = b;"),
+                "{first}"
+            );
+        }
     }
 
     /// The prototype replaces a stored header with more parameters where

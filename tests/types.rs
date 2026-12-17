@@ -694,6 +694,42 @@ fn a_small_class_result_with_member_functions_names_no_system_v_parameter() {
     );
 }
 
+/// `tests/fixtures/types/dwarf/fp16_{gcc,clang}_O2.so` (from `fp16.c`): a
+/// System V `_Float16` takes XMM0, so the floats after it are in XMM1 and
+/// XMM2; a `float _Complex` is no INTEGER class and is not classified here,
+/// so no parameter after it is named.
+#[test]
+fn floats_after_a_half_or_complex_parameter_name_their_own_registers() {
+    for so in ["fp16_gcc_O2.so", "fp16_clang_O2.so"] {
+        let scratch = fixtures::Scratch::new("types-sysv-half");
+        let so = fixture(&format!("dwarf/{so}"), &scratch.0.join("in"));
+        let store = scratch.0.join("store");
+        let loaded = run(&store, &["types-load", so.to_str().unwrap()]);
+        let id = loaded["binary_id"].as_str().unwrap().to_owned();
+        let text = |name: &str| -> String {
+            let shown = run(&store, &["decompile", &id, name]);
+            let text = shown["pseudocode"].as_str().unwrap_or_default().to_owned();
+            eprintln!("==== {so:?} {name}\n{text}");
+            text
+        };
+        let pair = text("h16_pair");
+        assert!(
+            pair.contains("(a - b)") || pair.contains("= a - b;"),
+            "{pair}"
+        );
+        assert!(
+            !pair.contains("b - b") && !pair.contains("b - _mm"),
+            "{pair}"
+        );
+        let sub = text("h16_sub");
+        assert!(sub.contains("return x - y;"), "{sub}");
+        // Counter-case: the integer after a complex keeps its register.
+        let mixed = text("cfi_sub");
+        assert!(!mixed.contains("&c"), "{mixed}");
+        assert!(mixed.contains("rdi"), "{mixed}");
+    }
+}
+
 /// `tests/fixtures/types/dwarf/{trivial,vec,dup,calls,anon}_*.so` (see the README):
 /// a class that declares nothing but holds a member or base with a
 /// destructor, or a member with a copy constructor, comes back in memory
