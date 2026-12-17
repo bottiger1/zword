@@ -340,11 +340,22 @@ static void load_elf(const unsigned char *f, size_t n) {
     for (int i = 0; i < eh->e_phnum; i++) {
         if (ph[i].p_type != PT_LOAD) continue;
         uint64_t lo = ph[i].p_vaddr & ~0xfffULL, hi = (ph[i].p_vaddr + ph[i].p_memsz + 0xfff) & ~0xfffULL;
-        /* Segments may share a page: map each page once. */
+        /* Segments may share a page: map each page once. A page already
+         * mapped is one only where an earlier segment of the image holds
+         * it; anything else there (the runner's own heap) is not the
+         * image's to overwrite. */
         for (uint64_t pg = lo; pg < hi; pg += 0x1000) {
             void *p = mmap((void *)pg, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC,
                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-            if (p == MAP_FAILED && errno != EEXIST) fail("cannot map an ELF segment");
+            if (p != MAP_FAILED && (uint64_t)p == pg) continue;
+            if (p != MAP_FAILED || errno != EEXIST) fail("cannot map an ELF segment");
+            int ours = 0;
+            for (int j = 0; j < i && !ours; j++) {
+                if (ph[j].p_type != PT_LOAD) continue;
+                uint64_t jlo = ph[j].p_vaddr & ~0xfffULL, jhi = (ph[j].p_vaddr + ph[j].p_memsz + 0xfff) & ~0xfffULL;
+                ours = jlo <= pg && pg < jhi;
+            }
+            if (!ours) fail("an ELF segment's page is already mapped by the runner");
         }
         if (ph[i].p_offset + ph[i].p_filesz > n) fail("truncated ELF segment");
         memcpy((void *)ph[i].p_vaddr, f + ph[i].p_offset, ph[i].p_filesz);
@@ -395,18 +406,22 @@ static void load_pe(const unsigned char *f, size_t n) {
     }
 }
 
+/* Runs before the first allocation: the image's fixed pages are mapped
+ * before the heap exists, so the heap (whose start the kernel randomizes
+ * over a range that may hold them) cannot lie there. The file is read
+ * through a mapping of its own, not the heap. */
 static void load_image(const char *path) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) fail("cannot open the image");
     struct stat st;
-    fstat(fd, &st);
-    unsigned char *f = malloc(st.st_size);
-    if (read(fd, f, st.st_size) != st.st_size) fail("cannot read the image");
+    if (fstat(fd, &st) || st.st_size <= 0) fail("cannot read the image");
+    unsigned char *f = mmap(0, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (f == MAP_FAILED) fail("cannot read the image");
     close(fd);
     if (st.st_size > 4 && !memcmp(f, "\177ELF", 4)) zr_abi = ZR_ABI_SYSV, load_elf(f, st.st_size);
     else if (st.st_size > 2 && f[0] == 'M' && f[1] == 'Z') zr_abi = ZR_ABI_MS, load_pe(f, st.st_size);
     else fail("unknown image format");
-    free(f);
+    munmap(f, st.st_size);
 }
 
 /* ---------------------------------------------------------------- buffers */
