@@ -342,6 +342,30 @@ fn a_cut_enum_says_so_and_its_parts_leave_with_it() {
     assert_eq!(row["members_cut"], true, "{:.400}", row.to_string());
     let enumerators = row["definition"]["enumerators"].as_array().unwrap();
     assert_eq!(enumerators.len(), 4096);
+    // The C text does not give what was read as the total (4,100 exist),
+    // and the lookup says the definition is not whole, by kind and without
+    // --full too.
+    for args in [
+        &["types", &id, "--name", "long_enum", "--full"][..],
+        &["types", &id, "--kind", "enum", "--name", "long_enum"][..],
+    ] {
+        let listed = run(&store, args);
+        assert_eq!(listed["status"], "complete", "{listed:.400}");
+        let decl = listed["rows"][0]["decl"].as_str().unwrap();
+        assert!(
+            decl.contains("/* ... 3840 more read, and more cut when the debug file was read: the total is not known */"),
+            "{decl:.200}"
+        );
+        assert!(!decl.contains("3840 more */"), "{decl:.200}");
+        let notes = listed["partial_imports"].as_array().unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = notes[0].as_str().unwrap();
+        assert!(
+            note.starts_with("enum long_enum: the import of debug file (the binary itself) (")
+                && note.contains("cut the rest; their count is not known"),
+            "{note}"
+        );
+    }
     let total = parts();
     assert!(total >= 2, "{total}");
     // One part by its key: the enum is no longer read.
@@ -388,6 +412,9 @@ fn a_cut_enum_says_so_and_its_parts_leave_with_it() {
     let listed = run(&store, &["types", &id, "--name", "long_enum", "--full"]);
     let row = &listed["rows"][0];
     assert!(row.get("members_cut").is_none(), "{row}");
+    // Counter-case: whole, no note and no cut in its text.
+    assert!(listed.get("partial_imports").is_none(), "{listed}");
+    assert!(!row["decl"].as_str().unwrap().contains("cut when"), "{row}");
     assert_eq!(
         row["definition"]["enumerators"],
         serde_json::json!([["long_enum_short_a", 1], ["long_enum_short_b", 2]]),

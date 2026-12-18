@@ -3075,8 +3075,28 @@ pub fn render_signature(name: &str, sig: &Signature) -> String {
     render(&Ty::Function(Box::new(sig.clone())), name)
 }
 
+/// The comment that ends a member list: how many members are not shown
+/// (past [`MAX_RENDER_MEMBERS`]), and, where the reader cut the list
+/// (`members_cut`), that the definition has more whose count is not known.
+fn more_members(listed: usize, cut: bool) -> Option<String> {
+    let hidden = listed.saturating_sub(MAX_RENDER_MEMBERS);
+    match (hidden, cut) {
+        (0, false) => None,
+        (n, false) => Some(format!("    /* ... {n} more */\n")),
+        (0, true) => Some(
+            "    /* ... and more, cut when the debug file was read: the total is not known */\n"
+                .to_owned(),
+        ),
+        (n, true) => Some(format!(
+            "    /* ... {n} more read, and more cut when the debug file was read: the total is \
+             not known */\n"
+        )),
+    }
+}
+
 /// C text of a definition, with offsets as comments; bounded (members past
-/// [`MAX_RENDER_MEMBERS`] are cut with `/* ... N more */`).
+/// [`MAX_RENDER_MEMBERS`] are cut with `/* ... N more */`, and a list the
+/// reader cut says so).
 pub fn render_def(def: &TypeDef) -> String {
     let mut s = String::new();
     match def.kind {
@@ -3103,11 +3123,8 @@ pub fn render_def(def: &TypeDef) -> String {
             for (n, v) in def.enumerators.iter().take(MAX_RENDER_MEMBERS) {
                 s.push_str(&format!("    {n} = {v},\n"));
             }
-            if def.enumerators.len() > MAX_RENDER_MEMBERS {
-                s.push_str(&format!(
-                    "    /* ... {} more */\n",
-                    def.enumerators.len() - MAX_RENDER_MEMBERS
-                ));
+            if let Some(more) = more_members(def.enumerators.len(), def.members_cut) {
+                s.push_str(&more);
             }
             s.push_str("};");
             if let Some(size) = def.size {
@@ -3145,11 +3162,8 @@ pub fn render_def(def: &TypeDef) -> String {
                     None => s.push_str(&format!("    {decl}; // 0x{:x}\n", f.offset)),
                 }
             }
-            if def.fields.len() > MAX_RENDER_MEMBERS {
-                s.push_str(&format!(
-                    "    /* ... {} more */\n",
-                    def.fields.len() - MAX_RENDER_MEMBERS
-                ));
+            if let Some(more) = more_members(def.fields.len(), def.members_cut) {
+                s.push_str(&more);
             }
             s.push_str("};");
             match (def.size, def.align) {
@@ -3947,6 +3961,24 @@ int walk(struct node *n, int (*visit)(struct node *));
         let s = render_def(&d);
         assert!(s.contains("/* ... 744 more */"));
         assert!(s.lines().count() < MAX_RENDER_MEMBERS + 5);
+        // A list the reader cut: what it read is not the total.
+        d.members_cut = true;
+        let s = render_def(&d);
+        assert!(
+            s.contains("/* ... 744 more read, and more cut when the debug file was read: the total is not known */"),
+            "{s}"
+        );
+        assert!(!s.contains("744 more */"), "{s}");
+        let mut e = TypeDef::new(DefKind::Enum, "e");
+        e.enumerators = vec![("e_one".into(), 1)];
+        e.members_cut = true;
+        let s = render_def(&e);
+        assert!(
+            s.contains("/* ... and more, cut when the debug file was read"),
+            "{s}"
+        );
+        e.members_cut = false;
+        assert!(!render_def(&e).contains("/*"), "{}", render_def(&e));
         // A deeply nested type from another producer renders bounded.
         let mut t = Ty::Void;
         for _ in 0..200 {

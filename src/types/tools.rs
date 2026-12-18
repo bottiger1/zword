@@ -562,6 +562,8 @@ pub fn list(root: &Path, binary_id: &str, listing: &Listing) -> Result<Value> {
     let mut bytes = 0usize;
     let mut next_offset = None;
     let mut counts = serde_json::Map::new();
+    // Lines that keep what is listed, or not found, from reading as whole.
+    let mut partial: Vec<String> = Vec::new();
     for kind in &kinds {
         let mut count = 0;
         for (key, entry) in set.kind(kind) {
@@ -582,6 +584,14 @@ pub fn list(root: &Path, binary_id: &str, listing: &Listing) -> Result<Value> {
             count += 1;
             if total >= listing.offset && rows.len() < listing.limit && next_offset.is_none() {
                 let row = row(kind, key, entry, listing.detail, &abi, &resolvers);
+                if row["members_cut"] == true {
+                    partial.push(store::cut_definition(
+                        &set,
+                        kind,
+                        key,
+                        &store::unpack(&entry.value),
+                    ));
+                }
                 bytes += serde_json::to_vec(&row).map_or(0, |b| b.len());
                 rows.push(row);
                 if bytes > MAX_LIST_BYTES {
@@ -631,10 +641,12 @@ pub fn list(root: &Path, binary_id: &str, listing: &Listing) -> Result<Value> {
             }
         }
         // Not found is not absent from a debug file whose import was cut.
-        let partial = store::partial_imports(&set, &kinds);
-        if answer["total"] == 0 && !partial.is_empty() {
-            answer["partial_imports"] = json!(partial);
+        if answer["total"] == 0 {
+            partial.extend(store::partial_imports(&set, &kinds));
         }
+    }
+    if !partial.is_empty() {
+        answer["partial_imports"] = json!(partial);
     }
     Ok(answer)
 }
