@@ -18,7 +18,9 @@
 //! A function reached only by another's tail jump (`tests/fixtures/
 //! tail_wrap`) is listed as its own function, while a part gcc names
 //! `.cold`, or whose unwind entry starts in the frame of the one function
-//! that enters it, is shown in its owner's row.
+//! that enters it, is shown in its owner's row. A function that moved far
+//! hides no function after it (`tests/fixtures/gap_order`): functions only
+//! their place identifies pair by it.
 
 mod common;
 
@@ -4601,5 +4603,68 @@ fn bytes_of_linker_stubs_take_no_part_s_start_as_an_address() {
             !identical.contains_key("cs_pick") && !identical.contains_key("cs_pick.cold"),
             "{suffix}: {identical:?}"
         );
+    }
+}
+
+/// `tests/fixtures/gap_order` (see its README): the path of one build.
+fn gap_order(name: &str) -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/gap_order")
+        .join(name)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The (old, new) addresses of the paired rows of a diff.
+fn paired(store: &Path, old: &str, new: &str, extra: &[&str]) -> Vec<(u64, u64)> {
+    let address = |value: &Value| {
+        u64::from_str_radix(value.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+    };
+    let mut pairs = Vec::new();
+    for view in ["identical", "same_code", "changed"] {
+        let mut args = vec!["diff", old, new, "--view", view, "--limit", "256"];
+        args.extend_from_slice(extra);
+        let answer = zword(store, &args);
+        for row in answer["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{answer}"))
+        {
+            pairs.push((
+                address(&row["old"]["address"]),
+                address(&row["new"]["address"]),
+            ));
+        }
+    }
+    pairs
+}
+
+#[test]
+fn a_function_that_moved_far_does_not_hide_the_functions_after_it() {
+    let scratch = Scratch::new("bindiff-gap-order");
+    let store = scratch.0.join("store");
+    // Without names. go_moved moves from the start of the code to its
+    // end; go_a0 .. go_a18 keep their order, and between each two of them
+    // sits one of go_t0 .. go_t17, all of the same code: only where each
+    // sits says which is which, so each pairs with the one in the same
+    // place in the other build.
+    for (old, new) in [
+        ("order_cl_base.dll", "order_cl_edit.dll"),
+        ("order_gcc_base.so", "order_gcc_edit.so"),
+    ] {
+        let (old, new) = (gap_order(old), gap_order(new));
+        let pairs = paired(&store, &old, &new, &["--no-names"]);
+        let (old_names, new_names) = (exports(&old), exports(&new));
+        let pair = |old_name: &str, new_name: &str| (old_names[old_name], new_names[new_name]);
+        assert!(
+            pairs.contains(&pair("go_moved", "go_moved")),
+            "{old}: go_moved: {pairs:x?}"
+        );
+        for k in 0..18 {
+            let twin = format!("go_t{k}");
+            assert!(
+                pairs.contains(&pair(&twin, &twin)),
+                "{old}: {twin}: {pairs:x?}"
+            );
+        }
     }
 }

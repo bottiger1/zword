@@ -2638,6 +2638,38 @@ fn confirm_vtable_slots(matching: &mut Matching<'_, '_>) {
     }
 }
 
+/// The matches (old, new ordinal), in old order, of the longest run that
+/// is in the same address order in both builds. Of runs of one length,
+/// the one each step of which ends at the lowest new ordinal.
+fn in_order(matching: &Matching<'_, '_>) -> Vec<(u32, u32)> {
+    let matches: Vec<(u32, u32)> = (0..matching.old.len() as u32)
+        .filter_map(|o| {
+            matching.old_pair[o as usize].map(|pair| (o, matching.pairs[pair as usize].new))
+        })
+        .collect();
+    // ends[k]: the match ending the best run of length k + 1 found so far;
+    // before[i]: the match before match i in its run.
+    let mut ends: Vec<usize> = Vec::new();
+    let mut before: Vec<Option<usize>> = vec![None; matches.len()];
+    for (at, (_, n)) in matches.iter().enumerate() {
+        let k = ends.partition_point(|end| matches[*end].1 < *n);
+        before[at] = k.checked_sub(1).map(|k| ends[k]);
+        if k == ends.len() {
+            ends.push(at);
+        } else {
+            ends[k] = at;
+        }
+    }
+    let mut run = Vec::with_capacity(ends.len());
+    let mut at = ends.last().copied();
+    while let Some(i) = at {
+        run.push(matches[i]);
+        at = before[i];
+    }
+    run.reverse();
+    run
+}
+
 fn stage_key(side: &Side<'_>, stage: u8, ordinal: usize) -> Option<u64> {
     match stage {
         basis::NAME => side.observed[ordinal].map(name_hash),
@@ -2818,14 +2850,13 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             );
         }
         seeded = matching.pairs.len();
-        // Address gaps between consecutive matches.
+        // Address gaps between consecutive matches. The gaps are bounded
+        // by the longest run of matches in the same address order in both
+        // builds: a match out of that order (a function moved, or a wrong
+        // match) bounds no gap, so it cannot hide the gaps after it.
         {
             let mut previous: Option<(u32, u32)> = None;
-            let mut anchors: Vec<(u32, u32)> = (0..old.len() as u32)
-                .filter_map(|o| {
-                    matching.old_pair[o as usize].map(|pair| (o, matching.pairs[pair as usize].new))
-                })
-                .collect();
+            let mut anchors = in_order(&matching);
             anchors.push((old.len() as u32, new.len() as u32));
             for (o, n) in anchors {
                 let (start_old, start_new) = previous.map_or((0, 0), |(po, pn)| (po + 1, pn + 1));
