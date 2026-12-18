@@ -201,6 +201,11 @@ pub(crate) struct Reference {
     /// scalar access through an address with no register); zero when the
     /// address is computed, indexed or taken.
     pub width: u8,
+    /// A data reference loaded from a GOT slot that a `GLOB_DAT` or
+    /// `JUMP_SLOT` relocation binds to a symbol the image defines (another
+    /// module may interpose it): the target is the symbol's address in the
+    /// image, which the load reads only where nothing interposes it.
+    pub through: bool,
 }
 
 /// How control leaves an instruction.
@@ -266,6 +271,19 @@ impl Decoded {
             instruction: self.instructions.len() as u32,
             kind,
             width: 0,
+            through: false,
+        });
+    }
+
+    /// A data reference to `address` loaded from a slot bound to the
+    /// image's own symbol at `address` (see [`Reference::through`]).
+    fn reference_through(&mut self, address: u64) {
+        self.references.push(Reference {
+            target: address,
+            instruction: self.instructions.len() as u32,
+            kind: RefKind::Data,
+            width: 0,
+            through: true,
         });
     }
 
@@ -276,6 +294,7 @@ impl Decoded {
             instruction: self.instructions.len() as u32,
             kind: RefKind::Data,
             width,
+            through: false,
         });
     }
 
@@ -691,6 +710,9 @@ pub(crate) const TLS_UNKNOWN: u64 = TLS_SPACE - 0x1000;
 pub(crate) struct Slots {
     /// A pointer slot and the address it holds once loaded.
     bound: HashMap<u64, u64>,
+    /// The slots of `bound` a relocation binds to a symbol the image
+    /// defines by its name (see [`Reference::through`]).
+    named: std::collections::HashSet<u64>,
     tls: Option<TlsSlots>,
 }
 
@@ -726,7 +748,12 @@ impl Slots {
                 block: tls.memory_size.next_multiple_of(tls.align),
             }
         });
-        Self { bound, tls }
+        let named = image
+            .elf_defined_slots(MAX_RELATIVE_RELOCATIONS)
+            .into_iter()
+            .map(|(slot, ..)| slot)
+            .collect();
+        Self { bound, named, tls }
     }
 
     /// The variable an access through the thread pointer at `offset`
@@ -1267,7 +1294,11 @@ fn decode_x86(
                                             && instruction.mnemonic() == Mnemonic::Mov
                                             && instruction.op0_kind() == OpKind::Register =>
                                     {
-                                        decoded.reference(RefKind::Data, address);
+                                        if slots.named.contains(&target) {
+                                            decoded.reference_through(address);
+                                        } else {
+                                            decoded.reference(RefKind::Data, address);
+                                        }
                                     }
                                     _ => decoded.access(target, u8::try_from(width).unwrap_or(0)),
                                 }
@@ -1665,12 +1696,17 @@ pub(crate) struct FeaturesHeader {
     /// proven (see `Image::elf_lazy_plt_entries`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lazy_plt: Vec<(u64, Option<u64>)>,
-    /// The `JUMP_SLOT` slots of an x86-64 ELF image bound to a function it
-    /// defines itself, with the name and version (see
-    /// `Image::elf_defined_jump_slots`): what a lazy PLT entry that binds
-    /// such a slot stands for.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub defined_jump_slots: Vec<(u64, String, String)>,
+    /// The `JUMP_SLOT` and `GLOB_DAT` slots of an x86-64 ELF image bound to
+    /// a symbol it defines itself, with the name, the version and the
+    /// symbol's address (see `Image::elf_defined_slots`): what a lazy PLT
+    /// entry that binds such a slot stands for, and what a call or a load
+    /// through it reaches.
+    #[serde(
+        default,
+        alias = "defined_jump_slots",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub defined_slots: Vec<(u64, String, String, u64)>,
     /// The slots of an x86-64 ELF image an indirect function's resolver
     /// fills, with the resolver's address (see
     /// `Image::elf_irelative_slots`).
@@ -1956,6 +1992,7 @@ fn open(loaded: nav_file::Loaded, binary_id: &str, function_index_id: &str) -> R
                     kind: RefKind::from_u32(u32_at(row, 12) & 0xff)
                         .context("unknown reference kind")?,
                     width: (u32_at(row, 12) >> 8) as u8,
+                    through: u32_at(row, 12) & THROUGH != 0,
                 })
             })
             .collect::<Result<Vec<_>>>()
@@ -2351,9 +2388,9 @@ pub(crate) fn build(
                 tables
                     .references
                     .extend_from_slice(&reference.instruction.to_le_bytes());
-                tables.references.extend_from_slice(
-                    &(reference.kind as u32 | u32::from(reference.width) << 8).to_le_bytes(),
-                );
+                tables
+                    .references
+                    .extend_from_slice(&reference_word(reference).to_le_bytes());
                 if reference.kind == RefKind::Data {
                     targets.entry(reference.target).or_insert_with(|| {
                         string_at(image, reference.target).map(|text| string_hash(&text).max(1))
@@ -2432,7 +2469,7 @@ pub(crate) fn build(
         import_tables: image.elf_import_table_ranges(),
         import_versions: image.elf_import_slot_versions(MAX_RELATIVE_RELOCATIONS),
         lazy_plt: image.elf_lazy_plt_entries(),
-        defined_jump_slots: image.elf_defined_jump_slots(MAX_RELATIVE_RELOCATIONS),
+        defined_slots: image.elf_defined_slots(MAX_RELATIVE_RELOCATIONS),
         irelative: image.elf_irelative_slots(MAX_RELATIVE_RELOCATIONS),
         needed: image.elf_needed_libraries().unwrap_or_default(),
         headerless_code: headerless_code(image),
@@ -2663,9 +2700,7 @@ fn piece_rows(
         for reference in &decoded.references {
             references.extend_from_slice(&reference.target.to_le_bytes());
             references.extend_from_slice(&reference.instruction.to_le_bytes());
-            references.extend_from_slice(
-                &(reference.kind as u32 | u32::from(reference.width) << 8).to_le_bytes(),
-            );
+            references.extend_from_slice(&reference_word(reference).to_le_bytes());
             match reference.kind {
                 RefKind::Data => {
                     targets.entry(reference.target).or_insert_with(|| {
@@ -2727,6 +2762,18 @@ fn initial_bytes_end(target: u64, bytes: &[u8], holds: impl Fn(u64, &[u8]) -> bo
     end
 }
 
+/// The bit of a reference row's kind word that says the reference is
+/// [`Reference::through`] a slot (the kind is in the low byte, the width
+/// in the next).
+const THROUGH: u32 = 1 << 16;
+
+/// A reference row's kind word: the kind, the width and [`THROUGH`].
+fn reference_word(reference: &Reference) -> u32 {
+    reference.kind as u32
+        | u32::from(reference.width) << 8
+        | if reference.through { THROUGH } else { 0 }
+}
+
 /// The references of the functions' and the pieces' rows.
 fn reference_rows(tables: &Tables, piece_references: &[u8]) -> Vec<Reference> {
     tables
@@ -2739,6 +2786,7 @@ fn reference_rows(tables: &Tables, piece_references: &[u8]) -> Vec<Reference> {
                 instruction: u32_at(row, 8),
                 kind: RefKind::from_u32(u32_at(row, 12) & 0xff)?,
                 width: (u32_at(row, 12) >> 8) as u8,
+                through: u32_at(row, 12) & THROUGH != 0,
             })
         })
         .collect()
@@ -4134,7 +4182,7 @@ mod tests {
             import_tables: None,
             import_versions: Vec::new(),
             lazy_plt: Vec::new(),
-            defined_jump_slots: Vec::new(),
+            defined_slots: Vec::new(),
             irelative: Vec::new(),
             needed: Vec::new(),
             headerless_code: Vec::new(),
@@ -4214,7 +4262,7 @@ mod tests {
             import_tables: None,
             import_versions: Vec::new(),
             lazy_plt: Vec::new(),
-            defined_jump_slots: Vec::new(),
+            defined_slots: Vec::new(),
             irelative: Vec::new(),
             needed: Vec::new(),
             headerless_code: Vec::new(),

@@ -4450,16 +4450,18 @@ impl Image {
         Ok(slots)
     }
 
-    /// The `JUMP_SLOT` slots of an x86-64 ELF image bound to a symbol the
-    /// image defines itself (a function other modules may interpose, which
-    /// its own calls reach through the PLT), each with the symbol's name
-    /// and its version (`.gnu.version`, `.gnu.version_d`), empty where it
-    /// has none. Empty when the tables do not read. At most `limit` slots.
-    pub(crate) fn elf_defined_jump_slots(&self, limit: usize) -> Vec<(u64, String, String)> {
-        self.read_elf_defined_jump_slots(limit).unwrap_or_default()
+    /// The `JUMP_SLOT` and `GLOB_DAT` slots of an x86-64 ELF image bound to
+    /// a symbol the image defines itself (a function other modules may
+    /// interpose, which its own calls reach through the PLT or, built
+    /// without one, through the GOT), each with the symbol's name and its
+    /// version (`.gnu.version`, `.gnu.version_d`), empty where it has none,
+    /// and its address. Empty when the tables do not read. At most `limit`
+    /// slots.
+    pub(crate) fn elf_defined_slots(&self, limit: usize) -> Vec<(u64, String, String, u64)> {
+        self.read_elf_defined_slots(limit).unwrap_or_default()
     }
 
-    fn read_elf_defined_jump_slots(&self, limit: usize) -> Result<Vec<(u64, String, String)>> {
+    fn read_elf_defined_slots(&self, limit: usize) -> Result<Vec<(u64, String, String, u64)>> {
         use object::{Object, ObjectSymbol, ObjectSymbolTable, RelocationFlags, RelocationTarget};
         let mut slots = Vec::new();
         if self.info.format != "elf" || self.info.architecture != "x86_64" {
@@ -4496,8 +4498,8 @@ impl Image {
             let RelocationTarget::Symbol(index) = relocation.target() else {
                 continue;
             };
-            // R_X86_64_JUMP_SLOT.
-            if r_type.0 != 7 {
+            // R_X86_64_GLOB_DAT and R_X86_64_JUMP_SLOT.
+            if !matches!(r_type.0, 6 | 7) {
                 continue;
             }
             let Ok(symbol) = symbols.symbol_by_index(index) else {
@@ -4519,7 +4521,7 @@ impl Image {
                 .and_then(|version| std::str::from_utf8(version.name()).ok())
                 .map(str::to_owned)
                 .unwrap_or_default();
-            slots.push((address, name.to_owned(), version));
+            slots.push((address, name.to_owned(), version, symbol.address()));
         }
         Ok(slots)
     }

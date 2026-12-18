@@ -237,6 +237,13 @@ pub(crate) struct Resolver<'a> {
     /// some entry of that name in each build asks for a version (see
     /// [`Self::import_hash`]).
     import_versions: HashMap<u64, &'a str>,
+    /// The symbol a slot binds that the image defines itself, by slot (see
+    /// [`Self::defined_key`]).
+    defined_slots: HashMap<u64, Defined<'a>>,
+    /// The same symbols by the address they stand for, where one symbol
+    /// alone has slots that bind it: what a load from such a slot reads
+    /// (see [`Reference::through`]).
+    defined_reads: HashMap<u64, Option<Defined<'a>>>,
     /// Data names the tables give, as (address, name hash, name), by
     /// address.
     data_names: Vec<(u64, u64, &'a str)>,
@@ -293,6 +300,31 @@ fn versioned_imports(features: &Features) -> HashSet<&str> {
         .collect()
 }
 
+/// A symbol of the image's own that slots bind (see
+/// [`Resolver::defined_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Defined<'a> {
+    name: &'a str,
+    /// As the slot's relocation gives it, empty for none; empty too where
+    /// the reference is not proven (see `proven`).
+    version: &'a str,
+    /// Whether the other build binds slots to a symbol of its own of the
+    /// name at a version where this one has a version, and at none where
+    /// this one has none, or imports the name: then the two references
+    /// are looked up alike, and the keys say whether they bind the same.
+    proven: bool,
+}
+
+/// Of the names of the symbols of its own a build binds slots to, whether
+/// some slot binds the name at a version.
+fn defined_names(features: &Features) -> HashMap<&str, bool> {
+    let mut names = HashMap::new();
+    for (_, name, version, _) in &features.header.defined_slots {
+        *names.entry(name.as_str()).or_insert(false) |= !version.is_empty();
+    }
+    names
+}
+
 /// Furthest a reference may lie past a data name and still be read as an
 /// offset into it, or past a mapped place to be placed by it.
 const MAX_DATA_SPAN: u64 = 64 * 1024;
@@ -312,6 +344,44 @@ impl<'a> Resolver<'a> {
             .into_iter()
             .filter(|name| other_versioned.contains(name))
             .collect();
+        // A reference through a slot bound to a symbol of the image's own
+        // is proven alike only where the other build's is looked up alike:
+        // through a slot bound to its own symbol of the name, both at a
+        // version or both at none (an unversioned reference and a
+        // versioned one bind apart under a module that defines the name
+        // at versions), or to an import of the name. Bound to its own
+        // definition (a `RELATIVE` slot, a direct call) the other build's
+        // reference cannot be interposed, and this one can: unproven.
+        let (own, other_own) = (defined_names(features), defined_names(other));
+        let other_imports: HashSet<&str> = (0..other_index.name_count())
+            .map(|ordinal| other_index.name(ordinal))
+            .filter(|name| name.kind == NameKind::Import)
+            .map(|name| name.name)
+            .collect();
+        let mut defined_slots = HashMap::new();
+        let mut defined_reads: HashMap<u64, Option<Defined>> = HashMap::new();
+        for (slot, name, version, address) in &features.header.defined_slots {
+            let name = name.as_str();
+            let proven = match other_own.get(name) {
+                Some(versioned) => own.get(name) == Some(versioned),
+                None => other_imports.contains(name),
+            };
+            let version = if proven { version.as_str() } else { "" };
+            let defined = Defined {
+                name,
+                version,
+                proven,
+            };
+            defined_slots.entry(*slot).or_insert(defined);
+            defined_reads
+                .entry(*address)
+                .and_modify(|known| {
+                    if *known != Some(defined) {
+                        *known = None;
+                    }
+                })
+                .or_insert(Some(defined));
+        }
         let mut imports_at = HashMap::new();
         let mut import_libraries = HashMap::new();
         for ordinal in 0..index.name_count() {
@@ -345,6 +415,8 @@ impl<'a> Resolver<'a> {
                 })
                 .map(|(slot, _, version)| (*slot, version.as_str()))
                 .collect(),
+            defined_slots,
+            defined_reads,
             data_names,
             irelative: features.header.irelative.iter().copied().collect(),
             shared_data_names,
@@ -452,9 +524,18 @@ impl<'a> Resolver<'a> {
                 if let Some(resolver) = self.ifunc_resolver(target) {
                     Target::Function(resolver)
                 } else {
+                    // A slot bound to a function of the image's own is
+                    // keyed by that function (see `Self::import_hash`).
                     self.imports_at
                         .get(&target)
-                        .map_or(Target::Other, |name| Target::Import(name))
+                        .copied()
+                        .or_else(|| {
+                            self.defined_slots
+                                .get(&target)
+                                .filter(|defined| defined.proven)
+                                .map(|defined| defined.name)
+                        })
+                        .map_or(Target::Other, Target::Import)
                 }
             }
             // A call or jump to an indirect function's stub goes where
@@ -530,6 +611,58 @@ impl<'a> Resolver<'a> {
         self.import_versions.get(&slot).copied()
     }
 
+    /// The key of the symbol of the image's own a slot binds: its name and
+    /// the version the slot's relocation gives it (none is not `V1`),
+    /// where the reference is proven (see [`Defined::proven`]); the name
+    /// alone otherwise, which pairs such slots' stubs but proves no call.
+    pub fn defined_key(&self, slot: u64) -> Option<u64> {
+        let defined = self.defined_slots.get(&slot)?;
+        Some(defined_function_key(defined.name, defined.version))
+    }
+
+    /// [`Self::defined_key`] of the slot of a reference (see
+    /// [`Self::import_hash`]) where the reference is proven.
+    fn proven_defined_key(&self, kind: RefKind, target: u64) -> Option<u64> {
+        let slot = self.import_slot(kind, target)?;
+        self.defined_slots
+            .get(&slot)
+            .filter(|defined| defined.proven)?;
+        self.defined_key(slot)
+    }
+
+    /// Whether the slot of a reference (see [`Self::import_hash`]) binds
+    /// a symbol of the image's own and the reference is not proven (see
+    /// [`Defined::proven`]): keyed by the name as an import is, and never
+    /// proven the same.
+    pub fn own_unproven(&self, kind: RefKind, target: u64) -> bool {
+        self.import_slot(kind, target)
+            .and_then(|slot| self.defined_slots.get(&slot))
+            .is_some_and(|defined| !defined.proven)
+    }
+
+    /// The symbol of the image's own, by name and version, that the slot
+    /// of a reference (see [`Self::import_hash`]) binds, where the
+    /// reference is proven (see [`Defined::proven`]).
+    pub fn defined_at(&self, kind: RefKind, target: u64) -> Option<(&'a str, &'a str)> {
+        self.defined_slots
+            .get(&self.import_slot(kind, target)?)
+            .filter(|defined| defined.proven)
+            .map(|defined| (defined.name, defined.version))
+    }
+
+    /// What a load from a slot bound to the symbol of the image's own at
+    /// `address` reads (see [`Reference::through`]): the symbol's key
+    /// where the load is proven (see [`Defined::proven`]); `None` where it
+    /// is not, or no one symbol is bound at the address.
+    pub fn defined_read(&self, address: u64) -> Option<u64> {
+        self.defined_reads
+            .get(&address)
+            .copied()
+            .flatten()
+            .filter(|defined| defined.proven)
+            .map(|defined| defined_function_key(defined.name, defined.version))
+    }
+
     /// An import by its name and the version its own slot's entry asks
     /// for: `ext@VERS_1` and `ext@VERS_2` are two functions, even in one
     /// image. A reference with no version binds to the version the library
@@ -539,7 +672,16 @@ impl<'a> Resolver<'a> {
     /// lists both). A PE image's import is keyed by its DLL too: `x` of
     /// another DLL is another function. `kind` and `target` are the
     /// reference's.
+    ///
+    /// A slot bound to a function the image defines itself (which another
+    /// module may interpose, so the image's own calls go through the slot)
+    /// is keyed by that function instead (see [`Self::defined_key`]): a
+    /// call through it reaches another function than an import of the
+    /// name does, and than the name at another version does.
     pub fn import_hash(&self, name: &str, kind: RefKind, target: u64) -> u64 {
+        if let Some(key) = self.proven_defined_key(kind, target) {
+            return key;
+        }
         let named = match self.import_version(kind, target) {
             Some(version) => {
                 let mut hash = Hash::new(b'v');
@@ -1283,18 +1425,56 @@ impl KeyContext<'_, '_> {
         identities
             .iter()
             .zip(references)
-            .map(|(identity, reference)| match *identity {
-                Identity::Function(ordinal) => self.function(ordinal, level),
-                Identity::Import(name) => (3, name),
-                Identity::String(text) => (4 | TERMINATED, text),
-                Identity::Other if matches!(reference.kind, RefKind::Call | RefKind::Jump) => {
-                    let next = code.len() as u64;
-                    let order = *code.entry(reference.target).or_insert(next);
-                    self.code_at(reference.target, level, order)
+            .map(|(identity, reference)| {
+                let key = self.key_at(&mut code, *identity, reference, level);
+                if reference.through {
+                    self.read_through(reference.target, key)
+                } else {
+                    key
                 }
-                Identity::Other => self.place(reference.target, Some(reference.width), 0, level),
             })
             .collect()
+    }
+
+    /// A load from a slot bound to a symbol of the image's own (see
+    /// [`Reference::through`]), keyed as its address is (`key`) and by the
+    /// symbol's key where the load is proven to be looked up alike in both
+    /// builds; unproven otherwise.
+    fn read_through(&self, address: u64, key: (u8, u64)) -> (u8, u64) {
+        match self.resolver.defined_read(address) {
+            Some(symbol) => {
+                let mut hash = Hash::new(b'G');
+                hash.u64(key.1);
+                hash.u64(symbol);
+                (key.0, hash.finish())
+            }
+            None => (key.0 | UNPROVEN, key.1),
+        }
+    }
+
+    fn key_at(
+        &self,
+        code: &mut HashMap<u64, u64>,
+        identity: Identity,
+        reference: &Reference,
+        level: u32,
+    ) -> (u8, u64) {
+        match identity {
+            Identity::Function(ordinal) => self.function(ordinal, level),
+            Identity::Import(name)
+                if self.resolver.own_unproven(reference.kind, reference.target) =>
+            {
+                (3 | UNPROVEN, name)
+            }
+            Identity::Import(name) => (3, name),
+            Identity::String(text) => (4 | TERMINATED, text),
+            Identity::Other if matches!(reference.kind, RefKind::Call | RefKind::Jump) => {
+                let next = code.len() as u64;
+                let order = *code.entry(reference.target).or_insert(next);
+                self.code_at(reference.target, level, order)
+            }
+            Identity::Other => self.place(reference.target, Some(reference.width), 0, level),
+        }
     }
 
     /// A place that is no function, import or string. A plain place the
@@ -1669,6 +1849,9 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
             hash.byte(reference.width);
             let key = match resolver.target(reference.kind, reference.target, reference.width) {
                 Target::Function(callee) => self.callee(callee)?,
+                Target::Import(_) if resolver.own_unproven(reference.kind, reference.target) => {
+                    return None;
+                }
                 Target::Import(name) => self.import(reference.kind, reference.target, name),
                 Target::String(content) => {
                     self.assumed.set(self.assumed.get() | TERMINATED);
@@ -1692,6 +1875,11 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
                 }
             };
             hash.u64(key);
+            // A load from a slot of the image's own symbol, by the symbol
+            // (see `Keys::read_through`).
+            if reference.through {
+                hash.u64(resolver.defined_read(reference.target)?);
+            }
         }
         Some(hash.finish())
     }
@@ -1788,14 +1976,8 @@ impl<'a> Side<'a> {
         side.ifunc = (0..count)
             .map(|ordinal| side.ifunc_stub(ordinal, &lazy))
             .collect();
-        let defined: HashMap<u64, (&str, &str)> = features
-            .header
-            .defined_jump_slots
-            .iter()
-            .map(|(slot, name, version)| (*slot, (name.as_str(), version.as_str())))
-            .collect();
         side.thunk = (0..count)
-            .map(|ordinal| side.thunk_key(ordinal, &lazy, &defined))
+            .map(|ordinal| side.thunk_key(ordinal, &lazy))
             .collect();
         for ordinal in 0..count {
             let function = &features.functions[ordinal];
@@ -2129,12 +2311,7 @@ impl<'a> Side<'a> {
     /// slot it binds where that is proven (or the function the image
     /// defines that the slot binds), and otherwise by [`UNBOUND_THUNK`],
     /// which pairs with nothing.
-    fn thunk_key(
-        &self,
-        ordinal: usize,
-        lazy: &HashMap<u64, Option<u64>>,
-        defined: &HashMap<u64, (&str, &str)>,
-    ) -> Option<u64> {
+    fn thunk_key(&self, ordinal: usize, lazy: &HashMap<u64, Option<u64>>) -> Option<u64> {
         if self.ifunc[ordinal].is_some() {
             return None;
         }
@@ -2147,10 +2324,8 @@ impl<'a> Side<'a> {
                 return Some(self.resolver.import_hash(name, RefKind::Data, slot));
             }
             // A slot bound to a function the image defines itself (which
-            // another module may interpose): that function, by name and
-            // version.
-            let (name, version) = defined.get(&slot)?;
-            Some(defined_function_key(name, version))
+            // another module may interpose): that function.
+            self.resolver.defined_key(slot)
         });
         Some(slot.map_or(UNBOUND_THUNK, |key| {
             let mut hash = Hash::new(b'l');

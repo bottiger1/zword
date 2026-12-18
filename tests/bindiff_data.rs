@@ -1217,6 +1217,105 @@ fn a_lazy_plt_entry_pairs_only_with_the_entry_of_the_same_import() {
 }
 
 #[test]
+fn a_call_through_a_slot_of_the_image_s_own_export_compares_by_what_it_binds() {
+    // c_f calls the library's own export o_f through the PLT (ld.bfd's
+    // .plt.sec for IBT, and a lazy .plt) or, built with -fno-plt, through
+    // the GOT. In build 2, o_f is an import of the same name (ibt, lazy),
+    // or the export moves from version node V1 to V2 (ver, nopltver): the
+    // call's bytes are the same, but it reaches another function. c_g
+    // calls o_g, which no build changes.
+    for stem in [
+        "own_call_ibt",
+        "own_call_lazy",
+        "own_call_ver",
+        "own_call_nopltver",
+    ] {
+        let scratch = Scratch::new(&format!("bindiff-data-{stem}"));
+        let store = scratch.0.join("store");
+        let (one, two) = (
+            fixture(&format!("{stem}_1.so")),
+            fixture(&format!("{stem}_2.so")),
+        );
+        let identical = rows_by_name(&store, &one, &two, "identical");
+        let changed = rows_by_name(&store, &one, &two, "changed");
+        assert!(
+            changed
+                .get("c_f")
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "call_targets")),
+            "{stem}: identical {identical:?} changed {changed:?}"
+        );
+        assert!(
+            identical.contains_key("c_g"),
+            "{stem}: identical {identical:?} changed {changed:?}"
+        );
+    }
+}
+
+#[test]
+fn a_got_slot_of_the_image_s_own_export_proves_a_reference_only_bound_alike() {
+    // Built with -fno-plt, c_f and c_g call the library's own exports o_f
+    // and o_g through GOT slots, c_r takes o_f's address from its slot,
+    // and c_n reads the variable o_n through its slot. Every build has the
+    // same code at the same addresses; the slots' relocations differ.
+    let status = |one: &str, two: &str| {
+        let scratch = Scratch::new(&format!("bindiff-data-{one}-{two}"));
+        let store = scratch.0.join("store");
+        let (one, two) = (fixture(one), fixture(two));
+        let mut status = HashMap::new();
+        for view in ["identical", "same_code", "changed"] {
+            for (name, _) in rows_by_name(&store, &one, &two, view) {
+                status.insert(name, view);
+            }
+        }
+        status
+    };
+    // Each slot names the same symbol at no version in both builds (o_f's
+    // body changes): bound alike, so every reader is identical.
+    let both = status("own_got_np_1.so", "own_got_np_2.so");
+    for name in ["c_f", "c_g", "c_r", "c_n"] {
+        assert_eq!(both.get(name), Some(&"identical"), "{name}: {both:?}");
+    }
+    // The same source with a version script: o_f@@V1 against o_f. An
+    // unversioned reference and a versioned one are not looked up alike,
+    // so no reader is proven the same, nor another.
+    for (one, two) in [
+        ("own_got_np_1.so", "own_got_ver_1.so"),
+        ("own_got_ver_1.so", "own_got_np_1.so"),
+    ] {
+        let rows = status(one, two);
+        for name in ["c_f", "c_g", "c_r", "c_n"] {
+            assert_eq!(
+                rows.get(name),
+                Some(&"same_code"),
+                "{one} {two} {name}: {rows:?}"
+            );
+        }
+    }
+    // Bound to its own definitions (-Bsymbolic, RELATIVE slots) against
+    // slots another module may interpose (GLOB_DAT): neither.
+    for (one, two) in [
+        ("own_got_np_1.so", "own_got_bsym_1.so"),
+        ("own_got_bsym_1.so", "own_got_np_1.so"),
+    ] {
+        let rows = status(one, two);
+        for name in ["c_f", "c_g", "c_r", "c_n"] {
+            assert_eq!(
+                rows.get(name),
+                Some(&"same_code"),
+                "{one} {two} {name}: {rows:?}"
+            );
+        }
+    }
+    // o_f and o_n move from version node V1 to V2: the slots bind other
+    // symbols, so their readers are changed; c_g's o_g stays in V1.
+    let moved = status("own_got_ver_1.so", "own_got_ver_2.so");
+    for name in ["c_f", "c_r", "c_n"] {
+        assert_eq!(moved.get(name), Some(&"changed"), "{name}: {moved:?}");
+    }
+    assert_eq!(moved.get("c_g"), Some(&"identical"), "{moved:?}");
+}
+
+#[test]
 fn a_stub_of_one_name_at_another_version_is_another_import() {
     // f calls x_v@V1 in builds 1 and 3 and x_v@V2 in build 2; build 3's g
     // calls x_v@V2 too. Every stub is named x_v@plt. The stubs, by

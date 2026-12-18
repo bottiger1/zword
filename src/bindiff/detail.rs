@@ -500,12 +500,18 @@ fn references(
     for reference in &decoded.references {
         let target = resolver.target(reference.kind, reference.target, reference.width);
         if reference.kind.is_transfer() {
-            // An import at a version is named with it: `ext@VERS_1`.
-            let import =
-                |name: &str| match resolver.import_version(reference.kind, reference.target) {
+            // An import at a version is named with it: `ext@VERS_1`. A
+            // slot bound to a function of the image's own says so, with
+            // the version that keys it.
+            let defined = resolver.defined_at(reference.kind, reference.target);
+            let import = |name: &str| match defined {
+                Some((own, "")) => format!("{own} (defined)"),
+                Some((own, version)) => format!("{own}@{version} (defined)"),
+                None => match resolver.import_version(reference.kind, reference.target) {
                     Some(version) => format!("{name}@{version}"),
                     None => name.to_owned(),
-                };
+                },
+            };
             let label = match target {
                 Target::Function(ordinal) => labeller.function(is_new, ordinal, side.index),
                 Target::Import(name) => import(name),

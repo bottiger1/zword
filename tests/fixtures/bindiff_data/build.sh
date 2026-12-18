@@ -408,6 +408,32 @@ rm -rf /tmp/pltp
 for e in 1 2; do
   gcc $FI -shared -Wl,--build-id=none -DEDIT=$e -o plt_def_ibt_$e.so plt_def.c
 done
+# own_call.c: calls through the PLT (IBT, lazy) or the GOT (-fno-plt) to
+# the library's own export o_f, which moves to own_call_lib.c as an import
+# (EDIT=2) or from version node V1 to V2.
+mkdir -p /tmp/ownc
+gcc $FI -shared -Wl,--build-id=none -Wl,-soname,libownc.so -o /tmp/ownc/libownc.so own_call_lib.c
+for s in "ibt -fcf-protection=full" "lazy -fcf-protection=none"; do set -- $s
+  gcc $FI $2 -shared -Wl,--build-id=none -DEDIT=1 -o own_call_$1_1.so own_call.c
+  gcc $FI $2 -shared -Wl,--build-id=none -DEDIT=2 -o own_call_$1_2.so own_call.c -L/tmp/ownc -lownc
+done
+rm -rf /tmp/ownc
+for s in "ver" "nopltver -fno-plt"; do set -- $s
+  for v in 1 2; do
+    gcc $FI $2 -shared -Wl,--build-id=none -Wl,--version-script=own_call_v$v.map -o own_call_$1_$v.so own_call.c
+  done
+done
+# own_got.c, own_got_def.c: calls and reads through the GOT (-fno-plt) of
+# the library's own exports: default (np), with a version script (ver: V1,
+# or o_f and o_n in V2), and
+# bound to its own definitions (-Bsymbolic --no-relax, RELATIVE slots).
+for e in 1 2; do
+  gcc $FI -fno-plt -shared -Wl,--build-id=none -DEDIT=$e -o own_got_np_$e.so own_got.c own_got_def.c
+done
+for v in 1 2; do
+  gcc $FI -fno-plt -shared -Wl,--build-id=none -Wl,--version-script=own_got_v$v.map -o own_got_ver_$v.so own_got.c own_got_def.c
+done
+gcc $FI -fno-plt -shared -Wl,--build-id=none -Wl,-Bsymbolic -Wl,--no-relax -o own_got_bsym_1.so own_got.c own_got_def.c
 # plt_ver.c: stubs of one import name at two versions (ld.lld, with
 # plt_ver_lib.c as libpltv.so).
 mkdir -p /tmp/pltv
