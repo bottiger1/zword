@@ -183,6 +183,13 @@ pub enum CandidateEvidence {
     PeControlFlowGuard {
         table_entry_file_offset: u64,
     },
+    /// The language handler data of the exception-directory row that
+    /// starts at `owner` names this address as a callback the runtime
+    /// calls: a cleanup action of a C++ unwind map, a catch funclet of its
+    /// try map, or a termination handler of a C scope table.
+    PeExceptionHandler {
+        owner: u64,
+    },
     DirectCall {
         source: u64,
     },
@@ -535,6 +542,9 @@ pub(crate) struct DiscoveryPolicy {
     /// jumps through a relocated GOT slot as a named import stub, and keep
     /// alignment padding from starting a PE x86-64 function (sweep v125 on).
     pub stub_sections_and_padding: bool,
+    /// Seed the callbacks the language handler data of an AMD64 PE image
+    /// names (cleanup actions, catch funclets, termination handlers).
+    pub pe_exception_handlers: bool,
 }
 
 impl DiscoveryPolicy {
@@ -545,6 +555,7 @@ impl DiscoveryPolicy {
         objc_tail_stubs: true,
         pe_hybrid_code_map: true,
         stub_sections_and_padding: true,
+        pe_exception_handlers: true,
     };
 }
 
@@ -1068,6 +1079,14 @@ fn discover_core(
                 "PE control-flow guard table discovery skipped: {error:#}"
             )),
         }
+        if policy.pe_exception_handlers {
+            match image.pe_x64_handler_callbacks() {
+                Ok(callbacks) => state.add_exception_handlers(&callbacks),
+                Err(error) => discovery.warnings.push(format!(
+                    "PE exception handler callback discovery skipped: {error}"
+                )),
+            }
+        }
         if let Some(go) = pe_go {
             state.add_go_functions(go, &mut discovery.warnings);
         }
@@ -1427,6 +1446,7 @@ fn attribute_extents(
                     | CandidateEvidence::PeExport { .. }
                     | CandidateEvidence::XbeExport { .. }
                     | CandidateEvidence::PeControlFlowGuard { .. }
+                    | CandidateEvidence::PeExceptionHandler { .. }
             )
         })
     };
@@ -2597,6 +2617,30 @@ impl Traversal<'_> {
                 target,
                 CandidateConfidence::Inferred,
                 CandidateEvidence::TailJump { source },
+            );
+        }
+    }
+
+    /// Seed the callbacks of exception handler data, (callback, owner
+    /// entry) sorted by callback (see [`Image::pe_x64_handler_callbacks`]).
+    /// A callback in the interior of an exception-directory row's range is
+    /// left out: the row says the code there is part of another function.
+    fn add_exception_handlers(&mut self, callbacks: &[(u64, u64)]) {
+        let declared = self.declared_ranges();
+        for &(target, owner) in callbacks {
+            if !self.is_code_address(target) || inside_declared(&declared, target) {
+                continue;
+            }
+            if self.candidates.len() == self.limits.max_candidates
+                && !self.candidates.contains_key(&target)
+            {
+                self.warnings.insert("candidate limit reached");
+                return;
+            }
+            self.candidate(
+                target,
+                CandidateConfidence::RuntimeTable,
+                CandidateEvidence::PeExceptionHandler { owner },
             );
         }
     }

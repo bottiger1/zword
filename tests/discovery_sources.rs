@@ -1,9 +1,10 @@
 //! Function sources and transfer attributions of PE x86-64 code, against a
-//! hand-assembled image.
+//! hand-assembled image and MSVC builds.
 //!
 //! Every expected address below is computed from the instruction encodings
 //! written in this file (Intel SDM) and the table layout of
-//! `common::corpus::pe`, never from discovery's own output.
+//! `common::corpus::pe`, or read from the linker map of an MSVC build
+//! (`tests/fixtures/eh_funclets`), never from discovery's own output.
 
 mod common;
 
@@ -326,5 +327,64 @@ fn one_call_delay_load_marks_the_observed_slot_even_with_duplicate_import_names(
         incomplete["matches"][0]["delay_load_status"], "unverified",
         "{incomplete}"
     );
+    Ok(())
+}
+
+/// The funclets the linker map of an MSVC build lists as functions
+/// (`fn$dtor$N`, `fn$catch$N`), by address. Labels inside a funclet
+/// (`__catch$fn$N`) and the funclets' unwind data (`$unwind$fn$catch$N`)
+/// are not entries.
+fn map_funclets(map: &str) -> Vec<(String, u64)> {
+    let mut funclets: Vec<(String, u64)> = map
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [_, name, address, "f", ..] = fields[..] else {
+                return None;
+            };
+            (!name.starts_with(['_', '$']) && (name.contains("$dtor$") || name.contains("$catch$")))
+                .then(|| Some((name.to_owned(), u64::from_str_radix(address, 16).ok()?)))
+                .flatten()
+        })
+        .collect();
+    funclets.sort_by_key(|(_, address)| *address);
+    funclets
+}
+
+#[test]
+fn msvc_cleanup_and_catch_funclets_the_exception_tables_name_are_function_sources() -> Result<()> {
+    // `tests/fixtures/eh_funclets`: cleanup funclets that allocate no stack
+    // have no exception-directory row, so only the FH3 unwind map of the
+    // functions they clean up for names them. FH4 names the destructor
+    // itself instead, and only the catch funclets.
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/eh_funclets");
+    for tables in ["fh3", "fh4"] {
+        let map = std::fs::read_to_string(format!("{dir}/funclets_{tables}.map"))?;
+        let mut funclets = map_funclets(&map);
+        assert!(
+            funclets.iter().any(|(name, _)| name.contains("$dtor$"))
+                && funclets.iter().any(|(name, _)| name.contains("$catch$")),
+            "{tables}: {funclets:?}"
+        );
+        if tables == "fh4" {
+            funclets.retain(|(name, _)| name.contains("$catch$"));
+        }
+        let image = Image::open(std::path::Path::new(&format!(
+            "{dir}/funclets_{tables}.dll"
+        )))?;
+        let found = discovery::discover(&image, DiscoveryLimits::default());
+        for (name, address) in &funclets {
+            let candidate = found
+                .candidates
+                .iter()
+                .find(|candidate| candidate.address == *address);
+            assert!(
+                candidate.is_some_and(|candidate| candidate.evidence.iter().any(
+                    |evidence| matches!(evidence, CandidateEvidence::PeExceptionHandler { .. })
+                )),
+                "{tables}: {name} at {address:#x}: {candidate:?}"
+            );
+        }
+    }
     Ok(())
 }

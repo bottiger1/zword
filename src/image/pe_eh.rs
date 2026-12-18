@@ -151,6 +151,18 @@ pub(super) fn handler_owner(image: &Image, address: u64, unwind_in_code: bool) -
     kinds::covering_owner(index, address)
 }
 
+/// The callbacks the language handler data of the PE x64 image names, as
+/// (callback, owner entry) (see [`kinds::handler_callbacks`]). Read with
+/// unwind records also in read-only code (`Current`). Empty for another
+/// image; an error when the exception directory is not indexed.
+pub(super) fn handler_callbacks(image: &Image) -> Result<Vec<(u64, u64)>, &'static str> {
+    if image.info.format != "pe" || image.info.architecture != "x86_64" {
+        return Ok(Vec::new());
+    }
+    let index = kind_index(image, true).as_ref().map_err(|error| *error)?;
+    Ok(kinds::handler_callbacks(image, index))
+}
+
 /// Whether no row that declares a language handler, or that the index
 /// could not read, covers `address`. Read with unwind records also in
 /// read-only code (`Current`). `false` when the exception directory is not

@@ -142,8 +142,12 @@ pub mod evidence {
     /// A Swift type descriptor's access function or `__swift5_entry` names
     /// the entry (objc-swift track: see `crate::swift`).
     pub const SWIFT_METADATA: u32 = 1 << 21;
+    /// The language handler data of a PE exception-directory row names the
+    /// entry as a callback the runtime calls: a cleanup action, a catch
+    /// funclet or a termination handler.
+    pub const EXCEPTION_HANDLER: u32 = 1 << 22;
 
-    pub(super) const NAMES: [(u32, &str); 22] = [
+    pub(super) const NAMES: [(u32, &str); 23] = [
         (IMAGE_ENTRY, "image_entry"),
         (UNWIND_TABLE, "unwind_table"),
         (SYMBOL, "symbol"),
@@ -166,6 +170,7 @@ pub mod evidence {
         (FIXUP_POINTER, "macho_fixup_pointer"),
         (OBJC_METADATA, "objc_metadata"),
         (SWIFT_METADATA, "swift_metadata"),
+        (EXCEPTION_HANDLER, "pe_exception_handler"),
     ];
 }
 
@@ -1022,6 +1027,7 @@ fn evidence_bits(evidence: &[CandidateEvidence]) -> (u32, Option<u64>) {
                 bits |= evidence::DATA_POINTER;
             }
             CandidateEvidence::PeControlFlowGuard { .. } => bits |= evidence::GUARD_TABLE,
+            CandidateEvidence::PeExceptionHandler { .. } => bits |= evidence::EXCEPTION_HANDLER,
             CandidateEvidence::PaddingAlignedStart => bits |= evidence::PADDING_START,
             CandidateEvidence::CodeReference { .. } => bits |= evidence::CODE_REFERENCE,
             CandidateEvidence::TailJump { .. } => bits |= evidence::TAIL_JUMP,

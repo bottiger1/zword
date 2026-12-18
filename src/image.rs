@@ -5447,6 +5447,13 @@ impl Image {
         pe_eh::handler_owner(self, address, unwind_in_code)
     }
 
+    /// The cleanup actions, catch funclets and termination handlers the
+    /// language handler data of an AMD64 PE image names, as (callback,
+    /// owner entry), sorted by callback. Empty for another image.
+    pub(crate) fn pe_x64_handler_callbacks(&self) -> Result<Vec<(u64, u64)>, &'static str> {
+        pe_eh::handler_callbacks(self)
+    }
+
     /// Whether `address` starts a row of the AMD64 PE exception directory
     /// that is not chained to another and whose unwind information declares
     /// no handler: no exception handler or termination handler covers the

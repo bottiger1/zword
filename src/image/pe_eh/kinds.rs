@@ -1093,6 +1093,43 @@ pub(super) fn owner_table(
     }
 }
 
+/// The callbacks the language handler data of every owner names, as
+/// (callback, owner entry), sorted and without repeats: the cleanup
+/// actions of a C++ unwind map, the catch funclets of its try map, and the
+/// termination handlers of a C scope table. The runtime calls each, so each
+/// is the entry of a function, whether or not a row of the exception
+/// directory declares it: a funclet that allocates no stack has none. An
+/// owner whose handler data does not decode names none.
+pub(super) fn handler_callbacks(image: &Image, index: &KindIndex) -> Vec<(u64, u64)> {
+    let mut callbacks = Vec::new();
+    for owner in &index.owners {
+        if !matches!(owner.state, OwnerState::Handler(_)) {
+            continue;
+        }
+        let Ok(OwnerEvidence::Table { table, .. }) = decode_owner(image, index, owner, false)
+        else {
+            continue;
+        };
+        let entry = index.base + u64::from(owner.start);
+        if let Some(fh3) = &table.fh3 {
+            callbacks.extend(fh3.unwind_actions.iter().map(|&target| (target, entry)));
+            callbacks.extend(fh3.catch_functions.iter().map(|&target| (target, entry)));
+        }
+        if let Some(fh4) = &table.fh4 {
+            callbacks.extend(
+                fh4.unwind_actions
+                    .iter()
+                    .map(|action| (action.target, entry)),
+            );
+            callbacks.extend(fh4.catch_functions.iter().map(|&target| (target, entry)));
+        }
+        callbacks.extend(table.terminations.iter().map(|row| (row.target, entry)));
+    }
+    callbacks.sort_unstable();
+    callbacks.dedup_by_key(|(target, _)| *target);
+    callbacks
+}
+
 /// The entry of the owner whose language handler covers `address`: the
 /// owner the address lies in, or the one its chained fragment belongs to.
 pub(super) fn covering_owner(index: &KindIndex, address: u64) -> Option<u64> {
