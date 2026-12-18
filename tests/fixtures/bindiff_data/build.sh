@@ -607,3 +607,12 @@ for e in base edit; do
   gcc $F $def -o jump_back_${e}_n.so jump_back.s
   strip --strip-all -o jump_back_$e.so jump_back_${e}_n.so
 done
+# cold_exit.c: as a position-dependent executable, frameless functions
+# whose .cold parts return by themselves (no jump back); the edit changes
+# one part (stripped and not).
+for e in base edit; do
+  def=; [ $e = edit ] && def=-DEDIT
+  gcc -O2 -no-pie -nostdlib -g0 -fno-stack-protector -fcf-protection=none \
+    -Wl,--build-id=none -Wl,-e,ce_sink $def -o cold_exit_${e}_n.elf cold_exit.c
+  strip --strip-all -o cold_exit_$e.elf cold_exit_${e}_n.elf
+done

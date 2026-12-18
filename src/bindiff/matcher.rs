@@ -1466,9 +1466,9 @@ pub(crate) struct Side<'a> {
     /// is only checked for a change there (see [`compare_parts`]).
     lands_in: Vec<Vec<u32>>,
     /// Per function: the other functions it jumps to the start of that
-    /// jump back into its middle, its parts aside: code of its own that
-    /// nothing ties to it as a part (see [`Side::find_parts`]). A change
-    /// there is a change in what it runs.
+    /// jump back into its middle or that only conditional jumps enter, its
+    /// parts aside: code of its own that nothing ties to it as a part (see
+    /// [`Side::find_parts`]). A change there is a change in what it runs.
     jumps_back: Vec<Vec<u32>>,
     sorted_strict: Vec<Vec<u32>>,
     sorted_loose: Vec<Vec<u32>>,
@@ -1727,12 +1727,17 @@ impl<'a> Side<'a> {
     /// `chained` lists (part, owner) ordinals that the image's unwind
     /// tables tie together (a PE chained unwind record, or an x86-64 ELF
     /// cold part whose unwind entry starts in the frame of the one function
-    /// that enters it), which decide a part before names do.
+    /// that enters it), which decide a part before names do. `branched`
+    /// lists the functions only conditional jumps enter (an x86-64 ELF
+    /// row no direct call, unconditional jump or address names), which
+    /// the functions that jump there run as their own code (see
+    /// [`Side::find_parts`]).
     /// `other` and `other_index` are the build this one is compared with.
     pub fn new(
         features: &'a Features,
         index: &'a FunctionIndex,
         chained: &[(u32, u32)],
+        branched: &[u32],
         other: &Features,
         other_index: &FunctionIndex,
     ) -> Self {
@@ -1884,7 +1889,7 @@ impl<'a> Side<'a> {
                 side.callers[callee].push(caller as u32);
             }
         }
-        side.find_parts(chained, &own_unwind);
+        side.find_parts(chained, branched, &own_unwind);
         side
     }
 
@@ -1896,8 +1901,20 @@ impl<'a> Side<'a> {
     /// separate function the same way, and its change would show on the
     /// caller's row. A PE function with an unwind record of its own that is
     /// not chained (`own_unwind`) is never a part.
-    fn find_parts(&mut self, chained: &[(u32, u32)], own_unwind: &[bool]) {
+    ///
+    /// Code a function jumps to the start of that is no part of it, but
+    /// that it runs as its own, is listed apart for it (`jumps_back`): a
+    /// function whose code jumps back into the middle of it, and one in
+    /// `branched`, which only conditional jumps enter (a compiler's tail
+    /// call is no conditional jump).
+    fn find_parts(&mut self, chained: &[(u32, u32)], branched: &[u32], own_unwind: &[bool]) {
         let count = self.len();
+        let mut only_branched = vec![false; count];
+        for &target in branched {
+            if let Some(slot) = only_branched.get_mut(target as usize) {
+                *slot = true;
+            }
+        }
         let mut chained_owner: Vec<Option<u32>> = vec![None; count];
         for &(part, owner) in chained {
             if (part as usize) < count && (owner as usize) < count && part != owner {
@@ -1982,7 +1999,8 @@ impl<'a> Side<'a> {
                 .filter(|target| {
                     *target as usize != ordinal
                         && self.part_of[*target as usize] != Some(ordinal as u32)
-                        && self.within[*target as usize].contains(&(ordinal as u32))
+                        && (self.within[*target as usize].contains(&(ordinal as u32))
+                            || only_branched[*target as usize])
                 })
                 .collect();
             jumps_back.sort_unstable();
@@ -3699,11 +3717,12 @@ fn compare_parts(
                 {
                     enters_changed = true;
                 }
-                // Code it jumps to that jumps back into it, which nothing
-                // ties to it as a part: it runs that code as its own, so a
-                // pair of it that differs (or a function with no pair) is a
-                // change in what this pair runs, and one the same only on
-                // unproven references leaves this pair so too.
+                // Code it jumps to that jumps back into it or that only
+                // conditional jumps enter, which nothing ties to it as a
+                // part: it runs that code as its own, so a pair of it that
+                // differs (or a function with no pair) is a change in what
+                // this pair runs, and one the same only on unproven
+                // references leaves this pair so too.
                 for (side, run, pair_of) in [(old, *run_old, old_pair), (new, *run_new, new_pair)] {
                     for target in &side.jumps_back[run as usize] {
                         match pair_of[*target as usize] {

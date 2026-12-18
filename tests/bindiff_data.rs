@@ -2111,6 +2111,50 @@ fn code_a_function_jumps_to_alone_is_compared_as_its_part() {
 }
 
 #[test]
+fn code_only_one_functions_conditional_jump_enters_is_compared_as_its_own() {
+    // ce_one and ce_two keep no frame, and gcc moves the rare path of each
+    // to a .cold part that returns by itself, with an unwind row that
+    // reads as a function's own. In a position-dependent executable no
+    // proof ties the part to its function, but only ce_one's conditional
+    // jump enters it, so ce_one runs it as its own code: the edit changes
+    // only that part, and ce_one is neither identical nor the same code,
+    // stripped or matched without names.
+    let scratch = Scratch::new("bindiff-data-cold-exit");
+    let store = scratch.0.join("store");
+    let names = symbols(&fixture("cold_exit_base_n.elf"));
+    for (old, new, extra) in [
+        ("cold_exit_base.elf", "cold_exit_edit.elf", &[][..]),
+        (
+            "cold_exit_base_n.elf",
+            "cold_exit_edit_n.elf",
+            &["--no-names"][..],
+        ),
+    ] {
+        let (old, new) = (fixture(old), fixture(new));
+        for view in ["identical", "same_code"] {
+            let listed = rows(&store, &old, &new, view, extra, &names);
+            assert!(
+                !listed.contains_key("ce_one"),
+                "{old} {extra:?} {view}: {listed:?}"
+            );
+        }
+        let changed = rows(&store, &old, &new, "changed", extra, &names);
+        let kinds = changed
+            .get("ce_one")
+            .unwrap_or_else(|| panic!("{old} {extra:?}: ce_one is not changed: {changed:?}"));
+        assert!(
+            kinds.iter().any(|kind| kind == "may_enter_changed_part"),
+            "{old} {extra:?}: {kinds:?}"
+        );
+        let identical = rows(&store, &old, &new, "identical", extra, &names);
+        assert!(
+            identical.contains_key("ce_two"),
+            "{old} {extra:?}: {identical:?}"
+        );
+    }
+}
+
+#[test]
 fn code_a_function_jumps_to_that_jumps_back_into_it_is_compared_as_its_own() {
     // jb_one and jb_two both jump to the block jb_rare, which jumps back
     // into the middle of jb_one: nothing ties the block to one function as

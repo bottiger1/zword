@@ -62,6 +62,16 @@ pub(crate) struct Owners {
     /// say) is told from a function only this way, its unwind row being a
     /// function's.
     pub with_jumps: BTreeMap<u64, ColdOwner>,
+    /// The starts of the rows that only conditional direct jumps of the
+    /// code found enter: no direct call names the start, no unconditional
+    /// jump lands there, no reached instruction names it as an address, and
+    /// the row is neither linker stub code nor a part its unwind row shows.
+    /// A compiler's tail call is no conditional jump, so the code that
+    /// jumps there runs such a row as its own whether or not the row is
+    /// proven a part (a position-dependent image proves none: an absolute
+    /// address in its data needs no relocation). A diff takes a change in
+    /// such a row as one the function that jumps there may run.
+    pub branched: BTreeSet<u64>,
 }
 
 /// Every cold part of `image` whose owner is known, by part start.
@@ -113,9 +123,6 @@ pub(crate) fn owners(image: &Image) -> Owners {
     // row may be such a part.
     let loader_addresses = std::cell::OnceCell::new();
     let loader = || loader_addresses.get_or_init(|| image.elf_x64_loader_addresses());
-    if parts.is_empty() && loader().is_none() {
-        return found();
-    }
     let row_of = |target: u64| {
         let (&start, &end) = facts.ranges.range(..=target).next_back()?;
         (target < end).then_some(start)
@@ -265,6 +272,7 @@ pub(crate) fn owners(image: &Image) -> Owners {
             && !taken.contains(start)
             && !called.contains(start)
     });
+    let branched: BTreeSet<u64> = jumped.difference(&jumped_always).copied().collect();
     if (!landed.is_empty() || !jumped.is_empty())
         && let Some(loader) = loader()
     {
@@ -348,7 +356,11 @@ pub(crate) fn owners(image: &Image) -> Owners {
     } else {
         settle(image, &with_jumps, &decoded, &outside)
     };
-    Owners { cold, with_jumps }
+    Owners {
+        cold,
+        with_jumps,
+        branched,
+    }
 }
 
 /// The owner of each of `parts` (start to end) that has one, from what

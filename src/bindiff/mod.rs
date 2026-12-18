@@ -345,15 +345,18 @@ fn unsupported(message: String) -> Value {
 /// image (a row whose rules start in a frame entered elsewhere, entered
 /// by one other row only, and a row entered only by one function's direct
 /// jumps: see [`crate::elf_cold_parts::Owners`]); none for other
-/// formats or an image that does not open.
-fn chained(session: &Session<'_>, index: &FunctionIndex) -> Result<Vec<(u32, u32)>> {
+/// formats or an image that does not open. With them, the ordinals of
+/// the x86-64 ELF functions only conditional jumps enter (see
+/// [`crate::elf_cold_parts::Owners::branched`]).
+fn chained(session: &Session<'_>, index: &FunctionIndex) -> Result<(Vec<(u32, u32)>, Vec<u32>)> {
     if index.header.format != "pe" && index.header.format != "elf" {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     Ok(match session.image()? {
-        Ok((snapshot, image)) if index.header.format == "pe" => {
-            crate::quick_refs::pe_chained_parents(snapshot, image, index)
-        }
+        Ok((snapshot, image)) if index.header.format == "pe" => (
+            crate::quick_refs::pe_chained_parents(snapshot, image, index),
+            Vec::new(),
+        ),
         Ok((_, image)) if image.info.architecture == "x86_64" => {
             let mut pairs: Vec<(u32, u32)> = image
                 .elf_x64_jump_owners()
@@ -365,9 +368,14 @@ fn chained(session: &Session<'_>, index: &FunctionIndex) -> Result<Vec<(u32, u32
                 })
                 .collect();
             pairs.sort_unstable();
-            pairs
+            let branched = image
+                .elf_x64_branched()
+                .iter()
+                .filter_map(|&start| Some(index.at_entry(start)?.ordinal as u32))
+                .collect();
+            (pairs, branched)
         }
-        _ => Vec::new(),
+        _ => (Vec::new(), Vec::new()),
     })
 }
 
@@ -591,17 +599,21 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         Some(diff) => diff,
         None => {
             let matching = Instant::now();
+            let old_tied = chained(old, &old_index)?;
             let old_side = matcher::Side::new(
                 &old_features,
                 &old_index,
-                &chained(old, &old_index)?,
+                &old_tied.0,
+                &old_tied.1,
                 &new_features,
                 &new_index,
             );
+            let new_tied = chained(new, &new_index)?;
             let new_side = matcher::Side::new(
                 &new_features,
                 &new_index,
-                &chained(new, &new_index)?,
+                &new_tied.0,
+                &new_tied.1,
                 &old_features,
                 &old_index,
             );
