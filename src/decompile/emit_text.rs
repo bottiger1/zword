@@ -60,6 +60,9 @@ use super::{
     SourceLine, SourceSpan,
 };
 
+/// How the `// assumes:` line's clause about a low lane shown alone
+/// begins.
+const LOW_LANE_CLAUSE: &str = "XMM0's result read as its low ";
 const TOP: u8 = 0;
 const TERNARY: u8 = 2;
 /// Least precedence of an operand of `&&` or `||`: anything that binds
@@ -7779,6 +7782,8 @@ impl Printer<'_> {
         // returns agree on; a return that hands the register on whole says
         // nothing against it.
         let mut float_lanes: Vec<FloatLane> = Vec::new();
+        // The returns that show the register whole.
+        let mut whole_returns = Vec::new();
         let mut integer_returns = false;
         let mut uncertain = false;
         // The vector type every whole register returned has.
@@ -7790,6 +7795,7 @@ impl Printer<'_> {
                         float_lanes.push(lane);
                         uncertain |= emit::float_return_uncertain(function, values);
                         if lane == FloatLane::Register {
+                            whole_returns.push(&values[..]);
                             // The type the return statement shows the
                             // register with.
                             let domain = emit::returned_at(function, values).and_then(
@@ -7831,9 +7837,14 @@ impl Printer<'_> {
                     .copied()
                     .find(|lane| *lane != FloatLane::Register)
                     .unwrap_or(first);
+                // A whole register that holds data above the scalar
+                // disagrees with it (`if (c) return _mm_loadu_ps(p);`).
                 let lane = if float_lanes
                     .iter()
                     .all(|lane| *lane == scalar || *lane == FloatLane::Register)
+                    && !whole_returns
+                        .iter()
+                        .any(|&values| emit::data_above(function, values, scalar))
                 {
                     scalar
                 } else {
@@ -8132,8 +8143,11 @@ impl Printer<'_> {
                     }
             })
         };
+        // The low lane's clause, where the header shows that lane alone.
+        let low_lane = matches!(self.header_lane, Some((lane, _)) if lane != FloatLane::Register);
         let mut kept: Vec<&str> = parts
             .iter()
+            .filter(|(part, _)| low_lane || !part.starts_with(LOW_LANE_CLAUSE))
             .filter(|(_, frame)| frame.is_none_or(used))
             .map(|(part, _)| part.as_str())
             .collect();
