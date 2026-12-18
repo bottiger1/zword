@@ -303,6 +303,29 @@ pub fn partial_imports(set: &AnnotationSet, kinds: &[&str]) -> Vec<String> {
     lines
 }
 
+/// For a listed definition whose members the reader cut (`members_cut`):
+/// a line saying the definition is not whole, naming its debug file where
+/// the set records it.
+pub fn cut_definition(set: &AnnotationSet, kind: &str, name: &str, value: &Value) -> String {
+    let reference = value["debug_file"].as_str().unwrap_or_default();
+    let file = set
+        .prefixed(DEBUG_FILE, reference)
+        .find(|(key, _)| reference.len() == 16 && key.len() == 64)
+        .map(|(key, file)| {
+            format!(
+                " of debug file {} ({})",
+                file.value["path"].as_str().unwrap_or("?"),
+                &key[..16]
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "{} {name}: the import{file} read only the first of its members and cut the rest; \
+         their count is not known, and the definition is not whole.",
+        kind.strip_prefix("type.").unwrap_or(kind)
+    )
+}
+
 /// Whether `value` names, by its 16-digit reference, a debug file the set
 /// records (keyed by the file's whole SHA-256).
 fn records_debug_file(set: &AnnotationSet, value: &Value) -> bool {

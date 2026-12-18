@@ -391,6 +391,51 @@ fn short_kind(kind: &str) -> &str {
     kind.strip_prefix("type.").unwrap_or(kind)
 }
 
+/// The lines that keep the stored definition `name` from reading as whole:
+/// the reader cut its members, or (an enum in parts) not every part its
+/// entry counts is there.
+fn not_whole(
+    set: &annotations::AnnotationSet,
+    kind: &str,
+    name: &str,
+    entry: &annotations::Entry,
+) -> Vec<String> {
+    let value = store::unpack(&entry.value);
+    let mut lines = Vec::new();
+    if value["members_cut"] == true {
+        lines.push(store::cut_definition(set, kind, name, &value));
+    }
+    if kind == store::ENUM
+        && !value["enumerator_parts"].is_null()
+        && store::joined_enum(set, name, &entry.value).is_none()
+    {
+        lines.push(format!(
+            "enum {name}: not every part of its enumerators is stored as its entry counts them \
+             (left out by an import's size bound, removed or overwritten); the definition is not \
+             whole."
+        ));
+    }
+    lines
+}
+
+/// The tagged definition or enum the typedef `name` stands for, through
+/// qualifiers and further typedefs.
+fn typedef_names(name: &str, resolver: &dyn Resolver) -> Option<(&'static str, String)> {
+    let mut ty = resolver.lookup(DefKind::Typedef, name)?.target?;
+    for _ in 0..16 {
+        ty = match ty {
+            Ty::Qualified { ty, .. } => *ty,
+            Ty::Named {
+                kind: DefKind::Typedef,
+                name,
+            } => resolver.lookup(DefKind::Typedef, &name)?.target?,
+            Ty::Named { kind, name } => return Some((store::def_kind_name(kind), name)),
+            _ => return None,
+        };
+    }
+    None
+}
+
 /// One stored entry as a listing row.
 fn row(
     kind: &str,
@@ -562,6 +607,8 @@ pub fn list(root: &Path, binary_id: &str, listing: &Listing) -> Result<Value> {
     let mut bytes = 0usize;
     let mut next_offset = None;
     let mut counts = serde_json::Map::new();
+    // Lines that keep what is listed, or not found, from reading as whole.
+    let mut partial: Vec<String> = Vec::new();
     for kind in &kinds {
         let mut count = 0;
         for (key, entry) in set.kind(kind) {
@@ -582,6 +629,20 @@ pub fn list(root: &Path, binary_id: &str, listing: &Listing) -> Result<Value> {
             count += 1;
             if total >= listing.offset && rows.len() < listing.limit && next_offset.is_none() {
                 let row = row(kind, key, entry, listing.detail, &abi, &resolvers);
+                // A typedef reads as whole as what it names does.
+                let named = (*kind == store::TYPEDEF)
+                    .then(|| typedef_names(key, &resolvers))
+                    .flatten()
+                    .and_then(|(of, name)| Some((of, set.get(of, &name)?, name)));
+                let mut lines = not_whole(&set, kind, key, entry);
+                if let Some((of, entry, name)) = named {
+                    lines.extend(not_whole(&set, of, &name, entry));
+                }
+                for line in lines {
+                    if !partial.contains(&line) {
+                        partial.push(line);
+                    }
+                }
                 bytes += serde_json::to_vec(&row).map_or(0, |b| b.len());
                 rows.push(row);
                 if bytes > MAX_LIST_BYTES {
@@ -631,10 +692,12 @@ pub fn list(root: &Path, binary_id: &str, listing: &Listing) -> Result<Value> {
             }
         }
         // Not found is not absent from a debug file whose import was cut.
-        let partial = store::partial_imports(&set, &kinds);
-        if answer["total"] == 0 && !partial.is_empty() {
-            answer["partial_imports"] = json!(partial);
+        if answer["total"] == 0 {
+            partial.extend(store::partial_imports(&set, &kinds));
         }
+    }
+    if !partial.is_empty() {
+        answer["partial_imports"] = json!(partial);
     }
     Ok(answer)
 }
