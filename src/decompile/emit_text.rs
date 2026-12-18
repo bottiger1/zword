@@ -8820,14 +8820,15 @@ fn emit_with(
     };
     // A tail printed once, or a cleanup chain behind one label, stays only
     // where the finished text is shorter by at least a line for each
-    // `goto` it adds: tests the printer joins (`a || b`, `a && b`) can
+    // `goto` it adds, or has fewer `goto`s and no more lines
+    // (`emit::shortening_pays`): tests the printer joins (`a || b`, `a && b`) can
     // make the copies print shorter than the tree suggests.
     let Ok(plain) = render(*plain) else {
         return Ok(shortened);
     };
     let lines = |emitted: &Emitted| emitted.decompilation.lines.len() as i64;
     let added = i64::from(shortened.0.tree.stats.gotos) - i64::from(plain.0.tree.stats.gotos);
-    if lines(&plain.0) - lines(&shortened.0) >= added.max(1) {
+    if super::emit::shortening_pays(lines(&plain.0) - lines(&shortened.0), added) {
         Ok(shortened)
     } else {
         Ok(plain)
@@ -9635,6 +9636,19 @@ mod tests {
     use crate::decompile::emit::tests::{run_profile, side, text};
     use crate::decompile::profile;
     use crate::decompile::ssa_build::tests::{instruction, read_bits, straight_line};
+
+    #[test]
+    fn a_shortened_text_stays_only_where_it_pays_for_its_gotos() {
+        use crate::decompile::emit::shortening_pays;
+        // (lines saved, gotos added)
+        assert!(shortening_pays(1, 0));
+        assert!(shortening_pays(2, 2));
+        assert!(!shortening_pays(1, 2));
+        assert!(!shortening_pays(0, 0));
+        // Fewer gotos and no more lines: kept.
+        assert!(shortening_pays(0, -1));
+        assert!(!shortening_pays(-1, -1));
+    }
 
     #[test]
     fn an_auto_header_has_no_void_return_line() {

@@ -7239,6 +7239,14 @@ pub fn build_declared(
 /// the round before reached only by a `goto` copied again.
 const MAX_SHARING_ROUNDS: usize = 3;
 
+/// Whether text shortened by `saved` lines, with `added` more `goto`s
+/// (fewer where negative), is kept over the plain text: it saves a line
+/// for each `goto` it adds and at least one, or it removes `goto`s and
+/// prints no more lines.
+pub(crate) fn shortening_pays(saved: i64, added: i64) -> bool {
+    saved >= added.max(1) || (added < 0 && saved >= 0)
+}
+
 /// The tree with a short tail left where every path from a branch meets
 /// (`tails`, `extended`), when that layout needs no more `goto`s than the
 /// one that copies the tail into the arms; otherwise the copying one. A
@@ -7286,7 +7294,7 @@ fn build_inner(
     // jump that the copies let it join or fold.
     let lines = |tree: &Tree| i64::from(super::structure_merge::cost(&tree.nodes));
     let added = i64::from(tree.stats.gotos) - i64::from(plain.stats.gotos);
-    if lines(&plain) - lines(&tree) >= added.max(1) {
+    if shortening_pays(lines(&plain) - lines(&tree), added) {
         let mut tree = tree;
         tree.unshortened = Some(Box::new(plain));
         Ok(tree)
