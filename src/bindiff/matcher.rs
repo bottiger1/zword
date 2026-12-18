@@ -78,9 +78,12 @@ pub(crate) mod source {
 pub(crate) mod unproven {
     pub const CALLS: u8 = 1;
     pub const DATA: u8 = 2;
+    /// A part of the function's own code whose extent is not proven: no
+    /// table gives its end, or the decode did not read all of it.
+    pub const EXTENT: u8 = 4;
 
     pub fn names(bits: u8) -> Vec<&'static str> {
-        [(CALLS, "calls"), (DATA, "data")]
+        [(CALLS, "calls"), (DATA, "data"), (EXTENT, "part_extent")]
             .iter()
             .filter(|(bit, _)| bits & bit != 0)
             .map(|(_, name)| *name)
@@ -3262,7 +3265,47 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             );
         }
         pairs.clone_from(&classified);
-        compare_parts(old, new, &matching.old_pair, &matching.new_pair, &mut pairs);
+        // Two parts of paired owners compared as classify compares a pair,
+        // whatever the matching made of them (see `compare_parts`).
+        let judge = |old_part: u32, new_part: u32| {
+            let mut pair = Pair {
+                old: old_part,
+                new: new_part,
+                basis: basis::STRUCTURE,
+                confidence: 0,
+                similarity: 0,
+                identical: false,
+                same_code: false,
+                unproven: 0,
+                changes: 0,
+                sources: 0,
+                part: true,
+                enters_changed: false,
+                assumes: 0,
+            };
+            classify(
+                old,
+                new,
+                &matching.old_pair,
+                &matching.new_pair,
+                &slot_pairs,
+                &dependent_pairs,
+                use_names,
+                &map,
+                (&old_deep, &new_deep),
+                (old_groups, new_groups),
+                &mut pair,
+            );
+            pair
+        };
+        compare_parts(
+            old,
+            new,
+            &matching.old_pair,
+            &matching.new_pair,
+            &judge,
+            &mut pairs,
+        );
         let marked: Vec<bool> = pairs
             .iter()
             .zip(&dependent_pairs)
@@ -3398,20 +3441,40 @@ fn referring_pairs(
     found.into_iter().collect()
 }
 
-/// A function's own code includes its parts: a pair whose part is paired
-/// with something other than a part of the other side's function, or
-/// whose part pair is not identical, is changed (`cold_part`); a part pair
-/// that is only the same code makes an identical parent the same code.
-/// What differs in a part paired with a part of the other side's function
-/// is the function's own change too: its kinds (instructions, operands,
-/// calls) are the pair's, beside `cold_part`.
+/// A function's own code includes its parts: an owner pair is identical
+/// or the same code only when the parts of the old function and those of
+/// the new one match one to one, each the same code as the part it
+/// matches. The parts are compared with each other directly (`judge`
+/// compares two of them as classify compares a pair), not through the
+/// pairs the matching gave them: a part left ambiguous, removed or added
+/// there is still the function's code. A part that matches none, or
+/// another number of parts, makes the owner changed (`cold_part`), and
+/// what differs between the parts in the same place of the two lists is
+/// its change too (instructions, operands, calls). A part that is only
+/// the same code makes an identical owner the same code; a part whose
+/// extent no table gives (its end guessed, or the code not read whole)
+/// is not proven the same, so its owner is not identical either
+/// (`unproven` names `part_extent`).
+///
+/// A part one side ties to its function and the other side leaves a row
+/// of its own (its owner not proven there) is still the function's code:
+/// its pair says whether it differs.
 fn compare_parts(
     old: &Side<'_>,
     new: &Side<'_>,
     old_pair: &[Option<u32>],
     new_pair: &[Option<u32>],
+    judge: &dyn Fn(u32, u32) -> Pair,
     pairs: &mut [Pair],
 ) {
+    // A part's extent is proven when the index gives its end and the
+    // decode read all of it.
+    let extent_unproven = |side: &Side<'_>, part: u32| {
+        side.features.functions[part as usize].flags
+            & (flag::EXTENT_GUESSED | flag::TRUNCATED | flag::UNREADABLE | flag::SKIPPED)
+            != 0
+    };
+    let mut judged: HashMap<(u32, u32), Pair> = HashMap::new();
     loop {
         let mut moved = false;
         for at in 0..pairs.len() {
@@ -3425,82 +3488,155 @@ fn compare_parts(
                 continue;
             }
             let mut differs = false;
-            let mut enters_changed = false;
             let mut kinds = 0;
+            // The code the pair runs elsewhere, and the parts it matched.
+            let mut runs: Vec<(u32, u32)> = vec![(o, n)];
             let mut unproven_bits = 0;
             // A part or code held elsewhere the same on the assumption of
             // `Pair::assumes`: so is this pair.
             let mut assumes = 0;
-            // Code it runs in the middle of another function: the keys
-            // put it at the same offset of the paired function; that pair
-            // must not differ, or this one may run changed code.
-            for holder in &old.within[o as usize] {
-                if let Some(index) = old_pair[*holder as usize] {
-                    let holder_pair = &pairs[index as usize];
-                    if !(holder_pair.identical || holder_pair.same_code) {
-                        enters_changed = true;
-                    } else if holder_pair.same_code {
-                        unproven_bits |= holder_pair.unproven | unproven::CALLS;
-                    }
-                    assumes |= holder_pair.assumes;
+            // A part whose counterpart is a row of its own: by its pair.
+            let mut by_pair = |pair: &Pair, differs: &mut bool, kinds: &mut u8| {
+                if !(pair.identical || pair.same_code) {
+                    *differs = true;
+                    *kinds |= pair.changes;
+                } else if pair.same_code {
+                    unproven_bits |= pair.unproven | unproven::CALLS;
                 }
-            }
-            // Code a jump table with no proven extent lands in,
-            // in the middle of another function: the pair is already not
-            // proven the same for its table, and may run changed code if
-            // that function's pair differs.
-            let differs_at = |pair: Option<u32>| {
-                pair.is_some_and(|index| {
-                    let holder_pair = &pairs[index as usize];
-                    !(holder_pair.identical || holder_pair.same_code)
-                })
+                assumes |= pair.assumes;
             };
-            if old.lands_in[o as usize]
-                .iter()
-                .any(|holder| differs_at(old_pair[*holder as usize]))
-                || new.lands_in[n as usize]
-                    .iter()
-                    .any(|holder| differs_at(new_pair[*holder as usize]))
-            {
-                enters_changed = true;
-            }
-            // A part of one side's function that the other side leaves a
-            // row of its own (its owner not proven there) is still the
-            // function's code: its pair says whether it differs.
+            let mut olds: Vec<u32> = Vec::new();
             for part in &old.parts[o as usize] {
-                if let Some(index) = old_pair[*part as usize] {
-                    let part_pair = &pairs[index as usize];
-                    let counterpart = new.part_of[part_pair.new as usize];
-                    if counterpart.is_some_and(|owner| owner != n) {
-                        differs = true;
-                    } else if !(part_pair.identical || part_pair.same_code) {
-                        differs = true;
-                        kinds |= part_pair.changes;
-                    } else if part_pair.same_code {
-                        unproven_bits |= part_pair.unproven | unproven::CALLS;
+                match old_pair[*part as usize].map(|index| &pairs[index as usize]) {
+                    Some(part_pair) if new.part_of[part_pair.new as usize].is_none() => {
+                        by_pair(part_pair, &mut differs, &mut kinds);
                     }
-                    assumes |= part_pair.assumes;
+                    _ => olds.push(*part),
                 }
             }
+            let mut news: Vec<u32> = Vec::new();
             for part in &new.parts[n as usize] {
-                if let Some(index) = new_pair[*part as usize] {
-                    let part_pair = &pairs[index as usize];
-                    assumes |= part_pair.assumes;
-                    match old.part_of[part_pair.old as usize] {
-                        Some(owner) if owner != o => differs = true,
-                        Some(_) => {}
-                        // Its own row in the old build: compared here,
-                        // as the old loop compares a part the new build
-                        // leaves alone.
-                        None if !(part_pair.identical || part_pair.same_code) => {
-                            differs = true;
-                            kinds |= part_pair.changes;
-                        }
-                        None if part_pair.same_code => {
-                            unproven_bits |= part_pair.unproven | unproven::CALLS;
-                        }
-                        None => {}
+                match new_pair[*part as usize].map(|index| &pairs[index as usize]) {
+                    Some(part_pair) if old.part_of[part_pair.old as usize].is_none() => {
+                        by_pair(part_pair, &mut differs, &mut kinds);
                     }
+                    _ => news.push(*part),
+                }
+            }
+            if olds.iter().any(|part| extent_unproven(old, *part))
+                || news.iter().any(|part| extent_unproven(new, *part))
+            {
+                unproven_bits |= unproven::EXTENT;
+            }
+            // Two parts compared: by their pair when the matching paired
+            // them with each other (what compare_parts found for that pair
+            // included), else as classify compares a pair.
+            let mut compare = |old_part: u32, new_part: u32| -> Pair {
+                if let Some(index) = old_pair[old_part as usize]
+                    && pairs[index as usize].new == new_part
+                {
+                    return pairs[index as usize];
+                }
+                *judged
+                    .entry((old_part, new_part))
+                    .or_insert_with(|| judge(old_part, new_part))
+            };
+            let same = |pair: &Pair| pair.identical || pair.same_code;
+            if olds.len() != news.len() {
+                differs = true;
+            } else if !olds.is_empty() {
+                // In place first, as the two builds lay the parts out; else
+                // each old part takes the first free new part that is the
+                // same code, an identical one first.
+                let in_place: Vec<Pair> = olds
+                    .iter()
+                    .zip(&news)
+                    .map(|(old_part, new_part)| compare(*old_part, *new_part))
+                    .collect();
+                let mut matched: Vec<Pair> = Vec::new();
+                if in_place.iter().all(same) {
+                    matched = in_place;
+                } else {
+                    let mut free = vec![true; news.len()];
+                    for old_part in &olds {
+                        let mut found: Option<(usize, Pair)> = None;
+                        for (index, new_part) in news.iter().enumerate() {
+                            if !free[index] {
+                                continue;
+                            }
+                            let pair = compare(*old_part, *new_part);
+                            if pair.identical {
+                                found = Some((index, pair));
+                                break;
+                            }
+                            if pair.same_code && found.is_none() {
+                                found = Some((index, pair));
+                            }
+                        }
+                        match found {
+                            Some((index, pair)) => {
+                                free[index] = false;
+                                matched.push(pair);
+                            }
+                            None => {
+                                differs = true;
+                                break;
+                            }
+                        }
+                    }
+                    if differs {
+                        for pair in in_place.iter().filter(|pair| !same(pair)) {
+                            kinds |= pair.changes;
+                        }
+                    }
+                }
+                if !differs {
+                    for pair in &matched {
+                        if pair.same_code {
+                            unproven_bits |= pair.unproven | unproven::CALLS;
+                        }
+                        if pair.enters_changed {
+                            differs = true;
+                        }
+                        assumes |= pair.assumes;
+                        runs.push((pair.old, pair.new));
+                    }
+                }
+            }
+            // Code it or its parts run in the middle of another function:
+            // the keys put it at the same offset of the paired function;
+            // that pair must not differ, or this one may run changed code.
+            let mut enters_changed = false;
+            for (run_old, run_new) in &runs {
+                for holder in &old.within[*run_old as usize] {
+                    if let Some(index) = old_pair[*holder as usize] {
+                        let holder_pair = &pairs[index as usize];
+                        if !(holder_pair.identical || holder_pair.same_code) {
+                            enters_changed = true;
+                        } else if holder_pair.same_code {
+                            unproven_bits |= holder_pair.unproven | unproven::CALLS;
+                        }
+                        assumes |= holder_pair.assumes;
+                    }
+                }
+                // Code a jump table with no proven extent lands in, in the
+                // middle of another function: the pair is already not
+                // proven the same for its table, and may run changed code
+                // if that function's pair differs.
+                let differs_at = |pair: Option<u32>| {
+                    pair.is_some_and(|index| {
+                        let holder_pair = &pairs[index as usize];
+                        !(holder_pair.identical || holder_pair.same_code)
+                    })
+                };
+                if old.lands_in[*run_old as usize]
+                    .iter()
+                    .any(|holder| differs_at(old_pair[*holder as usize]))
+                    || new.lands_in[*run_new as usize]
+                        .iter()
+                        .any(|holder| differs_at(new_pair[*holder as usize]))
+                {
+                    enters_changed = true;
                 }
             }
             let pair = &mut pairs[at];
@@ -3518,10 +3654,17 @@ fn compare_parts(
                 pair.unproven = 0;
                 pair.similarity = pair.similarity.min(999);
                 moved = true;
-            } else if !differs && !enters_changed && unproven_bits != 0 && pair.identical {
+            } else if !differs && !enters_changed && pair.identical && unproven_bits != 0 {
                 pair.identical = false;
                 pair.same_code = true;
                 pair.unproven = unproven_bits;
+                moved = true;
+            } else if !differs
+                && !enters_changed
+                && pair.same_code
+                && unproven_bits & unproven::EXTENT & !pair.unproven != 0
+            {
+                pair.unproven |= unproven::EXTENT;
                 moved = true;
             }
             if !differs && assumes & !pair.assumes != 0 && (pair.identical || pair.same_code) {

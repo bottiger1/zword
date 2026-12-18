@@ -588,3 +588,8 @@ for e in 1 2; do
   gcc $F -DTEN=7 -DSEVEN=4 -DEDIT=$e -o cold_plt_${e}_n.so cold_plt.c
   strip --strip-all -o cold_plt_$e.so cold_plt_${e}_n.so
 done
+# chained.c: MSVC (cl 19.50) /O2, a head with an unwind row of its own and
+# the rest of the function in rows chained to it; the edit changes only the
+# chained loop.
+#   cl /nologo /O2 /GS- /LD /TC /Fechained_base.dll chained.c /link /NOENTRY /NODEFAULTLIB
+#   cl /nologo /O2 /GS- /LD /TC /DEDIT /Fechained_edit.dll chained.c /link /NOENTRY /NODEFAULTLIB

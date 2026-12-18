@@ -398,6 +398,30 @@ fn a_virtual_table_ends_where_the_table_after_it_starts() {
 }
 
 #[test]
+fn a_function_whose_chained_code_changes_and_pairs_with_nothing_is_changed() {
+    // sk_sum's head has an unwind row of its own, the same bytes in both
+    // builds; its loop sits in a row chained to it, changed to code that
+    // nothing pairs with the old loop. The head falls into the loop and
+    // names nothing of it: only the parts themselves say the function
+    // changed.
+    let scratch = Scratch::new("bindiff-data-chained");
+    let store = scratch.0.join("store");
+    let (old, new) = (fixture("chained_base.dll"), fixture("chained_edit.dll"));
+    let changed = rows_by_name(&store, &old, &new, "changed");
+    let kinds = changed
+        .get("sk_sum")
+        .unwrap_or_else(|| panic!("sk_sum is not changed: {changed:?}"));
+    assert!(kinds.iter().any(|kind| kind == "cold_part"), "{kinds:?}");
+    for view in ["identical", "same_code"] {
+        let listed = rows_by_name(&store, &old, &new, view);
+        assert!(!listed.contains_key("sk_sum"), "{view}: {listed:?}");
+    }
+    // sk_last's code is the same.
+    let identical = rows_by_name(&store, &old, &new, "identical");
+    assert!(identical.contains_key("sk_last"), "{identical:?}");
+}
+
+#[test]
 fn a_function_in_the_same_slot_of_its_class_rests_on_data_not_on_its_callers() {
     // Shape::f and Ring::f have the same code over two read-only tables
     // whose extent nothing gives, so neither pairs by its exact code and
