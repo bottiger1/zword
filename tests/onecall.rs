@@ -11681,6 +11681,29 @@ fn a_tail_reached_from_two_places_is_printed_once_where_no_goto_is_needed() {
     assert!(repeated(&code) >= 2, "{code}");
 }
 
+/// A shortened text stays only where it prints a line fewer for each
+/// `goto` it adds: `kp_loopgoto`'s tail kept behind a label costs a `goto`
+/// and saves no line, so the copies stay.
+#[test]
+fn a_tail_kept_behind_a_goto_that_saves_no_line_is_copied() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shared_tails/keep_gcc.so"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-shared-tails-keep", &bytes);
+    let store = cold.store("store");
+    for readable in [false, true] {
+        let mut args = vec!["decompile"];
+        if readable {
+            args.push("--readable");
+        }
+        args.extend([cold.path.as_str(), "0x1040"]);
+        let text = ok(&store, &args)["pseudocode"].as_str().unwrap().to_owned();
+        assert!(!text.contains("goto "), "{text}");
+        assert!(text.contains("rdi[0x3c] = v2;"), "{text}");
+    }
+}
+
 /// A wide load under a returned low lane reads a vector unless its
 /// address is a constant: a packed value reloaded from the stack slot it
 /// was kept in across a call, and vector data loaded through a pointer,

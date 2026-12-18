@@ -32,3 +32,9 @@ arm of an `if`/`else` and from after it. The layout prints that tail
 again in each place a `goto` to it would stand; the text prints it once,
 after the `if`/`else`, with the inner test joined to the one after it
 (`if (p[1] != 'x' && c == '.')`).
+
+`kp_loopgoto` (`keep.c`, `keep_gcc.so`, 0x1040; gcc 13.3 at `-O1`,
+sha256 bc655057c2244c5f7083a3595ca704a8c1c88c91c582183b591f867184e5aab9)
+reaches its `done:` tail from inside two loops. Kept once, behind a
+label, it costs a `goto` and prints no fewer lines than the copies, so
+the copies stay: 44 lines, no `goto`.

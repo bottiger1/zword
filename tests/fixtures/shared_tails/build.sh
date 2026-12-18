@@ -16,3 +16,5 @@ cl=${MSVC:-/root/msvc}/bin/x64
 "$cl/link" /nologo /DLL /NOENTRY /NODEFAULTLIB /Brepro /OUT:tails_cl.dll tails.obj
 rm -f tails.obj tails_cl.lib tails_cl.exp
 gcc -O2 -shared -fPIC -nostdlib -o join_gcc.so "$here/join.c"
+# keep.c, a tail the layout keeps copied (gcc 13.3 at -O1).
+gcc -O1 -shared -fPIC -nostdlib -o keep_gcc.so "$here/keep.c"
