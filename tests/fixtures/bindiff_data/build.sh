@@ -703,3 +703,12 @@ for e in base edit; do
   gcc -O2 -fcf-protection=none -Wl,--build-id=none $def -o label_offsets_${e}_n.elf label_offsets.c
   x86_64-w64-mingw32-gcc -O2 -Wl,--no-insert-timestamp,--strip-debug $def -o label_offsets_$e.exe label_offsets.c
 done
+# cold_exit.c: as a position-dependent executable, frameless functions
+# whose .cold parts return by themselves (no jump back); the edit changes
+# one part, and a function another tail-calls (stripped and not).
+for e in base edit; do
+  def=; [ $e = edit ] && def=-DEDIT
+  gcc -O2 -no-pie -nostdlib -g0 -fno-stack-protector -fcf-protection=none \
+    -Wl,--build-id=none -Wl,-e,ce_sink $def -o cold_exit_${e}_n.elf cold_exit.c
+  strip --strip-all -o cold_exit_$e.elf cold_exit_${e}_n.elf
+done

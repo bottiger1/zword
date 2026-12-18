@@ -2446,6 +2446,73 @@ fn code_a_function_jumps_to_alone_is_compared_as_its_part() {
 }
 
 #[test]
+fn code_only_one_functions_conditional_jump_enters_is_compared_as_its_own() {
+    // ce_one and ce_two keep no frame, and gcc moves the rare path of each
+    // to a .cold part that returns by itself, with an unwind row that
+    // reads as a function's own. The edit changes ce_one's part, so ce_one
+    // is neither identical nor the same code. It changes ce_leaf too, a
+    // function ce_tail ends in a tail call to: that jump is not
+    // conditional, so ce_tail stays identical. In a stripped
+    // position-dependent executable no proof ties the part to its
+    // function: the part keeps its row, and ce_one, whose conditional jump
+    // is all that enters it, may run changed code. With symbols the part's
+    // name ties it (also when functions are matched without names), so
+    // ce_one's row lists what differs in the part.
+    let scratch = Scratch::new("bindiff-data-cold-exit");
+    let store = scratch.0.join("store");
+    let names = symbols(&fixture("cold_exit_base_n.elf"));
+    for (old, new, extra, tied) in [
+        ("cold_exit_base.elf", "cold_exit_edit.elf", &[][..], false),
+        (
+            "cold_exit_base_n.elf",
+            "cold_exit_edit_n.elf",
+            &["--no-names"][..],
+            true,
+        ),
+    ] {
+        let (old, new) = (fixture(old), fixture(new));
+        let changed = rows(&store, &old, &new, "changed", extra, &names);
+        let kinds = changed
+            .get("ce_one")
+            .unwrap_or_else(|| panic!("{old} {extra:?}: ce_one is not changed: {changed:?}"));
+        let has = |kind: &str| kinds.iter().any(|other| other == kind);
+        if tied {
+            // lea became imul in the part.
+            assert!(
+                has("cold_part") && has("instructions") && !has("may_enter_changed_part"),
+                "{old} {extra:?}: {kinds:?}"
+            );
+        } else {
+            // The bytes of ce_one's own row are the same.
+            assert_eq!(kinds, &["may_enter_changed_part"], "{old} {extra:?}");
+        }
+        assert_eq!(
+            changed.contains_key("ce_one.cold"),
+            !tied,
+            "{old} {extra:?}: {changed:?}"
+        );
+        assert!(
+            changed.contains_key("ce_leaf"),
+            "{old} {extra:?}: {changed:?}"
+        );
+        for view in ["identical", "same_code"] {
+            let listed = rows(&store, &old, &new, view, extra, &names);
+            assert!(
+                !listed.contains_key("ce_one"),
+                "{old} {extra:?} {view}: {listed:?}"
+            );
+            for same in ["ce_two", "ce_tail"] {
+                assert_eq!(
+                    listed.contains_key(same),
+                    view == "identical",
+                    "{old} {extra:?} {view} {same}: {listed:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn code_a_function_jumps_to_that_jumps_back_into_it_is_compared_as_its_own() {
     // jb_one and jb_two both jump to the block jb_rare, which jumps back
     // into the middle of jb_one: nothing ties the block to one function as

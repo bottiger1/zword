@@ -341,22 +341,25 @@ fn unsupported(message: String) -> Value {
     json!({ "status": "unsupported", "message": message })
 }
 
-/// The (part, owner) ordinals the image's unwind tables tie together: a
-/// PE image's chained unwind records, and the cold parts of an x86-64 ELF
-/// image (a row whose rules start in a frame entered elsewhere, entered
-/// by one other row only, and a row entered only by one function's direct
-/// jumps: see [`crate::elf_cold_parts::Owners`]); none for other
-/// formats or an image that does not open.
-fn chained(session: &Session<'_>, index: &FunctionIndex) -> Result<Vec<(u32, u32)>> {
+/// The functions the image's unwind tables and jumps tie together: a part
+/// with its owner by a PE image's chained unwind records, or as a cold part
+/// of an x86-64 ELF image (a row whose rules start in a frame entered
+/// elsewhere, entered by one other row only, and a row entered only by one
+/// function's direct jumps: see [`crate::elf_cold_parts::Owners`]); and the
+/// x86-64 ELF functions only conditional jumps enter (see
+/// [`crate::elf_cold_parts::Owners::branched`]). None for other formats or
+/// an image that does not open.
+fn tied(session: &Session<'_>, index: &FunctionIndex) -> Result<matcher::Tied> {
     if index.header.format != "pe" && index.header.format != "elf" {
-        return Ok(Vec::new());
+        return Ok(matcher::Tied::default());
     }
     Ok(match session.image()? {
-        Ok((snapshot, image)) if index.header.format == "pe" => {
-            crate::quick_refs::pe_chained_parents(snapshot, image, index)
-        }
+        Ok((snapshot, image)) if index.header.format == "pe" => matcher::Tied {
+            chained: crate::quick_refs::pe_chained_parents(snapshot, image, index),
+            branched: Vec::new(),
+        },
         Ok((_, image)) if image.info.architecture == "x86_64" => {
-            let mut pairs: Vec<(u32, u32)> = image
+            let mut chained: Vec<(u32, u32)> = image
                 .elf_x64_jump_owners()
                 .iter()
                 .filter_map(|(&part, owner)| {
@@ -365,10 +368,15 @@ fn chained(session: &Session<'_>, index: &FunctionIndex) -> Result<Vec<(u32, u32
                     (part != owner).then_some((part, owner))
                 })
                 .collect();
-            pairs.sort_unstable();
-            pairs
+            chained.sort_unstable();
+            let branched = image
+                .elf_x64_branched()
+                .iter()
+                .filter_map(|&start| Some(index.at_entry(start)?.ordinal as u32))
+                .collect();
+            matcher::Tied { chained, branched }
         }
-        _ => Vec::new(),
+        _ => matcher::Tied::default(),
     })
 }
 
@@ -595,14 +603,14 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
             let old_side = matcher::Side::new(
                 &old_features,
                 &old_index,
-                &chained(old, &old_index)?,
+                &tied(old, &old_index)?,
                 &new_features,
                 &new_index,
             );
             let new_side = matcher::Side::new(
                 &new_features,
                 &new_index,
-                &chained(new, &new_index)?,
+                &tied(new, &new_index)?,
                 &old_features,
                 &old_index,
             );

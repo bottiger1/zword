@@ -5215,6 +5215,12 @@ impl Image {
         &self.elf_x64_owners().with_jumps
     }
 
+    /// The starts of the x86-64 ELF rows only conditional direct jumps
+    /// enter (see [`crate::elf_cold_parts::Owners::branched`]): for a diff.
+    pub(crate) fn elf_x64_branched(&self) -> &BTreeSet<u64> {
+        &self.elf_x64_owners().branched
+    }
+
     fn elf_x64_owners(&self) -> &crate::elf_cold_parts::Owners {
         self.function_evidence
             .elf_x64_cold_owners
