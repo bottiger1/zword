@@ -2072,6 +2072,76 @@ fn a_function_whose_cold_part_changes_is_changed() {
 }
 
 #[test]
+fn code_a_function_jumps_to_alone_is_compared_as_its_part() {
+    // cl_one and cl_two keep no frame, and gcc moves the rare path of each
+    // to a .cold part whose unwind row reads as a function's own. Only
+    // cl_one jumps to its part, and nothing else enters it, so the part is
+    // cl_one's code: the edit changes only that part, and cl_one's row is
+    // changed for it, stripped or matched without names.
+    let scratch = Scratch::new("bindiff-data-cold-leaf");
+    let store = scratch.0.join("store");
+    let names = symbols(&fixture("cold_leaf_base_n.so"));
+    for (old, new, extra) in [
+        ("cold_leaf_base.so", "cold_leaf_edit.so", &[][..]),
+        (
+            "cold_leaf_base_n.so",
+            "cold_leaf_edit_n.so",
+            &["--no-names"][..],
+        ),
+    ] {
+        let (old, new) = (fixture(old), fixture(new));
+        let changed = rows(&store, &old, &new, "changed", extra, &names);
+        let kinds = changed
+            .get("cl_one")
+            .unwrap_or_else(|| panic!("{old} {extra:?}: cl_one is not changed: {changed:?}"));
+        assert!(
+            kinds.iter().any(|kind| kind == "cold_part"),
+            "{old} {extra:?}: {kinds:?}"
+        );
+        assert!(!changed.contains_key("cl_one.cold"), "{changed:?}");
+        let identical = rows(&store, &old, &new, "identical", extra, &names);
+        assert!(
+            identical.contains_key("cl_two"),
+            "{old} {extra:?}: {identical:?}"
+        );
+        assert!(!identical.contains_key("cl_one"), "{identical:?}");
+    }
+}
+
+#[test]
+fn code_a_function_jumps_to_that_jumps_back_into_it_is_compared_as_its_own() {
+    // jb_one and jb_two both jump to the block jb_rare, which jumps back
+    // into the middle of jb_one: nothing ties the block to one function as
+    // a part, but jb_one runs it as its own code. The edit changes only the
+    // block, so jb_one is not identical or the same code.
+    let scratch = Scratch::new("bindiff-data-jump-back");
+    let store = scratch.0.join("store");
+    let names = symbols(&fixture("jump_back_base_n.so"));
+    for (old, new, extra) in [
+        ("jump_back_base.so", "jump_back_edit.so", &[][..]),
+        (
+            "jump_back_base_n.so",
+            "jump_back_edit_n.so",
+            &["--no-names"][..],
+        ),
+    ] {
+        let (old, new) = (fixture(old), fixture(new));
+        for view in ["identical", "same_code"] {
+            let listed = rows(&store, &old, &new, view, extra, &names);
+            assert!(
+                !listed.contains_key("jb_one"),
+                "{old} {extra:?} {view}: {listed:?}"
+            );
+        }
+        let changed = rows(&store, &old, &new, "changed", extra, &names);
+        assert!(
+            changed.contains_key("jb_one"),
+            "{old} {extra:?}: {changed:?}"
+        );
+    }
+}
+
+#[test]
 fn the_same_slot_of_one_class_pairs_functions_of_the_same_code() {
     let scratch = Scratch::new("bindiff-data-vtable");
     let store = scratch.0.join("store");
@@ -4079,22 +4149,28 @@ fn a_stripped_cold_part_whose_unwind_entry_starts_in_its_owner_s_frame_is_shown_
     // Stripped, no name ties tw_scan.cold to tw_scan; its unwind entry
     // starts in the frame tw_scan set up, and tw_scan alone enters it.
     // tw_check.cold's entry starts as a function's does (tw_check has no
-    // frame): nothing proves it a part, and it is a row of its own.
+    // frame), but only tw_check's conditional jump enters it: it is
+    // tw_check's part too. tw_mix, which tw_wrap's last jump alone enters,
+    // is a function of its own.
     let changed = stripped_rows(&store, "wrap_gcc", "changed");
-    let kinds = changed
-        .get("tw_scan")
-        .unwrap_or_else(|| panic!("tw_scan is not changed: {changed:?}"));
+    for owner in ["tw_scan", "tw_check"] {
+        let kinds = changed
+            .get(owner)
+            .unwrap_or_else(|| panic!("{owner} is not changed: {changed:?}"));
+        assert!(
+            kinds.iter().any(|kind| kind == "cold_part"),
+            "{owner}: {kinds:?}"
+        );
+    }
     assert!(
-        kinds.iter().any(|kind| kind == "cold_part"),
-        "tw_scan: {kinds:?}"
-    );
-    assert!(
-        changed.contains_key("tw_check.cold") && !changed.contains_key("tw_check"),
+        changed.contains_key("tw_mix") && !changed.contains_key("tw_wrap"),
         "{changed:?}"
     );
     for view in ["changed", "same_code", "identical"] {
         let listed = stripped_rows(&store, "wrap_gcc", view);
-        assert!(!listed.contains_key("tw_scan.cold"), "{view}: {listed:?}");
+        for part in ["tw_check.cold", "tw_scan.cold"] {
+            assert!(!listed.contains_key(part), "{view}: {listed:?}");
+        }
     }
 }
 

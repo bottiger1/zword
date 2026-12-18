@@ -9,7 +9,8 @@ parts.
   cl build `tw_mix` keeps registers across a call and has an exception
   directory row of its own, not chained to `tw_wrap`'s.
 - gcc moves the rare path of `tw_check` (a function with no frame) to
-  `tw_check.cold`, whose unwind entry starts as a function's does.
+  `tw_check.cold`, whose unwind entry starts as a function's does; only
+  `tw_check`'s conditional jump enters it.
 - gcc moves the rare path of `tw_scan` (which pushes registers) to
   `tw_scan.cold`, whose unwind entry starts in the frame `tw_scan` set up.
 

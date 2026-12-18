@@ -1465,6 +1465,11 @@ pub(crate) struct Side<'a> {
     /// Its keys say nothing of that code (the table is not proven), so it
     /// is only checked for a change there (see [`compare_parts`]).
     lands_in: Vec<Vec<u32>>,
+    /// Per function: the other functions it jumps to the start of that
+    /// jump back into its middle, its parts aside: code of its own that
+    /// nothing ties to it as a part (see [`Side::find_parts`]). A change
+    /// there is a change in what it runs.
+    jumps_back: Vec<Vec<u32>>,
     sorted_strict: Vec<Vec<u32>>,
     sorted_loose: Vec<Vec<u32>>,
     strings: Vec<Vec<u64>>,
@@ -1771,6 +1776,7 @@ impl<'a> Side<'a> {
             parts: vec![Vec::new(); count],
             within: vec![Vec::new(); count],
             lands_in: vec![Vec::new(); count],
+            jumps_back: vec![Vec::new(); count],
             sorted_strict: Vec::with_capacity(count),
             sorted_loose: Vec::with_capacity(count),
             strings: Vec::with_capacity(count),
@@ -1960,6 +1966,28 @@ impl<'a> Side<'a> {
             lands_in.sort_unstable();
             lands_in.dedup();
             self.lands_in[ordinal] = lands_in;
+        }
+        for ordinal in 0..count {
+            let function = &self.features.functions[ordinal];
+            let mut jumps_back: Vec<u32> = self
+                .features
+                .references_of(function)
+                .iter()
+                .zip(&self.identities[ordinal])
+                .filter(|(reference, _)| matches!(reference.kind, RefKind::Jump))
+                .filter_map(|(_, identity)| match identity {
+                    Identity::Function(target) => Some(*target),
+                    _ => None,
+                })
+                .filter(|target| {
+                    *target as usize != ordinal
+                        && self.part_of[*target as usize] != Some(ordinal as u32)
+                        && self.within[*target as usize].contains(&(ordinal as u32))
+                })
+                .collect();
+            jumps_back.sort_unstable();
+            jumps_back.dedup();
+            self.jumps_back[ordinal] = jumps_back;
         }
     }
 
@@ -3484,6 +3512,8 @@ fn compare_parts(
                 && old.within[o as usize].is_empty()
                 && old.lands_in[o as usize].is_empty()
                 && new.lands_in[n as usize].is_empty()
+                && old.jumps_back[o as usize].is_empty()
+                && new.jumps_back[n as usize].is_empty()
             {
                 continue;
             }
@@ -3637,6 +3667,27 @@ fn compare_parts(
                         .any(|holder| differs_at(new_pair[*holder as usize]))
                 {
                     enters_changed = true;
+                }
+                // Code it jumps to that jumps back into it, which nothing
+                // ties to it as a part: it runs that code as its own, so a
+                // pair of it that differs (or a function with no pair) is a
+                // change in what this pair runs, and one the same only on
+                // unproven references leaves this pair so too.
+                for (side, run, pair_of) in [(old, *run_old, old_pair), (new, *run_new, new_pair)] {
+                    for target in &side.jumps_back[run as usize] {
+                        match pair_of[*target as usize] {
+                            Some(index) => {
+                                let target_pair = &pairs[index as usize];
+                                if !(target_pair.identical || target_pair.same_code) {
+                                    enters_changed = true;
+                                } else if target_pair.same_code {
+                                    unproven_bits |= target_pair.unproven | unproven::CALLS;
+                                }
+                                assumes |= target_pair.assumes;
+                            }
+                            None => enters_changed = true,
+                        }
+                    }
                 }
             }
             let pair = &mut pairs[at];

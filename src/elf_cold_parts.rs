@@ -48,6 +48,22 @@ pub(crate) struct ColdOwner {
     pub from_landing_pad: bool,
 }
 
+/// The cold parts of an image and their owners (see [`owners`]).
+#[derive(Debug, Default)]
+pub(crate) struct Owners {
+    /// Every cold part whose owner is known, by part start.
+    pub cold: BTreeMap<u64, ColdOwner>,
+    /// Those, and the rows entered only by direct jumps of one function's
+    /// code, by start, with that function: code that runs as part of the
+    /// function, whether or not its unwind row describes the function's
+    /// frame (see [`owners`]). A diff compares such a row with its owner,
+    /// so a change in it shows on the owner's row; a part a compiler moves
+    /// apart from a function that keeps no frame (a cold path of a leaf,
+    /// say) is told from a function only this way, its unwind row being a
+    /// function's.
+    pub with_jumps: BTreeMap<u64, ColdOwner>,
+}
+
 /// Every cold part of `image` whose owner is known, by part start.
 ///
 /// That a row's rules start in a frame entered elsewhere does not by
@@ -77,11 +93,11 @@ pub(crate) struct ColdOwner {
 /// position-independent image): it is then entered only by code that adds
 /// an offset to reach it, as a switch does, and its owner is decided as
 /// any part's is.
-pub(crate) fn owners(image: &Image) -> BTreeMap<u64, ColdOwner> {
+pub(crate) fn owners(image: &Image) -> Owners {
     let facts = image.unwind_facts();
-    let mut found = BTreeMap::new();
+    let found = Owners::default;
     let Some(sections) = image.elf_code_sections() else {
-        return found;
+        return found();
     };
     let in_stubs = |address: u64| {
         sections
@@ -98,7 +114,7 @@ pub(crate) fn owners(image: &Image) -> BTreeMap<u64, ColdOwner> {
     let loader_addresses = std::cell::OnceCell::new();
     let loader = || loader_addresses.get_or_init(|| image.elf_x64_loader_addresses());
     if parts.is_empty() && loader().is_none() {
-        return found;
+        return found();
     }
     let row_of = |target: u64| {
         let (&start, &end) = facts.ranges.range(..=target).next_back()?;
@@ -125,16 +141,27 @@ pub(crate) fn owners(image: &Image) -> BTreeMap<u64, ColdOwner> {
     let mut landed: BTreeSet<u64> = BTreeSet::new();
     let mut taken: BTreeSet<u64> = BTreeSet::new();
     let mut loose: BTreeMap<u64, Vec<(usize, usize)>> = BTreeMap::new();
+    // Row starts a direct jump of another row's code lands at, and of
+    // those the starts an unconditional jump lands at; the rows whose code
+    // each row jumps into the middle of; and row starts a direct call
+    // names.
+    let mut jumped: BTreeSet<u64> = BTreeSet::new();
+    let mut jumped_always: BTreeSet<u64> = BTreeSet::new();
+    let mut jumps_into: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let mut called: BTreeSet<u64> = BTreeSet::new();
     let mut pending: BTreeSet<u64> = facts.ranges.keys().copied().collect();
     while let Some(start) = pending.pop_first() {
         let end = facts.ranges[&start];
         let Some(bytes) = read_range(image, start, end) else {
             // A row that cannot be read could go anywhere.
-            return found;
+            return found();
         };
         let entries: Vec<u64> = roots.get(&start).into_iter().flatten().copied().collect();
         let Transfers {
             own,
+            jumps,
+            branches,
+            calls,
             unknown,
             landings,
             addressed,
@@ -162,6 +189,29 @@ pub(crate) fn owners(image: &Image) -> BTreeMap<u64, ColdOwner> {
         } else {
             loose.insert(start, uncovered);
         }
+        for (target, conditional) in jumps
+            .into_iter()
+            .map(|target| (target, false))
+            .chain(branches.into_iter().map(|target| (target, true)))
+        {
+            match row_of(target) {
+                Some(row) if row == target && row != start => {
+                    jumped.insert(target);
+                    if !conditional {
+                        jumped_always.insert(target);
+                    }
+                }
+                Some(row) if row != start => {
+                    jumps_into.entry(start).or_default().insert(row);
+                }
+                _ => {}
+            }
+        }
+        called.extend(
+            calls
+                .into_iter()
+                .filter(|target| facts.ranges.contains_key(target)),
+        );
         for &target in &own {
             if let Some(row) = row_of(target)
                 && row != start
@@ -186,7 +236,7 @@ pub(crate) fn owners(image: &Image) -> BTreeMap<u64, ColdOwner> {
         for (start, end) in covered.chain([(section_end, section_end)]) {
             if start > at {
                 let Some(bytes) = read_range(image, at, start) else {
-                    return found;
+                    return found();
                 };
                 outside.extend(every_transfer(&bytes, at, |_| true));
                 uncovered_code.push((at, start, stub));
@@ -206,10 +256,20 @@ pub(crate) fn owners(image: &Image) -> BTreeMap<u64, ColdOwner> {
     // a relocation.
     landed
         .retain(|start| !parts.contains_key(start) && !in_stubs(*start) && !taken.contains(start));
-    if !landed.is_empty()
+    // For a diff only (see [`Owners::with_jumps`]), the same for a row whose
+    // start a direct jump of another row lands at, which no direct call
+    // names: it is entered by the jumps of the code found here alone.
+    jumped.retain(|start| {
+        !parts.contains_key(start)
+            && !in_stubs(*start)
+            && !taken.contains(start)
+            && !called.contains(start)
+    });
+    if (!landed.is_empty() || !jumped.is_empty())
         && let Some(loader) = loader()
     {
         landed.retain(|start| !loader.contains(start));
+        jumped.retain(|start| !loader.contains(start));
         // Code may also take a start as an address by bytes no reached
         // instruction covers, of a row or outside every row, that could
         // encode an operand relative to the instruction. The bytes of a
@@ -219,40 +279,90 @@ pub(crate) fn owners(image: &Image) -> BTreeMap<u64, ColdOwner> {
         // past the table, where the linker puts a library's first cold
         // parts.
         for (&start, uncovered) in &loose {
-            if landed.is_empty() {
+            if landed.is_empty() && jumped.is_empty() {
                 break;
             }
             if in_stubs(start) {
                 continue;
             }
             let Some(bytes) = read_range(image, start, facts.ranges[&start]) else {
-                return found;
+                return found();
             };
             for &(from, to) in uncovered {
                 for address in every_address(&bytes, start, from..to) {
                     landed.remove(&address);
+                    jumped.remove(&address);
                 }
             }
         }
         for &(start, end, stub) in &uncovered_code {
-            if landed.is_empty() {
+            if landed.is_empty() && jumped.is_empty() {
                 break;
             }
             if stub {
                 continue;
             }
             let Some(bytes) = read_range(image, start, end) else {
-                return found;
+                return found();
             };
             for address in every_address(&bytes, start, 0..bytes.len()) {
                 landed.remove(&address);
+                jumped.remove(&address);
             }
         }
         for start in landed {
             parts.insert(start, facts.ranges[&start]);
         }
+    } else {
+        jumped.clear();
     }
-    let parts = &parts;
+    // A row the jumps of one function alone enter runs as that function's
+    // code, whatever its unwind row says. A function's last act may be a
+    // jump to another function (a tail call), which stays a function of
+    // its own; so the row is the code of its owner only when every jump to
+    // its start is conditional (a compiler's tail call is a jump of the
+    // function's end, and gcc does not make one conditional) or the row
+    // jumps back into the middle of that function. The owner a row would
+    // have decides the second test; a row that fails it is a function, and
+    // the owners are settled again without it (a part it enters is then
+    // entered from a function of its own).
+    let mut with_jumps = parts.clone();
+    for &start in &jumped {
+        with_jumps.insert(start, facts.ranges[&start]);
+    }
+    if !jumped.is_empty() {
+        let first = settle(image, &with_jumps, &decoded, &outside);
+        with_jumps.retain(|part, _| {
+            !jumped.contains(part)
+                || !jumped_always.contains(part)
+                || first.get(part).is_some_and(|owner| {
+                    jumps_into
+                        .get(part)
+                        .is_some_and(|rows| rows.contains(&owner.owner))
+                })
+        });
+    }
+    let cold = settle(image, &parts, &decoded, &outside);
+    let with_jumps = if jumped.is_empty() {
+        cold.clone()
+    } else {
+        settle(image, &with_jumps, &decoded, &outside)
+    };
+    Owners { cold, with_jumps }
+}
+
+/// The owner of each of `parts` (start to end) that has one, from what
+/// the decoding of each row (`decoded`: its own targets and those of its
+/// bytes it does not reach) and the code outside every row (`outside`)
+/// enter (see [`owners`]).
+fn settle(
+    image: &Image,
+    parts: &BTreeMap<u64, u64>,
+    decoded: &BTreeMap<u64, (Vec<u64>, Vec<u64>)>,
+    outside: &[u64],
+) -> BTreeMap<u64, ColdOwner> {
+    let facts = image.unwind_facts();
+    let mut found = BTreeMap::new();
     if parts.is_empty() {
         return found;
     }
@@ -269,7 +379,7 @@ pub(crate) fn owners(image: &Image) -> BTreeMap<u64, ColdOwner> {
             sources.entry(part).or_default().insert(from);
         }
     };
-    for (&start, (own, unknown)) in &decoded {
+    for (&start, (own, unknown)) in decoded {
         let end = facts.ranges[&start];
         for &target in own {
             enter(start, target);
@@ -284,7 +394,7 @@ pub(crate) fn owners(image: &Image) -> BTreeMap<u64, ColdOwner> {
             enter(UNKNOWN, target);
         }
     }
-    for target in outside {
+    for &target in outside {
         enter(UNKNOWN, target);
     }
     // Rows whose landing pads are in a part, or jump into one: the
@@ -411,6 +521,12 @@ struct Transfers {
     /// The targets of the reached instructions' direct jumps and calls, and
     /// of the entries of their proven jump tables.
     own: Vec<u64>,
+    /// Of those, the targets of the direct unconditional jumps.
+    jumps: Vec<u64>,
+    /// Of those, the targets of the direct conditional jumps.
+    branches: Vec<u64>,
+    /// Of those, the targets of the direct calls.
+    calls: Vec<u64>,
     /// The targets bytes no reached instruction covers could encode.
     unknown: Vec<u64>,
     /// The targets of the entries of the proven jump tables.
@@ -447,6 +563,9 @@ fn row_transfers(
     match descend(bytes, start, entries, switches) {
         Some(Descent {
             targets,
+            jumps,
+            branches,
+            calls,
             landings,
             addressed,
             covered,
@@ -460,6 +579,9 @@ fn row_transfers(
             }
             Transfers {
                 own: targets,
+                jumps,
+                branches,
+                calls,
                 unknown: every_transfer(bytes, start, |at| !covered[at]),
                 landings,
                 addressed,
@@ -478,6 +600,9 @@ fn row_transfers(
 /// whether a reached instruction covers it.
 struct Descent {
     targets: Vec<u64>,
+    jumps: Vec<u64>,
+    branches: Vec<u64>,
+    calls: Vec<u64>,
     landings: Vec<u64>,
     addressed: Vec<u64>,
     covered: Vec<bool>,
@@ -497,6 +622,9 @@ fn descend(
     let mut tables: Vec<(u64, Vec<u64>)> = Vec::new();
     let mut reached: BTreeMap<u64, u64> = BTreeMap::new();
     let mut targets = Vec::new();
+    let mut jumps = Vec::new();
+    let mut branches = Vec::new();
+    let mut calls = Vec::new();
     let mut landings = Vec::new();
     let mut addressed = Vec::new();
     let mut pending = vec![start];
@@ -530,17 +658,20 @@ fn descend(
                 pending.push(next);
                 if direct {
                     targets.push(instruction.near_branch_target());
+                    calls.push(instruction.near_branch_target());
                 }
             }
             FlowControl::ConditionalBranch => {
                 pending.push(next);
                 if direct {
                     targets.push(instruction.near_branch_target());
+                    branches.push(instruction.near_branch_target());
                     pending.push(instruction.near_branch_target());
                 }
             }
             FlowControl::UnconditionalBranch if direct => {
                 targets.push(instruction.near_branch_target());
+                jumps.push(instruction.near_branch_target());
                 pending.push(instruction.near_branch_target());
             }
             FlowControl::IndirectBranch => {
@@ -567,6 +698,9 @@ fn descend(
     }
     Some(Descent {
         targets,
+        jumps,
+        branches,
+        calls,
         landings,
         addressed,
         covered,
@@ -835,7 +969,7 @@ mod tests {
             from_landing_pad,
         };
         assert_eq!(
-            owners(&image),
+            owners(&image).cold,
             BTreeMap::from([
                 (0x1a8b, owner(0x1a50, true)),
                 (0x1ac3, owner(0x1aa0, true)),

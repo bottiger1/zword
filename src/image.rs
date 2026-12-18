@@ -180,7 +180,7 @@ struct ImageTables {
     pe_x64_chained_owners: OnceLock<Option<BTreeMap<u64, u64>>>,
     /// x86-64 ELF cold parts by start, with their owners (see
     /// [`Image::elf_x64_cold_part_owner`]).
-    elf_x64_cold_owners: OnceLock<BTreeMap<u64, crate::elf_cold_parts::ColdOwner>>,
+    elf_x64_cold_owners: OnceLock<crate::elf_cold_parts::Owners>,
     /// x86-64 ELF call-site tables by the start of the unwind row that
     /// names them (see [`Image::elf_x64_call_site_tables`]).
     elf_x64_call_site_tables: OnceLock<BTreeMap<u64, crate::lsda::CallSiteTable>>,
@@ -5128,6 +5128,17 @@ impl Image {
 
     /// Every x86-64 ELF cold part whose owner is known, by start.
     pub(crate) fn elf_x64_cold_owners(&self) -> &BTreeMap<u64, crate::elf_cold_parts::ColdOwner> {
+        &self.elf_x64_owners().cold
+    }
+
+    /// Every x86-64 ELF cold part whose owner is known, and every row
+    /// entered only by direct jumps of one function's code, by start (see
+    /// [`crate::elf_cold_parts::Owners::with_jumps`]): for a diff.
+    pub(crate) fn elf_x64_jump_owners(&self) -> &BTreeMap<u64, crate::elf_cold_parts::ColdOwner> {
+        &self.elf_x64_owners().with_jumps
+    }
+
+    fn elf_x64_owners(&self) -> &crate::elf_cold_parts::Owners {
         self.function_evidence
             .elf_x64_cold_owners
             .get_or_init(|| crate::elf_cold_parts::owners(self))

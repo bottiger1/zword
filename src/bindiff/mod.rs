@@ -343,7 +343,8 @@ fn unsupported(message: String) -> Value {
 /// The (part, owner) ordinals the image's unwind tables tie together: a
 /// PE image's chained unwind records, and the cold parts of an x86-64 ELF
 /// image (a row whose rules start in a frame entered elsewhere, entered
-/// by one other row only: see [`crate::elf_cold_parts`]); none for other
+/// by one other row only, and a row entered only by one function's direct
+/// jumps: see [`crate::elf_cold_parts::Owners`]); none for other
 /// formats or an image that does not open.
 fn chained(session: &Session<'_>, index: &FunctionIndex) -> Result<Vec<(u32, u32)>> {
     if index.header.format != "pe" && index.header.format != "elf" {
@@ -355,7 +356,7 @@ fn chained(session: &Session<'_>, index: &FunctionIndex) -> Result<Vec<(u32, u32
         }
         Ok((_, image)) if image.info.architecture == "x86_64" => {
             let mut pairs: Vec<(u32, u32)> = image
-                .elf_x64_cold_owners()
+                .elf_x64_jump_owners()
                 .iter()
                 .filter_map(|(&part, owner)| {
                     let part = index.at_entry(part)?.ordinal as u32;

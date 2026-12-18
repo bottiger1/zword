@@ -593,3 +593,17 @@ done
 # chained loop.
 #   cl /nologo /O2 /GS- /LD /TC /Fechained_base.dll chained.c /link /NOENTRY /NODEFAULTLIB
 #   cl /nologo /O2 /GS- /LD /TC /DEDIT /Fechained_edit.dll chained.c /link /NOENTRY /NODEFAULTLIB
+# cold_leaf.c: frameless functions whose .cold parts have unwind rows like
+# a function's own; the edit changes one part (stripped and not).
+for e in base edit; do
+  def=; [ $e = edit ] && def=-DEDIT
+  gcc $F $def -o cold_leaf_${e}_n.so cold_leaf.c
+  strip --strip-all -o cold_leaf_$e.so cold_leaf_${e}_n.so
+done
+# jump_back.s: a block two functions jump to that jumps back into one of
+# them; the edit changes the block (stripped and not).
+for e in base edit; do
+  def=; [ $e = edit ] && def=-Wa,--defsym=EDIT=1
+  gcc $F $def -o jump_back_${e}_n.so jump_back.s
+  strip --strip-all -o jump_back_$e.so jump_back_${e}_n.so
+done
