@@ -1433,9 +1433,13 @@ pub(crate) fn upper_lanes(function: &Function, value: ValueId, width: u16) -> Up
                 if bits > width {
                     // A scalar written wider than the lane (the double a
                     // `cvtsd2ss` narrowed): its own bits, or a lane's of
-                    // the register it was taken from.
+                    // the register it was taken from. A load written
+                    // there (`movlps`) holds what memory holds above the
+                    // lane, as any load wider than it.
                     let written = match function.value(*v).op {
-                        Op::Extract { .. } => walk(function, *v, width, depth + 1, seen),
+                        Op::Extract { .. } | Op::Load { .. } => {
+                            walk(function, *v, width, depth + 1, seen)
+                        }
                         _ if bits > 64 => UpperLanes::Packed,
                         _ => UpperLanes::Scalar,
                     };
@@ -1458,21 +1462,29 @@ pub(crate) fn upper_lanes(function: &Function, value: ValueId, width: u16) -> Up
             Op::Bin(op @ (BinaryOp::And | BinaryOp::Or | BinaryOp::Xor), a, b) => {
                 match (mask(function, *a, width), mask(function, *b, width)) {
                     (Some((upper, repeated)), None) | (None, Some((upper, repeated))) => {
-                        let other = if mask(function, *a, width).is_some() {
-                            *b
+                        let (constant, other) = if mask(function, *a, width).is_some() {
+                            (*a, *b)
                         } else {
-                            *a
+                            (*b, *a)
                         };
                         let lanes = walk(function, other, width, depth + 1, seen);
+                        let above = u32::from(function.value(constant).bits.saturating_sub(width));
                         match (upper, op) {
                             (0, BinaryOp::And) => UpperLanes::Zero,
                             (0, _) => lanes,
+                            // Every bit flipped: the complement of the
+                            // other's lanes (`andnps`, lifted as `~m & x`).
+                            (_, BinaryOp::Xor) if upper.count_ones() == above => {
+                                lanes.max(UpperLanes::Scalar)
+                            }
                             // Clearing bits leaves the other's lanes or
                             // less (a lane select, `fabs`).
                             (_, BinaryOp::And) => lanes,
-                            // The scalar's mask in every lane (a sign mask
-                            // pool): it sets or flips what the other
-                            // operand holds there.
+                            // The sign bit in every lane (a sign mask pool):
+                            // it sets or flips the sign of what the other
+                            // operand holds there. Any other constant set
+                            // or flipped there is data (`_mm_or_ps(x,
+                            // _mm_set1_ps(1.0f))`).
                             _ if repeated => lanes.max(UpperLanes::Scalar),
                             // Other constants set or flipped above the
                             // scalar: a vector's.
@@ -1543,7 +1555,8 @@ pub(crate) fn upper_lanes(function: &Function, value: ValueId, width: u16) -> Up
     /// The bits above the low `width` of a constant operand of a bitwise
     /// operation (an [`Op::Const`], or a load of read-only data the image
     /// holds: `function.read_only`), and whether every `width`-bit lane of
-    /// it is the low one. `None` for anything else.
+    /// it is the sign bit alone, the mask MSVC negates and copies signs
+    /// with (`xorps xmm0, [sign]`). `None` for anything else.
     fn mask(function: &Function, id: ValueId, width: u16) -> Option<(u128, bool)> {
         let value = function.value(id);
         let bits = match value.op {
@@ -1559,13 +1572,15 @@ pub(crate) fn upper_lanes(function: &Function, value: ValueId, width: u16) -> Up
         if width == 0 || width >= 128 {
             return Some((0, true));
         }
-        let lane = bits & ((1_u128 << width) - 1);
-        let repeated = (1..value.bits / width)
-            .all(|k| (bits >> (k * width)) & ((1_u128 << width) - 1) == lane);
+        let sign = 1_u128 << (width - 1);
+        let repeated = (0..value.bits / width)
+            .all(|k| (bits >> (k * width)) & ((1_u128 << width) - 1) == sign);
         Some((bits >> width, repeated))
     }
     /// The lanes of a load wider than a scalar, where they stay in place:
     /// what scalar code left only where that is proven, else a vector's.
+    /// That holds for a 64-bit load under a `float` too: its upper half is
+    /// a second float read from memory (`_mm_loadl_pi`, `movq`).
     /// A load of read-only data at a constant address (a 16-byte constant
     /// pool) holds the bytes the image holds there: zero above the scalar
     /// (`movaps` of a scalar constant), or a vector's lanes. A reload of
@@ -1589,7 +1604,9 @@ pub(crate) fn upper_lanes(function: &Function, value: ValueId, width: u16) -> Up
         let Op::Load { addr, .. } = value.op else {
             return UpperLanes::Packed;
         };
-        if value.bits <= 64 || width == 0 {
+        // A lane moved out of a load. A load no wider than the scalar
+        // is the scalar, which the check of `walk` answers before.
+        if width == 0 {
             return UpperLanes::Scalar;
         }
         let bytes = i128::from(value.bits.div_ceil(8));
