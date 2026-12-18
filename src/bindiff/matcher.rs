@@ -200,6 +200,28 @@ pub(crate) fn name_hash(text: &str) -> u64 {
     hash.finish()
 }
 
+/// A data reference as the hash of the name of the place it lands in and
+/// the offset into that place (see [`Resolver::data_name_key`]).
+fn data_place_key(name: u64, offset: u64) -> u64 {
+    let mut hash = Hash::new(b'D');
+    hash.u64(name);
+    hash.u64(offset);
+    hash.finish()
+}
+
+/// What a lazy PLT entry stands for when its slot binds a function the
+/// image defines itself: that function, by name and version. Its own tag,
+/// apart from every other key, and each field with its length, so that
+/// no two (name, version) pairs read the same.
+fn defined_function_key(name: &str, version: &str) -> u64 {
+    let mut hash = Hash::new(b'E');
+    for field in [name, version] {
+        hash.u64(field.len() as u64);
+        hash.bytes(field.as_bytes());
+    }
+    hash.finish()
+}
+
 /// What the references of one build name.
 pub(crate) struct Resolver<'a> {
     pub features: &'a Features,
@@ -354,12 +376,8 @@ impl<'a> Resolver<'a> {
     pub fn data_name_key(&self, target: u64) -> Option<u64> {
         let at = self.data_names.partition_point(|row| row.0 <= target);
         let (address, name, _) = *self.data_names.get(at.checked_sub(1)?)?;
-        (target - address < MAX_DATA_SPAN && !self.shared_data_names.contains(&name)).then(|| {
-            let mut hash = Hash::new(b'D');
-            hash.u64(name);
-            hash.u64(target - address);
-            hash.finish()
-        })
+        (target - address < MAX_DATA_SPAN && !self.shared_data_names.contains(&name))
+            .then(|| data_place_key(name, target - address))
     }
 
     /// A data address as the name the tables give the place at or before
@@ -2101,10 +2119,7 @@ impl<'a> Side<'a> {
             // another module may interpose): that function, by name and
             // version.
             let (name, version) = defined.get(&slot)?;
-            let mut hash = Hash::new(b'D');
-            hash.u64(name_hash(name));
-            hash.bytes(version.as_bytes());
-            Some(hash.finish())
+            Some(defined_function_key(name, version))
         });
         Some(slot.map_or(UNBOUND_THUNK, |key| {
             let mut hash = Hash::new(b'l');
@@ -3746,7 +3761,28 @@ fn classify(
 mod tests {
     use std::collections::HashMap;
 
-    use super::DataMap;
+    use super::{DataMap, data_place_key, defined_function_key, name_hash};
+
+    #[test]
+    fn a_defined_function_key_tells_every_name_and_version_apart() {
+        // One concatenation, split two ways.
+        assert_ne!(
+            defined_function_key("fn_ab", "V1"),
+            defined_function_key("fn_a", "bV1")
+        );
+        assert_ne!(
+            defined_function_key("fn_a", ""),
+            defined_function_key("fn_", "a")
+        );
+        // Nor does it read as a data place's key: a version of eight
+        // bytes is as long as the offset that key holds.
+        let version = "VERS_1.0";
+        let offset = u64::from_le_bytes(version.as_bytes().try_into().unwrap());
+        assert_ne!(
+            defined_function_key("fn_a", version),
+            data_place_key(name_hash("fn_a"), offset)
+        );
+    }
 
     fn map(votes: &[(u64, u64, u32)]) -> DataMap {
         let mut list: HashMap<u64, Vec<(u64, u32)>> = HashMap::new();
