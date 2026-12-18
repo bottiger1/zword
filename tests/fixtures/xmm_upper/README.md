@@ -115,3 +115,36 @@ set or flip lanes with 1.0f and 2.0f in every lane (cl loads them from a
 16-byte pool; gcc broadcasts them). The text shows the register whole.
 The `xs_` functions return scalars made with a sign-bit or absolute mask
 (or none) and stay a `float` or `double`.
+
+`nots.c` (gcc 13.3 with `-msse2`, cl 19.50 with `/Oi`):
+
+| file | sha256 |
+|---|---|
+| nots_gcc.so | 89ad68c473baae82ed44ea56f75cbe08471e004c2505f7316d84e191e2ea8c97 |
+| nots_cl.dll | 6f52453b4819de5e38d51780d408c41430fd5b533959ad6ed1c05328e4f4f4ea |
+
+| function | gcc | cl |
+|---|---|---|
+| xn_not | 0x1000 | 0x1800010a0 |
+| xn_notm | 0x1020 | 0x180001140 |
+| xn_notl | 0x1040 | 0x180001130 |
+| xn_andn | 0x1050 | 0x180001000 |
+| xn_hi | 0x1070 | 0x180001040 |
+| xn_not_add | 0x1090 | 0x1800010c0 |
+| xn_not_sqrt | 0x10b0 | 0x180001100 |
+| xn_not_mul | 0x10d0 | 0x1800010e0 |
+| xn_noti | 0x10f0 | 0x180001120 |
+| xn_sel | 0x1110 | 0x180001160 |
+| xn_clamp | 0x1130 | 0x180001020 |
+| xn_mix | 0x1150 | 0x180001060 |
+| xn_mix2 | 0x1170 | 0x180001080 |
+
+The `xn_not` functions flip lanes known to be zero (`_mm_set_ss`,
+`_mm_load_ss`, `movd`) with all ones, and `xn_hi` with all ones above
+the low lane: the lanes above it are all ones, data the source returns.
+cl loads the ones from a pool; gcc makes them with `pcmpeqd`, already
+whole. `xn_mix` and `xn_mix2` return a loaded vector on one path and a
+scalar operation on the entry vector on the other: the header is the
+register whole. The text shows the register whole in each. `xn_clamp`
+returns a scalar (cl selects with `andps`, `andnps` and `orps`) and
+stays a `float`.

@@ -37,3 +37,9 @@ gcc -O2 -mssse3 -shared -fPIC -nostdlib -o masks_gcc.so "$here/masks.c"
 "$cl/cl" /nologo /O2 /Oi /GS- /Brepro /c "$here/masks.c" /Fomasks.obj
 "$cl/link" /nologo /DLL /NOENTRY /NODEFAULTLIB /Brepro /OUT:masks_cl.dll masks.obj
 rm -f masks.obj masks_cl.lib masks_cl.exp
+# nots.c, complements and constants over zero lanes and returns that
+# disagree (gcc 13.3 and cl 19.50).
+gcc -O2 -msse2 -shared -fPIC -nostdlib -o nots_gcc.so "$here/nots.c"
+"$cl/cl" /nologo /O2 /Oi /GS- /Brepro /c "$here/nots.c" /Fonots.obj
+"$cl/link" /nologo /DLL /NOENTRY /NODEFAULTLIB /Brepro /OUT:nots_cl.dll nots.obj
+rm -f nots.obj nots_cl.lib nots_cl.exp

@@ -11702,6 +11702,83 @@ fn a_tail_kept_behind_a_goto_that_saves_no_line_is_copied() {
     }
 }
 
+/// A constant set or flipped in lanes known to be zero is data: all ones
+/// over `_mm_set_ss(x)` (a complement), or above its low lane only. A
+/// return of a loaded vector holds data above a float that another
+/// return shows, so the header shows the register whole, and the clause
+/// about a low lane goes with a header that shows that lane alone. A
+/// select by masks keeps its scalar.
+#[test]
+fn complements_of_zero_lanes_and_returned_vectors_are_the_whole_register() {
+    const LOW: &str = "upper lanes are not shown";
+    let texts = |file: &str| {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/xmm_upper")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-xmm-nots-{file}"), &bytes);
+        let store = cold.store("store");
+        move |address: &str| {
+            let cold = &cold;
+            ok(&store, &["decompile", cold.path.as_str(), address])["pseudocode"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let header = |text: &str| -> String {
+        text.lines()
+            .find(|line| line.contains(" xn_") && line.trim_end().ends_with('{'))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let gcc = texts("nots_gcc.so");
+    let cl = texts("nots_cl.dll");
+    // gcc: xn_hi, xn_mix, xn_mix2 (its ones come from `pcmpeqd`, whole
+    // already). cl: xn_not, xn_notm, xn_notl, xn_andn, xn_hi, xn_not_add,
+    // xn_not_sqrt, xn_not_mul, xn_noti. Then xn_clamp on each.
+    for (compiler, text, vectors, scalar) in [
+        (
+            "gcc",
+            &gcc as &dyn Fn(&str) -> String,
+            &["0x1070", "0x1150", "0x1170"][..],
+            "0x1130",
+        ),
+        (
+            "cl",
+            &cl,
+            &[
+                "0x1800010a0",
+                "0x180001140",
+                "0x180001130",
+                "0x180001000",
+                "0x180001040",
+                "0x1800010c0",
+                "0x180001100",
+                "0x1800010e0",
+                "0x180001120",
+            ][..],
+            "0x180001020",
+        ),
+    ] {
+        for &address in vectors {
+            let text = text(address);
+            assert!(
+                header(&text).contains("/*xmm0*/"),
+                "{compiler} {address}: {text}"
+            );
+            assert!(!text.contains(LOW), "{compiler} {address}: {text}");
+        }
+        let text = text(scalar);
+        assert!(
+            header(&text).contains("/*float*/ uint32_t"),
+            "{compiler} {scalar}: {text}"
+        );
+    }
+}
+
 /// A wide load under a returned low lane reads a vector unless its
 /// address is a constant: a packed value reloaded from the stack slot it
 /// was kept in across a call, and vector data loaded through a pointer,
