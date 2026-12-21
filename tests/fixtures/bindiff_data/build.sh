@@ -607,3 +607,14 @@ for e in base edit; do
   gcc $F $def -o jump_back_${e}_n.so jump_back.s
   strip --strip-all -o jump_back_$e.so jump_back_${e}_n.so
 done
+# shared_table.c, biased.c: not position independent, stripped and not.
+# The unwind tables are what finds shared_table's callees in the stripped build.
+NP="-O2 -fno-toplevel-reorder -fno-pie -no-pie -nostdlib -ffreestanding -fcf-protection=none -fno-stack-protector -Wl,--build-id=none"
+for t in shared_table biased; do
+  unwind=-fasynchronous-unwind-tables; [ $t = biased ] && unwind=-fno-asynchronous-unwind-tables
+  for e in base edit; do
+    def=; [ $e = edit ] && def=-DEDIT
+    gcc $NP $unwind $def -o ${t}_${e}_n.elf $t.c
+    strip --strip-all -o ${t}_$e.elf ${t}_${e}_n.elf
+  done
+done

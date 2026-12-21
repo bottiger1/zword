@@ -4668,3 +4668,60 @@ fn a_function_that_moved_far_does_not_hide_the_functions_after_it() {
         }
     }
 }
+
+/// The view that lists each function in the diff of the two builds of the
+/// fixture `stem`, with symbols (`_n`) or stripped.
+fn views_of(stem: &str, suffix: &str) -> HashMap<String, String> {
+    let scratch = Scratch::new(&format!("bindiff-data-{stem}{suffix}"));
+    let store = scratch.0.join("store");
+    let (one, two) = (
+        fixture(&format!("{stem}_base{suffix}.elf")),
+        fixture(&format!("{stem}_edit{suffix}.elf")),
+    );
+    let names = symbols(&fixture(&format!("{stem}_base_n.elf")));
+    let mut out = HashMap::new();
+    for view in ["identical", "same_code", "changed"] {
+        for name in rows(&store, &one, &two, view, &[], &names).into_keys() {
+            out.insert(name, view.to_owned());
+        }
+    }
+    out
+}
+
+#[test]
+fn a_range_check_bounds_no_other_reader_of_the_table() {
+    // st_ops[5] changes. st_low calls one of the first four entries alone,
+    // under its check; st_any calls any of the eight, and st_both does
+    // both: its check is not of its other call.
+    for suffix in ["_n", ""] {
+        let views = views_of("shared_table", suffix);
+        for (name, view) in [
+            ("st_low", "identical"),
+            ("st_any", "changed"),
+            ("st_both", "changed"),
+        ] {
+            assert_eq!(views[name], view, "{name}{suffix}: {views:?}");
+        }
+    }
+}
+
+#[test]
+fn a_table_read_at_an_index_less_a_constant_is_not_the_object_before_it() {
+    // bi_words[2] and bi_digits[2] change. bi_get, bi_past and bi_digit
+    // read them at an address in or before the object that comes first,
+    // which is the same.
+    for suffix in ["_n", ""] {
+        let views = views_of("biased", suffix);
+        for name in ["bi_get", "bi_past", "bi_digit"] {
+            assert_ne!(views[name], "identical", "{name}{suffix}: {views:?}");
+        }
+    }
+    // The object before is the same to the code that reads it, and so is
+    // bi_same through an index its code bounds; without a bound the index
+    // may be one less a constant, which only the source says it is not.
+    let views = views_of("biased", "_n");
+    for name in ["bi_first", "bi_mask", "bi_check"] {
+        assert_eq!(views[name], "identical", "{name}: {views:?}");
+    }
+    assert_eq!(views["bi_open"], "same_code", "{views:?}");
+}

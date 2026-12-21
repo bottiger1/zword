@@ -400,11 +400,11 @@ impl<'a> Resolver<'a> {
     }
 
     /// How a reference to a place that is no function, import or string
-    /// compares: `width` is the bytes the reference accesses, None for a
-    /// pointer stored in data.
-    pub fn place(&self, target: u64, width: Option<u8>, use_names: bool) -> PlaceKind<'a> {
-        let place = match width {
-            Some(width) => self.features.place_at(target, width),
+    /// compares: `access` is how the reference reads it (see
+    /// [`Reference::access`]), None for a pointer stored in data.
+    pub fn place(&self, target: u64, access: Option<(u8, u16)>, use_names: bool) -> PlaceKind<'a> {
+        let place = match access {
+            Some(access) => self.features.place_at(target, access),
             None => self.features.place_any(target),
         };
         let initial = match place {
@@ -796,8 +796,8 @@ impl DataMap {
                     continue;
                 }
                 let (PlaceKind::Plain(left_place), PlaceKind::Plain(right_place)) = (
-                    old.place(l.target, Some(l.width), use_names),
-                    new.place(r.target, Some(r.width), use_names),
+                    old.place(l.target, Some(l.access()), use_names),
+                    new.place(r.target, Some(r.access()), use_names),
                 ) else {
                     continue;
                 };
@@ -1283,28 +1283,45 @@ impl KeyContext<'_, '_> {
         identities
             .iter()
             .zip(references)
-            .map(|(identity, reference)| match *identity {
-                Identity::Function(ordinal) => self.function(ordinal, level),
-                Identity::Import(name) => (3, name),
-                Identity::String(text) => (4 | TERMINATED, text),
-                Identity::Other if matches!(reference.kind, RefKind::Call | RefKind::Jump) => {
-                    let next = code.len() as u64;
-                    let order = *code.entry(reference.target).or_insert(next);
-                    self.code_at(reference.target, level, order)
-                }
-                Identity::Other => self.place(reference.target, Some(reference.width), 0, level),
+            .map(|(identity, reference)| {
+                let (tag, key) = self.reference_key(*identity, reference, level, &mut code);
+                // What lies at an address a register is added to is not
+                // proven to be what the code reads, whatever it is (see
+                // `Reference::indexed`).
+                let unproven = if reference.indexed { UNPROVEN } else { 0 };
+                (tag | unproven, key)
             })
             .collect()
+    }
+
+    fn reference_key(
+        &self,
+        identity: Identity,
+        reference: &Reference,
+        level: u32,
+        code: &mut HashMap<u64, u64>,
+    ) -> (u8, u64) {
+        match identity {
+            Identity::Function(ordinal) => self.function(ordinal, level),
+            Identity::Import(name) => (3, name),
+            Identity::String(text) => (4 | TERMINATED, text),
+            Identity::Other if matches!(reference.kind, RefKind::Call | RefKind::Jump) => {
+                let next = code.len() as u64;
+                let order = *code.entry(reference.target).or_insert(next);
+                self.code_at(reference.target, level, order)
+            }
+            Identity::Other => self.place(reference.target, Some(reference.access()), 0, level),
+        }
     }
 
     /// A place that is no function, import or string. A plain place the
     /// mapping does not place is keyed by what it holds alone, and
     /// unproven.
-    fn place(&self, target: u64, width: Option<u8>, depth: u32, level: u32) -> (u8, u64) {
+    fn place(&self, target: u64, access: Option<(u8, u16)>, depth: u32, level: u32) -> (u8, u64) {
         if target == TLS_UNKNOWN {
             return (9 | UNPROVEN, 0);
         }
-        let (tag, key, initial) = match self.resolver.place(target, width, self.use_names) {
+        let (tag, key, initial) = match self.resolver.place(target, access, self.use_names) {
             // Read-only bytes that may not be all the code reads (see
             // `Place::whole`): equal content is not proven to correspond.
             // Text, keyed as a string is (see `Place::text`).
@@ -1667,6 +1684,11 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
             hash.u32(reference.instruction);
             hash.byte(reference.kind as u8);
             hash.byte(reference.width);
+            // An address a register is added to names nothing (see
+            // `Reference::indexed`).
+            if reference.indexed {
+                return None;
+            }
             let key = match resolver.target(reference.kind, reference.target, reference.width) {
                 Target::Function(callee) => self.callee(callee)?,
                 Target::Import(name) => self.import(reference.kind, reference.target, name),
@@ -1676,7 +1698,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
                 }
                 Target::Other if reference.kind.is_transfer() => return None,
                 Target::Other => {
-                    match resolver.place(reference.target, Some(reference.width), true) {
+                    match resolver.place(reference.target, Some(reference.access()), true) {
                         PlaceKind::ReadOnly(place) if place.whole => self.place(place)?,
                         PlaceKind::ReadOnly(_) => return None,
                         PlaceKind::Named(key, initial) => {
@@ -1816,7 +1838,7 @@ impl<'a> Side<'a> {
                     // uses are the same set whichever build proves them.
                     Identity::Other if !reference.kind.is_transfer() => {
                         if let Some(place) = features
-                            .place_at(reference.target, reference.width)
+                            .place_at(reference.target, reference.access())
                             .filter(|place| place.text && !place.writable)
                         {
                             strings.push(place.content);
@@ -2060,7 +2082,7 @@ impl<'a> Side<'a> {
             }
             Target::Other => {
                 if let Some(place) = features
-                    .place_at(reference.target, reference.width)
+                    .place_at(reference.target, reference.access())
                     .or_else(|| features.place_any(reference.target))
                 {
                     for pointee in features.pointers_of(place) {

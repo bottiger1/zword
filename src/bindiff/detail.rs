@@ -229,7 +229,21 @@ impl<'a> Labeller<'a> {
 
 fn decode(side: &PairSide<'_>, isa: Isa) -> Decoded {
     let function = &side.features.functions[side.ordinal as usize];
-    FunctionDecoder::new(side.image, isa).decode(function.address, function.end)
+    let mut decoded = FunctionDecoder::new(side.image, isa).decode(function.address, function.end);
+    // What the function's switches say of its references, as stored: the
+    // decoder alone does not know.
+    for (reference, stored) in decoded
+        .references
+        .iter_mut()
+        .zip(side.features.references_of(function))
+    {
+        if (reference.target, reference.instruction, reference.width)
+            == (stored.target, stored.instruction, stored.width)
+        {
+            (reference.view, reference.indexed) = (stored.view, stored.indexed);
+        }
+    }
+    decoded
 }
 
 /// Per instruction: the strict token combined with what its references

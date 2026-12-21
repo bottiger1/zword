@@ -14,6 +14,7 @@
 
 pub(crate) mod detail;
 mod features;
+mod index_bounds;
 mod matcher;
 mod result;
 mod shifts;
