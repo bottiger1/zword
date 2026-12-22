@@ -2560,6 +2560,8 @@ pub fn build(
             nav_file::write(
                 &directory.join(PARTIAL_NAME),
                 PARTIAL_MAGIC,
+                "the quick reference index",
+                MAX_INDEX_BYTES,
                 &[&serde_json::to_vec(&header)?, &rows, &lengths],
             )?;
             return Ok(BuildOutcome::Preparing {
@@ -2742,6 +2744,8 @@ pub fn build(
     nav_file::write(
         &directory.join(FILE_NAME),
         MAGIC,
+        "the quick reference index",
+        MAX_INDEX_BYTES,
         &[
             &serde_json::to_vec(&header)?,
             &row_bytes,

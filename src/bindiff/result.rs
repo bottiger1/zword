@@ -210,6 +210,8 @@ pub(crate) fn write(root: &Path, id: &str, header: Header, outcome: Outcome) -> 
     nav_file::write(
         &path(root, id, true)?,
         MAGIC,
+        "the diff",
+        MAX_FILE_BYTES,
         &[
             &serde_json::to_vec(&header)?,
             &rows,

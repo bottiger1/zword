@@ -145,15 +145,34 @@ fn header(magic: &[u8; 8], sections: &[&[u8]]) -> Result<Vec<u8>> {
     Ok(head)
 }
 
+/// The bytes of a container that holds `parts` under a header of `head`
+/// bytes. Above `max_bytes`, the bound the file is read back with, it is
+/// refused before anything is written: a file written and then refused
+/// would be rebuilt by every call and never served.
+fn checked_size(what: &str, head: usize, parts: &[&[u8]], max_bytes: u64) -> Result<usize> {
+    let total = parts
+        .iter()
+        .try_fold(head + DIGEST_BYTES, |total, part| {
+            total.checked_add(part.len())
+        })
+        .context("index size overflow")?;
+    ensure_fits(what, total as u64, max_bytes)?;
+    Ok(total)
+}
+
+/// Refuse `what`, which takes `bytes` or more, above its limit.
+pub(crate) fn ensure_fits(what: &str, bytes: u64, max_bytes: u64) -> Result<()> {
+    ensure!(
+        bytes <= max_bytes,
+        "{what} would take {bytes} bytes or more, above the limit of {max_bytes} bytes"
+    );
+    Ok(())
+}
+
 /// Assemble a generated index once for immediate queries and optional publication.
 pub(crate) fn pack(magic: &[u8; 8], parts: &[&[u8]], max_bytes: u64) -> Result<Loaded> {
     let mut bytes = header(magic, parts)?;
-    let total = parts
-        .iter()
-        .try_fold(bytes.len() + DIGEST_BYTES, |total, part| {
-            total.checked_add(part.len()).context("index size overflow")
-        })?;
-    ensure!(total as u64 <= max_bytes, "index exceeds its byte bound");
+    let total = checked_size("the index", bytes.len(), parts, max_bytes)?;
     bytes.reserve_exact(total - bytes.len());
     let mut sections = Vec::with_capacity(parts.len());
     for part in parts {
@@ -175,9 +194,17 @@ pub(crate) fn publish_loaded(path: &Path, loaded: &Loaded) -> Result<()> {
 }
 
 /// Publish a container by writing a sibling temporary file and renaming it
-/// over `path`. Returns the content ID.
-pub(crate) fn write(path: &Path, magic: &[u8; 8], sections: &[&[u8]]) -> Result<String> {
+/// over `path`. Returns the content ID. `max_bytes` is the bound the file
+/// is read back with; `what` names the content where it is above that.
+pub(crate) fn write(
+    path: &Path,
+    magic: &[u8; 8],
+    what: &str,
+    max_bytes: u64,
+    sections: &[&[u8]],
+) -> Result<String> {
     let head = header(magic, sections)?;
+    checked_size(what, head.len(), sections, max_bytes)?;
     publish(path, |file| {
         let mut hasher = Sha256::new();
         hasher.update(&head);
@@ -248,7 +275,14 @@ mod tests {
         let directory = scratch("roundtrip");
         let path = directory.join("index.bin");
         let magic = b"ZWTEST01";
-        let id = write(&path, magic, &[b"alpha", b"", b"gamma-delta"]).unwrap();
+        let id = write(
+            &path,
+            magic,
+            "a test",
+            1 << 20,
+            &[b"alpha", b"", b"gamma-delta"],
+        )
+        .unwrap();
         let ReadOutcome::Loaded(loaded) = read(&path, magic, 1 << 20).unwrap() else {
             panic!("a fresh file must load");
         };
@@ -296,6 +330,35 @@ mod tests {
             read(&directory.join("missing.bin"), magic, 16).unwrap(),
             ReadOutcome::Absent
         ));
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    /// What `read` refuses under a bound, `write` and `pack` refuse under
+    /// it, and nothing is left behind.
+    #[test]
+    fn a_file_above_its_read_bound_is_not_written() {
+        let directory = scratch("bound");
+        let path = directory.join("index.bin");
+        let magic = b"ZWTEST01";
+        let payload = [7_u8; 100];
+        // 8 magic + 4 count + 8 length + 100 payload + 32 digest.
+        let size = 152;
+        write(&path, magic, "a test", size, &[&payload]).unwrap();
+        assert!(matches!(
+            read(&path, magic, size).unwrap(),
+            ReadOutcome::Loaded(_)
+        ));
+        assert_eq!(pack(magic, &[&payload], size).unwrap().byte_len(), 152);
+        fs::remove_file(&path).unwrap();
+        for error in [
+            write(&path, magic, "a test", size - 1, &[&payload]).unwrap_err(),
+            pack(magic, &[&payload], size - 1).err().unwrap(),
+        ] {
+            let text = error.to_string();
+            assert!(text.contains("152 bytes"), "{text}");
+            assert!(text.contains("limit of 151 bytes"), "{text}");
+        }
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
         let _ = fs::remove_dir_all(directory);
     }
 }

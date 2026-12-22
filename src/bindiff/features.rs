@@ -12,6 +12,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    ops::Range,
     path::Path,
     time::Instant,
 };
@@ -35,7 +36,13 @@ const MAGIC: &[u8; 8] = b"ZWDFEA01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWDFPT01";
 const FILE_NAME: &str = "diff-features-v1.zwi";
 const PARTIAL_NAME: &str = "diff-features-v1.partial";
+/// Bytes of the features file of one build, written and read back. The
+/// tables grow with the code and data of the image (about twice the size of
+/// the file); an image that needs more is refused with this limit and its
+/// size, as soon as the tables decoded so far show it.
 const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+/// What an error calls the file.
+const WHAT: &str = "the diff features of this image";
 /// Bytes of one function decoded. A larger extent is cut there and flagged.
 pub(crate) const MAX_FUNCTION_BYTES: u64 = 4 * 1024 * 1024;
 /// Bytes decoded for a function whose end the index does not know.
@@ -2480,6 +2487,18 @@ pub(crate) fn build(
     index: &FunctionIndex,
     deadline: Option<Instant>,
 ) -> Result<BuildOutcome> {
+    build_within(root, binary_id, image, index, deadline, MAX_FILE_BYTES)
+}
+
+/// [`build`] with a file of `max_bytes` at most.
+fn build_within(
+    root: &Path,
+    binary_id: &str,
+    image: &Image,
+    index: &FunctionIndex,
+    deadline: Option<Instant>,
+    max_bytes: u64,
+) -> Result<BuildOutcome> {
     let isa = Isa::for_format(&image.info.format, &image.info.architecture)
         .context("the diff has no decoder for this instruction set")?;
     let directory = object_directory(root, binary_id, true)?;
@@ -2511,6 +2530,17 @@ pub(crate) fn build(
             (u64_at(row, 0), (hash != 0).then_some(hash))
         })
         .collect();
+    // What the file takes at least: every function's row, and the tables of
+    // the functions decoded.
+    let ensure_fits = |tables: &Tables| {
+        let bytes = function_count * FUNC_BYTES
+            + tables.strict.len()
+            + tables.loose.len()
+            + tables.references.len()
+            + tables.constants.len();
+        nav_file::ensure_fits(WHAT, bytes as u64, max_bytes)
+    };
+    ensure_fits(&tables)?;
     let mut decoder = FunctionDecoder::new(image, isa);
     while next < function_count {
         let batch_end = (next + BATCH_FUNCTIONS).min(function_count);
@@ -2594,6 +2624,7 @@ pub(crate) fn build(
             coverage.constants += decoded.constants.len();
         }
         next = batch_end;
+        ensure_fits(&tables)?;
         if next < function_count && deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             let header = PartialHeader {
                 profile: FEATURES_PROFILE.to_owned(),
@@ -2605,6 +2636,8 @@ pub(crate) fn build(
             nav_file::write(
                 &directory.join(PARTIAL_NAME),
                 PARTIAL_MAGIC,
+                WHAT,
+                max_bytes,
                 &[
                     &serde_json::to_vec(&header)?,
                     &tables.functions,
@@ -2668,6 +2701,8 @@ pub(crate) fn build(
     nav_file::write(
         &directory.join(FILE_NAME),
         MAGIC,
+        WHAT,
+        max_bytes,
         &[
             &serde_json::to_vec(&header)?,
             &tables.functions,
@@ -2763,6 +2798,32 @@ impl ReadOnly {
             .map(|range| range.1)
             .max()
     }
+}
+
+/// Where in `pointers` (bytes) the list just appended at `start` is read
+/// from. Places that run to the same end hold the same pointers from the
+/// later start on, so a list of a place whose data runs to `run_end` that
+/// ends the last one `stored` for that end is read from there. A table
+/// whose entries only data points to is a place at each of them, and
+/// storing each list apart takes the square of the table.
+fn share_list(
+    pointers: &mut Vec<u8>,
+    start: usize,
+    run_end: Option<u64>,
+    stored: &mut HashMap<u64, Range<usize>>,
+) -> Range<usize> {
+    let list = start..pointers.len();
+    let Some(end) = run_end.filter(|_| !list.is_empty()) else {
+        return list;
+    };
+    if let Some(last) = stored.get(&end)
+        && pointers[last.clone()].ends_with(&pointers[list.clone()])
+    {
+        pointers.truncate(start);
+        return last.end - list.len()..last.end;
+    }
+    stored.insert(end, list.clone());
+    list
 }
 
 /// Where the entries of a jump table at `table` land in the function
@@ -4131,6 +4192,8 @@ fn place_rows(
     };
     let mut pointers: Vec<u8> = Vec::new();
     let mut rows: Vec<((u64, u8, u16), Vec<u8>)> = Vec::new();
+    // The lists already stored, by the end of the data (see `share_list`).
+    let mut stored: HashMap<u64, Range<usize>> = HashMap::new();
     // What the pointers stored in places point to.
     let mut pointees: Vec<u64> = Vec::new();
     // One place: its bytes up to the next place, or the access width,
@@ -4144,7 +4207,9 @@ fn place_rows(
             let code_table_end = in_code.get(&target).copied();
             let writable = thread_local.is_some()
                 || (read_only.end_of(target).is_none() && code_table_end.is_none());
-            let pointer_start = (pointers.len() / 8) as u32;
+            let list_start = pointers.len();
+            // Where the bytes read as plain data end.
+            let mut run_end = None;
             let mut hash = Hash::new(b'P');
             // What a switch says of the table bounds one a running program may
             // write no more than the image does.
@@ -4328,6 +4393,7 @@ fn place_rows(
                     }
                 }
                 hash.u64(length);
+                run_end = Some(end);
                 let mut at = 0;
                 while at < bytes.len() {
                     let slot = target + at as u64;
@@ -4379,8 +4445,9 @@ fn place_rows(
             let mut row = Vec::with_capacity(PLACE_BYTES);
             row.extend_from_slice(&target.to_le_bytes());
             row.extend_from_slice(&content.unwrap_or_else(|| hash.finish()).to_le_bytes());
-            row.extend_from_slice(&pointer_start.to_le_bytes());
-            row.extend_from_slice(&((pointers.len() / 8) as u32 - pointer_start).to_le_bytes());
+            let list = share_list(&mut pointers, list_start, run_end, &mut stored);
+            row.extend_from_slice(&((list.start / 8) as u32).to_le_bytes());
+            row.extend_from_slice(&((list.len() / 8) as u32).to_le_bytes());
             let flags = u32::from(jump.is_some())
                 | u32::from(writable) << 1
                 | u32::from(whole) << 2
@@ -4875,6 +4942,8 @@ mod tests {
         nav_file::write(
             &file,
             MAGIC,
+            WHAT,
+            MAX_FILE_BYTES,
             &[
                 &serde_json::to_vec(&header).unwrap(),
                 &row,
@@ -4895,6 +4964,8 @@ mod tests {
         nav_file::write(
             &file,
             MAGIC,
+            WHAT,
+            MAX_FILE_BYTES,
             &[
                 &serde_json::to_vec(&header).unwrap(),
                 &row,
@@ -4908,6 +4979,159 @@ mod tests {
         .unwrap();
         assert!(load(&root, &binary_id, "x").unwrap().is_absent());
         drop(scratch);
+    }
+
+    /// Where [`self_pointing_table`] puts its code and its table.
+    const TABLE_CODE: u64 = 0x40_1000;
+    const TABLE: u64 = 0x40_2000;
+
+    /// A position-dependent executable without section headers or symbols:
+    /// `lea rax, [table]; ret`, and in a read-only segment a table of
+    /// `entries` addresses, each of the entry after it; the last holds zero.
+    fn self_pointing_table(entries: usize) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 0x2000 + entries * 8];
+        bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        let mut put = |at: usize, value: &[u8]| bytes[at..at + value.len()].copy_from_slice(value);
+        put(16, &2_u16.to_le_bytes()); // ET_EXEC
+        put(18, &62_u16.to_le_bytes()); // EM_X86_64
+        put(20, &1_u32.to_le_bytes());
+        put(24, &TABLE_CODE.to_le_bytes()); // e_entry
+        put(32, &64_u64.to_le_bytes()); // e_phoff
+        put(52, &64_u16.to_le_bytes()); // e_ehsize
+        put(54, &56_u16.to_le_bytes()); // e_phentsize
+        put(56, &2_u16.to_le_bytes()); // e_phnum
+        for (at, flags, offset, address, size) in [
+            (64, 5_u32, 0x1000_u64, TABLE_CODE, 8_u64), // PT_LOAD, R+X
+            (120, 4, 0x2000, TABLE, entries as u64 * 8), // PT_LOAD, R
+        ] {
+            put(at, &1_u32.to_le_bytes());
+            put(at + 4, &flags.to_le_bytes());
+            for (field, value) in [offset, address, address, size, size, 0x1000]
+                .into_iter()
+                .enumerate()
+            {
+                put(at + 8 + field * 8, &value.to_le_bytes());
+            }
+        }
+        // lea rax, [rip + table]; the instruction ends at code + 7.
+        put(0x1000, &[0x48, 0x8d, 0x05]);
+        put(0x1003, &((TABLE - TABLE_CODE - 7) as u32).to_le_bytes());
+        put(0x1007, &[0xc3]);
+        for entry in 0..entries - 1 {
+            put(
+                0x2000 + entry * 8,
+                &(TABLE + (entry as u64 + 1) * 8).to_le_bytes(),
+            );
+        }
+        bytes
+    }
+
+    fn imported(root: &Path, bytes: &[u8]) -> (String, Image, FunctionIndex) {
+        let path = root.join("input.elf");
+        std::fs::write(&path, bytes).unwrap();
+        let store = root.join("store");
+        let input = crate::store::snapshot_input(&path, &store, 1 << 30).unwrap();
+        let image = Image::open(&input.path).unwrap();
+        let index =
+            crate::function_index::build(&store, &input.binary_id, &input.path, &image).unwrap();
+        (input.binary_id, image, index)
+    }
+
+    /// Every entry of the table is a place, which runs to the end of the
+    /// table and holds every pointer after it. The lists are what the image
+    /// holds, and the file is no larger than the table calls for: kept
+    /// apart, 4096 lists of 2048 pointers on average took 64 MiB for these
+    /// 32 KiB, and a 30 MB executable passed the bound a file is read with.
+    #[test]
+    fn places_of_one_table_do_not_store_their_pointers_apart() {
+        const ENTRIES: usize = 4096;
+        let scratch = Scratch::new("diff-features-table");
+        let (binary_id, image, index) = imported(&scratch.work, &self_pointing_table(ENTRIES));
+        let root = scratch.work.join("store");
+        let BuildOutcome::Ready(features) =
+            build_within(&root, &binary_id, &image, &index, None, 1 << 20).unwrap()
+        else {
+            panic!("no deadline was given");
+        };
+        let mut seen = 0;
+        for place in &features.places {
+            let Some(entry) = place
+                .address
+                .checked_sub(TABLE)
+                .map(|offset| offset as usize / 8)
+            else {
+                continue;
+            };
+            let expected: Vec<u64> = (entry + 1..ENTRIES)
+                .map(|next| TABLE + next as u64 * 8)
+                .collect();
+            assert_eq!(features.pointers_of(place), expected, "entry {entry}");
+            seen += 1;
+        }
+        assert_eq!(seen, ENTRIES);
+        let file = object_directory(&root, &binary_id, false)
+            .unwrap()
+            .join(FILE_NAME);
+        // One row of 40 bytes and one pointer per entry, and the header.
+        let bytes = std::fs::metadata(file).unwrap().len();
+        assert!(bytes < ENTRIES as u64 * 48 + 8192, "{bytes} bytes");
+    }
+
+    /// Features above the bound they are read with are refused with the
+    /// bound and their size, before the decode where the function rows alone
+    /// show it, and nothing is stored.
+    #[test]
+    fn features_above_the_read_bound_name_it() {
+        let scratch = Scratch::new("diff-features-bound");
+        let (binary_id, image, index) = imported(&scratch.work, &self_pointing_table(64));
+        let root = scratch.work.join("store");
+        let directory = object_directory(&root, &binary_id, true).unwrap();
+        for max_bytes in [FUNC_BYTES as u64 - 1, 1024] {
+            let error = build_within(&root, &binary_id, &image, &index, None, max_bytes)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                error.contains(&format!("limit of {max_bytes} bytes")),
+                "{error}"
+            );
+            assert!(error.contains("the diff features of this image would take"));
+            assert!(!directory.join(FILE_NAME).exists());
+            assert!(!directory.join(PARTIAL_NAME).exists());
+        }
+    }
+
+    /// Features that were stored whole and then lost their end, or one bit
+    /// in any table, are not served, and the next build replaces them.
+    #[test]
+    fn cut_or_changed_features_are_built_again() {
+        let scratch = Scratch::new("diff-features-cut");
+        let (binary_id, image, index) = imported(&scratch.work, &self_pointing_table(64));
+        let root = scratch.work.join("store");
+        let ready = |outcome| match outcome {
+            BuildOutcome::Ready(features) => features,
+            BuildOutcome::Preparing(_) => panic!("no deadline was given"),
+        };
+        let id = ready(build(&root, &binary_id, &image, &index, None).unwrap()).id;
+        let file = object_directory(&root, &binary_id, false)
+            .unwrap()
+            .join(FILE_NAME);
+        let whole = std::fs::read(&file).unwrap();
+        let load = || load(&root, &binary_id, index.index_id()).unwrap();
+        assert!(!load().is_absent());
+        for length in [0, 12, whole.len() / 2, whole.len() - 1] {
+            std::fs::write(&file, &whole[..length]).unwrap();
+            assert!(load().is_absent(), "cut to {length} bytes");
+        }
+        for at in (0..whole.len()).step_by(97) {
+            let mut changed = whole.clone();
+            changed[at] ^= 1;
+            std::fs::write(&file, changed).unwrap();
+            assert!(load().is_absent(), "changed at {at}");
+        }
+        let again = ready(build(&root, &binary_id, &image, &index, None).unwrap());
+        assert_eq!(again.id, id);
+        assert!(!load().is_absent());
     }
 
     #[cfg(windows)]
@@ -4955,6 +5179,8 @@ mod tests {
         nav_file::write(
             &file,
             MAGIC,
+            WHAT,
+            MAX_FILE_BYTES,
             &[
                 &serde_json::to_vec(&header).unwrap(),
                 &[],
@@ -4995,6 +5221,8 @@ mod tests {
         nav_file::write(
             &partial,
             PARTIAL_MAGIC,
+            WHAT,
+            MAX_FILE_BYTES,
             &[
                 &serde_json::to_vec(&partial_header).unwrap(),
                 &[],
