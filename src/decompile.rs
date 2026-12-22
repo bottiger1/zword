@@ -22,6 +22,7 @@ pub mod ast;
 pub mod atomic;
 #[cfg(test)]
 mod bit_count_text_tests;
+mod block_order;
 pub mod call_results;
 pub mod callee_reads;
 pub mod callees;
@@ -44,6 +45,7 @@ pub mod dce;
 #[cfg(test)]
 mod declaration_order_tests;
 pub mod dom;
+mod early_outs;
 pub mod emit;
 pub mod emit_text;
 #[cfg(test)]
@@ -62,6 +64,8 @@ pub mod home_space;
 pub mod inferred_types;
 pub(crate) mod insert_demand;
 mod joined_tests;
+#[cfg(test)]
+mod layout_tests;
 mod left_over;
 pub mod library_types;
 pub mod limits;

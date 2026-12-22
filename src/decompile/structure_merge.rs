@@ -66,7 +66,7 @@ const MAX_SITES: usize = 4_096;
 
 /// Where a node list stands in the tree: the index of each enclosing node
 /// and which of its lists holds the next step.
-type Path = Vec<(usize, usize)>;
+pub(crate) type Path = Vec<(usize, usize)>;
 
 /// The innermost construct a jump word belongs to: how much of a path leads
 /// into it (0 for the function) and its number.
@@ -300,7 +300,7 @@ fn shared_end(a: &[Node], b: &[Node]) -> Option<(usize, usize)> {
 }
 
 /// Whether a list holds the landing of an indirect jump.
-fn lands(nodes: &[Node]) -> bool {
+pub(crate) fn lands(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
         Node::Landing { .. } => true,
         Node::If { then_, else_, .. } => lands(then_) || lands(else_),
@@ -736,7 +736,7 @@ const MAX_FOLD_ROUNDS: usize = 4;
 
 /// The label control reaches by falling off the end of `list`, when that
 /// is a named label: `next` is the one after the construct holding it.
-fn label_after(
+pub(crate) fn label_after(
     list: &[Node],
     from: usize,
     next: Option<BlockId>,
@@ -798,7 +798,7 @@ fn drop_jumps_to_next(
 }
 
 /// Whether a list prints a statement, a test or a jump.
-fn shown(nodes: &[Node]) -> bool {
+pub(crate) fn shown(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| {
         !matches!(
             node,
@@ -986,7 +986,7 @@ fn arm_jumps(nodes: &[Node], label: BlockId) -> u32 {
 /// Whether `nodes` hold a `break` that only `if` arms hold, or a
 /// `continue` that no loop does (`in_switch`: inside a switch of the
 /// list, where `break` is the switch's own).
-fn captures(nodes: &[Node], in_switch: bool) -> bool {
+pub(crate) fn captures(nodes: &[Node], in_switch: bool) -> bool {
     nodes.iter().any(|node| match node {
         Node::Break { .. } => !in_switch,
         Node::Continue { .. } => true,
@@ -1029,7 +1029,7 @@ fn landing_targets(nodes: &mut [Node], landed: &mut [bool]) {
     }
 }
 
-fn count_gotos(nodes: &mut [Node], count: &mut [u32]) {
+pub(crate) fn count_gotos(nodes: &mut [Node], count: &mut [u32]) {
     for node in nodes.iter_mut() {
         if let Node::Goto { target, .. } = node
             && let Some(slot) = count.get_mut(*target as usize)
@@ -1095,7 +1095,7 @@ fn find_inlinable(
 }
 
 /// Whether a list holds a `goto` to `label`.
-fn jumps_to(nodes: &[Node], label: BlockId) -> bool {
+pub(crate) fn jumps_to(nodes: &[Node], label: BlockId) -> bool {
     nodes.iter().any(|node| match node {
         Node::Goto { target, .. } => *target == label,
         Node::If { then_, else_, .. } => jumps_to(then_, label) || jumps_to(else_, label),
@@ -1112,7 +1112,7 @@ fn jumps_to(nodes: &[Node], label: BlockId) -> bool {
 }
 
 /// Where the `goto` to `label` stands.
-fn find_goto(list: &[Node], path: &mut Path, label: BlockId) -> Option<(Path, usize)> {
+pub(crate) fn find_goto(list: &[Node], path: &mut Path, label: BlockId) -> Option<(Path, usize)> {
     for (index, node) in list.iter().enumerate() {
         if matches!(node, Node::Goto { target, .. } if *target == label) {
             return Some((path.clone(), index));
@@ -1148,10 +1148,10 @@ fn find_goto(list: &[Node], path: &mut Path, label: BlockId) -> Option<(Path, us
 }
 
 /// Deepest list `fold_forward_jumps` rewrites.
-const MAX_FOLD_DEPTH: usize = 64;
+pub(crate) const MAX_FOLD_DEPTH: usize = 64;
 
 /// Mark the targets of every `goto` of the tree.
-fn goto_targets(nodes: &mut [Node], named: &mut [bool]) {
+pub(crate) fn goto_targets(nodes: &mut [Node], named: &mut [bool]) {
     for node in nodes.iter_mut() {
         if let Node::Goto { target, .. } = node
             && let Some(slot) = named.get_mut(*target as usize)
@@ -1292,16 +1292,28 @@ fn list_cost(arms: &Printed, list: &[Node], depth: usize) -> u32 {
                 } else {
                     (joined.else_, joined.then_)
                 };
+                // Beside an arm that leaves, the other one prints without an
+                // `else`.
+                let flat = arms.leaves(then_) || arms.leaves(else_);
+                let (then_, else_) = if arms.leaves(then_) || !flat {
+                    (then_, else_)
+                } else {
+                    (else_, then_)
+                };
                 let first = of(then_);
                 match of(else_) {
                     0 if first <= 1 => 1,
                     0 => 2 + first,
+                    second if flat && first <= 1 => 1 + second,
+                    second if flat => 2 + first + second,
                     // `} else if (c) {`.
                     second if lone_if(else_) => 1 + first + second.max(3),
                     second => 3 + first + second,
                 }
             }
             Node::Stmt(Stmt::Effect { value, .. }) => u32::from(!(arms.silent)(*value)),
+            // `return value;`.
+            Node::Stmt(Stmt::Copy { .. }) if returns(arms, &list[index..]) => 0,
             Node::While { prelude, body, .. } => 2 + of(prelude) + of(body),
             Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
                 2 + of(body)
@@ -1316,10 +1328,26 @@ fn list_cost(arms: &Printed, list: &[Node], depth: usize) -> u32 {
     lines
 }
 
+/// Whether a list does nothing but leave the function, with values it
+/// copies.
+fn returns(arms: &Printed, list: &[Node]) -> bool {
+    list.iter()
+        .find(|node| match node {
+            Node::Stmt(Stmt::Copy { .. }) => false,
+            Node::Stmt(statement) => !arms.silent(statement),
+            node => cost_of(node) > 0,
+        })
+        .is_some_and(|node| matches!(node, Node::Exit { .. }))
+}
+
 /// How deep the constructs of a tree nest.
 pub(crate) fn nesting(nodes: &[Node]) -> usize {
     let of = |lists: &[&[Node]]| lists.iter().map(|list| nesting(list)).max();
     let inner = nodes.iter().filter_map(|node| match node {
+        // `else if` stands no deeper than its `if`.
+        Node::If { then_, else_, .. } if lone_if(else_) => {
+            Some(nesting(then_).max(nesting(else_).saturating_sub(1)))
+        }
         Node::If { then_, else_, .. } => of(&[then_, else_]),
         Node::While { prelude, body, .. } => of(&[prelude, body]),
         Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => of(&[body]),
@@ -1334,7 +1362,7 @@ pub(crate) fn nesting(nodes: &[Node]) -> usize {
 }
 
 /// Whether an `if` is all a list prints.
-fn lone_if(list: &[Node]) -> bool {
+pub(super) fn lone_if(list: &[Node]) -> bool {
     let mut shown = list.iter().filter(|node| cost_of(node) > 0);
     matches!((shown.next(), shown.next()), (Some(Node::If { .. }), None))
 }
@@ -1781,7 +1809,7 @@ fn inside(inner: &Site, outer: &Site) -> bool {
     }
 }
 
-fn list_at<'a>(nodes: &'a [Node], path: &[(usize, usize)]) -> &'a [Node] {
+pub(crate) fn list_at<'a>(nodes: &'a [Node], path: &[(usize, usize)]) -> &'a [Node] {
     let mut list = nodes;
     for &(index, slot) in path {
         list = match &list[index] {
@@ -1810,7 +1838,10 @@ fn list_at<'a>(nodes: &'a [Node], path: &[(usize, usize)]) -> &'a [Node] {
     list
 }
 
-fn list_at_mut<'a>(nodes: &'a mut Vec<Node>, path: &[(usize, usize)]) -> &'a mut Vec<Node> {
+pub(crate) fn list_at_mut<'a>(
+    nodes: &'a mut Vec<Node>,
+    path: &[(usize, usize)],
+) -> &'a mut Vec<Node> {
     let mut list = nodes;
     for &(index, slot) in path {
         list = match &mut list[index] {
@@ -1901,7 +1932,7 @@ fn strip_unused_labels(list: &mut Vec<Node>, label_used: &[bool], copied: &[bool
     });
 }
 
-fn for_each_list(node: &mut Node, mut visit: impl FnMut(usize, &mut Vec<Node>)) {
+pub(crate) fn for_each_list(node: &mut Node, mut visit: impl FnMut(usize, &mut Vec<Node>)) {
     match node {
         Node::If { then_, else_, .. } => {
             visit(0, then_);
@@ -1949,7 +1980,7 @@ pub(crate) fn never_falls_through(nodes: &[Node]) -> bool {
 
 /// The same where a `break` or `continue` at the end counts too: control
 /// goes where that leads, not off the end.
-fn leaves(nodes: &[Node]) -> bool {
+pub(crate) fn leaves(nodes: &[Node]) -> bool {
     let last = nodes
         .iter()
         .rfind(|node| !matches!(node, Node::Stmt(Stmt::MemJoin { .. })));
@@ -1971,7 +2002,7 @@ fn breaks(nodes: &[Node]) -> bool {
 
 /// Whether a list holds a `break` or `continue` that leaves it (`breaks`,
 /// `continues`: such a jump at the top of the list would).
-fn escapes(nodes: &[Node], breaks: bool, continues: bool) -> bool {
+pub(crate) fn escapes(nodes: &[Node], breaks: bool, continues: bool) -> bool {
     nodes.iter().any(|node| match node {
         Node::Break { .. } => breaks,
         Node::Continue { .. } => continues,

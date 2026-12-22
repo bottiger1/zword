@@ -7949,12 +7949,10 @@ pub fn build_declared(
 /// the round before reached only by a `goto` copied again.
 const MAX_SHARING_ROUNDS: usize = 3;
 
-/// Whether text shortened by `saved` lines, with `added` more `goto`s
-/// (fewer where negative), is kept over the plain text: it saves more lines
-/// than it adds `goto`s and at least one, or it removes `goto`s and prints
-/// no more lines.
+/// Whether text shortened by `saved` lines, with `added` more [`jump_cost`]
+/// (less where negative), is kept over the plain text.
 pub(crate) fn shortening_pays(saved: i64, added: i64) -> bool {
-    saved > added.max(0) || (added < 0 && saved >= 0)
+    saved > added
 }
 
 /// The tree with a short tail left where every path from a branch meets
@@ -7997,14 +7995,17 @@ fn build_inner(
     let Ok((tree, _)) = layout(true)(extended, &unshared, &mut false) else {
         return Ok(plain);
     };
-    let tree = finish(function, tree, structured);
+    let tree = finish(function, calls, tree, structured);
     // Cleanup-chain merges and inverted tails stay only where the finished
     // text is shorter, by more lines than they add jumps: either
     // can keep a later pass from joining arms (`or_chains`) or folding a
     // jump that the copies let it join or fold.
     let lines = |tree: &Tree| i64::from(text_cost(function, calls, tree));
-    let added = i64::from(tree.stats.gotos) - i64::from(plain.stats.gotos);
-    if shortening_pays(lines(&plain) - lines(&tree), added) {
+    let added = i64::from(jump_cost(&tree)) - i64::from(jump_cost(&plain));
+    // The estimate may miss by a few lines in a hundred; the printer then
+    // compares the texts themselves.
+    let saved = lines(&plain) - lines(&tree) + lines(&plain) / 8;
+    if shortening_pays(saved, added) {
         let mut tree = tree;
         tree.unshortened = Some(Box::new(plain));
         Ok(tree)
@@ -8055,36 +8056,40 @@ fn choose_layout(
     layout: impl Fn(bool, &[bool], &mut bool) -> Result<(Tree, Vec<bool>), EmitError>,
 ) -> Result<(Tree, (bool, Vec<bool>)), EmitError> {
     let mut fired = false;
-    let cost = |tree: &Tree| text_cost(function, calls, tree);
+    let finished = |tree: Tree| finish(function, calls, tree, structured);
     let joined = layout(true, &[], &mut fired);
-    let (base, extended) = if !fired && joined.is_ok() {
-        (joined, true)
-    } else {
-        let copied = layout(false, &[], &mut fired);
-        match (joined, copied) {
-            // Fewer jumps, or as many and a shorter text.
-            (Ok(joined), Ok(copied))
-                if copied.0.stats.gotos < joined.0.stats.gotos
-                    || (structured
-                        && copied.0.stats.gotos == joined.0.stats.gotos
-                        && cost(&copied.0) < cost(&joined.0)) =>
-            {
-                (Ok(copied), false)
+    if !fired && joined.is_ok() {
+        let (base, copies) = joined?;
+        return Ok(shared_layout(
+            function, calls, structured, true, base, copies, layout,
+        ));
+    }
+    let copied = layout(false, &[], &mut fired);
+    let ((base, copies), extended) = match (joined, copied) {
+        // The layouts are compared as they print, once finished: the text
+        // cheaper to read, or without the readable-structure layer the one
+        // with fewer jumps.
+        (Ok(joined), Ok(copied)) if structured => {
+            let cost = |tree: &Tree| ranked(function, calls, &finished(tree.clone()));
+            if cost(&copied.0) < cost(&joined.0) {
+                (copied, false)
+            } else {
+                (joined, true)
             }
-            (Ok(joined), _) => (Ok(joined), true),
-            (Err(_), copied) => (copied, false),
         }
+        (Ok(joined), Ok(copied)) if copied.0.stats.gotos < joined.0.stats.gotos => (copied, false),
+        (Ok(joined), _) => (joined, true),
+        (Err(_), copied) => (copied?, false),
     };
-    let (base, copies) = base?;
-    let (tree, unshared) = if !structured || !copies.contains(&true) {
-        (base, Vec::new())
-    } else {
-        shared_layout(base, copies, cost, |unshared| {
-            layout(extended, unshared, &mut false)
-        })
-    };
-    Ok((finish(function, tree, structured), (extended, unshared)))
+    Ok(shared_layout(
+        function, calls, structured, extended, base, copies, layout,
+    ))
 }
+
+/// Lines a jump up the text counts as, besides its own.
+const BACKWARD_COST: u32 = 2;
+/// The same for a jump into an `if`, loop or `switch`.
+const INWARD_COST: u32 = 3;
 
 /// The chosen layout with the forward jumps the readable-structure layer
 /// turns into `if`/`else` across the end of a list or into `break`s
@@ -8098,32 +8103,115 @@ fn choose_layout(
 /// looks for those loops' `break`s. Proven chains of equality tests on one
 /// value then become `switch`es (`switch_chains`), after which a `break`
 /// in their arms belongs to the `switch`.
-fn finish(function: &Function, mut tree: Tree, structured: bool) -> Tree {
-    if structured {
-        let kept = indirect_targets(function);
+///
+/// Code is also put behind the jumps to it (`block_order`); of the two
+/// trees the one with fewer lines and jumps, jumps up the text counted
+/// more, is kept.
+fn finish(function: &Function, calls: &CallTable, mut tree: Tree, structured: bool) -> Tree {
+    if !structured {
+        return finish_in_order(function, calls, tree, false);
+    }
+    let kept = indirect_targets(function);
+    let fold = |tree: &mut Tree| {
         let folded = super::structure_merge::fold_forward_jumps(
             &mut tree.nodes,
             &mut tree.label_used,
             &kept,
             true,
         );
+        tree.stats.gotos = tree.stats.gotos.saturating_sub(folded);
+    };
+    fold(&mut tree);
+    let mut ordered = tree.clone();
+    if !super::block_order::ordered(&mut ordered.nodes, &mut ordered.label_used, &kept) {
+        return finish_in_order(function, calls, tree, true);
+    }
+    ordered.stats.gotos = super::block_order::gotos(&ordered.nodes);
+    fold(&mut ordered);
+    super::block_order::unname(&mut ordered.nodes, &mut ordered.label_used, &kept);
+    let tree = finish_in_order(function, calls, tree, true);
+    let ordered = finish_in_order(function, calls, ordered, true);
+    if super::block_order::jumps_hold(&ordered.nodes)
+        && deep_cost(function, calls, &ordered) < deep_cost(function, calls, &tree)
+    {
+        ordered
+    } else {
+        tree
+    }
+}
+
+/// What a text costs its reader, about: its lines and its jumps
+/// ([`jump_cost`]), those into a construct counted more.
+fn reading_cost(function: &Function, calls: &CallTable, tree: &Tree) -> u32 {
+    text_cost(function, calls, tree)
+        + jump_cost(tree)
+        + INWARD_COST * super::block_order::inward(&tree.nodes)
+}
+
+/// [`reading_cost`], then the tests printed the other way round than the
+/// branch stands.
+fn ranked(function: &Function, calls: &CallTable, tree: &Tree) -> (u32, u32) {
+    (
+        reading_cost(function, calls, tree),
+        super::block_order::negations(&tree.nodes),
+    )
+}
+
+/// [`reading_cost`] and the lines nested deep, for two texts of one
+/// layout. (Code copied to stand less deep is no easier to read.)
+fn deep_cost(function: &Function, calls: &CallTable, tree: &Tree) -> u32 {
+    reading_cost(function, calls, tree) + super::early_outs::deep(&tree.nodes)
+}
+
+/// The jumps of a text, those up the text counted more.
+pub(super) fn jump_cost(tree: &Tree) -> u32 {
+    super::block_order::gotos(&tree.nodes)
+        + BACKWARD_COST * super::block_order::backward(&tree.nodes)
+}
+
+fn finish_in_order(
+    function: &Function,
+    calls: &CallTable,
+    mut tree: Tree,
+    structured: bool,
+) -> Tree {
+    if structured {
+        let kept = indirect_targets(function);
         let broken = super::structure_merge::break_forward_jumps(
             &mut tree.nodes,
             &mut tree.label_used,
             &kept,
         );
-        tree.stats.gotos = tree.stats.gotos.saturating_sub(folded + broken);
+        tree.stats.gotos = tree.stats.gotos.saturating_sub(broken);
     }
     if structured {
         let kept = indirect_targets(function);
         let joined = super::or_chains::joined(&mut tree.nodes, &mut tree.label_used, &kept);
         let exits = super::exit_jumps::exits(&mut tree.nodes, &mut tree.label_used, &kept);
         tree.stats.gotos = tree.stats.gotos.saturating_sub(joined + exits);
+        let silent = |value| left_out_call(function, calls, value);
+        super::block_order::arms_swapped(&mut tree.nodes, &tree.label_used, &silent, 0);
     }
     super::loop_tests::tested(&mut tree.nodes, &tree.label_used);
     if structured {
         tree.stats.chain_switches =
             super::switch_chains::switches(function, &mut tree.nodes, &tree.label_used);
+        let silent = |value| left_out_call(function, calls, value);
+        let mut flat = tree.clone();
+        if super::early_outs::flatten(
+            &mut flat.nodes,
+            &mut flat.label_used,
+            &silent,
+            &flat.for_loops,
+        ) {
+            super::loop_tests::tested(&mut flat.nodes, &flat.label_used);
+            flat.stats.gotos = super::block_order::gotos(&flat.nodes);
+            if super::block_order::jumps_hold(&flat.nodes)
+                && deep_cost(function, calls, &flat) < deep_cost(function, calls, &tree)
+            {
+                tree = flat;
+            }
+        }
     }
     let made = std::mem::take(&mut tree.goto_records);
     tree.goto_causes = kept_causes(&tree.nodes, made);
@@ -8144,49 +8232,50 @@ fn indirect_targets(function: &Function) -> Vec<bool> {
     kept
 }
 
-/// The tree with the tails `base` copies (other than bare exits) laid out
-/// once each, where their paths meet, when that makes fewer lines and
-/// `goto`s; otherwise `base`. A tail the shared layout reaches only by
-/// a `goto` is copied again and the tree is made once more: copies are
-/// exact C, and a join the structure can only reach by jumping is no
-/// likelier to be the source than the copies.
+/// `base` finished, or the tree with the tails it copies (other than bare
+/// exits) laid out once each, where their paths meet, when that is cheaper
+/// to read ([`reading_cost`]); with how to make the tree again. The tails
+/// the shared layout reaches only by a `goto` are copied again and the
+/// tree is made once more; the cheapest tree is kept.
 fn shared_layout(
+    function: &Function,
+    calls: &CallTable,
+    structured: bool,
+    extended: bool,
     base: Tree,
     mut unshared: Vec<bool>,
-    cost: impl Fn(&Tree) -> u32,
-    layout: impl Fn(&[bool]) -> Result<(Tree, Vec<bool>), EmitError>,
-) -> (Tree, Vec<bool>) {
-    let lines = cost(&base);
+    layout: impl Fn(bool, &[bool], &mut bool) -> Result<(Tree, Vec<bool>), EmitError>,
+) -> (Tree, (bool, Vec<bool>)) {
+    let mut best = finish(function, calls, base, structured);
+    let mut made = Vec::new();
+    if !structured || !unshared.contains(&true) {
+        return (best, (extended, made));
+    }
+    let mut lowest = ranked(function, calls, &best);
     for _ in 0..MAX_SHARING_ROUNDS {
-        let Ok((tree, _)) = layout(&unshared) else {
+        let Ok((tree, _)) = layout(extended, &unshared, &mut false) else {
             break;
         };
-        let mut jumped = false;
-        for (block, flag) in unshared.iter_mut().enumerate() {
-            if *flag && tree.label_used.get(block).copied().unwrap_or(false) {
-                *flag = false;
-                jumped = true;
-            }
+        let mut jumped = unshared.clone();
+        for (block, flag) in jumped.iter_mut().enumerate() {
+            *flag &= tree.label_used.get(block).copied().unwrap_or(false);
         }
-        if !jumped {
-            // Fewer lines and no more `goto`s, or lines and `goto`s
-            // together fewer without deeper nesting.
-            let shared = cost(&tree);
-            let (now, before) = (tree.stats.gotos, base.stats.gotos);
-            if (now <= before && shared < lines)
-                || (shared + now < lines + before
-                    && super::structure_merge::nesting(&tree.nodes)
-                        <= super::structure_merge::nesting(&base.nodes))
-            {
-                return (tree, unshared);
-            }
+        let tree = finish(function, calls, tree, true);
+        let cost = ranked(function, calls, &tree);
+        if cost < lowest {
+            (best, lowest, made) = (tree, cost, unshared.clone());
+        }
+        if !jumped.contains(&true) {
             break;
+        }
+        for (flag, jumped) in unshared.iter_mut().zip(jumped) {
+            *flag &= !jumped;
         }
         if !unshared.contains(&true) {
             break;
         }
     }
-    (base, Vec::new())
+    (best, (extended, made))
 }
 
 /// What every layout of one function shares: the graph, the plan of each
@@ -8431,6 +8520,14 @@ fn build_layout(
     let mut label_used = builder.label_used;
     let mut stats = builder.stats;
     let mut goto_causes = builder.goto_causes;
+    if structured {
+        let settled = super::block_order::settled(function, &graph.dom);
+        let dropped = super::block_order::undecided(&mut nodes, &settled, &label_used);
+        if dropped > 0 {
+            super::block_order::unname(&mut nodes, &mut label_used, &indirect_targets(function));
+            stats.gotos = stats.gotos.saturating_sub(dropped);
+        }
+    }
     let silent = |value: ValueId| left_out_call(function, calls, value);
     let folds = |statement: &Stmt| may_fold(function, statement);
     let mut chains = super::structure_merge::Chains::new(&silent, &folds);

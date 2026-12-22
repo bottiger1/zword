@@ -8991,15 +8991,15 @@ fn emit_with(
         return Ok(shortened);
     };
     // A tail printed once, or a cleanup chain behind one label, stays only
-    // where the finished text is shorter by more lines than it adds
-    // `goto`s, or has fewer `goto`s and no more lines
-    // (`emit::shortening_pays`): tests the printer joins (`a || b`, `a && b`) can
+    // where the finished text is shorter by more lines than its jumps and
+    // depth cost (`emit::shortening_pays`): tests the printer joins (`a || b`, `a && b`) can
     // make the copies print shorter than the tree suggests.
     let Ok(plain) = render(*plain) else {
         return Ok(shortened);
     };
     let lines = |emitted: &Emitted| emitted.decompilation.lines.len() as i64;
-    let added = i64::from(shortened.0.tree.stats.gotos) - i64::from(plain.0.tree.stats.gotos);
+    let added =
+        i64::from(emit::jump_cost(&shortened.0.tree)) - i64::from(emit::jump_cost(&plain.0.tree));
     if super::emit::shortening_pays(lines(&plain.0) - lines(&shortened.0), added) {
         Ok(shortened)
     } else {
@@ -9865,7 +9865,7 @@ mod tests {
         assert!(!shortening_pays(2, 2));
         assert!(!shortening_pays(1, 2));
         assert!(!shortening_pays(0, 0));
-        // Fewer gotos and no more lines: kept.
+        // Cheaper jumps for as many lines: kept.
         assert!(shortening_pays(0, -1));
         assert!(!shortening_pays(-1, -1));
     }

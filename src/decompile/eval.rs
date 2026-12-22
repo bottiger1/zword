@@ -5071,9 +5071,20 @@ struct Compiled<'a> {
 
 const PATCH: usize = usize::MAX;
 
-/// Loops being compiled: where `continue` goes, when the loop allows it,
-/// and the jumps of its `break` statements.
-type OpenLoops = Vec<(Option<usize>, Vec<usize>)>;
+/// Loops being compiled: where `continue` goes, and the jumps of its
+/// `break` statements.
+type OpenLoops = Vec<(Top, Vec<usize>)>;
+
+/// Where `continue` goes.
+#[derive(Clone)]
+enum Top {
+    /// To a step already compiled.
+    At(usize),
+    /// To the test of a `do`/`while`, which comes later: the jumps there.
+    Later(std::rc::Rc<std::cell::RefCell<Vec<usize>>>),
+    /// The construct takes none.
+    None,
+}
 
 fn patch(compiled: &mut Compiled<'_>, at: usize) {
     let here = compiled.steps.len();
@@ -5141,7 +5152,7 @@ fn compile<'a>(
                     when: false,
                     target: PATCH,
                 });
-                loops.push((Some(top), Vec::new()));
+                loops.push((Top::At(top), Vec::new()));
                 compile(body, compiled, loops)?;
                 compiled.steps.push(Step::Jump(top));
                 patch(compiled, test);
@@ -5149,8 +5160,12 @@ fn compile<'a>(
             }
             Node::DoWhile { body, cond, .. } => {
                 let top = compiled.steps.len();
-                loops.push((None, Vec::new()));
+                let later = std::rc::Rc::default();
+                loops.push((Top::Later(std::rc::Rc::clone(&later)), Vec::new()));
                 compile(body, compiled, loops)?;
+                for at in later.take() {
+                    patch(compiled, at);
+                }
                 compiled.steps.push(Step::Branch {
                     cond: *cond,
                     when: true,
@@ -5160,7 +5175,7 @@ fn compile<'a>(
             }
             Node::Loop { body, .. } => {
                 let top = compiled.steps.len();
-                loops.push((Some(top), Vec::new()));
+                loops.push((Top::At(top), Vec::new()));
                 compile(body, compiled, loops)?;
                 compiled.steps.push(Step::Jump(top));
                 close_loop(compiled, loops);
@@ -5168,7 +5183,7 @@ fn compile<'a>(
             // `do { body } while (0);`: `break` leaves it, and `continue`
             // (which would go to its test) is not printed in one.
             Node::Once { body } => {
-                loops.push((None, Vec::new()));
+                loops.push((Top::None, Vec::new()));
                 compile(body, compiled, loops)?;
                 close_loop(compiled, loops);
             }
@@ -5181,7 +5196,11 @@ fn compile<'a>(
                 }
             }
             Node::Continue { .. } => match loops.last() {
-                Some((Some(top), _)) => compiled.steps.push(Step::Jump(*top)),
+                Some((Top::At(top), _)) => compiled.steps.push(Step::Jump(*top)),
+                Some((Top::Later(later), _)) => {
+                    later.borrow_mut().push(compiled.steps.len());
+                    compiled.steps.push(Step::Jump(PATCH));
+                }
                 _ => return invalid("continue outside a loop that allows it"),
             },
             Node::Goto { target, .. } => compiled.steps.push(Step::Goto(*target)),
@@ -5201,7 +5220,7 @@ fn compile<'a>(
                     table: Vec::new(),
                     default: PATCH,
                 });
-                let inherited = loops.last().and_then(|(top, _)| *top);
+                let inherited = loops.last().map_or(Top::None, |(top, _)| top.clone());
                 loops.push((inherited, Vec::new()));
                 let mut table = Vec::new();
                 for case in cases {
