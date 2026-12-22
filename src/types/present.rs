@@ -719,6 +719,11 @@ const KEPT_OVER_CALL: &str = "a returned float is not the result of the call bef
 const VOID_RESULT: &str = "a value is taken from a call of a function that returns none: its \
      caller may keep one in RAX over the call";
 
+/// What a call of a function that returns a `float` or `double` is not
+/// shown to leave in RAX.
+const RAX_KEPT: &str = "an integer is taken from a call of a function that returns a float: its \
+     caller may keep one in RAX over the call";
+
 /// Where the frame slot the text calls `local_<hex>` or `home_<hex>` lies.
 fn slot_offset(name: &str) -> Option<i64> {
     let (hex, above) = match name.strip_prefix("home_") {
@@ -1164,8 +1169,16 @@ pub(crate) fn apply(
                 && line.text.trim_end().ends_with(") {")
         };
         let whole = if function.is_empty() { lines } else { function };
-        if whole.iter().find(own).is_some_and(returns_nothing)
-            || whole.iter().any(|line| returns_no_float(&line.text, size))
+        let header = whole.iter().find(own);
+        // `auto f(...)` returns what the call it ends in does.
+        let forwards = header.is_some_and(|line| {
+            operand::code(&line.text).is_some_and(|code| code.trim_start().starts_with("auto "))
+        });
+        if header.is_some_and(returns_nothing)
+            || whole.iter().any(|line| {
+                returns_no_float(&line.text, size)
+                    && !(forwards && context.returns_float_call(line, size))
+            })
         {
             context.unproven.set(Some(NO_FLOAT_SHOWN));
         }
@@ -4521,6 +4534,17 @@ impl Context<'_> {
                         edit(end, end, close.to_owned()),
                     ]
                 };
+                let bits = format!("__{scalar}_bits(");
+                if let Some(inner) = low_lane(&code, at, end, &bits, size) {
+                    surround(
+                        edits,
+                        vec![
+                            edit(notes, inner.0, String::new()),
+                            edit(inner.1, end, String::new()),
+                        ],
+                    );
+                    continue;
+                }
                 let added = match kind {
                     Kind::Integer => {
                         if let Some(member) = self.float_member(&code, expression, at, size) {
@@ -4575,6 +4599,23 @@ impl Context<'_> {
             })
     }
 
+    /// Whether `line` returns a call that gives a float of `size` bytes in
+    /// XMM0 as its whole value.
+    fn returns_float_call(&self, line: &SourceLine, size: u64) -> bool {
+        let Some(code) = operand::code(&line.text) else {
+            return false;
+        };
+        let Some(at) = return_keyword(&code).map(|keyword| keyword + "return ".len()) else {
+            return false;
+        };
+        let Some(semi) = code[at.min(code.len())..].find(';').map(|semi| at + semi) else {
+            return false;
+        };
+        let at = at + (code[at..semi].len() - code[at..semi].trim_start().len());
+        let end = at + code[at..semi].trim_end().len();
+        at < end && self.is_call(line, &code, at, end) && self.sets_xmm0(line, (at, end), size)
+    }
+
     /// Whether XMM0 after the call that is all of `at..end` of `line` holds
     /// what the callee returned in its low `size` bytes. A compiler that
     /// knows its callee keeps values in registers the callee leaves alone
@@ -4604,8 +4645,8 @@ impl Context<'_> {
         }
     }
 
-    /// Note where `line` uses what a call of a function that returns `void`
-    /// left in RAX ([`Applied::unproven`]): GCC keeps a value there over a
+    /// Note where `line` uses what a call of a function that returns `void`,
+    /// or a float in XMM0, left in RAX ([`Applied::unproven`]): GCC keeps a value there over a
     /// call it knows leaves RAX alone, as [`Self::sets_xmm0`] says of XMM0.
     /// `returns`: the function shown returns a value.
     fn void_result(&self, line: &SourceLine, returns: bool) {
@@ -4615,18 +4656,29 @@ impl Context<'_> {
                 continue;
             };
             let open = start + usize::from(token.len);
-            if !line.text[open..].starts_with('(')
-                || self
-                    .callee_signature(address)
-                    .is_none_or(|signature| signature.ret.is_some())
-            {
+            if !line.text[open..].starts_with('(') {
+                continue;
+            }
+            let Some(signature) = self.callee_signature(address) else {
+                continue;
+            };
+            let float = self.float_result(&signature).is_some();
+            if signature.ret.is_some() && !float || self.is_library_copy(address, &signature) {
                 continue;
             }
             let Some(code) = operand::code(&line.text) else {
                 continue;
             };
             let before = code[..start].trim_end();
-            let used = if before.ends_with("return") {
+            let used = if float {
+                before.ends_with("_t)")
+                    || before.ends_with("_t*)")
+                    || before
+                        .strip_suffix('=')
+                        .and_then(|target| target.split_whitespace().next_back())
+                        .and_then(|name| self.spellings.get(name.trim_start_matches('*')))
+                        .is_some_and(|spelling| value::spelled(spelling) == Kind::Integer)
+            } else if before.ends_with("return") {
                 returns
             } else {
                 before.ends_with([
@@ -4636,9 +4688,24 @@ impl Context<'_> {
                     || before.ends_with("_t)")
             };
             if used && self.unproven.get().is_none() {
-                self.unproven.set(Some(VOID_RESULT));
+                self.unproven
+                    .set(Some(if float { RAX_KEPT } else { VOID_RESULT }));
             }
         }
+    }
+
+    /// Whether `address` is a copy or fill function of the C library that a
+    /// PDB says no more of than `void memcpy(void)`, its form for a routine
+    /// in assembly: C has it return its destination.
+    fn is_library_copy(&self, address: u64, signature: &Signature) -> bool {
+        signature.ret.is_none()
+            && signature.params.is_empty()
+            && self
+                .set
+                .function_name(address)
+                .map(str::to_owned)
+                .or_else(|| self.function_name(address))
+                .is_some_and(|name| ["memcpy", "memmove", "memset"].contains(&name.as_str()))
     }
 
     /// Whether `at..end` of the line is a call of a function, whose own
@@ -10784,6 +10851,10 @@ mod tests {
                 "sub_3000(__double_from_bits((uint64_t)((uint128_t)v1 ^ (uint128_t)g_2030)));",
             ),
             (
+                "sub_3000(/*double*/ __double_bits(v2 + 1.0 /* 0x2040 */), 3);",
+                "sub_3000(v2 + 1.0 /* 0x2040 */, 3);",
+            ),
+            (
                 "if (rsi == 0) return sub_2800(/*float*/ *(uint32_t*)(rdi + 0x28));",
                 "if (n == 0) return cnt(s->f);",
             ),
@@ -10803,7 +10874,7 @@ mod tests {
 
     /// `int t = s->idx; s->k = t; note(3); return t;`: the same in RAX.
     #[test]
-    fn a_void_call_gives_no_value() {
+    fn a_void_or_float_call_gives_no_integer() {
         for body in [
             "    return sub_2700(3);",
             "    v1 = sub_2700(3);",
@@ -10827,6 +10898,32 @@ mod tests {
         }
         let (_, unproven) = returned_as("void", &["    return sub_2700(3); /* tail call */"]);
         assert_eq!(unproven, None);
+        // Written in assembly, with no type in the debug information.
+        for (prototype, expected) in [
+            ("void memcpy(void)", None),
+            ("void copy(void)", Some(VOID_RESULT)),
+        ] {
+            let (_, unproven) = rec_texts(
+                &[("0x1000", "int own(struct rec *s)"), ("0x2700", prototype)],
+                &[
+                    "uint64_t sub_1000(uint64_t rdi) {",
+                    "    uint64_t v1 = sub_2700(rdi, 3, 1) /* arguments inferred */;",
+                    "    return v1;",
+                    "}",
+                ],
+            );
+            assert_eq!(unproven, expected, "{prototype}");
+        }
+        // `double get(struct rec *s)` returns in XMM0, not in RAX.
+        for (body, expected) in [
+            ("    v1 = sub_2000(rsi);", Some(RAX_KEPT)),
+            ("    v1 = *(uint64_t*)sub_2000(rsi);", Some(RAX_KEPT)),
+            ("    d1 = sub_2000(rsi);", None),
+            ("    sub_2000(rsi);", None),
+        ] {
+            let (_, unproven) = returned_as("int", &["    uint64_t v1;", "    double d1;", body]);
+            assert_eq!(unproven, expected, "{body}");
+        }
     }
 
     /// Also where the header stays as it is stored, since the prototype has
@@ -10861,6 +10958,12 @@ mod tests {
             assert_eq!(own("double", rax, body), Some(NO_FLOAT_SHOWN), "{body:?}");
             assert_eq!(own("long", rax, body), None, "{body:?}");
         }
+        // Its result is that of the call it ends in.
+        let auto = "/*?*/ auto sub_1000(uint64_t rdi) {";
+        let tail = "    return /*?*/ sub_2000(rdi) /* arguments inferred */; /* tail call */";
+        assert_eq!(own("double", auto, &[tail]), None);
+        assert_eq!(own("float", auto, &[tail]), Some(NO_FLOAT_SHOWN));
+        assert_eq!(own("double", rax, &[tail]), Some(NO_FLOAT_SHOWN));
         let nothing = "/*?*/ void sub_1000(uint64_t rdi) {";
         assert_eq!(
             own("float", nothing, &["    sub_9000(rdi);"]),
