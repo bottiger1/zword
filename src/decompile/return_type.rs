@@ -121,6 +121,7 @@ pub(crate) fn registered_void(
         })
         && !callees
             .prototype(&Callee::Address(function.entry))
+            .and_then(super::calls::Prototype::of_integers)
             .is_some_and(|prototype| !prototype.from_itanium_symbol())
 }
 
@@ -246,6 +247,7 @@ pub(crate) fn classify(
     if !only_tail_calls
         && callees
             .prototype(&Callee::Address(function.entry))
+            .and_then(super::calls::Prototype::of_integers)
             .is_some_and(|prototype| !prototype.from_itanium_symbol())
     {
         return Some(Claim::proven());
