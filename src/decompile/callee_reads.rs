@@ -115,6 +115,12 @@ pub struct BodyReads {
     /// does not know, which may load any stack argument the body's caller
     /// wrote (the reads above are a lower bound there).
     pub unknown_exit: bool,
+    /// Whether the code found is not all the body has or leads to: the
+    /// traversal did not find the whole function, or a jump through a
+    /// pointer goes to a place not known (a switch not resolved, a tail
+    /// call through a pointer). What was found read is less than what may
+    /// be.
+    pub unfollowed: bool,
     /// Registers that reach an exit to a destination the body does not
     /// know (a jump through a pointer) still holding their entry value:
     /// that destination may read them as arguments.
@@ -221,7 +227,8 @@ pub struct FloatResults {
 /// XMM N is bit `FLOAT_READS_SHIFT + N`, set when the body reads that
 /// register's entry value as a number (`float_reads`): XMM0 to XMM7 under
 /// System V, XMM0 to XMM3 (the argument registers) under Microsoft x64.
-/// Floating-point registers are not followed into forwarded functions.
+/// One handed on to a function of the image is read when that function
+/// reads it ([`BodyReads::moved`], by the same bits).
 pub const FLOAT_READS_SHIFT: u32 = 16;
 /// The bit of [`BodyReads::direct`] for XMM0 read as a double: XMM N (N
 /// below 4) is bit `FLOAT_DOUBLE_SHIFT + N`, set when its bit at
@@ -1593,6 +1600,85 @@ fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32, [u
     ((loaded & !stored) | fresh, stored, wide)
 }
 
+/// Adds to `reads` the stack parameters that vector instructions read whose
+/// memory operand the built function has no load for (`comisd xmm0, [rsp +
+/// 0x30]`: the build lifts no floating-point arithmetic). As for a load, a
+/// slot the function also stores to is left out.
+fn unlifted_stack_reads(
+    reads: &mut BodyReads,
+    build: &ssa_build::Build,
+    convention: CallConvention,
+    vector_reads: &[super::register_flow::VectorRead],
+) {
+    let function = &build.function;
+    let (Some(bindings), Some(base), Some(root)) = (
+        &build.bindings,
+        incoming_stack_base(convention),
+        stack_pointer(convention),
+    ) else {
+        return;
+    };
+    let register = |name: &str| {
+        function
+            .vars
+            .iter()
+            .position(|var| matches!(&var.variable, Variable::Register { root } if root == name))
+    };
+    let Some(sp) = register(root) else {
+        return;
+    };
+    let offsets = entry_offsets(function, sp);
+    let word = stack_argument_slot_bytes(convention);
+    for &(instruction, var, reach) in &bindings.reads {
+        let ssa_build::Reach::Value(value) = reach else {
+            continue;
+        };
+        let Some(offset) = offsets.get(value as usize).copied().flatten() else {
+            continue;
+        };
+        let Some(address) = function
+            .insns
+            .get(instruction as usize)
+            .map(|insn| insn.address)
+        else {
+            continue;
+        };
+        let first = vector_reads.partition_point(|read| read.address < address);
+        for read in vector_reads[first..]
+            .iter()
+            .take_while(|read| read.address == address)
+            .filter(|read| register(read.base) == Some(usize::from(var)))
+        {
+            let Some(relative) = offset
+                .checked_add(read.offset)
+                .and_then(|at| at.checked_sub(base))
+                .filter(|relative| *relative >= 0)
+            else {
+                continue;
+            };
+            let bytes = i64::from(read.bytes).max(1);
+            let last = (relative + bytes - 1) / word;
+            for slot in relative / word..=last.min(MAX_STACK_ARGUMENTS as i64 - 1) {
+                let bit = 1 << slot;
+                if reads.stack_stored & bit != 0 {
+                    continue;
+                }
+                reads.stack |= bit;
+                for (wide, low) in reads
+                    .stack_wide_narrow
+                    .iter_mut()
+                    .chain([&mut reads.stack_wide])
+                    .zip([1, 2, 4])
+                {
+                    if relative % word != 0 || bytes > low {
+                        *wide |= bit;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The stores among `stored` that spill the variable arguments of a
 /// Microsoft x64 variadic function into the home space for `va_start`
 /// ([`super::home_space::variadic_spills`]): the registers are then what a
@@ -2152,6 +2238,10 @@ fn analyze_within(
                 .warnings
                 .iter()
                 .all(|warning| says_every_path(warning)));
+    let handler_gap = graph
+        .warnings
+        .iter()
+        .any(|warning| warning.starts_with("Windows exception metadata: "));
     // The landing pads: code of the function too, lifted on their own.
     let pads = graph.exception_cleanup.as_ref().map(|cleanup| {
         let complete = cleanup.evidence.status == crate::analysis::AnalysisStatus::Complete;
@@ -2178,9 +2268,12 @@ fn analyze_within(
         (lift_function_for_schema(&pads, profile.ir_schema), complete)
     });
     drop(graph);
+    let vector_reads = super::register_flow::vector_reads(&ir);
     let options = BuildOptions {
         work_budget,
         call_results: true,
+        // For `unlifted_stack_reads` alone.
+        record_bindings: !vector_reads.is_empty(),
         ..BuildOptions::default()
     };
     let abi = match convention {
@@ -2190,9 +2283,9 @@ fn analyze_within(
     };
     let build = ssa_build::build(&ir, &options).ok()?;
     // A part of another function starts in that function's frame.
-    let moved = if image.pe_x64_chained_owner(entry).is_some()
-        || image.elf_x64_cold_part_owner(entry).is_some()
-    {
+    let part = image.pe_x64_chained_owner(entry).is_some()
+        || image.elf_x64_cold_part_owner(entry).is_some();
+    let moved = if part {
         Default::default()
     } else {
         super::xmm_results::moved_returns(&build.function)
@@ -2209,14 +2302,52 @@ fn analyze_within(
         )
     });
     let mut reads = body_reads(&build.function, convention, &tail_jumps);
+    if let Some(abi) = abi {
+        let handed = super::xmm_results::entries_handed_on(&ir, abi, &tail_jumps);
+        reads
+            .moved
+            .extend(handed.into_iter().map(|(callee, from, to)| {
+                let bit = |register: u8| 1 << (FLOAT_READS_SHIFT + u32::from(register));
+                (callee, bit(from), bit(to))
+            }));
+    }
+    unlifted_stack_reads(&mut reads, &build, convention, &vector_reads);
+    reads.unfollowed = !graph_whole
+        || build.function.blocks.iter().any(|block| match &block.term {
+            Terminator::IndirectJump { targets, .. } => targets.is_empty(),
+            Terminator::TailCall { site, .. } => {
+                matches!(site.target, Target::Indirect { .. })
+            }
+            // A tail jump to a function the walk goes on to
+            // ([`resolve_unfollowed`]).
+            Terminator::Unrecovered {
+                target, targets, ..
+            } => {
+                !targets.is_empty()
+                    || target.is_none_or(|target| !reads.stack_forwarded.contains(&target))
+            }
+            _ => false,
+        });
     if abi.is_some() {
         // Code a traversal found past the function's end, or before it gave
         // up, may be another's: only what lies inside the declared range
         // counts then.
         let end = (!graph_whole).then(|| declared_end(image, entry));
-        reads.writes = Some(Arc::new(super::register_flow::writes(&ir, |address| {
+        let mut writes = super::register_flow::writes(&ir, |address| {
             end.is_none_or(|end| end.is_some_and(|end| (entry..end).contains(&address)))
-        })));
+        });
+        // A handler that takes an exception over returns with registers
+        // the unwinder left, and a callee that returns to this function's
+        // caller is no ordinary call. A return through an address the
+        // function put in place of its own goes to other code.
+        writes.whole &= graph_whole
+            && pads.is_none()
+            && !handler_gap
+            && pops.is_empty()
+            && !part
+            && moved.is_empty()
+            && !retpoline(&ir, &pops);
+        reads.writes = Some(Arc::new(writes));
     }
     // A function that starts with a call into a speculation trap whose
     // callee does not return to this function's caller is a retpoline:
@@ -2816,6 +2947,24 @@ impl StoredReads {
         resolve_handed_unknown(entry, |address| self.body(address, convention))
     }
 
+    /// The volatile registers a call of the function at `entry` leaves as
+    /// they are (`register_flow::left_alone`). `import` says whether an
+    /// address is a binding to another module's code.
+    pub fn left_alone(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        import: impl Fn(u64) -> bool,
+    ) -> Registers {
+        super::register_flow::left_alone(
+            entry,
+            convention,
+            &mut |address| self.body(address, convention)?.writes,
+            &import,
+            MAX_BODIES,
+        )
+    }
+
     /// What is known of the integer argument registers of the function at
     /// `entry`; see [`resolve_argument_uses`]. `import` as for
     /// [`resolve_float_results`].
@@ -2852,6 +3001,7 @@ impl StoredReads {
             unread: uses.unread & registers,
             used: uses.used & registers,
             destroyed: destroyed_arguments(written(entry), convention),
+            unfollowed: resolve_unfollowed(entry, |address| self.body(address, convention)),
         }
     }
 
@@ -3027,6 +3177,11 @@ pub struct ArgumentUses {
     /// reckons it (`register_flow::written`): bit N for the Nth integer
     /// argument register, bit `8 + N` for XMM N of the first eight.
     pub destroyed: u32,
+    /// The function has code its analysis did not find, or leads to a place
+    /// not known ([`BodyReads::unfollowed`]), itself or where it jumps in
+    /// tail position: a register nothing found reads may be read all the
+    /// same (the XMM registers, which the masks do not speak of).
+    pub unfollowed: bool,
 }
 
 /// [`ArgumentUses::destroyed`] of the registers `written`.
@@ -3140,7 +3295,34 @@ pub fn resolve_argument_uses(
         unread: !maybe & 0xff,
         used: (read | left) & 0xff,
         destroyed: 0,
+        unfollowed: false,
     }
+}
+
+/// [`ArgumentUses::unfollowed`] of the function at `entry`. A function
+/// without a body, and more tail jumps than the body budget, count as not
+/// followed.
+pub fn resolve_unfollowed(entry: u64, mut body: impl FnMut(u64) -> Option<BodyReads>) -> bool {
+    let mut seen = vec![entry];
+    let mut at = 0;
+    while at < seen.len() {
+        if seen.len() > MAX_BODIES {
+            return true;
+        }
+        let Some(reads) = body(seen[at]) else {
+            return true;
+        };
+        if reads.unfollowed {
+            return true;
+        }
+        for &next in &reads.stack_forwarded {
+            if !seen.contains(&next) {
+                seen.push(next);
+            }
+        }
+        at += 1;
+    }
+    false
 }
 
 /// A call target that is no code of the image's own ([`resolve_float_results`]).
