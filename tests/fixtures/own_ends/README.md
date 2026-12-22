@@ -1,0 +1,14 @@
+# own_ends
+
+`build.sh` builds `own.c` into a library of the program's own and `calls.c`
+into two images linked against it: `calls.dll` (MSVC 14.50, `/O2 /MD`) and
+`calls.so` (GCC 14, `-O2`). Only those two are checked in.
+
+`own.c` defines `terminate`, `err`, `errx`, `error` and, on Windows,
+`ExitThread`. All of them return, though a C runtime, a C library or the
+system has functions of these names that do not. In `calls.so`, `ExitThread`
+and a static `quick_exit` are the program's own, and return as well.
+
+Each `use_<name>` calls `<name>` when its value is negative, then goes on.
+`stop_job`, `log_err` and, in `calls.dll`, `leave` end in a jump to an import.
+Only `stop` never returns: it calls the C library's `abort`.

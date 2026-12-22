@@ -1652,6 +1652,20 @@ impl Image {
         self.noreturn_names().slots.get(&slot).cloned()
     }
 
+    /// Whether the PE import slot holds a function that is known not to
+    /// return, by its library and its name.
+    pub(crate) fn pe_import_does_not_return(&self, slot: u64) -> bool {
+        self.pe_import_index()
+            .ok()
+            .flatten()
+            .and_then(|imports| imports.get(&slot))
+            .is_some_and(|import| {
+                import.name.as_ref().is_some_and(|name| {
+                    crate::known_imports::pe_does_not_return(&import.library.text, &name.text)
+                })
+            })
+    }
+
     /// Limit import-specific stack-failure proofs on a fresh local preview.
     pub(crate) fn require_preview_stack_failure_proof(&mut self) {
         self.function_evidence.strict_preview_stack_failure =

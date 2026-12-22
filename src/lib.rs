@@ -127,6 +127,7 @@ pub mod kernel_fixups;
 pub mod kernel_query;
 pub mod kernel_symbols;
 pub mod kernelcache;
+mod known_imports;
 mod leb128;
 mod libid;
 mod line_codec;

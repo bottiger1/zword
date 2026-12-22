@@ -3985,8 +3985,8 @@ fn low_constant(instruction: &iced_x86::Instruction, register: iced_x86::Registe
 }
 
 /// Why the call or jump `block.instructions[index]` through an import slot
-/// of a PE x64 image ends the path it is on, when the import may return but
-/// not with these arguments:
+/// of a PE x64 image ends the path it is on, when the import, one of the
+/// system's own libraries, may return but not with these arguments:
 ///
 /// - `RaiseException` with the code of a C++ exception (0xE06D7363) and
 ///   `EXCEPTION_NONCONTINUABLE`: the body of `_CxxThrowException`, which
@@ -4014,8 +4014,9 @@ fn ending_import(
     let imports = image.pe_import_index().ok()??;
     let import = |index: usize| {
         let slot = pe_import_calls::find_slot(isa, block, index)?;
-        let name = imports.get(&slot.slot_address)?.name.as_ref()?;
-        Some(name.text.as_str())
+        let import = imports.get(&slot.slot_address)?;
+        let name = import.name.as_ref()?;
+        crate::known_imports::windows_system(&import.library.text).then_some(name.text.as_str())
     };
     let constant = |register| {
         let (_, instruction) = last_write(block, index, isa, register)?;
@@ -4051,8 +4052,9 @@ fn ending_import(
 }
 
 /// The jumps of a PE x64 graph through an import slot that end their path:
-/// a tail call of an import that does not return, or of one that does not
-/// with its arguments ([`ending_import`]).
+/// a tail call of an import known not to return, by its library and its name
+/// ([`crate::known_imports`]), or of one that does not with its arguments
+/// ([`ending_import`]).
 fn ending_jumps(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> BTreeSet<u64> {
     let mut found = BTreeSet::new();
     if isa != InstructionSet::X86 || image.info.format != "pe" {
@@ -4065,7 +4067,7 @@ fn ending_jumps(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> BT
         let record = &block.instructions[index];
         if record.flow == "indirect_branch"
             && pe_import_calls::find_slot(isa, block, index).is_some_and(|slot| {
-                image.noreturn_slot_name(slot.slot_address).is_some()
+                image.pe_import_does_not_return(slot.slot_address)
                     || ending_import(image, block, index, isa).is_some()
             })
         {
