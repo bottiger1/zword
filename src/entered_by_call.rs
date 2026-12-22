@@ -13,8 +13,11 @@
 //! - ELF: an unwind row that starts there with the rules of a called
 //!   function (the canonical frame address at `rsp+8`). The part of a
 //!   function that keeps no frame has the same rules, so where other code
-//!   may jump there ([`Transfers::jumped`]) a function symbol or a direct
-//!   call is needed as well. The image's own entry has no return address (the
+//!   may jump there ([`Transfers::may_be_jumped_to`]) a function symbol or a
+//!   direct call is needed as well. A function may also jump to a label
+//!   whose address it took or keeps in a table (`goto *p`). Only the row
+//!   whose FDE is directly before can do that: an address that other code
+//!   has is a callback's. The image's own entry has no return address (the
 //!   System V ABI starts a process with the argument count there).
 //! - PE: an exception-directory row that starts there, continues no other
 //!   and whose record is made by the code of the row
@@ -29,6 +32,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
 
+use crate::decompile::calls::is_split_fragment;
+use crate::discovery::MAX_DISCOVERY_CANDIDATES;
 use crate::elf_cold_parts::{reached_calls, read_range};
 use crate::image::Image;
 
@@ -38,6 +43,10 @@ const MAX_ROW: u64 = 1 << 24;
 const MAX_CALLERS: usize = 16;
 /// The bytes of a jump table read.
 const MAX_TABLE: u64 = 1 << 17;
+/// `pause; lfence; jmp` back to the `pause`: the loop of the call and return
+/// gcc writes in place of a jump to a computed address with
+/// `-mindirect-branch`, in the code or in a function that the code jumps to.
+const RETPOLINE: [u8; 7] = [0xf3, 0x90, 0x0f, 0xae, 0xe8, 0xeb, 0xf9];
 
 /// Whether the image shows that `entry` is entered by a call. Without
 /// `above`, for a text that names no byte above the return address, a
@@ -91,9 +100,23 @@ fn elf_row(image: &Image, entry: u64) -> Option<bool> {
 pub(crate) struct Transfers {
     /// The unwind rows, start to end.
     rows: Vec<(u64, u64)>,
-    /// The starts of ELF rows that the code of another row may jump to,
-    /// directly or through a jump table; `None` when some row was not read.
+    /// The starts of ELF rows that are parts as far as the code shows:
+    /// another row may jump into them, directly, through a jump table or to
+    /// a label whose address it takes, or a symbol says so. `None` when some
+    /// row was not read.
     jumped: Option<BTreeSet<u64>>,
+    /// The start of each ELF row and that of the one whose FDE is directly
+    /// before its own, the only one it can be a part of: gcc writes the FDE
+    /// of `f.cold` next after that of `f`.
+    before: BTreeMap<u64, u64>,
+    /// The starts of the ELF rows whose code may jump to an address it
+    /// computes.
+    indirect: BTreeSet<u64>,
+    /// The image has retpolines, so any jump may be such a jump.
+    retpolines: bool,
+    /// The starts of ELF rows whose address is in the code of a row that
+    /// they are no part of.
+    handed: BTreeSet<u64>,
     /// The rows with bytes that could encode a direct call of a row's start,
     /// or of code outside every row, by that address: any byte may start one
     /// here, and [`Self::is_called`] asks whether an instruction does.
@@ -117,7 +140,19 @@ impl Transfers {
             rows,
             jumped: elf.then(BTreeSet::new),
             callers: BTreeMap::new(),
+            ..Self::default()
         };
+        if elf {
+            found.before = order(image);
+            let symbols = image.function_symbols(MAX_DISCOVERY_CANDIDATES);
+            let symbols = symbols.map(|found| found.entries).unwrap_or_default();
+            if let Some(jumped) = &mut found.jumped {
+                let parts = symbols
+                    .into_values()
+                    .filter(|symbol| symbol.name.as_deref().is_some_and(is_split_fragment));
+                jumped.extend(parts.map(|symbol| symbol.address));
+            }
+        }
         let mut tables = BTreeSet::new();
         for index in 0..found.rows.len() {
             let (start, end) = found.rows[index];
@@ -129,13 +164,8 @@ impl Transfers {
                 continue;
             };
             found.add_calls(image, (start, end), &code);
-            if let Some(mut jumped) = found.jumped.take() {
-                for target in jumps(start, &code, &mut tables) {
-                    if !(start..end).contains(&target) && found.starts_row(target) {
-                        jumped.insert(target);
-                    }
-                }
-                found.jumped = Some(jumped);
+            if elf {
+                found.add_jumps((start, end), &code, &mut tables);
             }
         }
         if let Some(mut jumped) = found.jumped.take() {
@@ -180,10 +210,56 @@ impl Transfers {
         }
     }
 
+    fn add_jumps(&mut self, row: (u64, u64), code: &[u8], tables: &mut BTreeSet<u64>) {
+        let start = row.0;
+        let found = jumps(start, code);
+        self.retpolines |= code.windows(RETPOLINE.len()).any(|at| at == RETPOLINE);
+        let mut into = Vec::new();
+        for target in found.targets {
+            // The part of a function jumps back into the middle of it, so
+            // such a jump shows a part only from the row before.
+            into.extend(self.row_of(target).filter(|other| {
+                *other != row && (other.0 == target || self.before.get(&other.0) == Some(&start))
+            }));
+        }
+        for &constant in &found.constants {
+            let Some(other) = self.row_of(constant) else {
+                continue;
+            };
+            if other == row || self.before.get(&other.0) == Some(&start) {
+                // A label's address, as far as the code shows.
+                if other != row || constant == start {
+                    into.push(other);
+                }
+            } else if constant == other.0 && found.decoded {
+                self.handed.insert(constant);
+            }
+        }
+        if found.indirect {
+            self.indirect.insert(start);
+            tables.extend(found.constants);
+        }
+        if let Some(jumped) = &mut self.jumped {
+            jumped.extend(into.into_iter().map(|(start, _)| start));
+        }
+    }
+
+    /// Whether the row at `entry` may be a part of a function that the
+    /// function jumps to. A jump to an address that code computes shows no
+    /// target, so a row behind such a jump is one unless other code has its
+    /// address: only a function's own code can name its labels.
     fn may_be_jumped_to(&self, entry: u64) -> bool {
-        self.jumped
-            .as_ref()
-            .is_none_or(|jumped| jumped.contains(&entry))
+        let Some(jumped) = &self.jumped else {
+            return true;
+        };
+        let Some(before) = self.before.get(&entry) else {
+            return true;
+        };
+        jumped.contains(&entry)
+            || !self.handed.contains(&entry)
+                && (self.retpolines
+                    || self.indirect.contains(before)
+                    || self.indirect.contains(&entry))
     }
 
     /// Whether an instruction that the code of an unwind row reaches calls
@@ -198,43 +274,67 @@ impl Transfers {
     }
 }
 
-/// Where the code of the row at `start` may jump directly: every byte of
-/// code that does not decode is taken for a jump. `tables` receives every
-/// constant of a row with an indirect jump, any of which may be the address
-/// of its jump table.
-fn jumps(start: u64, code: &[u8], tables: &mut BTreeSet<u64>) -> Vec<u64> {
-    let mut found = Vec::new();
-    let mut constants = Vec::new();
-    let mut indirect = false;
+/// Each unwind row with the one whose FDE is directly before its own; the
+/// first row has itself.
+fn order(image: &Image) -> BTreeMap<u64, u64> {
+    let entries = &image.unwind_facts().entries;
+    let mut order: Vec<(u64, u64)> = entries.iter().map(|(row, fde)| (*fde, *row)).collect();
+    order.sort_unstable();
+    let first = order.first().map(|&(_, row)| (row, row));
+    first
+        .into_iter()
+        .chain(order.windows(2).map(|pair| (pair[1].1, pair[0].1)))
+        .collect()
+}
+
+/// What the code of a row jumps to and names.
+struct Jumps {
+    /// The targets of its direct jumps.
+    targets: Vec<u64>,
+    /// Its immediates and memory displacements.
+    constants: Vec<u64>,
+    /// It may jump to an address it computes.
+    indirect: bool,
+    /// All of it decodes. When some byte does not, any byte is taken for the
+    /// start of a jump.
+    decoded: bool,
+}
+
+fn jumps(start: u64, code: &[u8]) -> Jumps {
+    let mut found = Jumps {
+        targets: Vec::new(),
+        constants: Vec::new(),
+        indirect: false,
+        decoded: true,
+    };
     let mut decoder = Decoder::with_ip(64, code, start, DecoderOptions::NONE);
     let mut instruction = Instruction::default();
     while decoder.can_decode() {
         decoder.decode_out(&mut instruction);
         if instruction.is_invalid() {
-            tables.extend(constants);
-            return any_jumps(start, code);
+            found.targets = any_jumps(start, code);
+            found.indirect = true;
+            found.decoded = false;
+            break;
         }
         match instruction.flow_control() {
             FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch
                 if instruction.op0_kind() == OpKind::NearBranch64 =>
             {
-                found.push(instruction.near_branch_target());
+                found.targets.push(instruction.near_branch_target());
             }
-            FlowControl::IndirectBranch => indirect = true,
+            FlowControl::IndirectBranch => found.indirect = true,
             _ => {}
         }
         for operand in 0..instruction.op_count() {
             match instruction.op_kind(operand) {
-                OpKind::Memory => constants.push(instruction.memory_displacement64()),
+                OpKind::Memory => found.constants.push(instruction.memory_displacement64()),
                 OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64 => {
-                    constants.push(instruction.immediate(operand));
+                    found.constants.push(instruction.immediate(operand));
                 }
                 _ => {}
             }
         }
-    }
-    if indirect {
-        tables.extend(constants);
     }
     found
 }
@@ -290,8 +390,9 @@ fn any_jumps(start: u64, code: &[u8]) -> Vec<u64> {
 mod tests {
     use super::*;
 
-    /// `tests/fixtures/stack_locals/parts.c` as GCC and MSVC compile it:
-    /// what each address is, from the source and the unwind tables.
+    /// `parts.c` and `labels.c` of `tests/fixtures/stack_locals` as GCC and
+    /// MSVC compile them: what each address is, from the source and the
+    /// unwind tables.
     #[test]
     fn a_part_and_code_nothing_calls_are_not_shown_to_be_entered_by_a_call() {
         let elf: &[(u64, bool, &str)] = &[
@@ -319,7 +420,24 @@ mod tests {
             (0x1_8000_1e60, false, "the filter of `filter`"),
             (0x1_8000_1e90, false, "the `__finally` body of `finally`"),
         ];
-        for (file, expected) in [("parts_gcc.so", elf), ("parts.dll", pe)] {
+        let labels: &[(u64, bool, &str)] = &[
+            (
+                0x1030,
+                false,
+                "the cold part of `threaded`, an address only",
+            ),
+            (0x1058, false, "the cold part of `stepped`, in a table"),
+            (0x1080, true, "`passes`, which `calls_passes` calls"),
+            (0x10a0, false, "`behind`, in a table, next after a jump"),
+            (0x10e0, true, "`held`, in a table"),
+            (0x1110, true, "`given`, whose address `gives` has"),
+            (0x1140, true, "`threaded`, exported"),
+        ];
+        for (file, expected) in [
+            ("parts_gcc.so", elf),
+            ("labels_gcc.so", labels),
+            ("parts.dll", pe),
+        ] {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/stack_locals")
                 .join(file);

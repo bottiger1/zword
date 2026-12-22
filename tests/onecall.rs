@@ -12785,8 +12785,8 @@ fn the_readable_view_names_stack_slots_as_variables() {
 /// addresses, as do those of code nothing shows to be entered by a call.
 #[test]
 fn the_readable_view_names_no_slots_of_a_part_of_a_function() {
-    // An address, and what its text has. The first of each is a function
-    // that is called, whose slots are named.
+    // An address, and what its text has. Each of the first `called` is a
+    // function that is called, whose slots are named.
     type Expected = (&'static str, &'static [&'static str]);
     let msvc: &[Expected] = &[
         ("0x180001000", &["stack_40 = rcx;", "+ stack_40;"]),
@@ -12832,7 +12832,28 @@ fn the_readable_view_names_no_slots_of_a_part_of_a_function() {
         ),
         ("0x10e0", &["*(uint64_t*)(rsp + 0x10) = rdi;"]),
     ];
-    for (file, called, functions) in [("parts.dll", 2, msvc), ("parts_gcc.so", 1, gcc)] {
+    // Entered by `goto *p`; the store through `ext` may write the slot.
+    let labels: &[Expected] = &[
+        (
+            "0x1030",
+            &[
+                "*(uint64_t*)(rsp + 0x10) = 5;",
+                "= *(uint64_t*)(rsp + 0x10) * 3;",
+            ],
+        ),
+        (
+            "0x1058",
+            &[
+                "*(uint64_t*)(rsp + 0x10) = 5;",
+                "= *(uint64_t*)(rsp + 0x10) * 3;",
+            ],
+        ),
+    ];
+    for (file, called, functions) in [
+        ("parts.dll", 2, msvc),
+        ("parts_gcc.so", 1, gcc),
+        ("labels_gcc.so", 0, labels),
+    ] {
         let bytes = fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/stack_locals")
