@@ -1903,6 +1903,69 @@ impl Image {
         Ok(needed)
     }
 
+    /// Every field the dynamic relocations of a little-endian ELF64 image
+    /// patch, by address: with the address a relative one stores there, and
+    /// without for any other kind. `None` where they are not all known: the
+    /// tables do not read, give more than `limit`, or are of a form not read
+    /// here (`DT_RELR`, `DT_REL`).
+    pub(crate) fn elf_patched_fields(&self, limit: usize) -> Option<Vec<(u64, Option<u64>)>> {
+        const RELA_BYTES: u64 = 24;
+        const DT_RELA: u64 = 7;
+        if self.info.format != "elf" || !self.elf_metadata.little_endian_elf64 {
+            return None;
+        }
+        let relative = match self.info.architecture.as_str() {
+            "x86_64" => 8,
+            "aarch64" => 1027,
+            _ => return None,
+        };
+        let mut fields = Vec::new();
+        let Some((dynamic, endian)) = self.elf_dynamic_bytes().ok()? else {
+            return Some(fields);
+        };
+        let mut entries: BTreeMap<u64, u64> = BTreeMap::new();
+        for row in dynamic.as_chunks::<16>().0 {
+            let tag = u64_at(row, 0, endian).ok()?;
+            if tag == 0 {
+                break;
+            }
+            entries.entry(tag).or_insert(u64_at(row, 8, endian).ok()?);
+        }
+        // DT_REL, DT_RELR, and the form of the PLT's table.
+        if entries.contains_key(&17)
+            || entries.contains_key(&36)
+            || entries.get(&20).is_some_and(|form| *form != DT_RELA)
+        {
+            return None;
+        }
+        // DT_RELA with DT_RELASZ, DT_JMPREL with DT_PLTRELSZ.
+        for (table, size) in [(DT_RELA, 8), (23, 2)] {
+            let (Some(address), Some(size)) = (entries.get(&table), entries.get(&size)) else {
+                continue;
+            };
+            let rows = size / RELA_BYTES;
+            if fields.len() as u64 + rows > limit as u64 {
+                return None;
+            }
+            let mut row = 0;
+            while row < rows {
+                let batch = (rows - row).min(2048);
+                let start = address.checked_add(row * RELA_BYTES)?;
+                let bytes = self.read_elf_metadata(start, batch * RELA_BYTES).ok()?;
+                for entry in bytes.as_chunks::<{ RELA_BYTES as usize }>().0 {
+                    let target = (u64_at(entry, 8, endian).ok()? == relative)
+                        .then(|| u64_at(entry, 16, endian).ok())
+                        .flatten();
+                    fields.push((u64_at(entry, 0, endian).ok()?, target));
+                }
+                row += batch;
+            }
+        }
+        fields.sort_unstable();
+        fields.dedup();
+        Some(fields)
+    }
+
     /// GOT slots of an ELF64 image whose dynamic relocation binds a symbol
     /// with a well-known noreturn name. Every relocation is read (in pages),
     /// one symbol row and at most 64 name bytes for each.

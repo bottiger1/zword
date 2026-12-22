@@ -1857,10 +1857,12 @@ fn a_symbol_table_on_one_side_alone_changes_no_table() {
 }
 
 #[test]
-fn a_change_past_what_a_stripped_build_shows_of_a_table_is_never_identical() {
-    // lut_2 changes t_tab[5]. Without a symbol table t_tab ends at t_tab[3],
-    // which t_third reads: nothing both builds say shows the change, and
-    // nothing proves there is none. Against its own stripped copy the same.
+fn a_change_past_what_a_stripped_build_shows_of_a_table_is_a_change() {
+    // lut_2 changes t_tab[5]. Without a symbol table t_tab seems to end at
+    // t_tab[3], which t_third reads; the other build's symbol table says it
+    // holds eight entries, and both images hold them. So t_index and t_sum,
+    // which index it, are changed whichever build is stripped, and the same
+    // against the stripped copy of the same build, which nothing proves.
     let scratch = Scratch::new("bindiff-data-bare-past");
     let store = scratch.0.join("store");
     let (one, two) = (fixture("lut_1.so"), fixture("lut_2.so"));
@@ -1868,15 +1870,20 @@ fn a_change_past_what_a_stripped_build_shows_of_a_table_is_never_identical() {
         stripped(&scratch, "lut_1.so"),
         stripped(&scratch, "lut_2.so"),
     );
-    for (old, new) in [
-        (&one, &one_s),
-        (&one_s, &one),
-        (&one, &two_s),
-        (&two_s, &one),
+    for (view, old, new) in [
+        ("same_code", &one, &one_s),
+        ("same_code", &one_s, &one),
+        ("same_code", &two, &two_s),
+        ("same_code", &two_s, &two),
+        ("changed", &one, &two_s),
+        ("changed", &one_s, &two),
+        ("changed", &two, &one_s),
+        ("changed", &two_s, &one),
+        ("changed", &one, &two),
     ] {
-        let same = rows_by_name(&store, old, new, "same_code");
+        let rows = rows_by_name(&store, old, new, view);
         for indexer in ["t_index", "t_sum"] {
-            assert!(same.contains_key(indexer), "{old} {new}: {same:?}");
+            assert!(rows.contains_key(indexer), "{old} {new}: {rows:?}");
         }
         let identical = rows_by_name(&store, old, new, "identical");
         assert!(
@@ -1884,10 +1891,33 @@ fn a_change_past_what_a_stripped_build_shows_of_a_table_is_never_identical() {
             "{old} {new}: {identical:?}"
         );
     }
-    // With both symbol tables the whole table compares.
-    let changed = rows_by_name(&store, &one, &two, "changed");
-    for indexer in ["t_index", "t_sum"] {
-        assert!(changed.contains_key(indexer), "{changed:?}");
+}
+
+/// A reference that tells two bodies apart only by a table's extent can hold
+/// the same, while another table the same code reads has changed.
+#[test]
+fn a_table_that_begins_as_text_is_compared_whole_beside_one_that_is_equal() {
+    // tt_c sums tt_pair {66, 0} and tt_next {5, 6}; the next build changes
+    // only tt_pair, to {66, 1}. The first element alone reads as text, "B".
+    // tt_next is equal and seems longer without a symbol table.
+    let scratch = Scratch::new("bindiff-data-text-beside");
+    let store = scratch.0.join("store");
+    let (base, next) = (
+        fixture("text_tail_gcc_base.so"),
+        fixture("text_tail_gcc_next.so"),
+    );
+    let (base_s, next_s) = (
+        stripped(&scratch, "text_tail_gcc_base.so"),
+        stripped(&scratch, "text_tail_gcc_next.so"),
+    );
+    for (old, new) in [
+        (&base, &next_s),
+        (&base_s, &next),
+        (&next, &base_s),
+        (&next_s, &base),
+    ] {
+        let changed = rows_by_name(&store, old, new, "changed");
+        assert!(changed.contains_key("tt_c"), "{old} {new}: {changed:?}");
     }
 }
 
@@ -5334,5 +5364,34 @@ fn a_checked_goto_bounds_no_other_reader_of_the_sources_offsets() {
         }
         let identical = rows(&store, &one, &two, "identical", &[], &names);
         assert!(identical.contains_key("lo_switch"), "{old}: {identical:?}");
+    }
+}
+
+#[test]
+fn a_function_that_moves_to_another_variable_is_changed_beside_twins_paired_late() {
+    // `edit` moves bv_w0, bv_w6 and the twin bv_f1 from one counter to
+    // another of the same value, which other functions of both builds pin.
+    // Both images show it, so stripping one of them hides none of it, nor
+    // that bv_c1 calls a function that changed.
+    let scratch = Scratch::new("bindiff-data-bare-move");
+    let store = scratch.0.join("store");
+    let names = ["bare_move_base.so", "bare_move_edit.so"];
+    let [base, edit] = names.map(fixture);
+    let [base_s, edit_s] = names.map(|name| stripped(&scratch, name));
+    for (old, new) in [(&base, &edit_s), (&base_s, &edit)] {
+        let changed = rows_by_name(&store, old, new, "changed");
+        for function in ["bv_w0", "bv_w6", "bv_c1"] {
+            assert!(
+                changed.contains_key(function),
+                "{old} {new} {function}: {changed:?}"
+            );
+        }
+        let identical = rows_by_name(&store, old, new, "identical");
+        for function in ["bv_w1", "bv_w4", "bv_r0", "bv_r3"] {
+            assert!(
+                identical.contains_key(function),
+                "{old} {new} {function}: {identical:?}"
+            );
+        }
     }
 }

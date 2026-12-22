@@ -13,6 +13,7 @@
 //! match, similarity and classification, and the pseudocode.
 
 pub(crate) mod detail;
+mod extents;
 mod features;
 mod index_bounds;
 mod matcher;
@@ -34,6 +35,7 @@ use crate::{
     onecall::{self, Session, Subject, hex},
 };
 
+use extents::{Extents, Objects};
 use features::{BuildOutcome, Features, Isa, Stored};
 use matcher::{Pair, basis, change, observed_name, source, unproven};
 use result::{Diff, SideHeader};
@@ -606,7 +608,17 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
                 &old_features,
                 &old_index,
             );
-            let outcome = matcher::run(&old_side, &new_side, request.use_names);
+            // What the images hold, where one alone has a symbol table.
+            let images = if matcher::one_sided(&old_features, &new_features) {
+                image_of(old)?.ok().zip(image_of(new)?.ok())
+            } else {
+                None
+            };
+            let extents = images.as_ref().map(|(old, new)| Extents {
+                old: Objects::new(old),
+                new: Objects::new(new),
+            });
+            let outcome = matcher::run(&old_side, &new_side, request.use_names, extents.as_ref());
             let header = result::Header {
                 profile: result::DIFF_PROFILE.to_owned(),
                 causes: causes(&old_header, &new_header, outcome.work_bound_reached),

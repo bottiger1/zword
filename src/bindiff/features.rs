@@ -79,7 +79,7 @@ const SWITCH_LIMITS: crate::analysis::Limits = crate::analysis::Limits {
 /// Most chained unwind rows read after a function for its extent.
 const MAX_CHAINED_PARTS: usize = 64;
 /// Relative relocations read to find pointers in read-only data.
-const MAX_RELATIVE_RELOCATIONS: usize = 16_000_000;
+pub(super) const MAX_RELATIVE_RELOCATIONS: usize = 16_000_000;
 /// Token of an encoding the decoder rejects.
 const INVALID_TOKEN: u32 = 0x1bad_c0de;
 
@@ -562,7 +562,7 @@ impl Layout {
     /// Whether `value`, held in the field at `field` of the code or data,
     /// is an address: mapped, and patched by a base relocation where the
     /// image lists them.
-    fn address_in_field(&self, value: u64, field: Option<u64>) -> bool {
+    pub(super) fn address_in_field(&self, value: u64, field: Option<u64>) -> bool {
         self.immediate_address(value)
             && match (&self.relocated, field) {
                 (Some(relocated), Some(field)) => relocated.contains_key(&field),
@@ -2742,14 +2742,14 @@ fn headerless_code(image: &Image) -> Vec<(u64, u64)> {
 /// writable one the loader makes read-only after relocating it, or a
 /// read-only data section in an executable segment (see
 /// [`Image::elf_data_in_code_ranges`]).
-struct ReadOnly {
+pub(super) struct ReadOnly {
     ranges: Vec<(u64, u64)>,
     /// The read-only data sections that lie in executable segments.
     in_code: Vec<(u64, u64)>,
 }
 
 impl ReadOnly {
-    fn new(image: &Image) -> Self {
+    pub(super) fn new(image: &Image) -> Self {
         let mut ranges: Vec<(u64, u64)> = image
             .info
             .segments
@@ -2781,7 +2781,7 @@ impl ReadOnly {
     }
 
     /// The end of the read-only range holding `address`.
-    fn end_of(&self, address: u64) -> Option<u64> {
+    pub(super) fn end_of(&self, address: u64) -> Option<u64> {
         self.ranges
             .iter()
             .filter(|range| range.0 <= address && address < range.1)

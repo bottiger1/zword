@@ -725,3 +725,8 @@ for e in base edit; do
   g++ -O2 -fPIC -shared -nostdlib -g0 -fvisibility=hidden -Wl,--build-id=none,-z,undefs $def -o bare_slots_$e.so bare_slots.cc
   gcc -O2 -fPIC -shared -nostdlib -g0 -fvisibility=hidden -fno-toplevel-reorder -Wl,--build-id=none $def -o bare_doubt_$e.so bare_doubt.c
 done
+# bare_move.c and bare_move_other.c: functions that move to another variable beside twins paired without a symbol table.
+for e in base edit; do
+  def=; [ $e = edit ] && def=-DEDIT
+  gcc -O2 -fPIC -shared -nostdlib -g0 -Wl,--build-id=none $def -o bare_move_$e.so bare_move.c bare_move_other.c
+done
