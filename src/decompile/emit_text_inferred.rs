@@ -215,14 +215,27 @@ impl Printer<'_> {
             if self.types.and_then(|types| types.var_type(var)).is_some() {
                 return CTy::Other;
             }
-            // A call folded into its reader, or a value printed in place of
-            // the variable, is printed as its own expression.
-            let substituted = self.folded.iter().any(|&(folded, ..)| folded == var)
-                || self
-                    .substitute
-                    .is_some_and(|returned| returned.var() == var);
-            if substituted {
+            // A call folded into its reader is printed as its own
+            // expression.
+            if self.folded.iter().any(|&(folded, ..)| folded == var) {
                 return promoted(bits);
+            }
+            // So is a value printed in place of the variable, and C gives
+            // it its own type, not the variable's: `v = 0x118; return v + x`
+            // for a `uint32_t` x is no 64-bit sum as `0x118 + x`.
+            if let Some(returned) = self.substitute.filter(|returned| returned.var() == var) {
+                if self.narrow_literal(returned).is_some() {
+                    return promoted(bits);
+                }
+                let (source, operation) = match returned {
+                    super::Returned::Operand(_, source) => (source, false),
+                    super::Returned::Operation(_, source) => (source, true),
+                };
+                return if !operation && self.tree.var(source) == Some(var) {
+                    promoted(bits)
+                } else {
+                    self.printed_type(source, operation)
+                };
             }
             return match self.decls.var(var) {
                 Some(Decl::Uint(width)) => promoted(width),
@@ -321,6 +334,36 @@ impl Printer<'_> {
     /// printed as its own operation (`top`).
     fn in_place(&self, id: ValueId, top: bool) -> bool {
         top || (self.tree.var(id).is_none() && !self.function.value(id).op.is_leaf())
+    }
+
+    /// The width of the constant `returned` puts in place of its variable,
+    /// when its literal has another C type than the variable's `uint32_t`
+    /// or `uint64_t` and an operation on it may tell the two apart.
+    pub(super) fn narrow_literal(&self, returned: super::Returned) -> Option<u16> {
+        let super::Returned::Operand(_, source) = returned else {
+            return None;
+        };
+        let value = self.function.value(source);
+        if self.tree.var(source).is_some()
+            || !matches!(value.op, Op::Const(_))
+            || self.calls.constants.get(source).is_some()
+            || value.class != Class::Int
+        {
+            return None;
+        }
+        let constant = self.constant(source)?;
+        let same = literal_type(constant) == CTy::U(value.bits)
+            // No operation the text prints takes so small an `int` out of
+            // its range at 32 bits.
+            || (value.bits == 32 && constant < 0x8000);
+        (matches!(value.bits, 32 | 64) && !same).then_some(value.bits)
+    }
+
+    /// Whether `id`, an operand of an operation of `bits` bits, is printed
+    /// with that width itself, so that C computes the operation there
+    /// whatever the type of the other operand.
+    pub(super) fn gives_width(&self, id: ValueId, bits: u16) -> bool {
+        self.printed_type(id, false) == CTy::U(bits) && self.widened(id, bits).is_none()
     }
 
     /// How the low `m` bits of `id` are printed, and the C type of what is

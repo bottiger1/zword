@@ -842,6 +842,9 @@ struct Printer<'a> {
     unknown_seen: Vec<bool>,
     /// A variable printed as the value a dropped statement put into it.
     substitute: Option<Returned>,
+    /// The constant about to be printed in place of its variable needs no
+    /// cast: the operand beside it has the operation's width.
+    plain_literal: bool,
     stats: EmitStats,
     /// Record what each line runs, for the check of the printed text.
     record: bool,
@@ -1206,6 +1209,13 @@ impl Printer<'_> {
                 // offsets are bytes: `(uint64_t)p + 8` for a value that
                 // prints as a pointer.
                 self.cast(line, source, "uint64_t");
+            }
+            // The variable had a width, a literal has C's: `v = 0xfffffff0;
+            // return v * 2` at 64 bits is no product of `unsigned int`s.
+            if !std::mem::take(&mut self.plain_literal)
+                && let Some(bits) = self.narrow_literal(returned)
+            {
+                self.cast(line, source, &type_name(bits));
             }
             match returned {
                 // A name or a constant needs no brackets.
@@ -2494,6 +2504,16 @@ impl Printer<'_> {
         };
         // C computes narrower operands as `int`: the cast restores the width.
         let narrow = bits == 8 || bits == 16;
+        if let Some(returned) = self.substitute {
+            let shift = matches!(symbol, "<<" | ">>");
+            let beside = match (self.tree.var(a), self.tree.var(b)) {
+                (Some(var), _) if var == returned.var() => Some(b),
+                (_, Some(var)) if var == returned.var() => Some(a),
+                _ => None,
+            };
+            self.plain_literal =
+                !shift && beside.is_some_and(|other| narrow || self.gives_width(other, bits));
+        }
         let parens = narrow || precedence < min;
         if narrow {
             self.cast(line, id, &type_name(bits));
@@ -9207,6 +9227,7 @@ fn emit_tree(
             cited: vec![false; function.insns.len()],
             unknown_seen: vec![false; function.values.len()],
             substitute: None,
+            plain_literal: false,
             stats: EmitStats {
                 tree: tree.stats,
                 ..EmitStats::default()

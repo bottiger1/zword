@@ -4772,6 +4772,7 @@ impl<'a> Builder<'a> {
         block: usize,
         unknowns: Unknowns,
         keeps_writes: bool,
+        kept: &[VarId],
         objc_arc_call: Option<ObjcArcRegister>,
     ) -> Result<(), Stop> {
         let pending = std::mem::take(&mut self.pending);
@@ -4939,7 +4940,18 @@ impl<'a> Builder<'a> {
             }
         }
         if keeps_writes {
-            self.publish_writes(pending);
+            // A register the callee hands back holds what it held: that is
+            // no write of this function's, and says nothing of an argument
+            // set for a later call.
+            for (var, reach) in pending {
+                if kept.contains(&var) {
+                    if let Some(bindings) = &mut self.bindings {
+                        bindings.writes.push((self.current, var, reach));
+                    }
+                } else {
+                    self.publish_writes(vec![(var, reach)]);
+                }
+            }
         }
         Ok(())
     }
@@ -5128,14 +5140,21 @@ impl<'a> Builder<'a> {
                 self.function.imports.push(import.as_ref().clone());
                 self.insns[self.current as usize].import = Some(index);
             }
-            let keeps_writes = matches!(unknowns, Unknowns::None | Unknowns::Bounded)
-                || exact_link
-                || crate::callee_effects::kept_call(&instruction.effects).is_some();
+            let kept_call = crate::callee_effects::kept_call(&instruction.effects).is_some();
+            let keeps_writes =
+                matches!(unknowns, Unknowns::None | Unknowns::Bounded) || exact_link || kept_call;
             if unknowns == Unknowns::Call(CallConvention::MipsO32) {
                 let writes = std::mem::take(&mut self.pending);
                 self.publish_writes(writes);
             }
-            self.commit(block, unknowns, keeps_writes, objc_arc_call)?;
+            let kept: Vec<VarId> = if kept_call {
+                crate::callee_effects::handed_back(&instruction.effects)
+                    .filter_map(|root| self.vars.lookup_register(root))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            self.commit(block, unknowns, keeps_writes, &kept, objc_arc_call)?;
         }
         // The terminator belongs to the last instruction, or to the block
         // start when the block is empty.

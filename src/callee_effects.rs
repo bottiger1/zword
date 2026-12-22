@@ -31,14 +31,15 @@
 //! `decompile::call_results`). They are evidence, not gaps: a graph is not
 //! partial for them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::analysis::{AnalysisStatus, Limits};
 use crate::decompile::hir::{Op, Terminator, VarId};
 use crate::decompile::ssa_build::{self, BuildOptions};
 use crate::ir::{
-    CallConvention, ControlTarget, Effect, FunctionIr, LiftStatus, Location, RegisterSlice, Value,
+    CallConvention, ControlTarget, Effect, FunctionIr, InstructionIr, LiftStatus, Location,
+    RegisterSlice, Value,
 };
 use crate::ssa::Variable;
 
@@ -843,6 +844,20 @@ pub(crate) fn kept_call(effects: &[Effect]) -> Option<CallConvention> {
     }
 }
 
+/// The registers a [`kept_call`] instruction leaves as they were.
+pub(crate) fn handed_back(effects: &[Effect]) -> impl Iterator<Item = &str> {
+    effects
+        .iter()
+        .filter(|effect| keeps(effect))
+        .filter_map(|effect| match effect {
+            Effect::Write {
+                destination: Location::Register { slice },
+                ..
+            } => Some(slice.root.as_str()),
+            _ => None,
+        })
+}
+
 /// The registers a [`kept_call`] instruction hands back, or sets as the
 /// call's convention says (the stack pointer of a 32-bit call).
 pub(crate) fn kept_registers(effects: &[Effect]) -> Vec<&str> {
@@ -921,6 +936,135 @@ pub(crate) fn keep_across_calls(ir: &mut FunctionIr, kept: &[(u64, Vec<String>)]
         }
     }
     changed
+}
+
+/// As [`keep_across_calls`] for RAX, which the direct callees `kept` never
+/// write, at the calls after which an instruction other than a return may
+/// read it: that instruction reads what RAX held before the call. At any
+/// other call RAX stays what the call left there, its result as far as a
+/// return can tell: the callee may return in XMM0 or nothing.
+pub(crate) fn keep_result_where_read(ir: &mut FunctionIr, kept: &BTreeSet<u64>) {
+    if kept.is_empty() {
+        return;
+    }
+    let keeps_result = |instruction: &InstructionIr| {
+        matches!(instruction.effects.first(), Some(Effect::AbiCall {
+            target: ControlTarget::Direct { address }, ..
+        }) if kept.contains(address))
+            // Not kept already (the stack probe hands its size back).
+            && !instruction.effects.iter().any(|effect| {
+                matches!(effect, Effect::Write { destination: Location::Register { slice }, .. }
+                    if slice.root == "rax")
+            })
+    };
+    let result =
+        |variable: &Variable| matches!(variable, Variable::Register { root } if root == "rax");
+    // Whether RAX may be read later, from what holds after an instruction.
+    let schema = ir.schema_version;
+    let before = |instruction: &InstructionIr, after: bool| {
+        if keeps_result(instruction) {
+            return after;
+        }
+        // Hands RAX back already.
+        if kept_call(&instruction.effects).is_some()
+            && instruction.effects[1..].iter().any(|effect| {
+                matches!(effect, Effect::Write { destination: Location::Register { slice }, .. }
+                    if slice.root == "rax")
+            })
+        {
+            return after;
+        }
+        let call = instruction
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }));
+        let mut live = after && !call;
+        for effect in instruction.effects.iter().rev() {
+            // What a call reads is its target: the registers the convention
+            // passes values in are listed whatever the callee takes.
+            let target = match effect {
+                Effect::AbiCall { target, .. } => Some(Effect::Call {
+                    target: target.clone(),
+                }),
+                _ => None,
+            };
+            let effect = target.as_ref().unwrap_or(effect);
+            match crate::ssa::effect_variables(effect, schema) {
+                _ if matches!(effect, Effect::Return { .. }) => live = false,
+                Some((read, written)) => {
+                    live &= !written.iter().any(result);
+                    live |= read.iter().any(result);
+                }
+                None => live = true,
+            }
+        }
+        live
+    };
+    let index: BTreeMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let leaving = |live_in: &[bool], position: usize| {
+        ir.blocks[position]
+            .successors
+            .iter()
+            .filter_map(|start| index.get(start))
+            .any(|&next| live_in[next])
+    };
+    let mut live_in = vec![false; ir.blocks.len()];
+    loop {
+        let mut changed = false;
+        for position in (0..ir.blocks.len()).rev() {
+            let live = ir.blocks[position]
+                .instructions
+                .iter()
+                .rev()
+                .fold(leaving(&live_in, position), |after, instruction| {
+                    before(instruction, after)
+                });
+            // Only ever set: at most one more round a block.
+            if live && !live_in[position] {
+                live_in[position] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut calls = BTreeSet::new();
+    for position in 0..ir.blocks.len() {
+        let mut live = leaving(&live_in, position);
+        for instruction in ir.blocks[position].instructions.iter().rev() {
+            if live && keeps_result(instruction) {
+                calls.insert(instruction.address);
+            }
+            live = before(instruction, live);
+        }
+    }
+    let Some(slice) = whole_register("rax") else {
+        return;
+    };
+    for instruction in ir
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions)
+        .filter(|instruction| calls.contains(&instruction.address))
+    {
+        instruction.effects.push(Effect::Write {
+            destination: Location::Register {
+                slice: slice.clone(),
+            },
+            value: Value::Read {
+                location: Box::new(Location::Register {
+                    slice: slice.clone(),
+                }),
+            },
+            zero_extend_upper: false,
+        });
+    }
 }
 
 #[cfg(test)]

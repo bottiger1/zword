@@ -1545,7 +1545,10 @@ mod tests;
 /// at the call and that the callee reads at entry as its argument: under
 /// System V XMM N, under Microsoft x64 XMM N and not the integer register
 /// of position N (`calls::callee_takes_float`). A parameter handed on in
-/// its own position is then the call's argument. The jumps of `tail_jumps`
+/// its own position is then the call's argument. So is a value the
+/// function wrote there and shows elsewhere as well (`Sites::arguments`
+/// has those nothing else shows), for a callee that reads it or that was
+/// not followed (`callee_reads::ArgumentUses::unfollowed`). The jumps of `tail_jumps`
 /// (by address, the start each enters) are tail calls and count as calls.
 fn entry_values_handed_on(
     ir: &FunctionIr,
@@ -1558,15 +1561,22 @@ fn entry_values_handed_on(
         super::xmm_results::Abi::SystemV => CallConvention::SysvAmd64,
         super::xmm_results::Abi::Microsoft => CallConvention::MicrosoftX64,
     };
-    for (call, (target, held)) in super::xmm_results::entry_held_at_calls(ir, abi, tail_jumps) {
+    for (call, (target, held, known)) in
+        super::xmm_results::entry_held_at_calls(ir, abi, tail_jumps)
+    {
         let Some(reads) = callees.argument_reads(target, convention) else {
             continue;
         };
-        let floats = (reads >> super::callee_reads::FLOAT_READS_SHIFT) as u8;
-        let taken = match abi {
-            super::xmm_results::Abi::SystemV => held & floats,
-            super::xmm_results::Abi::Microsoft => held & floats & !(reads as u8) & 0xf,
-        };
+        let mut floats = (reads >> super::callee_reads::FLOAT_READS_SHIFT) as u8;
+        if abi == super::xmm_results::Abi::Microsoft {
+            floats &= !(reads as u8) & 0xf;
+        }
+        let mut taken = known & floats;
+        let written = known & !held & !floats;
+        if written != 0 && callees.argument_uses(target, convention).unfollowed {
+            taken |= written;
+        }
+        taken &= !sites.shown(call);
         if taken != 0 {
             *sites.results.entry(call).or_default() |= taken;
         }
@@ -4002,6 +4012,57 @@ fn keep_floats_across_calls(
     }
 }
 
+/// Add to `kept` the registers the direct callees of `ir`'s System V and
+/// Microsoft x64 calls never write (`CalleeSource::left_alone`): GCC
+/// (`-fipa-ra`) and MSVC (in one unit, or with /LTCG) keep arguments of a
+/// later call, a result and other values in them. Returns the callees that
+/// leave RAX alone, which is not added
+/// (`crate::callee_effects::keep_result_where_read`).
+fn keep_untouched_registers(
+    ir: &FunctionIr,
+    callees: &dyn CalleeSource,
+    kept: &mut Vec<(u64, Vec<String>)>,
+) -> BTreeSet<u64> {
+    let mut result_kept = BTreeSet::new();
+    let mut asked = BTreeSet::new();
+    for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
+        let [
+            Effect::AbiCall {
+                target: ControlTarget::Direct { address },
+                convention: convention @ (CallConvention::SysvAmd64 | CallConvention::MicrosoftX64),
+                ..
+            },
+        ] = instruction.effects.as_slice()
+        else {
+            continue;
+        };
+        if !asked.insert(*address) {
+            continue;
+        }
+        let mut roots = super::register_flow::names(callees.left_alone(*address, *convention));
+        roots.retain(|root| {
+            if root == "rax" {
+                result_kept.insert(*address);
+            }
+            root != "rax"
+        });
+        if roots.is_empty() {
+            continue;
+        }
+        match kept.iter_mut().find(|(callee, _)| callee == address) {
+            Some((_, registers)) => {
+                for root in roots {
+                    if !registers.contains(&root) {
+                        registers.push(root);
+                    }
+                }
+            }
+            None => kept.push((*address, roots)),
+        }
+    }
+    result_kept
+}
+
 /// The calls and jumps of `ir` through a constant memory slot (`call
 /// [rip+X]`, a PLT entry's `jmp [rip+X]`), by instruction address, with
 /// the slot's address. `CalleeSource::argument_reads` answers for a slot
@@ -4174,6 +4235,8 @@ pub(crate) fn native(
     let mut untrimmed = None;
     // The callees known to leave XMM0 as it was (`keep_floats_across_calls`).
     let mut xmm0_kept = BTreeSet::new();
+    // The callees known to leave RAX as it was.
+    let mut result_kept = BTreeSet::new();
     // The XMM argument registers each callee is known to leave as they
     // were, as bits (XMM0 to XMM3).
     let mut xmm_kept: BTreeMap<u64, u8> = BTreeMap::new();
@@ -4192,7 +4255,9 @@ pub(crate) fn native(
         calls::assume_go_register_abi(&mut ir, side.as_ref());
         if let Some(side) = side.as_mut() {
             keep_floats_across_calls(&ir, callees, &mut side.kept_across_calls);
+            result_kept = keep_untouched_registers(&ir, callees, &mut side.kept_across_calls);
             crate::callee_effects::keep_across_calls(&mut ir, &side.kept_across_calls);
+            crate::callee_effects::keep_result_where_read(&mut ir, &result_kept);
             xmm0_kept = side
                 .kept_across_calls
                 .iter()
@@ -4362,6 +4427,7 @@ pub(crate) fn native(
                     &mut again,
                     &trimmed_side.kept_across_calls,
                 );
+                crate::callee_effects::keep_result_where_read(&mut again, &result_kept);
                 let retry_options = BuildOptions {
                     work_budget: options.work_budget.saturating_sub(earlier),
                     ..options.clone()

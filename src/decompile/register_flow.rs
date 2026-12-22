@@ -16,6 +16,7 @@
 //! `16 + N` for XMM N of the first eight.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use iced_x86::{
     Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
@@ -37,13 +38,14 @@ pub fn number(name: &str) -> Option<usize> {
             .filter(|&vector: &usize| vector < 8)
             .map(|vector| 16 + vector);
     }
-    [
-        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12",
-        "r13", "r14", "r15",
-    ]
-    .iter()
-    .position(|register| *register == name)
+    GENERAL.iter().position(|register| *register == name)
 }
+
+/// The general-purpose registers in the order x86 numbers them.
+const GENERAL: [&str; 16] = [
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
+    "r14", "r15",
+];
 
 /// The registers a call may destroy under `convention`.
 pub fn volatile(convention: CallConvention) -> Registers {
@@ -73,6 +75,9 @@ pub struct Writes {
     /// Volatile registers a `pop` writes: a routine in assembly that saves
     /// its caller's registers (a profiling hook) hands them back.
     pub popped: Registers,
+    /// This is every instruction of the body, and it leaves by returns and
+    /// jumps alone: a register not in `own` is one the body never writes.
+    pub whole: bool,
 }
 
 /// One condition of a value that outlived calls: the callee of this address
@@ -163,14 +168,17 @@ fn bit(register: Register) -> Registers {
     }
 }
 
+/// The instruction its bytes give; `None` when they do not decode.
+fn decode(source: &InstructionIr) -> Option<Instruction> {
+    let bytes = crate::ir::decode_hex(source.bytes.as_str())?;
+    let decoded = Decoder::with_ip(64, &bytes, source.address, DecoderOptions::NONE).decode();
+    (!decoded.is_invalid()).then_some(decoded)
+}
+
 /// The instruction with the registers it names; `None` when its bytes do
 /// not decode.
 fn step<'a>(source: &'a InstructionIr, factory: &mut InstructionInfoFactory) -> Option<Step<'a>> {
-    let bytes = crate::ir::decode_hex(source.bytes.as_str())?;
-    let decoded = Decoder::with_ip(64, &bytes, source.address, DecoderOptions::NONE).decode();
-    if decoded.is_invalid() {
-        return None;
-    }
+    let decoded = decode(source)?;
     let (mut reads, mut writes, mut whole) = (0, 0, 0);
     // `vzeroupper` leaves the XMM registers alone.
     let clears_upper = decoded.mnemonic() == Mnemonic::Vzeroupper;
@@ -219,6 +227,49 @@ fn step<'a>(source: &'a InstructionIr, factory: &mut InstructionInfoFactory) -> 
     })
 }
 
+/// A memory operand an instruction on vector registers reads, `[base +
+/// offset]` with nothing else in the address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VectorRead {
+    pub address: u64,
+    pub base: &'static str,
+    pub offset: i64,
+    pub bytes: u32,
+}
+
+/// The [`VectorRead`]s of `ir`, by instruction address.
+pub fn vector_reads(ir: &FunctionIr) -> Vec<VectorRead> {
+    let mut factory = InstructionInfoFactory::new();
+    let mut found = Vec::new();
+    for source in ir.blocks.iter().flat_map(|block| &block.instructions) {
+        let Some(decoded) = decode(source) else {
+            continue;
+        };
+        if !(0..decoded.op_count()).any(|at| {
+            decoded.op_kind(at) == OpKind::Register && decoded.op_register(at).is_vector_register()
+        }) {
+            continue;
+        }
+        for memory in factory.info(&decoded).used_memory() {
+            if memory.index() != Register::None
+                || !memory.base().is_gpr64()
+                || matches!(memory.segment(), Register::FS | Register::GS)
+                || !matches!(memory.access(), OpAccess::Read | OpAccess::ReadWrite)
+            {
+                continue;
+            }
+            found.push(VectorRead {
+                address: source.address,
+                base: GENERAL[memory.base().number()],
+                offset: memory.displacement() as i64,
+                bytes: memory.memory_size().size() as u32,
+            });
+        }
+    }
+    found.sort_unstable_by_key(|read| read.address);
+    found
+}
+
 /// The registers a call hands back as the IR says (a stack probe's).
 fn handed_back(source: &InstructionIr) -> Registers {
     crate::callee_effects::kept_registers(&source.effects)
@@ -257,16 +308,44 @@ fn places(ir: &FunctionIr) -> HashMap<u64, usize> {
 pub fn writes(ir: &FunctionIr, counts: impl Fn(u64) -> bool) -> Writes {
     let inside = places(ir);
     let mut factory = InstructionInfoFactory::new();
-    let mut found = Writes::default();
+    let mut found = Writes {
+        whole: true,
+        ..Writes::default()
+    };
     let (mut callees, mut slots) = (BTreeSet::new(), BTreeSet::new());
     for block in &ir.blocks {
         for source in &block.instructions {
             if !counts(source.address) {
+                found.whole = false;
                 continue;
             }
             let Some(step) = step(source, &mut factory) else {
+                found.whole = false;
                 continue;
             };
+            // A system call answers in RAX, and what an interrupt leaves is
+            // not known.
+            found.whole &= step.call.is_some()
+                || !matches!(
+                    step.decoded.flow_control(),
+                    FlowControl::Call
+                        | FlowControl::IndirectCall
+                        | FlowControl::Interrupt
+                        | FlowControl::XbeginXabortXend
+                );
+            // What the decoder does not list (FXRSTOR loads every XMM
+            // register) the lifted effects bound, or nothing does.
+            for effect in &source.effects {
+                match effect {
+                    Effect::Opaque { .. } => found.whole = false,
+                    Effect::BoundedOpaque { registers, .. } => {
+                        for number in registers.iter().filter_map(|root| number(root)) {
+                            found.own |= 1 << number;
+                        }
+                    }
+                    _ => {}
+                }
+            }
             found.own |= step.writes;
             if step.decoded.mnemonic() == Mnemonic::Pop {
                 found.popped |= step.writes & VOLATILE_EVERYWHERE;
@@ -296,6 +375,50 @@ pub fn writes(ir: &FunctionIr, counts: impl Fn(u64) -> bool) -> Writes {
     found.callees = callees.into_iter().collect();
     found.slots = slots.into_iter().collect();
     found
+}
+
+/// The volatile registers a call of the function at `entry` leaves as they
+/// are: neither its body nor any function it reaches writes them in any
+/// part, every instruction of all of them known. A call through a pointer,
+/// an import and a `limit` of bodies reached leave no answer (0).
+pub fn left_alone(
+    entry: u64,
+    convention: CallConvention,
+    body: &mut dyn FnMut(u64) -> Option<Arc<Writes>>,
+    import: &dyn Fn(u64) -> bool,
+    limit: usize,
+) -> Registers {
+    let mut kept = volatile(convention);
+    let mut seen = BTreeSet::new();
+    let mut work = vec![entry];
+    while let Some(address) = work.pop() {
+        if !seen.insert(address) {
+            continue;
+        }
+        if seen.len() > limit || import(address) {
+            return 0;
+        }
+        let Some(writes) = body(address) else {
+            return 0;
+        };
+        kept &= !writes.own;
+        if kept == 0 || !writes.whole || writes.unseen || !writes.slots.is_empty() {
+            return 0;
+        }
+        work.extend(&writes.callees);
+    }
+    kept
+}
+
+/// The names of `registers`, for the call effects that keep them.
+pub fn names(registers: Registers) -> Vec<String> {
+    let general = (0..16u32)
+        .filter(|number| registers & (1 << number) != 0)
+        .map(|number| GENERAL[number as usize].to_owned());
+    let vector = (0..8u32)
+        .filter(|number| registers & (1 << (16 + number)) != 0)
+        .map(|number| format!("xmm{number}"));
+    general.chain(vector).collect()
 }
 
 /// The registers the function at `entry` destroys as a compiler reckons it:

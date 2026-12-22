@@ -426,6 +426,15 @@ pub trait CalleeSource {
         0
     }
 
+    /// The volatile registers that a call of the function of the image at
+    /// `address` under `convention` (System V or Microsoft x64) is proven to
+    /// leave as they were, as `register_flow` numbers them: neither the
+    /// function nor anything it calls writes them. A compiler that knows the
+    /// callee keeps values in them across the call.
+    fn left_alone(&self, _address: u64, _convention: CallConvention) -> u32 {
+        0
+    }
+
     /// The integer argument registers of `convention` that no code a call
     /// of the function of the image at `address` reaches reads as an
     /// argument, and those that some does
@@ -1685,7 +1694,7 @@ pub(super) fn ambiguous_floats(
         let ambiguous = match listed(integer_root).map(|integer| (integer, held(function, integer)))
         {
             Some((_, Held::Entry)) => true,
-            Some((integer, Held::Set)) => leftover(function, integer.value, false),
+            Some((integer, Held::Set)) => integer.spare || leftover(function, integer.value, false),
             _ => false,
         };
         if ambiguous {
@@ -1693,6 +1702,23 @@ pub(super) fn ambiguous_floats(
         }
     }
     mask
+}
+
+/// Whether the direct callee of `site` has code its analysis did not follow
+/// ([`ArgumentUses::unfollowed`](super::callee_reads::ArgumentUses)), a
+/// switch it could not resolve, say. What it was found to read is then less
+/// than what it may read: an XMM register that nothing shows it to take
+/// may be an argument all the same (`movsd xmm2, [c]; movapd xmm0, xmm2;
+/// call f` sets the third of three), and is shown as one the callee may
+/// not take.
+fn unfollowed_callee(site: &CallSite, callees: &dyn CalleeSource) -> bool {
+    let (Target::Direct { address }, Some(convention)) = (site.target, site.convention) else {
+        return false;
+    };
+    matches!(
+        convention,
+        CallConvention::MicrosoftX64 | CallConvention::SysvAmd64
+    ) && callees.argument_uses(address, convention).unfollowed
 }
 
 /// Microsoft x64: what the direct callee of `site` reads at entry
@@ -1852,6 +1878,14 @@ pub(super) fn leftover(function: &Function, value: ValueId, at_return: bool) -> 
     true
 }
 
+/// The number of positions up to the last register the function set.
+fn last_set(state: &[Option<(&Arg, Held)>]) -> usize {
+    state
+        .iter()
+        .rposition(|arg| arg.is_some_and(|(_, held)| held == Held::Set))
+        .map_or(0, |last| last + 1)
+}
+
 /// The floating-point arguments of a Microsoft x64 call, by position: the
 /// XMM register of a position when the call lists it (the builder does so
 /// only where it holds a value nothing else shows, `xmm_results`) and the
@@ -1870,7 +1904,9 @@ pub(super) fn leftover(function: &Function, value: ValueId, at_return: bool) -> 
 /// left there), and it does not extend the argument list. Where the
 /// integer register holds the function's entry value (a method hands
 /// `this` on in RCX) or a leftover, it is shown instead and the position
-/// is ambiguous ([`ambiguous_floats`]).
+/// is ambiguous ([`ambiguous_floats`]). For a callee not followed
+/// (`unfollowed`, [`unfollowed_callee`]) it does extend the list, and is
+/// taken past the last integer register the function set.
 ///
 /// A direct callee of the image decides a position its own code settles:
 /// one whose body reads XMM N as a number and not the integer register of
@@ -1885,10 +1921,12 @@ fn float_arguments<'a>(
     convention: CallConvention,
     state: &[Option<(&Arg, Held)>],
     reads: u32,
+    unfollowed: bool,
 ) -> Vec<Option<(&'a Arg, ValueId, FloatLane, bool)>> {
     if convention != CallConvention::MicrosoftX64 {
         return Vec::new();
     }
+    let set = last_set(state);
     super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS
         .iter()
         .enumerate()
@@ -1933,11 +1971,14 @@ fn float_arguments<'a>(
             let contended = match state.get(index).copied().flatten() {
                 Some((integer, Held::Set)) => {
                     arg.spare
-                        || !(leftover(function, integer.value, false)
+                        || !(integer.spare
+                            || leftover(function, integer.value, false)
                             || (matches!(function.value(integer.value).op, Op::CallResult { .. })
                                 && read_by_an_instruction(function, integer.value)))
                 }
-                Some(_) => arg.spare,
+                // Past the integers the function set, one that holds what
+                // it received is no evidence of an argument.
+                Some(_) => arg.spare && !(unfollowed && index >= set),
                 None => false,
             };
             (!contended).then_some((arg, value, lane, arg.spare))
@@ -2590,8 +2631,9 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
                 let &(_, value) = values.iter().find(|(loc, _)| loc.var() == var)?;
                 // Whether the register was written is not recorded at a
                 // jump. A register that still holds its entry value was
-                // either never written or restored.
-                let written = !matches!(function.value(value).op, Op::LiveIn(same) if same == var);
+                // either never written, restored, or kept by the calls
+                // on the way.
+                let written = !entry_on_every_path(function, var, value);
                 Some(Arg {
                     loc: ArgLoc::Register(var),
                     value,
@@ -3835,6 +3877,28 @@ enum Held {
     Unknown,
 }
 
+/// Whether `value` is the entry value of `var` on every path, looking
+/// through at most 64 joined values.
+fn entry_on_every_path(function: &Function, var: VarId, value: ValueId) -> bool {
+    let mut seen = vec![value];
+    let mut at = 0;
+    while let Some(&id) = seen.get(at) {
+        at += 1;
+        match &function.value(id).op {
+            Op::LiveIn(same) if *same == var => {}
+            Op::Phi { inputs, .. } if seen.len() <= 64 => {
+                for &(_, input) in inputs {
+                    if !seen.contains(&input) {
+                        seen.push(input);
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Classify the value of an argument register, looking through joins: one
 /// path that leaves the register unknown makes the whole value unknown,
 /// and otherwise one path that sets it makes it set. A register still
@@ -4331,7 +4395,8 @@ fn against_read(
 /// the whole register); one unknown on some path ends the list, and its
 /// issue stays. A register read since it was written may hold a
 /// temporary: unless the callee reads it, it is shown as an argument the
-/// callee may not take.
+/// callee may not take, and it ends the list only where the callee was not
+/// followed ([`unfollowed_callee`]).
 fn sysv_float_arguments(
     function: &Function,
     site: &CallSite,
@@ -4382,12 +4447,14 @@ fn sysv_float_arguments(
     if entries.iter().all(Option::is_none) {
         return Vec::new();
     }
+    let unfollowed = unfollowed_callee(site, callees);
     let count = entries
         .iter()
         .enumerate()
         .filter(|(index, entry)| {
-            entry.is_some_and(|(arg, ..)| !arg.spare && float_held(function, arg) == Held::Set)
-                || reads & (1 << index) != 0
+            entry.is_some_and(|(arg, ..)| {
+                (!arg.spare || unfollowed) && float_held(function, arg) == Held::Set
+            }) || reads & (1 << index) != 0
         })
         .map(|(index, _)| index + 1)
         .max()
@@ -4457,7 +4524,8 @@ fn ordered_arguments(
         })
         .collect();
     let reads = positional_reads(function, site, callees);
-    let floats = float_arguments(function, site, convention, &state, reads);
+    let unfollowed = convention == CallConvention::MicrosoftX64 && unfollowed_callee(site, callees);
+    let floats = float_arguments(function, site, convention, &state, reads, unfollowed);
     // A C++ symbol that leaves a `this` or a hidden result pointer open
     // bounds what the caller's registers show: positions below the least
     // count are arguments, and none past the most. A call that sets no
@@ -4467,10 +4535,7 @@ fn ordered_arguments(
     // The last register the function set itself bounds the count: a
     // register still holding its entry value past that point is not
     // evidence of an argument.
-    let set = state
-        .iter()
-        .rposition(|arg| arg.is_some_and(|(_, held)| held == Held::Set))
-        .map_or(0, |last| last + 1);
+    let set = last_set(&state);
     let (count, source, read_count) = match (prototype, bounds) {
         (_, Some((least, most))) => {
             let count = if set == 0 { 0 } else { set.clamp(least, most) };
@@ -4508,7 +4573,12 @@ fn ordered_arguments(
                 0
             };
             let last = (u32::BITS - reads.leading_zeros()) as usize;
-            (count.max(last), Source::Heuristic, count)
+            // One that may be a temporary, for a callee not followed.
+            let spare = floats
+                .iter()
+                .rposition(|entry| unfollowed && entry.is_some())
+                .map_or(0, |last| last + 1);
+            (count.max(last).max(spare), Source::Heuristic, count)
         }
     };
     // Microsoft x64: the stack parameters a direct callee loads, asked
@@ -4816,8 +4886,38 @@ fn stack_slots(
         budget: MAX_STORE_WALK,
         joins: Vec::new(),
     };
-    let (slots, _) = walk.walk(site.mem, vec![None; wanted], vec![false; wanted]);
+    let (mut slots, _) = walk.walk(site.mem, vec![None; wanted], vec![false; wanted]);
+    if convention == CallConvention::MicrosoftX64
+        && let Some(first) = exception_state_slot(function, relative_to, &slots)
+    {
+        slots[first..].fill(None);
+    }
     Some(slots)
+}
+
+/// The slot of `slots`, the first at `relative_to` from the entry stack
+/// pointer, that is no stack argument but the runtime's exception state:
+/// the function's FH3 `FuncInfo` names the slot, and what it holds is the
+/// state every such function starts in (`mov qword ptr [rsp+20h], -2`).
+/// The compiler gives the state a slot above every call's stack arguments,
+/// so the slots after it are none either.
+fn exception_state_slot(
+    function: &Function,
+    relative_to: i64,
+    slots: &[Option<ValueId>],
+) -> Option<usize> {
+    let offset = function
+        .assumptions
+        .iter()
+        .find_map(|known| match known.kind {
+            super::hir::AssumptionKind::ExceptionState { offset } => Some(offset),
+            _ => None,
+        })?;
+    let above = offset.checked_sub(relative_to)?;
+    let index = usize::try_from(above).ok().filter(|above| above % 8 == 0)? / 8;
+    let state = function.value((*slots.get(index)?)?);
+    (state.bits == 64 && matches!(state.op, Op::Const(value) if value.get() as u64 as i64 == -2))
+        .then_some(index)
 }
 
 /// Whether the direct callee of a call (System V or Microsoft x64) reads an
@@ -4941,8 +5041,8 @@ fn first_slot_offset(
 
 /// The last arguments of a call whose registers may only be left over from
 /// a read before it: how many the callee is proven not to use
-/// (`RecoveredCall::unread`), and how many hold [`base_address`]
-/// (`RecoveredCall::bases`). One written for the call and read by nothing
+/// (`RecoveredCall::unread`), how many hold [`base_address`]
+/// (`RecoveredCall::bases`), and how many it is not known to use. One written for the call and read by nothing
 /// else is an argument, whatever the callee does with it, and so is
 /// everything before it. So are the function's own parameter handed on,
 /// and the first argument: `if (p) p->empty();` reads `p` before it passes
@@ -4952,14 +5052,14 @@ fn leftovers(
     site: &CallSite,
     args: &[RecoveredArg],
     callees: &dyn CalleeSource,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     let Some(convention) = site.convention.filter(|convention| {
         matches!(
             convention,
             CallConvention::MicrosoftX64 | CallConvention::SysvAmd64
         )
     }) else {
-        return (0, 0);
+        return (0, 0, 0);
     };
     let last = |wanted: &dyn Fn(usize, &RecoveredArg) -> bool| {
         args.iter()
@@ -4982,15 +5082,21 @@ fn leftovers(
             })
             .count()
     };
-    let unread = match site.target {
+    let (unread, used) = match site.target {
         Target::Direct { address } if !args.is_empty() => {
-            callees.argument_uses(address, convention).unread
+            let uses = callees.argument_uses(address, convention);
+            let reads = callees.argument_reads(address, convention).unwrap_or(0);
+            // A register a callee followed throughout is not proven to
+            // leave unread is one it may well read late, after a call.
+            let late = if uses.unfollowed { 0 } else { !uses.unread };
+            (uses.unread, uses.used | reads | late)
         }
-        _ => 0,
+        _ => (0, 0),
     };
     (
         last(&|index, _| unread & (1 << index) != 0),
         last(&|_, arg| base_address(function, arg.value).is_some()),
+        last(&|index, _| used & (1 << index) == 0),
     )
 }
 
@@ -5735,7 +5841,17 @@ fn describe(
         arity = Source::Summary;
     }
     let (unread, bases) = if explicit_call_arguments && !hide_arguments && prototype.is_none() {
-        leftovers(function, site, &args, callees)
+        let (unread, bases, doubtful) = leftovers(function, site, &args, callees);
+        // Nothing but the register's content speaks for these: an earlier
+        // call or an instruction already had the value. The text marks them
+        // (`/*?*/`), those the callee is proven not to use in its header.
+        let (shown, listed) = (args.len(), args.len() - unread);
+        if arity == Source::Heuristic {
+            for arg in &mut args[listed.min(shown - doubtful)..listed] {
+                arg.confidence = Confidence::Low;
+            }
+        }
+        (unread, bases)
     } else {
         (0, 0)
     };
