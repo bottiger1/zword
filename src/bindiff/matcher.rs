@@ -62,7 +62,10 @@ pub(crate) mod source {
     /// One build alone has a symbol table, and the pair rests on data that
     /// reads the same only without what that table says (see
     /// [`one_sided`]), or on such a pair having left no other candidate:
-    /// where an object ends was not compared.
+    /// where an object ends was not compared. Whatever takes evidence from
+    /// such a pair is no better proven: calls to it (see
+    /// [`rests_on_callers`]), its votes (see [`DataMap`]), the virtual
+    /// tables that hold it, and the pairs its choice leaves over.
     pub const BARE: u8 = 32;
 
     pub fn names(bits: u8) -> Vec<&'static str> {
@@ -858,6 +861,14 @@ pub(crate) struct DataMap {
     /// The same by the key of the name the place lies at (see
     /// [`Resolver::data_name_key`]).
     open_named: [HashMap<(u64, u8), u64>; 2],
+    /// The votes that prove nothing: of places that start alike only
+    /// without what the one symbol table says (see [`one_sided`]), and of
+    /// pairs that rest on that (see [`source::BARE`]). They place nothing,
+    /// but a place they put elsewhere is not proven placed. Old place to
+    /// the new one they name, `None` when they name several.
+    doubted: HashMap<u64, Option<u64>>,
+    /// The same by the new place.
+    doubted_targets: HashMap<u64, Option<u64>>,
 }
 
 /// Each function's names from the symbol or export tables (not inferred),
@@ -902,18 +913,14 @@ const MAX_ALIAS_NAMES: usize = 1 << 22;
 /// a pair is the callers' choice among the twins, so the data the code
 /// reads maps only as far as that choice goes: its votes alone anchor no
 /// place.
-fn twinned_pairs(
-    old: &Resolver<'_>,
-    new: &Resolver<'_>,
-    pairs: &[(u32, u32, u32, u8)],
-) -> HashSet<u32> {
+fn twinned_pairs(old: &Resolver<'_>, new: &Resolver<'_>, pairs: &[(u32, &Pair)]) -> HashSet<u32> {
     let structural = |pair_basis: u8| {
         !matches!(
             pair_basis,
             basis::NAME | basis::IMPORT_THUNK | basis::EXACT_CODE
         )
     };
-    if !pairs.iter().any(|pair| structural(pair.3)) {
+    if !pairs.iter().any(|(_, pair)| structural(pair.basis)) {
         return HashSet::new();
     }
     let counts = |features: &Features| {
@@ -926,10 +933,10 @@ fn twinned_pairs(
     let (old_counts, new_counts) = (counts(old.features), counts(new.features));
     pairs
         .iter()
-        .filter(|(_, o, n, pair_basis)| {
-            structural(*pair_basis)
-                && (old_counts[&code_hash(old.features, *o)] > 1
-                    || new_counts[&code_hash(new.features, *n)] > 1)
+        .filter(|(_, pair)| {
+            structural(pair.basis)
+                && (old_counts[&code_hash(old.features, pair.old)] > 1
+                    || new_counts[&code_hash(new.features, pair.new)] > 1)
         })
         .map(|(at, ..)| *at)
         .collect()
@@ -974,18 +981,27 @@ fn with_aliases(
 }
 
 impl DataMap {
-    /// `pairs` gives (pair index, old ordinal, new ordinal, basis).
-    pub fn build(
+    /// `pairs` gives each pair with its index.
+    pub fn build<'p>(
         old: &Resolver<'_>,
         new: &Resolver<'_>,
-        pairs: impl Iterator<Item = (u32, u32, u32, u8)>,
+        pairs: impl Iterator<Item = (u32, &'p Pair)>,
         use_names: bool,
     ) -> Self {
         let mut votes: HashMap<u64, Vec<(u64, u32)>> = HashMap::new();
-        let pairs: Vec<(u32, u32, u32, u8)> = pairs.collect();
+        // (old place, new place) of the votes that prove nothing.
+        let mut doubts: Vec<(u64, u64)> = Vec::new();
+        let pairs: Vec<(u32, &Pair)> = pairs.collect();
         let twinned = twinned_pairs(old, new, &pairs);
-        let pairs: Vec<(u32, u32, u32)> =
-            pairs.into_iter().map(|(at, o, n, _)| (at, o, n)).collect();
+        let by_bare: HashSet<u32> = pairs
+            .iter()
+            .filter(|(_, pair)| pair.sources & source::BARE != 0)
+            .map(|(at, _)| *at)
+            .collect();
+        let pairs: Vec<(u32, u32, u32)> = pairs
+            .into_iter()
+            .map(|(at, pair)| (at, pair.old, pair.new))
+            .collect();
         let pairs = if use_names {
             with_aliases(old, new, pairs)
         } else {
@@ -1032,6 +1048,10 @@ impl DataMap {
                 if !alike && (!one_sided || both_whole || !start_alike(true).0) {
                     continue;
                 }
+                if !alike || by_bare.contains(&at) {
+                    doubts.push((l.target, r.target));
+                    continue;
+                }
                 let list = votes.entry(l.target).or_default();
                 if !list.contains(&(r.target, at)) {
                     list.push((r.target, at));
@@ -1039,6 +1059,7 @@ impl DataMap {
             }
         }
         let mut map = Self::from_votes(votes, &twinned);
+        map.doubt(&doubts);
         for (side, resolver) in [old, new].into_iter().enumerate() {
             for place in resolver
                 .features
@@ -1137,12 +1158,41 @@ impl DataMap {
             claimed,
             open: Default::default(),
             open_named: Default::default(),
+            doubted: HashMap::new(),
+            doubted_targets: HashMap::new(),
+        }
+    }
+
+    /// Take the votes (old place, new place) that prove nothing (see
+    /// [`DataMap::doubted`]).
+    fn doubt(&mut self, votes: &[(u64, u64)]) {
+        let note = |seen: &mut HashMap<u64, Option<u64>>, place: u64, other: u64| {
+            seen.entry(place)
+                .and_modify(|one| {
+                    if *one != Some(other) {
+                        *one = None;
+                    }
+                })
+                .or_insert(Some(other));
+        };
+        for (old, new) in votes {
+            note(&mut self.doubted, *old, *new);
+            note(&mut self.doubted_targets, *new, *old);
         }
     }
 
     /// Where the old place `old` lies in the new build, when the mapping
-    /// places it.
+    /// places it and no vote that proves nothing puts either elsewhere.
     pub fn mapped(&self, old: u64) -> Option<u64> {
+        let new = self.placed(old)?;
+        let agrees = |seen: &HashMap<u64, Option<u64>>, place: u64, other: u64| {
+            seen.get(&place).is_none_or(|one| *one == Some(other))
+        };
+        (agrees(&self.doubted, old, new) && agrees(&self.doubted_targets, new, old)).then_some(new)
+    }
+
+    /// Where the votes that count place `old`.
+    fn placed(&self, old: u64) -> Option<u64> {
         if let Some(target) = self.anchors.get(&old) {
             return Some(*target);
         }
@@ -1181,7 +1231,7 @@ impl DataMap {
     /// The old place the mapping puts at the new place `new`, if any.
     pub fn covering(&self, new: u64) -> Option<u64> {
         if let Some(old) = self.targets.get(&new) {
-            return Some(*old);
+            return (self.mapped(*old) == Some(new)).then_some(*old);
         }
         let below = self
             .targets
@@ -2925,10 +2975,13 @@ fn pair_ifunc_stubs(matching: &mut Matching<'_, '_>) -> usize {
     let mut made = 0;
     for (old, new) in found {
         let resolver = matching.old.ifunc[old as usize].unwrap_or(NO_RESOLVER);
-        let confidence = matching.old_pair[resolver as usize]
-            .map_or(0, |pair| matching.pairs[pair as usize].confidence);
+        // A stub's pair is no better proven than its resolver's.
+        let (confidence, sources) = matching.old_pair[resolver as usize].map_or((0, 0), |pair| {
+            let pair = &matching.pairs[pair as usize];
+            (pair.confidence, pair.sources & source::BARE)
+        });
         let before = matching.pairs.len();
-        matching.accept(old, new, basis::IFUNC_RESOLVER, confidence, 0);
+        matching.accept(old, new, basis::IFUNC_RESOLVER, confidence, sources);
         made += matching.pairs.len() - before;
     }
     made
@@ -2941,7 +2994,9 @@ fn pair_ifunc_stubs(matching: &mut Matching<'_, '_>) -> usize {
 /// a function of the image), each of those pairs holds the same slot of
 /// the same class in both builds. That is evidence from data, not from
 /// callers: the slot says which virtual function the code is, whatever
-/// the callers do. It pairs nothing and proves no code the same.
+/// the callers do. It pairs nothing and proves no code the same. A table
+/// that holds a pair of [`source::BARE`] confirms none: that the slots
+/// agree rests on a choice not proven.
 fn confirm_vtable_slots(matching: &mut Matching<'_, '_>) {
     let (old, new) = (matching.old, matching.new);
     let classes = |side: &Side<'_>| {
@@ -2979,7 +3034,10 @@ fn confirm_vtable_slots(matching: &mut Matching<'_, '_>) {
         let agrees = left.iter().zip(right).all(|(l, r)| {
             match (function_at(old, *l), function_at(new, *r)) {
                 (Some(l), Some(r)) => matching.old_pair[l as usize]
-                    .filter(|at| matching.pairs[*at as usize].new == r)
+                    .filter(|at| {
+                        let pair = &matching.pairs[*at as usize];
+                        pair.new == r && pair.sources & source::BARE == 0
+                    })
                     .map(|at| pairs.push(at))
                     .is_some(),
                 (None, None) => true,
@@ -3368,7 +3426,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             // A slot pairing says which function a slot holds, not which
             // data that function reads: it casts no vote.
             .filter(|(_, pair)| pair.basis != basis::VTABLE_SLOT)
-            .map(|(at, pair)| (at as u32, pair.old, pair.new, pair.basis)),
+            .map(|(at, pair)| (at as u32, pair)),
         use_names,
     );
     let (old_deep, new_deep) = (DeepKeys::placed(), DeepKeys::placed());
@@ -3442,9 +3500,25 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         })
         .map(|pair| (pair.old, pair.new))
         .collect();
+    // Where the callers' choice among the twins of one code fails for one
+    // pair, it proves none that rests on bare data: those twins are rivals
+    // again, all together.
+    let torn: HashSet<u64> = doubtful
+        .iter()
+        .map(|(o, _)| old_hashes[*o as usize])
+        .collect();
+    let (rivals, by_bare): (Vec<_>, Vec<_>) = by_bare
+        .into_iter()
+        .partition(|(o, _)| torn.contains(&old_hashes[*o as usize]));
+    doubtful.extend(rivals);
     for pair in by_bare {
         if let Some(at) = matching.old_pair[pair.0 as usize] {
             matching.pairs[at as usize].sources |= source::BARE;
+        }
+        for stub in &mut matching.pairs {
+            if matching.old.ifunc[stub.old as usize] == Some(pair.0) {
+                stub.sources |= source::BARE;
+            }
         }
     }
     // The stubs of a resolver no longer paired are no longer paired either.
@@ -3534,6 +3608,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
     let mut in_group_new = vec![false; new.len()];
     // Keyed afresh: the doubtful pairs above are no longer pairs.
     let (old_deep, new_deep) = (DeepKeys::placed(), DeepKeys::placed());
+    let first_tie = matching.pairs.len();
     for (_, (olds, news)) in components {
         if olds.is_empty() || news.is_empty() {
             continue;
@@ -3543,8 +3618,10 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         // that key: a pair. The rest stay rivals.
         let mut bare = 0;
         let (olds, news) = if olds.len() > 1 || news.len() > 1 {
-            let old_of = |ordinal: u32| matching.old_pair[ordinal as usize];
-            let new_of = |ordinal: u32| matching.new_pair[ordinal as usize];
+            // A pair that rests on bare data makes no full key alike.
+            let paired = |pair: Option<u32>, bare: bool| {
+                pair.filter(|at| bare || matching.pairs[*at as usize].sources & source::BARE == 0)
+            };
             let slot_only = |pair: u32| matching.pairs[pair as usize].basis == basis::VTABLE_SLOT;
             let keys = |side: &Side<'_>,
                         members: &[u32],
@@ -3572,6 +3649,8 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
                 keys
             };
             let alike = |olds: &[u32], news: &[u32], bare: bool| -> Vec<(u32, u32)> {
+                let old_of = |ordinal: u32| paired(matching.old_pair[ordinal as usize], bare);
+                let new_of = |ordinal: u32| paired(matching.new_pair[ordinal as usize], bare);
                 let old_keys = keys(old, olds, &old_of, true, &old_deep, bare);
                 let new_keys = keys(new, news, &new_of, false, &new_deep, bare);
                 old_keys
@@ -3643,6 +3722,21 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         }
         outcome.groups.push((olds, news));
     }
+    // A pair left over because another of the same code was paired on bare
+    // data rests on that choice too.
+    let by_bare: HashSet<u64> = matching
+        .pairs
+        .iter()
+        .filter(|pair| pair.sources & source::BARE != 0)
+        .flat_map(|pair| [old_hashes[pair.old as usize], new_hashes[pair.new as usize]])
+        .collect();
+    for pair in &mut matching.pairs[first_tie..] {
+        if by_bare.contains(&old_hashes[pair.old as usize])
+            || by_bare.contains(&new_hashes[pair.new as usize])
+        {
+            pair.sources |= source::BARE;
+        }
+    }
     // The stubs of resolvers the twins and ties above paired.
     pair_ifunc_stubs(&mut matching);
     outcome.removed = (0..old.len() as u32)
@@ -3664,7 +3758,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             // A slot pairing says which function a slot holds, not which
             // data that function reads: it casts no vote.
             .filter(|(_, pair)| pair.basis != basis::VTABLE_SLOT)
-            .map(|(at, pair)| (at as u32, pair.old, pair.new, pair.basis)),
+            .map(|(at, pair)| (at as u32, pair)),
         use_names,
     );
     let slot_pairs: Vec<bool> = pairs
@@ -3825,10 +3919,12 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
 /// those callers' calls unchanged unless the pair's own code and data are
 /// proven: the callers' calls are what made it. Nor does one that
 /// rests on data compared without the symbols one build has (see
-/// [`source::BARE`]), whatever else it changes.
+/// [`source::BARE`]), whatever else it changes and whatever slot of a
+/// virtual table holds it.
 pub(crate) fn rests_on_callers(pair: &Pair) -> bool {
-    (pair.same_code || pair.sources & source::BARE != 0 && !pair.identical)
-        && pair.sources & source::SLOT == 0
+    let only_same_code = pair.same_code && pair.sources & source::SLOT == 0;
+    let by_bare = pair.sources & source::BARE != 0 && !pair.identical;
+    (only_same_code || by_bare)
         && !matches!(
             pair.basis,
             basis::NAME | basis::IMPORT_THUNK | basis::EXACT_CODE
@@ -4443,6 +4539,35 @@ mod tests {
         // A pair's own vote alone is no evidence.
         let alone = self::map(&[(0x6000, 0x9200, 4)]);
         assert_eq!(alone.mapped(0x6000), None);
+    }
+
+    #[test]
+    fn a_vote_that_proves_nothing_places_nothing_and_only_objects() {
+        // Votes that count place 0x5000, and its neighbours by distance.
+        let votes = [(0x5000, 0x9000, 1), (0x5000, 0x9000, 2)];
+        let mut map = self::map(&votes);
+        // One agrees with the layout, two put a place elsewhere, one from
+        // each side, and two place an object far from any other.
+        map.doubt(&[
+            (0x5010, 0x9010),
+            (0x5020, 0x9024),
+            (0x5034, 0x9030),
+            (0xa0_0000, 0xb0_0000),
+            (0xa0_0000, 0xb0_0000),
+        ]);
+        assert_eq!(map.mapped(0x5000), Some(0x9000));
+        assert_eq!(map.mapped(0x5010), Some(0x9010));
+        assert_eq!(map.covering(0x9010), Some(0x5010));
+        for (old, new) in [(0x5020, 0x9020), (0x5030, 0x9030), (0x5024, 0x9024)] {
+            assert_eq!(map.mapped(old), None, "{old:x}");
+            assert_eq!(map.covering(new), None, "{new:x}");
+        }
+        assert_eq!(map.mapped(0xa0_0000), None);
+        // It objects to a place that votes put there too.
+        let mut map = self::map(&votes);
+        map.doubt(&[(0x5000, 0x9100)]);
+        assert_eq!(map.mapped(0x5000), None);
+        assert_eq!(map.covering(0x9000), None);
     }
 
     #[test]

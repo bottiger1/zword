@@ -1918,6 +1918,76 @@ fn twins_paired_without_one_symbol_table_prove_no_call() {
     }
 }
 
+#[test]
+fn what_rests_on_tables_read_without_one_symbol_table_proves_nothing_on() {
+    // One build of each pair is stripped, either way round. By the source:
+    // in bare_left each caller calls another function, over another table,
+    // one of them the function left over once two others of its code pair;
+    // in bare_banks bb_bump counts in another variable, between tables that
+    // differ past what a stripped build shows of them; in bare_slots each
+    // caller calls the other of two virtual functions that also changed
+    // places in their table. None of these is the same, and the functions
+    // that refer to nothing that changed are.
+    for (stem, moved, same) in [
+        (
+            "bare_left",
+            &["bl_c0", "bl_c1"][..],
+            &["bl_r1", "bl_r2"][..],
+        ),
+        (
+            "bare_banks",
+            &[
+                "bb_bump",
+                "bb_four",
+                "bb_five",
+                "bb_look1",
+                "bb_look2",
+                "bb_look3",
+                "bb_look4",
+                "bb_report",
+            ],
+            &["bb_same"],
+        ),
+        ("bare_slots", &["bs_c0", "bs_c1", "bs_make"], &["bs_c2"]),
+    ] {
+        let scratch = Scratch::new(&format!("bindiff-data-{stem}"));
+        let store = scratch.0.join("store");
+        let names = [format!("{stem}_base.so"), format!("{stem}_edit.so")];
+        let [base, edit] = names.each_ref().map(|name| fixture(name));
+        let [base_s, edit_s] = names.each_ref().map(|name| stripped(&scratch, name));
+        for (old, new) in [
+            (&base, &edit_s),
+            (&base_s, &edit),
+            (&edit, &base_s),
+            (&edit_s, &base),
+        ] {
+            let answer = zword(
+                &store,
+                &["diff", old, new, "--view", "identical", "--no-names"],
+            );
+            let identical: Vec<&str> = answer["rows"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{answer}"))
+                .iter()
+                .flat_map(|row| [&row["old"]["name"], &row["new"]["name"]])
+                .filter_map(Value::as_str)
+                .collect();
+            for function in moved {
+                assert!(
+                    !identical.contains(function),
+                    "{old} {new} {function}: {identical:?}"
+                );
+            }
+            for function in same {
+                assert!(
+                    identical.contains(function),
+                    "{old} {new} {function}: {identical:?}"
+                );
+            }
+        }
+    }
+}
+
 /// The path of a copy of a fixture without its symbol table.
 fn stripped(scratch: &Scratch, name: &str) -> String {
     let out = scratch.0.join(format!("stripped_{name}"));
