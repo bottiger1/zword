@@ -2242,6 +2242,25 @@ impl CalleeSource for CalleeNames {
             .unwrap_or(0)
     }
 
+    /// As for `argument_reads`: an import's own code is not known.
+    fn argument_uses(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> super::callee_reads::ArgumentUses {
+        if self.bound_functions.contains_key(&address)
+            || self.elf_slots.contains(&address)
+            || self.slots.contains_key(&address)
+            || self.import_stub(address)
+        {
+            return Default::default();
+        }
+        self.reads
+            .as_ref()
+            .map(|reads| reads.argument_uses(address, convention))
+            .unwrap_or_default()
+    }
+
     fn body_signature(
         &self,
         address: u64,
