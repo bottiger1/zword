@@ -3165,6 +3165,27 @@ fn the_same_jump_over_another_distance_is_no_change() {
 }
 
 #[test]
+fn twins_that_differ_in_the_distance_of_a_jump_still_pair() {
+    // jt_near and jt_far read different tables and are the same code but for
+    // the distance of their jump. The edit changes both tables, so both are
+    // changed, each paired with itself, and jt_main, which calls them as
+    // before, is identical.
+    let scratch = Scratch::new("bindiff-data-jump-twins");
+    let store = scratch.0.join("store");
+    let names = symbols(&fixture("jump_twins_base_n.elf"));
+    for stripped in ["_n", ""] {
+        let old = fixture(&format!("jump_twins_base{stripped}.elf"));
+        let new = fixture(&format!("jump_twins_edit{stripped}.elf"));
+        let changed = rows(&store, &old, &new, "changed", &[], &names);
+        for function in ["jt_near", "jt_far"] {
+            assert!(changed.contains_key(function), "{old}: {changed:?}");
+        }
+        let identical = rows(&store, &old, &new, "identical", &[], &names);
+        assert!(identical.contains_key("jt_main"), "{old}: {identical:?}");
+    }
+}
+
+#[test]
 fn code_a_function_jumps_to_that_jumps_back_into_it_is_compared_as_its_own() {
     // jb_one and jb_two both jump to the block jb_rare, which jumps back
     // into the middle of jb_one: nothing ties the block to one function as

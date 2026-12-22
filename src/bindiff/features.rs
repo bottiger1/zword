@@ -313,6 +313,8 @@ pub(crate) struct DecodedInstruction {
     pub strict: u32,
     pub loose: u32,
     pub flow: Flow,
+    /// An x86 branch whose distance is one byte.
+    pub short: bool,
 }
 
 /// One function, decoded for comparison.
@@ -1587,6 +1589,7 @@ fn decode_x86(
                 strict: INVALID_TOKEN,
                 loose: INVALID_TOKEN,
                 flow: Flow::Stop,
+                short: false,
             });
             after_stop = true;
             continue;
@@ -1953,6 +1956,7 @@ fn decode_x86(
             strict: strict.finish32(),
             loose: loose.finish32(),
             flow,
+            short: instruction.code() != instruction.code().as_near_branch(),
         });
         if !known && ends_unknown_extent(flow, decoder.ip(), furthest) {
             break;
@@ -2165,6 +2169,7 @@ fn decode_aarch64(_layout: &Layout, start: u64, bytes: &[u8], known: bool, decod
             strict: strict.finish32(),
             loose,
             flow,
+            short: false,
         });
         if !known && ends_unknown_extent(flow, pc + 4, furthest) {
             break;
@@ -2293,6 +2298,9 @@ pub(crate) struct Function {
     #[allow(dead_code)]
     pub calls: u32,
     pub flags: u32,
+    /// The strict tokens and which branches are short, which the tokens
+    /// leave out. It only chooses pairs: functions that are the same code
+    /// but for the distances of their jumps still tell apart by them.
     pub strict_hash: u64,
     pub shape_hash: u64,
 }
@@ -2946,7 +2954,12 @@ fn build_within(
                 }
             }
             let (blocks, edges, calls, shape_hash) = shape(&decoded.blocks());
-            let strict_hash = sequence_hash(decoded.instructions.iter().map(|row| row.strict));
+            let strict_hash = sequence_hash(
+                decoded
+                    .instructions
+                    .iter()
+                    .map(|row| row.strict ^ u32::from(row.short)),
+            );
             let row = &mut tables.functions;
             row.extend_from_slice(&function.address.to_le_bytes());
             let end = function.address.saturating_add(decoded.bytes);
