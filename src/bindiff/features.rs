@@ -237,6 +237,9 @@ pub(crate) struct Reference {
     pub through: bool,
     /// An x86 conditional jump that leaves the function's extent.
     pub conditional: bool,
+    /// An x86-64 jump that ends the function in a tail call: no compiler
+    /// goes to a part of the function's own there (see [`TailJump`]).
+    pub tail: bool,
 }
 
 /// Views of one place: the most a stored reference row holds, in the bits
@@ -246,16 +249,18 @@ const VIEW_SHIFT: u32 = 17;
 /// The bit of that word that says the reference is through a slot.
 const THROUGH: u32 = 1 << 16;
 /// The bits of that word's low byte that hold the kind, and the one that
-/// says the reference is a conditional jump.
-const KIND_MASK: u32 = 0x7f;
+/// says the reference is a conditional jump or a tail call.
+const KIND_MASK: u32 = 0x3f;
+const TAIL: u32 = 1 << 6;
 const CONDITIONAL: u32 = 1 << 7;
 
 impl Reference {
-    /// The kind, conditional mark, width, slot mark, view and indexed mark in a stored row's
-    /// last word.
+    /// The kind, tail call and conditional marks, width, slot mark, view and
+    /// indexed mark in a stored row's last word.
     fn packed(&self) -> u32 {
         self.kind as u32
             | if self.conditional { CONDITIONAL } else { 0 }
+            | if self.tail { TAIL } else { 0 }
             | u32::from(self.width) << 8
             | if self.through { THROUGH } else { 0 }
             | u32::from(self.view & MAX_VIEW) << VIEW_SHIFT
@@ -274,6 +279,7 @@ impl Reference {
             indexed: packed >> 31 != 0,
             through: packed & THROUGH != 0,
             conditional: packed & CONDITIONAL != 0,
+            tail: packed & TAIL != 0,
         })
     }
 
@@ -351,6 +357,7 @@ impl Decoded {
             indexed: false,
             through: false,
             conditional: false,
+            tail: false,
         });
     }
 
@@ -374,6 +381,7 @@ impl Decoded {
             indexed: true,
             through: false,
             conditional: false,
+            tail: false,
         });
     }
 
@@ -390,6 +398,7 @@ impl Decoded {
             indexed: false,
             through: true,
             conditional: false,
+            tail: false,
         });
     }
 
@@ -404,6 +413,7 @@ impl Decoded {
             indexed: false,
             through: false,
             conditional: false,
+            tail: false,
         });
     }
 
@@ -1342,6 +1352,83 @@ fn image_base_registers(
         .collect()
 }
 
+/// Whether an unconditional jump out of an x86-64 function can only be a
+/// tail call, as far as the code before it says. gcc jumps the same way to
+/// the part it moved out of the function (`f.cold`), but not from here:
+///
+/// - behind the function's epilogue (its frame given back: a register the
+///   ABI keeps popped, `leave`, or the bytes its first `sub rsp` took added
+///   again), where only its return or a tail call is left; or
+/// - at the end of a function that runs straight from its start to the
+///   jump and has no code behind it: a block with one way on, which nothing
+///   else enters, is one block with what follows, and one block lies in one
+///   part. A call ends the proof: the code behind one that does not return
+///   may be a landing pad.
+struct TailJump {
+    straight: bool,
+    restored: bool,
+    /// The bytes the first `sub rsp` takes, before any branch or call.
+    frame: Option<u64>,
+    /// The function's extent is known, so its start is one.
+    known: bool,
+}
+
+impl TailJump {
+    fn new(known: bool) -> Self {
+        Self {
+            straight: known,
+            restored: false,
+            frame: None,
+            known,
+        }
+    }
+
+    /// Goes past `instruction`.
+    fn pass(&mut self, instruction: &Instruction) {
+        if !self.known {
+            return;
+        }
+        if instruction.flow_control() != FlowControl::Next {
+            self.straight = false;
+            self.restored = false;
+            return;
+        }
+        let kept = || {
+            instruction.op0_kind() == OpKind::Register
+                && matches!(
+                    instruction.op0_register(),
+                    Register::RBX
+                        | Register::RBP
+                        | Register::R12
+                        | Register::R13
+                        | Register::R14
+                        | Register::R15
+                )
+        };
+        let of_stack = || {
+            (instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register() == Register::RSP
+                && matches!(
+                    instruction.op1_kind(),
+                    OpKind::Immediate8to64 | OpKind::Immediate32to64
+                ))
+            .then(|| instruction.immediate(1))
+        };
+        match instruction.mnemonic() {
+            Mnemonic::Pop => self.restored = kept(),
+            Mnemonic::Leave => self.restored = true,
+            Mnemonic::Sub if self.straight && self.frame.is_none() => self.frame = of_stack(),
+            Mnemonic::Add => {
+                if let Some(bytes) = of_stack() {
+                    self.restored = self.frame == Some(bytes);
+                }
+            }
+            Mnemonic::Push => self.restored = false,
+            _ => {}
+        }
+    }
+}
+
 /// True when a function of unknown extent ends after this instruction:
 /// control does not continue and no earlier branch goes further.
 fn ends_unknown_extent(flow: Flow, next: u64, furthest: u64) -> bool {
@@ -1525,6 +1612,8 @@ fn decode_x86(
     // A local-dynamic sequence: `lea rdi, [module pair]`, the call that
     // returns the module's block, then an access at an offset into it.
     let mut dynamic = Dynamic::None;
+    let mut tail = TailJump::new(bits == 64 && known);
+    let mut straight_end: Option<usize> = None;
     // The registers that hold the image base at each instruction, on
     // every path that reaches it (see `image_base_registers`).
     let based = layout
@@ -1568,6 +1657,14 @@ fn decode_x86(
         if let Some(frame) = &mut frame {
             frame.see(&instruction);
         }
+        // Code behind a jump at the end of straight code is entered from
+        // elsewhere, so the function does not end there.
+        if let Some(at) = straight_end.take() {
+            let reference: &mut Reference = &mut decoded.references[at];
+            reference.tail = false;
+        }
+        let (straight, restored) = (tail.straight, tail.restored);
+        tail.pass(&instruction);
         let mut strict = Hash::new(b'x');
         let mut loose = Hash::new(b'l');
         strict.u32(instruction.code() as u32);
@@ -1879,6 +1976,12 @@ fn decode_x86(
                 Some(target) if inside(target) => Flow::Jump(Some(target)),
                 Some(target) => {
                     decoded.reference(RefKind::Jump, target);
+                    if let Some(reference) = decoded.references.last_mut() {
+                        reference.tail = straight || restored;
+                    }
+                    if straight && !restored {
+                        straight_end = Some(decoded.references.len() - 1);
+                    }
                     Flow::Jump(None)
                 }
                 None => Flow::Jump(None),
@@ -4994,6 +5097,7 @@ mod tests {
                 indexed,
                 through,
                 conditional: false,
+                tail: false,
             };
             let mut row = 0x40_2000_u64.to_le_bytes().to_vec();
             row.extend(7_u32.to_le_bytes());

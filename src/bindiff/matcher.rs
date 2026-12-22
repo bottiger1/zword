@@ -2059,10 +2059,16 @@ pub(crate) struct Tied {
     /// (part, owner) by any symbol at their starts, whichever name each is
     /// shown under (see [`split_names`]).
     pub split: Vec<(u32, u32)>,
-    /// A conditional jump into a function may enter code of the function
-    /// that jumps: an x86-64 ELF image, whose conditional jumps the
-    /// features mark.
+    /// A jump into a function may enter code of the function that jumps:
+    /// an x86-64 ELF image, whose conditional jumps and proven tail calls
+    /// the features mark.
     pub branches: bool,
+    /// The symbols name the parts a compiler split off (one is `f.cold`),
+    /// so a function a symbol names that is no part by any of its names is
+    /// none of the function that jumps there. An image stripped of its
+    /// local symbols names no part, and gold drops the name of a part it
+    /// folds into a function.
+    pub names_parts: bool,
 }
 
 /// Where the suffix starts that a compiler gives the name of a part it
@@ -2153,9 +2159,9 @@ pub(crate) struct Side<'a> {
     /// that nothing ties to it as a part (see [`Side::find_parts`]). A
     /// change there is a change in what it runs.
     jumps_back: Vec<Vec<u32>>,
-    /// Per function: the other functions a conditional jump of it enters,
-    /// where nothing says whether that code is its own or a function it
-    /// ends in a tail call to. A change there leaves what it runs unproven.
+    /// Per function: the other functions a jump of it enters, directly or
+    /// through a jump table, where nothing says whether that code is its
+    /// own or a function it ends in a tail call to. A change there leaves what it runs unproven.
     may_run: Vec<Vec<u32>>,
     sorted_strict: Vec<Vec<u32>>,
     sorted_loose: Vec<Vec<u32>>,
@@ -2617,13 +2623,14 @@ impl<'a> Side<'a> {
     /// caller's row. A PE function with an unwind record of its own that is
     /// not chained (`own_unwind`) is never a part.
     ///
-    /// Code a function jumps to the start of that is no part of it, but
-    /// that it runs as its own, is listed apart for it (`jumps_back`): a
-    /// function whose code jumps back into the middle of it; one with a
-    /// symbol `f.cold` or `f.part.0` where the function has the name `f`
-    /// (`tied.split`); and one in `tied.branched`, which only conditional
-    /// jumps enter (gcc's tail call is no conditional jump), unless a symbol
-    /// gives it a name of another form.
+    /// Code a function jumps to the start of (directly, or through a jump
+    /// table) that is no part of it, but that it runs as its own, is listed
+    /// apart for it (`jumps_back`): a function whose code jumps back into
+    /// the middle of it; one with a symbol `f.cold` or `f.part.0` where the
+    /// function has the name `f` (`tied.split`); and one in
+    /// `tied.branched`, which only conditional jumps enter (gcc's tail call
+    /// is no conditional jump), unless a symbol gives it a name of another
+    /// form.
     ///
     /// Such a name proves neither one nor the other. clang does make a
     /// tail call conditional where it optimises for size, and the name is
@@ -2631,8 +2638,19 @@ impl<'a> Side<'a> {
     /// that is left on a cold part: of a function a linker folded the part
     /// into (`--icf=all`), or of one without code that lies at the same
     /// address. The same goes for a function something else enters or
-    /// names as well. So any other function a conditional jump enters is
-    /// listed as code that may be the jumping function's own (`may_run`).
+    /// names as well. So any other function a conditional jump or a jump
+    /// table enters is listed as code that may be the jumping function's
+    /// own (`may_run`). A switch's table goes to parts of its function, but
+    /// an array of functions called under a range check reads the same.
+    ///
+    /// So is one an unconditional jump enters: gcc reaches a cold part that
+    /// way where no test decides it (past the last case of a switch), and a
+    /// function that keeps no frame tail-calls with the same instruction.
+    /// Only where the jump is proven a tail call (`Reference::tail`) is the
+    /// function it enters another one, whose own row shows its change; so
+    /// is one such a jump or a table enters where the symbols would name
+    /// the part (`tied.names_parts`). A linker's stub (a lazy PLT entry
+    /// jumps to the table's start) has no parts.
     fn find_parts(&mut self, tied: &Tied, own_unwind: &[bool], symbols: &[bool]) {
         let count = self.len();
         let mut only_branched = vec![false; count];
@@ -2709,23 +2727,16 @@ impl<'a> Side<'a> {
             lands_in.dedup();
             self.lands_in[ordinal] = lands_in;
         }
+        // Another function by its symbol, where a part would have its own.
+        let named = |target: u32| tied.names_parts && symbols[target as usize];
         for ordinal in 0..count {
             let function = &self.features.functions[ordinal];
             let (mut jumps_back, mut may_run) = (Vec::new(), Vec::new());
-            for (reference, identity) in self
-                .features
-                .references_of(function)
-                .iter()
-                .zip(&self.identities[ordinal])
-            {
-                let (RefKind::Jump, Identity::Function(target)) = (reference.kind, *identity)
-                else {
-                    continue;
-                };
+            let mut run = |target: u32, may: bool| {
                 if target as usize == ordinal
                     || self.part_of[target as usize] == Some(ordinal as u32)
                 {
-                    continue;
+                    return;
                 }
                 if self.within[target as usize].contains(&(ordinal as u32))
                     || only_branched[target as usize]
@@ -2733,10 +2744,28 @@ impl<'a> Side<'a> {
                 {
                     jumps_back.push(target);
                 } else if tied.branches
-                    && reference.conditional
+                    && may
                     && self.part_of[ordinal] != Some(target)
+                    && self.thunk[ordinal].is_none()
                 {
                     may_run.push(target);
+                }
+            };
+            for (reference, identity) in self
+                .features
+                .references_of(function)
+                .iter()
+                .zip(&self.identities[ordinal])
+            {
+                if let (RefKind::Jump, Identity::Function(target)) = (reference.kind, *identity) {
+                    run(
+                        target,
+                        reference.conditional || !(reference.tail || named(target)),
+                    );
+                } else if tied.branches {
+                    for target in self.table_entries(reference).flatten() {
+                        run(target, !named(target));
+                    }
                 }
             }
             for list in [&mut jumps_back, &mut may_run] {
@@ -2765,7 +2794,27 @@ impl<'a> Side<'a> {
         }
     }
 
-    /// Whether a direct jump of `ordinal` goes to the start of `target`.
+    /// The function each entry outside its own function goes to of the jump
+    /// table `reference` reads, in the order of the entries (none for an
+    /// entry at no function's start). A jump through a table enters code as
+    /// a direct jump does.
+    fn table_entries(&self, reference: &Reference) -> impl Iterator<Item = Option<u32>> + '_ {
+        matches!(reference.kind, RefKind::Data | RefKind::SlotJump)
+            .then(|| self.features.place_at(reference.target, reference.access()))
+            .flatten()
+            .filter(|place| place.jump_table)
+            .into_iter()
+            .flat_map(|place| self.features.pointers_of(place))
+            .map(
+                |pointee| match self.resolver.target(RefKind::Data, *pointee, 0) {
+                    Target::Function(target) => Some(target),
+                    _ => None,
+                },
+            )
+    }
+
+    /// Whether a direct jump of `ordinal`, or one through a jump table, goes
+    /// to the start of `target`.
     fn jumps_to(&self, ordinal: u32, target: u32) -> bool {
         self.features
             .references_of(&self.features.functions[ordinal as usize])
@@ -2773,6 +2822,9 @@ impl<'a> Side<'a> {
             .zip(self.identities(ordinal))
             .any(|(reference, identity)| {
                 reference.kind == RefKind::Jump && *identity == Identity::Function(target)
+                    || self
+                        .table_entries(reference)
+                        .any(|entry| entry == Some(target))
             })
     }
 
@@ -4698,17 +4750,28 @@ fn unpaired_entries(
         Identity::Function(target) => Some(*target),
         _ => None,
     };
-    for ((reference, l), r) in left
+    let unpaired = |entry: &Entry| {
+        entry.0.is_some_and(|target| olds.contains(&target))
+            || entry.1.is_some_and(|target| news.contains(&target))
+    };
+    for (((left, right), l), r) in left
         .iter()
+        .zip(right)
         .zip(old.identities(old_run))
         .zip(new.identities(new_run))
     {
-        let entry = (function(l), function(r));
-        if matches!(reference.kind, RefKind::Jump)
-            && (entry.0.is_some_and(|target| olds.contains(&target))
-                || entry.1.is_some_and(|target| news.contains(&target)))
-        {
-            entered.insert(entry);
+        if matches!(left.kind, RefKind::Jump) {
+            entered.extend(Some((function(l), function(r))).filter(unpaired));
+            continue;
+        }
+        // The entries of a jump table correspond by their place in it.
+        let (mut olds, mut news) = (old.table_entries(left), new.table_entries(right));
+        loop {
+            let entry = match (olds.next(), news.next()) {
+                (None, None) => break,
+                (l, r) => (l.flatten(), r.flatten()),
+            };
+            entered.extend(Some(entry).filter(unpaired));
         }
     }
     Some(entered)

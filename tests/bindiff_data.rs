@@ -3026,6 +3026,53 @@ fn another_functions_name_on_a_cold_part_hides_no_change() {
 }
 
 #[test]
+fn a_cold_part_an_unconditional_jump_or_a_table_enters_hides_no_change() {
+    // The edit changes the cold parts of cj_base (entered by unconditional
+    // jumps) and cj_table (entered by its switch's table alone), so neither
+    // is ever identical; with the parts' names they are changed. cj_leaf
+    // changes too. cj_tail and cj_frame tail-call it, one from code with no
+    // branch, one behind its epilogue: they stay identical without names.
+    // cj_maybe does so in the way cj_base enters its part, so without names
+    // it is not proven identical, and not changed. cj_calm has no edit.
+    let scratch = Scratch::new("bindiff-data-cold-jump");
+    let store = scratch.0.join("store");
+    for (kind, stripped) in [("ld", "_n"), ("ld", ""), ("fold", "_n"), ("fold", "")] {
+        let names = symbols(&fixture(&format!("cold_jump_{kind}_base_n.elf")));
+        let old = fixture(&format!("cold_jump_{kind}_base{stripped}.elf"));
+        let new = fixture(&format!("cold_jump_{kind}_edit{stripped}.elf"));
+        let [changed, same_code, identical] = ["changed", "same_code", "identical"]
+            .map(|view| rows(&store, &old, &new, view, &[], &names));
+        for owner in ["cj_base", "cj_table"] {
+            assert!(!identical.contains_key(owner), "{old}: {identical:?}");
+        }
+        // gold drops the name of the part it folds into cj_zero.
+        for (owner, named) in [("cj_base", kind == "ld"), ("cj_table", true)] {
+            let view = if named && stripped == "_n" {
+                &changed
+            } else {
+                &same_code
+            };
+            assert!(view.contains_key(owner), "{old} {owner}: {view:?}");
+        }
+        assert!(changed.contains_key("cj_leaf"), "{old}: {changed:?}");
+        for caller in ["cj_tail", "cj_frame"] {
+            assert!(identical.contains_key(caller), "{old}: {identical:?}");
+        }
+        assert!(!changed.contains_key("cj_calm"), "{old}: {changed:?}");
+        let maybe = if (kind, stripped) == ("ld", "_n") {
+            &identical
+        } else {
+            &same_code
+        };
+        assert!(maybe.contains_key("cj_maybe"), "{old}: {maybe:?}");
+        for build in [&old, &new] {
+            let changed = rows(&store, build, build, "changed", &[], &names);
+            assert!(changed.is_empty(), "{build}: {changed:?}");
+        }
+    }
+}
+
+#[test]
 fn code_a_function_jumps_to_that_jumps_back_into_it_is_compared_as_its_own() {
     // jb_one and jb_two both jump to the block jb_rare, which jumps back
     // into the middle of jb_one: nothing ties the block to one function as
@@ -4954,7 +5001,10 @@ fn a_function_reached_only_by_a_tail_jump_is_listed_as_its_own_function() {
     // tw_wrap ends in a jump to tw_mix, the only reference to it, and the
     // edit changes tw_mix. Nothing proves tw_mix part of tw_wrap (no
     // name; cl gives it an unwind record of its own), so its change is a
-    // row of its own and tw_wrap is identical.
+    // row of its own and tw_wrap is not changed. cl's record proves it
+    // apart, so there tw_wrap is identical. In the stripped gcc build
+    // nothing does: gcc jumps from a function without a frame to its cold
+    // part in the same way (see cold_jump.c), so tw_wrap is the same code.
     for compiler in ["gcc", "cl"] {
         let suffix = if compiler == "cl" { "dll" } else { "so" };
         let old = tail_wrap(&format!("wrap_{compiler}_base.{suffix}"));
@@ -4972,10 +5022,15 @@ fn a_function_reached_only_by_a_tail_jump_is_listed_as_its_own_function() {
                 .unwrap();
             names.insert(mix, "tw_mix".to_owned());
         }
-        let identical = rows(&store, &old, &new, "identical", &[], &names);
+        let view = if compiler == "cl" {
+            "identical"
+        } else {
+            "same_code"
+        };
+        let listed = rows(&store, &old, &new, view, &[], &names);
         assert!(
-            identical.contains_key("tw_wrap"),
-            "{compiler}: tw_wrap is not identical: {identical:?}"
+            listed.contains_key("tw_wrap"),
+            "{compiler}: tw_wrap is not {view}: {listed:?}"
         );
         let changed = rows(&store, &old, &new, "changed", &[], &names);
         assert!(
@@ -5226,8 +5281,9 @@ fn a_part_only_a_jump_table_enters_is_its_function_s_only_when_the_table_is_prov
     // no decoding from the part's start reaches jumps back within the
     // part: it is sj_mid's. The edit changes only the four blocks.
     // sj_disp's table is whole (each entry lands in sj_disp or at
-    // sj_cold's start, compared by sj_cold's pair), so sj_disp is
-    // identical; sj_disp2's has no extent, so sj_disp2 is the same code.
+    // sj_cold's start, compared by sj_cold's pair), but sj_cold, which it
+    // enters and nothing says whose it is, changes: sj_disp is the same
+    // code. sj_disp2's has no extent, so sj_disp2 is the same code too.
     let names = symbols(&tail_wrap("sanjt_base_n.so"));
     let may_enter = vec!["may_enter_changed_part".to_string()];
     for stem in ["sanjt", "sanjt_n"] {
@@ -5263,10 +5319,11 @@ fn a_part_only_a_jump_table_enters_is_its_function_s_only_when_the_table_is_prov
             Some(&may_enter),
             "{stem}: {changed:?}"
         );
-        let identical = rows(&store, &old, &new, "identical", &[], &names);
-        assert!(identical.contains_key("sj_disp"), "{stem}: {identical:?}");
         let same = rows(&store, &old, &new, "same_code", &[], &names);
-        assert!(same.contains_key("sj_disp2"), "{stem}: {same:?}");
+        assert!(
+            same.contains_key("sj_disp") && same.contains_key("sj_disp2"),
+            "{stem}: {same:?}"
+        );
         let summary = zword(&store, &["diff", &old, &new, "--view", "summary"]);
         assert_eq!(
             summary["counts"]["parts"].as_u64(),

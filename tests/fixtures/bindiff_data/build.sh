@@ -803,3 +803,15 @@ for e in base edit; do
   gcc $N $F -DCALLED $def -o cold_name_called_${e}_n.elf cold_name.c
   strip --strip-all -o cold_name_called_$e.elf cold_name_called_${e}_n.elf
 done
+# cold_jump.c: position-dependent, cold parts that only an unconditional jump
+# or a jump table enters (all symbols, or none); fold: gold folds one of them
+# into a function that is called too.
+B="-O2 -g0 -nostdlib -fno-pie -no-pie -fno-stack-protector -fcf-protection=none -Wl,--build-id=none"
+for e in base edit; do
+  def=; [ $e = edit ] && def=-DEDIT
+  gcc $B -Wl,-e,cj_main $def -o cold_jump_ld_${e}_n.elf cold_jump.c
+  gcc $B -Wl,-e,cj_main -ffunction-sections -fuse-ld=gold -Wl,--icf=all \
+    -DFOLD $def -o cold_jump_fold_${e}_n.elf cold_jump.c
+  strip --strip-all -o cold_jump_ld_$e.elf cold_jump_ld_${e}_n.elf
+  strip --strip-all -o cold_jump_fold_$e.elf cold_jump_fold_${e}_n.elf
+done
