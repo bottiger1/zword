@@ -1208,7 +1208,6 @@ pub(crate) fn apply(
                 line_edits.push(edit);
             }
             context.line(line, &mut line_edits);
-            context.pointer_parameters(line, &mut line_edits);
             context.float_return(line, &mut line_edits);
             context.float_argument_values(line, &mut line_edits);
             context.void_result(
@@ -1221,6 +1220,21 @@ pub(crate) fn apply(
         }
         edits.push(line_edits);
         bools.push(context.bools.take());
+    }
+    if !header_done && let Some((_, _, source)) = &signature {
+        // Another tool's export is not checked against the code: only
+        // where the body reads through the pointer as it says.
+        let stated = matches!(source.as_str(), store::DECLARED | store::DEBUG_INFO);
+        let read: HashSet<String> = edits
+            .iter()
+            .flatten()
+            .filter(|edit| edit.kind == "field")
+            .flat_map(|edit| identifiers(&edit.was))
+            .map(str::to_owned)
+            .collect();
+        for (line, line_edits) in lines.iter().zip(&mut edits) {
+            context.pointer_parameters(line, line_edits, |ident| stated || read.contains(ident));
+        }
     }
     context.settle_bools(lines, function, &bools, &mut edits);
     // Under a `float` or `double` prototype that is not shown, the text
@@ -2776,7 +2790,12 @@ impl Context<'_> {
 
     /// The pointer parameters of a stored header that stays (its parameters
     /// are not the prototype's) in the types the body shows them with.
-    fn pointer_parameters(&self, line: &SourceLine, edits: &mut Vec<LineEdit>) {
+    fn pointer_parameters(
+        &self,
+        line: &SourceLine,
+        edits: &mut Vec<LineEdit>,
+        shown: impl Fn(&str) -> bool,
+    ) {
         let text = line.text.as_str();
         if text.starts_with([' ', '}'])
             || text.starts_with("//")
@@ -2790,7 +2809,10 @@ impl Context<'_> {
             let Some(ident) = text.get(start..end) else {
                 continue;
             };
-            if token.kind != TokenKind::Param || !self.typed_params.contains(&ident) {
+            if token.kind != TokenKind::Param
+                || !self.typed_params.contains(&ident)
+                || !shown(ident)
+            {
                 continue;
             }
             let Some(var) = self.vars.get(ident) else {
@@ -8780,6 +8802,12 @@ enum ElementUse {
     Converted(String),
     /// Only through a pointer to the type the text declares.
     Other,
+}
+
+/// The words of `text` that may name a variable.
+fn identifiers(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| is_identifier(word))
 }
 
 /// Whether the variable at `start` of `text` stands behind an `&`, whose
