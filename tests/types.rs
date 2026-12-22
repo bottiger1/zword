@@ -1953,3 +1953,44 @@ fn a_reference_is_the_object() {
     assert!(msvc("same").contains("return &a == &b;"));
     assert!(gcc("same").contains("return &b == &a;"));
 }
+
+/// `typed_refs`: C takes a sum that starts at a pointer as one that stays in
+/// its object, which is never null; one the code tests or compares as a
+/// number is computed as one.
+#[test]
+fn a_sum_that_is_a_number_is_computed_as_one() {
+    let scratch = fixtures::Scratch::new("types-sums");
+    let [msvc, gcc] = both_images(&scratch.0, "refs");
+    for text in [&msvc, &gcc] {
+        for (name, pointer) in [
+            ("sum_set", "p"),
+            ("sum_three", "end"),
+            ("below", "p"),
+            ("low_bits", "p"),
+            ("eighth", "p"),
+        ] {
+            let text = text(name);
+            let line = text
+                .lines()
+                .find(|line| line.starts_with("    return"))
+                .unwrap();
+            assert!(line.contains(&format!("(uint64_t){pointer}")), "{text}");
+        }
+        assert!(text("is_set").contains("return p != 0;"));
+        assert!(text("further").contains("return p + n;"));
+        let left = text("span_left");
+        assert!(left.contains("(uint64_t)n->cur"), "{left}");
+    }
+    let between = gcc("between");
+    assert!(
+        between.contains("(uint64_t)end - (uint64_t)cur"),
+        "{between}"
+    );
+    let left = msvc("span_left");
+    assert!(left.contains("(uint64_t)s->end != 0;"), "{left}");
+    let left = gcc("span_left");
+    assert!(
+        left.contains("uint64_t v1 = (uint64_t)s->end + 3;"),
+        "{left}"
+    );
+}

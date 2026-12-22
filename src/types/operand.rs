@@ -230,6 +230,12 @@ pub(super) fn used_whole(code: &str, mut start: usize, mut end: usize, bytes: u6
 /// to floating point or to a wider integer) before an integer conversion or
 /// a place takes its bits. `is_integer` says that an operand is shown as an
 /// integer; what is subtracted counts as a pointer otherwise.
+///
+/// A sum of a pointer that leaves its object is not defined in C, and gcc
+/// takes one as never null. So where it is a number to the text (tested,
+/// compared with an integer, kept as one, or part of a longer sum with a
+/// difference), it is one: only a sum that is an address, given to a
+/// pointer, a callee or the caller, or compared with another pointer stays.
 pub(super) fn pointer_stands(
     code: &str,
     mut start: usize,
@@ -239,6 +245,9 @@ pub(super) fn pointer_stands(
 ) -> bool {
     // The value so far is the difference of two pointers.
     let mut difference = false;
+    // It moved by a constant, and by something else.
+    let mut moved = false;
+    let mut varied = false;
     let bits_taken = |difference: bool| !difference || pointer_size == 8;
     for _ in 0..64 {
         if let Some((_, spelling)) = conversion(code, start) {
@@ -247,14 +256,19 @@ pub(super) fn pointer_stands(
                 return bits_taken(difference);
             }
             return spelling.ends_with('*')
-                || matches!(spelling, "bool" | "_Bool")
-                || integer(spelling).is_some_and(|bytes| !difference || bytes <= pointer_size);
+                || matches!(spelling, "bool" | "_Bool") && !(moved || varied || difference)
+                || !varied
+                    && integer(spelling)
+                        .is_some_and(|bytes| !difference || !moved && bytes <= pointer_size);
         }
         let before = &code[..start];
         if before.ends_with(['-', '~']) {
             return false;
         }
-        if before.ends_with(['*', '&', '!']) || word_end(before) {
+        if before.ends_with('!') {
+            return !(moved || varied || difference);
+        }
+        if before.ends_with(['*', '&']) || word_end(before) {
             return bits_taken(difference);
         }
         let Ok(group) = enclosing(code, start, end) else {
@@ -299,6 +313,32 @@ pub(super) fn pointer_stands(
                     }
                 }
                 ADD => {
+                    let mut minus = false;
+                    for index in run() {
+                        // The operand on the side away from the value.
+                        let (from, to) = if index < inner_left {
+                            let start = (0..index)
+                                .rev()
+                                .find(|&other| all[other].precedence() <= ADD)
+                                .map_or(from, |other| all[other].end());
+                            (start, all[index].at)
+                        } else {
+                            let end = (index + 1..all.len())
+                                .find(|&other| all[other].precedence() <= ADD)
+                                .map_or(to, |other| all[other].at);
+                            (all[index].end(), end)
+                        };
+                        let term = code[from..to].trim().trim_end_matches(';');
+                        let term = term.strip_prefix("return ").unwrap_or(term);
+                        if number(term).is_some() {
+                            moved = true;
+                        } else if all[index].text == "-" && !is_integer(term) && !minus {
+                            minus = true;
+                        } else {
+                            varied = true;
+                        }
+                    }
+                    let differed = difference;
                     difference |= run().any(|index| {
                         if all[index].text != "-" {
                             return false;
@@ -314,14 +354,40 @@ pub(super) fn pointer_stands(
                         let term = &code[all[index].end()..all.get(next).map_or(to, |op| op.at)];
                         next == index + 1 && !is_integer(term.trim().trim_end_matches(';'))
                     });
+                    varied |= differed || difference && moved;
                 }
                 SHIFT => {
                     if !difference || spelled(&[">>"]) {
                         return false;
                     }
                 }
-                RELATION => return !difference,
-                EQUALITY | BOTH | EITHER => return true,
+                RELATION | EQUALITY => {
+                    let plain = !(moved || varied || difference);
+                    // The other side, a pointer unless it is seen not to be.
+                    let index = if inner_left > left {
+                        inner_left - 1
+                    } else {
+                        inner_right
+                    };
+                    let (from, to) = if index < inner_left {
+                        let start = (0..index)
+                            .rev()
+                            .find(|&other| all[other].precedence() <= level)
+                            .map_or(from, |other| all[other].end());
+                        (start, all[index].at)
+                    } else {
+                        let end = (index + 1..all.len())
+                            .find(|&other| all[other].precedence() <= level)
+                            .map_or(to, |other| all[other].at);
+                        (all[index].end(), end)
+                    };
+                    let other = code[from..to].trim().trim_end_matches(';');
+                    let other = other.strip_prefix("return ").unwrap_or(other);
+                    let same =
+                        number(other) != Some(0) && number(other).is_none() && !is_integer(other);
+                    return !difference && (same || plain && level == EQUALITY);
+                }
+                BOTH | EITHER => return !(moved || varied || difference),
                 AND | XOR | OR => {
                     if !difference {
                         return false;
@@ -329,7 +395,7 @@ pub(super) fn pointer_stands(
                 }
                 CONDITION => {
                     if all.get(inner_right).is_some_and(|next| next.text == "?") {
-                        return true;
+                        return !(moved || varied || difference);
                     }
                 }
                 ASSIGN => {
@@ -339,7 +405,12 @@ pub(super) fn pointer_stands(
                     let place = code[from..assign.at].trim();
                     return match assign.text {
                         "=" => {
-                            !place.starts_with("*(float")
+                            // Kept as a number: `uint64_t v1`, `v1`.
+                            let number =
+                                !place.contains('*') && (place.contains(' ') || is_integer(place));
+                            !(number && (moved || varied))
+                                && (!varied || place.contains('*') && !place.starts_with('*'))
+                                && !place.starts_with("*(float")
                                 && !place.starts_with("*(double")
                                 && !place.starts_with("float ")
                                 && !place.starts_with("double ")
@@ -356,6 +427,12 @@ pub(super) fn pointer_stands(
             return bits_taken(difference);
         };
         let head = code[..open].trim_end();
+        if (moved || varied || difference)
+            && (code.as_bytes()[open] == b'['
+                || ["if", "while"].iter().any(|word| head.ends_with(word)))
+        {
+            return false;
+        }
         if code.as_bytes()[open] == b'['
             || ["if", "while", "switch"].iter().any(|word| {
                 head.strip_suffix(word)
