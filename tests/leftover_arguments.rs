@@ -103,7 +103,11 @@ fn a_register_the_callee_does_not_use_is_named_and_kept() {
         &["(rdx, rcx /*~ not read by the callee: r8 v1 */)"],
     );
     // `sum(3, a, b, *p)`, variadic: the callee stores all four registers.
-    msvc.check("variadic", &["(3, rcx, rdx, *r8)"], &["(3, rcx, rdx, *r8)"]);
+    msvc.check(
+        "variadic",
+        &["v1 = *r8;", "(3, rcx, rdx, v1)"],
+        &["(3, rcx, rdx, v1)"],
+    );
     let gcc = Fixture::new("leftover_gcc.so");
     gcc.check(
         "passes_ignored_twice",
@@ -213,10 +217,15 @@ fn a_register_read_after_a_call_that_keeps_it_is_used() {
             for flags in [&[][..], &["--readable"][..]] {
                 let text = fixture.text(function, flags);
                 assert!(!text.contains(UNREAD), "{function}: {text}");
-                let list = ["field_0", "field_8", "field_18", "field_10"]
+                let list = ["field_0", "field_8", "field_18"]
                     .map(|field| format!("{pointer}->{field}"))
                     .join(", ");
-                assert!(text.contains(&format!("({list})")), "{function}: {text}");
+                for part in [
+                    &format!("v1 = {pointer}->field_10;"),
+                    &format!("({list}, v1)"),
+                ] {
+                    assert!(text.contains(part), "{function}: {text}");
+                }
             }
         }
     }
@@ -225,7 +234,7 @@ fn a_register_read_after_a_call_that_keeps_it_is_used() {
     msvc.check(
         "calls_drops",
         &[&format!("{UNREAD}sub_1800010a0 r9")],
-        &["/*~ not read by the callee: r9 rcx->field_10 */"],
+        &["/*~ not read by the callee: r9 v1 */"],
     );
 }
 
