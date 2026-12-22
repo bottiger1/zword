@@ -236,6 +236,7 @@ pub mod bindiff;
 // IDA and Ghidra interchange (batch 10, interop track).
 pub mod interop;
 // Types and debug info (batch 10, types track).
+pub mod tables;
 pub mod types;
 
 // A client of a live debug server (batch 10b, debug track).

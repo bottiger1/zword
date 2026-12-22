@@ -3967,6 +3967,17 @@ struct ResolveDataRequest {
     name: Option<String>,
     /// Hexadecimal virtual address of the data, for example 0x100008000.
     address: Option<String>,
+    /// Decode the static table at address into rows (with address only).
+    #[serde(default)]
+    rows: bool,
+    /// With rows: the record size in bytes, or the name of a saved struct
+    /// (define_types), whose field names are used.
+    record: Option<String>,
+    /// With rows: the number of rows, where the symbol gives no size.
+    count: Option<u64>,
+    /// With rows: the bytes of each row too.
+    #[serde(default)]
+    raw: bool,
 }
 
 /// A function named by name or by address.
@@ -5229,6 +5240,9 @@ impl Zword {
                     shape_answer,
                 );
                 zword::classes::present::show_definitions(&mut value);
+                if shape.is_some_and(|(tool, _)| tool == onecall::Tool::Decompile) {
+                    zword::tables::show::attach(&session, &mut value);
+                }
                 if verbose {
                     zword::annotations::present::continue_verbose(&mut value);
                 }
@@ -10638,7 +10652,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Resolve a data symbol by name or hex address from path or binary_id: kind, section, segment, symbol size, declared_type (saved type or debug info, with source), stored bytes, decompilable, and pointee. pointee reads the bytes as a pointer through Mach-O chained or opcode fixups (arm64e PAC key and diversity shown), ELF relative relocations or import slots, and follows up to 4 hops to a C string, CFString, Objective-C class, function, import, or another pointer; else a number, text, zero_fill or unknown. raw, value, via and text are read from the file; kinds are inferred. Writes no annotation or analysis; a path is imported and the function index built on first use."
+        description = "Resolve a data symbol by name or hex address from path or binary_id: kind, section, segment, symbol size, declared_type (saved type or debug info, with source), stored bytes, decompilable, and pointee. pointee reads the bytes as a pointer through Mach-O chained or opcode fixups (arm64e PAC key and diversity shown), ELF relative relocations or import slots, and follows up to 4 hops to a C string, CFString, Objective-C class, function, import, or another pointer; else a number, text, zero_fill or unknown. raw, value, via and text are read from the file; kinds are inferred. rows with address decodes the static table (array of records) there: strings, symbols and functions behind its pointers, small numbers, zero cells left out; layout says whether the record size is certain, likely or uncertain (then no rows and the reason). Writes no annotation or analysis; a path is imported and the function index built on first use."
     )]
     async fn resolve_data(
         &self,
@@ -10652,6 +10666,33 @@ impl Zword {
             },
             _ => return failure(anyhow::anyhow!("provide exactly one of name or address")),
         };
+        if request.rows {
+            let onecall::Subject::Address(address) = subject else {
+                return failure(anyhow::anyhow!("rows needs address, not name"));
+            };
+            let asked = zword::tables::show::Asked {
+                record: request.record.clone(),
+                count: request.count,
+                raw: request.raw,
+            };
+            return self
+                .one_call(
+                    "resolve_data",
+                    request.binary,
+                    json!({
+                        "address": request.address,
+                        "rows": true,
+                        "record": request.record,
+                        "count": request.count,
+                        "raw": request.raw,
+                    }),
+                    Needs::REFERENCES,
+                    None,
+                    None,
+                    move |session| zword::tables::show::at_address(session, address, &asked),
+                )
+                .await;
+        }
         self.one_call(
             "resolve_data",
             request.binary,
@@ -21815,6 +21856,10 @@ mod tests {
                     binary: by_path(),
                     name: Some("_table".to_owned()),
                     address: None,
+                    rows: false,
+                    record: None,
+                    count: None,
+                    raw: false,
                 }))
                 .await,
         );
