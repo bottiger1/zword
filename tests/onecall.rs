@@ -4612,6 +4612,36 @@ fn a_value_read_after_a_join_as_argument_or_result_keeps_its_variable() {
     }
 }
 
+/// `guarded.cpp` of `tests/fixtures/float_lanes`: a call in a `try` block
+/// takes a dot product while registers hold what only the handler reads.
+/// The body has no use for those values; both functions still print, with
+/// the call in its `try` block and their results.
+#[test]
+fn a_protected_call_beside_values_only_its_handler_reads_is_decompiled() {
+    let file = "guarded.so";
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/float_lanes")
+            .join(file),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-float-lanes-guarded", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    assert!(rows.iter().all(|row| row.1 != "failed"), "{rows:?}");
+    for (address, result) in [
+        ("0x10a0", "    return 0;\n"),
+        ("0x10f0", "    return rdx;\n"),
+    ] {
+        let text = complete_row(&rows, file, address);
+        let guarded = text
+            .split_once("    try { // catch-all region 1\n")
+            .and_then(|(_, rest)| rest.split_once("    } catch (...) {\n"))
+            .unwrap_or_else(|| panic!("{address}: no try block in {text}"));
+        assert!(guarded.0.contains("act("), "{address}: {text}");
+        assert!(guarded.1.contains(result), "{address}: {text}");
+    }
+}
+
 /// `tests/fixtures/float_lanes` (see its README): lanes of an XMM register
 /// that are read, written or computed alone print as scalar floats; a loop
 /// over an array of vectors, fields of integers and a register that is

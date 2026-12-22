@@ -6,8 +6,9 @@
 use super::*;
 use crate::decompile::dom::tests::Rng;
 use crate::decompile::eval::{Event, V, run_hir_from};
-use crate::decompile::hir::Terminator;
+use crate::decompile::hir::{Arg, ArgLoc, CallSite, MemId, RetLoc, Target, Terminator};
 use crate::decompile::rules::tests::Sketch;
+use crate::ssa::Variable;
 
 const ONES: u128 = 0x3f800000_3f800000_3f800000_3f800000;
 const SIGNS: u128 = 0x80000000_80000000_80000000_80000000;
@@ -436,6 +437,83 @@ fn the_absolute_value_of_a_double_stays_one_lane() {
             if let Op::Store { v, .. } = function.value(id).op {
                 assert_eq!(function.value(v).bits, 64);
             }
+        }
+    }
+}
+
+/// A call an exception table protects, with the registers its landing pad
+/// starts with.
+fn protected(mem: MemId, preserved: Vec<Arg>) -> Box<CallSite> {
+    Box::new(CallSite {
+        target: Target::Direct { address: 0x2000 },
+        convention: None,
+        args: Vec::new(),
+        mem,
+        link_address: None,
+        assumption: None,
+        preserved: preserved.into(),
+        stack: Vec::new(),
+    })
+}
+
+/// A value only a protected call's record names may be removed; its entry
+/// then names none. The entries that remain are read whole, the lanes of
+/// other registers are split as without the call.
+#[test]
+fn a_removed_register_of_a_protected_call_is_no_value() {
+    for tail in [false, true] {
+        for held in [false, true] {
+            let mut s = Sketch::new();
+            let mem = s.memory();
+            let (a, b) = (s.int(128), s.int(128));
+            let product = packed(&mut s, X86FloatOp::PackedMultiply, 32, &[a, b]);
+            let var = s.var(
+                Variable::Register {
+                    root: "held".into(),
+                },
+                128,
+                Class::Int,
+            );
+            let entry = |value| Arg {
+                loc: ArgLoc::Register(var),
+                value,
+                written: false,
+                spare: false,
+            };
+            let mut registers = vec![entry(ValueId::MAX)];
+            if held {
+                registers.push(entry(product));
+            }
+            let site = protected(mem, registers);
+            assert_eq!(site.preserved.recorded(), 1 + usize::from(held));
+            assert_eq!(site.preserved.iter().count(), usize::from(held));
+            let lane = extract(&mut s, product, 32, 32);
+            let out = s.int(64);
+            let stored = s.place(
+                Op::Store {
+                    mem_in: mem,
+                    addr: out,
+                    v: lane,
+                },
+                0,
+                Class::Mem,
+            );
+            if tail {
+                let var = s.var(Variable::Memory, 0, Class::Mem);
+                s.terminate(
+                    0,
+                    Terminator::TailCall {
+                        site,
+                        values: vec![(RetLoc::Memory(var), stored)],
+                    },
+                );
+            } else {
+                s.place(Op::Call(site), 0, Class::Tuple);
+                s.returns(0, &[stored]);
+            }
+            let mut function = s.finish();
+            assert_eq!(run(&mut function), !held, "tail {tail}");
+            assert_eq!(packed_left(&function), usize::from(held), "tail {tail}");
         }
     }
 }

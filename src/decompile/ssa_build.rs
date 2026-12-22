@@ -1945,7 +1945,7 @@ impl<S: Sink> Lower<'_, S> {
                 mem: memory.id,
                 link_address,
                 assumption,
-                preserved,
+                preserved: preserved.into(),
                 stack: Vec::new(),
             })),
             0,

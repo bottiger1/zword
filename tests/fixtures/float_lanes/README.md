@@ -2,7 +2,7 @@
 
 Vectors of three and four floats that compilers keep in one XMM register,
 and packed code that is no such vector, for `tests/onecall.rs`. Built by
-`build.sh` from `lanes.c` and `joins.c`; no runtime libraries, no debug information.
+`build.sh` from `lanes.c`, `joins.c` and `guarded.cpp`; no runtime libraries, no debug information.
 No image is ever run.
 
 | File | Compiler | SHA-256 |
@@ -11,6 +11,7 @@ No image is ever run.
 | `lanes.so` | gcc 13 `-O2` | `539b50bf3fde2f7c0e4a497fd3a7fcaef670ce00c625dd2c14635a64271b32f5` |
 | `joins.dll` | MSVC 19.50 `/O1` | `30cf9bee26a734fb5aedd49f7c7d73c314e04bbdce8de1dea370e47784c00f81` |
 | `joins.so` | gcc 13 `-Os` | `07752c1fd674d7d5d28ca4e1a1a3ac98a75610ed9557e6dab1b801c4914b1823` |
+| `guarded.so` | g++ 13 `-O2` | `5b09331e8b9e9a60f2720703312a6c44b05c9251d221d144db7615288a76a0bd` |
 
 | Function | Code |
 |---|---|
@@ -37,3 +38,11 @@ it, in an XMM register:
 | `constant_result`, `loaded_result` | the result |
 | `argument_double` | the argument of a call, a double |
 | `before_last` | the result, from the last step but one of a loop |
+
+In `guarded.cpp` a call in a `try` block takes a dot product, and registers
+hold what only the handler reads, which the function's body has no use for:
+
+| Function | Code |
+|---|---|
+| `guarded` | only lanes of the product are read |
+| `kept` | the product is also stored whole after the call |

@@ -1068,7 +1068,7 @@ fn observed_calls(function: &crate::decompile::hir::Function) -> Vec<(u64, usize
             crate::decompile::hir::Op::Call(site) => {
                 let &first = function.origins.members(value.origin).first()?;
                 let address = function.insns.get(first as usize)?.address;
-                Some((address, site.preserved.len()))
+                Some((address, site.preserved.recorded()))
             }
             _ => None,
         })

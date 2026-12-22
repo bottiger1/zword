@@ -606,6 +606,45 @@ pub struct Arg {
     pub spare: bool,
 }
 
+/// The registers recorded before a protected call
+/// ([`CallSite::preserved`]). A value that was removed since leaves an entry
+/// that names none; the list is private so that no reader can take that
+/// entry's `ValueId::MAX` for a value.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct Preserved(Vec<Arg>);
+
+impl Preserved {
+    /// The registers whose value is still in the function.
+    pub fn iter(&self) -> impl Iterator<Item = &Arg> {
+        self.0.iter().filter(|arg| arg.value != ValueId::MAX)
+    }
+
+    /// Whether the call recorded no register. One that recorded some whose
+    /// values were all removed is not empty.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Registers recorded, with those whose value was removed.
+    pub fn recorded(&self) -> usize {
+        self.0.len()
+    }
+
+    fn map_values(&mut self, mut apply: impl FnMut(&mut ValueId)) {
+        self.0
+            .iter_mut()
+            .filter(|arg| arg.value != ValueId::MAX)
+            .for_each(|arg| apply(&mut arg.value));
+    }
+}
+
+impl From<Vec<Arg>> for Preserved {
+    fn from(registers: Vec<Arg>) -> Self {
+        Self(registers)
+    }
+}
+
 /// A call as recorded: the target and the state the callee may read. Argument
 /// and result recovery belong to a later stage and extend this record.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -627,10 +666,10 @@ pub struct CallSite {
     /// hold before a call an exception table protects (x86-64 ELF): the
     /// state its landing pad starts in. Observations only: they are no
     /// operands, so nothing counts them as uses and dead-code elimination
-    /// may remove what only they name, which leaves `ValueId::MAX`.
-    /// Passes that renumber or forward values update them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub preserved: Vec<Arg>,
+    /// may remove what only they name. Passes that renumber or forward
+    /// values update them.
+    #[serde(default, skip_serializing_if = "Preserved::is_empty")]
+    pub preserved: Preserved,
     /// A tail call's stack arguments, slot by slot from the first: what
     /// memory holds at the jump in the slots its callee reads them from.
     /// A call's stack arguments are found from the stores before it.
@@ -653,10 +692,7 @@ impl CallSite {
         self.args.iter_mut().for_each(|arg| apply(&mut arg.value));
         self.stack.iter_mut().for_each(&mut apply);
         apply(&mut self.mem);
-        self.preserved
-            .iter_mut()
-            .filter(|arg| arg.value != ValueId::MAX)
-            .for_each(|arg| apply(&mut arg.value));
+        self.preserved.map_values(apply);
     }
 }
 

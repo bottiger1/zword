@@ -283,9 +283,9 @@ impl Text<'_> {
                 continue;
             };
             let mut held = Vec::new();
-            for arg in &site.preserved {
+            for arg in site.preserved.iter() {
                 let super::hir::ArgLoc::Register(var) = arg.loc;
-                let (Some(root), true) = (self.root(var), arg.value != ValueId::MAX) else {
+                let Some(root) = self.root(var) else {
                     continue;
                 };
                 // A preserved register that still holds its own entry value
@@ -604,7 +604,6 @@ pub(crate) fn observed_in(
         let held = site
             .preserved
             .iter()
-            .filter(|arg| arg.value != ValueId::MAX)
             .filter_map(|arg| {
                 let super::hir::ArgLoc::Register(var) = arg.loc;
                 let Variable::Register { root } = &function.vars.get(usize::from(var))?.variable
