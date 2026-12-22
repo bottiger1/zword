@@ -54,6 +54,7 @@ use super::calls::{
 use super::hir::{ArgLoc, Function, Op, RetLoc, Target, Terminator, ValueId};
 use super::library_types::{BodyReturn, BodySignature};
 use super::profile::ProfileId;
+use super::register_flow::{Late, LateUses, Registers, Writes};
 use super::return_uses::{CallerIndex, UnreadResult};
 use super::ssa_build::{self, BuildOptions};
 
@@ -142,6 +143,8 @@ pub struct BodyReads {
     /// bound beside the lower one above; `None` when the body does not
     /// give one.
     pub uses: Option<RegisterUses>,
+    /// System V and Microsoft x64: the registers the code found writes.
+    pub writes: Option<Arc<Writes>>,
 }
 
 /// What a whole body may do with the integer argument registers it
@@ -153,10 +156,17 @@ pub struct RegisterUses {
     /// `passed` may use: an instruction (a store of it included), a
     /// callee through a pointer, the caller through a result register.
     pub used: u32,
+    /// Those of `used` an instruction with a model does read.
+    pub read: u32,
+    /// Those of `used` in place at a jump through a pointer: the function
+    /// there takes them, if it takes a stack argument of the caller's.
+    pub left: u32,
     /// Registers another function of the image may receive, by its
     /// address: the entry value of the register of bit `.1` in that of
-    /// bit `.2` at a call or a jump there.
-    pub passed: Vec<(u64, u32, u32)>,
+    /// bit `.2` at a call or (`.3`) a jump there.
+    pub passed: Vec<(u64, u32, u32, bool)>,
+    /// What may read them after a call that may have left them alone.
+    pub late: Arc<LateUses>,
 }
 
 /// What a function leaves in the floating-point result registers where it
@@ -674,24 +684,28 @@ pub fn register_uses(
         }
     }
     let mut uses = RegisterUses::default();
-    let mut pass = |destination: u64, from: u32, to: u32| {
+    let mut pass = |destination: u64, from: u32, to: u32, jump: bool| {
         for bit in (0..registers.len()).map(|index| 1u32 << index) {
-            if from & bit != 0 && !uses.passed.contains(&(destination, bit, to)) {
-                uses.passed.push((destination, bit, to));
+            let passed = (destination, bit, to, jump);
+            if from & bit != 0 && !uses.passed.contains(&passed) {
+                uses.passed.push(passed);
             }
         }
     };
     let mut used = 0u32;
+    // What a call and a jump through a pointer receive.
+    let (mut placed, mut left) = (0u32, 0u32);
     // What a call or a jump to `target` receives: the registers in
     // `values` and, where no call came before, those the body never names.
     let mut receives = |target: Option<u64>,
                         values: &mut dyn Iterator<Item = (usize, ValueId)>,
                         untouched: bool,
-                        used: &mut u32| {
+                        jump: bool,
+                        unknown: &mut u32| {
         for (var, value) in values {
             match (target, bit_of.get(&var)) {
-                (Some(address), Some(&to)) => pass(address, of(value), to),
-                _ => *used |= of(value),
+                (Some(address), Some(&to)) => pass(address, of(value), to, jump),
+                _ => *unknown |= of(value),
             }
         }
         if untouched {
@@ -700,8 +714,8 @@ pub fn register_uses(
                     continue;
                 }
                 match target {
-                    Some(address) => pass(address, bit, bit),
-                    None => *used |= bit,
+                    Some(address) => pass(address, bit, bit, jump),
+                    None => *unknown |= bit,
                 }
             }
         }
@@ -743,7 +757,8 @@ pub fn register_uses(
                             (usize::from(var), arg.value)
                         }),
                         std::mem::replace(&mut untouched, false),
-                        &mut used,
+                        false,
+                        &mut placed,
                     );
                 }
                 op => op.for_each_operand(|operand| used |= of(operand)),
@@ -756,7 +771,8 @@ pub fn register_uses(
                     .iter()
                     .map(|&(loc, value)| (usize::from(loc.var()), value)),
                 untouched,
-                &mut used,
+                true,
+                &mut left,
             );
         };
         match &block.term {
@@ -778,7 +794,8 @@ pub fn register_uses(
                         (usize::from(var), arg.value)
                     }),
                     untouched,
-                    &mut used,
+                    true,
+                    &mut left,
                 );
                 // Kept registers alone are no use.
                 let _ = values;
@@ -815,15 +832,17 @@ pub fn register_uses(
                 }
                 match rdx {
                     None => {}
-                    Some(None) if untouched => used |= 1 << 2,
+                    Some(None) if untouched => placed |= 1 << 2,
                     Some(None) => {}
                     // Named: the return does not say what it holds there.
-                    Some(Some(_)) => used |= 1 << 2,
+                    Some(Some(_)) => placed |= 1 << 2,
                 }
             }
         }
     }
-    uses.used = used;
+    uses.used = used | placed | left;
+    uses.read = used;
+    uses.left = left;
     uses.passed.sort_unstable();
     Some(uses)
 }
@@ -1901,6 +1920,15 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
         )
     });
     let mut reads = body_reads(&build.function, convention, &tail_jumps);
+    if abi.is_some() {
+        // Code a traversal found past the function's end, or before it gave
+        // up, may be another's: only what lies inside the declared range
+        // counts then.
+        let end = (!graph_whole).then(|| declared_end(image, entry));
+        reads.writes = Some(Arc::new(super::register_flow::writes(&ir, |address| {
+            end.is_none_or(|end| end.is_some_and(|end| (entry..end).contains(&address)))
+        })));
+    }
     // A function that starts with a call into a speculation trap whose
     // callee does not return to this function's caller is a retpoline:
     // that callee returns through the pointer it stored, a jump through a
@@ -1917,13 +1945,25 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
         && graph_whole
         && !retpoline(&ir, &pops)
         && let Some(unmodeled) = unmodeled_reads(&ir, convention)
+        && let Some(late) = super::register_flow::late_uses(&ir, convention)
     {
         reads.uses = register_uses(&build.function, convention, &tail_jumps).map(|mut uses| {
             uses.used |= unmodeled;
+            uses.late = Arc::new(late);
             uses
         });
     }
     Some(reads)
+}
+
+/// See [`StoredReads::declared_end`].
+fn declared_end(image: &Image, entry: u64) -> Option<u64> {
+    image
+        .function_extents()
+        .get(&entry)
+        .copied()
+        .flatten()
+        .or_else(|| image.unwind_facts().ranges.get(&entry).copied())
 }
 
 /// The integer argument registers of `convention` (System V or Microsoft
@@ -2237,13 +2277,7 @@ impl StoredReads {
     /// sized symbol or unwind row, else the range of its ELF frame
     /// description.
     pub(super) fn declared_end(&self, entry: u64) -> Option<u64> {
-        let image = self.image()?;
-        image
-            .function_extents()
-            .get(&entry)
-            .copied()
-            .flatten()
-            .or_else(|| image.unwind_facts().ranges.get(&entry).copied())
+        declared_end(self.image()?, entry)
     }
 
     fn image(&self) -> Option<&Image> {
@@ -2480,13 +2514,41 @@ impl StoredReads {
     }
 
     /// What is known of the integer argument registers of the function at
-    /// `entry`; see [`resolve_argument_uses`].
-    pub fn argument_uses(&self, entry: u64, convention: CallConvention) -> ArgumentUses {
+    /// `entry`; see [`resolve_argument_uses`]. `import` as for
+    /// [`resolve_float_results`].
+    pub fn argument_uses(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        import: impl Fn(u64) -> Option<Import>,
+    ) -> ArgumentUses {
         let registers = (1 << argument_registers(convention).len()) - 1;
-        let uses = resolve_argument_uses(entry, |address| self.body(address, convention));
+        // One query's callees, each looked at once.
+        let mut known: HashMap<u64, Registers> = HashMap::new();
+        let mut written = |entry: u64| {
+            *known.entry(entry).or_insert_with(|| {
+                let mut budget = MAX_BODIES;
+                super::register_flow::written(
+                    entry,
+                    convention,
+                    &mut |address| {
+                        budget = budget.checked_sub(1)?;
+                        let writes = self.body(address, convention)?.writes?;
+                        Some(Writes::clone(&writes))
+                    },
+                    &import,
+                )
+            })
+        };
+        let uses = resolve_argument_uses(
+            entry,
+            |address| self.body(address, convention),
+            |address, register| written(address) & (1 << register) != 0,
+        );
         ArgumentUses {
             unread: uses.unread & registers,
             used: uses.used & registers,
+            destroyed: destroyed_arguments(written(entry), convention),
         }
     }
 
@@ -2654,9 +2716,26 @@ pub fn resolve_reads(entry: u64, mut body: impl FnMut(u64) -> Option<BodyReads>)
 pub struct ArgumentUses {
     /// No code reached from a call reads the register as an argument.
     pub unread: u32,
-    /// Code reached from a call uses the register's value, or hands it to
-    /// a destination that is not known: no compiler can take it for unread.
+    /// Code reached from a call reads the register, or the register is in
+    /// place where that code jumps through a pointer: a function there that
+    /// takes a stack argument of the call takes the register too.
     pub used: u32,
+    /// A call destroys the register, as a compiler that sees the callee
+    /// reckons it (`register_flow::written`): bit N for the Nth integer
+    /// argument register, bit `8 + N` for XMM N of the first eight.
+    pub destroyed: u32,
+}
+
+/// [`ArgumentUses::destroyed`] of the registers `written`.
+pub fn destroyed_arguments(written: Registers, convention: CallConvention) -> u32 {
+    let integers = argument_registers(convention)
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| {
+            super::register_flow::number(name).is_some_and(|number| written & (1 << number) != 0)
+        })
+        .fold(0, |mask, (index, _)| mask | 1 << index);
+    integers | (written >> 16 & 0xff) << 8
 }
 
 /// The [`ArgumentUses`] of the function at `entry`: what its own body and
@@ -2664,35 +2743,64 @@ pub struct ArgumentUses {
 /// ([`RegisterUses`], an upper bound of what is read). A destination
 /// without a body, one past the depth or the body budget, and a register
 /// passed around a chain of calls in another register's place count as
-/// reads that are not known, so each bit is a proof.
+/// reads that are not known, so each bit is a proof. `destroys` says whether
+/// a call of the function at an address is shown to destroy a register
+/// (`register_flow::written`): without that a value is still there after it.
 pub fn resolve_argument_uses(
     entry: u64,
     mut body: impl FnMut(u64) -> Option<BodyReads>,
+    mut destroys: impl FnMut(u64, u8) -> bool,
 ) -> ArgumentUses {
     let mut budget = MAX_BODIES;
     let mut limited = |address: u64| {
         budget = budget.checked_sub(1)?;
         body(address)?.uses
     };
-    /// The registers of `wanted` the function at `entry` may use, and
-    /// those it does.
+    /// The registers of `wanted` the function at `entry` may use, those it
+    /// reads, and those left in place at a jump through a pointer.
     fn visit(
         entry: u64,
         wanted: u32,
         chain: &mut Vec<u64>,
         body: &mut dyn FnMut(u64) -> Option<RegisterUses>,
-    ) -> (u32, u32) {
+        destroys: &mut dyn FnMut(u64, u8) -> bool,
+    ) -> [u32; 3] {
         if chain.len() >= MAX_RESULT_DEPTH {
-            return (wanted, 0);
+            return [wanted, 0, 0];
         }
         let Some(uses) = body(entry) else {
-            return (wanted, 0);
+            return [wanted, 0, 0];
         };
-        let mut known = uses.used & wanted;
-        let mut maybe = known;
+        let mut maybe = uses.used & wanted;
+        let mut read = uses.read & wanted;
+        let mut left = uses.left & wanted;
+        // What a call that may leave the register alone comes before: never
+        // a proof that the register is read.
+        let mut survives = |way: u128| {
+            uses.late
+                .conditions
+                .iter()
+                .enumerate()
+                .filter(|(number, _)| way & (1 << number) != 0)
+                .all(|(_, &(callee, register))| !destroys(callee, register))
+        };
+        let mut passed: Vec<(u64, u32, u32, bool, bool)> = uses
+            .passed
+            .iter()
+            .map(|&(destination, from, to, jump)| (destination, from, to, jump, false))
+            .collect();
+        for &(from, what, way) in &uses.late.facts {
+            if from & wanted == 0 || from & maybe != 0 || !survives(way) {
+                continue;
+            }
+            match what {
+                Late::Used => maybe |= from,
+                Late::Passed(destination, to) => passed.push((destination, from, to, false, true)),
+            }
+        }
         chain.push(entry);
-        for &(destination, from, to) in &uses.passed {
-            if from & wanted == 0 || from & known != 0 {
+        for (destination, from, to, jump, late) in passed {
+            if from & wanted == 0 || from & read != 0 || (late && from & maybe != 0) {
                 continue;
             }
             // Passed to itself in its own place, a register is read there
@@ -2704,21 +2812,31 @@ pub fn resolve_argument_uses(
                 maybe |= from;
                 continue;
             }
-            let (there, certain) = visit(destination, to, chain, body);
+            let [there, reads, leaves] = visit(destination, to, chain, body, destroys);
             if there != 0 {
                 maybe |= from;
             }
-            if certain != 0 {
-                known |= from;
+            if reads != 0 && !late {
+                read |= from;
+            }
+            if leaves != 0 && jump {
+                left |= from;
             }
         }
         chain.pop();
-        (maybe, known)
+        [maybe, read, left]
     }
-    let (maybe, used) = visit(entry, u32::MAX, &mut Vec::new(), &mut limited);
+    let [maybe, read, left] = visit(
+        entry,
+        u32::MAX,
+        &mut Vec::new(),
+        &mut limited,
+        &mut destroys,
+    );
     ArgumentUses {
-        unread: !maybe & 0xffff,
-        used: used & 0xffff,
+        unread: !maybe & 0xff,
+        used: (read | left) & 0xff,
+        destroyed: 0,
     }
 }
 

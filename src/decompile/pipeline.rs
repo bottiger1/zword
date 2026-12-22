@@ -4040,6 +4040,32 @@ fn slot_transfers(ir: &FunctionIr) -> BTreeMap<u64, u64> {
     out
 }
 
+/// The calls and jumps out of `ir` whose destination `wanted` takes, by
+/// address: the function, or the slot of a call through one.
+fn calls_to(
+    ir: &FunctionIr,
+    side: Option<&GraphSideInfo>,
+    wanted: impl Fn(u64) -> bool,
+) -> BTreeSet<u64> {
+    let mut to: BTreeMap<u64, u64> = side
+        .map(|side| tail_jump_destinations(ir, side))
+        .unwrap_or_default();
+    for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
+        let destination = instruction.effects.iter().find_map(|effect| match effect {
+            Effect::AbiCall { target, .. } | Effect::Call { target } => match target {
+                ControlTarget::Direct { address } => Some(*address),
+                _ => crate::callee_effects::pointer_slot(target),
+            },
+            _ => None,
+        });
+        if let Some(destination) = destination {
+            to.insert(instruction.address, destination);
+        }
+    }
+    to.retain(|_, destination| wanted(*destination));
+    to.into_keys().collect()
+}
+
 /// The direct jumps of `ir` that leave for another function's start, the
 /// conditional ones included, by address: the graph's tail jumps
 /// (`GraphSideInfo::tail_jumps`) and the jumps to a start left out of `ir`
@@ -4218,6 +4244,17 @@ pub(crate) fn native(
             return super::xmm_results::Sites::default();
         };
         sites.read_integers = super::xmm_results::read_integers(ir, float_abi);
+        if calls_pass && !sysv_float {
+            // Where a callee may hand on the stack arguments it was given.
+            let at = calls_to(ir, side, |address| {
+                callees.hands_on_stack(address, crate::ir::CallConvention::MicrosoftX64)
+            });
+            sites.since_written = super::register_flow::since_written(ir, &at, |slot| {
+                callees
+                    .slot_name(slot)
+                    .is_some_and(|name| super::callees::keeps_registers(&name))
+            });
+        }
         if calls_pass {
             let mut tail_jumps =
                 side.map_or_else(BTreeMap::new, |side| tail_jump_destinations(ir, side));
@@ -4534,6 +4571,7 @@ pub(crate) fn native(
                     profile.has_objc_arc_contracts(),
                     profile.carries_registers_through_loads(),
                     profile.dispatches_guard_targets(),
+                    &sites.since_written,
                 );
                 // Under Microsoft x64, whatever the profile renders of XMM
                 // values: where XMM0 may hold a result the text does not
