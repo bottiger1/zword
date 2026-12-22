@@ -1,7 +1,9 @@
 //! Which imports are known not to return: an import's name says nothing
 //! alone, as a program's own library may export a `terminate` that logs and
 //! returns. It counts together with the library it is bound to, where that
-//! library is a compiler's runtime or part of the system.
+//! library is a compiler's runtime or part of the system. In an ELF image,
+//! where any object may take the name's place, it counts only for names a
+//! program may not define ([`elf_does_not_return`]).
 
 /// Functions of the C runtime that do not return.
 const C_NAMES: &[&str] = &[
@@ -126,21 +128,23 @@ pub(crate) fn pe_does_not_return(library: &str, name: &str) -> bool {
 }
 
 /// Whether the function `name`, imported by an ELF image from `library`
-/// with the symbol version `version`, does not return. The version is what
-/// ties the name to a library: an unversioned one is bound to whichever
-/// object defines the name first.
+/// with the symbol version `version`, does not return.
+///
+/// No version settles whose function runs: the loader binds a versioned
+/// symbol to the first object that defines the name, also to a program whose
+/// own `err` has no version and returns. So a name counts only when a program
+/// may not define it (C 7.1.3, C++ [reserved.names]): one reserved to the
+/// implementation, which begins with an underscore, or a function of the C or
+/// C++ standard library, reserved as an external name. `err`, `errx`, `error`,
+/// `pthread_exit` and `siglongjmp` are neither, and a call of one keeps the
+/// code after it. The library and version are asked for as well, as what a
+/// reserved name does is known for these libraries only.
 pub(crate) fn elf_does_not_return(library: &str, version: &str, name: &str) -> bool {
     if libc_version(library, version) {
         return C_NAMES.contains(&name)
             || matches!(
                 name,
-                "pthread_exit"
-                    | "siglongjmp"
-                    | "__longjmp_chk"
-                    | "err"
-                    | "errx"
-                    | "verr"
-                    | "verrx"
+                "__longjmp_chk"
                     | "__stack_chk_fail"
                     | "__assert_fail"
                     | "__assert"
@@ -168,14 +172,6 @@ fn libc_version(library: &str, version: &str) -> bool {
     version.starts_with("GLIBC_") && named(&["libc.so.6", "libpthread.so.0", "ld-linux", "ld64.so"])
         || version.starts_with("FBSD_") && named(&["libc.so.7", "libthr.so.3"])
         || version == "LIBC" && library == "libc.so"
-}
-
-/// Whether `name` is glibc's `error` or `error_at_line`, which call `exit`
-/// when their first argument is not zero.
-pub(crate) fn elf_exits_with_status(library: &str, version: &str, name: &str) -> bool {
-    matches!(name, "error" | "error_at_line")
-        && version.starts_with("GLIBC_")
-        && library.starts_with("libc.so.6")
 }
 
 /// Whether the function `name` (without the leading underscore of a C
@@ -272,11 +268,13 @@ mod tests {
     }
 
     #[test]
-    fn an_elf_import_counts_with_the_version_of_its_library() {
+    fn an_elf_import_counts_by_a_name_no_program_may_define() {
         for (library, version, name) in [
             ("libc.so.6", "GLIBC_2.2.5", "abort"),
             ("libc.so.6", "GLIBC_2.4", "__stack_chk_fail"),
-            ("libpthread.so.0", "GLIBC_2.2.5", "pthread_exit"),
+            ("libpthread.so.0", "GLIBC_2.2.5", "longjmp"),
+            ("libc.so.6", "GLIBC_2.2.5", "_exit"),
+            ("libc.so.6", "GLIBC_2.10", "quick_exit"),
             ("libstdc++.so.6", "CXXABI_1.3", "__cxa_throw"),
             (
                 "libstdc++.so.6",
@@ -285,7 +283,7 @@ mod tests {
             ),
             ("libgcc_s.so.1", "GCC_3.0", "_Unwind_Resume"),
             ("libc.so", "LIBC", "abort"),
-            ("libc.so.7", "FBSD_1.0", "err"),
+            ("libc.so.7", "FBSD_1.0", "exit"),
         ] {
             assert!(
                 elf_does_not_return(library, version, name),
@@ -293,10 +291,21 @@ mod tests {
             );
         }
         for (library, version, name) in [
-            ("liblog.so", "", "err"),
-            ("liblog.so", "LOG_1.0", "err"),
-            ("liblog.so", "GLIBC_2.2.5", "err"),
-            ("libc.so.6", "LOG_1.0", "err"),
+            // Not reserved: the program may define it, whatever the version.
+            ("libc.so.6", "GLIBC_2.2.5", "err"),
+            ("libc.so.6", "GLIBC_2.2.5", "errx"),
+            ("libc.so.6", "GLIBC_2.2.5", "verr"),
+            ("libc.so.6", "GLIBC_2.2.5", "verrx"),
+            ("libc.so.6", "GLIBC_2.2.5", "error"),
+            ("libc.so.6", "GLIBC_2.2.5", "error_at_line"),
+            ("libpthread.so.0", "GLIBC_2.2.5", "pthread_exit"),
+            ("libc.so.6", "GLIBC_2.2.5", "siglongjmp"),
+            ("libc.so.7", "FBSD_1.0", "err"),
+            // Reserved, but not a library whose functions are known.
+            ("liblog.so", "", "abort"),
+            ("liblog.so", "LOG_1.0", "abort"),
+            ("liblog.so", "GLIBC_2.2.5", "abort"),
+            ("libc.so.6", "LOG_1.0", "abort"),
             ("libc.so.6", "GLIBC_2.2.5", "terminate"),
             ("libc.so.6", "GLIBC_2.2.5", "printf"),
         ] {
@@ -305,8 +314,6 @@ mod tests {
                 "{library} {name}"
             );
         }
-        assert!(elf_exits_with_status("libc.so.6", "GLIBC_2.2.5", "error"));
-        assert!(!elf_exits_with_status("liblog.so", "", "error"));
     }
 
     #[test]

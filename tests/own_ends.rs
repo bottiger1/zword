@@ -40,6 +40,45 @@ fn a_name_alone_does_not_end_a_path() {
     }
 }
 
+/// The C library has functions of these names that do not return, and
+/// `plug.so` asks for them with its version. The loader still binds the names
+/// to a program that defines them, and its own may return: the C standard
+/// reserves none of them.
+#[test]
+fn a_versioned_name_a_program_may_define_does_not_end_a_path() {
+    let store = fixtures::Scratch::new("own_ends_plug");
+    for callee in [
+        "err",
+        "errx",
+        "verr",
+        "verrx",
+        "error",
+        "error_at_line",
+        "pthread_exit",
+        "siglongjmp",
+        "warn_err",
+    ] {
+        let text = text(&store.0, "plug.so", callee);
+        assert!(
+            !text.contains("__no_fallthrough()")
+                && text.contains(" + 0xb;")
+                && text.contains(" * 2;"),
+            "{callee}:\n{text}"
+        );
+    }
+}
+
+/// `abort`, `exit` and `_Exit` are the C library's in every program.
+#[test]
+fn a_reserved_name_ends_a_path() {
+    let store = fixtures::Scratch::new("own_ends_reserved");
+    for name in ["abort", "exit", "_Exit"] {
+        let answer = exports::decompile(&store.0, "own_ends/plug.so", &format!("stop_{name}"), &[]);
+        let text = exports::body(&answer);
+        assert!(text.contains("__no_fallthrough()"), "{name}:\n{text}");
+    }
+}
+
 /// `stop` ends in the C library's own `abort`.
 #[test]
 fn the_c_library_s_function_does() {

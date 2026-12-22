@@ -3426,13 +3426,6 @@ fn noreturn_calls_with_strength(
             let evidence = match record.flow.as_str() {
                 "call" => {
                     direct_record_target(isa, record).and_then(|target| {
-                        if let Some(reason) = exiting_error_call(image, block, index, target, isa)
-                        {
-                            return Some((
-                                format!("call at 0x{address:x} to 0x{target:x}: {reason}"),
-                                true,
-                            ));
-                        }
                         let next = address.checked_add(u64::from(record.size))?;
                         let Some((mut reason, needs_call_site, mut assumed)) =
                             noreturn_target(image, target, isa, rules)
@@ -3861,31 +3854,6 @@ fn import_stub(image: &Image, target: u64, isa: InstructionSet) -> Option<(u64, 
     image
         .noreturn_stub_name(target, slot)
         .map(|name| (slot, name))
-}
-
-/// Why a call at `block.instructions[index]` to `target` does not return
-/// when the callee is glibc's `error` or `error_at_line` (an ELF import stub
-/// of that name with glibc's version) and the block sets the first argument, the
-/// status, to a nonzero constant before the call: with a nonzero status
-/// both call `exit` (glibc manual, "Error Messages"). x86-64 only.
-fn exiting_error_call(
-    image: &Image,
-    block: &Block,
-    index: usize,
-    target: u64,
-    isa: InstructionSet,
-) -> Option<String> {
-    use iced_x86::Register;
-    if isa != InstructionSet::X86 || image.info.format != "elf" {
-        return None;
-    }
-    let slot = stub_slot(image, target, isa)?;
-    let name = image.noreturn_names().exits_with_status.get(&slot)?;
-    let (_, instruction) = last_write(block, index, isa, Register::RDI)?;
-    let constant = low_constant(&instruction, Register::RDI)?;
-    (constant != 0).then(|| {
-        format!("{name} with the nonzero status {constant} does not return (it calls exit)")
-    })
 }
 
 /// The instruction of `block` that last writes the x86-64 `register` (a

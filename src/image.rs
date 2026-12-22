@@ -344,8 +344,6 @@ pub(crate) struct ImportSlot {
 pub(crate) struct NoreturnNames {
     /// Import slots: ELF GOT entries with a dynamic relocation.
     pub slots: BTreeMap<u64, String>,
-    /// The ELF import slots of glibc's `error` and `error_at_line`.
-    pub exits_with_status: BTreeMap<u64, String>,
     /// Function entries named by a symbol or runtime table.
     pub entries: BTreeMap<u64, String>,
 }
@@ -1618,8 +1616,7 @@ impl Image {
                         names.entries.insert(*address, name.clone());
                     }
                 }
-                (names.slots, names.exits_with_status) =
-                    self.elf_noreturn_slots().unwrap_or_default();
+                names.slots = self.elf_noreturn_slots().unwrap_or_default();
             }
             if let Some(go) = self.go_call_index() {
                 for function in &go.table.entries {
@@ -1989,21 +1986,18 @@ impl Image {
 
     /// GOT slots of an ELF64 image whose dynamic relocation binds a symbol
     /// known not to return, by its name and the version it requires of a
-    /// known library ([`crate::known_imports`]), and those of glibc's
-    /// `error`. Every relocation is read (in pages), one symbol row and at
-    /// most 64 name bytes for each.
-    #[allow(clippy::type_complexity)]
-    fn elf_noreturn_slots(&self) -> Result<(BTreeMap<u64, String>, BTreeMap<u64, String>)> {
+    /// known library ([`crate::known_imports`]). Every relocation is read (in
+    /// pages), one symbol row and at most 64 name bytes for each.
+    fn elf_noreturn_slots(&self) -> Result<BTreeMap<u64, String>> {
         const RELA_BYTES: u64 = 24;
         const SYMBOL_BYTES: u64 = 24;
         const MAX_NAME_BYTES: u64 = 64;
         let mut slots = BTreeMap::new();
-        let mut exits_with_status = BTreeMap::new();
         if !self.elf_metadata.little_endian_elf64 {
-            return Ok((slots, exits_with_status));
+            return Ok(slots);
         }
         let Some((dynamic, endian)) = self.elf_dynamic_bytes()? else {
-            return Ok((slots, exits_with_status));
+            return Ok(slots);
         };
         let mut tags = BTreeMap::new();
         for row in dynamic.chunks_exact(16) {
@@ -2013,10 +2007,10 @@ impl Image {
         let (Some(&symbols), Some(&strings), Some(&strings_size)) =
             (tags.get(&6), tags.get(&5), tags.get(&10))
         else {
-            return Ok((slots, exits_with_status));
+            return Ok(slots);
         };
         if tags.get(&11).is_some_and(|size| *size != SYMBOL_BYTES) {
-            return Ok((slots, exits_with_status));
+            return Ok(slots);
         }
         // x86-64 GLOB_DAT and JUMP_SLOT; AArch64 GLOB_DAT and JUMP_SLOT.
         let wanted: &[u64] = match self.info.architecture.as_str() {
@@ -2024,14 +2018,13 @@ impl Image {
             "aarch64" => &[1025, 1026],
             // RISC-V R_RISCV_64 (GOT data) and R_RISCV_JUMP_SLOT.
             crate::riscv::RV64_ARCHITECTURE => &[2, 5],
-            _ => return Ok((slots, exits_with_status)),
+            _ => return Ok(slots),
         };
         let versions = self.elf_required_versions(&tags, endian)?;
         let Some(&version_rows) = tags.get(&0x6fff_fff0).filter(|_| !versions.is_empty()) else {
-            return Ok((slots, exits_with_status));
+            return Ok(slots);
         };
-        // Each symbol's name, and whether it always or with its status exits.
-        let mut names: BTreeMap<u64, Option<(String, bool)>> = BTreeMap::new();
+        let mut names: BTreeMap<u64, Option<String>> = BTreeMap::new();
         // Every row is read, in pages: a table cannot hold more rows than
         // the file has bytes for, and one it does not hold fails the read.
         let mut remaining = self.source_size(0)? / RELA_BYTES;
@@ -2079,24 +2072,17 @@ impl Image {
                             .ok()?;
                         let end = bytes.iter().position(|&byte| byte == 0)?;
                         let name = std::str::from_utf8(&bytes[..end]).ok()?;
-                        let always =
-                            crate::known_imports::elf_does_not_return(library, version, name);
-                        (always
-                            || crate::known_imports::elf_exits_with_status(library, version, name))
-                        .then(|| (name.to_owned(), always))
+                        crate::known_imports::elf_does_not_return(library, version, name)
+                            .then(|| name.to_owned())
                     });
-                    if let Some((name, always)) = name {
-                        if *always {
-                            slots.insert(slot, name.clone());
-                        } else {
-                            exits_with_status.insert(slot, name.clone());
-                        }
+                    if let Some(name) = name {
+                        slots.insert(slot, name.clone());
                     }
                 }
                 row += batch;
             }
         }
-        Ok((slots, exits_with_status))
+        Ok(slots)
     }
 
     /// Loader-bound import slots of an ELF64 or 64-bit Mach-O image, keyed by
