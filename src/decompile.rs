@@ -61,6 +61,7 @@ pub mod hir;
 pub mod home_space;
 pub mod inferred_types;
 pub(crate) mod insert_demand;
+mod joined_tests;
 pub mod library_types;
 pub mod limits;
 pub mod listing;

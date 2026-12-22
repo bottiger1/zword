@@ -50,6 +50,7 @@ use super::hir::{
     BlockId, BlockKind, Class, CondCode, Elimination, Fate, Function, IntrinsicDef, IssueKind, Op,
     Pred, RetLoc, Target, Terminator, ValueId, VarId, X86Cc,
 };
+use super::joined_tests::{Arms, Joined, Test, contains_break};
 use super::limits::Budget;
 use super::listing::issue_reason;
 use super::origin::{AssumptionId, Basis, EMPTY_ORIGIN, InsnIx, OriginId};
@@ -1023,6 +1024,24 @@ enum Dest {
     StructPointer(u16),
     /// Anything else: the value keeps its form.
     Other,
+}
+
+impl Arms for Printer<'_> {
+    fn named(&self, label: BlockId) -> bool {
+        self.tree.label_used[label as usize]
+    }
+
+    fn silent(&self, statement: &Stmt) -> bool {
+        self.condensed.silent(statement)
+    }
+
+    fn folds(&self, statement: &Stmt) -> bool {
+        matches!(statement, Stmt::Effect { value, .. } if self.condensed.folds(*value))
+    }
+
+    fn same_operand(&self, a: ValueId, b: ValueId) -> bool {
+        self.same_printed_operand(a, b)
+    }
 }
 
 impl Printer<'_> {
@@ -3744,32 +3763,65 @@ impl Printer<'_> {
         self.operand(line, cond.value, UNARY);
     }
 
-    /// Conditions joined by `&&` or `||`, each citing its own branch.
-    /// `pre` is what runs without printing before each is tested.
-    fn conditions(
-        &mut self,
-        line: &mut Line,
-        conds: &[(BlockId, Cond)],
-        pre: &[Vec<Stmt>],
-        joiner: &str,
-    ) {
-        let min = if conds.len() > 1 { LOGICAL } else { TOP };
-        for (index, &(block, cond)) in conds.iter().enumerate() {
-            if index > 0 {
-                line.text.push(' ');
-                let origin = self.end_origin(block);
-                self.token(line, joiner, TokenKind::Operator, origin, Basis::Derived);
-                line.text.push(' ');
+    /// Conditions joined by `&&` and `||`, each citing its own branch.
+    fn conditions(&mut self, line: &mut Line, test: &Test) {
+        self.joined_conditions(line, test, TOP);
+    }
+
+    fn joined_conditions(&mut self, line: &mut Line, test: &Test, min: u8) {
+        match test {
+            Test::One { cond, pre, .. } => {
+                let mut called = Vec::new();
+                for statement in pre {
+                    // A call printed in the condition runs when the test
+                    // is reached, before it.
+                    if let Stmt::Effect { value, binds } = statement
+                        && self.condensed.folds(*value)
+                    {
+                        let bound = binds
+                            .iter()
+                            .find_map(|&bind| self.tree.var(bind).map(|var| (bind, var)));
+                        match bound {
+                            Some((bind, var)) => {
+                                self.folded.push((var, *value, bind));
+                                called.push(*value);
+                            }
+                            None => self.fold_failed = true,
+                        }
+                    }
+                    if self.record {
+                        line.pieces.push(Piece::Stmt {
+                            stmt: statement.clone(),
+                            prefix: false,
+                        });
+                    }
+                }
+                self.atom(line, *cond, min);
+                // One the condition did not print fails the fold.
+                let before = self.folded.len();
+                self.folded
+                    .retain(|&(_, effect, _)| !called.contains(&effect));
+                self.fold_failed |= self.folded.len() != before;
             }
-            if self.record {
-                for statement in pre.get(index).into_iter().flatten() {
-                    line.pieces.push(Piece::Stmt {
-                        stmt: statement.clone(),
-                        prefix: false,
-                    });
+            Test::Many { any, parts } => {
+                for (index, part) in parts.iter().enumerate() {
+                    if index > 0 {
+                        line.text.push(' ');
+                        let origin = self.end_origin(part.first_block());
+                        let joiner = if *any { "||" } else { "&&" };
+                        self.token(line, joiner, TokenKind::Operator, origin, Basis::Derived);
+                        line.text.push(' ');
+                    }
+                    let nested = matches!(part, Test::Many { .. });
+                    if nested {
+                        line.text.push('(');
+                    }
+                    self.joined_conditions(line, part, LOGICAL);
+                    if nested {
+                        line.text.push(')');
+                    }
                 }
             }
-            self.atom(line, cond, min);
         }
     }
 
@@ -5927,11 +5979,6 @@ impl Printer<'_> {
         self.block_open[number as usize] = false;
     }
 
-    /// Whether a statement prints nothing.
-    fn silent(&self, statement: &Stmt) -> bool {
-        self.condensed.silent(statement)
-    }
-
     fn exit(&mut self, indent: usize, block: BlockId, landings: &[BlockId]) {
         let mut line = Line::new(indent);
         self.exit_into(&mut line, block, landings, None);
@@ -6374,34 +6421,6 @@ impl Printer<'_> {
         self.push(line);
     }
 
-    /// The nodes of a list that print something: labels only where a jump
-    /// names them.
-    fn shown<'n>(&self, nodes: &'n [Node]) -> Vec<&'n Node> {
-        nodes
-            .iter()
-            .filter(|node| match node {
-                Node::Label(block) => self.tree.label_used[*block as usize],
-                Node::Stmt(statement) => !self.silent(statement),
-                _ => true,
-            })
-            .collect()
-    }
-
-    /// Whether control never runs past the end of a node list.
-    fn ends_explicitly(&self, nodes: &[Node]) -> bool {
-        match self.shown(nodes).last() {
-            Some(
-                Node::Exit { .. } | Node::Break { .. } | Node::Continue { .. } | Node::Goto { .. },
-            ) => true,
-            Some(Node::If { then_, else_, .. }) => {
-                self.ends_explicitly(then_) && self.ends_explicitly(else_)
-            }
-            Some(Node::Loop { body, .. }) => !contains_break(body),
-            Some(Node::Once { body }) => self.ends_explicitly(body) && !contains_break(body),
-            _ => false,
-        }
-    }
-
     /// The value printed in place of a returned variable when the copy at
     /// `index` only feeds the return that follows it: `v = x; return v;`
     /// prints as `return x;`. Nothing but statements that print nothing
@@ -6461,62 +6480,8 @@ impl Printer<'_> {
             .sum()
     }
 
-    /// Whether two arms print the same statements, so that one `if` can
-    /// stand for both.
-    fn same_arm(&self, a: &[Node], b: &[Node]) -> bool {
-        let (a, b) = (self.shown(a), self.shown(b));
-        a.len() == b.len()
-            && a.iter().zip(&b).all(|(x, y)| match (x, y) {
-                (Node::Exit { block: p }, Node::Exit { block: q }) => p == q,
-                (Node::Break { .. }, Node::Break { .. })
-                | (Node::Continue { .. }, Node::Continue { .. }) => true,
-                (Node::Goto { target: p, .. }, Node::Goto { target: q, .. }) => p == q,
-                (
-                    Node::Stmt(Stmt::Copy { var: p, source: x }),
-                    Node::Stmt(Stmt::Copy { var: q, source: y }),
-                ) => p == q && self.same_operand(*x, *y),
-                (
-                    Node::Stmt(Stmt::Assign { var: p, value: x }),
-                    Node::Stmt(Stmt::Assign { var: q, value: y }),
-                ) => p == q && x == y,
-                (
-                    Node::Stmt(Stmt::Effect { value: x, .. }),
-                    Node::Stmt(Stmt::Effect { value: y, .. }),
-                ) => x == y,
-                _ => false,
-            })
-    }
-
-    /// Whether two node lists are copies of one another: the same
-    /// statements of the same blocks, with edge copies of the same values.
-    fn same_nodes(&self, a: &[Node], b: &[Node]) -> bool {
-        let (a, b) = (self.shown(a), self.shown(b));
-        a.len() == b.len()
-            && a.iter().zip(&b).all(|(x, y)| match (x, y) {
-                (
-                    Node::Stmt(Stmt::Copy { var: p, source: x }),
-                    Node::Stmt(Stmt::Copy { var: q, source: y }),
-                ) => p == q && self.same_operand(*x, *y),
-                (
-                    Node::If {
-                        block: p,
-                        cond: c,
-                        then_: t,
-                        else_: e,
-                    },
-                    Node::If {
-                        block: q,
-                        cond: d,
-                        then_: u,
-                        else_: f,
-                    },
-                ) => p == q && c == d && self.same_nodes(t, u) && self.same_nodes(e, f),
-                (x, y) => x == y,
-            })
-    }
-
     /// Whether two operands print as the same text and mean the same.
-    fn same_operand(&self, a: ValueId, b: ValueId) -> bool {
+    fn same_printed_operand(&self, a: ValueId, b: ValueId) -> bool {
         if a == b {
             return true;
         }
@@ -6586,123 +6551,35 @@ impl Printer<'_> {
         }
     }
 
-    /// `if (cond) {` with the arms. Nested `if`s without `else` print as
-    /// one `&&` condition, an `else if` chain stays flat, an `else` after
-    /// an arm that never falls through prints after the `if`, and an arm
-    /// that is one jump prints on the `if` line.
-    fn if_(&mut self, indent: usize, block: BlockId, cond: Cond, then_: &[Node], else_: &[Node]) {
-        self.if_chain(
-            indent,
-            &[(block, cond)],
-            vec![Vec::new()],
-            "&&",
-            then_,
-            else_,
-        );
-    }
-
-    /// `pre` holds, for each condition, what runs without printing just
-    /// before it is tested: what stood between it and the test before.
-    fn if_chain(
-        &mut self,
-        indent: usize,
-        conds: &[(BlockId, Cond)],
-        mut pre: Vec<Vec<Stmt>>,
-        joiner: &str,
-        then_: &[Node],
-        else_: &[Node],
-    ) {
-        let mut conds: Vec<(BlockId, Cond)> = conds.to_vec();
-        let (mut then_, mut else_) = (then_, else_);
-        let mut joiner = joiner;
-        // `if (a) { if (b) X else Y } else Y` is `if (a && b) X else Y`,
-        // and `if (a) X else { if (b) X else Y }` is `if (a || b) X else
-        // Y`: the copies of an arm print once.
-        loop {
-            let (inner_then, inner_else) = (self.shown(then_), self.shown(else_));
-            if joiner == "&&"
-                && let [
-                    Node::If {
-                        block,
-                        cond,
-                        then_: inner,
-                        else_: other,
-                    },
-                ] = inner_then[..]
-                && self.same_nodes(other, else_)
-            {
-                // The inner `else` prints once, as the outer one.
-                let (before, after) = split_hidden(&self.condensed, then_);
-                self.orphan(other);
-                self.orphan(after);
-                pre.push(before);
-                conds.push((*block, *cond));
-                then_ = inner;
-                continue;
-            }
-            if (joiner == "||" || conds.len() == 1)
-                && let [
-                    Node::If {
-                        block,
-                        cond,
-                        then_: other,
-                        else_: inner,
-                    },
-                ] = inner_else[..]
-                && self.same_nodes(other, then_)
-            {
-                let (before, after) = split_hidden(&self.condensed, else_);
-                self.orphan(other);
-                self.orphan(after);
-                pre.push(before);
-                joiner = "||";
-                conds.push((*block, *cond));
-                else_ = inner;
-                continue;
-            }
-            break;
-        }
+    /// `if (cond) {` with the arms, whose test `joined` holds, with the
+    /// tests of its arms that lead to the same places taken in (`absorb`).
+    /// An `else if` chain stays flat, an `else` after an arm that never
+    /// falls through prints after the `if`, and an arm that is one jump
+    /// prints on the `if` line.
+    fn if_chain(&mut self, indent: usize, joined: Joined<'_>) {
+        let (mut test, mut then_, mut else_) = self.absorbed(joined);
         // `if (c) X else Y` where only Y never falls through prints as
         // `if (!c) Y` followed by X.
-        if let [(block, cond)] = conds[..]
-            && !self.shown(else_).is_empty()
-            && !self.ends_explicitly(then_)
-            && self.ends_explicitly(else_)
+        // Where both leave and only Y is one jump: `if (c) X else Y`
+        // prints as `if (!c) Y` followed by X, one brace fewer.
+        if (!self.shown(else_).is_empty() && !self.leaves(then_) && self.leaves(else_))
+            || (self.leaves(then_)
+                && self.leaves(else_)
+                && self.one_line_jump(then_).is_none()
+                && self.one_line_jump(else_).is_some())
         {
-            conds[0] = (
-                block,
-                Cond {
-                    value: cond.value,
-                    negate: !cond.negate,
-                },
-            );
-            (then_, else_) = (else_, then_);
-        } else if let [(block, cond)] = conds[..]
-            && self.ends_explicitly(then_)
-            && self.ends_explicitly(else_)
-            && self.one_line_jump(then_).is_none()
-            && self.one_line_jump(else_).is_some()
-        {
-            // Both arms leave and only Y is one jump: `if (c) X else Y`
-            // prints as `if (!c) Y` followed by X, one brace fewer.
-            conds[0] = (
-                block,
-                Cond {
-                    value: cond.value,
-                    negate: !cond.negate,
-                },
-            );
+            test = test.negated();
             (then_, else_) = (else_, then_);
         }
-        let origin = self.end_origin(conds[0].0);
+        let origin = self.end_origin(test.first_block());
         let mut line = Line::new(indent);
         // What waits for a line runs before the test, not inside its arm.
         line.pieces = std::mem::take(&mut self.hidden);
         self.token(&mut line, "if", TokenKind::Keyword, origin, Basis::Derived);
         line.text.push_str(" (");
-        self.conditions(&mut line, &conds, &pre, joiner);
+        self.conditions(&mut line, &test);
         line.text.push(')');
-        let flatten = self.ends_explicitly(then_);
+        let flatten = self.leaves(then_);
         if (flatten || self.shown(else_).is_empty())
             && let Some((jump, returned)) = self.one_line_jump(then_)
         {
@@ -6797,8 +6674,7 @@ impl Printer<'_> {
         line.text.push_str(" {");
         self.push(line);
         self.block(then_, indent + 1);
-        let shown = self.shown(else_);
-        if shown.is_empty() {
+        if self.shown(else_).is_empty() {
             self.plain(indent, "}");
             return;
         }
@@ -6809,26 +6685,18 @@ impl Printer<'_> {
             self.nodes(else_, indent);
             return;
         }
-        // An else arm that is exactly one `if` continues the chain, unless
-        // that `if` prints as a joined condition of its own.
-        if let [
-            Node::If {
-                block,
-                cond,
-                then_,
-                else_: inner_else,
-            },
-        ] = shown[..]
-            && !self.joins_second_test(then_, inner_else)
-        {
-            let origin = self.end_origin(*block);
+        // An else arm that is exactly one `if` continues the chain.
+        if let Some((before, mut joined, after)) = self.lone_test(else_) {
+            let origin = self.end_origin(joined.test.first_block());
             let mut line = Line::new(indent);
-            self.else_hidden(&mut line, else_);
+            joined.test = joined.test.after(before);
+            // Statements after the `if` in the arm run on no line.
+            self.orphan(after);
             line.text.push_str("} else ");
             self.token(&mut line, "if", TokenKind::Keyword, origin, Basis::Derived);
             // Print the rest of the chain as an `if` of its own whose first
             // line is this one.
-            self.else_if(indent, line, *block, *cond, then_, inner_else);
+            self.else_if(indent, line, joined);
             return;
         }
         self.plain(indent, "} else {");
@@ -6860,41 +6728,26 @@ impl Printer<'_> {
     }
 
     /// The `if` of an `else if`, whose line starts with `} else if`.
-    fn else_if(
-        &mut self,
-        indent: usize,
-        mut line: Line,
-        block: BlockId,
-        cond: Cond,
-        then_: &[Node],
-        else_: &[Node],
-    ) {
+    fn else_if(&mut self, indent: usize, mut line: Line, joined: Joined<'_>) {
+        let (test, then_, else_) = self.absorbed(joined);
         line.text.push_str(" (");
-        self.conditions(&mut line, &[(block, cond)], &[], "&&");
+        self.conditions(&mut line, &test);
         line.text.push_str(") {");
         self.push(line);
         self.block(then_, indent + 1);
-        let shown = self.shown(else_);
-        if shown.is_empty() {
+        if self.shown(else_).is_empty() {
             self.plain(indent, "}");
             return;
         }
-        if let [
-            Node::If {
-                block,
-                cond,
-                then_,
-                else_: inner_else,
-            },
-        ] = shown[..]
-            && !self.joins_second_test(then_, inner_else)
-        {
-            let origin = self.end_origin(*block);
+        if let Some((before, mut joined, after)) = self.lone_test(else_) {
+            let origin = self.end_origin(joined.test.first_block());
             let mut line = Line::new(indent);
-            self.else_hidden(&mut line, else_);
+            joined.test = joined.test.after(before);
+            // Statements after the `if` in the arm run on no line.
+            self.orphan(after);
             line.text.push_str("} else ");
             self.token(&mut line, "if", TokenKind::Keyword, origin, Basis::Derived);
-            self.else_if(indent, line, *block, *cond, then_, inner_else);
+            self.else_if(indent, line, joined);
             return;
         }
         self.plain(indent, "} else {");
@@ -6902,13 +6755,23 @@ impl Printer<'_> {
         self.plain(indent, "}");
     }
 
-    /// Whether `if (a) then_ else else_` prints as `if (a || b)`: the else
-    /// arm is one `if` whose own `then` arm is a copy of `then_`.
-    fn joins_second_test(&self, then_: &[Node], else_: &[Node]) -> bool {
-        matches!(
-            self.shown(else_)[..],
-            [Node::If { then_: other, .. }] if self.same_nodes(other, then_)
-        )
+    /// `joined` with every test taken in that `absorb` can, the arm that
+    /// prints first, and what the copies left out account for counted.
+    fn absorbed<'n>(&mut self, joined: Joined<'n>) -> (Test, &'n [Node], &'n [Node]) {
+        let Joined {
+            mut test,
+            mut then_,
+            mut else_,
+            dropped,
+        } = self.absorb_all(joined);
+        for nodes in dropped {
+            self.orphan(nodes);
+        }
+        if self.shown(then_).is_empty() && !self.shown(else_).is_empty() {
+            test = test.negated();
+            (then_, else_) = (else_, then_);
+        }
+        (test, then_, else_)
     }
 
     /// Count the statements at the top of `nodes` that print nothing and
@@ -6922,23 +6785,6 @@ impl Printer<'_> {
                 _ => {}
             }
         }
-    }
-
-    /// What an `else` arm that prints as `else if` runs before its test
-    /// without printing anything, recorded on the line of the test.
-    fn else_hidden(&mut self, line: &mut Line, else_: &[Node]) {
-        if !self.record {
-            return;
-        }
-        let (before, after) = split_hidden(&self.condensed, else_);
-        for statement in before {
-            line.pieces.push(Piece::Stmt {
-                stmt: statement,
-                prefix: false,
-            });
-        }
-        // Statements after the `if` in the arm run on no line.
-        self.orphan(after);
     }
 
     fn nodes(&mut self, nodes: &[Node], indent: usize) {
@@ -7046,55 +6892,9 @@ impl Printer<'_> {
                 } => {
                     // `if (a) X; if (b) X;` where X never falls through is
                     // `if (a || b) X;`.
-                    let mut conds = vec![(*block, *cond)];
-                    let mut pre = vec![Vec::new()];
-                    let mut last_else: &[Node] = else_;
-                    if self.shown(else_).is_empty() && self.ends_explicitly(then_) {
-                        let mut next = index;
-                        // What prints nothing between two tests runs just
-                        // before the second.
-                        let mut between = Vec::new();
-                        loop {
-                            while let Some(Node::Stmt(hidden)) = nodes.get(next)
-                                && self.silent(hidden)
-                            {
-                                next += 1;
-                                between.push(hidden.clone());
-                            }
-                            match nodes.get(next) {
-                                Some(Node::Label(label))
-                                    if !self.tree.label_used[*label as usize] =>
-                                {
-                                    next += 1;
-                                }
-                                Some(Node::If {
-                                    block: other,
-                                    cond: other_cond,
-                                    then_: other_then,
-                                    else_: other_else,
-                                }) if self.same_arm(then_, other_then) => {
-                                    // The second arm prints as the first;
-                                    // what it runs without printing runs
-                                    // on no line.
-                                    self.orphan(other_then);
-                                    pre.push(std::mem::take(&mut between));
-                                    conds.push((*other, *other_cond));
-                                    last_else = other_else;
-                                    next += 1;
-                                    index = next;
-                                    if !self.shown(other_else).is_empty() {
-                                        break;
-                                    }
-                                }
-                                _ => break,
-                            }
-                        }
-                    }
-                    if conds.len() > 1 {
-                        self.if_chain(indent, &conds, pre, "||", then_, last_else);
-                    } else {
-                        self.if_(indent, *block, *cond, then_, else_);
-                    }
+                    let mut joined = Joined::one(*block, *cond, then_, else_);
+                    index = self.absorb_following(&mut joined, nodes, index);
+                    self.if_chain(indent, joined);
                 }
                 Node::While {
                     header,
@@ -8930,23 +8730,6 @@ pub(crate) fn landing_name(function: &Function, block: BlockId, target: BlockId)
     format!("{}_from_{from:x}", label_name(function, target))
 }
 
-/// The statements that print nothing in an arm whose only printed node is
-/// an `if`: those before it, and the nodes after it.
-fn split_hidden<'n>(plan: &condense::Plan, nodes: &'n [Node]) -> (Vec<Stmt>, &'n [Node]) {
-    let at = nodes
-        .iter()
-        .position(|node| matches!(node, Node::If { .. }))
-        .unwrap_or(nodes.len());
-    let before = nodes[..at]
-        .iter()
-        .filter_map(|node| match node {
-            Node::Stmt(hidden) if plan.silent(hidden) => Some(hidden.clone()),
-            _ => None,
-        })
-        .collect();
-    (before, nodes.get(at + 1..).unwrap_or(&[]))
-}
-
 /// The labels of one case: runs of three or more consecutive values as a
 /// GNU C range `case a ... b:`, the others one by one.
 pub(crate) fn case_labels(values: &[u64]) -> String {
@@ -8991,15 +8774,6 @@ fn go_result_position(register: &str) -> usize {
             .position(|&root| root == register)
     })
     .unwrap_or(usize::MAX)
-}
-
-/// Whether a loop body holds a `break` of its own loop.
-fn contains_break(nodes: &[Node]) -> bool {
-    nodes.iter().any(|node| match node {
-        Node::Break { .. } => true,
-        Node::If { then_, else_, .. } => contains_break(then_) || contains_break(else_),
-        _ => false,
-    })
 }
 
 /// Emit a simplified function as C-like pseudocode.
