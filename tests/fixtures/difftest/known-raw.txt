@@ -805,7 +805,7 @@ outcome narrowpass.c linux O1 c_i8 complete inputs=30 all-ok ce8f896109c4
 outcome narrowpass.c linux O1 c_u16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux O1 c_u8 complete inputs=30 all-ok ce8f896109c4
 outcome narrowpass.c linux O1 k_mix complete inputs=34 return=34 3d0a2c7ba393
-outcome narrowpass.c linux O1 k_sum complete inputs=30 emulator_stopped=2,return=30 a1538718848c
+outcome narrowpass.c linux O1 k_sum complete inputs=30 emulator_stopped=2,return=30 03f8ed174a60
 outcome narrowpass.c linux O1 m_i8 complete inputs=38 return=38 06e155a71e60
 outcome narrowpass.c linux O1 m_u16 complete inputs=38 return=38 aa0212c131b7
 outcome narrowpass.c linux O1 p_b complete inputs=16 return=5 50faacbe4dea
@@ -838,7 +838,7 @@ outcome narrowpass.c linux O2 c_i8 complete inputs=30 all-ok ce8f896109c4
 outcome narrowpass.c linux O2 c_u16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux O2 c_u8 complete inputs=30 all-ok ce8f896109c4
 outcome narrowpass.c linux O2 k_mix complete inputs=34 return=34 3d0a2c7ba393
-outcome narrowpass.c linux O2 k_sum complete inputs=30 emulator_stopped=2,return=30 a1538718848c
+outcome narrowpass.c linux O2 k_sum complete inputs=30 emulator_stopped=2,return=30 03f8ed174a60
 outcome narrowpass.c linux O2 m_i8 complete inputs=38 return=38 06e155a71e60
 outcome narrowpass.c linux O2 m_u16 complete inputs=38 return=38 aa0212c131b7
 outcome narrowpass.c linux O2 p_b complete inputs=16 return=5 50faacbe4dea
@@ -1003,7 +1003,7 @@ outcome narrowpass.c linux sO1 c_i8 complete inputs=30 all-ok ce8f896109c4
 outcome narrowpass.c linux sO1 c_u16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux sO1 c_u8 complete inputs=30 all-ok ce8f896109c4
 outcome narrowpass.c linux sO1 k_mix complete inputs=34 return=34 3d0a2c7ba393
-outcome narrowpass.c linux sO1 k_sum complete inputs=30 emulator_stopped=2,return=30 a1538718848c
+outcome narrowpass.c linux sO1 k_sum complete inputs=30 emulator_stopped=2,return=30 03f8ed174a60
 outcome narrowpass.c linux sO1 m_i8 complete inputs=38 return=38 06e155a71e60
 outcome narrowpass.c linux sO1 m_u16 complete inputs=38 return=38 aa0212c131b7
 outcome narrowpass.c linux sO1 p_b complete inputs=16 return=5 50faacbe4dea
@@ -1036,7 +1036,7 @@ outcome narrowpass.c linux sO2 c_i8 complete inputs=30 all-ok ce8f896109c4
 outcome narrowpass.c linux sO2 c_u16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux sO2 c_u8 complete inputs=30 all-ok ce8f896109c4
 outcome narrowpass.c linux sO2 k_mix complete inputs=34 return=34 3d0a2c7ba393
-outcome narrowpass.c linux sO2 k_sum complete inputs=30 emulator_stopped=2,return=30 a1538718848c
+outcome narrowpass.c linux sO2 k_sum complete inputs=30 emulator_stopped=2,return=30 03f8ed174a60
 outcome narrowpass.c linux sO2 m_i8 complete inputs=38 return=38 06e155a71e60
 outcome narrowpass.c linux sO2 m_u16 complete inputs=38 return=38 aa0212c131b7
 outcome narrowpass.c linux sO2 p_b complete inputs=16 return=5 50faacbe4dea
