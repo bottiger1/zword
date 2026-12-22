@@ -151,10 +151,13 @@ pub enum Candidate {
     /// vtable holds it but something else may enter it too, or its symbol
     /// names the class.
     InferredThis,
+    /// `float v = (*p)(..)` for a call through a pointer after which the
+    /// function reads XMM0's low lane.
+    FloatResult,
 }
 
 impl Candidate {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::InferredReturn,
         Self::LikelyVoid,
         Self::ByteResult,
@@ -173,6 +176,7 @@ impl Candidate {
         Self::PositionRegister,
         Self::ByteArgument,
         Self::InferredThis,
+        Self::FloatResult,
     ];
 
     /// The key of the answer's `readable.candidates`.
@@ -196,6 +200,7 @@ impl Candidate {
             Self::PositionRegister => "position_register",
             Self::ByteArgument => "byte_argument",
             Self::InferredThis => "inferred_this",
+            Self::FloatResult => "float_result",
         }
     }
 
@@ -220,6 +225,7 @@ impl Candidate {
             Self::PositionRegister => "integer register of a position",
             Self::ByteArgument => "byte argument",
             Self::InferredThis => "inferred this class",
+            Self::FloatResult => "float result",
         }
     }
 
@@ -359,6 +365,7 @@ pub fn apply_framed_with(
         guesses.add(Candidate::LibraryName, library_names(lines));
         guesses.add(Candidate::TablePointer, table_pointers(lines, convention));
         guesses.add(Candidate::ByteArgument, byte_arguments(lines));
+        guesses.add(Candidate::FloatResult, float_results(lines));
         guesses.add(Candidate::NoIntegerArguments, no_integer_arguments(lines));
         guesses.add(
             Candidate::PositionRegister,
@@ -1033,6 +1040,74 @@ fn no_integer_arguments(lines: &mut [String]) -> usize {
         return 1;
     }
     0
+}
+
+/// A call whose result is what the next line reads of XMM0's low lane, `f(x);
+/// float v = _mm_cvtss_f32((__m128)__result_xmm0());`, as `float v = f(x)
+/// /*~*/;`. The default text joins the two where the callee's code and
+/// callers show it returns that scalar; what is left are calls through a
+/// pointer, whose callee might return a vector. A call of a `sub_X` the
+/// default text did not join stays.
+fn float_results(lines: &mut Vec<String>) -> usize {
+    let mut count = 0;
+    let mut at = 0;
+    while at + 1 < lines.len() {
+        at += 1;
+        let read = lines[at].trim_start();
+        let Some((target, _)) = read
+            .split_once(" = _mm_cvtss_f32((__m128)__result_xmm0());")
+            .or_else(|| read.split_once(" = _mm_cvtsd_f64((__m128d)__result_xmm0());"))
+            .filter(|(_, rest)| rest.trim().is_empty())
+        else {
+            continue;
+        };
+        let indent = lines[at].len() - read.len();
+        let call = lines[at - 1].trim_start();
+        // Another result of the call on the next line is read with it.
+        let more = lines
+            .get(at + 1)
+            .is_some_and(|next| next.contains("__result_"));
+        if more
+            || lines[at - 1].len() - call.len() != indent
+            || call.starts_with("sub_")
+            || call.starts_with("__")
+            || call.starts_with("return")
+            || !call.ends_with(");")
+            || call.ends_with("*/")
+        {
+            continue;
+        }
+        // One statement that is one call: no assignment outside its lists.
+        let ranges = code_ranges(call);
+        let bytes = call.as_bytes();
+        let mut depth = 0i32;
+        let mut plain = true;
+        for (index, &byte) in bytes.iter().enumerate() {
+            if !in_code(&ranges, index) {
+                continue;
+            }
+            match byte {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth -= 1,
+                b'=' | b'{' | b'}' | b'?' if depth == 0 => plain = false,
+                b';' if index + 1 != bytes.len() => plain = false,
+                _ => {}
+            }
+        }
+        if !plain || depth != 0 {
+            continue;
+        }
+        let joined = format!(
+            "{}{target} = {} /*~*/;",
+            &lines[at][..indent],
+            &call[..call.len() - 1]
+        );
+        lines[at - 1] = joined;
+        lines.remove(at);
+        at -= 1;
+        count += 1;
+    }
+    count
 }
 
 /// Whether the identifier that ends at `at` is a keyword (`if (`, `while

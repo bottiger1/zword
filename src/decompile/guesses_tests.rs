@@ -772,3 +772,35 @@ fn assumed_vtables_are_listed_by_the_assumes_line() {
         format!("// assumes: {CLAUSE}\n{count}\n    g();\n}}\n")
     );
 }
+
+/// What a call through a pointer leaves in XMM0 is likely the scalar the
+/// next line reads of it; not where another line reads more of it, where
+/// the default text could have joined the two, or where the line before is
+/// no call.
+#[test]
+fn float_results_of_calls_through_pointers_join_the_call() {
+    const READ: &str = "    float v2 = _mm_cvtss_f32((__m128)__result_xmm0());";
+    let (text, guesses) = readable(&format!(
+        "void f(uint64_t rcx) {{\n    (*p)(rcx, 1);\n{READ}\n    g(v2);\n}}"
+    ));
+    assert_eq!(
+        text,
+        "// guesses: 1 marked /*~*/ (float result 1)\n\
+         void f(uint64_t rcx) {\n    float v2 = (*p)(rcx, 1) /*~*/;\n    g(v2);\n}"
+    );
+    assert_eq!(guesses.total(), 1);
+    for stays in [
+        // The callee gives a vector: a second read of the register.
+        format!("    (*p)(rcx);\n{READ}\n    __m128 v3 = (__m128)__result_xmm0();"),
+        // The default text looked at this callee.
+        format!("    sub_1000(rcx);\n{READ}"),
+        // Two results already.
+        format!("    uint64_t v1 = (*p)(rcx);\n{READ}"),
+        format!("    v1 = v1 + 1;\n{READ}"),
+        format!("    }}\n{READ}"),
+        format!("    f(1); (*p)(rcx);\n{READ}"),
+    ] {
+        let text = format!("void f(uint64_t rcx) {{\n{stays}\n}}");
+        assert_eq!(readable(&text).0, text);
+    }
+}
