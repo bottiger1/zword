@@ -314,6 +314,7 @@ pub fn finish_view(
         }
     }
     if view.readable {
+        let stack = session.with_entry_shown(stack, shaped["pseudocode"].as_str().into_iter());
         crate::decompile::guesses::apply_answer_framed(
             &mut shaped,
             stack.as_ref(),

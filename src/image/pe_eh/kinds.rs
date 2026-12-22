@@ -1118,6 +1118,58 @@ pub(super) fn handler_callbacks(
     index: &KindIndex,
 ) -> Result<Vec<HandlerCallback>, &'static str> {
     let mut callbacks = Vec::new();
+    each_table(image, index, |entry, table| {
+        callbacks_of(entry, table, &mut callbacks);
+    })?;
+    callbacks.sort_unstable_by_key(|callback| (callback.address, callback.owner));
+    callbacks.dedup_by(|next, first| {
+        let same = next.address == first.address;
+        first.funclet &= !same || next.funclet;
+        same
+    });
+    Ok(callbacks)
+}
+
+/// The starts of the code the compiler made for the exception handling of
+/// one function: the funclets of [`handler_callbacks`] and the filters of
+/// the C scope tables.
+pub(super) fn funclets(
+    image: &Image,
+    index: &KindIndex,
+) -> Result<std::collections::BTreeSet<u64>, &'static str> {
+    let mut callbacks = Vec::new();
+    let mut found = std::collections::BTreeSet::new();
+    each_table(image, index, |entry, table| {
+        callbacks_of(entry, table, &mut callbacks);
+        if table.kind == ScopeKind::C {
+            // The third word of a row is its filter, or 1 for none.
+            found.extend(
+                table
+                    .targets
+                    .iter()
+                    .filter(|target| target.bytes.len() == 16)
+                    .map(|target| dword(&target.bytes, 8))
+                    .filter(|&filter| filter > 1)
+                    .map(|filter| index.base + filter),
+            );
+        }
+    })?;
+    found.extend(
+        callbacks
+            .iter()
+            .filter(|callback| callback.funclet)
+            .map(|callback| callback.address),
+    );
+    Ok(found)
+}
+
+/// The scope table of every owner whose handler data decodes, with the
+/// owner's entry.
+fn each_table(
+    image: &Image,
+    index: &KindIndex,
+    mut take: impl FnMut(u64, &ScopeTable),
+) -> Result<(), &'static str> {
     // One file handle and its cached blocks for every owner.
     let file = open_cached(image)?;
     for owner in &index.owners {
@@ -1129,38 +1181,37 @@ pub(super) fn handler_callbacks(
         else {
             continue;
         };
-        let entry = index.base + u64::from(owner.start);
-        let mut add = |address: u64, funclet: bool| {
-            callbacks.push(HandlerCallback {
-                address,
-                owner: entry,
-                funclet,
-            });
-        };
-        if let Some(fh3) = &table.fh3 {
-            for &target in fh3.unwind_actions.iter().chain(&fh3.catch_functions) {
-                add(target, true);
-            }
-        }
-        if let Some(fh4) = &table.fh4 {
-            for action in &fh4.unwind_actions {
-                add(action.target, !action.object_destructor);
-            }
-            for &target in &fh4.catch_functions {
-                add(target, true);
-            }
-        }
-        for row in &table.terminations {
-            add(row.target, true);
+        take(index.base + u64::from(owner.start), &table);
+    }
+    Ok(())
+}
+
+/// The callbacks `table`, the handler data of the function at `owner`,
+/// names.
+fn callbacks_of(owner: u64, table: &ScopeTable, callbacks: &mut Vec<HandlerCallback>) {
+    let mut add = |address: u64, funclet: bool| {
+        callbacks.push(HandlerCallback {
+            address,
+            owner,
+            funclet,
+        });
+    };
+    if let Some(fh3) = &table.fh3 {
+        for &target in fh3.unwind_actions.iter().chain(&fh3.catch_functions) {
+            add(target, true);
         }
     }
-    callbacks.sort_unstable_by_key(|callback| (callback.address, callback.owner));
-    callbacks.dedup_by(|next, first| {
-        let same = next.address == first.address;
-        first.funclet &= !same || next.funclet;
-        same
-    });
-    Ok(callbacks)
+    if let Some(fh4) = &table.fh4 {
+        for action in &fh4.unwind_actions {
+            add(action.target, !action.object_destructor);
+        }
+        for &target in &fh4.catch_functions {
+            add(target, true);
+        }
+    }
+    for row in &table.terminations {
+        add(row.target, true);
+    }
 }
 
 /// The entry of the owner whose language handler covers `address`: the

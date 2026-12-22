@@ -227,6 +227,10 @@ struct ImageTables {
     /// The same index with unwind records also read from read-only code,
     /// as the analysis reads them.
     pe_x64_handler_kinds_unwind_in_code: OnceLock<Result<pe_eh::KindIndex, &'static str>>,
+    /// See [`Image::pe_x64_is_funclet`]: `None` when not known.
+    pe_x64_funclets: OnceLock<Option<BTreeSet<u64>>>,
+    /// See [`Image::x64_transfers`].
+    x64_transfers: OnceLock<crate::entered_by_call::Transfers>,
     /// All original PE x64 .pdata extents, including chained and unclassified rows.
     pe_x64_declared_unwind_ranges: OnceLock<BTreeMap<u64, u64>>,
     noreturn: OnceLock<NoreturnNames>,
@@ -5770,6 +5774,25 @@ impl Image {
         pe_eh::handler_callbacks(self)
     }
 
+    /// Whether a funclet or a filter of another function's exception handling
+    /// starts at `address` in a PE x64 image, as its handler data says.
+    /// `None` when the exception directory is not indexed.
+    pub(crate) fn pe_x64_is_funclet(&self, address: u64) -> Option<bool> {
+        self.function_evidence
+            .pe_x64_funclets
+            .get_or_init(|| pe_eh::funclets(self).ok())
+            .as_ref()
+            .map(|funclets| funclets.contains(&address))
+    }
+
+    /// The calls and jumps between the unwind rows of an x86-64 image, read
+    /// once.
+    pub(crate) fn x64_transfers(&self) -> &crate::entered_by_call::Transfers {
+        self.function_evidence
+            .x64_transfers
+            .get_or_init(|| crate::entered_by_call::Transfers::read(self))
+    }
+
     /// Whether no unwind row of a PE x64 image that covers `address` declares
     /// a language handler or could not be read; code no row covers (a leaf
     /// function's) has none. `false` when the exception directory is not
@@ -6098,12 +6121,25 @@ impl Image {
         if self.info.format != "pe" {
             return None;
         }
-        let (base, directory) = self.pe_x64_exception_directory()?;
+        let (base, begin, _, unwind) = self.pe_x64_row(address)?;
         let read = |rva: u64, length: usize| {
             bytes(base.checked_add(rva)?, length).filter(|bytes| bytes.len() == length)
         };
+        let mut saves = crate::register_saves::pe_saves(begin, unwind, read)?;
+        for save in &mut saves {
+            save.done = save.done.checked_add(base)?;
+        }
+        Some(saves)
+    }
+
+    /// The exception-directory row of an AMD64 PE image that covers
+    /// `address`: the image base, and the RVAs of its begin, its end and its
+    /// unwind record.
+    fn pe_x64_row(&self, address: u64) -> Option<(u64, u64, u64, u64)> {
+        let (base, directory) = self.pe_x64_exception_directory()?;
         let row = |index: u64| {
-            let row = read(directory.start.checked_add(index * 12)?, 12)?;
+            let at = base.checked_add(directory.start.checked_add(index * 12)?)?;
+            let row = self.read_mapped_prefix(at, 12).ok()?.bytes;
             let word = |at: usize| {
                 Some(u64::from(u32::from_le_bytes(
                     row.get(at..at + 4)?.try_into().ok()?,
@@ -6112,13 +6148,34 @@ impl Image {
             Some((word(0)?, word(4)?, word(8)?))
         };
         let count = (directory.end - directory.start) / 12;
-        let (begin, _, unwind) =
+        let (begin, end, unwind) =
             crate::register_saves::pe_row(address.checked_sub(base)?, count, row)?;
-        let mut saves = crate::register_saves::pe_saves(begin, unwind, read)?;
-        for save in &mut saves {
-            save.done = save.done.checked_add(base)?;
-        }
-        Some(saves)
+        Some((base, begin, end, unwind))
+    }
+
+    /// What the exception-directory row that covers `address` in an AMD64 PE
+    /// image says of it: `Some(true)` when the row starts there and describes
+    /// a function entered by a call
+    /// ([`crate::register_saves::pe_entered_by_call`]), `Some(false)` for any
+    /// other row, `None` when no row covers it.
+    pub(crate) fn pe_x64_row_entered_by_call(&self, address: u64) -> Option<bool> {
+        /// More than the size of a prologue, a byte in the record.
+        const PROLOGUE: u64 = 256 + 16;
+        let (base, begin, end, unwind) = self.pe_x64_row(address)?;
+        let size = (end - begin).min(PROLOGUE) as usize;
+        let code = self.read_code(address, size).ok();
+        Some(
+            base.checked_add(begin) == Some(address)
+                && code.is_some_and(|code| {
+                    crate::register_saves::pe_entered_by_call(unwind, &code, |rva, length| {
+                        let bytes = self
+                            .read_mapped_prefix(base.checked_add(rva)?, length)
+                            .ok()?
+                            .bytes;
+                        (bytes.len() == length).then_some(bytes)
+                    })
+                }),
+        )
     }
 
     fn pe_x64_exception_directory(&self) -> Option<(u64, Range<u64>)> {

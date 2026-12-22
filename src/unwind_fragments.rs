@@ -44,6 +44,10 @@ pub(crate) struct UnwindFacts {
     /// The language-specific data area of each row that names one: the
     /// exclusive end of the row's range and the LSDA's address.
     pub lsda: BTreeMap<u64, (u64, u64)>,
+    /// Rows whose rules start as those of a function entered by a call: the
+    /// canonical frame address at `rsp+8`, the return address below it, and
+    /// no change before the first instruction.
+    pub standard: BTreeSet<u64>,
     /// Every row read, with the exclusive end of its range.
     pub ranges: BTreeMap<u64, u64>,
     /// The FDE of each of those rows.
@@ -122,6 +126,9 @@ pub(crate) fn facts(
         }
         let end = start.saturating_add(entry.range);
         if entry.range > 0 {
+            if cie.standard_entry && !cie.mid_frame && !entry.mid_frame {
+                found.standard.insert(start);
+            }
             found.ranges.insert(start, end);
             found.entries.insert(start, fde);
         }
@@ -168,6 +175,7 @@ pub(crate) fn facts(
                 .is_some_and(|code| code.len() as u64 == lead && only_no_ops(&code))
         {
             found.cold_parts.insert(start, end);
+            found.standard.remove(&start);
         }
     }
     found
@@ -1026,6 +1034,7 @@ mod tests {
             &[(0x4000, 0x1100), (0x5000, 0x1200), (0x6000, 0x1300)],
             read,
         );
+        assert_eq!(found.standard, BTreeSet::from([0x5000, 0x6000]));
         assert_eq!(
             found.fragments.into_iter().collect::<Vec<_>>(),
             vec![(0x4000, 0x4022)]
@@ -1073,6 +1082,7 @@ mod tests {
             ],
             read,
         );
+        assert_eq!(found.standard, BTreeSet::from([0x5000, 0x7000]));
         assert_eq!(
             found.cold_parts.into_iter().collect::<Vec<_>>(),
             vec![(0x4000, 0x4030), (0x6000, 0x6030)]

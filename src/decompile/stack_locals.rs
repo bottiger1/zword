@@ -34,6 +34,11 @@
 //!
 //! An instruction that is not lifted and touches memory may use any slot, so
 //! a text with one keeps the addresses.
+//!
+//! All of this holds where the code is entered by a call and the stack
+//! pointer is at the return address ([`StackFacts::entered_by_call`]). A
+//! part of a function starts in the frame of that function, which may have
+//! handed on any address in it: it names no slot (`stack_objects`).
 
 use std::collections::BTreeSet;
 use std::ops::Range;

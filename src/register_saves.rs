@@ -145,6 +145,58 @@ fn pe_record(unwind: u64, read: &impl Fn(u64, usize) -> Option<Vec<u8>>) -> Opti
     Some(Record { operations, parent })
 }
 
+/// Whether the unwind record of the `.pdata` row that starts with `code`
+/// describes a function entered by a call: it continues no other row, and
+/// each push and allocation it tells of is an instruction of `code`, which
+/// ends where the record says. A record whose frame the code does not make
+/// (operations at offset 0) is one of a part entered in that frame.
+pub(crate) fn pe_entered_by_call(
+    unwind: u64,
+    code: &[u8],
+    read: impl Fn(u64, usize) -> Option<Vec<u8>>,
+) -> bool {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+    let Some(record) = (unwind & 1 == 0)
+        .then(|| pe_record(unwind, &read))
+        .flatten()
+        .filter(|record| record.parent.is_none())
+    else {
+        return false;
+    };
+    let last = record.operations.iter().map(|(after, _)| *after).max();
+    let mut ended = std::collections::BTreeMap::new();
+    let mut decoder = Decoder::with_ip(64, code, 0, DecoderOptions::NONE);
+    while decoder.can_decode() && Some(decoder.ip()) < last {
+        let instruction = decoder.decode();
+        if instruction.is_invalid() {
+            return false;
+        }
+        ended.insert(instruction.next_ip(), instruction);
+    }
+    record.operations.iter().all(|(after, operation)| {
+        let instruction = ended.get(after);
+        let pushed = instruction
+            .filter(|found| {
+                found.mnemonic() == Mnemonic::Push && found.op0_kind() == OpKind::Register
+            })
+            .map(|found| format!("{:?}", found.op0_register()).to_ascii_lowercase());
+        match operation {
+            Operation::Push(register) => pushed.as_deref() == Some(PE_REGISTERS[*register]),
+            Operation::Allocate(bytes) => {
+                pushed.is_some() && *bytes == 8
+                    || instruction.is_some_and(|found| {
+                        matches!(
+                            found.mnemonic(),
+                            Mnemonic::Sub | Mnemonic::Lea | Mnemonic::Add
+                        ) && found.op0_kind() == OpKind::Register
+                            && found.op0_register() == Register::RSP
+                    })
+            }
+            Operation::SetFrame | Operation::Save(..) => *after > 0,
+        }
+    })
+}
+
 /// The saves the code of a `.pdata` row makes, from the unwind record of
 /// the row and those it continues, whose code ran before. All addresses are
 /// RVAs. `None` for records that are damaged or say something not read here.
@@ -298,5 +350,37 @@ mod tests {
         assert_eq!(row(0x28), None);
         assert_eq!(row(0x4f), Some(rows[2]));
         assert_eq!(row(0x50), None);
+    }
+
+    /// `mov [rsp+8],rbx; push rdi; sub rsp,20h` makes the frame its record
+    /// tells of; the same record over other code, one whose operations lie
+    /// before the first instruction and one that continues another row are
+    /// those of a part.
+    #[test]
+    fn a_function_makes_the_frame_its_record_tells_of() {
+        let code = [
+            0x48, 0x89, 0x5c, 0x24, 8, 0x57, 0x48, 0x83, 0xec, 0x20, 0xc3,
+        ];
+        let entered = |codes: Vec<u8>, code: &[u8]| {
+            pe_entered_by_call(0x5000, code, reader([(0x5000, codes)]))
+        };
+        let function = vec![1, 10, 4, 0, 10, 0x34, 6, 0, 10, 0x32, 6, 0x70];
+        assert!(entered(function.clone(), &code));
+        let mut other = code;
+        other[5] = 0x56; // push rsi
+        assert!(!entered(function.clone(), &other));
+        assert!(!entered(function.clone(), &[0x90; 11]));
+        assert!(!entered(vec![1, 0, 2, 0, 0, 0x32, 0, 0x70], &code));
+        assert!(entered(vec![1, 0, 0, 0], &code));
+        assert!(entered(
+            vec![1, 4, 1, 0, 4, 0x42],
+            &[0x48, 0x83, 0xec, 0x28]
+        ));
+        // A machine frame: an interrupt pushed what lies above.
+        assert!(!entered(vec![1, 0, 1, 0, 0, 0x0a], &code));
+        let mut chained = function;
+        chained[0] = 1 | 4 << 3;
+        chained.extend([0, 0x20, 0, 0, 0x50, 0x20, 0, 0, 0, 0x50, 0, 0]);
+        assert!(!entered(chained, &code));
     }
 }

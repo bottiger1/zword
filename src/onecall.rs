@@ -1140,6 +1140,34 @@ impl<'a> Session<'a> {
             .any(|save| save.register == register && save.offset == offset && store < save.done)
     }
 
+    /// `facts` with what the image shows of the function's entry
+    /// ([`crate::entered_by_call`]), for the readable view of `text`, which
+    /// is asked only where it names the stack. A function of an image that
+    /// does not open is not shown to be entered by a call.
+    pub(crate) fn with_entry_shown(
+        &self,
+        facts: Option<crate::decompile::stack_floor::StackFacts>,
+        text: impl Iterator<Item: AsRef<str>>,
+    ) -> Option<crate::decompile::stack_floor::StackFacts> {
+        let mut facts = facts?;
+        let (mut named, mut above) = (false, false);
+        for line in text {
+            for after in line
+                .as_ref()
+                .lines()
+                .filter(|line| !line.starts_with("//"))
+                .flat_map(|line| line.split("rsp").skip(1))
+            {
+                named = true;
+                above |= !after.starts_with(" - ");
+            }
+        }
+        if named && let Ok(Ok((_, image))) = self.kept_image() {
+            facts.entered_by_call = crate::entered_by_call::shown(image, facts.entry, above);
+        }
+        Some(facts)
+    }
+
     /// The image, for an ownership probe or a PE import lookup: work a
     /// navigation answer repeats for each address. A long-lived process
     /// keeps the image of the binary such a call read last, so this call

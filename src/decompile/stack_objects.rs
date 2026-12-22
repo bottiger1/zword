@@ -601,10 +601,18 @@ pub fn apply(
         })
         .max()
         .unwrap_or(-1);
-    let caller = stack_locals::caller(lines, declaration, &upper, below_reach, facts);
+    // The slots of a part of a function are the frame of that function,
+    // which may have handed any of them on: they keep their addresses.
+    let caller = facts
+        .entered_by_call
+        .then(|| stack_locals::caller(lines, declaration, &upper, below_reach, facts));
     let (frame, guessed) = if lower.is_empty() {
         (None, 0)
-    } else if let Some(edits) = stack_locals::frame(lines, &lower, facts) {
+    } else if let Some(edits) = facts
+        .entered_by_call
+        .then(|| stack_locals::frame(lines, &lower, facts))
+        .flatten()
+    {
         (Some(edits), 0)
     } else if lower
         .iter()
@@ -621,7 +629,7 @@ pub fn apply(
     write(
         lines,
         declaration,
-        [Some(caller), frame].into_iter().flatten().collect(),
+        [caller, frame].into_iter().flatten().collect(),
     );
     guessed
 }

@@ -12,6 +12,7 @@ fn readable(text: &str) -> (String, Guesses) {
 fn framed(text: &str, lowest_stack_pointer: Option<i64>) -> (String, Guesses) {
     let mut shown: Vec<String> = text.lines().map(str::to_owned).collect();
     let facts = lowest_stack_pointer.map(|lowest| StackFacts {
+        entered_by_call: true,
         lowest,
         ..StackFacts::default()
     });

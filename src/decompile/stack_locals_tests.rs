@@ -11,6 +11,7 @@ use super::stack_floor::StackFacts;
 /// writes the slots `rewritten`.
 fn windows(addresses: &[i64], rewritten: &[i64]) -> StackFacts {
     StackFacts {
+        entered_by_call: true,
         lowest: -0x28,
         microsoft: true,
         addresses: addresses.iter().copied().collect(),
@@ -300,4 +301,25 @@ fn a_home_slot_whose_store_is_left_out_keeps_its_address() {
             "{text}"
         );
     }
+}
+
+/// The same instructions in a part of a function: the slots are that
+/// function's, which may have handed them on before it jumped here.
+#[test]
+fn slots_of_a_part_keep_their_addresses() {
+    let text = "uint64_t part(uint64_t rcx) {\n\
+                \x20   *(uint64_t*)(rsp + 0x20) = rcx;\n\
+                \x20   *(uint64_t*)(rsp - 0x10) = rcx;\n\
+                \x20   other(0);\n\
+                \x20   return down(rsp + 0x20) + *(uint64_t*)(rsp + 0x20) + *(uint64_t*)(rsp - 0x10);\n\
+                }";
+    let function = windows(&[0x20], &[0x20]);
+    assert!(readable(text, &function).contains("home_20"));
+    unchanged(
+        text,
+        &StackFacts {
+            entered_by_call: false,
+            ..function
+        },
+    );
 }

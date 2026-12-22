@@ -56,6 +56,14 @@ const PRESERVED: [Register; 8] = [
 /// What a function's graph says about its stack.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StackFacts {
+    /// The function's entry.
+    pub entry: u64,
+    /// Whether that is shown to be entered by a call, so that the stack
+    /// pointer there is at the return address and the slots above are the
+    /// home space and the stack arguments ([`crate::entered_by_call`]). False
+    /// until the image was asked: a part of a function runs in the frame of
+    /// that function, whose slots these are then.
+    pub entered_by_call: bool,
     /// [`lowest_stack_pointer`].
     pub lowest: i64,
     /// Whether the image is a Windows one, whose functions own the 32 bytes
@@ -197,6 +205,7 @@ pub fn lowest_stack_pointer(graph: &FunctionGraph) -> Option<i64> {
 /// Exception handlers and landing pads are not walked.
 pub fn stack_facts(graph: &FunctionGraph) -> Option<StackFacts> {
     let mut facts = StackFacts {
+        entry: graph.entry,
         microsoft: graph.format == "pe",
         ..StackFacts::default()
     };

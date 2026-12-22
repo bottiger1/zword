@@ -163,6 +163,16 @@ pub(super) fn handler_callbacks(image: &Image) -> Result<Vec<HandlerCallback>, &
     kinds::handler_callbacks(image, index)
 }
 
+/// The code the exception handling of the image's functions is made of (see
+/// [`kinds::funclets`]), read as [`handler_callbacks`] are.
+pub(super) fn funclets(image: &Image) -> Result<std::collections::BTreeSet<u64>, &'static str> {
+    if image.info.format != "pe" || image.info.architecture != "x86_64" {
+        return Ok(Default::default());
+    }
+    let index = kind_index(image, true).as_ref().map_err(|error| *error)?;
+    kinds::funclets(image, index)
+}
+
 /// Whether no row that declares a language handler, or that the index
 /// could not read, covers `address`. Read with unwind records also in
 /// read-only code (`Current`). `false` when the exception directory is not

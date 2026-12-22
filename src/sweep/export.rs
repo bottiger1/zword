@@ -1437,6 +1437,7 @@ fn write_read_row(
                     graph,
                 )
             });
+            let stack = presenter.session.with_entry_shown(stack, texts.iter());
             // The quiet rows' `// assumes:` line may no longer name the
             // convention of the calls with inferred arguments.
             let convention = lines

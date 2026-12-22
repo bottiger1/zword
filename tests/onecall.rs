@@ -12778,3 +12778,85 @@ fn the_readable_view_names_stack_slots_as_variables() {
         }
     }
 }
+
+/// The slots above the stack pointer a part of a function starts with are
+/// that function's frame, which it handed pointers to on before it jumped
+/// there: `parts.c` has what may write each of them. They keep their
+/// addresses, as do those of code nothing shows to be entered by a call.
+#[test]
+fn the_readable_view_names_no_slots_of_a_part_of_a_function() {
+    // An address, and what its text has. The first of each is a function
+    // that is called, whose slots are named.
+    type Expected = (&'static str, &'static [&'static str]);
+    let msvc: &[Expected] = &[
+        ("0x180001000", &["stack_40 = rcx;", "+ stack_40;"]),
+        ("0x1800012b0", &["stack_30 = rcx;", "return stack_30 + "]),
+        // The loop: `use` was given `pair`, which each `other` may write.
+        (
+            "0x18000113f",
+            &[
+                "// part of chained: chained unwind record",
+                "*(uint64_t*)(rsp + 0x20) = rdi;",
+                "+ *(uint64_t*)(rsp + 0x20))",
+                "down(rsp + 0x20)",
+            ],
+        ),
+        (
+            "0x180001192",
+            &[
+                "// part of chained: chained unwind record",
+                "*(uint64_t*)(rsp + 0x20) = 1;",
+                "down(rsp + 0x20)",
+            ],
+        ),
+        // A leaf function has no unwind row, and none calls this one.
+        ("0x1800012d0", &["*(uint64_t*)(rsp + 0x30) = rcx;"]),
+    ];
+    let gcc: &[Expected] = &[
+        ("0x1120", &["stack_10 = rdi;", "+ stack_10;"]),
+        // `use` was given `x`, which the first `six` may write.
+        (
+            "0x1050",
+            &[
+                "// part of cold: cold part",
+                "*(uint64_t*)(rsp + 8) = 5;",
+                "six(*(uint64_t*)(rsp + 8), 3, ",
+            ],
+        ),
+        (
+            "0x1094",
+            &[
+                "// part of cold_without_frame: cold part",
+                "*(uint64_t*)(rsp + 0x18) = 5;",
+            ],
+        ),
+        ("0x10e0", &["*(uint64_t*)(rsp + 0x10) = rdi;"]),
+    ];
+    for (file, called, functions) in [("parts.dll", 2, msvc), ("parts_gcc.so", 1, gcc)] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/stack_locals")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-parts-{file}"), &bytes);
+        let store = cold.store("store");
+        for (index, (address, parts)) in functions.iter().enumerate() {
+            let shown = ok(
+                &store,
+                &["decompile", cold.path.as_str(), address, "--readable"],
+            )["pseudocode"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            for part in *parts {
+                assert!(shown.contains(part), "{file} {address} {part}: {shown}");
+            }
+            assert_eq!(
+                shown.contains("(rsp + "),
+                index >= called,
+                "{file} {address}: {shown}"
+            );
+        }
+    }
+}

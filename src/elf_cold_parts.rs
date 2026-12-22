@@ -368,6 +368,13 @@ pub(crate) fn owners(image: &Image) -> Owners {
     }
 }
 
+/// The targets of the direct calls in `bytes`, the code of an unwind row at
+/// `start`, that following its own flow from the start reaches; none when
+/// the reached instructions do not hold together.
+pub(crate) fn reached_calls(bytes: &[u8], start: u64) -> Vec<u64> {
+    descend(bytes, start, &[], Vec::new).map_or_else(Vec::new, |found| found.calls)
+}
+
 /// The owner of each of `parts` (start to end) that has one, from what
 /// the decoding of each row (`decoded`: its own targets and those of its
 /// bytes it does not reach) and the code outside every row (`outside`)
@@ -627,7 +634,7 @@ impl Root {
 }
 
 /// The bytes of `start..end`, read in pieces. None when any cannot be read.
-fn read_range(image: &Image, start: u64, end: u64) -> Option<Vec<u8>> {
+pub(crate) fn read_range(image: &Image, start: u64, end: u64) -> Option<Vec<u8>> {
     const PIECE: u64 = 64 * 1024;
     let mut bytes = Vec::new();
     let mut at = start;
