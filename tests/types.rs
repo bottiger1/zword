@@ -690,7 +690,10 @@ fn applied_types_travel_to_other_functions() {
                 ("0x1610", "        ((struct Dog *)v1)->age = rdi;"),
                 ("0x15e0", "    if (v1 != 0) ((struct Dog *)v1)->legs = 3;"),
                 ("0x1600", "    rdi->age = rdi->age + rsi;"),
-                ("0x14d0", "            v2->age = v2->age + 1;"),
+                (
+                    "0x14d0",
+                    "            ((struct Dog *)v2)->age = ((struct Dog *)v2)->age + 1;",
+                ),
                 (
                     "0x1570",
                     "    return /*?*/ (uint32_t)((struct Dog *)v1)->legs;",
@@ -717,7 +720,10 @@ fn applied_types_travel_to_other_functions() {
                     "    if (v1 != 0) ((struct Dog *)v1)->legs = 3;",
                 ),
                 ("0x180001170", "    rcx->age = rcx->age + rdx;"),
-                ("0x180001050", "        v2->age = v2->age + 1;"),
+                (
+                    "0x180001050",
+                    "        ((struct Dog *)v2)->age = ((struct Dog *)v2)->age + 1;",
+                ),
                 (
                     "0x1800010e0",
                     "    return /*?*/ (uint32_t)((struct Dog *)v1)->legs;",

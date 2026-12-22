@@ -271,7 +271,7 @@ pub fn finish_view(
 ) -> Value {
     session.annotations_shown.set(view.annotations);
     session.types_shown.set(view.annotations && view.types);
-    let page = QuietPage::of(&answer);
+    let mut page = QuietPage::of(&answer);
     let lowest_stack_pointer = view
         .readable
         .then(|| {
@@ -303,6 +303,9 @@ pub fn finish_view(
         named.apply(session, &mut shaped);
     }
     let mut private_slots = Vec::new();
+    if let Some(page) = &mut page {
+        page.typed = shaped["types"]["partial"].as_str().map(str::to_owned);
+    }
     if let Some(page) = page {
         if view.quiet {
             private_slots = page.apply(session, &mut shaped, view.readable);
@@ -338,6 +341,9 @@ struct QuietPage {
     artifact: String,
     offset: usize,
     partial: bool,
+    /// Why the text is partial under the types applied, where the stored
+    /// text is complete.
+    typed: Option<String>,
 }
 
 impl QuietPage {
@@ -350,14 +356,21 @@ impl QuietPage {
             artifact: answer["decompilation"]["artifact_id"].as_str()?.to_owned(),
             offset: answer["offset"].as_u64().unwrap_or(0) as usize,
             partial: answer["decompilation"]["status"] == "partial",
+            typed: None,
         })
     }
 
     /// The `// partial:` line of the first page of a partial
     /// decompilation: its first reason, where it is, and how many more.
     fn partial_line(&self, session: &Session<'_>) -> Option<String> {
-        if !self.partial || self.offset != 0 {
+        if self.offset != 0 {
             return None;
+        }
+        if !self.partial {
+            return self
+                .typed
+                .as_ref()
+                .map(|reason| format!("// partial: {reason}"));
         }
         let page = crate::decomp_store::read_diagnostic_page(
             session.root,
@@ -1016,6 +1029,17 @@ fn rewrite_decompilation(
             )
         })
         .collect();
+    // The types make a value the text shows another one than the code's.
+    if applied
+        .as_ref()
+        .is_some_and(|applied| applied.unproven.is_some())
+        && answer["decompilation"]["status"] == "complete"
+    {
+        answer["decompilation"]["status"] = json!("partial");
+        if answer["status"] == "complete" {
+            answer["status"] = json!("partial");
+        }
+    }
     summary.types = applied.map(|applied| applied.summary);
     if evidence {
         let rows = answer["lines"].as_array_mut().expect("checked above");
