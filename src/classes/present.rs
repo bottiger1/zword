@@ -497,6 +497,7 @@ mod signature {
 
     use serde_json::{Value, json};
 
+    use super::super::declared;
     use super::demangle::{self, ItaniumSymbol};
     use crate::{
         decompile::{
@@ -844,6 +845,8 @@ mod signature {
         open: usize,
         names: Vec<&'a str>,
         stored: Vec<Stored>,
+        /// The type of each location as it is printed.
+        spelled: Vec<&'a str>,
     }
 
     /// A parameter type the decompiler prints from the code alone, which
@@ -896,6 +899,7 @@ mod signature {
         let name = token_text(line, function)?;
         let mut names = Vec::with_capacity(params.len());
         let mut stored = Vec::with_capacity(params.len());
+        let mut types = Vec::with_capacity(params.len());
         let prefix = format!("{lead}{return_type} {name}(");
         let open = prefix.len();
         if line.text.get(..open)? != prefix {
@@ -919,6 +923,7 @@ mod signature {
                 None => return None,
             };
             stored.push(stored_type(spelled)?);
+            types.push(spelled);
             let name = token_text(line, token)?;
             names.push(name);
             at = start.checked_add(name.len())?;
@@ -929,6 +934,7 @@ mod signature {
             open,
             names,
             stored,
+            spelled: types,
         })
     }
 
@@ -1447,6 +1453,38 @@ mod signature {
             }
         };
         if !annotated {
+            // A page of a longer function shows other lines than its
+            // declaration does, so the body stays as it is stored and so do
+            // the types it is spelled for, with the symbol's beside them; so
+            // for a parameter the body writes, and for one whose members the
+            // body names by a structure of its own.
+            let whole = answer["offset"] == 0 && answer["next_offset"].is_null();
+            // The routines after it (landing pads) name registers, not the
+            // parameters.
+            let end = lines[position + 1..]
+                .iter()
+                .position(|line| line.text == "}")
+                .map_or(lines.len(), |end| position + 1 + end);
+            let params: Vec<declared::Param> = typed
+                .iter()
+                .zip(&header.names)
+                .zip(&header.spelled)
+                .map(|((parameter, name), stored)| declared::Param {
+                    name: (*name).to_owned(),
+                    stored: (*stored).to_owned(),
+                    declared: parameter.spelled.clone(),
+                })
+                .collect();
+            let (typing, kept): (Vec<_>, Vec<_>) = params.iter().cloned().partition(|param| {
+                whole
+                    && !param.stored.starts_with("struct ")
+                    && declared::only_read(
+                        lines[position + 1..end]
+                            .iter()
+                            .map(|line| line.text.as_str()),
+                        &param.name,
+                    )
+            });
             let mut text = String::with_capacity(line.text.len() + 32);
             text.push_str(header.lead);
             text.push_str(if narrow { NARROW } else { header.return_type });
@@ -1458,9 +1496,16 @@ mod signature {
                 if index > 0 {
                     text.push_str(", ");
                 }
-                text.push_str(&parameter.spelled);
-                text.push(' ');
+                let kept = kept.iter().find(|param| param.name == **name);
+                let shown = kept.map_or(&parameter.spelled, |param| &param.stored);
+                text.push_str(shown);
+                if kept.is_none() || !shown.ends_with('*') {
+                    text.push(' ');
+                }
                 text.push_str(name);
+                if kept.is_some() {
+                    text.push_str(&format!(" /* {} */", parameter.spelled));
+                }
             }
             text.push_str(") {");
             if text.len() > MAX_HEADER_BYTES {
@@ -1468,6 +1513,24 @@ mod signature {
             }
             texts[position] = text;
             changed.insert(position);
+            // Windows passes the first argument in RCX and has a `long` of
+            // 32 bits.
+            let long = if header.names.first() == Some(&"rcx") {
+                4
+            } else {
+                8
+            };
+            for (at, line) in lines.iter().enumerate().take(end).skip(position + 1) {
+                let taken = |place: usize| {
+                    (texts[at] == line.text)
+                        .then(|| taken_as(session, line, place))
+                        .flatten()
+                };
+                if let Some(text) = declared::respell(&texts[at], &typing, long, taken) {
+                    texts[at] = text;
+                    changed.insert(at);
+                }
+            }
         }
         let parameters: Vec<Value> = typed
             .iter()
@@ -1610,6 +1673,69 @@ mod signature {
             return Err("symbol_states_no_parameter");
         }
         Ok((typed, narrow))
+    }
+
+    /// The type of the parameter that the whole argument at `place` of `line`
+    /// goes to, where the callee's own symbol states it.
+    fn taken_as(session: &Session<'_>, line: &SourceLine, place: usize) -> Option<String> {
+        line.tokens.iter().find_map(|token| {
+            if !matches!(token.kind, TokenKind::Function | TokenKind::Import) {
+                return None;
+            }
+            let after = usize::try_from(token.start).ok()? + usize::from(token.len);
+            let spans = crate::types::present::call_arguments(&line.text, after)?;
+            let index = spans.iter().position(|&(from, to)| {
+                let argument = line.text.get(from..to).unwrap_or("");
+                let start = to - argument.trim_start().len();
+                start == place
+                    && argument
+                        .trim()
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric())
+            })?;
+            let symbol = callee_symbol(session, line, token)?;
+            // A hidden result pointer or a left-over register changes the
+            // count, and a member function that is not const reads as a
+            // static one: only a count that leaves one reading places the
+            // argument.
+            let object = symbol.is_const || symbol.structor.is_some();
+            let lead = match (&symbol.scope, object) {
+                (None, _) => 0,
+                (Some(_), true) => 1,
+                (Some(_), false) => return None,
+            };
+            if spans.len() != symbol.params.len() + lead {
+                return None;
+            }
+            symbol.params.get(index.checked_sub(lead)?).cloned()
+        })
+    }
+
+    /// The decoded symbol of the function `token` names as a callee.
+    fn callee_symbol(
+        session: &Session<'_>,
+        line: &SourceLine,
+        token: &Token,
+    ) -> Option<ItaniumSymbol> {
+        let decoded = |name: &str| {
+            let name = name.split('@').next()?;
+            name.starts_with("_Z")
+                .then(|| demangle::itanium_symbol(name))
+                .flatten()
+        };
+        if let Some(symbol) = decoded(token_text(line, token)?) {
+            return Some(symbol);
+        }
+        let Some(EntityRef::Address { address }) = token.entity else {
+            return None;
+        };
+        let index = session.function_index().ok()?.ok()?;
+        if let Some(function) = index.at_entry(address) {
+            let name = index.function_name(&function)?;
+            let symbol = decoded(name.name).filter(|_| name.inferred_from.is_none())?;
+            return every_name_agrees(session, address, &symbol)?.then_some(symbol);
+        }
+        decoded(index.import_at(address)?.name)
     }
 
     /// The signature saved for a function (`type.function_signature`).

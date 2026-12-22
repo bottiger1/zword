@@ -36,6 +36,7 @@ use crate::{
     quick_refs::{QuickRefs, RefKind},
 };
 
+mod declared;
 pub mod demangle;
 pub mod fields;
 mod itanium;
