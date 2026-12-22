@@ -753,10 +753,7 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         reply["libraries"] = libraries;
     }
     if request.view == View::Summary
-        && let Some(versions) = one_sided_versions_json(
-            &old_features.header.import_versions,
-            &new_features.header.import_versions,
-        )
+        && let Some(versions) = one_sided_versions_json(&old_features.header, &new_features.header)
     {
         reply["import_versions"] = versions;
     }
@@ -985,13 +982,15 @@ const MAX_ONE_SIDED_VERSIONS: usize = 64;
 /// with the versions each build asks for (empty for none). None when there
 /// is none.
 fn one_sided_versions_json(
-    old: &[(u64, String, String)],
-    new: &[(u64, String, String)],
+    old: &features::FeaturesHeader,
+    new: &features::FeaturesHeader,
 ) -> Option<Value> {
     use std::collections::{BTreeMap, BTreeSet};
     let mut versions: BTreeMap<&str, [BTreeSet<&str>; 2]> = BTreeMap::new();
-    for (side, entries) in [old, new].into_iter().enumerate() {
-        for (_, name, version) in entries {
+    for (side, header) in [old, new].into_iter().enumerate() {
+        let slots = header.import_versions.iter().map(|row| (&row.1, &row.2));
+        let copies = header.copied_imports.iter().map(|row| (&row.2, &row.3));
+        for (name, version) in slots.chain(copies) {
             versions.entry(name.as_str()).or_default()[side].insert(version.as_str());
         }
     }
@@ -1009,7 +1008,7 @@ fn one_sided_versions_json(
     Some(json!({
         "count": listed.len(),
         "imports": listed.iter().take(MAX_ONE_SIDED_VERSIONS).collect::<Vec<_>>(),
-        "note": "Some entries of these imports ask for a symbol version and some for none (an empty version), in one build or across the two. An import with no version binds to the library's default version, which neither image states, so their entries with no version are keyed by name alone (all their entries, where one build asks for the name at no version only), and those rows do not show whether both builds bind to the same definition.",
+        "note": "Some entries of these imports ask for a symbol version and some for none (an empty version), in one build or across the two. An import with no version binds to the library's default version, which neither image states, so their entries with no version are keyed by name alone (all their entries, where one build asks for the name at no version only). Where one build asks for the name at a version and the other at none only, a function that uses it is the same code at best, never identical: nothing shows whether both builds bind to the same definition.",
     }))
 }
 

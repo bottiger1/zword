@@ -4400,18 +4400,42 @@ impl Image {
     }
 
     /// The import slots of an x86-64 ELF image (`GLOB_DAT`, `JUMP_SLOT`,
-    /// `R_X86_64_64` bound to a symbol another module defines), each with
+    /// `R_X86_64_64`, and a thread-local variable's `TPOFF64`, `DTPMOD64`
+    /// or `TLSDESC`, bound to a symbol another module defines), each with
     /// the symbol's name and the version this entry asks for
     /// (`.gnu.version`, `.gnu.version_r`): `ext@VERS_1` and `ext@VERS_2`
     /// are two functions, and one image may ask for both. An empty
     /// version: the entry asks for none (the library's default binds).
     /// Empty when the tables do not read. At most `limit` slots.
     pub(crate) fn elf_import_slot_versions(&self, limit: usize) -> Vec<(u64, String, String)> {
-        self.read_elf_import_slot_versions(limit)
+        self.read_elf_import_versions(limit, |r_type, undefined| {
+            undefined && matches!(r_type, 1 | 6 | 7 | 16 | 18 | 36)
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(address, _, name, version)| (address, name, version))
+        .collect()
+    }
+
+    /// The variables of other modules the loader copies into an x86-64 ELF
+    /// executable, whose code reads them directly (`COPY`), as (address,
+    /// size, name, version), the version empty where the entry asks for
+    /// none. Empty when the tables do not read. At most `limit` variables.
+    pub(crate) fn elf_copied_imports(&self, limit: usize) -> Vec<(u64, u64, String, String)> {
+        // The symbol is defined where the copy goes, and its version is the
+        // one the entry asks for.
+        self.read_elf_import_versions(limit, |r_type, _| r_type == 5)
             .unwrap_or_default()
     }
 
-    fn read_elf_import_slot_versions(&self, limit: usize) -> Result<Vec<(u64, String, String)>> {
+    /// The places the relocations `wanted` picks bind by name, with the
+    /// symbol's size, its name and the version the entry asks for. `wanted`
+    /// takes the relocation's type and whether its symbol is undefined.
+    fn read_elf_import_versions(
+        &self,
+        limit: usize,
+        wanted: impl Fn(u32, bool) -> bool,
+    ) -> Result<Vec<(u64, u64, String, String)>> {
         use object::{Object, ObjectSymbol, ObjectSymbolTable, RelocationFlags, RelocationTarget};
         let mut slots = Vec::new();
         if self.info.format != "elf" || self.info.architecture != "x86_64" {
@@ -4444,16 +4468,17 @@ impl Image {
             let RelocationFlags::Elf { r_type } = relocation.flags() else {
                 continue;
             };
-            if !matches!(r_type.0, 1 | 6 | 7) {
-                continue;
-            }
+            // Most relocations name no symbol.
             let RelocationTarget::Symbol(index) = relocation.target() else {
                 continue;
             };
+            if index.0 == 0 {
+                continue;
+            }
             let Ok(symbol) = symbols.symbol_by_index(index) else {
                 continue;
             };
-            if !symbol.is_undefined() {
+            if !wanted(r_type.0, symbol.is_undefined()) {
                 continue;
             }
             let Ok(name) = symbol.name() else { continue };
@@ -4469,7 +4494,7 @@ impl Image {
                 .and_then(|version| std::str::from_utf8(version.name()).ok())
                 .map(str::to_owned)
                 .unwrap_or_default();
-            slots.push((address, name.to_owned(), version));
+            slots.push((address, symbol.size(), name.to_owned(), version));
         }
         Ok(slots)
     }

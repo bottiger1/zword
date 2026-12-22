@@ -1,0 +1,2 @@
+V1 { global: i_y; };
+V2 { global: *; } V1;

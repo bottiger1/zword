@@ -834,16 +834,18 @@ fn an_import_is_keyed_by_the_version_both_builds_ask_for_and_a_change_of_library
     assert_eq!(libraries["reordered"], false, "{libraries}");
     // The same library with no versions: a reference with none binds to
     // the library's default version, which neither build states, so the
-    // rows are keyed by name and are the same, and the summary lists once
-    // the imports that have a version in one build only.
+    // rows are keyed by name and proven neither the same nor another, and
+    // the summary lists once the imports that have a version in one build
+    // only.
     let plain = fixture("ver_use_plain.so");
-    let identical = rows(&store, &a, &plain, "identical", &[], &names);
-    for function in ["t_call", "t_efn", "t_addr", "t_tab", "t_keep"] {
+    let same_code = rows(&store, &a, &plain, "same_code", &[], &names);
+    for function in ["t_call", "t_efn", "t_addr", "t_tab"] {
         assert!(
-            identical.contains_key(function),
-            "{function}: {identical:?}"
+            same_code.contains_key(function),
+            "{function}: {same_code:?}"
         );
     }
+    assert!(rows(&store, &a, &plain, "identical", &[], &names).contains_key("t_keep"));
     let summary = zword(&store, &["diff", &a, &plain]);
     assert!(summary["libraries"].is_null(), "{summary}");
     let versions = &summary["import_versions"];
@@ -1260,6 +1262,116 @@ fn a_call_through_a_slot_of_the_image_s_own_export_compares_by_what_it_binds() {
             identical.contains_key("c_g"),
             "{stem}: identical {identical:?} changed {changed:?}"
         );
+    }
+}
+
+#[test]
+fn an_import_with_a_version_in_one_build_only_is_proven_neither_the_same_nor_another() {
+    let status = |one: &str, two: &str| {
+        let scratch = Scratch::new(&format!("bindiff-data-{one}-{two}"));
+        let store = scratch.0.join("store");
+        let (one, two) = (fixture(one), fixture(two));
+        let mut status = HashMap::new();
+        for view in ["identical", "same_code", "changed"] {
+            for (name, _) in rows_by_name(&store, &one, &two, view) {
+                status.insert(name, view);
+            }
+        }
+        status
+    };
+    let check = |one: &str, two: &str, names: &[&str], expected: &'static str| {
+        let rows = status(one, two);
+        for name in names {
+            assert_eq!(
+                rows.get(*name),
+                Some(&expected),
+                "{one} {two} {name}: {rows:?}"
+            );
+        }
+    };
+    // The same library source, linked with no version (n), in version node
+    // V1 (v1), or with all but i_y moved to V2 (v2). An unversioned
+    // reference binds to the default version, or to a library with none,
+    // and the image does not say which; a V1 reference binds to V1. So the
+    // code that reaches the import, in any way, is the same code at best:
+    // a call, a tail call, a read of the slot by mov, cmp or test, a read
+    // of the variable and of the thread-local one.
+    let moved = [
+        "c_x", "t_x", "r_x", "q_x", "s_x", "c_w", "g_d", "g_a", "g_t",
+    ];
+    let kept = ["c_y", "r_y"];
+    for mode in ["plt", "lazy", "noplt"] {
+        let build = |version: &str| format!("imp_ver_{mode}_{version}.so");
+        let (n, v1, v2) = (build("n"), build("v1"), build("v2"));
+        for (one, two) in [(&n, &v1), (&v1, &n), (&v2, &n)] {
+            check(one, two, &moved, "same_code");
+            check(one, two, &kept, "same_code");
+            check(one, two, &["k"], "identical");
+        }
+        // Another version is another symbol, and an equal one the same;
+        // so is the name at no version in both builds.
+        check(&v1, &v2, &moved, "changed");
+        check(&v1, &v2, &kept, "identical");
+        check(&v1, &v2, &["k"], "identical");
+        for same in [&n, &v1] {
+            check(same, same, &moved, "identical");
+            check(same, same, &kept, "identical");
+        }
+        // The image defines what it imported: not a matter of versions.
+        for one in [&n, &v1] {
+            check(one, &build("d"), &["c_x"], "changed");
+        }
+    }
+    // The stub of such an import is the same code too, where the code goes
+    // through one.
+    for mode in ["plt", "lazy"] {
+        check(
+            &format!("imp_ver_{mode}_n.so"),
+            &format!("imp_ver_{mode}_v1.so"),
+            &["i_x@plt", "i_y@plt"],
+            "same_code",
+        );
+    }
+}
+
+#[test]
+fn a_copied_variable_and_a_stub_s_address_compare_by_the_version_of_the_import() {
+    // A program with a fixed base names the copy the loader makes of an
+    // imported variable (a COPY relocation gives its name and version) and
+    // takes the address of an import as that of its stub, in code and in
+    // its own tables. The bytes are the same for any version, and what they
+    // name is as for a slot.
+    let readers = ["d_r", "d_a", "a_m", "r_x", "q_x", "t_x", "t_d"];
+    for symbols in ["sym", "strip"] {
+        let build = |version: &str| fixture(&format!("imp_exe_{symbols}_{version}"));
+        // The functions' addresses are the same in every build of a kind
+        // (the stripped ones have no names).
+        let names = self::symbols(&fixture("imp_exe_sym_v1"));
+        let check = |one: &str, two: &str, functions: &[&str], view: &str| {
+            let scratch = Scratch::new(&format!("bindiff-data-{symbols}-{one}-{two}"));
+            let store = scratch.0.join("store");
+            let found = rows(&store, &build(one), &build(two), view, &[], &names);
+            for function in functions {
+                assert!(
+                    found.contains_key(*function),
+                    "{symbols} {one} {two} {function} not {view}: {found:?}"
+                );
+            }
+        };
+        for (one, two) in [("n", "v1"), ("v1", "n"), ("n", "v2")] {
+            check(one, two, &readers, "same_code");
+            check(one, two, &["k"], "identical");
+        }
+        // Of the functions that only return an address, nothing but the
+        // names tells which is which once each address is another.
+        let told = if symbols == "sym" {
+            &readers[..]
+        } else {
+            &["d_r", "a_m", "q_x"]
+        };
+        check("v1", "v2", told, "changed");
+        check("v1", "v2", &["k"], "identical");
+        check("v1", "v1", &readers[..5], "identical");
     }
 }
 

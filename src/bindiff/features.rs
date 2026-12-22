@@ -1881,6 +1881,11 @@ pub(crate) struct FeaturesHeader {
     /// `Image::elf_import_slot_versions`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub import_versions: Vec<(u64, String, String)>,
+    /// The variables of other modules the loader copies into an x86-64 ELF
+    /// executable, as (address, size, name, version), by address (see
+    /// `Image::elf_copied_imports`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copied_imports: Vec<(u64, u64, String, String)>,
     /// The lazy-binding PLT entries of an x86-64 ELF image that stand apart
     /// from its import stubs, with the import slot each binds where that is
     /// proven (see `Image::elf_lazy_plt_entries`).
@@ -2690,6 +2695,11 @@ fn build_within(
             .unwrap_or_default(),
         import_tables: image.elf_import_table_ranges(),
         import_versions: image.elf_import_slot_versions(MAX_RELATIVE_RELOCATIONS),
+        copied_imports: {
+            let mut places = image.elf_copied_imports(MAX_RELATIVE_RELOCATIONS);
+            places.sort_unstable();
+            places
+        },
         lazy_plt: image.elf_lazy_plt_entries(),
         defined_slots: image.elf_defined_slots(MAX_RELATIVE_RELOCATIONS),
         called_slots: called_slots(&decoder.slots, &tables, &piece_references),
@@ -4929,6 +4939,7 @@ mod tests {
             tls_names: Vec::new(),
             import_tables: None,
             import_versions: Vec::new(),
+            copied_imports: Vec::new(),
             lazy_plt: Vec::new(),
             defined_slots: Vec::new(),
             called_slots: Vec::new(),
@@ -5167,6 +5178,7 @@ mod tests {
             tls_names: Vec::new(),
             import_tables: None,
             import_versions: Vec::new(),
+            copied_imports: Vec::new(),
             lazy_plt: Vec::new(),
             defined_slots: Vec::new(),
             called_slots: Vec::new(),

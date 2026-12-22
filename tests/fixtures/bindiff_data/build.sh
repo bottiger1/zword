@@ -434,6 +434,24 @@ for v in 1 2; do
   gcc $FI -fno-plt -shared -Wl,--build-id=none -Wl,--version-script=own_got_v$v.map -o own_got_ver_$v.so own_got.c own_got_def.c
 done
 gcc $FI -fno-plt -shared -Wl,--build-id=none -Wl,-Bsymbolic -Wl,--no-relax -o own_got_bsym_1.so own_got.c own_got_def.c
+# imp_ver.c: imports of imp_ver_lib.c linked with no version (n), in V1
+# (v1), or moved to V2 (v2), or defined by the image itself (d): through
+# .plt.sec (plt), a lazy .plt (lazy) and the GOT (noplt). imp_exe.c: the
+# same library's variables and a function's address in a program with a
+# fixed base, stripped too, where ld.bfd names no copied variable.
+mkdir -p /tmp/impv
+for v in n v1 v2 d; do
+  map=; [ $v = v1 ] || [ $v = v2 ] && map=-Wl,--version-script=imp_ver_$v.map
+  lib="-L/tmp/impv -limpv"; [ $v = d ] && lib=imp_ver_lib.c
+  gcc $FI -shared -Wl,--build-id=none -Wl,-soname,libimpv.so $map -o /tmp/impv/libimpv.so imp_ver_lib.c
+  gcc $FI -shared -Wl,--build-id=none -o imp_ver_plt_$v.so imp_ver.c $lib
+  gcc $FI -fcf-protection=none -shared -Wl,-z,lazy -Wl,--build-id=none -o imp_ver_lazy_$v.so imp_ver.c $lib
+  gcc $FI -fno-plt -shared -Wl,--build-id=none -o imp_ver_noplt_$v.so imp_ver.c $lib
+  [ $v = d ] && continue
+  gcc $FI -fno-pic -no-pie -Wl,--build-id=none -o imp_exe_sym_$v imp_exe.c $lib
+  strip -o imp_exe_strip_$v imp_exe_sym_$v
+done
+rm -rf /tmp/impv
 # own_read.c, own_read_def.c: every form of a read of such a slot: cmp,
 # movq, movhps, push, and, sub, a 4-byte mov (o2), and add, vmovddup, vmovq,
 # vpinsrq (v3); with the same builds: np, V1 (ver_1), o_f and o_n in V2

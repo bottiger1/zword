@@ -238,6 +238,13 @@ pub(crate) struct Resolver<'a> {
     /// some entry of that name in each build asks for a version (see
     /// [`Self::import_hash`]).
     import_versions: HashMap<u64, &'a str>,
+    /// The ELF import slots whose name the other build imports too, but by
+    /// no entry looked up as the slot's is (see [`looked_up_alike`]).
+    unproven_imports: HashSet<u64>,
+    /// The variables of other modules the loader copies into the image, by
+    /// address, where the other build has a copy of the name too and one of
+    /// the two asks for a version (see [`Self::copied_import`]).
+    copied_imports: BTreeMap<u64, CopiedImport<'a>>,
     /// The symbol a slot binds that the image defines itself, by slot (see
     /// [`Self::defined_key`]).
     defined_slots: HashMap<u64, Defined<'a>>,
@@ -294,15 +301,28 @@ fn shared_names(rows: &[(u64, u64, &str)], shared: &mut HashSet<u64>) {
     }
 }
 
-/// The names some ELF import entry of a build asks for at a version.
-fn versioned_imports(features: &Features) -> HashSet<&str> {
-    features
-        .header
-        .import_versions
-        .iter()
-        .filter(|(_, _, version)| !version.is_empty())
-        .map(|(_, name, _)| name.as_str())
-        .collect()
+/// Of each name some entries of a build import, whether one asks for it at
+/// no version, and whether one asks for it at a version.
+fn import_presence<'n>(
+    entries: impl Iterator<Item = (&'n String, &'n String)>,
+) -> HashMap<&'n str, (bool, bool)> {
+    let mut names: HashMap<&str, (bool, bool)> = HashMap::new();
+    for (name, version) in entries {
+        let presence = names.entry(name.as_str()).or_default();
+        presence.0 |= version.is_empty();
+        presence.1 |= !version.is_empty();
+    }
+    names
+}
+
+/// Whether the other build, whose entries of a name are `other` (see
+/// [`import_presence`]), has one looked up as an entry at `version` (empty
+/// for none) is. An entry with no version binds to the version the library
+/// makes the default, or to the symbol of a library with no versions, and
+/// the image does not say which; one at a version binds to that version.
+/// So one against the other is neither proven the same nor another.
+fn looked_up_alike(version: &str, other: (bool, bool)) -> bool {
+    if version.is_empty() { other.0 } else { other.1 }
 }
 
 /// A symbol of the image's own that slots bind (see
@@ -321,6 +341,21 @@ struct Defined<'a> {
     proven: bool,
 }
 
+/// A variable of another module the loader copies into an executable (see
+/// [`Resolver::copied_import`]).
+#[derive(Debug, Clone, Copy)]
+struct CopiedImport<'a> {
+    size: u64,
+    name: &'a str,
+    /// As the entry asks for it, empty for none.
+    version: &'a str,
+    /// Whether the other build has an entry of the name looked up as this
+    /// one is (see [`looked_up_alike`]).
+    proven: bool,
+    /// Whether the other build has an entry of the name at this version.
+    same_version: bool,
+}
+
 /// Of the names of the symbols of its own a build binds slots to, whether
 /// some slot binds the name at a version, and how the loader looks it up
 /// (as a unique symbol where some slot's is one).
@@ -332,6 +367,50 @@ fn defined_names(features: &Features) -> HashMap<&str, (bool, SlotLookup)> {
         known.1 = known.1.max(*lookup);
     }
     names
+}
+
+/// The variables of other modules the loader copies into a build, by
+/// address, that compare by the versions their entries ask for (see
+/// [`Resolver::copied_import`]).
+fn copied_imports<'a>(features: &'a Features, other: &Features) -> BTreeMap<u64, CopiedImport<'a>> {
+    let own = import_presence(
+        features
+            .header
+            .copied_imports
+            .iter()
+            .map(|row| (&row.2, &row.3)),
+    );
+    let theirs = import_presence(
+        other
+            .header
+            .copied_imports
+            .iter()
+            .map(|row| (&row.2, &row.3)),
+    );
+    let other_entries: HashSet<(&str, &str)> = other
+        .header
+        .copied_imports
+        .iter()
+        .map(|row| (row.2.as_str(), row.3.as_str()))
+        .collect();
+    let mut places = BTreeMap::new();
+    for (address, size, name, version) in &features.header.copied_imports {
+        let name = name.as_str();
+        let Some(theirs) = theirs.get(name) else {
+            continue;
+        };
+        if !own.get(name).is_some_and(|own| own.1) && !theirs.1 {
+            continue;
+        }
+        places.entry(*address).or_insert(CopiedImport {
+            size: *size,
+            name,
+            version,
+            proven: looked_up_alike(version, *theirs),
+            same_version: other_entries.contains(&(name, version.as_str())),
+        });
+    }
+    places
 }
 
 /// Furthest a reference may lie past a data name and still be read as an
@@ -347,12 +426,7 @@ impl<'a> Resolver<'a> {
         other: &Features,
         other_index: &FunctionIndex,
     ) -> Self {
-        // Names some entry of each build imports at a version.
-        let other_versioned = versioned_imports(other);
-        let versioned_both: HashSet<&str> = versioned_imports(features)
-            .into_iter()
-            .filter(|name| other_versioned.contains(name))
-            .collect();
+        let copied_imports = copied_imports(features, other);
         // A reference through a slot bound to a symbol of the image's own
         // is proven alike only where the other build's is looked up alike:
         // through a slot bound to its own symbol of the name, both at a
@@ -371,6 +445,29 @@ impl<'a> Resolver<'a> {
             .filter(|name| name.kind == NameKind::Import)
             .map(|name| name.name)
             .collect();
+        let other_presence = import_presence(
+            other
+                .header
+                .import_versions
+                .iter()
+                .map(|(_, name, version)| (name, version)),
+        );
+        let mut import_versions = HashMap::new();
+        let mut unproven_imports = HashSet::new();
+        for (slot, name, version) in &features.header.import_versions {
+            let theirs = match other_presence.get(name.as_str()) {
+                Some(presence) => *presence,
+                // An import whose entries were not read: nothing says how
+                // they are looked up.
+                None if other_imports.contains(name.as_str()) => (false, false),
+                None => continue,
+            };
+            if !looked_up_alike(version, theirs) {
+                unproven_imports.insert(*slot);
+            } else if !version.is_empty() {
+                import_versions.insert(*slot, version.as_str());
+            }
+        }
         let mut slot_holds: HashMap<u64, u64> =
             features.header.called_slots.iter().copied().collect();
         let mut defined_slots = HashMap::new();
@@ -413,7 +510,15 @@ impl<'a> Resolver<'a> {
                 }
             }
         }
-        let data_names = data_name_rows(features, index);
+        let mut data_names = data_name_rows(features, index);
+        // A symbol table may name a copy with the version its entry asks
+        // for (GNU ld: `x@V1`), which would tell a place after it apart
+        // from the one after `x`.
+        for row in &mut data_names {
+            if let Some(copied) = copied_imports.get(&row.0).filter(|copy| !copy.proven) {
+                (row.1, row.2) = (name_hash(copied.name), copied.name);
+            }
+        }
         let mut shared_data_names = HashSet::new();
         shared_names(&data_names, &mut shared_data_names);
         shared_names(&data_name_rows(other, other_index), &mut shared_data_names);
@@ -422,15 +527,9 @@ impl<'a> Resolver<'a> {
             index,
             imports_at,
             import_libraries,
-            import_versions: features
-                .header
-                .import_versions
-                .iter()
-                .filter(|(_, name, version)| {
-                    !version.is_empty() && versioned_both.contains(name.as_str())
-                })
-                .map(|(slot, _, version)| (*slot, version.as_str()))
-                .collect(),
+            import_versions,
+            unproven_imports,
+            copied_imports,
             defined_slots,
             defined_reads,
             slot_holds,
@@ -647,11 +746,93 @@ impl<'a> Resolver<'a> {
         self.defined_key(slot)
     }
 
+    /// Whether the slot of a reference (see [`Self::import_hash`]) is an
+    /// import's and the two builds do not look the name up alike: one asks
+    /// for a version and the other for none (see [`looked_up_alike`]).
+    fn import_unproven(&self, kind: RefKind, target: u64) -> bool {
+        !self.unproven_imports.is_empty()
+            && self
+                .import_slot(kind, target)
+                .is_some_and(|slot| self.unproven_imports.contains(&slot))
+    }
+
+    /// Whether what the slot of a reference (see [`Self::import_hash`])
+    /// binds is not proven, an import (see [`Self::import_unproven`]) or a
+    /// symbol of the image's own (see [`Self::own_unproven`]): keyed by the
+    /// name, and never proven the same.
+    pub fn slot_unproven(&self, kind: RefKind, target: u64) -> bool {
+        self.import_unproven(kind, target) || self.own_unproven(kind, target)
+    }
+
+    /// The import the stub that starts at a function stands for, as a
+    /// reference to the stub's address names it (the address of an import
+    /// in an executable with a fixed base), and whether it is unproven,
+    /// where the versions of the import's entries say (see
+    /// [`Self::import_hash`]). `None` for any other function.
+    fn stub_import(&self, ordinal: u32) -> Option<(u64, bool)> {
+        if self.unproven_imports.is_empty() && self.import_versions.is_empty() {
+            return None;
+        }
+        let name = self.thunk(ordinal as usize)?;
+        let address = self.features.functions.get(ordinal as usize)?.address;
+        let unproven = self.import_unproven(RefKind::Jump, address);
+        (unproven || self.import_version(RefKind::Jump, address).is_some())
+            .then(|| (self.import_hash(name, RefKind::Jump, address), unproven))
+    }
+
+    /// Whether a function is a stub that binds an import (a lazy PLT entry
+    /// beside `.plt.sec` too) by a slot the two builds do not look up alike
+    /// (see [`Self::import_unproven`]).
+    fn binds_unproven(&self, ordinal: u32) -> bool {
+        if self.unproven_imports.is_empty() {
+            return false;
+        }
+        if self.thunk(ordinal as usize).is_some() {
+            return self.stub_import(ordinal).is_some_and(|stub| stub.1);
+        }
+        let Some(function) = self.features.functions.get(ordinal as usize) else {
+            return false;
+        };
+        self.features
+            .header
+            .lazy_plt
+            .iter()
+            .find(|entry| entry.0 == function.address)
+            .and_then(|entry| entry.1)
+            .is_some_and(|slot| self.unproven_imports.contains(&slot))
+    }
+
+    /// What a data reference to `target` names in a variable of another
+    /// module that the loader copies into the image (`COPY`): a key of the
+    /// variable's name, the version its entry asks for and the offset into
+    /// it, and whether the reference is proven. Code and place are the same
+    /// whatever version the entry asks for, as for an import's slot. `None`
+    /// where the versions say nothing: the other build copies no variable
+    /// of the name (it defines it, say), or neither asks for a version.
+    ///
+    /// The address right past the variable, where the reference only takes
+    /// it (`width` zero), may be the variable's end or what the linker put
+    /// next: it is keyed as any other place (no key here), and unproven
+    /// where the two builds copy the variable at other versions.
+    fn copied_import(&self, target: u64, width: u8) -> Option<(Option<u64>, bool)> {
+        let (address, copied) = self.copied_imports.range(..=target).next_back()?;
+        let offset = target - address;
+        let size = copied.size.max(1);
+        if offset >= size {
+            return (offset == size && width == 0 && !copied.same_version).then_some((None, false));
+        }
+        let version = if copied.proven { copied.version } else { "" };
+        let mut hash = Hash::new(b'B');
+        hash.u64(defined_function_key(copied.name, version));
+        hash.u64(offset);
+        Some((Some(hash.finish()), copied.proven))
+    }
+
     /// Whether the slot of a reference (see [`Self::import_hash`]) binds
     /// a symbol of the image's own and the reference is not proven (see
     /// [`Defined::proven`]): keyed by the name as an import is, and never
     /// proven the same.
-    pub fn own_unproven(&self, kind: RefKind, target: u64) -> bool {
+    fn own_unproven(&self, kind: RefKind, target: u64) -> bool {
         self.import_slot(kind, target)
             .and_then(|slot| self.defined_slots.get(&slot))
             .is_some_and(|defined| !defined.proven)
@@ -723,8 +904,10 @@ impl<'a> Resolver<'a> {
     /// makes the default, which the image does not say, so an entry with
     /// no version is keyed by the name alone, and so is every entry of a
     /// name the other build imports at no version only (the diff's summary
-    /// lists both). A PE image's import is keyed by its DLL too: `x` of
-    /// another DLL is another function. `kind` and `target` are the
+    /// lists both). Such a reference is unproven, unless both builds import
+    /// the name at no version (see [`Self::import_unproven`]). A PE image's
+    /// import is keyed by its DLL too: `x` of another DLL is another
+    /// function. `kind` and `target` are the
     /// reference's.
     ///
     /// A slot bound to a function the image defines itself (which another
@@ -1390,7 +1573,12 @@ impl KeyContext<'_, '_> {
     /// builds, does the same (see [`KeyContext::group_key`]) is keyed by
     /// what they all do, proven: whichever member is called, the same code
     /// runs.
+    /// An import's stub is the import, where versions tell its entries
+    /// apart or leave them unproven (see [`Resolver::stub_import`]).
     fn function(&self, ordinal: u32, level: u32) -> (u8, u64) {
+        if let Some((import, unproven)) = self.resolver.stub_import(ordinal) {
+            return (if unproven { 3 | UNPROVEN } else { 3 }, import);
+        }
         match (self.pair_of)(ordinal) {
             Some(pair) if (self.dependent)(pair) => (1 | UNPROVEN, u64::from(pair)),
             Some(pair) => (1, u64::from(pair)),
@@ -1480,7 +1668,16 @@ impl KeyContext<'_, '_> {
             .iter()
             .zip(references)
             .map(|(identity, reference)| {
-                let (tag, key) = self.reference_key(*identity, reference, level, &mut code);
+                let copied = (reference.kind == RefKind::Data
+                    && matches!(identity, Identity::Other | Identity::String(_)))
+                .then(|| {
+                    self.resolver
+                        .copied_import(reference.target, reference.width)
+                })
+                .flatten();
+                let (tag, key) = Self::copied_import(copied, || {
+                    self.reference_key(*identity, reference, level, &mut code)
+                });
                 // What lies at an address a register is added to is not
                 // proven to be what the code reads, whatever it is (see
                 // `Reference::indexed`).
@@ -1492,6 +1689,20 @@ impl KeyContext<'_, '_> {
                 }
             })
             .collect()
+    }
+
+    /// A place in a variable the loader copies into the image (see
+    /// [`Resolver::copied_import`]), keyed as a named place is; `place`
+    /// gives the key of any other place.
+    fn copied_import(
+        copied: Option<(Option<u64>, bool)>,
+        place: impl FnOnce() -> (u8, u64),
+    ) -> (u8, u64) {
+        let Some((key, proven)) = copied else {
+            return place();
+        };
+        let (tag, key) = key.map_or_else(place, |key| (6, key));
+        (if proven { tag } else { tag | UNPROVEN }, key)
     }
 
     /// A reference through a slot bound to a symbol of the image's own
@@ -1520,7 +1731,9 @@ impl KeyContext<'_, '_> {
         match identity {
             Identity::Function(ordinal) => self.function(ordinal, level),
             Identity::Import(name)
-                if self.resolver.own_unproven(reference.kind, reference.target) =>
+                if self
+                    .resolver
+                    .slot_unproven(reference.kind, reference.target) =>
             {
                 (3 | UNPROVEN, name)
             }
@@ -1673,9 +1886,18 @@ impl KeyContext<'_, '_> {
                 (1, pair) if (self.slot_only)(pair as u32) => (1 | UNPROVEN, pair),
                 key => key,
             },
-            Target::Import(name) => (3, self.resolver.import_hash(name, RefKind::Data, target)),
-            Target::String(hash) => (4 | TERMINATED, hash),
-            Target::Other => self.place(target, None, 1, level),
+            Target::Import(name) => (
+                if self.resolver.slot_unproven(RefKind::Data, target) {
+                    3 | UNPROVEN
+                } else {
+                    3
+                },
+                self.resolver.import_hash(name, RefKind::Data, target),
+            ),
+            named => Self::copied_import(self.resolver.copied_import(target, 0), || match named {
+                Target::String(hash) => (4 | TERMINATED, hash),
+                _ => self.place(target, None, 1, level),
+            }),
         }
     }
 }
@@ -1875,6 +2097,9 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
     /// a change there is the callee's own, on its own row.
     fn callee(&self, ordinal: u32) -> Option<u64> {
         let resolver = self.resolver;
+        if let Some((import, unproven)) = resolver.stub_import(ordinal) {
+            return (!unproven).then_some(import);
+        }
         let name = observed_name(resolver.index, ordinal as usize)?;
         if self.functions_by_name.get(name) != Some(&Some(ordinal)) {
             return None;
@@ -1944,8 +2169,18 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
         // say the code is the same with no pairing to check it apart.
         key.u64(place.open);
         for pointee in features.pointers_of(place) {
-            key.u64(match resolver.target(RefKind::Data, *pointee, 0) {
+            let named = resolver.target(RefKind::Data, *pointee, 0);
+            if matches!(named, Target::Other | Target::String(_))
+                && let Some((copied, proven)) = resolver.copied_import(*pointee, 0)
+            {
+                key.u64(copied.filter(|_| proven)?);
+                continue;
+            }
+            key.u64(match named {
                 Target::Function(callee) => self.callee(callee)?,
+                Target::Import(_) if resolver.slot_unproven(RefKind::Data, *pointee) => {
+                    return None;
+                }
                 Target::Import(name) => self.import(RefKind::Data, *pointee, name),
                 Target::String(content) => {
                     self.assumed.set(self.assumed.get() | TERMINATED);
@@ -2009,9 +2244,18 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
             if reference.indexed {
                 return None;
             }
-            let key = match resolver.target(reference.kind, reference.target, reference.width) {
+            let named = resolver.target(reference.kind, reference.target, reference.width);
+            if reference.kind == RefKind::Data
+                && matches!(named, Target::Other | Target::String(_))
+                && let Some((copied, proven)) =
+                    resolver.copied_import(reference.target, reference.width)
+            {
+                hash.u64(copied.filter(|_| proven)?);
+                continue;
+            }
+            let key = match named {
                 Target::Function(callee) => self.callee(callee)?,
-                Target::Import(_) if resolver.own_unproven(reference.kind, reference.target) => {
+                Target::Import(_) if resolver.slot_unproven(reference.kind, reference.target) => {
                     return None;
                 }
                 Target::Import(name) => self.import(reference.kind, reference.target, name),
@@ -4368,12 +4612,18 @@ fn classify(
         changes |= change::SIZE;
     }
     // Two thunks of one import with the same instructions: what differs
-    // is the index of the stub's relocation, a placement.
+    // is the index of the stub's relocation, a placement. Where one build
+    // imports the name at a version and the other at none, nothing says
+    // they reach one function.
     if let (Some(left), Some(right)) = (old.thunk[pair.old as usize], new.thunk[pair.new as usize])
         && left == right
         && old.features.loose_of(of) == new.features.loose_of(nf)
     {
-        pair.identical = true;
+        let unproven =
+            old.resolver.binds_unproven(pair.old) || new.resolver.binds_unproven(pair.new);
+        pair.identical = !unproven;
+        pair.same_code = unproven;
+        pair.unproven = if unproven { unproven::CALLS } else { 0 };
         pair.similarity = 1000;
         pair.changes = 0;
         return;
