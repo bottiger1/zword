@@ -39,10 +39,18 @@ fn reads(ir: &FunctionIr, convention: CallConvention) -> BodyReads {
 fn jump_reads(ir: &FunctionIr, convention: CallConvention, tail_jumps: &[u64]) -> BodyReads {
     let options = BuildOptions {
         call_results: true,
+        list_unknown_arguments: true,
         ..BuildOptions::default()
     };
     let build = ssa_build::build(ir, &options).expect("builds");
-    body_reads(&build.function, convention, tail_jumps)
+    // 0x40 writes the second argument register, and what the loader binds
+    // to 0x5000 is not known to the compiler.
+    let lost = |address| match address {
+        0x40 => 0b10,
+        0x5000 => argument_losses::ALL,
+        _ => 0,
+    };
+    body_reads(&build.function, convention, tail_jumps, Some(&lost))
 }
 
 #[test]
@@ -1294,6 +1302,30 @@ fn all_reads_say_when_the_walk_was_cut() {
     assert_eq!(resolve_all_reads(0, 64, settled), Some((0b10, 0, true)));
 }
 
+/// `note(); return keep(d) ^ 3;` with four parameters, as MSVC compiles it:
+/// `note` leaves R9 alone, and R9 goes to `keep` as its first argument.
+#[test]
+fn a_register_left_by_a_call_may_be_handed_on_in_another() {
+    const REGISTERS: CallConvention = CallConvention::MicrosoftX64;
+    let calls = |address: u64| Effect::AbiCall {
+        target: crate::ir::ControlTarget::Direct { address },
+        convention: REGISTERS,
+        link_address: None,
+        go_evidence: None,
+    };
+    let own = reads(
+        &program(vec![
+            calls(0x10),
+            write("rcx", read("r9")),
+            calls(0x20),
+            ret(),
+        ]),
+        REGISTERS,
+    );
+    let handed = (Destination::Function(0x20), 0b1000, 0b1);
+    assert!(own.handed_on.registers.contains(&handed), "{own:?}");
+}
+
 /// [`unread_may_take`] by each way a body ends or hands a register on. Bit 0
 /// is the register its prototype lists, bit 1 the one asked about.
 #[test]
@@ -1314,7 +1346,7 @@ fn a_register_may_be_taken_unless_every_way_out_is_read() {
             MAX_DEPTH,
             |address| match address {
                 0x1000 => Some(own.clone()),
-                0x10 => Some(BodyReads::default()),
+                0x10 | 0x40 => Some(BodyReads::default()),
                 0x20 => Some(BodyReads {
                     direct: 0b10,
                     ..BodyReads::default()
@@ -1344,6 +1376,58 @@ fn a_register_may_be_taken_unless_every_way_out_is_read() {
     assert!(!taken(&to(0x30, vec![eight(), calls(0x10)]), &[]));
     // Its own value after a first call, which may leave it.
     assert!(taken(&to(0x30, vec![calls(0x10)]), &[]));
+    // After the call of an import that takes one register and, as the
+    // convention says, leaves none.
+    let import = || Effect::AbiCall {
+        target: crate::ir::ControlTarget::Indirect {
+            value: load(absolute(0x5000)),
+        },
+        convention: REGISTERS,
+        link_address: None,
+        go_evidence: None,
+    };
+    assert!(!taken(&to(0x30, vec![import()]), &[]));
+    assert!(!taken(&to(0x30, vec![import(), calls(0x10)]), &[]));
+    assert!(taken(&to(0x30, vec![calls(0x30), import()]), &[]));
+    // A function of the image that writes the register, and only that one.
+    assert!(!taken(&to(0x30, vec![calls(0x40)]), &[]));
+    let moved = || write("rsi", read("rdx"));
+    assert!(!taken(&to(0x30, vec![calls(0x40), moved()]), &[]));
+    assert!(taken(
+        &to(0x30, vec![calls(0x10), write("rdx", read("rsi"))]),
+        &[]
+    ));
+    // The register named by the body, or saved over the call.
+    let named = vec![import(), write("rsi", add(read("rsi"), constant(0)))];
+    assert!(!taken(&to(0x30, named), &[]));
+    let saved = vec![
+        write("rbx", read("rsi")),
+        import(),
+        write("rsi", read("rbx")),
+    ];
+    assert!(taken(&to(0x30, saved), &[]));
+    // On one of two paths only, and on both.
+    let paths = |first: Vec<Effect>, second: Vec<Effect>| {
+        function(vec![
+            block(
+                0,
+                &[2, 0x20],
+                vec![compare(read("rdi"), constant(0)), branch(0x20, Some("e"))],
+            ),
+            block(2, &[0x30], [first, vec![branch(0x30, None)]].concat()),
+            block(0x20, &[0x30], [second, vec![branch(0x30, None)]].concat()),
+            block(0x30, &[], vec![calls(0x30), ret()]),
+        ])
+    };
+    assert!(taken(&paths(vec![import()], vec![]), &[]));
+    assert!(taken(&paths(vec![], vec![import()]), &[]));
+    let both = paths(vec![import()], vec![import()]);
+    assert!(!taken(&both, &[]), "{:?}", reads(&both, REGISTERS));
+    // Moved on two paths after a call that leaves it.
+    let moved = || vec![calls(0x10), write("rdi", read("rsi"))];
+    let own = reads(&paths(moved(), moved()), REGISTERS);
+    let handed = (Destination::Function(0x30), 0b10, 0b1);
+    assert!(own.handed_on.registers.contains(&handed), "{own:?}");
     // Read after a call, which may leave it, or another value put there.
     let after = |first: Vec<Effect>| {
         let mut effects = first;

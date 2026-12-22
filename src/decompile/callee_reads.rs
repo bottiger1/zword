@@ -47,6 +47,7 @@ use crate::image::{Image, OwnedSnapshot};
 use crate::ir::{BinaryOp, CallConvention, ControlTarget, Effect, lift_function_for_schema};
 use crate::ssa::Variable;
 
+use super::argument_losses;
 use super::calls::{
     MAX_STACK_ARGUMENTS, PartKind, PartOwner, argument_registers, incoming_stack_base,
     stack_argument_slot_bytes, stack_pointer,
@@ -155,8 +156,8 @@ pub enum Destination {
 /// the body names them there. The other fields of [`BodyReads`] list what
 /// is known to be read or handed on; this lists what cannot be ruled out: a
 /// register nothing writes before a call is still there for the callee, and
-/// a call may leave every register as it was (GCC's `-fipa-ra`, MSVC's
-/// link-time code generation).
+/// a call may leave every register as it was that it is not known to lose
+/// ([`argument_losses`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HandedOn {
     /// Per call and jump to another function: where to, the registers whose entry value may be in the argument
@@ -270,10 +271,15 @@ impl BodyReads {
 /// another function's start (`GraphSideInfo::tail_jumps`): only through
 /// those is a register handed on. Any other exit of the blocks (an edge a
 /// traversal limit cut) leads into the same function.
+///
+/// `lost` says which argument registers a call of an address loses
+/// ([`argument_losses::over_call`]); without it, [`BodyReads::handed_on`]
+/// is not read and says the least.
 pub fn body_reads(
     function: &Function,
     convention: CallConvention,
     tail_jumps: &[u64],
+    lost: Option<&dyn Fn(u64) -> u32>,
 ) -> BodyReads {
     let registers = argument_registers(convention);
     let var_of = |root: &str| {
@@ -595,7 +601,15 @@ pub fn body_reads(
             result.stack_wide,
         ],
     ) = stack_reads(function, convention);
-    result.handed_on = handed_on(function, convention, tail_jumps, &bit_of, unnamed, &used);
+    result.handed_on = match lost {
+        Some(lost) => handed_on(
+            function, convention, tail_jumps, &bit_of, unnamed, &used, lost,
+        ),
+        None => HandedOn {
+            open: true,
+            ..HandedOn::default()
+        },
+    };
     result.handed_on.open |= variadic || result.variadic_registers != 0;
     result.unknown_exit = unknown_exit;
     result.handed_unknown = handed_unknown;
@@ -619,7 +633,8 @@ pub fn body_reads(
     result
 }
 
-/// [`BodyReads::handed_on`] of `function`. `bit_of` and `unnamed` are the
+/// [`BodyReads::handed_on`] of `function`, built with
+/// `BuildOptions::list_unknown_arguments`. `bit_of` and `unnamed` are the
 /// argument registers it names, by variable, and those it does not; `used`
 /// marks the values it reads.
 fn handed_on(
@@ -629,14 +644,35 @@ fn handed_on(
     bit_of: &HashMap<usize, u32>,
     unnamed: u32,
     used: &[bool],
+    lost: &dyn Fn(u64) -> u32,
 ) -> HandedOn {
     let mut found = HandedOn::default();
-    let calls = || {
-        function.values.iter().filter_map(|value| match &value.op {
-            Op::Call(site) => Some(site),
-            _ => None,
-        })
+    let slot = |target| {
+        super::calls::loaded_slot(function, target).map_or(Destination::Unknown, Destination::Slot)
     };
+    // Each call: its arguments, where it goes, and the argument registers
+    // lost over it. What code reached through a pointer leaves is not asked:
+    // it may have taken whatever was there.
+    let mut calls = std::collections::BTreeMap::new();
+    let mut by_instruction = HashMap::new();
+    for (id, value) in function.values.iter().enumerate() {
+        let Op::Call(site) = &value.op else {
+            continue;
+        };
+        let to = match site.target {
+            _ if site.convention != Some(convention) => Destination::Unknown,
+            Target::Direct { address } => Destination::Function(address),
+            Target::Indirect { value } => slot(value),
+        };
+        let lost = match to {
+            Destination::Function(address) | Destination::Slot(address) => lost(address),
+            Destination::Unknown => 0,
+        };
+        for &instruction in function.origins.members(value.origin) {
+            by_instruction.insert(instruction, id as ValueId);
+        }
+        calls.insert(id as ValueId, (site, to, lost));
+    }
     // What a load may give back: an entry value the body stores without
     // reading it (a register saved over a call).
     let mut saved = Vec::new();
@@ -652,20 +688,8 @@ fn handed_on(
         .vars
         .iter()
         .position(|var| matches!(&var.variable, Variable::Register { root } if root == "rax"));
-    // Per variable, the entry values it may hold after a call: what it held
-    // before some call, which a call is taken to leave there.
-    let mut left: HashMap<usize, u32> = HashMap::new();
-    // Another instruction than a call may leave the register it is said to
-    // change as it was too, and no list says what it held.
-    let calling: BTreeSet<_> = function
-        .values
-        .iter()
-        .filter(|value| matches!(value.op, Op::Call(_)))
-        .flat_map(|value| function.origins.members(value.origin))
-        .copied()
-        .collect();
     // Per value, the entry values it may be.
-    let origins = |value: ValueId, left: &HashMap<usize, u32>| -> u32 {
+    let origins = |value: ValueId| -> u32 {
         let mut mask = 0;
         let mut seen = BTreeSet::new();
         let mut work = vec![value];
@@ -673,16 +697,29 @@ fn handed_on(
             if !seen.insert(id) {
                 continue;
             }
-            let after_call = |var: usize| {
-                if bit_of.contains_key(&var) || rax == Some(var) {
-                    left.get(&var).copied().unwrap_or(0)
-                } else {
-                    // An integer register no call lists: what it held is not
-                    // known. A value moved into any other is read by that.
-                    match function.vars.get(var).map(|var| &var.variable) {
+            // What `var` holds after `call`.
+            let after = |call: ValueId, var: usize, work: &mut Vec<ValueId>| -> u32 {
+                let (site, _, lost) = &calls[&call];
+                let bit = bit_of.get(&var).copied().unwrap_or(0);
+                if *lost == argument_losses::ALL || bit != 0 && lost & bit == bit {
+                    return 0;
+                }
+                let before = site.args.iter().find(|arg| {
+                    let ArgLoc::Register(at) = arg.loc;
+                    usize::from(at) == var
+                });
+                match before {
+                    Some(arg) if bit != 0 || rax == Some(var) => {
+                        work.push(arg.value);
+                        0
+                    }
+                    // A register no call lists: what it held is not known.
+                    // An XMM register holds no integer argument, and a value
+                    // moved into one is read by that.
+                    _ => match function.vars.get(var).map(|var| &var.variable) {
                         Some(Variable::Register { root }) if !root.starts_with("xmm") => every,
                         _ => 0,
-                    }
+                    },
                 }
             };
             match function.values.get(id as usize).map(|value| &value.op) {
@@ -690,19 +727,26 @@ fn handed_on(
                     mask |= bit_of.get(&usize::from(*var)).copied().unwrap_or(0);
                 }
                 Some(Op::Unknown { var, .. }) => {
-                    let origin = function.values[id as usize].origin;
-                    let by_calls = function
+                    let causes = function
                         .origins
-                        .members(origin)
-                        .iter()
-                        .all(|cause| calling.contains(cause));
-                    mask |= if by_calls {
-                        after_call(usize::from(*var))
-                    } else {
-                        every
-                    };
+                        .members(function.values[id as usize].origin);
+                    // Another instruction than a call may leave the register
+                    // it is said to change as it was, and no list says what
+                    // it held.
+                    if causes.is_empty() {
+                        mask |= every;
+                    }
+                    for cause in causes {
+                        mask |= match by_instruction.get(cause) {
+                            Some(&call) => after(call, usize::from(*var), &mut work),
+                            None => every,
+                        };
+                    }
                 }
-                Some(Op::CallResult { loc, .. }) => mask |= after_call(usize::from(loc.var())),
+                Some(Op::CallResult { call, loc }) if calls.contains_key(call) => {
+                    mask |= after(*call, usize::from(loc.var()), &mut work);
+                }
+                Some(Op::CallResult { .. }) => mask |= every,
                 Some(Op::Phi { inputs, .. }) => work.extend(inputs.iter().map(|input| input.1)),
                 Some(Op::Insert { into, v, .. }) => work.extend([*into, *v]),
                 Some(Op::Extract { v, .. }) => work.push(*v),
@@ -714,62 +758,75 @@ fn handed_on(
         }
         mask
     };
-    loop {
-        let mut changed = false;
-        for site in calls() {
-            for arg in &site.args {
-                let ArgLoc::Register(var) = arg.loc;
-                let mask = origins(arg.value, &left);
-                let held = left.entry(usize::from(var)).or_insert(0);
-                changed |= mask & !*held != 0;
-                *held |= mask;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
     for (id, value) in function.values.iter().enumerate() {
         if used.get(id).copied().unwrap_or(true)
             && matches!(value.op, Op::Unknown { .. } | Op::CallResult { .. })
         {
-            found.read |= origins(id as ValueId, &left);
+            found.read |= origins(id as ValueId);
         }
     }
-    // The entry values in each argument register, where `at` lists what the
-    // registers hold: one it leaves out holds what a call left there.
-    let mut hand = |to: Destination, at: &mut dyn Iterator<Item = (usize, ValueId)>| {
-        let listed: HashMap<usize, ValueId> = at.collect();
-        for (&var, &bit) in bit_of {
-            let from = match listed.get(&var) {
-                Some(&value) => origins(value, &left),
-                None => left.get(&var).copied().unwrap_or(0),
-            };
-            if from != 0 {
-                found.registers.push((to, from, bit));
-            }
-        }
-        for bit in (0..32)
-            .map(|index| 1 << index)
-            .filter(|bit| unnamed & bit != 0)
-        {
-            found.registers.push((to, bit, bit));
-        }
+    // The registers the body never names that may still hold their entry
+    // value, at the start of each block and at each call. A block no path
+    // is known to holds all of them.
+    let losses = |block: usize| {
+        let body = &function.blocks[block].body;
+        body.iter()
+            .filter_map(|id| Some((*id, calls.get(id)?.2)))
+            .collect::<Vec<_>>()
     };
-    let slot = |target| {
-        super::calls::loaded_slot(function, target).map_or(Destination::Unknown, Destination::Slot)
-    };
-    for site in calls() {
-        let to = match site.target {
-            _ if site.convention != Some(convention) => Destination::Unknown,
-            Target::Direct { address } => Destination::Function(address),
-            Target::Indirect { value } => slot(value),
+    let mut intact: Vec<Option<u32>> = vec![None; function.blocks.len()];
+    let mut work = vec![(0, unnamed)];
+    while let Some((block, held)) = work.pop() {
+        let Some(known) = intact.get_mut(block) else {
+            continue;
         };
+        if known.is_some_and(|known| held & !known == 0) {
+            continue;
+        }
+        let held = held | known.unwrap_or(0);
+        *known = Some(held);
+        let left = losses(block)
+            .iter()
+            .fold(held, |held, (_, lost)| held & !lost);
+        let next = function.blocks[block].term.successors();
+        work.extend(next.iter().map(|&next| (next as usize, left)));
+    }
+    let mut at_call = HashMap::new();
+    let mut at_end = Vec::new();
+    for (block, held) in intact.iter().enumerate() {
+        let mut held = held.unwrap_or(unnamed);
+        for (call, lost) in losses(block) {
+            at_call.insert(call, held);
+            held &= !lost;
+        }
+        at_end.push(held);
+    }
+    // The entry values in each argument register, where `at` lists what the
+    // registers hold and `untouched` those the body never names that hold
+    // their own.
+    let mut hand =
+        |to: Destination, at: &mut dyn Iterator<Item = (usize, ValueId)>, untouched: u32| {
+            let listed: HashMap<usize, ValueId> = at.collect();
+            for (&var, &bit) in bit_of {
+                let from = listed.get(&var).map_or(every, |&value| origins(value));
+                if from != 0 {
+                    found.registers.push((to, from, bit));
+                }
+            }
+            for bit in (0..32)
+                .map(|index| 1 << index)
+                .filter(|bit| untouched & bit != 0)
+            {
+                found.registers.push((to, bit, bit));
+            }
+        };
+    for (id, (site, to, _)) in &calls {
         let mut args = site.args.iter().map(|arg| {
             let ArgLoc::Register(var) = arg.loc;
             (usize::from(var), arg.value)
         });
-        hand(to, &mut args);
+        let untouched = at_call.get(id).copied().unwrap_or(unnamed);
+        hand(*to, &mut args, untouched);
     }
     let mut open = false;
     for (index, block) in function.blocks.iter().enumerate() {
@@ -790,7 +847,7 @@ fn handed_on(
                 let mut values = values
                     .iter()
                     .map(|&(loc, value)| (usize::from(loc.var()), value));
-                hand(to, &mut values);
+                hand(to, &mut values, at_end[index]);
             }
             Terminator::IndirectJump { .. } => {}
             Terminator::Unrecovered {
@@ -806,7 +863,7 @@ fn handed_on(
                 let mut values = values
                     .iter()
                     .map(|&(loc, value)| (usize::from(loc.var()), value));
-                hand(to, &mut values);
+                hand(to, &mut values, at_end[index]);
             }
             Terminator::Unrecovered { .. } | Terminator::TailCall { .. } => open = true,
         }
@@ -1801,7 +1858,7 @@ pub(crate) fn signature_of_output(
 /// `convention`, without following what it forwards. `None` when the
 /// function cannot be traversed, lifted or built.
 pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<BodyReads> {
-    analyze_within(image, entry, convention, LIMITS, WORK_BUDGET).map(|(reads, _)| reads)
+    analyze_within(image, entry, convention, LIMITS, WORK_BUDGET, false).map(|(reads, _)| reads)
 }
 
 /// [`analyze`], and whether the graph holds all of the function's code (an
@@ -1820,7 +1877,54 @@ pub(crate) fn analyze_whole(
     } else {
         (LIMITS, WORK_BUDGET)
     };
-    analyze_within(image, entry, convention, limits, work)
+    analyze_within(image, entry, convention, limits, work, true)
+}
+
+/// Whether `graph` holds all of the function's code, as [`analyze_whole`]
+/// says it: complete, or partial for nothing but calls and jumps without a
+/// known target and `__fastfail` (`int 29h`), which does not come back. The
+/// other warnings it may have are evidence, which a complete graph has too.
+/// Another trap may be one a debugger goes on from (`__debugbreak`).
+fn holds_all_code(graph: &crate::analysis::FunctionGraph) -> bool {
+    use crate::{analysis, callee_effects};
+    if graph.status == analysis::AnalysisStatus::Complete {
+        return true;
+    }
+    let gap = |warning: &str| {
+        warning.starts_with("unresolved indirect call at ")
+            || warning.starts_with("unresolved indirect branch at ")
+            || warning
+                .strip_prefix("interrupt or exception at 0x")
+                .and_then(|address| u64::from_str_radix(address, 16).ok())
+                .is_some_and(|address| {
+                    graph
+                        .blocks
+                        .iter()
+                        .flat_map(|block| &block.instructions)
+                        .any(|instruction| {
+                            instruction.address == address && instruction.bytes == "cd29"
+                        })
+                })
+    };
+    let evidence = |warning: &str| {
+        [
+            callee_effects::CALLEE_PRESERVES_WARNING_PREFIX,
+            callee_effects::CALLEE_WRITES_WARNING_PREFIX,
+            callee_effects::CALLEE_OVERWRITES_PRESERVED_WARNING_PREFIX,
+            analysis::STACK_PROBE_WARNING_PREFIX,
+            analysis::HANDLER_PROVENANCE_PREFIX,
+            analysis::TAIL_JUMP_WARNING_PREFIX,
+        ]
+        .iter()
+        .any(|prefix| warning.starts_with(prefix))
+            || warning.starts_with(analysis::NORETURN_WARNING_PREFIX)
+                && !analysis::layout_only_noreturn(warning)
+    };
+    graph.warnings.iter().any(|warning| gap(warning))
+        && graph
+            .warnings
+            .iter()
+            .all(|warning| gap(warning) || evidence(warning))
 }
 
 /// How much more work a `large` [`analyze_whole`] may do than [`analyze`].
@@ -1832,15 +1936,11 @@ fn analyze_within(
     convention: CallConvention,
     limits: Limits,
     work_budget: u64,
+    handed: bool,
 ) -> Option<(BodyReads, bool)> {
     let profile = super::profile::profile(super::profile::NATIVE_HIR_PROFILE)?;
     let graph = crate::analysis::analyze_function(image, entry, limits).ok()?;
-    let whole = graph.status == crate::analysis::AnalysisStatus::Complete
-        || (!graph.warnings.is_empty()
-            && graph.warnings.iter().all(|warning| {
-                warning.starts_with("unresolved indirect call at ")
-                    || warning.starts_with("unresolved indirect branch at ")
-            }));
+    let whole = holds_all_code(&graph);
     let mut ir = lift_function_for_schema(&graph, profile.ir_schema);
     // A stack probe hands back every register (the pipeline's contract):
     // `sub rsp, rax` after it lowers the stack by the size the function
@@ -1892,10 +1992,16 @@ fn analyze_within(
         };
         (lift_function_for_schema(&pads, profile.ir_schema), complete)
     });
+    let handles = pads.is_some()
+        || graph.warnings.iter().any(|warning| {
+            warning.starts_with(crate::analysis::HANDLER_PROVENANCE_PREFIX)
+                || warning.starts_with(crate::analysis::LANDING_PAD_WARNING_PREFIX)
+        });
     drop(graph);
     let options = BuildOptions {
         work_budget,
         call_results: true,
+        list_unknown_arguments: handed,
         ..BuildOptions::default()
     };
     let abi = match convention {
@@ -1923,7 +2029,26 @@ fn analyze_within(
             &pops,
         )
     });
-    let mut reads = body_reads(&build.function, convention, &tail_jumps);
+    let lost = |address| argument_losses::over_call(image, address, convention);
+    let lost = handed.then_some(&lost as &dyn Fn(u64) -> u32);
+    let mut reads = body_reads(&build.function, convention, &tail_jumps, lost);
+    // Code that only an exception reaches finds what the function kept in a
+    // saved register or in its frame, and is not part of `ir`.
+    if handles && handed {
+        let registers = argument_registers(convention);
+        for value in &build.function.values {
+            if let Op::LiveIn(var) = value.op
+                && let Some(Variable::Register { root }) = build
+                    .function
+                    .vars
+                    .get(usize::from(var))
+                    .map(|var| &var.variable)
+                && let Some(index) = registers.iter().position(|name| name == root)
+            {
+                reads.handed_on.read |= 1 << index;
+            }
+        }
+    }
     // A function that starts with a call into a speculation trap whose
     // callee does not return to this function's caller is a retpoline:
     // that callee returns through the pointer it stored, a jump through a

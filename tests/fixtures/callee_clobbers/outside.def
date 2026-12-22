@@ -1,0 +1,4 @@
+LIBRARY outside
+EXPORTS
+    one
+    two
