@@ -1,7 +1,7 @@
 //! The lowest stack pointer of a function (`stack_floor`), from one block
 //! of x86-64 instruction bytes.
 
-use super::stack_floor::lowest_stack_pointer;
+use super::stack_floor::{lowest_stack_pointer, stack_facts};
 use crate::analysis::{AnalysisStatus, Block, FunctionGraph};
 
 const ENTRY: u64 = 0x1_4000_1000;
@@ -153,4 +153,70 @@ fn code_the_walk_cannot_place_leaves_the_stack_pointer_unknown() {
     other.start = ENTRY + 0x100;
     orphan.blocks.push(other);
     assert_eq!(lowest_stack_pointer(&orphan), None);
+}
+
+/// What the function does with the bytes above its return address: an
+/// argument register stored in its home slot, anything else stored in one, a
+/// slot read before it is written, and an address made of one.
+#[test]
+fn the_slots_above_the_return_address_are_told_apart() {
+    let code: &[&[u8]] = &[
+        &[0x48, 0x89, 0x4c, 0x24, 0x08], // mov [rsp + 8], rcx
+        &[0x48, 0x89, 0x5c, 0x24, 0x10], // mov [rsp + 0x10], rbx
+        &[0x48, 0x8b, 0x44, 0x24, 0x28], // mov rax, [rsp + 0x28]
+        &[0x89, 0x44, 0x24, 0x28],       // mov [rsp + 0x28], eax
+        &[0x48, 0x83, 0xec, 0x28],       // sub rsp, 0x28
+        &[0x48, 0x8b, 0x54, 0x24, 0x30], // mov rdx, [rsp + 0x30]
+        &[0x4c, 0x89, 0x4c, 0x24, 0x40], // mov [rsp + 0x40], r9
+        &[0x48, 0x8d, 0x4c, 0x24, 0x48], // lea rcx, [rsp + 0x48]
+        &[0x48, 0x83, 0xc4, 0x28],       // add rsp, 0x28
+        &[0xc3],                         // ret
+    ];
+    let mut pe = graph(code);
+    pe.format = "pe".to_owned();
+    let facts = stack_facts(&pe).unwrap();
+    assert!(facts.microsoft);
+    assert_eq!(facts.lowest, -0x28);
+    assert_eq!(facts.homed.iter().copied().collect::<Vec<_>>(), [8]);
+    // 0x18 is the home slot of R8, not of R9.
+    assert_eq!(
+        facts.rewritten.iter().copied().collect::<Vec<_>>(),
+        [0x10, 0x18, 0x28]
+    );
+    assert_eq!(
+        facts.entry_reads.iter().copied().collect::<Vec<_>>(),
+        [0x28]
+    );
+    assert!(facts.read_at_entry(0x28) && !facts.read_at_entry(8));
+    assert_eq!(facts.addresses.iter().copied().collect::<Vec<_>>(), [0x20]);
+}
+
+/// A callee is handed a slot: one written before the call holds the
+/// function's value, one written after its address is made but read before
+/// that holds the caller's, and one not wholly written may.
+#[test]
+fn a_slot_handed_to_a_callee_may_hold_what_the_caller_left() {
+    let slots = |code: &[&[u8]]| {
+        let facts = stack_facts(&graph(code)).unwrap();
+        (
+            facts.entry_reads.into_iter().collect::<Vec<_>>(),
+            facts.entry_escapes.into_iter().collect::<Vec<_>>(),
+        )
+    };
+    let lea: &[u8] = &[0x48, 0x8d, 0x4c, 0x24, 0x30]; // lea rcx, [rsp + 0x30]
+    let load: &[u8] = &[0x48, 0x8b, 0x44, 0x24, 0x30]; // mov rax, [rsp + 0x30]
+    let store: &[u8] = &[0x48, 0x89, 0x44, 0x24, 0x30]; // mov [rsp + 0x30], rax
+    let half: &[u8] = &[0x89, 0x44, 0x24, 0x30]; // mov [rsp + 0x30], eax
+    let call: &[u8] = &[0xe8, 0, 0, 0, 0];
+    let ret: &[u8] = &[0xc3];
+    assert_eq!(
+        slots(&[lea, load, store, call, ret]),
+        (vec![0x30], Vec::new())
+    );
+    assert_eq!(
+        slots(&[store, lea, call, load, ret]),
+        (Vec::new(), Vec::new())
+    );
+    assert_eq!(slots(&[half, lea, call, load, ret]), (vec![], vec![0x30]));
+    assert_eq!(slots(&[lea, call, load, ret]), (vec![], vec![0x30]));
 }

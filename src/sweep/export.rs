@@ -1429,8 +1429,8 @@ fn write_read_row(
                 let texts = rows.map(std::borrow::Cow::into_owned).collect();
                 (texts, Vec::new())
             };
-            let lowest_stack_pointer = result.graph_artifact_id.as_deref().and_then(|graph| {
-                crate::decompile::stack_floor::stored_lowest_stack_pointer(
+            let stack = result.graph_artifact_id.as_deref().and_then(|graph| {
+                crate::decompile::stack_floor::stored_stack_facts(
                     root,
                     binary_id,
                     result.address,
@@ -1448,7 +1448,7 @@ fn write_read_row(
                 &mut texts,
                 true,
                 &prior,
-                lowest_stack_pointer,
+                stack.as_ref(),
                 convention,
                 &private_slots,
             );

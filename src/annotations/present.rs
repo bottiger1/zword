@@ -272,10 +272,10 @@ pub fn finish_view(
     session.annotations_shown.set(view.annotations);
     session.types_shown.set(view.annotations && view.types);
     let mut page = QuietPage::of(&answer);
-    let lowest_stack_pointer = view
+    let stack = view
         .readable
         .then(|| {
-            crate::decompile::stack_floor::answer_lowest_stack_pointer(
+            crate::decompile::stack_floor::answer_stack_facts(
                 session.root,
                 session.binary_id,
                 &answer,
@@ -316,7 +316,7 @@ pub fn finish_view(
     if view.readable {
         crate::decompile::guesses::apply_answer_framed(
             &mut shaped,
-            lowest_stack_pointer,
+            stack.as_ref(),
             convention,
             &private_slots,
         );

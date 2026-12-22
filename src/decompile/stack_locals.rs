@@ -1,0 +1,802 @@
+//! Stack slots of the `--readable` view as variables of their own, where
+//! nothing else can reach them (`stack_objects` keeps the rest of the frame
+//! in one structure).
+//!
+//! The default text keeps a slot as memory, `*(uint32_t*)(rsp + 0x10)`, when
+//! it is used at two types or an address in the stack goes somewhere. Three
+//! kinds become variables here, named by the offset from the entry stack
+//! pointer:
+//!
+//! - `local_<hex>`: the frame of a function that makes no address in it,
+//!   neither in the text nor in its instructions ([`StackFacts::addresses`]).
+//! - `home_<hex>`: the 32 bytes above the return address, which the
+//!   Microsoft x64 convention gives to the function. An object of the frame
+//!   cannot reach them, the return address lies between. MSVC places only
+//!   objects of up to 8 bytes there, each in a slot of its own; the text
+//!   says so ([`HOME`]) where the address of one is used. Such a slot is
+//!   declared 8 bytes wide, whatever part of it the function names. A
+//!   slot whose address is used and the one below it, whose end that may be,
+//!   are members of one structure. A slot whose value at entry may be read
+//!   keeps its address, and so do the slots from which a variable argument
+//!   list may start.
+//! - `stack_<hex>`: a stack argument the declaration lists, or a slot of one
+//!   the function writes before it reads it. Where the address of one is used
+//!   it takes a Windows image and a store of the function to the slot, as a
+//!   list of variable arguments may lie there otherwise ([`ARGUMENT`]).
+//!   The parameter, or the function's own stores before a call, must fill
+//!   the slot: the callee may read what the caller left there.
+//!
+//! A variable has the type of the slot's accesses when they agree. Bytes
+//! used at several types are one variable of the widest access's type, and
+//! the other accesses are casts of it; no live ranges are told apart.
+//!
+//! An instruction that is not lifted and touches memory may use any slot, so
+//! a text with one keeps the addresses.
+
+use std::collections::BTreeSet;
+use std::ops::Range;
+
+use super::guesses::{code_ranges, in_code};
+use super::stack_floor::StackFacts;
+use super::stack_objects::{Kind, Occurrence, call_argument, hex, names};
+use crate::classes::fields::{canonical, spelling_bytes};
+
+/// The `// assumes:` clause of home slots whose address is used.
+pub(super) const HOME: &str = "each 8-byte slot of the home space (rsp + 8 to rsp + 0x27) taken \
+     as an object of its own, as MSVC lays it out";
+
+/// The same of the slots of stack arguments.
+const ARGUMENT: &str = "the 8-byte slot of a stack argument taken as an object of its own, as MSVC \
+     lays it out";
+
+/// The end of the home space.
+const HOME_END: i64 = 0x28;
+
+/// Bytes declared as one variable or structure member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Storage {
+    pub offset: i64,
+    pub bytes: i64,
+    /// The type of the variable, or of its elements.
+    pub spelling: String,
+    /// The elements of an array.
+    pub elements: Option<i64>,
+}
+
+fn unsigned(bytes: i64) -> Option<&'static str> {
+    Some(match bytes {
+        1 => "uint8_t",
+        2 => "uint16_t",
+        4 => "uint32_t",
+        8 => "uint64_t",
+        16 => "uint128_t",
+        _ => return None,
+    })
+}
+
+fn integral(spelling: &str) -> bool {
+    matches!(
+        spelling,
+        "uint8_t"
+            | "int8_t"
+            | "uint16_t"
+            | "int16_t"
+            | "uint32_t"
+            | "int32_t"
+            | "uint64_t"
+            | "int64_t"
+            | "uint128_t"
+    )
+}
+
+fn same(left: &str, right: &str) -> bool {
+    left == right || canonical(left).is_some_and(|left| Some(left) == canonical(right))
+}
+
+/// The one type of `accesses`, or the unsigned integer of their width.
+fn agreed(accesses: &[&(i64, String, i64)]) -> Option<String> {
+    let (_, first, bytes) = accesses.first()?;
+    if accesses
+        .iter()
+        .all(|(_, spelling, _)| same(first, spelling))
+    {
+        return Some(first.clone());
+    }
+    unsigned(*bytes).map(str::to_owned)
+}
+
+impl Storage {
+    /// The variable of the bytes `[low, high)`, which `accesses` (offset,
+    /// type, bytes) make up.
+    fn over(accesses: &[(i64, String, i64)], low: i64, high: i64) -> Self {
+        let whole: Vec<_> = accesses
+            .iter()
+            .filter(|(offset, _, bytes)| *offset == low && offset + bytes == high)
+            .collect();
+        match agreed(&whole) {
+            Some(spelling) => Self {
+                offset: low,
+                bytes: high - low,
+                spelling,
+                elements: None,
+            },
+            None => Self {
+                offset: low,
+                bytes: high - low,
+                spelling: "uint8_t".to_owned(),
+                elements: Some(high - low),
+            },
+        }
+    }
+
+    /// The whole 8-byte slot at `offset`, whose address goes somewhere.
+    fn slot(accesses: &[(i64, String, i64)], offset: i64) -> Self {
+        let widest = accesses
+            .iter()
+            .filter(|access| access.0 == offset)
+            .map(|access| access.2)
+            .max();
+        let whole: Vec<_> = accesses
+            .iter()
+            .filter(|access| access.0 == offset && Some(access.2) == widest)
+            .collect();
+        let bytes = widest.unwrap_or(1);
+        Self {
+            offset,
+            bytes: 8,
+            spelling: agreed(&whole).unwrap_or_else(|| "uint8_t".to_owned()),
+            elements: (bytes < 8).then(|| 8 / bytes),
+        }
+    }
+
+    pub fn holds(&self, offset: i64, bytes: i64) -> bool {
+        offset >= self.offset && offset + bytes <= self.offset + self.bytes
+    }
+
+    /// The type and the declarator: `T` and `name`, `*name` or `name[N]`.
+    fn local(&self, name: &str) -> (String, String) {
+        let base = self.spelling.trim_end_matches(['*', ' ']);
+        let stars = self.spelling[base.len()..].replace(' ', "");
+        let count = self
+            .elements
+            .map_or(String::new(), |count| format!("[{}]", hex(count)));
+        // The casts read it as 16-byte vectors.
+        let aligned = if self.elements.is_some() && self.bytes >= 16 {
+            " __attribute__((aligned(16)))"
+        } else {
+            ""
+        };
+        (base.to_owned(), format!("{stars}{name}{count}{aligned}"))
+    }
+
+    /// The declaration as a structure member.
+    pub fn declaration(&self, name: &str) -> String {
+        match self.elements {
+            Some(count) => format!("{} {name}[{}]", self.spelling, hex(count)),
+            None => format!("{} {name}", self.spelling),
+        }
+    }
+
+    /// The spelling of `*(spelling*)` at `offset`, inside the variable
+    /// `path` names; `stored` when it is written or has its address taken.
+    pub fn access(&self, path: &str, offset: i64, spelling: &str, stored: bool) -> String {
+        let at = offset - self.offset;
+        let element = match self.elements {
+            Some(count) => self.bytes / count,
+            None => self.bytes,
+        };
+        let part = match self.elements {
+            Some(_) if at % element == 0 => Some(format!("{path}[{}]", hex(at / element))),
+            None if at == 0 => Some(path.to_owned()),
+            _ => None,
+        };
+        if let Some(part) = &part {
+            if same(spelling, &self.spelling) {
+                return part.clone();
+            }
+            let pointer = |text: &str| text.ends_with('*');
+            let width = spelling_bytes(spelling).and_then(|bytes| i64::try_from(bytes).ok());
+            let converts = integral(&self.spelling)
+                && (integral(spelling) && width.is_some_and(|width| width <= element)
+                    || pointer(spelling) && element == 8)
+                || pointer(&self.spelling)
+                    && (pointer(spelling) || integral(spelling) && width == Some(8));
+            if !stored && converts {
+                return format!("({spelling}){part}");
+            }
+        }
+        let name = match self.elements {
+            Some(_) => path.to_owned(),
+            None => format!("&{path}"),
+        };
+        if at == 0 {
+            format!("*({spelling}*){name}")
+        } else {
+            format!("*({spelling}*)((uint8_t*){name} + {})", hex(at))
+        }
+    }
+
+    /// The spelling of the address `offset`, as a call argument or as an
+    /// integer.
+    pub fn address(&self, path: &str, offset: i64, argument: bool) -> String {
+        let at = offset - self.offset;
+        let element = self.elements.map(|count| self.bytes / count);
+        let name = match element {
+            Some(element) if at != 0 && at % element == 0 => {
+                format!("&{path}[{}]", hex(at / element))
+            }
+            Some(_) => path.to_owned(),
+            None => format!("&{path}"),
+        };
+        let inside = at == 0 || element.is_some_and(|element| at % element == 0);
+        match (inside, argument) {
+            (true, true) => name,
+            (true, false) => format!("(uint64_t){name}"),
+            (false, true) => format!("(uint8_t*){name} + {}", hex(at)),
+            (false, false) => format!("((uint64_t){name} + {})", hex(at)),
+        }
+    }
+}
+
+/// The variables of `accesses`: those that overlap share one.
+pub(super) fn storages(accesses: &[(i64, String, i64)]) -> Vec<Storage> {
+    let mut sorted = accesses.to_vec();
+    sorted.sort_by_key(|&(offset, _, bytes)| (offset, bytes));
+    let mut runs: Vec<(i64, i64, usize)> = Vec::new();
+    for (index, (offset, _, bytes)) in sorted.iter().enumerate() {
+        match runs.last_mut() {
+            Some((_, high, _)) if offset < high => *high = (*high).max(offset + bytes),
+            _ => runs.push((*offset, offset + bytes, index)),
+        }
+    }
+    let ends: Vec<usize> = runs
+        .iter()
+        .skip(1)
+        .map(|run| run.2)
+        .chain(std::iter::once(sorted.len()))
+        .collect();
+    runs.iter()
+        .zip(ends)
+        .map(|(&(low, high, start), end)| Storage::over(&sorted[start..end], low, high))
+        .collect()
+}
+
+/// Whether the access between `before` and `after` is written, or its
+/// address taken.
+pub(super) fn stored(before: &str, after: &str) -> bool {
+    let after = after.trim_start();
+    after.starts_with('=') && !after.starts_with("==")
+        || [
+            "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "++", "--",
+        ]
+        .iter()
+        .any(|operator| after.starts_with(operator))
+        || before.ends_with("++")
+        || before.ends_with("--")
+        || address_taken(before)
+}
+
+/// `&` right before an access: the unary operator, as the printer puts a
+/// space after the binary ones.
+fn address_taken(before: &str) -> bool {
+    before.ends_with('&')
+}
+
+/// Whether the address between `start` and `end` is used only as it is: a
+/// call argument, an assigned or returned value or a choice of `?:`, through
+/// casts and parentheses. Any other use may step it.
+fn whole_value(line: &str, start: usize, end: usize) -> bool {
+    let (mut start, mut end) = (start, end);
+    loop {
+        if call_argument(line, start, end) {
+            return true;
+        }
+        let before = line[..start].trim_end();
+        let after = line[end..].trim_start();
+        // A cast: `(T*)` before the operand.
+        if before.ends_with(')')
+            && let Some(open) = before.rfind('(')
+            && before[open + 1..before.len() - 1]
+                .trim_end_matches(['*', ' '])
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_ ".contains(&byte))
+            && !before[..open].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        {
+            start = open;
+            continue;
+        }
+        if before.ends_with('(')
+            && after.starts_with(')')
+            && !before[..before.len() - 1]
+                .ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == ']')
+        {
+            start = before.len() - 1;
+            end = line.len() - after.len() + 1;
+            continue;
+        }
+        if before.ends_with(['?', ':']) || after.starts_with(':') {
+            // The value of `a ? b : c` is the operand from here on.
+            match enclosing(line, start, end) {
+                Some((open, close)) => {
+                    (start, end) = (open, close);
+                    let outer = line[..open].trim_end();
+                    if outer.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                        || super::stack_objects::dereference_before(&line[..=open]).is_some()
+                    {
+                        return true;
+                    }
+                    continue;
+                }
+                None => return true,
+            }
+        }
+        let assigned = before.ends_with('=')
+            && !["==", "!=", "<=", ">=", "+=", "-=", "&=", "|=", "^=", "*="]
+                .iter()
+                .any(|operator| before.ends_with(operator));
+        let returned = before.ends_with("return") || before.ends_with("return /*?*/");
+        return (assigned || returned) && after.starts_with(';');
+    }
+}
+
+/// The parentheses around `[start, end)`: the offset of the opening one and
+/// the one past the closing one.
+fn enclosing(line: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    let ranges = code_ranges(line);
+    let bytes = line.as_bytes();
+    let find = |at: &mut dyn Iterator<Item = usize>, inward: u8, outward: u8| {
+        let mut depth = 0usize;
+        at.filter(|&at| in_code(&ranges, at)).find(|&at| {
+            if bytes[at] == inward {
+                depth += 1;
+            } else if bytes[at] == outward {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            false
+        })
+    };
+    let open = find(&mut (0..start).rev(), b')', b'(')?;
+    let close = find(&mut (end..bytes.len()), b'(', b')')?;
+    Some((open, close + 1))
+}
+
+/// What replaces the stack addresses of a function.
+#[derive(Debug, Default)]
+pub(super) struct Edits {
+    /// Structures, before the declaration.
+    pub definitions: Vec<String>,
+    /// The locals: type and declarator.
+    pub locals: Vec<(String, String)>,
+    pub replacements: Vec<(usize, Range<usize>, String)>,
+    /// Clauses of the `// assumes:` line.
+    pub clauses: BTreeSet<&'static str>,
+}
+
+/// Whether the text shows an instruction that was not lifted and may use
+/// memory.
+pub(super) fn has_opaque(lines: &[String]) -> bool {
+    lines.iter().any(|line| {
+        line.contains("/* opaque memory")
+            || line.contains("__opaque(\"") && line.contains("\", memory)")
+    })
+}
+
+fn typed(occurrences: &[&Occurrence]) -> Option<Vec<(i64, String, i64)>> {
+    occurrences
+        .iter()
+        .filter_map(|occurrence| match &occurrence.kind {
+            Kind::Access { spelling, bytes } => {
+                Some(bytes.map(|bytes| (occurrence.offset, spelling.clone(), bytes)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn is_stored(lines: &[String], occurrence: &Occurrence) -> bool {
+    let line = &lines[occurrence.line];
+    stored(&line[..occurrence.span.start], &line[occurrence.span.end..])
+}
+
+/// The frame bytes `below` (every use of one in the text) as locals: `None`
+/// when an address of one is made.
+pub(super) fn frame(lines: &[String], below: &[&Occurrence], facts: &StackFacts) -> Option<Edits> {
+    let addressed = below.iter().any(|occurrence| {
+        !matches!(occurrence.kind, Kind::Access { .. })
+            || address_taken(&lines[occurrence.line][..occurrence.span.start])
+    });
+    if addressed || facts.addresses.iter().any(|&at| at < 0) || has_opaque(lines) {
+        return None;
+    }
+    let accesses = typed(below)?;
+    let mut edits = Edits::default();
+    let variables = storages(&accesses);
+    for variable in &variables {
+        let name = format!("local_{:x}", -variable.offset);
+        if names(lines, &name) {
+            return None;
+        }
+        edits.locals.push(variable.local(&name));
+    }
+    for occurrence in below {
+        let Kind::Access {
+            spelling,
+            bytes: Some(bytes),
+        } = &occurrence.kind
+        else {
+            return None;
+        };
+        let variable = variables
+            .iter()
+            .find(|variable| variable.holds(occurrence.offset, *bytes))?;
+        let name = format!("local_{:x}", -variable.offset);
+        edits.replacements.push((
+            occurrence.line,
+            occurrence.span.clone(),
+            variable.access(
+                &name,
+                occurrence.offset,
+                spelling,
+                is_stored(lines, occurrence),
+            ),
+        ));
+    }
+    Some(edits)
+}
+
+/// The type the declaration `line` gives the parameter `name`, with its
+/// size.
+fn parameter(line: &str, name: &str) -> Option<(String, i64)> {
+    let ranges = code_ranges(line);
+    let at = line.match_indices(name).map(|(at, _)| at).find(|&at| {
+        in_code(&ranges, at)
+            && line[at + name.len()..]
+                .trim_start()
+                .starts_with([',', ')', '/'])
+    })?;
+    let before = &line[..at];
+    let from = before.rfind(['(', ','])? + 1;
+    let spelling = before[from..].trim();
+    if spelling.is_empty() || spelling.contains('/') {
+        return None;
+    }
+    let bytes = if spelling.ends_with('*') {
+        8
+    } else {
+        i64::try_from(spelling_bytes(spelling)?).ok()?
+    };
+    (bytes <= 8).then(|| (spelling.to_owned(), bytes))
+}
+
+/// A variable, its name, and its declaration when it is no parameter.
+type Declared = (Storage, String, Option<(String, String)>);
+
+/// The home slots whose store of their own register the header says is left
+/// out: a variable for one the text still reads would have no value.
+fn unshown_spills(lines: &[String]) -> BTreeSet<i64> {
+    lines
+        .iter()
+        .take_while(|line| !line.ends_with('{'))
+        .filter_map(|line| line.strip_prefix("// assumes: "))
+        .flat_map(|line| line.split("; "))
+        .filter_map(|clause| {
+            let (registers, rest) = clause
+                .strip_prefix("spills of ")?
+                .split_once(" to the home space")?;
+            // Alone or `for va_start`.
+            rest.ends_with(" not shown").then_some(registers)
+        })
+        .flat_map(|registers| registers.split(", "))
+        .filter_map(|register| {
+            let at = ["rcx", "rdx", "r8", "r9"]
+                .iter()
+                .position(|&name| name == register)?;
+            Some(8 * at as i64 + 8)
+        })
+        .collect()
+}
+
+/// The object of the stack argument slot at `at`, whose address is used.
+fn argument(
+    lines: &[String],
+    declaration: usize,
+    at: i64,
+    accesses: &[(i64, String, i64)],
+    facts: &StackFacts,
+) -> Option<Declared> {
+    let header = &lines[declaration];
+    let name = format!("stack_{at:x}");
+    let mut variable = Storage::slot(accesses, at);
+    if !names(std::slice::from_ref(header), &name) {
+        let local = variable.local(&name);
+        let unread = !facts.read_at_entry(at) && !facts.entry_escapes.contains(&at);
+        return unread.then_some((variable, name, Some(local)));
+    }
+    let (spelling, bytes) = parameter(header, &name)?;
+    // A callee may read past a parameter narrower than its slot, whose other
+    // bytes no variable has.
+    if bytes != 8 || names(&lines[declaration + 1..], &name) {
+        return None;
+    }
+    variable.spelling = spelling;
+    variable.elements = None;
+    Some((variable, name, None))
+}
+
+/// The bytes above the return address: home slots as locals and stack
+/// arguments as the parameters the declaration lists. `above` is every use
+/// of one in the text, `below_reach` the highest address computed from one
+/// below. What cannot be shown keeps its address.
+pub(super) fn caller(
+    lines: &[String],
+    declaration: usize,
+    above: &[&Occurrence],
+    below_reach: i64,
+    facts: &StackFacts,
+) -> Edits {
+    let mut edits = Edits::default();
+    let header = &lines[declaration];
+    if above.is_empty() || below_reach >= 0 || has_opaque(lines) {
+        return edits;
+    }
+    let slot = |offset: i64| offset & !7;
+    let home_end = if facts.microsoft { HOME_END } else { 8 };
+    // Slots whose address goes somewhere.
+    let mut escaped: BTreeSet<i64> = facts
+        .addresses
+        .iter()
+        .filter(|&&at| at >= 8)
+        .map(|&at| slot(at))
+        .collect();
+    for occurrence in above {
+        let line = &lines[occurrence.line];
+        let offset = occurrence.offset;
+        match &occurrence.kind {
+            Kind::Access { bytes, .. } => {
+                let Some(bytes) = bytes else {
+                    return edits;
+                };
+                if offset < 8
+                    || slot(offset) != slot(offset + bytes - 1)
+                    || address_taken(&line[..occurrence.span.start])
+                {
+                    return edits;
+                }
+            }
+            Kind::Address { reach, .. } => {
+                if offset < 8
+                    || *reach != offset
+                    || !whole_value(line, occurrence.span.start, occurrence.span.end)
+                {
+                    return edits;
+                }
+                escaped.insert(slot(offset));
+            }
+            Kind::Register { .. } => return edits,
+        }
+    }
+    // From the first address of a stack argument up, or of a home slot from
+    // which every argument register is stored, a list of variable arguments
+    // may lie.
+    let mut open = escaped
+        .iter()
+        .copied()
+        .find(|&at| at >= home_end && !(facts.microsoft && facts.rewritten.contains(&at)))
+        .map_or(i64::MAX, |at| if facts.microsoft { at } else { 0 });
+    for &at in escaped.iter().filter(|&&at| at < home_end) {
+        if !facts.rewritten.contains(&at)
+            && (at..home_end)
+                .step_by(8)
+                .all(|slot| facts.homed.contains(&slot))
+        {
+            open = open.min(at);
+        }
+    }
+    // A System V function of a Windows image has no home space.
+    let sysv = ["rdi", "rsi"]
+        .iter()
+        .any(|name| names(std::slice::from_ref(header), name))
+        || (8..HOME_END)
+            .step_by(8)
+            .any(|at| names(std::slice::from_ref(header), &format!("stack_{at:x}")));
+    let slots: BTreeSet<i64> = above
+        .iter()
+        .map(|occurrence| slot(occurrence.offset))
+        .chain(escaped.iter().copied())
+        .collect();
+    let of = |at: i64| -> Vec<&Occurrence> {
+        above
+            .iter()
+            .copied()
+            .filter(|occurrence| slot(occurrence.offset) == at)
+            .collect()
+    };
+    let unshown = unshown_spills(lines);
+    let usable = |at: i64| at < open && !(at < home_end && (sysv || unshown.contains(&at)));
+    // The address of a slot may be the end of the object in the slot below
+    // it, from which a callee walks down. A stack argument that is only read
+    // is a parameter, no object of which goes anywhere.
+    let joined = |left: i64| {
+        escaped.contains(&(left + 8))
+            && (left + 8 < home_end || escaped.contains(&left) || facts.rewritten.contains(&left))
+    };
+    let mut runs: Vec<Vec<i64>> = Vec::new();
+    for &at in &slots {
+        match runs.last_mut() {
+            Some(run) if run.last() == Some(&(at - 8)) && joined(at - 8) => run.push(at),
+            _ => runs.push(vec![at]),
+        }
+    }
+    let mut paths: Vec<(Storage, String, Vec<&Occurrence>)> = Vec::new();
+    for run in &runs {
+        if matches!(run[..], [at] if !escaped.contains(&at)) {
+            continue;
+        }
+        if run.iter().any(|&at| !usable(at)) {
+            continue;
+        }
+        if let [at] = run[..]
+            && at >= home_end
+        {
+            let uses = of(at);
+            let Some(accesses) = typed(&uses) else {
+                return Edits::default();
+            };
+            if let Some((variable, name, copied)) =
+                argument(lines, declaration, at, &accesses, facts)
+                && !uses.is_empty()
+            {
+                edits.clauses.insert(ARGUMENT);
+                edits.locals.extend(copied);
+                paths.push((variable, name, uses));
+            }
+            continue;
+        }
+        if run
+            .iter()
+            .any(|&at| at >= home_end || facts.read_at_entry(at))
+        {
+            continue;
+        }
+        let mut members = Vec::new();
+        for &at in run {
+            let uses = of(at);
+            let Some(accesses) = typed(&uses) else {
+                return Edits::default();
+            };
+            let variable = Storage::slot(&accesses, at);
+            let name = format!("home_{at:x}");
+            let path = if run.len() > 1 {
+                format!("home.{name}")
+            } else {
+                name.clone()
+            };
+            members.push((variable, name, path, uses));
+        }
+        if run.len() == 1 {
+            // An address the text does not show needs no variable.
+            if members[0].3.is_empty() {
+                continue;
+            }
+            edits.locals.push(members[0].0.local(&members[0].1));
+        } else {
+            let name = format!("home_{}", super::stack_objects::function_name(header));
+            if names(lines, &name) || names(lines, "home") || !edits.definitions.is_empty() {
+                continue;
+            }
+            edits.definitions.push(format!("struct {name} {{"));
+            for (variable, member, ..) in &members {
+                edits
+                    .definitions
+                    .push(format!("    {};", variable.declaration(member)));
+            }
+            edits.definitions.push("};".to_owned());
+            edits
+                .locals
+                .push((format!("struct {name}"), "home".to_owned()));
+        }
+        edits.clauses.insert(HOME);
+        paths.extend(
+            members
+                .into_iter()
+                .map(|(variable, _, path, uses)| (variable, path, uses)),
+        );
+    }
+    for run in &runs {
+        let [at] = run[..] else {
+            continue;
+        };
+        if escaped.contains(&at) || !usable(at) {
+            continue;
+        }
+        let uses = of(at);
+        let Some(accesses) = typed(&uses) else {
+            return Edits::default();
+        };
+        let prefix = if at < home_end { "home" } else { "stack" };
+        if at >= home_end
+            && let name = format!("stack_{at:x}")
+            && names(std::slice::from_ref(header), &name)
+        {
+            // A body that names the parameter keeps it apart from its slot.
+            if let Some((spelling, bytes)) = parameter(header, &name)
+                && !names(&lines[declaration + 1..], &name)
+            {
+                let variable = Storage {
+                    offset: at,
+                    bytes,
+                    spelling,
+                    elements: None,
+                };
+                if accesses
+                    .iter()
+                    .all(|&(offset, _, bytes)| variable.holds(offset, bytes))
+                {
+                    paths.push((variable, name, uses));
+                }
+            }
+            continue;
+        }
+        if facts.read_at_entry(at) {
+            continue;
+        }
+        for variable in storages(&accesses) {
+            let name = format!("{prefix}_{:x}", variable.offset);
+            let uses = uses
+                .iter()
+                .copied()
+                .filter(|occurrence| variable.holds(occurrence.offset, 1))
+                .collect();
+            edits.locals.push(variable.local(&name));
+            paths.push((variable, name, uses));
+        }
+    }
+    for (variable, path, uses) in &paths {
+        // A name the text has already is another variable.
+        if names(lines, path)
+            && !(path.starts_with("stack_") && names(std::slice::from_ref(header), path))
+        {
+            return Edits::default();
+        }
+        for occurrence in uses {
+            let text = match &occurrence.kind {
+                Kind::Access { spelling, .. } => variable.access(
+                    path,
+                    occurrence.offset,
+                    spelling,
+                    is_stored(lines, occurrence),
+                ),
+                Kind::Address { argument, .. } => {
+                    variable.address(path, occurrence.offset, *argument)
+                }
+                Kind::Register { .. } => return Edits::default(),
+            };
+            edits
+                .replacements
+                .push((occurrence.line, occurrence.span.clone(), text));
+        }
+    }
+    edits
+}
+
+/// `locals` as declaration lines, one per type.
+pub(super) fn declarations(locals: &[(String, String)]) -> Vec<String> {
+    let mut by_type: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (ty, name) in locals {
+        match by_type.iter_mut().find(|(known, _)| known == ty) {
+            Some((_, list)) => list.push(name),
+            None => by_type.push((ty, vec![name])),
+        }
+    }
+    by_type
+        .iter()
+        .map(|(ty, list)| {
+            let list = list.join(", ");
+            let end = if list.ends_with("*/") { "" } else { ";" };
+            format!("    {ty} {list}{end}")
+        })
+        .collect()
+}

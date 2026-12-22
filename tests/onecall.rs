@@ -10664,7 +10664,7 @@ fn the_msvc_stack_probe_makes_a_fixed_frame() {
     );
     let big = complete_row(&readable, "probe.dll", "0x180001000");
     assert!(
-        big.contains("struct frame_big frame __attribute__((aligned(16))) /*~*/; /*~ 0x2038 bytes from rsp - 0x2038 */"),
+        big.contains("struct frame_big frame __attribute__((aligned(16))) /*~*/; /*~ 0x2038 bytes from rsp - 0x2038; a byte array ends where the code names the next byte, its size is not proven */"),
         "{big}"
     );
     let near = complete_row(&readable, "probe.dll", "0x18000104c");
@@ -12574,5 +12574,143 @@ fn a_value_printed_in_place_of_a_variable_keeps_the_operation_of_64_bits() {
         let output = ok(&store, &["decompile", cold.path.as_str(), function]);
         let text = output["pseudocode"].as_str().unwrap();
         assert!(text.contains(expected), "{file} {function}: {text}");
+    }
+}
+
+/// `tests/fixtures/stack_locals`, whose offsets are those `objdump -d` shows:
+/// the readable view names the slots of `locals.c` as variables with room for
+/// what a callee may reach, and keeps the addresses where the frame's size or
+/// the number of arguments is not known. The stored text keeps every address.
+#[test]
+fn the_readable_view_names_stack_slots_as_variables() {
+    const HOME: &str = "each 8-byte slot of the home space";
+    // A name, what its readable text has, and whether it still names `rsp`.
+    type Expected = (&'static str, &'static [&'static str], bool);
+    let msvc: &[Expected] = &[
+        // `use` may write the whole slot of the 4-byte local.
+        (
+            "home_local",
+            &[HOME, "uint32_t home_8[2];", "use(home_8)"],
+            false,
+        ),
+        (
+            "home_parameter",
+            &[HOME, "home_10 = rdx;", "use(&home_10)", "+ home_10;"],
+            false,
+        ),
+        // The end of the array is the address of the next slot.
+        (
+            "home_range",
+            &[
+                HOME,
+                "home.home_10[1] = rcx ^ 5;",
+                "sum(home.home_10, home.home_18)",
+            ],
+            false,
+        ),
+        (
+            "home_end",
+            &[HOME, "home.home_10[1] = rcx ^ 5;", "down(home.home_18)"],
+            false,
+        ),
+        // The index carries an address below the return address to the slot.
+        (
+            "home_index",
+            &["fill(rsp + 0x10, 8)", "*(uint8_t*)(rsp - 0x"],
+            true,
+        ),
+        (
+            "two_types",
+            &["uint32_t home_8;", "*(float*)&home_8 > 2.0f"],
+            false,
+        ),
+        // 0x28 bytes of the structure and its padding up to the frame's end.
+        (
+            "escaped_struct",
+            &[
+                "frame.obj_28.f_8 = rdx;",
+                "uint8_t pad_2c[0x1c];",
+                "use(&frame.obj_28)",
+            ],
+            false,
+        ),
+        (
+            "middle",
+            &[
+                "uint8_t obj_28[0x28];",
+                "its size is not proven",
+                "use(&frame.obj_28)",
+            ],
+            false,
+        ),
+        ("variable_frame", &["*(uint64_t*)(rsp + 8) = rbx;"], true),
+        (
+            "stack_argument",
+            &[
+                "the 8-byte slot of a stack argument",
+                "use(&stack_38)",
+                "+ stack_30",
+            ],
+            false,
+        ),
+        (
+            "unnamed",
+            &["*(uint64_t*)(rsp + 0x18) = r8;", "use(rsp + 0x10)"],
+            true,
+        ),
+    ];
+    let gcc: &[Expected] = &[
+        (
+            "home_local",
+            &["frame.obj_c.f_0 = rdi + rsi;", "use(&frame.obj_c)"],
+            false,
+        ),
+        (
+            "home_end",
+            &["frame.slot_c = rdi ^ 5;", "down(&frame.obj_8)"],
+            false,
+        ),
+        (
+            "two_types",
+            &["uint32_t local_4;", "*(float*)&local_4 > 2.0f"],
+            false,
+        ),
+        (
+            "middle",
+            &["uint8_t obj_38[0x38];", "use(&frame.obj_38)"],
+            false,
+        ),
+        ("variable_frame", &["= rsp - 0x18 - v1;"], true),
+        // An object of any size may lie in the arguments of this convention.
+        ("stack_argument", &["use(rsp + 8)"], true),
+    ];
+    for (file, functions) in [("locals.dll", msvc), ("locals_gcc.so", gcc)] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/stack_locals")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-locals-{file}"), &bytes);
+        let store = cold.store("store");
+        for (name, parts, raw) in functions {
+            let text = |flags: &[&str]| {
+                let mut args = vec!["decompile", cold.path.as_str(), name];
+                args.extend_from_slice(flags);
+                ok(&store, &args)["pseudocode"].as_str().unwrap().to_owned()
+            };
+            let stored = text(&["--quiet"]);
+            assert!(stored.contains("(rsp "), "{file} {name}: {stored}");
+            let shown = text(&["--readable", "--quiet"]);
+            for part in *parts {
+                assert!(shown.contains(part), "{file} {name} {part}: {shown}");
+            }
+            let code = shown
+                .lines()
+                .filter(|line| !line.starts_with("//"))
+                .map(|line| line.split("/*~ ").next().unwrap())
+                .any(|line| line.contains("rsp"));
+            assert_eq!(code, *raw, "{file} {name}: {shown}");
+        }
     }
 }

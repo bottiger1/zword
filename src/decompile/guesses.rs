@@ -63,7 +63,9 @@
 //! - stack frame: a function that lets a frame address go keeps its frame
 //!   bytes as memory in the default text; this view declares the frame as
 //!   one structure local whose members are the objects and slots guessed
-//!   from the function's own accesses (`super::stack_objects`).
+//!   from the function's own accesses (`super::stack_objects`). Slots
+//!   nothing else reaches are variables, which is no guess
+//!   (`super::stack_locals`).
 //!
 //! - vtable by its form: the class layer names a table without a `_ZTV`
 //!   symbol, `&Dog::vftable`, when it has the form {offset, typeinfo of the
@@ -311,9 +313,9 @@ pub fn apply(lines: &mut Vec<String>, whole: bool, prior: &Guesses) -> Guesses {
     apply_framed_with(lines, whole, prior, None, None, &[])
 }
 
-/// [`apply`] given the lowest value the function sets the stack pointer to
-/// ([`super::stack_floor::lowest_stack_pointer`]; without it the frame is
-/// not guessed), the entry stack offsets of slots whose stores the view left
+/// [`apply`] given what the function's graph says about its stack
+/// ([`super::stack_floor::stack_facts`]; without it the stack keeps its
+/// addresses), the entry stack offsets of slots whose stores the view left
 /// out (`super::private_stores`), over which no object reaches, and the
 /// convention of the function's calls with inferred arguments, for a text
 /// whose `// assumes:` line no longer names it (the quiet view's).
@@ -321,16 +323,16 @@ pub fn apply_framed_with(
     lines: &mut Vec<String>,
     whole: bool,
     prior: &Guesses,
-    lowest_stack_pointer: Option<i64>,
+    stack: Option<&super::stack_floor::StackFacts>,
     convention: Option<crate::ir::CallConvention>,
     private_slots: &[i64],
 ) -> Guesses {
     let mut guesses = prior.clone();
     if whole {
-        if let (Some(at), Some(lowest)) = (declaration(lines), lowest_stack_pointer) {
+        if let (Some(at), Some(stack)) = (declaration(lines), stack) {
             guesses.add(
                 Candidate::StackFrame,
-                super::stack_objects::apply(lines, at, lowest, private_slots),
+                super::stack_objects::apply(lines, at, stack, private_slots),
             );
         }
         let unordered = unordered_operands(lines);
@@ -411,11 +413,10 @@ pub fn is_whole(answer: &Value) -> bool {
         && answer["complete_text"] != false
 }
 
-/// [`apply_answer`] given the lowest value the function sets the stack
-/// pointer to and what else [`apply_framed_with`] takes.
+/// [`apply_answer`] given what the graph says about the stack and what else [`apply_framed_with`] takes.
 pub fn apply_answer_framed(
     answer: &mut Value,
-    lowest_stack_pointer: Option<i64>,
+    stack: Option<&super::stack_floor::StackFacts>,
     convention: Option<crate::ir::CallConvention>,
     private_slots: &[i64],
 ) {
@@ -425,15 +426,12 @@ pub fn apply_answer_framed(
     let whole = is_whole(answer);
     let prior = Guesses::from_json(&answer["classes"]["readable"]);
     let mut lines: Vec<String> = text.split_terminator('\n').map(str::to_owned).collect();
-    let guesses = apply_framed_with(
-        &mut lines,
-        whole,
-        &prior,
-        lowest_stack_pointer,
-        convention,
-        private_slots,
-    );
-    if guesses.total() > 0 || !guesses.assumed_vtables.is_empty() {
+    let guesses = apply_framed_with(&mut lines, whole, &prior, stack, convention, private_slots);
+    if !lines
+        .iter()
+        .map(String::as_str)
+        .eq(text.split_terminator('\n'))
+    {
         let mut out = String::with_capacity(text.len() + 64);
         for line in &lines {
             out.push_str(line);

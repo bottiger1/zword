@@ -1,6 +1,9 @@
 //! The lowest stack pointer an x86-64 function sets, from its graph: the
 //! bottom of the frame it allocates, which every byte its callees may
-//! reach through a frame address lies above (`stack_objects`).
+//! reach through a frame address lies above (`stack_objects`). With it, what
+//! the function does with the bytes above the return address
+//! ([`StackFacts`]): the readable view names those as locals and parameters
+//! (`super::stack_locals`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,6 +18,56 @@ use crate::analysis::{FunctionGraph, InstructionRecord};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct State {
     registers: [Option<i64>; 16],
+    /// The bytes from the entry stack pointer up ([`TRACKED`] of them) that
+    /// were written, by the function or by a callee that may have their
+    /// address, on every path to here.
+    written: [u64; TRACKED / 64],
+    /// The 8-byte slots of those bytes no register had the address of on any
+    /// path to here, one bit each.
+    unaddressed: u64,
+    /// Which of [`ARGUMENTS`] still hold what the caller left in them.
+    own: [bool; 4],
+}
+
+/// Bytes above the entry stack pointer whose writes are followed.
+const TRACKED: usize = 0x200;
+
+/// The integer argument registers of the Microsoft x64 convention; the home
+/// slot of the one at index `i` is at `8 * i + 8`.
+const ARGUMENTS: [Register; 4] = [Register::RCX, Register::RDX, Register::R8, Register::R9];
+
+/// What a function's graph says about its stack.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StackFacts {
+    /// [`lowest_stack_pointer`].
+    pub lowest: i64,
+    /// Whether the image is a Windows one, whose functions own the 32 bytes
+    /// above their return address (the home space).
+    pub microsoft: bool,
+    /// The 8-byte slots above the return address (their offsets from the
+    /// entry stack pointer) read on some path before the function has
+    /// written every byte read or called anything with the slot's address
+    /// at hand: their value may be the caller's.
+    pub entry_reads: BTreeSet<i64>,
+    /// The slots whose address a callee may have on some path before the
+    /// function has written all 8 bytes: it may read what the caller left.
+    pub entry_escapes: BTreeSet<i64>,
+    /// The stack addresses (never 0) some register other than RSP, RBP and
+    /// R11, which hold frame bases, takes.
+    pub addresses: BTreeSet<i64>,
+    /// The home slots the function stores their own argument register in.
+    pub homed: BTreeSet<i64>,
+    /// The slots above the return address it stores anything else in: a
+    /// parameter or a local, never an unnamed argument, which a program has
+    /// no name to write by.
+    pub rewritten: BTreeSet<i64>,
+}
+
+impl StackFacts {
+    /// Whether what the slot at `offset` holds at entry may be read.
+    pub fn read_at_entry(&self, offset: i64) -> bool {
+        offset + 8 > TRACKED as i64 || self.entry_reads.contains(&offset)
+    }
 }
 
 impl State {
@@ -40,7 +93,35 @@ impl State {
                 *mine = None;
             }
         }
-        Self { registers }
+        let mut written = self.written;
+        for (mine, theirs) in written.iter_mut().zip(other.written) {
+            *mine &= theirs;
+        }
+        let unaddressed = self.unaddressed & other.unaddressed;
+        let mut own = self.own;
+        for (mine, theirs) in own.iter_mut().zip(other.own) {
+            *mine &= theirs;
+        }
+        Self {
+            registers,
+            written,
+            unaddressed,
+            own,
+        }
+    }
+
+    fn mark(&mut self, offset: i64, bytes: i64) {
+        for at in offset.max(0)..(offset + bytes).min(TRACKED as i64) {
+            self.written[at as usize / 64] |= 1 << (at % 64);
+        }
+    }
+
+    fn marked(&self, offset: i64, bytes: i64) -> bool {
+        (offset.max(0)..offset + bytes).all(|at| {
+            self.written
+                .get(at as usize / 64)
+                .is_some_and(|word| word >> (at % 64) & 1 != 0)
+        })
     }
 }
 
@@ -59,6 +140,22 @@ fn slot(register: Register) -> Option<usize> {
 /// ([`crate::analysis::STACK_PROBE_WARNING_PREFIX`]); after any other
 /// call RAX is unknown.
 pub fn lowest_stack_pointer(graph: &FunctionGraph) -> Option<i64> {
+    walk(graph, None)
+}
+
+/// [`StackFacts`] of the function: `None` where [`lowest_stack_pointer`] is.
+/// Exception handlers and landing pads are not walked.
+pub fn stack_facts(graph: &FunctionGraph) -> Option<StackFacts> {
+    let mut facts = StackFacts {
+        microsoft: graph.format == "pe",
+        ..StackFacts::default()
+    };
+    facts.lowest = walk(graph, Some(&mut facts))?;
+    Some(facts)
+}
+
+/// The walk of both: without `facts` only the registers are followed.
+fn walk(graph: &FunctionGraph, mut facts: Option<&mut StackFacts>) -> Option<i64> {
     if graph.architecture != "x86_64" {
         return None;
     }
@@ -76,7 +173,11 @@ pub fn lowest_stack_pointer(graph: &FunctionGraph) -> Option<i64> {
     let mut entry_states: BTreeMap<u64, State> = BTreeMap::new();
     let mut start_state = State {
         registers: [None; 16],
+        written: [0; TRACKED / 64],
+        unaddressed: u64::MAX,
+        own: [facts.is_some(); 4],
     };
+    let limit = if facts.is_some() { 256 } else { 32 };
     start_state.set(Register::RSP, Some(0));
     entry_states.insert(graph.entry, start_state);
     let mut pending = vec![graph.entry];
@@ -85,7 +186,7 @@ pub fn lowest_stack_pointer(graph: &FunctionGraph) -> Option<i64> {
     let mut info = InstructionInfoFactory::new();
     while let Some(start) = pending.pop() {
         visits += 1;
-        if visits > 32 * graph.blocks.len() + 16 {
+        if visits > limit * graph.blocks.len() + 16 {
             return None;
         }
         let records = blocks.get(&start)?;
@@ -107,7 +208,24 @@ pub fn lowest_stack_pointer(graph: &FunctionGraph) -> Option<i64> {
             {
                 return None;
             }
+            if let Some(facts) = facts.as_deref_mut() {
+                follow_memory(&mut state, &instruction, facts, &mut info);
+            }
+            let before = state;
             state = step(state, &instruction, &decoded, &probes, &mut info)?;
+            if let Some(facts) = facts.as_deref_mut() {
+                for (at, (old, new)) in before.registers.iter().zip(state.registers).enumerate() {
+                    let base = [Register::RSP, Register::RBP, Register::R11]
+                        .iter()
+                        .any(|&register| slot(register) == Some(at));
+                    if let Some(address) = new.filter(|&address| address != 0)
+                        && *old != new
+                        && !base
+                    {
+                        facts.addresses.insert(address);
+                    }
+                }
+            }
             lowest = lowest.min(state.rsp()?);
             decoded.push(instruction);
         }
@@ -138,6 +256,88 @@ pub fn lowest_stack_pointer(graph: &FunctionGraph) -> Option<i64> {
         return None;
     }
     Some(lowest)
+}
+
+/// Record what `instruction` reads and writes above the return address, and
+/// the argument registers it leaves changed.
+fn follow_memory(
+    state: &mut State,
+    instruction: &Instruction,
+    facts: &mut StackFacts,
+    info: &mut InstructionInfoFactory,
+) {
+    let used = info.info(instruction);
+    let place = |state: &State, memory: &iced_x86::UsedMemory| {
+        (memory.index() == Register::None && memory.segment() != Register::FS)
+            .then(|| state.get(memory.base()))
+            .flatten()
+            .map(|base| {
+                (
+                    base.wrapping_add(memory.displacement() as i64),
+                    memory.memory_size().size() as i64,
+                )
+            })
+    };
+    for memory in used.used_memory() {
+        let Some((offset, bytes)) = place(state, memory) else {
+            continue;
+        };
+        let reads = !matches!(
+            memory.access(),
+            OpAccess::None | OpAccess::Write | OpAccess::CondWrite | OpAccess::NoMemAccess
+        );
+        let end = offset.saturating_add(bytes.max(1));
+        if reads && end > 8 && !state.marked(offset.max(8), end - offset.max(8)) {
+            // Past the tracked bytes `read_at_entry` answers.
+            for slot in (offset.max(8) / 8)..=((end - 1).min(TRACKED as i64) / 8) {
+                facts.entry_reads.insert(slot * 8);
+            }
+        }
+    }
+    for memory in used.used_memory() {
+        if let Some((offset, bytes)) = place(state, memory)
+            && matches!(memory.access(), OpAccess::Write | OpAccess::ReadWrite)
+        {
+            let own = ARGUMENTS.iter().enumerate().any(|(at, &register)| {
+                offset == 8 * at as i64 + 8
+                    && state.own[at]
+                    && instruction.op1_kind() == OpKind::Register
+                    && instruction.op1_register().full_register() == register
+            });
+            if own && instruction.code() == Code::Mov_rm64_r64 {
+                facts.homed.insert(offset);
+            } else if !own && offset >= 8 {
+                facts.rewritten.insert(offset & !7);
+            }
+            state.mark(offset, bytes);
+        }
+    }
+    let taken = plain_lea(instruction)
+        .and_then(|(base, displacement)| Some(state.get(base)?.wrapping_add(displacement)));
+    let called = matches!(instruction.code(), Code::Call_rel32_64 | Code::Call_rm64);
+    let held = state.registers.iter().flatten().filter(|_| called);
+    for offset in held.copied().chain(taken) {
+        if (8..TRACKED as i64).contains(&offset) {
+            state.unaddressed &= !(1 << (offset / 8));
+        }
+    }
+    if called {
+        for at in (8..TRACKED as i64).step_by(8) {
+            if state.unaddressed >> (at / 8) & 1 == 0 {
+                if !state.marked(at, 8) {
+                    facts.entry_escapes.insert(at);
+                }
+                state.mark(at, 8);
+            }
+        }
+    }
+    for (at, &argument) in ARGUMENTS.iter().enumerate() {
+        let changed = used.used_registers().iter().any(|used| {
+            used.register().full_register() == argument
+                && !matches!(used.access(), OpAccess::Read | OpAccess::CondRead)
+        });
+        state.own[at] &= !called && !changed;
+    }
 }
 
 fn immediate(instruction: &Instruction) -> Option<i64> {
@@ -300,14 +500,14 @@ fn probed_size(before: &[Instruction], probes: &BTreeSet<u64>) -> Option<i64> {
     }
 }
 
-/// [`lowest_stack_pointer`] of the stored graph `artifact_id` of the
+/// [`stack_facts`] of the stored graph `artifact_id` of the
 /// function at `entry`: the graph its stored text was decompiled from.
-pub(crate) fn stored_lowest_stack_pointer(
+pub(crate) fn stored_stack_facts(
     root: &std::path::Path,
     binary_id: &str,
     entry: u64,
     artifact_id: &str,
-) -> Option<i64> {
+) -> Option<StackFacts> {
     let (graph, _) = crate::store::load_function_graph(
         root,
         binary_id,
@@ -317,20 +517,20 @@ pub(crate) fn stored_lowest_stack_pointer(
         10_000,
     )
     .ok()?;
-    lowest_stack_pointer(&graph)
+    stack_facts(&graph)
 }
 
-/// [`stored_lowest_stack_pointer`] of the function a decompile answer
+/// [`stored_stack_facts`] of the function a decompile answer
 /// shows (its `address` and `graph.artifact_id`).
-pub(crate) fn answer_lowest_stack_pointer(
+pub(crate) fn answer_stack_facts(
     root: &std::path::Path,
     binary_id: &str,
     answer: &serde_json::Value,
-) -> Option<i64> {
+) -> Option<StackFacts> {
     let address = answer["address"].as_str()?.strip_prefix("0x")?;
     let entry = u64::from_str_radix(address, 16).ok()?;
     let artifact = answer["graph"]["artifact_id"]
         .as_str()
         .or_else(|| answer["decompilation"]["graph_artifact_id"].as_str())?;
-    stored_lowest_stack_pointer(root, binary_id, entry, artifact)
+    stored_stack_facts(root, binary_id, entry, artifact)
 }

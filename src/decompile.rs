@@ -105,6 +105,9 @@ mod stack;
 pub mod stack_floor;
 #[cfg(test)]
 mod stack_floor_tests;
+mod stack_locals;
+#[cfg(test)]
+mod stack_locals_tests;
 pub mod stack_objects;
 #[cfg(test)]
 mod stack_objects_tests;

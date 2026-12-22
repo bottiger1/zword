@@ -1,6 +1,7 @@
 //! The `--readable` guess for a function's stack frame (`stack_objects`).
 
 use super::guesses::{Candidate, Guesses, apply_framed_with};
+use super::stack_floor::StackFacts;
 
 /// The readable text of a function whose lowest stack pointer is the
 /// entry one (a leaf).
@@ -10,11 +11,15 @@ fn readable(text: &str) -> (String, Guesses) {
 
 fn framed(text: &str, lowest_stack_pointer: Option<i64>) -> (String, Guesses) {
     let mut shown: Vec<String> = text.lines().map(str::to_owned).collect();
+    let facts = lowest_stack_pointer.map(|lowest| StackFacts {
+        lowest,
+        ..StackFacts::default()
+    });
     let guesses = apply_framed_with(
         &mut shown,
         true,
         &Guesses::default(),
-        lowest_stack_pointer,
+        facts.as_ref(),
         None,
         &[],
     );
@@ -134,8 +139,10 @@ fn bytes_a_callee_writes_below_its_pointer_are_read_through_the_frame() {
     }
 }
 
+/// The bytes of overlapping accesses are one member of the widest one's
+/// type; the narrower access is a cast into it.
 #[test]
-fn accesses_of_several_widths_at_once_stay_casts_of_the_frame() {
+fn accesses_of_several_widths_at_once_share_a_member() {
     let (text, _) = readable(
         "uint64_t f() {\n\
          \x20   g(rsp - 0x28);\n\
@@ -143,7 +150,7 @@ fn accesses_of_several_widths_at_once_stay_casts_of_the_frame() {
          }",
     );
     assert!(
-        text.contains("return *(uint64_t*)&frame + *(uint32_t*)((uint8_t*)&frame + 4);"),
+        text.contains("return frame.obj_28.f_0 + *(uint32_t*)((uint8_t*)&frame.obj_28.f_0 + 4);"),
         "{text}"
     );
     assert!(text.contains("    g(&frame.obj_28);\n"), "{text}");
@@ -182,20 +189,32 @@ fn a_frame_named_by_a_later_routine_keeps_the_default_text() {
     assert_eq!(guesses.total(), 0);
 }
 
+/// Nothing but the function reaches bytes whose address it never makes.
 #[test]
-fn frame_bytes_only_accessed_keep_their_spelling() {
-    let source = "uint64_t f(uint64_t rdi) {\n\
+fn frame_bytes_only_accessed_are_variables() {
+    let (text, guesses) = readable(
+        "uint64_t f(uint64_t rdi) {\n\
          \x20   *(uint64_t*)(rsp - 0x10) = rdi;\n\
          \x20   g();\n\
          \x20   return *(uint64_t*)(rsp - 0x10);\n\
-         }";
-    assert_eq!(readable(source).0, source);
+         }",
+    );
+    assert_eq!(
+        text,
+        "uint64_t f(uint64_t rdi) {\n\
+         \x20   uint64_t local_10;\n\
+         \x20   local_10 = rdi;\n\
+         \x20   g();\n\
+         \x20   return local_10;\n\
+         }"
+    );
+    assert_eq!(guesses.total(), 0);
 }
 
-/// The return address and the caller's home and argument slots are not
-/// the function's frame: they keep their spelling.
+/// The caller's argument slots are not the function's frame: they are
+/// variables beside it. The return address keeps its spelling.
 #[test]
-fn bytes_above_the_entry_stack_pointer_keep_their_spelling() {
+fn bytes_above_the_entry_stack_pointer_are_not_the_frame() {
     let (text, _) = readable(
         "uint64_t f(uint64_t rcx) {\n\
          \x20   *(uint64_t*)(rsp + 8) = rcx;\n\
@@ -204,13 +223,17 @@ fn bytes_above_the_entry_stack_pointer_keep_their_spelling() {
          }",
     );
     assert!(
-        text.contains("    *(uint64_t*)(rsp + 8) = rcx;\n"),
+        text.contains("    uint64_t stack_8;\n") && text.contains("    stack_8 = rcx;\n"),
         "{text}"
     );
     assert!(
-        text.contains("    return *(uint64_t*)(rsp + 8) + frame.obj_18.f_0;\n"),
+        text.contains("    return stack_8 + frame.obj_18.f_0;\n"),
         "{text}"
     );
+    let source = "uint64_t f() {\n\
+         \x20   return *(uint64_t*)rsp;\n\
+         }";
+    assert!(!readable(source).0.contains("stack_"));
 }
 
 /// A use of the stack pointer itself beside the caller's bytes, or one
