@@ -408,7 +408,12 @@ fn map_function(map: &str, prefix: &str) -> u64 {
 fn eh_fixture(name: &str) -> Result<(String, Vec<u64>, Image)> {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/eh_funclets");
     let map = std::fs::read_to_string(format!("{dir}/{name}.map"))?;
-    let image = Image::open(std::path::Path::new(&format!("{dir}/{name}.dll")))?;
+    let extension = if name.starts_with("cold") {
+        "exe"
+    } else {
+        "dll"
+    };
+    let image = Image::open(std::path::Path::new(&format!("{dir}/{name}.{extension}")))?;
     let starts = discovery::discover(&image, DiscoveryLimits::default())
         .candidates
         .iter()
@@ -500,5 +505,117 @@ fn jumps_between_the_parts_of_a_split_leaf_start_no_function() -> Result<()> {
     for inside in [0x4b, 0x51, 0x57, 0x87] {
         assert!(!starts.contains(&at(inside)), "{inside:#x}: {starts:x?}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_leafs_own_debug_break_is_not_padding() -> Result<()> {
+    // `breaks.cpp`: `ret`, the leaf's INT3, and the tail a jump of the same
+    // leaf reaches follow each other.
+    let (map, starts, image) = eh_fixture("breaks_0")?;
+    for name in ["joined", "chained"] {
+        let leaf = map_function(&map, name);
+        let ret = image
+            .read_code(leaf, 0x50)?
+            .windows(2)
+            .position(|bytes| bytes == [0xc3, 0xcc])
+            .expect("a return before the INT3");
+        let tail = leaf + ret as u64 + 2;
+        assert!(starts.contains(&leaf), "{name}: {starts:x?}");
+        assert!(!starts.contains(&tail), "{name}: {tail:#x}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_cold_parts_of_leaves_a_profile_guided_build_splits_are_not_functions() -> Result<()> {
+    // `cold.cpp`: a jump to the cold part ends the hot part. The FH4 table
+    // names `~Held`, an ordinary function that is split like the others.
+    let (map, starts, image) = eh_fixture("cold_0")?;
+    for name in ["?walk@@", "?flag@@", "??1Held@@"] {
+        let leaf = map_function(&map, name);
+        let code = image.read_code(leaf, 0x50)?;
+        let jump = code
+            .windows(6)
+            .position(|bytes| bytes[0] == 0xe9 && bytes[5] == 0xcc)
+            .expect("the hot part ends in a jump before padding");
+        let offset = i32::from_le_bytes(code[jump + 1..jump + 5].try_into()?);
+        let cold = (leaf + jump as u64 + 5).wrapping_add_signed(offset.into());
+        assert!(cold > leaf + 0x200, "{name}: {cold:#x}");
+        assert!(!map.contains(&format!("{cold:016x}")), "{name}: {cold:#x}");
+        assert!(starts.contains(&leaf), "{name}: {starts:x?}");
+        assert!(!starts.contains(&cold), "{name}: {cold:#x}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_jump_to_another_part_of_a_cleanup_funclet_starts_no_function() -> Result<()> {
+    // `funclets_fh3.dll` with other code in the 16 bytes of a cleanup
+    // funclet, which only the unwind map names.
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/eh_funclets");
+    let map = std::fs::read_to_string(format!("{dir}/funclets_fh3.map"))?;
+    let bytes = std::fs::read(format!("{dir}/funclets_fh3.dll"))?;
+    let original = Image::open(std::path::Path::new(&format!("{dir}/funclets_fh3.dll")))?;
+    let (_, funclet) = map_funclets(&map)
+        .into_iter()
+        .find(|(name, _)| name.contains("$dtor$"))
+        .expect("a cleanup funclet");
+    // .text holds the funclet's own bytes once: its file offset.
+    let own = original.read_code(funclet - 16, 32)?;
+    let place = bytes
+        .windows(32)
+        .position(|window| window == own)
+        .expect("the funclet in the file");
+    // Free bytes for a second part: the padding right after the return of
+    // `~Guard`, a leaf far before the funclets.
+    let guard = map_function(&map, "??1Guard@@");
+    let free = original
+        .read_code(guard, 0x20)?
+        .windows(8)
+        .position(|window| window == [0xc3, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc])
+        .expect("padding after the return") as u64
+        + 1;
+    let apart = guard + free;
+    let apart_place = place + 16 - (funclet - apart) as usize;
+    let scratch = Scratch::new("discovery-funclet-parts");
+    let starts = |name: &str, code: &[u8; 16], part: &[u8]| -> Result<Vec<u64>> {
+        let mut bytes = bytes.clone();
+        put(&mut bytes, place + 16, code);
+        put(&mut bytes, apart_place, part);
+        let image = Image::open(&scratch.file(name, &bytes))?;
+        let found = discovery::discover(&image, DiscoveryLimits::default());
+        Ok(found.candidates.iter().map(|c| c.address).collect())
+    };
+
+    // test ecx,ecx; je +7; jmp +8; ret; +7: int3; +8: xor eax,eax; ret.
+    let mut code = [0xcc_u8; 16];
+    put(
+        &mut code,
+        0,
+        &[
+            0x85, 0xc9, 0x74, 0x03, 0xeb, 0x02, 0xc3, 0xcc, 0x31, 0xc0, 0xc3,
+        ],
+    );
+    let found = starts("inside.dll", &code, &[])?;
+    assert!(found.contains(&funclet), "{found:x?}");
+    assert!(!found.contains(&(funclet + 8)), "{found:x?}");
+
+    // test ecx,ecx; je +9; jmp apart; +9: xor eax,eax; ret.
+    let mut code = [0xcc_u8; 16];
+    put(&mut code, 0, &[0x85, 0xc9, 0x74, 0x05, 0xe9]);
+    put(&mut code, 5, &rel32(funclet + 9, apart));
+    put(&mut code, 9, &[0x31, 0xc0, 0xc3]);
+    // apart: inc ecx; jmp +9: a part of the funclet.
+    let mut part = vec![0xff, 0xc1, 0xe9];
+    part.extend(rel32(apart + 7, funclet + 9));
+    let found = starts("apart.dll", &code, &part)?;
+    assert!(found.contains(&funclet), "{found:x?}");
+    assert!(!found.contains(&apart), "{found:x?}");
+
+    // apart: inc ecx; ret: a tail call to a function.
+    let found = starts("leaf.dll", &code, &[0xff, 0xc1, 0xc3])?;
+    assert!(found.contains(&funclet), "{found:x?}");
+    assert!(found.contains(&apart), "{found:x?}");
     Ok(())
 }

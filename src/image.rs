@@ -43,7 +43,7 @@ mod ps3_ppu;
 pub(crate) mod r5900_unwind;
 use input::ImageInput;
 pub(crate) use pe_eh::{
-    OwnerEvidence as PeOwnerEvidence, ScopeEvidence as PeScopeByteEvidence,
+    HandlerCallback, OwnerEvidence as PeOwnerEvidence, ScopeEvidence as PeScopeByteEvidence,
     ScopeTable as PeScopeTable,
 };
 pub use ps3_ppu::{PpuDescriptor, PpuElfPage};
@@ -5525,9 +5525,9 @@ impl Image {
     }
 
     /// The cleanup actions, catch funclets and termination handlers the
-    /// language handler data of an AMD64 PE image names, as (callback,
-    /// owner entry), sorted by callback. Empty for another image.
-    pub(crate) fn pe_x64_handler_callbacks(&self) -> Result<Vec<(u64, u64)>, &'static str> {
+    /// language handler data of an AMD64 PE image names, sorted by address.
+    /// Empty for another image.
+    pub(crate) fn pe_x64_handler_callbacks(&self) -> Result<Vec<HandlerCallback>, &'static str> {
         pe_eh::handler_callbacks(self)
     }
 

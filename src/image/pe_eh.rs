@@ -31,7 +31,7 @@ mod kinds;
 mod sparse_tests;
 
 pub(crate) use fh3::Fh3Data;
-pub(crate) use kinds::{KindIndex, OwnerEvidence};
+pub(crate) use kinds::{HandlerCallback, KindIndex, OwnerEvidence};
 
 const MAX_RUNTIME_ROWS: usize = 4 * 1024 * 1024;
 const MAX_SCOPE_ROWS: usize = 256;
@@ -151,11 +151,11 @@ pub(super) fn handler_owner(image: &Image, address: u64, unwind_in_code: bool) -
     kinds::covering_owner(index, address)
 }
 
-/// The callbacks the language handler data of the PE x64 image names, as
-/// (callback, owner entry) (see [`kinds::handler_callbacks`]). Read with
-/// unwind records also in read-only code (`Current`). Empty for another
-/// image; an error when the exception directory is not indexed.
-pub(super) fn handler_callbacks(image: &Image) -> Result<Vec<(u64, u64)>, &'static str> {
+/// The callbacks the language handler data of the PE x64 image names (see
+/// [`kinds::handler_callbacks`]). Read with unwind records also in read-only
+/// code (`Current`). Empty for another image; an error when the exception
+/// directory is not indexed.
+pub(super) fn handler_callbacks(image: &Image) -> Result<Vec<HandlerCallback>, &'static str> {
     if image.info.format != "pe" || image.info.architecture != "x86_64" {
         return Ok(Vec::new());
     }

@@ -1093,8 +1093,21 @@ pub(super) fn owner_table(
     }
 }
 
-/// The callbacks the language handler data of every owner names, as
-/// (callback, owner entry), sorted and without repeats: the cleanup
+/// Code the language handler data of an exception-directory row names and
+/// the runtime calls.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HandlerCallback {
+    pub address: u64,
+    /// The entry of the (first) function whose handler data names it.
+    pub owner: u64,
+    /// Every record that names it makes it a funclet, code the compiler
+    /// made for one function's exception handling. `false` for a destructor
+    /// an FH4 record names with its object: an ordinary function.
+    pub funclet: bool,
+}
+
+/// The callbacks the language handler data of every owner names, sorted by
+/// address and without repeats: the cleanup
 /// actions of a C++ unwind map, the catch funclets of its try map, and the
 /// termination handlers of a C scope table. The runtime calls each, so each
 /// is the entry of a function, whether or not a row of the exception
@@ -1103,7 +1116,7 @@ pub(super) fn owner_table(
 pub(super) fn handler_callbacks(
     image: &Image,
     index: &KindIndex,
-) -> Result<Vec<(u64, u64)>, &'static str> {
+) -> Result<Vec<HandlerCallback>, &'static str> {
     let mut callbacks = Vec::new();
     // One file handle and its cached blocks for every owner.
     let file = open_cached(image)?;
@@ -1117,22 +1130,36 @@ pub(super) fn handler_callbacks(
             continue;
         };
         let entry = index.base + u64::from(owner.start);
+        let mut add = |address: u64, funclet: bool| {
+            callbacks.push(HandlerCallback {
+                address,
+                owner: entry,
+                funclet,
+            });
+        };
         if let Some(fh3) = &table.fh3 {
-            callbacks.extend(fh3.unwind_actions.iter().map(|&target| (target, entry)));
-            callbacks.extend(fh3.catch_functions.iter().map(|&target| (target, entry)));
+            for &target in fh3.unwind_actions.iter().chain(&fh3.catch_functions) {
+                add(target, true);
+            }
         }
         if let Some(fh4) = &table.fh4 {
-            callbacks.extend(
-                fh4.unwind_actions
-                    .iter()
-                    .map(|action| (action.target, entry)),
-            );
-            callbacks.extend(fh4.catch_functions.iter().map(|&target| (target, entry)));
+            for action in &fh4.unwind_actions {
+                add(action.target, !action.object_destructor);
+            }
+            for &target in &fh4.catch_functions {
+                add(target, true);
+            }
         }
-        callbacks.extend(table.terminations.iter().map(|row| (row.target, entry)));
+        for row in &table.terminations {
+            add(row.target, true);
+        }
     }
-    callbacks.sort_unstable();
-    callbacks.dedup_by_key(|(target, _)| *target);
+    callbacks.sort_unstable_by_key(|callback| (callback.address, callback.owner));
+    callbacks.dedup_by(|next, first| {
+        let same = next.address == first.address;
+        first.funclet &= !same || next.funclet;
+        same
+    });
     Ok(callbacks)
 }
 

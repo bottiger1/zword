@@ -5096,48 +5096,80 @@ fn a_checked_goto_bounds_no_other_reader_of_the_sources_offsets() {
     }
 }
 
+/// Asserts that the only function the diff of two builds in
+/// `tests/fixtures/eh_funclets` lists as changed is the one whose decorated
+/// name starts with `symbol` in the linker maps beside them.
+fn assert_only_change(store: &std::path::Path, old: &str, new: &str, symbol: &str) {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/eh_funclets");
+    let address = |build: &str| {
+        let map = format!("{dir}/{}.map", build.split('.').next().unwrap());
+        let map = std::fs::read_to_string(map).unwrap();
+        let line = map
+            .lines()
+            .find(|line| line.contains(&format!(" {symbol}")))
+            .unwrap();
+        let address = line.split_whitespace().nth(2).unwrap();
+        format!("{:#x}", u64::from_str_radix(address, 16).unwrap())
+    };
+    let path = |build: &str| format!("{dir}/{build}");
+    let answer = zword(
+        store,
+        &[
+            "diff",
+            &path(old),
+            &path(new),
+            "--view",
+            "changed",
+            "--limit",
+            "256",
+        ],
+    );
+    let changed: Vec<(&str, &str)> = answer["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{answer}"))
+        .iter()
+        .map(|row| {
+            (
+                row["old"]["address"].as_str().unwrap(),
+                row["new"]["address"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let (before, after) = (address(old), address(new));
+    assert_eq!(changed, [(&before[..], &after[..])], "{new}: {answer}");
+}
+
 #[test]
 fn a_changed_leaf_only_cleanup_funclets_jump_to_is_reported() {
-    // `tests/fixtures/eh_funclets/leaf.cpp`: only `~Leaf` differs, and only
-    // the jumps of two cleanup funclets reach it. One INT3 separates it
-    // from the function before it, or nothing does.
+    // `leaf.cpp`: only `~Leaf` differs, and only the jumps of two cleanup
+    // funclets reach it. One INT3 separates it from the function before it,
+    // or nothing does.
     let scratch = Scratch::new("bindiff-funclet-leaf");
     let store = scratch.0.join("store");
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/eh_funclets");
     for name in ["leaf_pad1", "leaf_pad0"] {
-        let leaf = |build: u32| {
-            let map = std::fs::read_to_string(format!("{dir}/{name}_{build}.map")).unwrap();
-            let line = map
-                .lines()
-                .find(|line| line.contains(" ??1Leaf@@"))
-                .unwrap();
-            u64::from_str_radix(line.split_whitespace().nth(2).unwrap(), 16).unwrap()
-        };
-        let path = |build: u32| format!("{dir}/{name}_{build}.dll");
-        let answer = zword(
+        assert_only_change(
             &store,
-            &[
-                "diff",
-                &path(0),
-                &path(1),
-                "--view",
-                "changed",
-                "--limit",
-                "256",
-            ],
+            &format!("{name}_0.dll"),
+            &format!("{name}_1.dll"),
+            "??1Leaf@@",
         );
-        let changed: Vec<(&str, &str)> = answer["rows"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{answer}"))
-            .iter()
-            .map(|row| {
-                (
-                    row["old"]["address"].as_str().unwrap(),
-                    row["new"]["address"].as_str().unwrap(),
-                )
-            })
-            .collect();
-        let (old, new) = (format!("{:#x}", leaf(0)), format!("{:#x}", leaf(1)));
-        assert_eq!(changed, [(&old[..], &new[..])], "{name}: {answer}");
     }
+}
+
+#[test]
+fn a_change_after_a_leafs_own_debug_break_is_a_change_of_the_leaf() {
+    // `breaks.cpp`: only the tail of `joined`, after its `__debugbreak`,
+    // differs.
+    let scratch = Scratch::new("bindiff-leaf-break");
+    let store = scratch.0.join("store");
+    assert_only_change(&store, "breaks_0.dll", "breaks_1.dll", "joined ");
+}
+
+#[test]
+fn a_change_in_the_cold_part_of_a_leaf_is_a_change_of_the_leaf() {
+    // `cold.cpp`: only the cold part of `walk` differs, or that of `flag`.
+    let scratch = Scratch::new("bindiff-leaf-cold");
+    let store = scratch.0.join("store");
+    assert_only_change(&store, "cold_0.exe", "cold_1.exe", "?walk@@");
+    assert_only_change(&store, "cold_0.exe", "cold_2.exe", "?flag@@");
 }

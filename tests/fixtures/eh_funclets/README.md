@@ -29,5 +29,15 @@ the cleanup funclets of `first` and `second` reaches it. In
 `jmp` to the `jmp rax` right after the range its exception-directory row
 declares, which starts no function.
 
+`breaks.cpp` (`breaks_0.dll`, and `breaks_1.dll` with an edited tail of
+`joined`): leaves without a row whose own `__debugbreak` INT3 stands
+between a `ret` and code that only a jump of the same leaf reaches.
+
+`cold.cpp` (`cold_0.exe`; `cold_1.exe` with an edited cold part of `walk`,
+`cold_2.exe` with one of `flag`): a profile-guided build, which splits
+leaves without a row into a hot part that ends in a jump and a cold part
+far away. `~Held` is split as well, and the FH4 table of `use` names it.
+The linker map does not list the cold parts.
+
 Each `.map` is the linker map of its build (`/MAP`): it lists every
 funclet by name and address, the addresses the tests expect.

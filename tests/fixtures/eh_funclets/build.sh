@@ -24,3 +24,23 @@ for edit in 0 1; do
     build leaf_pad0_$edit leaf "/OPT:REF /OPT:NOICF" /O2 /d2FH4- /DPAD=5 /DEDIT=$edit
 done
 build delay delay "/DELAYLOAD:user32.dll delayimp.lib user32.lib" /O2
+for edit in 0 1; do
+    build breaks_$edit breaks "/OPT:NOICF" /O2 /DEDIT=$edit
+done
+# A profile-guided build: instrumented, run once, then linked with the
+# profile. The edited copies use the profile of the first. PGO_TOOLS is the
+# directory of pgort140.dll and pgodb140.dll.
+work=$(mktemp -d -p "$here")
+cp cold.cpp "$PGO_TOOLS/pgort140.dll" "$PGO_TOOLS/pgodb140.dll" "$work"
+cd "$work"
+for edit in 0 1 2; do
+    cl /nologo /EHs /O2 /GL /MD /GS- /DEDIT=$edit /c cold.cpp
+    if [ $edit = 0 ]; then
+        link /nologo /LTCG /GENPROFILE /PGD:cold.pgd /OPT:NOICF cold.obj /OUT:cold.exe
+        wine cold.exe 20000
+    fi
+    link /nologo /LTCG /USEPROFILE /PGD:cold.pgd /Brepro /OPT:NOICF \
+        /MAP:cold_$edit.map cold.obj /OUT:cold_$edit.exe
+    cp cold_$edit.exe cold_$edit.map "$here"
+done
+rm -r "$work"
