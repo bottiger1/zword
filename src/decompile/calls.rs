@@ -1276,8 +1276,9 @@ pub(crate) enum SignOp {
 /// alone (`0x80000000` for a float, `0x8000000000000000` for a double), and
 /// ANDPS with one whose low lane is every other bit (`0x7fffffff`,
 /// `0x7fffffffffffffff`). The mask is a constant or a load of a read-only
-/// section (`Function::read_only`); its other lanes do not matter to the
-/// low lane. Gives the operation, the operand and the lane.
+/// section (`Function::read_only`), of the whole register or of the lane
+/// alone; its other lanes do not matter to the low lane. Gives the
+/// operation, the operand and the lane.
 pub(crate) fn sign_idiom(function: &Function, id: ValueId) -> Option<(SignOp, ValueId, FloatLane)> {
     let value = function.value(id);
     if value.class != Class::Int || value.bits != 128 {
@@ -1286,10 +1287,15 @@ pub(crate) fn sign_idiom(function: &Function, id: ValueId) -> Option<(SignOp, Va
     let Op::Bin(op @ (BinaryOp::Xor | BinaryOp::And), a, b) = value.op else {
         return None;
     };
-    let mask_of = |operand: ValueId| match function.value(operand).op {
+    let known = |operand: ValueId| match function.value(operand).op {
         Op::Const(constant) => Some(constant.get()),
         Op::Load { .. } => function.read_only.get(&operand).copied(),
         _ => None,
+    };
+    let mask_of = |operand: ValueId| match function.value(operand).op {
+        // A scalar load of the mask (MOVSS, MOVSD): zeros above it.
+        Op::Ext { signed: false, v } => known(v),
+        _ => known(operand),
     };
     let (operand, mask) = match mask_of(b) {
         Some(mask) => (a, mask),
