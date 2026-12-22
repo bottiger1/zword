@@ -1,0 +1,2 @@
+V1 { global: vers; local: *; };
+V2 { global: vers; } V1;

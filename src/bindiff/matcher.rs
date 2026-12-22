@@ -355,7 +355,9 @@ struct CopiedImport<'a> {
     /// Whether the other build has an entry of the name looked up as this
     /// one is (see [`looked_up_alike`]).
     proven: bool,
-    /// Whether the other build has an entry of the name at this version.
+    /// Whether the other build has an entry of the name at this version,
+    /// and, where either build copies the name at two versions, at this
+    /// address: `x@V1` and `x@V2` may have changed places.
     same_version: bool,
 }
 
@@ -396,6 +398,18 @@ fn copied_imports<'a>(features: &'a Features, other: &Features) -> BTreeMap<u64,
         .iter()
         .map(|row| (row.2.as_str(), row.3.as_str()))
         .collect();
+    let several = |features: &Features, name: &str| {
+        let mut entries = features.header.copied_imports.iter();
+        let first = entries.find(|row| row.2 == name);
+        first.is_some_and(|first| entries.any(|row| row.2 == name && row.3 != first.3))
+    };
+    let moved = |address: u64, name: &str, version: &str| {
+        !other
+            .header
+            .copied_imports
+            .iter()
+            .any(|row| row.0 == address && row.2 == name && row.3 == version)
+    };
     let mut places = BTreeMap::new();
     for (address, size, name, version) in &features.header.copied_imports {
         let name = name.as_str();
@@ -410,7 +424,9 @@ fn copied_imports<'a>(features: &'a Features, other: &Features) -> BTreeMap<u64,
             name,
             version,
             proven: looked_up_alike(version, *theirs),
-            same_version: other_entries.contains(&(name, version.as_str())),
+            same_version: other_entries.contains(&(name, version.as_str()))
+                && !(moved(*address, name, version)
+                    && (several(features, name) || several(other, name))),
         });
     }
     places

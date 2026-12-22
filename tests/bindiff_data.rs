@@ -1438,6 +1438,84 @@ fn an_address_outside_a_copied_variable_is_not_proven_when_its_version_changed()
 }
 
 #[test]
+fn no_constant_folded_into_a_copied_variable_makes_its_address_proven() {
+    // The displacement or immediate of each f_ function is the address of a
+    // copied variable less a constant: negative, zero, small enough for one
+    // byte, as small as a field's offset, or below any address. The builds
+    // hold the same numbers, so only the version of the copy differs.
+    let folded = [
+        "f_negative",
+        "f_0xc620",
+        "f_0x100",
+        "f_0x10",
+        "f_0",
+        "f_minus_0x10",
+        "f_0_taken",
+        "f_0x40_taken",
+        "f_field_0x90",
+        "f_field_0x10",
+        "f_field_minus_0x90",
+        "f_store",
+        "f_taken",
+        "f_call",
+        "f_added",
+        "f_compared",
+    ];
+    // Small numbers, near fields and the function's own frame are not such
+    // addresses.
+    let own = [
+        "k_small",
+        "k_minus_one",
+        "k_scaled",
+        "k_frame",
+        "k_frame_pointer",
+    ];
+    for (one, two) in [("v1", "v2"), ("n", "v1"), ("v1", "n"), ("n", "v2")] {
+        let found = statuses(&format!("imp_fold_{one}"), &format!("imp_fold_{two}"));
+        for name in folded {
+            assert!(
+                matches!(found.get(name), Some(&("same_code" | "changed"))),
+                "{one} {two} {name}: {found:?}"
+            );
+        }
+        for name in own {
+            assert_eq!(
+                found.get(name),
+                Some(&"identical"),
+                "{one} {two} {name}: {found:?}"
+            );
+        }
+    }
+    // The same versions, or none, on both sides prove what they did.
+    for build in ["n", "v1", "v2"] {
+        let found = statuses(&format!("imp_fold_{build}"), &format!("imp_fold_{build}"));
+        for name in ["f_negative", "f_0", "f_field_0x90", "f_added", "k_small"] {
+            assert_eq!(
+                found.get(name),
+                Some(&"identical"),
+                "{build} {name}: {found:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn two_versions_of_a_copied_variable_that_changed_places_are_told_apart() {
+    // Each program copies vers@V1 and vers@V2; t_far reads one of them in a,
+    // the other in b, through the same number.
+    let found = statuses("imp_two_a", "imp_two_b");
+    for name in ["t_far", "t_near"] {
+        assert!(
+            matches!(found.get(name), Some(&("same_code" | "changed"))),
+            "{name}: {found:?}"
+        );
+    }
+    assert_eq!(found.get("k_none"), Some(&"identical"), "{found:?}");
+    let found = statuses("imp_two_a", "imp_two_a");
+    assert_eq!(found.get("t_far"), Some(&"identical"), "{found:?}");
+}
+
+#[test]
 fn copies_a_version_reorders_leave_their_readers_unproven_not_changed() {
     // GNU ld orders the copies by a hash of their names, the version
     // included. Each function reads one array, from its start, from its

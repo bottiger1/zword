@@ -105,9 +105,9 @@ pub(crate) mod flag {
     /// The binary's instruction or reference bound was reached before
     /// this function.
     pub const SKIPPED: u32 = 32;
-    /// The function holds a number that may be an address outside the
-    /// image, moved there from a variable the loader copies into it (see
-    /// [`super::Layout::may_leave_a_copy`]).
+    /// The function holds a number that may be the address of a variable
+    /// the loader copies into the image with a constant folded into it (see
+    /// [`super::Layout::folded_immediate`]).
     pub const FAR_FROM_COPY: u32 = 64;
 }
 
@@ -657,14 +657,76 @@ impl Layout {
                 .any(|(address, size)| value.checked_sub(*address) == Some(*size))
     }
 
-    /// Whether `value`, taken for a number, may be an address in one of the
-    /// copies less a constant of any size (`table[c - 1000]`): an image
-    /// with a fixed base holds it in 32 bits, and nothing tells it from a
-    /// number.
-    fn may_leave_a_copy(&self, value: u64) -> bool {
-        self.immediates_can_be_addresses
-            && !self.copies.is_empty()
-            && (LOWEST_ADDRESS..1 << 31).contains(&value)
+    /// Whether the image has a fixed base and copies variables of other
+    /// modules: its code then holds the address of a copy, with any
+    /// constant folded into it, as a plain number.
+    fn copies_at_fixed_addresses(&self) -> bool {
+        self.immediates_can_be_addresses && !self.copies.is_empty()
+    }
+
+    /// Whether an immediate that names no place may be the address of a
+    /// copy with a constant folded into it (`table[c - 2000000]`). The
+    /// constant has no bound, so the sum may be any number, a small or a
+    /// negative one too; what the field can hold and how the instruction
+    /// uses it decide:
+    ///
+    /// - A relocation takes four bytes or eight, never one or two.
+    /// - What is added to or compared with a 64-bit register, or fills all
+    ///   64 bits of one, may be such an address at any value. RSP moves by
+    ///   the size of the frame.
+    /// - 32 bits hold it zero-extended, within [`Self::folded_in_32_bits`].
+    /// - Stored or moved whole, it has no register added to it, so it is
+    ///   the address of a place in the object, or a step beside it. One
+    ///   byte's numbers around zero, which programs store all the time, are
+    ///   not taken for one.
+    fn folded_immediate(&self, instruction: &Instruction, kind: OpKind, value: u64) -> bool {
+        if !self.copies_at_fixed_addresses() {
+            return false;
+        }
+        let register =
+            (instruction.op0_kind() == OpKind::Register).then(|| instruction.op0_register());
+        match kind {
+            OpKind::Immediate64 => true,
+            OpKind::Immediate32to64 => match instruction.mnemonic() {
+                // Compilers move a number that is not negative to a
+                // register in the 32-bit form.
+                Mnemonic::Mov | Mnemonic::Push => {
+                    let lowest = i64::from(i8::MIN);
+                    let end = if register.is_some() { 0 } else { 1 << 7 };
+                    !(lowest..end).contains(&(value as i64))
+                }
+                _ => register != Some(Register::RSP),
+            },
+            OpKind::Immediate32 => self.folded_in_32_bits(value),
+            _ => false,
+        }
+    }
+
+    /// Whether a 32-bit operand or result may be such an address: compilers
+    /// fold no more into one than the 64 KiB below an object and the 16 MiB
+    /// past it, for it to stay the low half of an address.
+    fn folded_in_32_bits(&self, value: u64) -> bool {
+        self.copies.iter().any(|(address, size)| {
+            let lowest = address.saturating_sub(64 << 10).min(LOWEST_ADDRESS);
+            let end = address.saturating_add(*size).saturating_add(16 << 20);
+            (lowest..end.max(1 << 31)).contains(&value)
+        })
+    }
+
+    /// Whether a memory operand's displacement that names no place may be
+    /// such an address (see [`Self::folded_immediate`]): any four-byte one
+    /// may, whatever its value, but one added to RSP, or to a segment's
+    /// base. For RBP see [`FramePointer`]. (Four bytes also hold a field far
+    /// into a structure, and the zero of `lea rax, [rdi * 8]`: nothing tells
+    /// them apart.) A `lea` of 32 bits is arithmetic on numbers.
+    fn folded_displacement(&self, instruction: &Instruction) -> bool {
+        self.copies_at_fixed_addresses()
+            && instruction.memory_displ_size() >= 4
+            && instruction.segment_prefix() == Register::None
+            && instruction.memory_base() != Register::RSP
+            && (instruction.mnemonic() != Mnemonic::Lea
+                || instruction.op0_register().size() == 8
+                || self.folded_in_32_bits(instruction.memory_displacement64()))
     }
 
     /// Whether `value` lies between two segments of an image with no
@@ -1297,6 +1359,67 @@ fn operand_is_first_immediate(instruction: &Instruction, operand: u32) -> bool {
     })
 }
 
+/// Whether RBP is the frame pointer wherever a body uses it as a base:
+/// every write to it sets it from RSP or restores the caller's.
+struct FramePointer {
+    /// Some instruction sets it from RSP.
+    set: bool,
+    /// Some instruction writes anything else to it.
+    other: bool,
+    info: iced_x86::InstructionInfoFactory,
+}
+
+impl FramePointer {
+    fn new() -> Self {
+        Self {
+            set: false,
+            other: false,
+            info: iced_x86::InstructionInfoFactory::new(),
+        }
+    }
+
+    fn holds(&self) -> bool {
+        self.set && !self.other
+    }
+
+    fn see(&mut self, instruction: &Instruction) {
+        let from_stack = match instruction.mnemonic() {
+            Mnemonic::Pop | Mnemonic::Leave => return,
+            Mnemonic::Mov => {
+                instruction.op1_kind() == OpKind::Register
+                    && instruction.op1_register() == Register::RSP
+            }
+            Mnemonic::Lea => {
+                instruction.memory_base() == Register::RSP
+                    && instruction.memory_index() == Register::None
+            }
+            _ => false,
+        };
+        if from_stack
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op0_register() == Register::RBP
+        {
+            self.set = true;
+        } else {
+            self.other |= self
+                .info
+                .info(instruction)
+                .used_registers()
+                .iter()
+                .any(|used| {
+                    used.register().full_register() == Register::RBP
+                        && !matches!(
+                            used.access(),
+                            iced_x86::OpAccess::None
+                                | iced_x86::OpAccess::Read
+                                | iced_x86::OpAccess::CondRead
+                                | iced_x86::OpAccess::NoMemAccess
+                        )
+                });
+        }
+    }
+}
+
 fn x86_absolute_memory(instruction: &Instruction) -> bool {
     instruction.memory_base() == Register::None
         && instruction.memory_index() == Register::None
@@ -1333,6 +1456,10 @@ fn decode_x86(
     // The first table indexed from the image base inside the extent: code
     // ends before it when nothing branches past it.
     let mut inline_table = u64::MAX;
+    // An address based on RBP may be a copied variable's unless RBP is the
+    // frame pointer, which only the whole body says.
+    let mut frame = layout.copies_at_fixed_addresses().then(FramePointer::new);
+    let mut from_rbp = false;
     while decoder.can_decode() {
         if decoder.ip() >= inline_table && after_stop && furthest < inline_table {
             break;
@@ -1362,6 +1489,9 @@ fn decode_x86(
             || (after_stop && instruction.code() == Code::Int3)
         {
             continue;
+        }
+        if let Some(frame) = &mut frame {
+            frame.see(&instruction);
         }
         let mut strict = Hash::new(b'x');
         let mut loose = Hash::new(b'l');
@@ -1462,7 +1592,7 @@ fn decode_x86(
                         strict.byte(4);
                         decoded.reference(RefKind::Data, value);
                     } else {
-                        if wide && layout.may_leave_a_copy(value) {
+                        if layout.folded_immediate(&instruction, kind, value) {
                             decoded.flags |= flag::FAR_FROM_COPY;
                         }
                         strict.byte(5);
@@ -1577,11 +1707,12 @@ fn decode_x86(
                             }
                         }
                         None => {
-                            if instruction.memory_displ_size() >= 4
-                                && instruction.segment_prefix() == Register::None
-                                && layout.may_leave_a_copy(displacement)
-                            {
-                                decoded.flags |= flag::FAR_FROM_COPY;
+                            if layout.folded_displacement(&instruction) {
+                                if instruction.memory_base() == Register::RBP {
+                                    from_rbp = true;
+                                } else {
+                                    decoded.flags |= flag::FAR_FROM_COPY;
+                                }
                             }
                             strict.byte(0);
                             strict.u64(displacement);
@@ -1711,6 +1842,9 @@ fn decode_x86(
         if !known && ends_unknown_extent(flow, decoder.ip(), furthest) {
             break;
         }
+    }
+    if from_rbp && !frame.is_some_and(|frame| frame.holds()) {
+        decoded.flags |= flag::FAR_FROM_COPY;
     }
 }
 

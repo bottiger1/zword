@@ -440,7 +440,8 @@ gcc $FI -fno-plt -shared -Wl,--build-id=none -Wl,-Bsymbolic -Wl,--no-relax -o ow
 # same library's variables and a function's address in a program with a
 # fixed base, stripped too, where ld.bfd names no copied variable.
 # imp_end.c and imp_many.c: programs that copy the variables of
-# imp_end_lib.c, linked with the same three libraries.
+# imp_end_lib.c, linked with the same three libraries. imp_fold.c: the same
+# for imp_fold_lib.c. imp_two.c: two versions of one variable.
 mkdir -p /tmp/impv
 for v in n v1 v2 d; do
   map=; [ $v = v1 ] || [ $v = v2 ] && map=-Wl,--version-script=imp_ver_$v.map
@@ -459,7 +460,18 @@ for v in n v1 v2; do
   gcc $FI -fno-pic -no-pie -fuse-ld=gold -Wl,--build-id=none -o imp_end_$v imp_end.c -L/tmp/impv -limpe
   gcc $FI -fno-pic -no-pie -Wl,--build-id=none -o imp_many_exe_$v imp_many.c -L/tmp/impv -limpe
   gcc $FI -fPIE -pie -Wl,--build-id=none -o imp_many_pie_$v imp_many.c -L/tmp/impv -limpe
+  # Linked twice: the constants of imp_fold.c take the addresses the first
+  # link gives the copies.
+  gcc $FI -shared -Wl,--build-id=none -Wl,-soname,libimpf.so $map -o /tmp/impv/libimpf.so imp_fold_lib.c
+  at=0; bytes=0
+  for pass in 1 2; do
+    gcc $FI -fno-pic -no-pie -fuse-ld=gold -fno-stack-clash-protection -Wl,--build-id=none -DAT=$at -DBYTES=$bytes -o imp_fold_$v imp_fold.c -L/tmp/impv -limpf
+    at=0x$(nm imp_fold_$v | sed -n 's/ . e_table.*//p'); bytes=0x$(nm imp_fold_$v | sed -n 's/ . e_bytes.*//p')
+  done
 done
+gcc $FI -shared -Wl,--build-id=none -Wl,-soname,libimp2.so -Wl,--version-script=imp_two.map -o /tmp/impv/libimp2.so imp_two_lib.c
+gcc $FI -fno-pic -no-pie -fuse-ld=gold -Wl,--build-id=none -o imp_two_a imp_two.c -L/tmp/impv -limp2
+gcc $FI -fno-pic -no-pie -fuse-ld=gold -Wl,--build-id=none -DEDIT -o imp_two_b imp_two.c -L/tmp/impv -limp2
 rm -rf /tmp/impv
 # own_read.c, own_read_def.c: every form of a read of such a slot: cmp,
 # movq, movhps, push, and, sub, a 4-byte mov (o2), and add, vmovddup, vmovq,
