@@ -11,13 +11,13 @@ use crate::decompile::hir::{Function, IssueKind};
 use crate::decompile::pipeline::{GraphSideInfo, Output, SsaDocument, native};
 use crate::decompile::profile::{self, SemanticProfile};
 use crate::decompile::ssa_build::BuildOptions;
-use crate::ir::lift_function_for_schema;
+use crate::ir::{FunctionIr, lift_function_for_schema};
 
 const ENTRY: u64 = 0x40_1000;
 
 /// An ELF x86-64 graph: blocks of instruction bytes laid out one after
 /// another from `ENTRY`, each with the indexes of its successor blocks.
-fn graph(blocks: &[(&[&[u8]], &[usize])]) -> FunctionGraph {
+pub(crate) fn graph(blocks: &[(&[&[u8]], &[usize])]) -> FunctionGraph {
     let mut graph = crate::decompile::macho_cleanup::tests::fixture();
     graph.architecture = "x86_64".to_owned();
     graph.format = "elf".to_owned();
@@ -64,12 +64,14 @@ fn graph(blocks: &[(&[&[u8]], &[usize])]) -> FunctionGraph {
     graph
 }
 
-struct Run {
-    output: Output,
+pub(crate) struct Run {
+    pub(crate) output: Output,
+    pub(crate) ir: FunctionIr,
+    ir_schema: u32,
 }
 
 impl Run {
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         self.output.decompilation.text()
     }
 
@@ -95,9 +97,15 @@ impl Run {
 }
 
 fn run(graph: &FunctionGraph) -> Run {
+    let run = run_graph(graph);
+    assert!(run.ir_schema >= crate::ir::X87_IR_SCHEMA_VERSION);
+    run
+}
+
+/// Decompile a graph with the profile that fits its instructions.
+pub(crate) fn run_graph(graph: &FunctionGraph) -> Run {
     let selected: &'static SemanticProfile =
         profile::for_graph(profile::before_inferred_types(), graph);
-    assert!(selected.ir_schema >= crate::ir::X87_IR_SCHEMA_VERSION);
     let options = BuildOptions {
         call_results: true,
         ..BuildOptions::default()
@@ -105,7 +113,9 @@ fn run(graph: &FunctionGraph) -> Run {
     let ir = lift_function_for_schema(graph, selected.ir_schema);
     let side = GraphSideInfo::for_semantics(graph, selected, &NoCallees);
     Run {
-        output: native(ir, side, selected, &options, &NoCallees),
+        output: native(ir.clone(), side, selected, &options, &NoCallees),
+        ir,
+        ir_schema: selected.ir_schema,
     }
 }
 

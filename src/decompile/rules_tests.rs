@@ -1511,12 +1511,349 @@ fn division_cases() -> Vec<Case> {
             let product = s.bin(BinaryOp::Multiply, q, ten, 32);
             Some(s.bin(BinaryOp::Subtract, x, product, 32))
         }),
+        // cdq; sub eax, edx; sar eax, 1
+        at(
+            BOTH,
+            SIGNED_POWER_DIVISION,
+            "x / 2 (sign subtracted)",
+            |s, bits| {
+                let x = s.int(bits);
+                let top = s.k(u128::from(bits - 1), bits);
+                let sign = s.bin(BinaryOp::ShiftArithmeticRight, x, top, bits);
+                let sum = s.bin(BinaryOp::Subtract, x, sign, bits);
+                let one = s.k(1, bits);
+                Some(s.bin(BinaryOp::ShiftArithmeticRight, sum, one, bits))
+            },
+        ),
+        // The dividend of a remainder is itself a sum with a constant.
+        at(
+            WIDE,
+            CONSTANT_REMAINDER,
+            "(y + 1) - ((y + 1) / 10) * 10",
+            |s, bits| {
+                let y = s.int(bits);
+                let one = s.k(1, 32);
+                let x = s.bin(BinaryOp::Add, y, one, 32);
+                let q = high(s, x, 0xcccc_cccd, 35);
+                let ten = s.k(10, 32);
+                let product = s.bin(BinaryOp::Multiply, q, ten, 32);
+                Some(s.bin(BinaryOp::Subtract, x, product, 32))
+            },
+        ),
+        // The quotient's double taken from the multiple before its shift:
+        // x - ((t & -2) + (t >> 1)) with t = x * m >> 32.
+        at(
+            WIDE,
+            CONSTANT_REMAINDER,
+            "x - ((t & -2) + t / 2)",
+            |s, bits| {
+                let x = s.int(bits);
+                let t = high(s, x, 0xaaaa_aaab, 32);
+                let one = s.k(1, 32);
+                let q = s.bin(BinaryOp::ShiftRight, t, one, 32);
+                let clear = s.k(0xffff_fffe, 32);
+                let double = s.bin(BinaryOp::And, t, clear, 32);
+                let triple = s.bin(BinaryOp::Add, double, q, 32);
+                Some(s.bin(BinaryOp::Subtract, x, triple, 32))
+            },
+        ),
+        at(
+            BOTH,
+            SIGNED_POWER_REMAINDER,
+            "x % 8 (biased, masked)",
+            |s, bits| {
+                let x = s.int(bits);
+                let bias = bias(s, x, bits, 3);
+                let sum = s.bin(BinaryOp::Add, x, bias, bits);
+                let seven = s.k(7, bits);
+                let low = s.bin(BinaryOp::And, sum, seven, bits);
+                Some(s.bin(BinaryOp::Subtract, low, bias, bits))
+            },
+        ),
+        at(
+            BOTH,
+            SIGNED_POWER_REMAINDER,
+            "x % 8 (rounded towards zero)",
+            |s, bits| {
+                let x = s.int(bits);
+                let bias = bias(s, x, bits, 3);
+                let sum = s.bin(BinaryOp::Add, x, bias, bits);
+                let clear = s.k(low_mask(bits) - 7, bits);
+                let whole = s.bin(BinaryOp::And, sum, clear, bits);
+                Some(s.bin(BinaryOp::Subtract, x, whole, bits))
+            },
+        ),
+        // cqo; and eax, 1; xor rax, rdx; sub rax, rdx
+        at(
+            BOTH,
+            SIGNED_POWER_REMAINDER,
+            "x % 2 (parity with the sign)",
+            |s, bits| {
+                let x = s.int(bits);
+                let top = s.k(u128::from(bits - 1), bits);
+                let sign = s.bin(BinaryOp::ShiftArithmeticRight, x, top, bits);
+                let one = s.k(1, bits);
+                let parity = s.bin(BinaryOp::And, x, one, bits);
+                let flipped = s.bin(BinaryOp::Xor, parity, sign, bits);
+                Some(s.bin(BinaryOp::Subtract, flipped, sign, bits))
+            },
+        ),
+        // The same at a width the mask was computed below: the low half of
+        // a 64-bit dividend's sign.
+        at(
+            &[64],
+            SIGNED_POWER_REMAINDER,
+            "x % 4 (64-bit, masked at 32)",
+            |s, _| {
+                let x = s.int(64);
+                let top = s.k(63, 64);
+                let sign = s.bin(BinaryOp::ShiftArithmeticRight, x, top, 64);
+                let half = s.op(Op::Extract { lo: 0, v: sign }, 32);
+                let three = s.k(3, 32);
+                let bias = s.bin(BinaryOp::And, half, three, 32);
+                let bias = s.op(
+                    Op::Ext {
+                        signed: false,
+                        v: bias,
+                    },
+                    64,
+                );
+                let sum = s.bin(BinaryOp::Add, x, bias, 64);
+                let cut = s.op(Op::Extract { lo: 0, v: sum }, 32);
+                let low = s.bin(BinaryOp::And, cut, three, 32);
+                let low = s.op(
+                    Op::Ext {
+                        signed: false,
+                        v: low,
+                    },
+                    64,
+                );
+                Some(s.bin(BinaryOp::Subtract, low, bias, 64))
+            },
+        ),
     ]
+}
+
+/// `2^k - 1` for a negative `x` and 0 otherwise.
+fn bias(s: &mut Sketch, x: ValueId, bits: u16, k: u16) -> ValueId {
+    let top = s.k(u128::from(bits - 1), bits);
+    let sign = s.bin(BinaryOp::ShiftArithmeticRight, x, top, bits);
+    let down = s.k(u128::from(bits - k), bits);
+    s.bin(BinaryOp::ShiftRight, sign, down, bits)
+}
+
+/// Constant multiples as `lea`, shifts and `imul` compute them, with every
+/// factor and count drawn like an input, and the lifter's sign extension.
+fn integer_cases() -> Vec<Case> {
+    const WIDE: &[u16] = &[32, 64];
+    let wide = |rule,
+                name: &str,
+                constants,
+                build: fn(&mut Sketch, u16, &[u128]) -> Option<ValueId>| Case {
+        widths: WIDE,
+        ..case(rule, name, constants, build)
+    };
+    fn times(s: &mut Sketch, x: ValueId, by: u128, bits: u16) -> ValueId {
+        let by = s.k(by, bits);
+        s.bin(BinaryOp::Multiply, x, by, bits)
+    }
+    // The count bits a shift of the width reads.
+    fn read(bits: u16) -> u128 {
+        if bits == 64 { 0x3f } else { 0x1f }
+    }
+    let mut shifts = Vec::new();
+    for op in SHIFTS.into_iter().filter(|&op| is_x86_shift(op)) {
+        shifts.push(case(
+            X86_SHIFT_COUNT,
+            format!("{op:?} by a masked count"),
+            1,
+            move |s, bits, c| {
+                let mask = c[0] & 0xff | read(bits);
+                (mask != 0xff).then(|| {
+                    let (x, y) = (s.int(bits), s.int(8));
+                    let mask = s.k(mask, 8);
+                    let count = s.bin(BinaryOp::And, y, mask, 8);
+                    s.bin(op, x, count, bits)
+                })
+            },
+        ));
+        shifts.push(case(
+            X86_SHIFT_COUNT,
+            format!("{op:?} by the low byte of a wide masked count"),
+            0,
+            move |s, bits, _| {
+                let (x, y) = (s.int(bits), s.int(8));
+                let wide = s.op(Op::Ext { signed: true, v: y }, 32);
+                let mask = s.k(read(bits), 32);
+                let masked = s.bin(BinaryOp::And, wide, mask, 32);
+                let count = s.op(Op::Extract { lo: 0, v: masked }, 8);
+                Some(s.bin(op, x, count, bits))
+            },
+        ));
+    }
+    let mut cases = vec![
+        case(SIGN_EXTENSION, "(zext(x) ^ top) - top", 0, |s, bits, _| {
+            let x = s.int(bits);
+            let top = 1 << (bits - 1);
+            let extended = s.op(
+                Op::Ext {
+                    signed: false,
+                    v: x,
+                },
+                bits * 2,
+            );
+            let top = s.k(top, bits * 2);
+            let flipped = s.bin(BinaryOp::Xor, extended, top, bits * 2);
+            Some(s.bin(BinaryOp::Subtract, flipped, top, bits * 2))
+        }),
+        wide(CONSTANT_MULTIPLE, "x * c + x * d", 2, |s, bits, c| {
+            let x = s.int(bits);
+            if c.iter().any(|&c| c < 2) {
+                return None;
+            }
+            let (left, right) = (times(s, x, c[0], bits), times(s, x, c[1], bits));
+            Some(s.bin(BinaryOp::Add, left, right, bits))
+        }),
+        wide(CONSTANT_MULTIPLE, "x + x * d", 1, |s, bits, c| {
+            let x = s.int(bits);
+            let right = (c[0] > 1).then(|| times(s, x, c[0], bits))?;
+            Some(s.bin(BinaryOp::Add, x, right, bits))
+        }),
+        wide(CONSTANT_MULTIPLE, "x * c - x * d", 2, |s, bits, c| {
+            let x = s.int(bits);
+            if c[1] < 2 || c[0] <= c[1] {
+                return None;
+            }
+            let (left, right) = (times(s, x, c[0], bits), times(s, x, c[1], bits));
+            Some(s.bin(BinaryOp::Subtract, left, right, bits))
+        }),
+        wide(CONSTANT_MULTIPLE, "(x * c) << k", 2, |s, bits, c| {
+            let x = s.int(bits);
+            let k = c[1] % u128::from(bits);
+            if c[0] < 2 || k == 0 {
+                return None;
+            }
+            let inner = times(s, x, c[0], bits);
+            let k = s.k(k, bits);
+            Some(s.bin(BinaryOp::ShiftLeft, inner, k, bits))
+        }),
+        wide(CONSTANT_MULTIPLE, "(x << j) << k", 2, |s, bits, c| {
+            let x = s.int(bits);
+            let (j, k) = (c[0] % u128::from(bits), c[1] % u128::from(bits));
+            if j == 0 || k == 0 {
+                return None;
+            }
+            let j = s.k(j, bits);
+            let inner = s.bin(BinaryOp::ShiftLeft, x, j, bits);
+            let k = s.k(k, bits);
+            Some(s.bin(BinaryOp::ShiftLeft, inner, k, bits))
+        }),
+        // lea eax, [rax+rax*8] after mov eax, edi: the arithmetic is at the
+        // register's width, the result its low half.
+        Case {
+            widths: &[32],
+            ..case(
+                EXTRACT_CONSTANT_MULTIPLE,
+                "low half of zext(x) + zext(x) * d",
+                1,
+                |s, _, c| {
+                    let x = s.int(32);
+                    let by = c[0] & low_mask(32);
+                    (by > 1).then(|| {
+                        let x = s.op(
+                            Op::Ext {
+                                signed: false,
+                                v: x,
+                            },
+                            64,
+                        );
+                        let right = times(s, x, by, 64);
+                        let sum = s.bin(BinaryOp::Add, x, right, 64);
+                        s.op(Op::Extract { lo: 0, v: sum }, 32)
+                    })
+                },
+            )
+        },
+    ];
+    cases.extend(shifts);
+    cases
+}
+
+/// Integer patterns one constant away from an idiom keep their form.
+#[test]
+fn integer_rules_do_not_fire_one_constant_away() {
+    let zext = |s: &mut Sketch, v| s.op(Op::Ext { signed: false, v }, 32);
+    // The flipped bit is not the top bit of the extended value.
+    for (flip, less) in [(0x40, 0x40), (0x80, 0x40), (0x40, 0x80), (0x180, 0x180)] {
+        let (after, stats) = fired_on(|s| {
+            let x = s.int(8);
+            let wide = zext(s, x);
+            let (flip, less) = (s.k(flip, 32), s.k(less, 32));
+            let flipped = s.bin(BinaryOp::Xor, wide, flip, 32);
+            s.bin(BinaryOp::Subtract, flipped, less, 32)
+        });
+        assert_eq!(stats.fired(SIGN_EXTENSION), 0, "{after:?}");
+    }
+    // A mask that drops a bit the shift reads: 5 bits at 64, 4 at 32.
+    for (bits, mask) in [(64, 0x1f), (32, 0xf), (32, 0x2f), (64, 0x3e)] {
+        let (after, stats) = fired_on(|s| {
+            let (x, y) = (s.int(bits), s.int(8));
+            let mask = s.k(mask, 8);
+            let count = s.bin(BinaryOp::And, y, mask, 8);
+            s.bin(BinaryOp::X86ShiftLeft, x, count, bits)
+        });
+        assert_eq!(stats.fired(X86_SHIFT_COUNT), 0, "{after:?}");
+    }
+    // The bias of another power, a mask with a hole, and the bias of
+    // another value.
+    for (k, mask, other) in [
+        (2, 7, false),
+        (3, 3, false),
+        (3, 5, false),
+        (3, 0xf, false),
+        (3, 7, true),
+    ] {
+        for cleared in [false, true] {
+            let (after, stats) = fired_on(|s| {
+                let (x, y) = (s.int(32), s.int(32));
+                let bias = bias(s, if other { y } else { x }, 32, k);
+                let sum = s.bin(BinaryOp::Add, x, bias, 32);
+                let mask = if cleared { !mask & low_mask(32) } else { mask };
+                let mask = s.k(mask, 32);
+                let low = s.bin(BinaryOp::And, sum, mask, 32);
+                if cleared {
+                    s.bin(BinaryOp::Subtract, x, low, 32)
+                } else {
+                    s.bin(BinaryOp::Subtract, low, bias, 32)
+                }
+            });
+            assert_eq!(stats.fired(SIGNED_POWER_REMAINDER), 0, "{after:?}");
+        }
+    }
+    // `x / 2` rounds towards zero only when the whole sign is subtracted.
+    let (after, stats) = fired_on(|s| {
+        let (x, y) = (s.int(32), s.int(32));
+        let top = s.k(31, 32);
+        let sign = s.bin(BinaryOp::ShiftArithmeticRight, y, top, 32);
+        let sum = s.bin(BinaryOp::Subtract, x, sign, 32);
+        let one = s.k(1, 32);
+        s.bin(BinaryOp::ShiftArithmeticRight, sum, one, 32)
+    });
+    assert_eq!(stats.fired(SIGNED_POWER_DIVISION), 0, "{after:?}");
+    // Multiples of two values are no multiple.
+    let (after, stats) = fired_on(|s| {
+        let (x, y) = (s.int(32), s.int(32));
+        let two = s.k(2, 32);
+        let double = s.bin(BinaryOp::Multiply, y, two, 32);
+        s.bin(BinaryOp::Add, x, double, 32)
+    });
+    assert_eq!(stats.fired(CONSTANT_MULTIPLE), 0, "{after:?}");
 }
 
 fn all_cases() -> Vec<Case> {
     let mut cases = arithmetic_cases();
     cases.extend(division_cases());
+    cases.extend(integer_cases());
     cases.extend(width_cases());
     cases.extend(compare_cases());
     cases.extend(flag_cases());
@@ -1926,9 +2263,9 @@ fn every_rule_keeps_the_value_on_all_8_bit_inputs() {
         ) {
             continue;
         }
-        // The division rules exist at 32 and 64 bits only; their bounds
-        // are checked on every 16-bit value in `rules::division`. The move
-        // mask reads a 128-bit vector.
+        // The division and multiple rules exist at 32 and 64 bits only; the
+        // bounds of a division are checked on every 16-bit value in
+        // `rules::division`. The move mask reads a 128-bit vector.
         if matches!(
             rule.id,
             X86_MOVE_MASK
@@ -1936,6 +2273,9 @@ fn every_rule_keeps_the_value_on_all_8_bit_inputs() {
                 | SIGNED_CONSTANT_DIVISION
                 | SIGNED_POWER_DIVISION
                 | CONSTANT_REMAINDER
+                | SIGNED_POWER_REMAINDER
+                | CONSTANT_MULTIPLE
+                | EXTRACT_CONSTANT_MULTIPLE
         ) {
             continue;
         }

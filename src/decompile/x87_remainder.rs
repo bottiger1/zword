@@ -564,4 +564,4 @@ fn zero_flag(
 
 #[cfg(test)]
 #[path = "x87_remainder_tests.rs"]
-mod tests;
+pub(crate) mod tests;

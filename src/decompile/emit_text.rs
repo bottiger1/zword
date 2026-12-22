@@ -2523,32 +2523,63 @@ impl Printer<'_> {
         }
         // An x86 shift by a variable count shifts by the count modulo the
         // width: `x << (n & 0x3f)`, which C computes exactly for an
-        // unsigned operand of the width.
+        // unsigned operand of the width. A count that is masked below the
+        // width already prints as it is.
+        let masked = matches!(self.function.value(b).op, Op::Bin(BinaryOp::And, _, mask)
+            if self.constant(mask).is_some_and(|mask| mask < u128::from(bits)));
         if self.readable_structure
             && matches!(bits, 32 | 64)
             && count.is_none()
-            && matches!(op, BinaryOp::X86ShiftLeft | BinaryOp::X86ShiftRight)
+            && (matches!(
+                op,
+                BinaryOp::X86ShiftLeft
+                    | BinaryOp::X86ShiftRight
+                    | BinaryOp::X86ShiftArithmeticRight
+            ) || masked
+                && matches!(
+                    op,
+                    BinaryOp::ShiftLeft | BinaryOp::ShiftRight | BinaryOp::ShiftArithmeticRight
+                ))
             && self.bits(a) == bits
             && self.bits(b) == bits
         {
-            let symbol = if op == BinaryOp::X86ShiftLeft {
+            // The arithmetic shift is C's `>>` of the signed type, as above.
+            let signed = matches!(
+                op,
+                BinaryOp::ShiftArithmeticRight | BinaryOp::X86ShiftArithmeticRight
+            );
+            let symbol = if matches!(op, BinaryOp::ShiftLeft | BinaryOp::X86ShiftLeft) {
                 "<<"
             } else {
                 ">>"
             };
-            let parens = SHIFT < min;
+            let parens = !signed && SHIFT < min || signed && UNARY < min;
             if parens {
                 line.text.push('(');
             }
             // The cast makes the shifted operand unsigned of the width,
             // whatever type the text gives it.
             self.cast(line, id, &type_name(bits));
-            self.operand(line, a, UNARY);
-            let _ = write!(line.text, " {symbol} (");
-            self.operand(line, b, AND + 1);
-            let _ = write!(line.text, " & {:#x}))", bits - 1);
-            if !parens {
-                line.text.pop();
+            if signed {
+                line.text.push('(');
+                self.cast(line, id, &format!("int{bits}_t"));
+                self.signed_operand(line, a, bits);
+            } else {
+                self.operand(line, a, UNARY);
+            }
+            let _ = write!(line.text, " {symbol} ");
+            if masked {
+                self.operand(line, b, SHIFT + 1);
+            } else {
+                line.text.push('(');
+                self.operand(line, b, AND + 1);
+                let _ = write!(line.text, " & {:#x})", bits - 1);
+            }
+            if signed {
+                line.text.push(')');
+            }
+            if parens {
+                line.text.push(')');
             }
             return;
         }

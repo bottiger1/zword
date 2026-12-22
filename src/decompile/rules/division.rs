@@ -17,7 +17,7 @@ use crate::ssa::Variable;
 
 use super::super::hir::{Class, CondCode, IntrinsicDef, Op, Pred, ValueId, ValueOp, X86Cc};
 use super::super::simplify::{Action, Cx};
-use super::{effect_of, low_mask, read_arg, top_bit, x86_float_source};
+use super::{const_ext, effect_of, low_mask, read_arg, top_bit, x86_float_source};
 
 /// The low `bits` of a value, named without making a value: the value
 /// itself when it is that wide, the value it truncates or extends when that
@@ -149,7 +149,7 @@ fn same_low(cx: &mut Cx<'_>, a: Low, b: Low, bits: u16) -> bool {
 
 /// The value `v` sign-extends and its width: an extension, or the
 /// `(zext(x) ^ 2^(n-1)) - 2^(n-1)` form the lifter gives `movsx`/`movsxd`.
-fn sign_extended(cx: &mut Cx<'_>, v: ValueId) -> Option<(ValueId, u16)> {
+pub(super) fn sign_extended(cx: &mut Cx<'_>, v: ValueId) -> Option<(ValueId, u16)> {
     let bits = cx.bits(v);
     match cx.op(v) {
         Op::Ext {
@@ -188,7 +188,7 @@ fn sign_extended(cx: &mut Cx<'_>, v: ValueId) -> Option<(ValueId, u16)> {
 }
 
 /// The value a [`Low`] names, at `bits`.
-fn low_value(cx: &mut Cx<'_>, low: Low, bits: u16) -> Option<ValueId> {
+pub(super) fn low_value(cx: &mut Cx<'_>, low: Low, bits: u16) -> Option<ValueId> {
     match low {
         Low::Value(value) => Some(value),
         Low::Constant(constant) => cx.make_const(constant, bits),
@@ -651,53 +651,104 @@ pub(super) fn signed_power_division(cx: &mut Cx<'_>, v: ValueId) -> Option<Actio
     let x = match cx.op(operand) {
         Op::Bin(BinaryOp::Add, a, b) => [(a, b), (b, a)].into_iter().find_map(|(x, c)| {
             let x = low_part(cx, x, bits);
-            is_bias(cx, c, x, bits, k).then_some(x)
+            (bias_of(cx, c, bits, k) == Some(x)).then_some(x)
         })?,
+        // `x - (x >> (bits - 1))` with an arithmetic shift adds one to a
+        // negative `x` (`cdq; sub eax, edx; sar eax, 1`).
+        Op::Bin(BinaryOp::Subtract, x, sign) if k == 1 => {
+            let x = low_part(cx, x, bits);
+            (sign_mask_of(cx, sign, bits) == Some(x)).then_some(x)?
+        }
         Op::Select { c, t, f } => {
             let (negative, other) = negative_test(cx, c, bits)?;
             let (biased, plain) = if negative { (t, f) } else { (f, t) };
-            let biased = match cx.op(biased) {
-                Op::Extract { lo: 0, v } => v,
-                _ => biased,
-            };
-            let (_, x, added) = with_constant(cx, biased, &[BinaryOp::Add])?;
-            let x = low_part(cx, x, bits);
-            (added == bias && low_part(cx, plain, bits) == x && other == x).then_some(x)?
+            // Each as a value plus a constant: `x` may be such a sum, and
+            // the bias is then folded into its constant.
+            let (from, biased) = offset(cx, biased, bits);
+            let (base, added) = offset(cx, plain, bits);
+            let x = low_part(cx, plain, bits);
+            let exact = biased.wrapping_sub(added) & low_mask(bits) == bias;
+            (exact && from == base && other == x).then_some(x)?
         }
         _ => return None,
     };
     divide_by(cx, true, x, 1_u128 << k, bits, bits)
 }
 
-/// `2^k - 1` when `x` is negative and 0 otherwise.
-fn is_bias(cx: &mut Cx<'_>, v: ValueId, x: Low, bits: u16, k: u16) -> bool {
-    if cx.bits(v) != bits {
-        return false;
+/// The low `bits` of `v` as those of a value plus a constant.
+fn offset(cx: &mut Cx<'_>, v: ValueId, bits: u16) -> (Low, u128) {
+    let mut low = low_part(cx, v, bits);
+    let mut total = 0_u128;
+    for _ in 0..4 {
+        let (Low::Value(sum) | Low::Part(sum)) = low else {
+            break;
+        };
+        match with_constant(cx, sum, &[BinaryOp::Add]) {
+            Some((_, x, added)) if cx.bits(x) >= bits => {
+                low = low_part(cx, x, bits);
+                total = total.wrapping_add(added) & low_mask(bits);
+            }
+            _ => break,
+        }
     }
-    let sign = |cx: &mut Cx<'_>, v: ValueId| {
-        with_constant(
-            cx,
-            v,
-            &[
-                BinaryOp::ShiftArithmeticRight,
-                BinaryOp::X86ShiftArithmeticRight,
-            ],
-        )
-        .is_some_and(|(_, y, count)| count == u128::from(bits - 1) && low_part(cx, y, bits) == x)
-    };
-    match with_constant(
+    (low, total)
+}
+
+/// The signed `x` whose sign fills `v`: `x >> (bits - 1)`, arithmetic.
+pub(super) fn sign_mask_of(cx: &mut Cx<'_>, v: ValueId, bits: u16) -> Option<Low> {
+    let (_, x, count) = with_constant(
         cx,
         v,
-        &[BinaryOp::ShiftRight, BinaryOp::X86ShiftRight, BinaryOp::And],
-    ) {
-        // The sign bit (k == 1), or the all-ones sign shifted down.
-        Some((op, y, count)) if is_shift_right(op) => {
-            (k == 1 && count == u128::from(bits - 1) && low_part(cx, y, bits) == x)
-                || (count == u128::from(bits - k) && sign(cx, y))
-        }
-        Some((BinaryOp::And, y, mask)) => mask == (1_u128 << k) - 1 && sign(cx, y),
-        _ => false,
+        &[
+            BinaryOp::ShiftArithmeticRight,
+            BinaryOp::X86ShiftArithmeticRight,
+        ],
+    )?;
+    (cx.bits(v) == bits && count == u128::from(bits - 1)).then(|| low_part(cx, x, bits))
+}
+
+/// The signed `bits`-bit `x` for which `v` is `2^k - 1` when it is negative
+/// and 0 otherwise: the sign shifted down or masked, at any width, or taken
+/// from the low bits of the sign.
+pub(super) fn bias_of(cx: &mut Cx<'_>, v: ValueId, bits: u16, k: u16) -> Option<Low> {
+    let mut v = v;
+    if let Op::Ext {
+        signed: false,
+        v: inner,
+    } = cx.op(v)
+    {
+        v = inner;
     }
+    let shifts = [BinaryOp::ShiftRight, BinaryOp::X86ShiftRight];
+    if let Some((_, y, count)) = with_constant(cx, v, &shifts) {
+        // The sign bit (k == 1), or the all-ones sign shifted down.
+        (cx.bits(v) == bits && count == u128::from(bits - k)).then_some(())?;
+        if let Some(x) = sign_mask_of(cx, y, bits) {
+            return Some(x);
+        }
+        return (k == 1).then(|| low_part(cx, y, bits));
+    }
+    let (_, mut y, mask) = with_constant(cx, v, &[BinaryOp::And])?;
+    (mask == (1_u128 << k) - 1).then_some(())?;
+    // Every bit the mask keeps is a copy of the sign.
+    for _ in 0..4 {
+        y = match cx.op(y) {
+            Op::Extract { lo: 0, v: inner } if cx.bits(y) >= k => inner,
+            Op::Ext { v: inner, .. } if cx.bits(inner) >= k => inner,
+            _ => break,
+        };
+    }
+    sign_mask_of(cx, y, bits)
+}
+
+/// The rewrite to the signed remainder of the `bits`-bit `x` by `d`.
+pub(super) fn remainder_by(cx: &mut Cx<'_>, x: Low, d: u128, bits: u16) -> Option<Action> {
+    if matches!(x, Low::Constant(_)) {
+        return None;
+    }
+    let dividend = low_value(cx, x, bits)?;
+    let divisor = cx.make_const(d, bits)?;
+    divide(cx, true, true, dividend, divisor, bits, bits)
 }
 
 /// A 1-bit test of the sign of a `bits`-bit value against 0: whether it
@@ -818,6 +869,21 @@ fn linear(
     }
 }
 
+/// The dividend and divisor of the unsigned quotient by a constant that
+/// `v` is `2^k` times, computed as a multiple with its low `k` bits cleared,
+/// and `k`.
+fn cleared_quotient(cx: &mut Cx<'_>, v: ValueId, bits: u16) -> Option<(Low, u128, u32)> {
+    let (_, t, clear) = with_constant(cx, v, &[BinaryOp::And])?;
+    let low = !clear & low_mask(cx.bits(v));
+    (low != 0 && (low + 1).is_power_of_two()).then_some(())?;
+    let k = (low + 1).trailing_zeros();
+    let mut scaled = unsigned_scaled(cx, t, 6)?;
+    scaled.shift += k;
+    let d = unsigned_divisor(scaled.m, scaled.shift, scaled.range())?;
+    let d = d.checked_mul(1_u128 << scaled.pre)?;
+    (scaled.bits == bits && d >= 2 && d >> bits == 0).then_some((scaled.x, d, k))
+}
+
 /// `x - (x / d) * d` (in any arrangement of additions and constant
 /// multiples) as `x % d`, for a quotient already rewritten to `/`.
 pub(super) fn constant_remainder(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
@@ -828,25 +894,61 @@ pub(super) fn constant_remainder(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> 
     matches!(bits, 32 | 64).then_some(())?;
     let mut terms = Vec::new();
     linear(cx, v, bits, 1, 8, &mut terms)?;
-    terms.retain(|(_, coefficient)| *coefficient != 0);
-    let [first, second] = terms[..] else {
-        return None;
-    };
     let mask = low_mask(bits);
-    for ((x, one), (q, minus_d)) in [(first, second), (second, first)] {
+    // `t & -2^k` is `(t >> k) << k`: `2^k` times a quotient `t >> k` that
+    // is another term.
+    for index in 0..terms.len() {
+        let (Low::Value(cleared) | Low::Part(cleared), factor) = terms[index] else {
+            continue;
+        };
+        if factor == 0 {
+            continue;
+        }
+        let Some((x, d, k)) = cleared_quotient(cx, cleared, bits) else {
+            continue;
+        };
+        let quotient = (0..terms.len()).find(|&other| {
+            let (Low::Value(q) | Low::Part(q)) = terms[other].0 else {
+                return false;
+            };
+            other != index && quotient_of(cx, q, bits) == Some((false, x, d))
+        });
+        if let Some(quotient) = quotient {
+            let added = factor.wrapping_shl(k) & mask;
+            terms[quotient].1 = terms[quotient].1.wrapping_add(added) & mask;
+            terms[index].1 = 0;
+        }
+    }
+    terms.retain(|(_, coefficient)| *coefficient != 0);
+    for index in 0..terms.len() {
+        let (q, minus_d) = terms[index];
         let (Low::Value(q) | Low::Part(q)) = q else {
             continue;
         };
-        if one != 1 {
-            continue;
-        }
         let Some((signed, dividend, d)) = quotient_of(cx, q, bits) else {
             continue;
         };
-        if d == 0 || d.wrapping_neg() & mask != minus_d || dividend != x {
+        if d == 0 || d.wrapping_neg() & mask != minus_d {
             continue;
         }
-        let dividend = low_value(cx, x, bits)?;
+        // What is left is the dividend: the value itself, or the terms of
+        // a sum (`(y + 1) - ((y + 1) / d) * d`).
+        let mut rest = terms.clone();
+        rest.remove(index);
+        if rest[..] != [(dividend, 1)] {
+            let (Low::Value(x) | Low::Part(x)) = dividend else {
+                continue;
+            };
+            let mut parts = Vec::new();
+            if linear(cx, x, bits, 1, 8, &mut parts).is_none() {
+                continue;
+            }
+            parts.retain(|(_, coefficient)| *coefficient != 0);
+            if parts.len() != rest.len() || !parts.iter().all(|part| rest.contains(part)) {
+                continue;
+            }
+        }
+        let dividend = low_value(cx, dividend, bits)?;
         let divisor = cx.make_const(d, bits)?;
         return divide(cx, signed, true, dividend, divisor, bits, bits);
     }
@@ -877,6 +979,23 @@ fn quotient_of(cx: &mut Cx<'_>, v: ValueId, bits: u16) -> Option<(bool, Low, u12
     }
     let (x, d) = signed_quotient(cx, v)?;
     (cx.bits(v) == bits).then_some((true, x, d))
+}
+
+/// The 64-bit product of two 32-bit values, a constant factor on the right
+/// and extended at once: the division rules read through the product when
+/// its high half is first used.
+fn wide_product(cx: &mut Cx<'_>, a: ValueId, b: ValueId, signed: bool) -> Option<ValueId> {
+    let (a, b) = if cx.constant(a).is_some() {
+        (b, a)
+    } else {
+        (a, b)
+    };
+    let mut extend = |v: ValueId| match cx.constant(v) {
+        Some(constant) => cx.make_const(const_ext(signed, constant, 32, 64), 64),
+        None => cx.make(Op::Ext { signed, v }, 64, Class::Int),
+    };
+    let (a, b) = (extend(a)?, extend(b)?);
+    cx.make(Op::Bin(BinaryOp::Multiply, a, b), 64, Class::Int)
 }
 
 /// The low or high half of a one-operand MUL or IMUL as values: the low
@@ -923,9 +1042,7 @@ pub(super) fn x86_wide_multiply_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Act
             args: Box::new([a, b]),
         }
     } else {
-        let a = cx.make(Op::Ext { signed, v: a }, 64, Class::Int)?;
-        let b = cx.make(Op::Ext { signed, v: b }, 64, Class::Int)?;
-        let product = cx.make(Op::Bin(BinaryOp::Multiply, a, b), 64, Class::Int)?;
+        let product = wide_product(cx, a, b, signed)?;
         Op::Extract { lo: 32, v: product }
     };
     if width == bits {
@@ -990,9 +1107,7 @@ pub(super) fn x86_wide_multiply_flags(cx: &mut Cx<'_>, v: ValueId) -> Option<Act
             Class::Int,
         )?
     } else {
-        let a = cx.make(Op::Ext { signed, v: a }, 64, Class::Int)?;
-        let b = cx.make(Op::Ext { signed, v: b }, 64, Class::Int)?;
-        let product = cx.make(Op::Bin(BinaryOp::Multiply, a, b), 64, Class::Int)?;
+        let product = wide_product(cx, a, b, signed)?;
         cx.make(Op::Extract { lo: 32, v: product }, 32, Class::Int)?
     };
     let fits = if signed {

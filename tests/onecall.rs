@@ -5130,6 +5130,76 @@ fn divisions_print_as_c_operators() {
     }
 }
 
+/// `tests/fixtures/integer_idioms` (see its README): each function is one
+/// line of integer C, and prints as that line's operation with its
+/// constants, from GCC and from MSVC. The last three look like a
+/// remainder, a division and a multiple but are none.
+#[test]
+fn integer_idioms_print_as_the_source_operation() {
+    // (function, ELF, PE, what the text has, what it has not); `A` and `B`
+    // stand for the argument registers.
+    let cases = [
+        ("rem3", 0x1000_u64, 0x1080_u64, "(int32_t)A % 3)", "*"),
+        ("urem3", 0x1020, 0x1160, "(A % 3)", "*"),
+        ("urem12", 0x1040, 0x1140, "(A % 0xc)", "*"),
+        ("rem2", 0x1060, 0x1060, "(int32_t)A % 2)", "if ("),
+        ("rem4", 0x1070, 0x10a0, "(int32_t)A % 4)", "if ("),
+        ("rem8_64", 0x1090, 0x10c0, "(int64_t)A % 8)", ">>"),
+        ("half", 0x10b0, 0x1010, "(int32_t)A / 2)", ">>"),
+        (
+            "quarter_next",
+            0x10c0,
+            0x1050,
+            "(int32_t)(A + 1) / 4)",
+            ">>",
+        ),
+        ("times12", 0x10d0, 0x1110, "A * 0xc;", "<<"),
+        ("times13", 0x10e0, 0x1120, "A * 0xd;", "+"),
+        ("times100", 0x10f0, 0x1100, "A * 0x64;", "+"),
+        ("count_at", 0x1100, 0x1000, "(A + B * 0xc + 8)", "* 3"),
+        (
+            "key_at",
+            0x1110,
+            0x1030,
+            "(A + (uint64_t)(int32_t)B * 0xc)",
+            "0x80000000",
+        ),
+        (
+            "shift_right",
+            0x1120,
+            0x10f0,
+            "(int32_t)A >> (B & 0x1f)",
+            "__",
+        ),
+        ("shift_left", 0x1130, 0x10e0, "A << (B & 0x1f)", "__"),
+        ("low_bits", 0x1140, 0x1040, "A & 0x80000003", "%"),
+        ("half_down", 0x1150, 0x1020, "(int32_t)A >> 1", "/ "),
+        ("two_values", 0x1160, 0x1130, "(A + B * 4)", "* 5"),
+    ];
+    for (file, base, a, b) in [
+        ("ints.so", None, "rdi", "rsi"),
+        ("ints.dll", Some(0x1_8000_0000_u64), "rcx", "rdx"),
+    ] {
+        let bytes_of = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/integer_idioms")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-integer-idioms-{file}"), &bytes_of);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for (name, elf, pe, has, has_not) in cases {
+            let address = format!("{:#x}", base.map_or(elf, |base| base + pe));
+            let text = complete_row(&rows, file, &address);
+            let has = has.replace('A', a).replace('B', b);
+            // The `return` and what precedes it; the head names types.
+            let body = text.split_once('{').map_or(text.as_str(), |split| split.1);
+            assert!(body.contains(&has), "{file} {name}: {has}: {text}");
+            assert!(!body.contains(has_not), "{file} {name}: {has_not}: {text}");
+        }
+    }
+}
+
 /// `tests/fixtures/inline_mem` (see its README): `rep stos` and `rep
 /// movs` with the direction flag clear print as the `memset` / `memcpy`
 /// they have the effect of; a fill whose bytes differ and a backward copy
@@ -12701,7 +12771,7 @@ fn the_readable_view_names_stack_slots_as_variables() {
         ),
         (
             "tail_through_table",
-            &["*(uint64_t*)(rsp + 0x28) = rdx + rdx;", "/* tail call */"],
+            &["*(uint64_t*)(rsp + 0x28) = rdx * 2;", "/* tail call */"],
             true,
         ),
         (

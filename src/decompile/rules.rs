@@ -28,9 +28,14 @@ use super::origin::RuleId;
 use super::simplify::{Action, Cx};
 
 mod division;
+mod integers;
 use division::{
     constant_remainder, signed_constant_division, signed_power_division,
     unsigned_constant_division, x86_divide_value, x86_wide_multiply_flags, x86_wide_multiply_value,
+};
+use integers::{
+    constant_multiple, narrowed_constant_multiple, sign_extension, signed_power_remainder,
+    x86_shift_count,
 };
 
 /// Which operation a rule rewrites.
@@ -202,8 +207,22 @@ pub const X86_WIDE_MULTIPLY_FLAGS: RuleId = 118;
 /// The direction flag after CLD or STD as 0 or 1 (`direction_update`).
 pub const DIRECTION_UPDATE: RuleId = 119;
 
+/// The lifter's biased form of a sign extension (`rules/integers.rs`).
+pub const SIGN_EXTENSION: RuleId = 120;
+/// `x * c + x * d` and `(x * c) * d` as one constant multiple of `x`.
+pub const CONSTANT_MULTIPLE: RuleId = 121;
+/// The same in an extraction of low bits.
+pub const EXTRACT_CONSTANT_MULTIPLE: RuleId = 122;
+/// The bits of an x86 shift count the shift does not read.
+pub const X86_SHIFT_COUNT: RuleId = 123;
+/// A signed `x % 2^k` computed with the bias of a negative dividend.
+pub const SIGNED_POWER_REMAINDER: RuleId = 124;
+/// A signed `x % 2^k` computed with a branch on the sign
+/// (`remainder_branches`).
+pub const SIGNED_REMAINDER_JOIN: RuleId = 125;
+
 /// One past the largest rule identifier.
-pub const RULE_ID_LIMIT: usize = 120;
+pub const RULE_ID_LIMIT: usize = 126;
 
 macro_rules! rule {
     ($id:ident, $kind:ident, $apply:ident) => {
@@ -234,6 +253,7 @@ pub static RULES: &[Rule] = &[
     rule!(ADD_ZERO, Bin, add_zero),
     rule!(SUB_ZERO, Bin, sub_zero),
     rule!(SUB_SELF, Bin, sub_self),
+    rule!(SIGN_EXTENSION, Bin, sign_extension),
     rule!(SUB_CONSTANT, Bin, sub_constant),
     rule!(ADD_ADD_CONSTANT, Bin, add_add_constant),
     rule!(XOR_SELF, Bin, xor_self),
@@ -249,6 +269,7 @@ pub static RULES: &[Rule] = &[
     rule!(MUL_ZERO, Bin, mul_zero),
     rule!(SHIFT_ZERO_COUNT, Bin, shift_zero_count),
     rule!(X86_SHIFT_CONSTANT_COUNT, Bin, x86_shift_constant_count),
+    rule!(X86_SHIFT_COUNT, Bin, x86_shift_count),
     rule!(FOLD_NOT, Not, fold_not),
     rule!(NOT_NOT, Not, not_not),
     rule!(FOLD_NEG, Neg, fold_neg),
@@ -318,6 +339,13 @@ pub static RULES: &[Rule] = &[
     rule!(SIGNED_CONSTANT_DIVISION, Bin, signed_constant_division),
     rule!(SIGNED_POWER_DIVISION, Bin, signed_power_division),
     rule!(CONSTANT_REMAINDER, Bin, constant_remainder),
+    rule!(SIGNED_POWER_REMAINDER, Bin, signed_power_remainder),
+    rule!(CONSTANT_MULTIPLE, Bin, constant_multiple),
+    rule!(
+        EXTRACT_CONSTANT_MULTIPLE,
+        Extract,
+        narrowed_constant_multiple
+    ),
     rule!(X86_MOVE_MASK, Bin, x86_move_mask),
     rule!(X86_PACKED_LANE, Extract, x86_packed_lane, condition),
     rule!(
@@ -334,6 +362,7 @@ pub fn rule_name(id: RuleId) -> &'static str {
         SCCP_CONSTANT => "sccp_constant",
         VALUE_NUMBERING => "value_numbering",
         PHI_CYCLE => "phi_cycle",
+        SIGNED_REMAINDER_JOIN => "signed_remainder_join",
         _ => RULES
             .iter()
             .find(|rule| rule.id == id)
