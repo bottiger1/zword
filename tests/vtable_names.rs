@@ -78,28 +78,19 @@ fn stores_name_the_class_and_the_subobject() {
             "make_local",
             &["`make_local'::`2'::Inner::vftable"],
         ),
-        ("vtables_mingw.dll", "make_circle", &["Circle::vftable"]),
-        (
-            "vtables_mingw.dll",
-            "make_button",
-            &["Button::vftable", "Button::vftable_at_0x10"],
-        ),
-        (
-            "vtables_mingw.dll",
-            "make_holders",
-            &["Holder<double>::vftable", "Holder<int>::vftable"],
-        ),
-        ("vtables.so", "make_circle", &["Circle::vftable"]),
         (
             "vtables.so",
             "make_button",
             &["Button::vftable", "Button::vftable_at_0x10"],
         ),
+        ("proofs.so", "make_file", &["File::vftable"]),
         (
-            "vtables.so",
-            "make_holders",
-            &["Holder<double>::vftable", "Holder<int>::vftable"],
+            "proofs.so",
+            "make_button",
+            &["Button::vftable", "Button::vftable_at_0x10"],
         ),
+        ("proofs.so", "new_sum", &["Sum::vftable"]),
+        ("proofs.so", "make_sum", &["Sum::vftable"]),
     ] {
         let text = text(&store.0, image, function);
         assert_eq!(vtables(&text), expected, "{image} {function}:\n{text}");
@@ -110,19 +101,56 @@ fn stores_name_the_class_and_the_subobject() {
     }
 }
 
+/// What a stripped GCC image holds of these classes is what a program's own
+/// rows `{0, &typeid(T), {f, g}}` would leave as well.
+#[test]
+fn a_table_nothing_proves_keeps_its_address() {
+    let store = fixtures::Scratch::new("vtable_names_unproven");
+    for (image, function) in [
+        ("proofs.so", "make_plain"),
+        ("vtables.so", "make_circle"),
+        ("vtables.so", "make_holders"),
+        ("vtables.so", "make_hidden"),
+    ] {
+        let text = text(&store.0, image, function);
+        assert!(
+            !text.contains("vftable") && text.contains("(uint64_t)&g_"),
+            "{image} {function}:\n{text}"
+        );
+    }
+}
+
+/// The rows of `registry.cpp` are no vtables, whatever stores their address
+/// and wherever: at the start of an object, two in one object, from a
+/// function the row holds, on a stack place that held an object of a base.
+#[test]
+fn rows_with_a_type_info_are_no_vtables() {
+    let store = fixtures::Scratch::new("vtable_names_rows_of_data");
+    for image in ["registry.so", "registry_symbols.so"] {
+        for function in [
+            "choose_config",
+            "choose_limits",
+            "choose_dog",
+            "read_config",
+            "read_dog",
+            "new_reader",
+            "read_both",
+            "enter",
+            "use_animal_then_reader",
+        ] {
+            let text = text(&store.0, image, function);
+            assert!(!text.contains("vftable"), "{image} {function}:\n{text}");
+        }
+    }
+}
+
 /// Two files each have a class `Hidden` in an anonymous namespace: their
 /// tables read apart, by their addresses.
 #[test]
 fn classes_of_one_name_are_told_apart() {
     let store = fixtures::Scratch::new("vtable_names_hidden");
-    for (image, class) in [
-        ("vtables.dll", "`anonymous namespace'::Hidden::vftable_"),
-        (
-            "vtables_mingw.dll",
-            "(anonymous namespace)::Hidden::vftable_",
-        ),
-        ("vtables.so", "(anonymous namespace)::Hidden::vftable_"),
-    ] {
+    {
+        let (image, class) = ("vtables.dll", "`anonymous namespace'::Hidden::vftable_");
         let first = vtables(&text(&store.0, image, "make_hidden"));
         let second = vtables(&constructor(&store.0, image, "make_other_hidden"));
         assert_eq!((first.len(), second.len()), (1, 1), "{image}");
@@ -148,25 +176,14 @@ fn virtual_bases_are_named_by_their_offset() {
         "{text}"
     );
     assert!(text.contains("&g_"), "{text}");
-    for image in ["vtables_mingw.dll", "vtables.so"] {
-        let text = constructor(&store.0, image, "make_both");
-        let names = vtables(&text);
-        for class in [
-            "Both::vftable_",
-            "Both::vftable_at_0x10_",
-            "Both::vftable_at_0x20_",
-            "Shape::vftable",
-        ] {
-            let at = class.contains("_at_");
-            assert!(
-                names
-                    .iter()
-                    .any(|name| name.starts_with(class) && name.contains("_at_") == at),
-                "{image}: {class}\n{text}"
-            );
-        }
-        assert_eq!(names.len(), 4, "{image}:\n{text}");
-    }
+    // Its RTTI gives a virtual base no offset, so nothing proves the table of
+    // the Shape at 0x20, nor Shape's own, which only constructors store.
+    let text = constructor(&store.0, "vtables.so", "make_both");
+    let names = vtables(&text);
+    assert_eq!(names.len(), 2, "{text}");
+    assert!(names[0].starts_with("Both::vftable_4"), "{text}");
+    assert!(names[1].starts_with("Both::vftable_at_0x10_"), "{text}");
+    assert_eq!(text.matches("(uint64_t)&g_").count(), 2, "{text}");
 }
 
 /// Without RTTI (`/GR-`, `-fno-rtti`) nothing in the image names a class.
@@ -197,6 +214,7 @@ fn the_answer_lists_the_named_tables() {
         .map(|row| {
             assert_eq!(row["class"], "Button");
             assert_eq!(row["source"], "itanium_rtti");
+            assert_eq!(row["basis"], "subobjects");
             (
                 row["name"].as_str().unwrap(),
                 row["subobject_offset"].as_i64().unwrap(),

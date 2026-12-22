@@ -2705,14 +2705,16 @@ fn vtable_names(
     if places.is_empty() {
         return None;
     }
-    let model = super::tools::prepared(session, false).ok()?.ok()?.1;
-    let mut names: BTreeMap<u64, Option<String>> = BTreeMap::new();
+    let (index, model) = super::tools::prepared(session, false).ok()?.ok()?;
+    let (_, image) = session.image().ok()?.as_ref().ok()?;
+    let mut prover = super::proven_table::Prover::new(image, &index, &model);
+    let mut names: BTreeMap<u64, Option<(String, &'static str)>> = BTreeMap::new();
     let mut named = 0usize;
     for (position, address, printed) in places {
-        let Some(name) = names
-            .entry(address)
-            .or_insert_with(|| vtable_name(&model, address))
-        else {
+        let Some((name, _)) = names.entry(address).or_insert_with(|| {
+            let basis = prover.basis(address)?;
+            Some((vtable_name(&model, address)?, basis))
+        }) else {
             continue;
         };
         let text = &mut texts[position];
@@ -2749,9 +2751,11 @@ fn vtable_names(
         .into_iter()
         .filter_map(|(address, name)| {
             let table = &model.vtables[*model.by_address.get(&address)?];
+            let (name, basis) = name?;
             Some(json!({
                 "address": hex(address),
-                "name": name?,
+                "name": name,
+                "basis": basis,
                 "class": shown_class(&model.classes[table.class?])?,
                 "subobject_offset": table.offset,
                 "source": table.source,

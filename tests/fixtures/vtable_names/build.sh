@@ -10,4 +10,7 @@ x86_64-w64-mingw32-g++ -O2 -shared -s -Wl,--no-insert-timestamp -o vtables_mingw
 GCC="g++-14 -O2 -shared -fPIC -fvisibility=hidden -s vtables.cpp other.cpp"
 $GCC -o vtables.so
 $GCC -fno-rtti -o vtables_nortti.so
+g++-14 -O2 -shared -fPIC -fvisibility=hidden -s -o proofs.so proofs.cpp note.cpp
+g++-14 -O2 -shared -fPIC -fvisibility=hidden -s -o registry.so registry.cpp registry_dog.cpp
+g++-14 -O2 -shared -fPIC -fvisibility=hidden -o registry_symbols.so registry.cpp registry_dog.cpp
 rm -f ./*.obj ./*.lib ./*.exp
