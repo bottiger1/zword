@@ -4551,8 +4551,9 @@ mod callee_log {
                 .copied()
                 .unwrap_or(0);
             ArgumentUses {
-                unread: masks & 0xffff,
-                used: masks >> 16,
+                unread: masks & 0xff,
+                used: masks >> 8 & 0xff,
+                destroyed: masks >> 16,
             }
         }
 
@@ -4987,7 +4988,9 @@ mod callee_log {
 
         fn argument_uses(&self, address: u64, convention: CallConvention) -> ArgumentUses {
             let answer = self.inner.argument_uses(address, convention);
-            let masks = answer.unread & 0xffff | answer.used << 16;
+            let masks = answer.unread & 0xff
+                | (answer.used & 0xff) << 8
+                | (answer.destroyed & 0xffff) << 16;
             if masks != 0 {
                 self.log
                     .borrow_mut()
@@ -5542,12 +5545,16 @@ mod callee_log_tests {
         }
         impl CalleeSource for Uses {
             fn argument_uses(&self, address: u64, _: crate::ir::CallConvention) -> ArgumentUses {
-                let (unread, used) = match address {
-                    0x6000 => (0b1000, 0b0011),
-                    0x9008 => (0b1111, 0),
-                    _ => (0, 0),
+                let (unread, used, destroyed) = match address {
+                    0x6000 => (0b1000, 0b0011, 0),
+                    0x9008 => (0b1111, 0, 0xff3f),
+                    _ => (0, 0, 0),
                 };
-                ArgumentUses { unread, used }
+                ArgumentUses {
+                    unread,
+                    used,
+                    destroyed,
+                }
             }
             fn handed_unknown(&self, address: u64, _: crate::ir::CallConvention) -> u32 {
                 u32::from(self.hands_on && address == 0x6000)
@@ -5562,8 +5569,8 @@ mod callee_log_tests {
                 recording.argument_uses(address, MicrosoftX64)
             });
             assert_eq!(
-                answers.map(|uses| (uses.unread, uses.used)),
-                [(0b1000, 0b0011), (0, 0), (0b1111, 0)]
+                answers.map(|uses| (uses.unread, uses.used, uses.destroyed)),
+                [(0b1000, 0b0011, 0), (0, 0, 0), (0b1111, 0, 0xff3f)]
             );
             let log = recording.into_log();
             let bytes = log.encode(0x1000)?;

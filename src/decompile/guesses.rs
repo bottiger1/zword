@@ -95,7 +95,7 @@ pub const RESEMBLES: &str = "whose code resembles library code without an exact 
 /// The `// assumes:` clause listing the callees whose own code is proven
 /// not to use argument registers their calls list, with values the
 /// function read before: `<UNREAD>: sub_X r9, sub_Y r8 r9`.
-pub const UNREAD: &str = "listed arguments the callee does not use, in registers read before the call (left over, or ignored by the callee)";
+pub const UNREAD: &str = "listed arguments the callee does not use, in registers read or passed on before the call (left over, or ignored by the callee)";
 
 /// The `// assumes:` clause listing the base addresses calls list as
 /// arguments that code before them read: `<BASES>: 0x180000000`.
