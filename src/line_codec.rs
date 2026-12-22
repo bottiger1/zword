@@ -702,7 +702,7 @@ mod tests {
         assert_eq!(joined(&encode(&lines).unwrap())[0], VERSION);
         lines[3] = serde_json::from_str(
             r#"{"text":"    x = rbx;","source":null,"frame_store":
-                {"kind":"saved_register","register":"rbx","offset":-16}}"#,
+                {"kind":"saved_register","register":"rbx","offset":-16,"store":4096}}"#,
         )
         .unwrap();
         lines[4] = serde_json::from_str(

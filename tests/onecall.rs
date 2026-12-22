@@ -12064,6 +12064,7 @@ fn the_readable_view_names_the_saves_and_the_exception_state_it_leaves_out() {
         ),
         expected("caught", &["rdi", "rbx", "rsi"], true, &["= rdx;"]),
         expected("filtered", &["rbx", "rsi", "rdi"], true, &[]),
+        expected("scaled", &["rbx", "rdi", "xmm6", "xmm7"], true, &[]),
         expected("own_state", &[], true, &[MINUS_TWO]),
         expected(
             "stack_room",
@@ -12104,7 +12105,7 @@ fn the_readable_view_names_the_saves_and_the_exception_state_it_leaves_out() {
                 .unwrap_or_default();
             let clause = header
                 .split_once("saves of ")
-                .and_then(|(_, rest)| rest.split_once(" not shown, assuming"))
+                .and_then(|(_, rest)| rest.split_once(" not shown, as the unwind data"))
                 .map_or("", |(saves, _)| saves);
             for register in function.saves {
                 let store = format!(" = {register};");
@@ -12172,4 +12173,102 @@ fn the_readable_view_names_the_saves_and_the_exception_state_it_leaves_out() {
     let walk = text("--readable");
     assert!(!walk.contains("field_48"), "{walk}");
     assert!(walk.contains("    uint8_t pad_1[0x47];\n};"), "{walk}");
+}
+
+/// A store the unwind data does not name as a register's save stays in the
+/// readable view, whatever the code around it looks like: the program's own
+/// copy of a register, and any save of a function without unwind data.
+#[test]
+fn the_readable_view_keeps_stores_the_unwind_data_does_not_name() {
+    let fixture = |file: &str| {
+        fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/private_saves")
+                .join(file),
+        )
+        .unwrap()
+    };
+    // The exception directory's size, in the optional header, set to zero.
+    let mut untabled_dll = fixture("private.dll");
+    let header = u32::from_le_bytes(untabled_dll[0x3c..0x40].try_into().unwrap()) as usize;
+    let directory = header + 24 + 112 + 3 * 8;
+    assert_ne!(untabled_dll[directory..directory + 8], [0; 8]);
+    untabled_dll[directory..directory + 8].fill(0);
+    let saves = ["r13", "r12", "rbp", "rbx"];
+    for (label, bytes, name, kept, left_out) in [
+        // `a[1] = current`, `f[0].kept = other`.
+        (
+            "own",
+            fixture("global_register.so"),
+            "entered",
+            &["rbx"][..],
+            &[][..],
+        ),
+        (
+            "own",
+            fixture("global_register.so"),
+            "history",
+            &[],
+            &["r12", "rbp"],
+        ),
+        (
+            "untabled-so",
+            fixture("private_untabled.so"),
+            "walk",
+            &saves,
+            &[],
+        ),
+        (
+            "untabled-dll",
+            untabled_dll,
+            "walk",
+            &["rbp", "rsi", "rdi", "rbx"],
+            &[],
+        ),
+    ] {
+        let cold = Cold::new(&format!("onecall-unnamed-{label}-{name}"), &bytes);
+        let store = cold.store("store");
+        let text = |flag: &str| {
+            let args = ["decompile", cold.path.as_str(), name, flag];
+            ok(&store, &args)["pseudocode"].as_str().unwrap().to_owned()
+        };
+        let (quiet, readable) = (text("--quiet"), text("--readable"));
+        let clause = readable
+            .split_once("saves of ")
+            .and_then(|(_, rest)| rest.split_once(" not shown"))
+            .map_or("", |(saves, _)| saves);
+        for (register, shown) in kept
+            .iter()
+            .map(|register| (register, true))
+            .chain(left_out.iter().map(|register| (register, false)))
+        {
+            let store = format!(" = {register};");
+            assert!(quiet.contains(&store), "{label} {name}: {quiet}");
+            assert_eq!(
+                readable.contains(&store),
+                shown,
+                "{label} {name}: {readable}"
+            );
+            assert_eq!(
+                clause.split(", ").any(|named| named == *register),
+                !shown,
+                "{label} {name}: {readable}"
+            );
+        }
+    }
+    // Two stores of RBP's entry value: the compiler's save and the program's.
+    let cold = Cold::new("onecall-unnamed-both", &fixture("global_register.so"));
+    let store = cold.store("store");
+    let rbp = |flag: &str| {
+        let args = ["decompile", cold.path.as_str(), "both", flag];
+        let text = ok(&store, &args)["pseudocode"].as_str().unwrap().to_owned();
+        (text.matches(" = rbp;").count(), text)
+    };
+    assert_eq!(rbp("--quiet").0, 2);
+    let (left, readable) = rbp("--readable");
+    assert_eq!(left, 1, "{readable}");
+    assert!(
+        readable.contains("rbp read as the caller left it"),
+        "{readable}"
+    );
 }

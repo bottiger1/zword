@@ -431,7 +431,11 @@ impl QuietPage {
             .map(|(line, shown)| quiet::project(line, shown))
             .collect();
         let (projected, slots) = if readable && whole {
-            let shown = crate::decompile::private_stores::leave_out(&lines, projected);
+            let shown = crate::decompile::private_stores::leave_out(
+                &lines,
+                projected,
+                &|store, register, offset| session.saves_register(store, register, offset),
+            );
             (shown.lines, shown.slots)
         } else {
             (projected.into_iter().flatten().collect(), Vec::new())

@@ -2954,12 +2954,15 @@ fn hide_saves(
             }
             // An access through a computed stack address may reach the slot
             // as far as the code shows: the save stays printed. The readable
-            // view leaves it out, and says so, where the slot is known to be
-            // the register's save (some exit restores the register from it;
-            // the exits hold no Microsoft x64 XMM register, whose entry
-            // value a function has no other use for)
-            // and every such access starts from another object, within which
-            // valid C or C++ source stays.
+            // view may leave it out, and says so, where every such access
+            // starts from another object, within which valid C or C++ source
+            // stays. That holds for the compiler's own save, not for a
+            // register's value the program keeps in an object it indexes (a
+            // global register variable), which can look the same: the view
+            // asks the image's unwind data which of the two the store is
+            // (`private_stores`). Here it is a candidate: a slot some exit
+            // restores the register from. The exits hold no Microsoft x64
+            // XMM register, so for those only the unwind data speaks.
             if aligned.is_none()
                 && accesses.iter().any(|access| {
                     access.reach.is_none_or(|(low, high)| {

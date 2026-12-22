@@ -5362,14 +5362,21 @@ impl Printer<'_> {
             .private_stores
             .iter()
             .find(|private| private.store == id)
-            .map(|private| match &private.register {
-                Some(register) => FrameStore::SavedRegister {
-                    register: register.clone(),
+            .and_then(|private| match &private.register {
+                Some(register) => {
+                    // The unwind data is asked about one instruction.
+                    let &[store] = self.function.origins.members(value.origin) else {
+                        return None;
+                    };
+                    Some(FrameStore::SavedRegister {
+                        register: register.clone(),
+                        offset: private.offset,
+                        store: self.function.insns.get(store as usize)?.address,
+                    })
+                }
+                None => Some(FrameStore::ExceptionState {
                     offset: private.offset,
-                },
-                None => FrameStore::ExceptionState {
-                    offset: private.offset,
-                },
+                }),
             });
         self.push(line);
         if self.atomics_printed.last() == Some(&id) {

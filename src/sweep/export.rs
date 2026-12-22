@@ -1419,6 +1419,7 @@ fn write_read_row(
         if presenter.readable() {
             let (mut texts, private_slots) = if quiet {
                 super::view::readable_lines(
+                    &presenter.session,
                     &lines.lines,
                     shown.as_deref(),
                     partial.as_deref(),

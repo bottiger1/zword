@@ -106,6 +106,15 @@ N int own_state(int n) {
         return use(1);
     }
 }
+// XMM registers saved beside an array an index reaches.
+N void scaled(const double *o, int n) {
+    char text[64];
+    double sum = o[0], factor = o[1];
+    fill(text, n);
+    for (const char *p = text; *p; p++) sum = sum * factor + use(*p);
+    double result[2] = {sum, factor};
+    fill(result, n);
+}
 N int filtered(const char *s, int n) {
     char text[64];
     int sum = 0;

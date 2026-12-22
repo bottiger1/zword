@@ -3,6 +3,11 @@
 //! computed stack address may reach as far as the code shows, and the
 //! exception state of `__CxxFrameHandler3` (`emit::PrivateStore`).
 //!
+//! The code alone does not tell a save from a store of the program's: a
+//! global register variable or an argument kept in an array it indexes looks
+//! the same, restore and all. The image's unwind data does
+//! (`crate::register_saves`): a save it does not name stays printed.
+//!
 //! The stored text prints them, each on a line that says what it is
 //! ([`FrameStore`]). The view drops the line and names the store in the
 //! `// assumes:` header, with what leaving it out rests on. A line stays
@@ -26,11 +31,15 @@ const LEFT: [&str; 2] = [
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FrameStore {
-    /// The save of a preserved register the function restores.
+    /// A store of a preserved register's entry value that looks like its
+    /// save. The unwind data says whether it is one.
     SavedRegister {
         register: String,
         /// The slot, from the entry stack pointer.
         offset: i64,
+        /// The address of the store.
+        #[serde(default)]
+        store: u64,
     },
     /// The state `__CxxFrameHandler3` keeps, set to -2 at entry.
     ExceptionState { offset: i64 },
@@ -45,8 +54,13 @@ pub struct Shown {
 
 /// The lines of a whole text without its private stores: `shown` is what the
 /// view prints for each line of `stored`, `None` for one it already leaves
-/// out.
-pub fn leave_out(stored: &[SourceLine], mut shown: Vec<Option<String>>) -> Shown {
+/// out. `saved` is whether the unwind data names the store at an address as
+/// the save of a register in a slot.
+pub fn leave_out(
+    stored: &[SourceLine],
+    mut shown: Vec<Option<String>>,
+    saved: &dyn Fn(u64, &str, i64) -> bool,
+) -> Shown {
     let mut added: Vec<(usize, String)> = Vec::new();
     let mut slots = Vec::new();
     let mut start = 0;
@@ -61,6 +75,7 @@ pub fn leave_out(stored: &[SourceLine], mut shown: Vec<Option<String>>) -> Shown
             &mut shown[start..end],
             start,
             &mut added,
+            saved,
         );
         if slots.is_empty() {
             slots = found;
@@ -83,6 +98,7 @@ fn routine(
     shown: &mut [Option<String>],
     first: usize,
     added: &mut Vec<(usize, String)>,
+    saved: &dyn Fn(u64, &str, i64) -> bool,
 ) -> Vec<i64> {
     if stored.iter().all(|line| line.frame_store.is_none()) {
         return Vec::new();
@@ -101,6 +117,15 @@ fn routine(
         let Some(private) = &line.frame_store else {
             continue;
         };
+        if let FrameStore::SavedRegister {
+            register,
+            offset,
+            store,
+        } = private
+            && !saved(*store, register, *offset)
+        {
+            continue;
+        }
         let Some(slot) = shown[at].as_deref().and_then(assigned) else {
             continue;
         };
@@ -117,7 +142,9 @@ fn routine(
         }
         shown[at] = None;
         match private {
-            FrameStore::SavedRegister { register, offset } => {
+            FrameStore::SavedRegister {
+                register, offset, ..
+            } => {
                 slots.push(*offset);
                 if !registers.contains(&register.as_str()) {
                     registers.push(register);
@@ -133,9 +160,9 @@ fn routine(
     let mut clauses = Vec::new();
     if !registers.is_empty() {
         clauses.push(format!(
-            "saves of {} not shown, assuming each call reaches only the objects it is handed \
-             and an access through a computed stack address stays in the object it starts \
-             from",
+            "saves of {} not shown, as the unwind data names these stores and assuming each \
+             call reaches only the objects it is handed and an access through a computed \
+             stack address stays in the object it starts from",
             registers.join(", ")
         ));
     }

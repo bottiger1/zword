@@ -46,6 +46,8 @@ pub(crate) struct UnwindFacts {
     pub lsda: BTreeMap<u64, (u64, u64)>,
     /// Every row read, with the exclusive end of its range.
     pub ranges: BTreeMap<u64, u64>,
+    /// The FDE of each of those rows.
+    pub entries: BTreeMap<u64, u64>,
     /// The `DW_CFA_GNU_args_size` steps of each row with a language-specific
     /// data area whose instructions state a size other than 0 or cannot be
     /// read throughout ([`args_size_steps`]). Rows not listed state 0 at
@@ -121,6 +123,7 @@ pub(crate) fn facts(
         let end = start.saturating_add(entry.range);
         if entry.range > 0 {
             found.ranges.insert(start, end);
+            found.entries.insert(start, fde);
         }
         if let Some(lsda) = entry.lsda_address
             && entry.range > 0
@@ -168,6 +171,96 @@ pub(crate) fn facts(
         }
     }
     found
+}
+
+/// The registers the FDE at `fde` says the code of its row saves
+/// (`DW_CFA_offset`), each with the address its rule starts at. The common
+/// entry's own rules describe the frame a row starts in, no store of its.
+/// The canonical frame address is the entry stack pointer plus 8, whatever
+/// register the rules count it from. `None` for an entry not read whole.
+pub(crate) fn register_saves(
+    fde: u64,
+    read: impl Fn(u64, usize) -> Option<Vec<u8>>,
+) -> Option<Vec<crate::register_saves::RegisterSave>> {
+    let head = read(fde, ENTRY_BYTES)?;
+    let cie = parse_cie(&read(cie_of(&head, fde)?, ENTRY_BYTES)?)?;
+    if !cie.standard_entry {
+        return None;
+    }
+    let entry = parse_fde(&head, fde, &cie)?;
+    let whole;
+    let bytes = if entry.length <= head.len() {
+        &head[..entry.length]
+    } else if entry.length <= MAX_FDE_BYTES {
+        whole = read(fde, entry.length)?;
+        whole.get(..entry.length)?
+    } else {
+        return None;
+    };
+    let program = bytes.get(entry.program..)?;
+    let mut saves = Vec::new();
+    let mut location = entry.begin;
+    let mut cursor = Cursor {
+        bytes: program,
+        at: 0,
+    };
+    let mut save = |register: u64, factored: i64, done: u64| -> Option<()> {
+        if let Some(register) = crate::register_saves::dwarf_register(register) {
+            saves.push(crate::register_saves::RegisterSave {
+                register,
+                offset: factored.checked_mul(-8)?.checked_add(8)?,
+                done,
+            });
+        }
+        Some(())
+    };
+    while cursor.at < program.len() {
+        let opcode = cursor.u8()?;
+        match opcode {
+            op if op & 0xc0 == 0x40 => location = location.checked_add(u64::from(op & 0x3f))?,
+            0x02 => location = location.checked_add(u64::from(cursor.u8()?))?,
+            0x03 => {
+                let low = u64::from(cursor.u8()?);
+                location = location.checked_add(low | u64::from(cursor.u8()?) << 8)?;
+            }
+            0x04 => location = location.checked_add(u64::from(cursor.u32()?))?,
+            op if op & 0xc0 == 0x80 => {
+                let factored = i64::try_from(cursor.uleb()?).ok()?;
+                save(u64::from(op & 0x3f), factored, location)?;
+            }
+            0x05 => {
+                let register = cursor.uleb()?;
+                save(register, i64::try_from(cursor.uleb()?).ok()?, location)?;
+            }
+            0x11 => {
+                let register = cursor.uleb()?;
+                save(register, cursor.sleb()?, location)?;
+            }
+            op if op & 0xc0 == 0xc0 => {}
+            0x00 | 0x0a | 0x0b | 0x2d => {}
+            0x09 | 0x0c | 0x14 | 0x2f => {
+                cursor.uleb()?;
+                cursor.uleb()?;
+            }
+            0x06 | 0x07 | 0x08 | 0x0d | 0x0e | 0x2e => {
+                cursor.uleb()?;
+            }
+            0x12 | 0x15 => {
+                cursor.uleb()?;
+                cursor.sleb()?;
+            }
+            0x13 => {
+                cursor.sleb()?;
+            }
+            0x0f => cursor.at = cursor.uleb_span()?,
+            0x10 | 0x16 => {
+                cursor.uleb()?;
+                cursor.at = cursor.uleb_span()?;
+            }
+            _ => return None,
+        }
+    }
+    (cursor.at == program.len()).then_some(saves)
 }
 
 /// The parts of an FDE this module reads.
@@ -751,6 +844,48 @@ mod tests {
         let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
         bytes.extend(body);
         bytes
+    }
+
+    /// `push rbp; push rbx; sub rsp,18h; ...; mov [rsp+8],r12`, the rule of
+    /// each save from the instruction after it on, and a cold part whose
+    /// rules hold from its start: its code stores nothing before.
+    #[test]
+    fn saves_are_the_registers_the_rules_give_a_slot() {
+        let save = |register: &str, offset, done| crate::register_saves::RegisterSave {
+            register: register.to_owned(),
+            offset,
+            done,
+        };
+        let saves = |instructions: &[u8]| {
+            let (cie, fde) = (cie(), fde(0x1100, 0x1000, 0x2000, 0x80, instructions));
+            register_saves(0x1100, |at, limit| {
+                let (start, bytes) = if at >= 0x1100 {
+                    (0x1100, &fde)
+                } else {
+                    (0x1000, &cie)
+                };
+                let from = bytes.get((at - start) as usize..)?;
+                Some(from[..limit.min(from.len())].to_vec())
+            })
+        };
+        assert_eq!(
+            saves(&[
+                0x41, 0x0e, 16, 0x86, 2, // advance 1; cfa +16; rbp at cfa-16
+                0x41, 0x0e, 24, 0x83, 3, // advance 1; cfa +24; rbx at cfa-24
+                0x44, 0x0e, 48, // advance 4; cfa +48
+                0x02, 0x50, 0x8c, 5, // advance 0x50; r12 at cfa-40
+                0x0a, 0xc3, 0x0b, 0, // remember; restore rbx; restore state
+            ]),
+            Some(vec![
+                save("rbp", -8, 0x2001),
+                save("rbx", -16, 0x2002),
+                save("r12", -32, 0x2056),
+            ])
+        );
+        assert_eq!(saves(&[0x83, 3]), Some(vec![save("rbx", -16, 0x2000)]));
+        // An operation of no known meaning, and one cut short.
+        assert_eq!(saves(&[0x83, 3, 0x3f]), None);
+        assert_eq!(saves(&[0x83, 3, 0x02]), None);
     }
 
     #[test]

@@ -200,6 +200,7 @@ pub mod ssa;
 mod elf_cold_parts;
 mod elf_resume;
 mod elf_typeinfo;
+mod register_saves;
 #[allow(unsafe_code)]
 pub mod store;
 pub mod strings;

@@ -1127,6 +1127,19 @@ impl<'a> Session<'a> {
         Ok(self.opened.get().expect("image slot was just filled"))
     }
 
+    /// Whether the image's unwind data says that the instruction at `store`
+    /// saves `register` in the slot `offset` from the entry stack pointer. False when the
+    /// image has none for that code or does not open.
+    pub(crate) fn saves_register(&self, store: u64, register: &str, offset: i64) -> bool {
+        let Ok(Ok((_, image))) = self.kept_image() else {
+            return false;
+        };
+        image
+            .register_saves(store)
+            .iter()
+            .any(|save| save.register == register && save.offset == offset && store < save.done)
+    }
+
     /// The image, for an ownership probe or a PE import lookup: work a
     /// navigation answer repeats for each address. A long-lived process
     /// keeps the image of the binary such a call read last, so this call

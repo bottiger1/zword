@@ -240,6 +240,8 @@ struct ImageTables {
     macho_stubs: OnceLock<Vec<(u64, u64)>>,
     /// See [`Image::unwind_facts`].
     unwind_fragments: OnceLock<crate::unwind_fragments::UnwindFacts>,
+    /// The image base and the exception directory of an AMD64 PE image.
+    pe_x64_exception_directory: OnceLock<Option<(u64, Range<u64>)>>,
     /// The Go function table and the PE import index, parsed by the first
     /// handle that asks; each handle keeps its own reference to them.
     go_calls: GoCallIndex,
@@ -5876,6 +5878,70 @@ impl Image {
                 Err(_) => Default::default(),
             }
         })
+    }
+
+    /// The registers the unwind table says the code around `address` saves,
+    /// with their slots (`crate::register_saves`): those of the one row that
+    /// covers it. x86-64 ELF and PE; empty without such a row, or when the
+    /// row does not read.
+    pub(crate) fn register_saves(&self, address: u64) -> Vec<crate::register_saves::RegisterSave> {
+        self.read_register_saves(address).unwrap_or_default()
+    }
+
+    fn read_register_saves(
+        &self,
+        address: u64,
+    ) -> Option<Vec<crate::register_saves::RegisterSave>> {
+        if self.info.architecture != "x86_64" {
+            return None;
+        }
+        let bytes =
+            |address: u64, limit: usize| Some(self.read_mapped_prefix(address, limit).ok()?.bytes);
+        if self.info.format == "elf" {
+            let facts = self.unwind_facts();
+            let (start, end) = facts.ranges.range(..=address).next_back()?;
+            let fde = *facts.entries.get(start).filter(|_| address < *end)?;
+            return crate::unwind_fragments::register_saves(fde, bytes);
+        }
+        if self.info.format != "pe" {
+            return None;
+        }
+        let (base, directory) = self.pe_x64_exception_directory()?;
+        let read = |rva: u64, length: usize| {
+            bytes(base.checked_add(rva)?, length).filter(|bytes| bytes.len() == length)
+        };
+        let row = |index: u64| {
+            let row = read(directory.start.checked_add(index * 12)?, 12)?;
+            let word = |at: usize| {
+                Some(u64::from(u32::from_le_bytes(
+                    row.get(at..at + 4)?.try_into().ok()?,
+                )))
+            };
+            Some((word(0)?, word(4)?, word(8)?))
+        };
+        let count = (directory.end - directory.start) / 12;
+        let (begin, _, unwind) =
+            crate::register_saves::pe_row(address.checked_sub(base)?, count, row)?;
+        let mut saves = crate::register_saves::pe_saves(begin, unwind, read)?;
+        for save in &mut saves {
+            save.done = save.done.checked_add(base)?;
+        }
+        Some(saves)
+    }
+
+    fn pe_x64_exception_directory(&self) -> Option<(u64, Range<u64>)> {
+        self.function_evidence
+            .pe_x64_exception_directory
+            .get_or_init(|| {
+                let file = self.file.lock().ok()?.try_clone().ok()?;
+                let file = object::read::ReadCache::new(file);
+                let pe = object::read::pe::PeFile64::parse(&file).ok()?;
+                let directory = pe.data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION)?;
+                let start = u64::from(directory.virtual_address.get(object::LittleEndian));
+                let size = u64::from(directory.size.get(object::LittleEndian));
+                Some((pe.relative_address_base(), start..start + size))
+            })
+            .clone()
     }
 
     /// Returns DT_PLTGOT when an ELF64 dynamic table also describes a valid

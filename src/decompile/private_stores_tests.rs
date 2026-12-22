@@ -7,12 +7,14 @@ fn save(register: &str, offset: i64) -> Option<FrameStore> {
     Some(FrameStore::SavedRegister {
         register: register.to_owned(),
         offset,
+        store: 0x1000,
     })
 }
 
 /// The view of `text` and its private slots, where a line that ends with
 /// `// save REG` is the save of that register and one with `// state` the
-/// exception state, both 8 bytes below the entry stack pointer.
+/// exception state, both 8 bytes below the entry stack pointer. The unwind
+/// data names every save but those of R12.
 fn view(text: &str) -> (String, Vec<i64>) {
     let stored: Vec<SourceLine> = text
         .lines()
@@ -31,11 +33,14 @@ fn view(text: &str) -> (String, Vec<i64>) {
         })
         .collect();
     let shown = stored.iter().map(|line| Some(line.text.clone())).collect();
-    let view = leave_out(&stored, shown);
+    let saved = |store: u64, register: &str, offset: i64| {
+        (store, offset) == (0x1000, -8) && register != "r12"
+    };
+    let view = leave_out(&stored, shown, &saved);
     (view.lines.join("\n"), view.slots)
 }
 
-const REACH: &str = "assuming each call reaches only the objects it is handed and an access \
+const REACH: &str = "as the unwind data names these stores and assuming each call reaches only the objects it is handed and an access \
                      through a computed stack address stays in the object it starts from";
 
 #[test]
@@ -122,4 +127,26 @@ fn a_structure_loses_the_members_only_saves_name() {
     assert!(shown.contains("    uint64_t field_10;\n};"), "{shown}");
     let (shown, _) = view(&text("    struct s *v1 = x;\n"));
     assert!(shown.contains("    uint64_t field_10;\n};"), "{shown}");
+}
+
+/// `long a[4]; a[1] = g; ... g = a[1];` with `register long g asm("r12")`:
+/// the program's own store, which no unwind data names.
+#[test]
+fn a_store_the_unwind_data_does_not_name_stays() {
+    let (text, slots) = view(
+        "// assumes: rbx, r12 read as the caller left them; no parameter carries them\n\
+         void f() {\n    \
+             local_8 = r12; // save r12\n    \
+             local_10 = rbx; // save rbx\n\
+         }",
+    );
+    assert_eq!(slots, [-8]);
+    assert!(text.contains("    local_8 = r12;\n}"), "{text}");
+    assert!(
+        text.starts_with(&format!(
+            "// assumes: r12 read as the caller left it; no parameter carries it; saves of rbx \
+             not shown, {REACH}\n"
+        )),
+        "{text}"
+    );
 }

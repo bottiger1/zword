@@ -256,6 +256,7 @@ fn row_line<'l>(
 /// [`row_lines`] without the private stores
 /// (`crate::decompile::private_stores`), and the slots of those.
 pub(super) fn readable_lines(
+    session: &Session<'_>,
     lines: &[SourceLine],
     shown: Option<&[String]>,
     partial: Option<&str>,
@@ -268,7 +269,11 @@ pub(super) fn readable_lines(
             row_line(line, shown, position, true).map(std::borrow::Cow::into_owned)
         })
         .collect();
-    let body = crate::decompile::private_stores::leave_out(lines, projected);
+    let body = crate::decompile::private_stores::leave_out(
+        lines,
+        projected,
+        &|store, register, offset| session.saves_register(store, register, offset),
+    );
     let head = partial.map(str::to_owned).into_iter();
     let texts = head
         .chain(definition.iter().cloned())
