@@ -6485,7 +6485,7 @@ fn a_call_to_rivals_whose_data_differs_in_shape_is_unproven() {
         assert_eq!(classes["t_alike"], "identical", "{pair:?}: {classes:?}");
         assert_eq!(classes["t_unlike"], "same_code", "{pair:?}: {classes:?}");
         // Data of rivals that is not followed to the end proves nothing.
-        for limit in ["graph=0", "graph=2"] {
+        for limit in ["graph=0", "graph=2", "graphs=0", "graphs=4"] {
             let classes = classes_within(limit, &old, &new, &["--no-names"]);
             assert_eq!(classes["t_alike"], "same_code", "{limit} {pair:?}");
         }
@@ -6586,4 +6586,54 @@ fn a_ring_past_the_limit_of_a_group_is_unproven_for_every_reader() {
     // The rings have three objects, or four with the copy.
     let unproven = within_each("group", &[1, 2, 3, u32::MAX]);
     assert!(unproven[0] > unproven[3], "{unproven:?}");
+}
+
+#[test]
+fn a_change_read_in_data_a_limit_cuts_stays_a_change() {
+    // Each function returns the address of an object that leads to a far one
+    // (and u_index reads the first object by index). Build 2 changes numbers
+    // of the objects before it, build 3 the far one, and build 4 has one
+    // object less before the far one, so that a limit leaves the far one out
+    // of build 1 alone.
+    let numbers = ["u_own", "u_index", "u_behind", "u_ring"];
+    let functions = ["u_own", "u_index", "u_same", "u_behind", "u_ring"];
+    // MSVC's image gives no object a size, so there the bytes after an
+    // object count as its own, and few rows are proven at all.
+    for (path, sized) in [("data_cut_%.elf", true), ("data_cut_%.dll", false)] {
+        let path = |edit: u32| path.replace('%', &edit.to_string());
+        let mut beside = 0;
+        for places in 0..8 {
+            let limits = format!("places={places}");
+            let classes = |new: u32| classes_within(&limits, &path(1), &path(new), &[]);
+            let [own, second, third, fourth] = [1, 2, 3, 4].map(classes);
+            let said = |edit: u32| format!("{} {limits}", path(edit));
+            for name in functions {
+                assert_ne!(own[name], "changed", "{} {name}", said(1));
+                assert_ne!(fourth[name], "changed", "{} {name}", said(4));
+                assert_ne!(third[name], "identical", "{} {name}", said(3));
+            }
+            // The objects code names are read whatever the limit.
+            for name in &numbers[..2] {
+                assert_eq!(second[*name], "changed", "{} {name}", said(2));
+            }
+            for name in &numbers[2..] {
+                assert_ne!(second[*name], "identical", "{} {name}", said(2));
+            }
+            if !sized {
+                continue;
+            }
+            assert_ne!(second["u_same"], "changed", "{}", said(2));
+            let read = numbers.iter().all(|name| second[*name] == "changed");
+            beside += usize::from(read && own["u_same"] == "same_code");
+            if places == 7 {
+                assert!(read, "{} {second:?}", said(2));
+                for name in functions {
+                    assert_eq!(third[name], "changed", "{} {name}", said(3));
+                }
+            }
+        }
+        // At some limit the objects before the far one were read, and it was
+        // not.
+        assert!(beside != 0 || !sized);
+    }
 }

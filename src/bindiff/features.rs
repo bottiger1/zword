@@ -96,10 +96,16 @@ pub(crate) struct Limits {
     /// Places followed to compare the data of two rivals for one pair (see
     /// `matcher::same_graph`): a call to rivals that read more is unproven.
     pub graph: usize,
+    /// Pointers read for that over every two rivals of an image: what the
+    /// data behind many of them has in common is read for each. Past it no
+    /// more calls to rivals are proven. Also the pairs of places compared
+    /// side by side where a limit cut the data behind them (see
+    /// `matcher::Unsaid`).
+    pub graphs: usize,
 }
 
-/// Lower limits, for tests: `bytes=N,places=N,group=N,graph=N`, each
-/// optional.
+/// Lower limits, for tests: `bytes=N,places=N,group=N,graph=N,graphs=N`,
+/// each optional.
 const LOWER_LIMITS: &str = "ZWORD_DIFF_LIMITS";
 
 impl Limits {
@@ -109,6 +115,7 @@ impl Limits {
             pointed_places: 2_000_000,
             group: 256,
             graph: 1 << 16,
+            graphs: 1 << 21,
         };
         let lower = std::env::var(LOWER_LIMITS).unwrap_or_default();
         for (name, value) in lower.split(',').filter_map(|limit| limit.split_once('=')) {
@@ -120,6 +127,7 @@ impl Limits {
                 "bytes" => limits.pointed_bytes = limits.pointed_bytes.min(value),
                 "places" => limits.pointed_places = limits.pointed_places.min(count),
                 "group" => limits.group = limits.group.min(count),
+                "graphs" => limits.graphs = limits.graphs.min(count),
                 "graph" => limits.graph = limits.graph.min(count),
                 _ => {}
             }
@@ -2507,7 +2515,7 @@ pub(crate) struct Piece {
 /// A data place a function refers to and what it holds: for read-only
 /// data, all it is compared by; for writable data, its initial bytes,
 /// compared beside where it lies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Place {
     pub address: u64,
     /// Hash of the bytes up to the next place, with each pointer left
@@ -2617,8 +2625,14 @@ impl Features {
     /// Any place at `address`: the one every reference that takes the
     /// address shares, where there is one, as for every address data holds.
     pub fn place_any(&self, address: u64) -> Option<&Place> {
+        Some(&self.places[self.any_index(address)?])
+    }
+
+    /// Which place [`Self::place_any`] gives.
+    pub fn any_index(&self, address: u64) -> Option<usize> {
         let at = self.places.partition_point(|place| place.address < address);
-        self.places.get(at).filter(|place| place.address == address)
+        let place = self.places.get(at)?;
+        (place.address == address).then_some(at)
     }
 
     pub fn pointers_of(&self, place: &Place) -> &[u64] {

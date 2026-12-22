@@ -247,23 +247,16 @@ fn decode(side: &PairSide<'_>, isa: Isa) -> Decoded {
     decoded
 }
 
-/// The key of each reference of one body.
-#[allow(clippy::too_many_arguments)]
-fn body_keys(
-    decoded: &Decoded,
+/// Give `take` how one body's references are keyed.
+fn with_context<T>(
     resolver: &Resolver<'_>,
     pairs: &PairMap,
     is_new: bool,
-    use_names: bool,
-    map: &DataMap,
+    (use_names, map): (bool, &DataMap),
     slot_only: &dyn Fn(u32) -> bool,
     dependent: &dyn Fn(u32) -> bool,
-) -> Vec<(u8, u64)> {
-    let references = &decoded.references;
-    let identities: Vec<Identity> = references
-        .iter()
-        .map(|reference| resolver.identity(reference.kind, reference.target, reference.width))
-        .collect();
+    take: impl FnOnce(&KeyContext<'_, '_>) -> T,
+) -> T {
     let name_of = |ordinal: u32| {
         use_names
             .then(|| resolver.function_name(ordinal as usize).map(name_hash))
@@ -272,7 +265,7 @@ fn body_keys(
     };
     let pair_of = |ordinal| pairs.of(is_new, ordinal);
     let deep = DeepKeys::default();
-    let context = KeyContext {
+    take(&KeyContext {
         resolver,
         pair_of: &pair_of,
         name_of: &name_of,
@@ -285,8 +278,20 @@ fn body_keys(
         // the classification found every member the same.
         group_key: &|_| None,
         dependent,
-    };
-    reference_keys(&identities, references, &context)
+    })
+}
+
+/// The key of each reference of one body.
+fn body_keys(decoded: &Decoded, context: &KeyContext<'_, '_>) -> Vec<(u8, u64)> {
+    let references = &decoded.references;
+    let identities: Vec<Identity> = references
+        .iter()
+        .map(|reference| {
+            let resolver = context.resolver;
+            resolver.identity(reference.kind, reference.target, reference.width)
+        })
+        .collect();
+    reference_keys(&identities, references, context)
 }
 
 /// Per instruction: the strict token combined with what its references
@@ -652,34 +657,38 @@ pub(crate) fn code(
             .get(pair as usize)
             .is_some_and(super::matcher::rests_on_callers)
     };
-    let mut old_keys = body_keys(
-        &old_decoded,
+    let context = (use_names, &map);
+    let (old_keys, new_keys) = with_context(
         &old_resolver,
         pairs,
         false,
-        use_names,
-        &map,
+        context,
         &slot_only,
         &dependent,
-    );
-    let mut new_keys = body_keys(
-        &new_decoded,
-        &new_resolver,
-        pairs,
-        true,
-        use_names,
-        &map,
-        &slot_only,
-        &dependent,
-    );
-    super::matcher::unprove_apart(
-        (&old_resolver, &old_decoded.references, &mut old_keys),
-        (&new_resolver, &new_decoded.references, &mut new_keys),
-        use_names,
-    );
-    align_copies(
-        (&old_resolver, &old_decoded.references, &mut old_keys),
-        (&new_resolver, &new_decoded.references, &mut new_keys),
+        |old_context| {
+            with_context(
+                &new_resolver,
+                pairs,
+                true,
+                context,
+                &slot_only,
+                &dependent,
+                |new_context| {
+                    let mut old_keys = body_keys(&old_decoded, old_context);
+                    let mut new_keys = body_keys(&new_decoded, new_context);
+                    align_copies(
+                        (&old_resolver, &old_decoded.references, &mut old_keys),
+                        (&new_resolver, &new_decoded.references, &mut new_keys),
+                    );
+                    super::matcher::unprove_apart(
+                        (old_context, &old_decoded.references, &mut old_keys),
+                        (new_context, &new_decoded.references, &mut new_keys),
+                        use_names,
+                    );
+                    (old_keys, new_keys)
+                },
+            )
+        },
     );
     let old_tokens = tokens(&old_decoded, &old_keys);
     let new_tokens = tokens(&new_decoded, &new_keys);
