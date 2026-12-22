@@ -3476,6 +3476,7 @@ fn jump_load(image: &Image, decoded: &Decoded, jump: u32) -> Option<u32> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn place_rows(
     image: &Image,
     index: &FunctionIndex,

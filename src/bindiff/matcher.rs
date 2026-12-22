@@ -1798,6 +1798,9 @@ pub(crate) fn reference_keys(
     context.keys_at(identities, references, 0)
 }
 
+/// The keys of one body's references, in order (see [`reference_keys`]).
+type Keys = Vec<(u8, u64)>;
+
 /// Settle the keys of two bodies' references, taken in order, that one build
 /// proves and the other does not. To what holds the same (text one build
 /// proves whole): unproven on both sides, not a change. Where one build
@@ -1809,7 +1812,7 @@ pub(crate) fn reference_keys(
 pub(crate) fn settle(
     old: &mut [(u8, u64)],
     new: &mut [(u8, u64)],
-    bare: Option<&dyn Fn() -> [Vec<(u8, u64)>; 2]>,
+    bare: Option<&dyn Fn() -> [Keys; 2]>,
 ) {
     if old.len() != new.len() {
         return;
