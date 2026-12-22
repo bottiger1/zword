@@ -773,17 +773,6 @@ const NO_RESULT_SHOWN: &str = "the result of the prototype is not shown: the tex
 const HALF_RESULT: &str = "the prototype returns a structure in two registers: the text returns \
      one of them";
 
-/// A call's argument the text shows as `?`.
-const ARGUMENT_UNKNOWN: &str = "an argument of a call is not known: it is shown as `?`";
-
-/// Whether a line of code passes an argument the text does not know.
-fn unknown_argument(code: &str) -> bool {
-    code.match_indices('?').any(|(at, _)| {
-        code[..at].ends_with(['(', ',']) && code[at + 1..].starts_with([')', ','])
-            || code[..at].ends_with(", ") && code[at + 1..].starts_with([')', ','])
-    })
-}
-
 /// Where the frame slot the text calls `local_<hex>` or `home_<hex>` lies.
 fn slot_offset(name: &str) -> Option<i64> {
     let (hex, above) = match name.strip_prefix("home_") {
@@ -1251,14 +1240,7 @@ pub(crate) fn apply(
         context.unproven.set(
             signature
                 .as_ref()
-                .and_then(|(_, sig, _)| context.result_missing(sig, whole))
-                .or_else(|| {
-                    whole
-                        .iter()
-                        .filter_map(|line| operand::code(&line.text))
-                        .any(|code| unknown_argument(&code))
-                        .then_some(ARGUMENT_UNKNOWN)
-                }),
+                .and_then(|(_, sig, _)| context.result_missing(sig, whole)),
         );
     }
     // Constants compared with, switched on or returned as a value of an
@@ -12298,10 +12280,10 @@ mod tests {
 
     /// The function returns a value and the text says it does not know
     /// which: `int f(int k) { int t = g; put(k); return t; }` where gcc
-    /// keeps `t` in RAX over a callee it knows to leave it there, half of a
-    /// `struct both`, and a call with an argument nothing gives.
+    /// keeps `t` in RAX over a callee it knows to leave it there, or half of
+    /// a `struct both`.
     #[test]
-    fn a_text_without_the_result_or_an_argument_is_partial() {
+    fn a_text_without_the_result_is_partial() {
         let unproven = |ret: &str, note: &str, body: &[&str]| {
             let own = format!("{ret} own(struct rec *s, struct rec *n)");
             let mut texts = Vec::new();
@@ -12337,19 +12319,10 @@ mod tests {
         assert_eq!(unproven("int", nothing, value), None);
         assert_eq!(unproven("struct both", pair, value), Some(HALF_RESULT));
         assert_eq!(unproven("struct one", pair, value), None);
-        for (line, unknown) in [
-            ("    sub_2100(?);", true),
-            ("    sub_2100(rdi, ?) /* arguments inferred */;", true),
-            ("    sub_2100(?, rsi);", true),
-            ("    sub_2100(rdi == 0 ? 3 : 4);", false),
-            ("    sub_2100(\"a, ?, b\") /* f(?) */;", false),
-        ] {
-            assert_eq!(
-                unproven("void", "", &[line]),
-                unknown.then_some(ARGUMENT_UNKNOWN),
-                "{line}"
-            );
-        }
+        // Which integer registers a callee of a float takes is not known;
+        // the text is what the code computes all the same.
+        let float = &["    sub_2100(?, /*double*/ rsi) /* arguments inferred */;"];
+        assert_eq!(unproven("void", "", float), None);
     }
 
     /// Every assignment and update of a line, by what it writes.
