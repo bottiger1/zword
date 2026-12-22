@@ -220,6 +220,8 @@ pub const SIGNED_POWER_REMAINDER: RuleId = 124;
 /// A signed `x % 2^k` computed with a branch on the sign
 /// (`remainder_branches`).
 pub const SIGNED_REMAINDER_JOIN: RuleId = 125;
+/// `(x >> 31) == 0` on 32 bits, tested whole or as its low byte.
+pub const COMPARE_SIGN_BIT: RuleId = 126;
 
 /// One past the largest rule identifier.
 pub const RULE_ID_LIMIT: usize = 126;
@@ -293,6 +295,7 @@ pub static RULES: &[Rule] = &[
     rule!(COMPARE_BOOL, Cmp, compare_bool),
     rule!(COMPARE_NEGATE, Cmp, compare_negate),
     rule!(COMPARE_ZERO_EXTENDED, Cmp, compare_zero_extended),
+    rule!(COMPARE_SIGN_BIT, Cmp, compare_sign_bit),
     rule!(SELECT_CONSTANT_CONDITION, Select, select_constant_condition),
     rule!(SELECT_SAME, Select, select_same),
     rule!(SELECT_BOOL, Select, select_bool),
@@ -632,11 +635,6 @@ fn sub_zero(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     (right == 0).then_some(Action::Forward(a))
 }
 
-fn same_operands(cx: &mut Cx<'_>, v: ValueId, wanted: BinaryOp) -> Option<ValueId> {
-    let (op, a, b) = cx.bin(v)?;
-    (op == wanted && cx.same(a, b)).then_some(a)
-}
-
 /// Whether `v` is an `op` of two equal values (`Cx::equal`).
 fn equal_operands(cx: &mut Cx<'_>, v: ValueId, wanted: BinaryOp) -> Option<()> {
     let (op, a, b) = cx.bin(v)?;
@@ -688,11 +686,15 @@ fn xor_zero(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
 }
 
 fn and_self(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
-    same_operands(cx, v, BinaryOp::And).map(Action::Forward)
+    equal_operands(cx, v, BinaryOp::And)?;
+    let (_, a, _) = cx.bin(v)?;
+    Some(Action::Forward(a))
 }
 
 fn or_self(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
-    same_operands(cx, v, BinaryOp::Or).map(Action::Forward)
+    equal_operands(cx, v, BinaryOp::Or)?;
+    let (_, a, _) = cx.bin(v)?;
+    Some(Action::Forward(a))
 }
 
 fn and_zero(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
@@ -1138,6 +1140,42 @@ fn compare_zero_extended(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let zero = cx.make_const(0, narrow)?;
     Some(Action::Rewrite(Op::Cmp {
         pred,
+        a: x,
+        b: zero,
+    }))
+}
+
+/// `x >> (bits - 1)`, a logical shift, is the sign bit of `x`: it is zero
+/// where `x >= 0`, signed. So are its low bits, which are the whole value
+/// (`shr eax, 31; test al, al`).
+fn compare_sign_bit(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let (pred, a, b, right) = equality_with_constant(cx, v)?;
+    (right == 0).then_some(())?;
+    let shifted = match cx.op(a) {
+        Op::Extract { lo: 0, v: whole } => whole,
+        _ => a,
+    };
+    let (op, x, count) = cx.bin(shifted)?;
+    let bits = cx.bits(shifted);
+    if op != BinaryOp::ShiftRight
+        || bits < 2
+        || cx.bits(x) != bits
+        || cx.constant(count)? != u128::from(bits - 1)
+    {
+        return None;
+    }
+    cx.consume(a);
+    cx.consume(b);
+    if shifted != a {
+        cx.consume(shifted);
+    }
+    let zero = cx.make_const(0, bits)?;
+    Some(Action::Rewrite(Op::Cmp {
+        pred: if pred == Pred::Eq {
+            Pred::Sge
+        } else {
+            Pred::Slt
+        },
         a: x,
         b: zero,
     }))

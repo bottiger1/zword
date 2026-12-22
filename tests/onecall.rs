@@ -1828,8 +1828,9 @@ fn microsoft_x64_returns_that_may_be_in_xmm0_leave_the_return_type_open() {
     };
     for (function, line, header, returned) in [
         (
+            // RAX holds the address it stored through.
             "w_keep",
-            "// return type: unknown (RAX, or XMM0 from imp_d())",
+            "// return type: unknown (RAX, or XMM0 from imp_d(); RAX looks left over from other work)",
             "/*?*/ uint64_t w_keep(",
             Some("    return /*?*/ v1;\n"),
         ),

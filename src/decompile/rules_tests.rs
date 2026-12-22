@@ -1043,6 +1043,26 @@ fn compare_cases() -> Vec<Case> {
                 })
             },
         ));
+        for part in [1, 7, 0] {
+            // The whole shift, a byte of it and one bit of it.
+            cases.push(case(
+                COMPARE_SIGN_BIT,
+                format!("(x >> top) {pred:?} 0, part {part}"),
+                0,
+                move |s, bits, _| {
+                    let (x, top) = (s.int(bits), s.k(u128::from(bits) - 1, bits));
+                    let sign = s.bin(BinaryOp::ShiftRight, x, top, bits);
+                    let tested = if part == 0 { bits } else { part };
+                    let sign = if part == 0 {
+                        sign
+                    } else {
+                        s.op(Op::Extract { lo: 0, v: sign }, part)
+                    };
+                    let zero = s.k(0, tested);
+                    Some(s.cmp(pred, sign, zero))
+                },
+            ));
+        }
         cases.push(case(
             COMPARE_ZERO_EXTENDED,
             format!("zext(x) {pred:?} 0"),

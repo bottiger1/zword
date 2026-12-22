@@ -135,6 +135,10 @@ fn leaf(
             }
         }
         Op::CallResult { .. } => Leaf::LeftOver,
+        // `x = p->n; p->n = x + 1;` with the old value still in RAX: a
+        // function that returns nothing steps the location, or RAX, in
+        // place.
+        Op::Load { addr, .. } if old_value(function, id, *addr) => Leaf::MayBeResult,
         Op::Load { .. } | Op::Const(_) | Op::Bin(..) => either(read),
         Op::Unknown { .. } => Leaf::Neutral,
         // A widened value is as often a result as not (`return x->flag;`
@@ -142,6 +146,43 @@ fn leaf(
         Op::Ext { .. } if read => Leaf::Neutral,
         _ => Leaf::MayBeResult,
     }
+}
+
+/// Whether the function stores a value computed from `loaded` where it
+/// loaded it from.
+fn old_value(function: &Function, loaded: ValueId, address: ValueId) -> bool {
+    let place = |id: ValueId| match function.value(id).op {
+        Op::Bin(BinaryOp::Add, base, offset) => match function.value(offset).op {
+            Op::Const(offset) => (base, offset.get()),
+            _ => (id, 0),
+        },
+        _ => (id, 0),
+    };
+    let stores = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.body)
+        .filter_map(|&id| match function.value(id).op {
+            Op::Store { addr, v, .. } if place(addr) == place(address) => Some(v),
+            _ => None,
+        });
+    let mut work: Vec<ValueId> = stores.collect();
+    let mut seen: Vec<ValueId> = Vec::new();
+    while let Some(id) = work.pop() {
+        if id == loaded {
+            return !seen.is_empty();
+        }
+        if seen.contains(&id) || seen.len() >= MAX_FOLLOWED {
+            continue;
+        }
+        seen.push(id);
+        match function.value(id).op {
+            Op::Bin(_, a, b) => work.extend([a, b]),
+            Op::Ext { v, .. } | Op::Extract { v, .. } => work.push(v),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Whether some path from `call` reaches a return with no store and no

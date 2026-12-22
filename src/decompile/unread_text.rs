@@ -679,6 +679,25 @@ fn pure(text: &str) -> bool {
         // `0+(...)`: brackets after an operator, not a call.
         bare.replace_range(at..end, "0+");
     }
+    // A cast before a bracket, `(uint64_t)(x)`, is no call either.
+    for ty in [
+        "uint8_t",
+        "uint16_t",
+        "uint32_t",
+        "uint64_t",
+        "uint128_t",
+        "int8_t",
+        "int16_t",
+        "int32_t",
+        "int64_t",
+        "float",
+        "double",
+        "__m128",
+        "__m128d",
+        "__m128i",
+    ] {
+        bare = bare.replace(&format!("({ty})"), "0+");
+    }
     commentable(&bare)
 }
 
