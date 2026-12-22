@@ -12,7 +12,8 @@ use crate::function_index::{FunctionIndex, NameKind, evidence};
 use crate::image::SlotLookup;
 
 use super::features::{
-    Features, Hash, Place, RefKind, Reference, TLS_UNKNOWN, flag, near_object, sequence_hash,
+    Features, Hash, Place, RefKind, Reference, TLS_UNKNOWN, flag, is_thread_local, near_object,
+    sequence_hash,
 };
 
 /// Lowest structural score a match needs.
@@ -437,7 +438,7 @@ fn copied_imports<'a>(features: &'a Features, other: &Features) -> BTreeMap<u64,
 fn takes_address(reference: &Reference) -> bool {
     reference.kind == RefKind::Data
         && !reference.through
-        && reference.target < TLS_UNKNOWN
+        && !is_thread_local(reference.target)
         && (reference.width == 0 || reference.indexed || reference.view != 0)
 }
 
@@ -905,7 +906,7 @@ impl<'a> Resolver<'a> {
     fn is_number(&self, target: u64) -> bool {
         let segments = &self.features.header.fixed_segments;
         !segments.is_empty()
-            && target < TLS_UNKNOWN
+            && !is_thread_local(target)
             && !segments
                 .iter()
                 .any(|range| (range.0..range.1).contains(&target))

@@ -1461,15 +1461,10 @@ fn no_constant_folded_into_a_copied_variable_makes_its_address_proven() {
         "f_added",
         "f_compared",
     ];
-    // Small numbers, near fields and the function's own frame are not such
-    // addresses.
-    let own = [
-        "k_small",
-        "k_minus_one",
-        "k_scaled",
-        "k_frame",
-        "k_frame_pointer",
-    ];
+    // Small numbers, near fields and places in the function's own frame are
+    // not such addresses. (k_frame_pointer indexes its array at more than a
+    // byte's distance from RBP, and an index may be a distance from there.)
+    let own = ["k_small", "k_minus_one", "k_scaled", "k_frame"];
     for (one, two) in [("v1", "v2"), ("n", "v1"), ("v1", "n"), ("n", "v2")] {
         let found = statuses(&format!("imp_fold_{one}"), &format!("imp_fold_{two}"));
         for name in folded {
@@ -1495,6 +1490,53 @@ fn no_constant_folded_into_a_copied_variable_makes_its_address_proven() {
                 Some(&"identical"),
                 "{build} {name}: {found:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn a_copied_variable_folded_beside_the_stack_register_or_below_zero_is_not_proven() {
+    // exe: d_rest, d_rest_frame and d_sum add e_bytes less a constant to an
+    // address in their own frame, so the sum stands beside RSP or RBP. pie
+    // and rip: d_sum, d_number and d_word take a RIP-relative address below
+    // zero. The code names e_bytes in every one.
+    let folded = ["d_rest", "d_rest_frame", "d_sum", "d_number", "d_word"];
+    // Places at constant offsets in a large frame, and an argument on the
+    // stack.
+    let own = ["k_places", "k_places_frame", "k_arguments", "find"];
+    for kind in ["exe", "pie", "rip"] {
+        let of = |one: &str, two: &str| {
+            statuses(
+                &format!("imp_dist_{kind}_{one}"),
+                &format!("imp_dist_{kind}_{two}"),
+            )
+        };
+        for (one, two) in [("v1", "v2"), ("n", "v1"), ("v1", "n"), ("n", "v2")] {
+            let found = of(one, two);
+            for name in folded {
+                assert!(
+                    matches!(found.get(name), Some(&("same_code" | "changed"))),
+                    "{kind} {one} {two} {name}: {found:?}"
+                );
+            }
+            for name in own {
+                assert_eq!(
+                    found.get(name),
+                    Some(&"identical"),
+                    "{kind} {one} {two} {name}: {found:?}"
+                );
+            }
+        }
+        // The same versions, or none, on both sides prove what they did.
+        for build in ["n", "v1", "v2"] {
+            let found = of(build, build);
+            for name in ["d_rest", "d_number", "d_word", "k_places"] {
+                assert_eq!(
+                    found.get(name),
+                    Some(&"identical"),
+                    "{kind} {build} {name}: {found:?}"
+                );
+            }
         }
     }
 }

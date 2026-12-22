@@ -441,7 +441,9 @@ gcc $FI -fno-plt -shared -Wl,--build-id=none -Wl,-Bsymbolic -Wl,--no-relax -o ow
 # fixed base, stripped too, where ld.bfd names no copied variable.
 # imp_end.c and imp_many.c: programs that copy the variables of
 # imp_end_lib.c, linked with the same three libraries. imp_fold.c: the same
-# for imp_fold_lib.c. imp_two.c: two versions of one variable.
+# for imp_fold_lib.c, whose e_bytes imp_dist.c copies as well: -fno-pic
+# (exe), a PIE (pie), and RIP-relative at a fixed base (rip). imp_two.c: two
+# versions of one variable.
 mkdir -p /tmp/impv
 for v in n v1 v2 d; do
   map=; [ $v = v1 ] || [ $v = v2 ] && map=-Wl,--version-script=imp_ver_$v.map
@@ -468,6 +470,9 @@ for v in n v1 v2; do
     gcc $FI -fno-pic -no-pie -fuse-ld=gold -fno-stack-clash-protection -Wl,--build-id=none -DAT=$at -DBYTES=$bytes -o imp_fold_$v imp_fold.c -L/tmp/impv -limpf
     at=0x$(nm imp_fold_$v | sed -n 's/ . e_table.*//p'); bytes=0x$(nm imp_fold_$v | sed -n 's/ . e_bytes.*//p')
   done
+  gcc $FI -fno-pic -no-pie -fuse-ld=gold -Wl,--build-id=none -o imp_dist_exe_$v imp_dist.c -L/tmp/impv -limpf
+  gcc $FI -fPIE -pie -fuse-ld=gold -Wl,--build-id=none -o imp_dist_pie_$v imp_dist.c -L/tmp/impv -limpf
+  gcc $FI -fPIE -no-pie -fuse-ld=gold -Wl,--build-id=none -DK=8000000 -o imp_dist_rip_$v imp_dist.c -L/tmp/impv -limpf
 done
 gcc $FI -shared -Wl,--build-id=none -Wl,-soname,libimp2.so -Wl,--version-script=imp_two.map -o /tmp/impv/libimp2.so imp_two_lib.c
 gcc $FI -fno-pic -no-pie -fuse-ld=gold -Wl,--build-id=none -o imp_two_a imp_two.c -L/tmp/impv -limp2

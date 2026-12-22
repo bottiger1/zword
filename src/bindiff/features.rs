@@ -672,8 +672,8 @@ impl Layout {
     ///
     /// - A relocation takes four bytes or eight, never one or two.
     /// - What is added to or compared with a 64-bit register, or fills all
-    ///   64 bits of one, may be such an address at any value. RSP moves by
-    ///   the size of the frame.
+    ///   64 bits of one, may be such an address at any value. What moves or
+    ///   aligns RSP is the size of the frame.
     /// - 32 bits hold it zero-extended, within [`Self::folded_in_32_bits`].
     /// - Stored or moved whole, it has no register added to it, so it is
     ///   the address of a place in the object, or a step beside it. One
@@ -695,7 +695,8 @@ impl Layout {
                     let end = if register.is_some() { 0 } else { 1 << 7 };
                     !(lowest..end).contains(&(value as i64))
                 }
-                _ => register != Some(Register::RSP),
+                Mnemonic::Add | Mnemonic::Sub | Mnemonic::And => register != Some(Register::RSP),
+                _ => true,
             },
             OpKind::Immediate32 => self.folded_in_32_bits(value),
             _ => false,
@@ -715,15 +716,15 @@ impl Layout {
 
     /// Whether a memory operand's displacement that names no place may be
     /// such an address (see [`Self::folded_immediate`]): any four-byte one
-    /// may, whatever its value, but one added to RSP, or to a segment's
-    /// base. For RBP see [`FramePointer`]. (Four bytes also hold a field far
-    /// into a structure, and the zero of `lea rax, [rdi * 8]`: nothing tells
-    /// them apart.) A `lea` of 32 bits is arithmetic on numbers.
+    /// may, whatever its value, but one added to a segment's base, and a
+    /// place in the function's own frame (see [`StackFrame`]). (Four bytes
+    /// also hold a field far into a structure, and the zero of `lea rax,
+    /// [rdi * 8]`: nothing tells them apart.) A `lea` of 32 bits is
+    /// arithmetic on numbers.
     fn folded_displacement(&self, instruction: &Instruction) -> bool {
         self.copies_at_fixed_addresses()
             && instruction.memory_displ_size() >= 4
             && instruction.segment_prefix() == Register::None
-            && instruction.memory_base() != Register::RSP
             && (instruction.mnemonic() != Mnemonic::Lea
                 || instruction.op0_register().size() == 8
                 || self.folded_in_32_bits(instruction.memory_displacement64()))
@@ -951,6 +952,13 @@ const MAX_TLS_PLACE_BYTES: u64 = 1 << 20;
 /// (the thread pointer itself, a local-dynamic module base kept for
 /// later): never proven to correspond.
 pub(crate) const TLS_UNKNOWN: u64 = TLS_SPACE - 0x1000;
+
+/// Whether `target` stands for a thread-local variable (see [`TLS_SPACE`])
+/// or for [`TLS_UNKNOWN`]. An address below zero, which a RIP-relative
+/// operand reaches with a constant folded into it, lies above them all.
+pub(crate) fn is_thread_local(target: u64) -> bool {
+    (TLS_UNKNOWN..TLS_SPACE + (1 << 48)).contains(&target)
+}
 
 /// The slots the loader fills that the decoder resolves.
 #[derive(Default)]
@@ -1359,30 +1367,100 @@ fn operand_is_first_immediate(instruction: &Instruction, operand: u32) -> bool {
     })
 }
 
-/// Whether RBP is the frame pointer wherever a body uses it as a base:
-/// every write to it sets it from RSP or restores the caller's.
-struct FramePointer {
-    /// Some instruction sets it from RSP.
-    set: bool,
-    /// Some instruction writes anything else to it.
-    other: bool,
+/// What one body says of its stack frame: which displacements beside RSP,
+/// or beside RBP as the frame pointer, are places in it (see
+/// [`Layout::folded_displacement`]).
+struct StackFrame {
+    /// Some instruction sets RBP from RSP.
+    rbp_set: bool,
+    /// Some instruction writes anything else to RBP than that or the
+    /// caller's value.
+    rbp_other: bool,
+    /// The most bytes the body can lower RSP by a constant, on all of its
+    /// paths together.
+    size: u64,
+    /// Registers set to RSP less a constant: the end of a loop that touches
+    /// each page of a large frame, once RSP is compared with one.
+    ends: Vec<(Register, u64)>,
+    /// The four-byte displacements beside RSP and beside RBP, with no index.
+    beside: [Vec<i64>; 2],
     info: iced_x86::InstructionInfoFactory,
 }
 
-impl FramePointer {
+impl StackFrame {
+    /// The return address, and room for arguments the caller passes on the
+    /// stack: a function that takes more is not proven.
+    const INCOMING: u64 = 8 + 256;
+    const RED_ZONE: u64 = 128;
+
     fn new() -> Self {
         Self {
-            set: false,
-            other: false,
+            rbp_set: false,
+            rbp_other: false,
+            size: 0,
+            ends: Vec::new(),
+            beside: [Vec::new(), Vec::new()],
             info: iced_x86::InstructionInfoFactory::new(),
         }
     }
 
-    fn holds(&self) -> bool {
-        self.set && !self.other
+    /// Whether every displacement seen is a place in the frame or in the
+    /// arguments the caller passed. Every constant that moves RSP counts,
+    /// though no path may meet them all: the size is an upper bound.
+    fn holds_all(&self) -> bool {
+        let [beside_rsp, beside_rbp] = &self.beside;
+        let end = self.size.saturating_add(Self::INCOMING) as i64;
+        let lowest = -(self.size.saturating_add(Self::RED_ZONE) as i64);
+        beside_rsp.iter().all(|at| (0..end).contains(at))
+            && (beside_rbp.is_empty() || self.rbp_set && !self.rbp_other)
+            && beside_rbp.iter().all(|at| (lowest..end).contains(at))
+    }
+
+    /// Notes a four-byte displacement that names no place; whether it is
+    /// for the whole body to say if it lies in the frame. With an index
+    /// register nothing bounds the sum: the index may be a distance from
+    /// the frame.
+    fn takes(&mut self, instruction: &Instruction) -> bool {
+        let beside = match instruction.memory_base() {
+            Register::RSP => 0,
+            Register::RBP => 1,
+            _ => return false,
+        };
+        if instruction.memory_index() != Register::None {
+            return false;
+        }
+        let at = instruction.memory_displacement64() as i64;
+        // The pages are 4 KiB each.
+        if at < 0 && at % 0x1000 == 0 && beside == 0 && instruction.mnemonic() == Mnemonic::Lea {
+            self.ends
+                .push((instruction.op0_register(), at.unsigned_abs()));
+        }
+        self.beside[beside].push(at);
+        true
     }
 
     fn see(&mut self, instruction: &Instruction) {
+        let writes_rsp = instruction.op0_kind() == OpKind::Register
+            && instruction.op0_register() == Register::RSP;
+        let constant = instruction.try_immediate(1).ok().map(|by| by as i64);
+        let lowered = match (instruction.mnemonic(), constant) {
+            (Mnemonic::Push, _) => 8,
+            (Mnemonic::Sub, Some(by)) if writes_rsp => by.max(0) as u64,
+            (Mnemonic::Add, Some(by)) if writes_rsp => by.min(0).unsigned_abs(),
+            // Aligns the frame.
+            (Mnemonic::And, Some(mask)) if writes_rsp && mask < 0 => !mask as u64,
+            (Mnemonic::Cmp, None) if writes_rsp => {
+                let end = instruction.op1_register();
+                let found = self.ends.iter().position(|(register, _)| *register == end);
+                found.map_or(0, |at| {
+                    let (_, by) = self.ends.remove(at);
+                    self.beside[0].retain(|seen| *seen != -(by as i64));
+                    by
+                })
+            }
+            _ => 0,
+        };
+        self.size = self.size.saturating_add(lowered).min(1 << 40);
         let from_stack = match instruction.mnemonic() {
             Mnemonic::Pop | Mnemonic::Leave => return,
             Mnemonic::Mov => {
@@ -1399,9 +1477,9 @@ impl FramePointer {
             && instruction.op0_kind() == OpKind::Register
             && instruction.op0_register() == Register::RBP
         {
-            self.set = true;
+            self.rbp_set = true;
         } else {
-            self.other |= self
+            self.rbp_other |= self
                 .info
                 .info(instruction)
                 .used_registers()
@@ -1456,10 +1534,7 @@ fn decode_x86(
     // The first table indexed from the image base inside the extent: code
     // ends before it when nothing branches past it.
     let mut inline_table = u64::MAX;
-    // An address based on RBP may be a copied variable's unless RBP is the
-    // frame pointer, which only the whole body says.
-    let mut frame = layout.copies_at_fixed_addresses().then(FramePointer::new);
-    let mut from_rbp = false;
+    let mut frame = layout.copies_at_fixed_addresses().then(StackFrame::new);
     while decoder.can_decode() {
         if decoder.ip() >= inline_table && after_stop && furthest < inline_table {
             break;
@@ -1707,12 +1782,12 @@ fn decode_x86(
                             }
                         }
                         None => {
-                            if layout.folded_displacement(&instruction) {
-                                if instruction.memory_base() == Register::RBP {
-                                    from_rbp = true;
-                                } else {
-                                    decoded.flags |= flag::FAR_FROM_COPY;
-                                }
+                            if layout.folded_displacement(&instruction)
+                                && !frame
+                                    .as_mut()
+                                    .is_some_and(|frame| frame.takes(&instruction))
+                            {
+                                decoded.flags |= flag::FAR_FROM_COPY;
                             }
                             strict.byte(0);
                             strict.u64(displacement);
@@ -1843,7 +1918,7 @@ fn decode_x86(
             break;
         }
     }
-    if from_rbp && !frame.is_some_and(|frame| frame.holds()) {
+    if frame.is_some_and(|frame| !frame.holds_all()) {
         decoded.flags |= flag::FAR_FROM_COPY;
     }
 }
