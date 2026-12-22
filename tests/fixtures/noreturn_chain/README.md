@@ -37,3 +37,13 @@ the call, so code only an exception reaches follows it.
 | `checked` | 0x16c0 | calls `fail` (allocates the exception and calls `__cxa_throw`) |
 | `checked_deeper` | 0x1700 | calls `fail_twice`, which calls `fail` |
 | `checked_guarded` | 0x1740 | calls `fail_guarded` |
+
+`chain.so` and `throw.so` are linked with no library, so their `exit`,
+`__cxa_throw` and `_Unwind_Resume` have no symbol version: whichever object
+defines such a name first is called, and nothing proves that it does not
+return. `build_gcc.sh` builds the same sources with GCC 14 and the C and C++
+libraries into `chain_gcc.so` and `throw_gcc.so`, whose imports have the
+versions of glibc, libstdc++ and libgcc. There the chains are proven:
+`xallocate` is at 0x1340, `xallocate_or_escape` 0x13a0, `configure` 0x13d0,
+`check_twice` 0x1410, `checked` 0x1320, `checked_deeper` 0x1380 and
+`checked_guarded` 0x13e0.

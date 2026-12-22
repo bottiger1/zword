@@ -2148,8 +2148,9 @@ fn try_regions_mark_the_calls_their_landing_pads_cover() {
         "// observed: the action chain, in order: Failure (rdx = 2), std::exception (rdx = 1)\n",
         "    } catch (Failure /*?*/) {\n        __continue_in(landing_pad_2169); // rdx = 2\n    } catch (std::exception /*?*/) {\n",
         // The rethrow in the handler is a try of its own, whose pad also
-        // runs a cleanup.
-        "    try { // try region 2\n        __cxa_rethrow(?);\n    } catch (std::exception /*?*/) {\n        __continue_in(landing_pad_21ab); // rdx = 1\n    } // any other exception goes on in landing_pad_21ab with rdx = 0: cleanups, then unwinding goes on\n",
+        // runs a cleanup. The image is linked with no library, so nothing
+        // proves that its `__cxa_rethrow` does not return.
+        "    try { // try region 2\n        v1 = __cxa_rethrow(?);\n    } catch (std::exception /*?*/) {\n        __continue_in(landing_pad_21ab); // rdx = 1\n    } // any other exception goes on in landing_pad_21ab with rdx = 0: cleanups, then unwinding goes on\n",
         "// observed: the action chain, in order: std::exception (rdx = 1), cleanup (rdx = 0)\n",
         // Clang's pad that ends an exception in std::terminate stays a
         // marked region.
@@ -5597,7 +5598,7 @@ fn tail_calls_pass_floating_point_and_stack_arguments_and_return_xmm0() {
 #[test]
 fn calls_that_never_return_through_deep_chains_end_their_paths() {
     for (file, [xallocate, escape, configure, check_twice]) in [
-        ("chain.so", ["0x1b70", "0x1bd0", "0x1c10", "0x1c50"]),
+        ("chain_gcc.so", ["0x1340", "0x13a0", "0x13d0", "0x1410"]),
         (
             "chain.dll",
             ["0x180001150", "0x1800011c0", "0x180001200", "0x180001250"],
@@ -5622,7 +5623,7 @@ fn calls_that_never_return_through_deep_chains_end_their_paths() {
         assert!(!text.contains("report("), "{file} {escape}: {text}");
         // The PE call is followed by an `int3`, which a call that returns
         // may also be followed by: that path ends in the trap.
-        if file == "chain.so" {
+        if file == "chain_gcc.so" {
             assert_eq!(ends(&text), 1, "{file} {escape}: {text}");
             // No evidence about the callee: only the layout ends the path,
             // a heuristic. The text says it assumes so, and the function is
@@ -5660,19 +5661,50 @@ fn calls_that_never_return_through_deep_chains_end_their_paths() {
     }
 }
 
-/// `tests/fixtures/noreturn_chain/throw.so` (see the README): a call to a
+/// `chain.so` and `throw.so` there have the same code, but their `exit` and
+/// `__cxa_throw` have no symbol version: another object may define them, so
+/// no chain is proven, and only the layout ends a path.
+#[test]
+fn imports_without_a_version_prove_no_end() {
+    for (file, addresses) in [
+        ("chain.so", ["0x1b70", "0x1c10", "0x1c50"]),
+        ("throw.so", ["0x16c0", "0x1700", "0x1740"]),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/noreturn_chain")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-noreturn-unversioned-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for address in addresses {
+            let row = rows.iter().find(|row| row.0 == address).unwrap();
+            assert!(
+                !row.2.contains("__no_fallthrough(); /* inferred"),
+                "{file} {address}: {}",
+                row.2
+            );
+            if row.2.contains("__no_fallthrough()") {
+                assert_eq!(row.1, "partial", "{file} {address}: {}", row.2);
+            }
+        }
+    }
+}
+
+/// `tests/fixtures/noreturn_chain/throw_gcc.so` (see the README): a call to a
 /// routine of the image that only throws ends its path, so the landing pad
-/// placed after it is not shown as code of the function's body.
+/// is not shown as code of the function's body.
 #[test]
 fn calls_to_routines_that_only_throw_end_their_paths() {
     let bytes = fs::read(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/noreturn_chain/throw.so"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/noreturn_chain/throw_gcc.so"),
     )
     .unwrap();
     let cold = Cold::new("onecall-noreturn-throw", &bytes);
     let rows = sweep_export(&cold, "store", "rows.tsv", true);
-    for address in ["0x16c0", "0x1700", "0x1740"] {
-        let text = complete_row(&rows, "throw.so", address);
+    for address in ["0x1320", "0x1380", "0x13e0"] {
+        let text = &rows.iter().find(|row| row.0 == address).unwrap().2;
         let body = &text[..text.find("// landing pad").unwrap_or(text.len())];
         assert_eq!(
             body.matches("__no_fallthrough();").count(),
